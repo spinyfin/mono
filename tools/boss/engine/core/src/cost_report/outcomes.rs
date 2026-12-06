@@ -2564,8 +2564,8 @@ mod tests {
     /// token mix (treatment: 20.6M total / 110k output / 19.5M cache-read;
     /// control: 19.3M total / 104k output / 18.3M cache-read).
     ///
-    /// Explicit assumption: because only total, output, and cache-read means
-    /// were recorded in the brief, remaining tokens are assigned to
+    /// Explicit assumption: only the total, output and cache-read means are
+    /// known for this experiment, so the remaining tokens are assigned to
     /// `input_tokens` (990k treatment, 896k control) with
     /// `cache_creation_tokens = 0` at Claude Sonnet list rates.
     #[test]
@@ -2611,10 +2611,17 @@ mod tests {
         // Control:   0.896*2 + 0.104*10 + 18.3*0.10 = 1.792 + 1.04 + 1.83 = $4.662.
         assert!((t_out.estimated_usd_per_merged_family.unwrap() - 5.03).abs() < 1e-6);
         assert!((c_out.estimated_usd_per_merged_family.unwrap() - 4.662).abs() < 1e-6);
+        // Fifteen identical families per arm, so median and trimmed mean equal the mean.
+        assert!((t_out.median_estimated_usd_per_merged_family.unwrap() - 5.03).abs() < 1e-6);
+        assert!((t_out.trimmed_mean_estimated_usd_per_merged_family.unwrap() - 5.03).abs() < 1e-6);
+        assert!((c_out.median_estimated_usd_per_merged_family.unwrap() - 4.662).abs() < 1e-6);
+        assert!((c_out.trimmed_mean_estimated_usd_per_merged_family.unwrap() - 4.662).abs() < 1e-6);
         assert_eq!(t_out.tokens_per_merged_family, Some(20_600_000.0));
         assert_eq!(c_out.tokens_per_merged_family, Some(19_300_000.0));
         let deltas = report.deltas.as_ref().unwrap();
         assert!((deltas.estimated_usd_per_merged_family.unwrap() - 0.368).abs() < 1e-6);
+        assert!((deltas.median_estimated_usd_per_merged_family.unwrap() - 0.368).abs() < 1e-6);
+        assert!((deltas.trimmed_mean_estimated_usd_per_merged_family.unwrap() - 0.368).abs() < 1e-6);
         assert_eq!(deltas.tokens_per_merged_family, Some(1_300_000.0));
     }
 

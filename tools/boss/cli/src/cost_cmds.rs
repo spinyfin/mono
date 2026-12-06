@@ -2505,7 +2505,7 @@ use reports::format_measurement_usd_summary;
 mod experiment_format;
 use experiment_format::experiment_outcome_lines;
 #[cfg(test)]
-use experiment_format::family_outcome_line;
+use experiment_format::{family_outcome_line, token_first_readout_lines};
 
 #[path = "cost_experiment_health.rs"]
 mod experiment_health;

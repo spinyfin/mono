@@ -117,10 +117,12 @@ final class TokenUsageExperimentTests: XCTestCase {
             "outcome-estimated-usd-per-family-median",
             "outcome-estimated-usd-per-family-trimmed",
         ])
-        XCTAssertEqual(Array(snapshot.outcomeRows[3..<8].map(\.id)), [
-            "outcome-stage-pre_merge_review", "outcome-stage-filed_work",
-            "outcome-stage-review_finding_revision", "outcome-stage-ci_fix_revision",
-            "outcome-stage-automation_triage",
+        XCTAssertEqual(Array(snapshot.outcomeRows[3..<13].map(\.id)), [
+            "outcome-stage-pre_merge_review-usd", "outcome-stage-pre_merge_review",
+            "outcome-stage-filed_work-usd", "outcome-stage-filed_work",
+            "outcome-stage-review_finding_revision-usd", "outcome-stage-review_finding_revision",
+            "outcome-stage-ci_fix_revision-usd", "outcome-stage-ci_fix_revision",
+            "outcome-stage-automation_triage-usd", "outcome-stage-automation_triage",
         ])
         XCTAssertEqual(
             snapshot.driverBreakdowns.first?.rows.first?.id,
@@ -128,16 +130,21 @@ final class TokenUsageExperimentTests: XCTestCase {
         )
         XCTAssertEqual(
             snapshot.driverBreakdowns.first?.rows[3].id,
+            "outcome-stage-pre_merge_review-usd"
+        )
+        XCTAssertEqual(
+            snapshot.driverBreakdowns.first?.rows[4].id,
             "outcome-stage-pre_merge_review"
         )
         XCTAssertEqual(
             snapshot.outcomeRows.first { $0.id == "outcome-tokens-per-family" }?.id,
             "outcome-tokens-per-family"
         )
-        XCTAssertEqual(snapshot.outcomeRows[3].treatment.text, "40")
-        XCTAssertEqual(snapshot.outcomeRows[3].control.text, "60")
-        XCTAssertEqual(snapshot.outcomeRows[3].delta?.text, "-20")
-        XCTAssertEqual(snapshot.outcomeRows[3].displayedDeltaTone, .better)
+        let primaryTokens = snapshot.outcomeRows.first { $0.id == "outcome-stage-pre_merge_review" }
+        XCTAssertEqual(primaryTokens?.treatment.text, "40")
+        XCTAssertEqual(primaryTokens?.control.text, "60")
+        XCTAssertEqual(primaryTokens?.delta?.text, "-20")
+        XCTAssertEqual(primaryTokens?.displayedDeltaTone, .better)
 
         var legacy = try XCTUnwrap(wire as? [String: Any])
         legacy["outcomes"] = ["deltas": [:]]
@@ -150,7 +157,122 @@ final class TokenUsageExperimentTests: XCTestCase {
         let skippedStage = ExperimentComparisonBuilder.buildExperiment(
             key: "alpha", usageReport: nil, outcomesReport: skipped, estimateUsd: false
         )
-        XCTAssertEqual(skippedStage.outcomeRows[3].control.text, "0")
+        XCTAssertEqual(
+            skippedStage.outcomeRows.first { $0.id == "outcome-stage-pre_merge_review" }?.control.text,
+            "0"
+        )
+    }
+
+    func testPrimaryStageCostRowLeadsStageTokensWhenSignsDifferFromFamilyCost() throws {
+        var treatment = sampleMetrics(families: 16, merged: 16)
+        treatment.estimatedUsdPerMergedFamily = 10.00
+        treatment.tokensPerMergedFamily = 300_000
+        treatment.stageTokens = [
+            StageTokens(
+                stage: "filed_work",
+                meanTokensPerMergedFamily: 100_000,
+                meanEstimatedUsdPerMergedFamily: 2.00,
+                medianEstimatedUsdPerMergedFamily: 2.00
+            ),
+            StageTokens(
+                stage: "pre_merge_review",
+                meanTokensPerMergedFamily: 200_000,
+                meanEstimatedUsdPerMergedFamily: 8.00
+            ),
+        ]
+        var control = sampleMetrics(families: 16, merged: 16)
+        control.estimatedUsdPerMergedFamily = 6.00
+        control.tokensPerMergedFamily = 300_000
+        control.stageTokens = [
+            StageTokens(
+                stage: "filed_work",
+                meanTokensPerMergedFamily: 200_000,
+                meanEstimatedUsdPerMergedFamily: 4.00,
+                medianEstimatedUsdPerMergedFamily: 4.00
+            ),
+            StageTokens(
+                stage: "pre_merge_review",
+                meanTokensPerMergedFamily: 100_000,
+                meanEstimatedUsdPerMergedFamily: 2.00
+            ),
+        ]
+        let snapshot = ExperimentComparisonBuilder.buildExperiment(
+            key: "alpha",
+            usageReport: nil,
+            outcomesReport: ExperimentOutcomesReport(
+                masterSwitchOn: true,
+                experiments: [ExperimentListEntry(key: "alpha", state: "split")],
+                outcomes: ExperimentOutcomes(
+                    primaryStage: "filed_work",
+                    experiment: "alpha",
+                    arms: [
+                        ArmOutcomes(
+                            arm: "treatment",
+                            outcomes: treatment,
+                            byDriver: [DriverOutcomes(driver: "claude", outcomes: treatment)]
+                        ),
+                        ArmOutcomes(
+                            arm: "control",
+                            outcomes: control,
+                            byDriver: [DriverOutcomes(driver: "claude", outcomes: control)]
+                        ),
+                    ],
+                    comparable: true,
+                    minComparableFamilies: 15,
+                    deltas: ExperimentOutcomeDeltas(
+                        tokensPerMergedFamily: 0,
+                        stageTokens: [
+                            StageTokens(
+                                stage: "filed_work",
+                                meanTokensPerMergedFamily: -100_000,
+                                meanEstimatedUsdPerMergedFamily: -2.00
+                            ),
+                            StageTokens(
+                                stage: "pre_merge_review",
+                                meanTokensPerMergedFamily: 100_000,
+                                meanEstimatedUsdPerMergedFamily: 6.00
+                            ),
+                        ],
+                        estimatedUsdPerMergedFamily: 4.00
+                    ),
+                    pricingTableAsOf: "2026-11-27",
+                    byDriver: [
+                        DriverComparison(
+                            driver: "claude",
+                            comparable: true,
+                            deltas: ExperimentOutcomeDeltas(
+                                tokensPerMergedFamily: 0,
+                                stageTokens: [
+                                    StageTokens(
+                                        stage: "filed_work",
+                                        meanTokensPerMergedFamily: -100_000,
+                                        meanEstimatedUsdPerMergedFamily: -2.00
+                                    ),
+                                ],
+                                estimatedUsdPerMergedFamily: 4.00
+                            )
+                        )
+                    ]
+                )
+            ),
+            estimateUsd: false
+        )
+        XCTAssertEqual(snapshot.outcomeRows[0].delta?.text, "+est. $4.00")
+        let stageIds = snapshot.outcomeRows.map(\.id)
+        let primaryCost = try XCTUnwrap(stageIds.firstIndex(of: "outcome-stage-filed_work-usd"))
+        let primaryTokens = try XCTUnwrap(stageIds.firstIndex(of: "outcome-stage-filed_work"))
+        XCTAssertLessThan(primaryCost, primaryTokens)
+        XCTAssertEqual(snapshot.outcomeRows[primaryCost].delta?.text, "-est. $2.00")
+        XCTAssertEqual(snapshot.outcomeRows[primaryCost].displayedDeltaTone, .better)
+        XCTAssertEqual(snapshot.outcomeRows[0].displayedDeltaTone, .worse)
+        let driverIds = snapshot.driverBreakdowns.first?.rows.map(\.id) ?? []
+        let driverCost = try XCTUnwrap(driverIds.firstIndex(of: "outcome-stage-filed_work-usd"))
+        let driverTokens = try XCTUnwrap(driverIds.firstIndex(of: "outcome-stage-filed_work"))
+        XCTAssertLessThan(driverCost, driverTokens)
+        XCTAssertEqual(
+            snapshot.driverBreakdowns.first?.rows[driverCost].delta?.text,
+            "-est. $2.00"
+        )
     }
 
     // MARK: - Wire decoding

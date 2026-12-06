@@ -450,78 +450,165 @@ fn family_outcome_line_labels_ci_fix_rates_and_counters_distinctly() {
     );
 }
 
-/// Synthetic rendering-order fixture using illustrative cost and token
-/// figures (not recorded production rows; real per-run pricing and outcome
-/// folding are verified in `boss_engine_core::cost_report::outcomes`).
+fn priced_staged_run(
+    stage: &str,
+    model: &str,
+    input: i64,
+    output: i64,
+    cache_creation: i64,
+    cache_read: i64,
+) -> boss_engine::cost_report::CostRunRecord {
+    boss_engine::cost_report::CostRunRecord::builder()
+        .run_id(format!("{stage}-{model}"))
+        .execution_id("execution")
+        .work_item_id("item")
+        .execution_kind("task_implementation")
+        .execution_status("completed")
+        .run_status("completed")
+        .created_at_epoch_s(1)
+        .driver("claude")
+        .model(model)
+        .pipeline_stage(stage)
+        .input_tokens(input)
+        .output_tokens(output)
+        .cache_creation_tokens(cache_creation)
+        .cache_read_tokens(cache_read)
+        .build()
+}
+
+/// Engine-built `terse_worker_output_instructions` fold (15 identical
+/// merged families per arm) formatted by the CLI. Explicit assumption:
+/// only total, output and cache-read means are known, so remaining tokens
+/// are `input_tokens` with `cache_creation_tokens = 0` at Claude Sonnet
+/// list rates.
+fn terse_worker_engine_report() -> boss_protocol::ExperimentOutcomesReport {
+    use boss_engine::cost_report::outcomes::{
+        ExperimentOutcomesOptions, FamilyOutcomeRecord, MIN_COMPARABLE_FAMILIES_PER_ARM, RecordedLaunchArm,
+        build_experiment_outcomes_with_options,
+    };
+    let mut families = Vec::new();
+    for _ in 0..MIN_COMPARABLE_FAMILIES_PER_ARM {
+        families.push(
+            FamilyOutcomeRecord::builder()
+                .family_root("root")
+                .launch_arms(vec![RecordedLaunchArm::Arm("treatment".to_owned())])
+                .merged(true)
+                .revisions(0)
+                .review_batches(0)
+                .findings(0)
+                .followups(0)
+                .runs(vec![priced_staged_run(
+                    "filed_work",
+                    "claude-sonnet-5-5",
+                    990_000,
+                    110_000,
+                    0,
+                    19_500_000,
+                )])
+                .build(),
+        );
+        families.push(
+            FamilyOutcomeRecord::builder()
+                .family_root("root")
+                .launch_arms(vec![RecordedLaunchArm::Arm("control".to_owned())])
+                .merged(true)
+                .revisions(0)
+                .review_batches(0)
+                .findings(0)
+                .followups(0)
+                .runs(vec![priced_staged_run(
+                    "filed_work",
+                    "claude-sonnet-5-5",
+                    896_000,
+                    104_000,
+                    0,
+                    18_300_000,
+                )])
+                .build(),
+        );
+    }
+    let outcomes = build_experiment_outcomes_with_options(
+        &families,
+        &ExperimentOutcomesOptions {
+            experiment: Some("terse_worker_output_instructions"),
+            primary_stage: Some("filed_work"),
+            ..Default::default()
+        },
+    );
+    boss_protocol::ExperimentOutcomesReport {
+        master_switch_on: true,
+        experiments: vec![],
+        outcomes,
+    }
+}
+
+/// Feeds the engine-built terse-worker fold into the CLI formatter and
+/// pins both the pre-change token-first equivalent and the cost-first
+/// after text. Families are identical per arm, so median equals mean
+/// (`$5.03` / `$4.66`, not invented distinct medians).
 #[test]
 fn cost_first_readout_leads_with_estimated_cost_before_tokens() {
-    let mut treatment = outcome_metrics(20, 16, Some(20_600_000.0));
-    treatment.output_tokens_per_merged_family = Some(110_000.0);
-    treatment.cache_read_tokens_per_merged_family = Some(19_500_000.0);
-    treatment.input_tokens_per_merged_family = Some(990_000.0);
-    treatment.cache_creation_tokens_per_merged_family = Some(0.0);
-    treatment.estimated_usd_per_merged_family = Some(5.03);
-    treatment.median_estimated_usd_per_merged_family = Some(4.90);
-    treatment.trimmed_mean_estimated_usd_per_merged_family = Some(4.95);
-    treatment.priced_runs = 40;
-    let mut control = outcome_metrics(18, 14, Some(19_300_000.0));
-    control.output_tokens_per_merged_family = Some(104_000.0);
-    control.cache_read_tokens_per_merged_family = Some(18_300_000.0);
-    control.input_tokens_per_merged_family = Some(896_000.0);
-    control.cache_creation_tokens_per_merged_family = Some(0.0);
-    control.estimated_usd_per_merged_family = Some(4.66);
-    control.median_estimated_usd_per_merged_family = Some(4.50);
-    control.trimmed_mean_estimated_usd_per_merged_family = Some(4.55);
-    control.priced_runs = 36;
-    let mut report = experiment_report(Some("terse_worker_output_instructions"), true);
-    report.outcomes.comparable = true;
-    report.outcomes.not_comparable_reason = None;
-    report.outcomes.arms = vec![
-        boss_protocol::ArmOutcomes {
-            arm: "treatment".to_owned(),
-            outcomes: treatment,
-            by_driver: vec![],
-        },
-        boss_protocol::ArmOutcomes {
-            arm: "control".to_owned(),
-            outcomes: control,
-            by_driver: vec![],
-        },
-    ];
-    report.outcomes.deltas = Some(
-        boss_protocol::ExperimentOutcomeDeltas::builder()
-            .estimated_usd_per_merged_family(0.37)
-            .median_estimated_usd_per_merged_family(0.40)
-            .trimmed_mean_estimated_usd_per_merged_family(0.40)
-            .tokens_per_merged_family(1_300_000.0)
-            .median_tokens_per_merged_family(1_000_000.0)
-            .trimmed_mean_tokens_per_merged_family(1_100_000.0)
-            .input_tokens_per_merged_family(94_000.0)
-            .output_tokens_per_merged_family(6_000.0)
-            .cache_creation_tokens_per_merged_family(0.0)
-            .cache_read_tokens_per_merged_family(1_200_000.0)
-            .build(),
-    );
-    let text = experiment_outcome_lines(&report, &resolve_display_tz(true)).join("\n");
-    let cost_line = text
-        .find("estimated cost/merged family $5.03")
-        .unwrap_or_else(|| panic!("treatment cost missing:\n{text}"));
-    let tokens_line = text
-        .find("tokens/merged family 20,600,000")
-        .unwrap_or_else(|| panic!("treatment tokens missing:\n{text}"));
-    assert!(cost_line < tokens_line, "cost must lead tokens:\n{text}");
-    assert!(text.contains("output 110,000"), "{text}");
-    assert!(text.contains("cache-read 19,500,000"), "{text}");
-    let delta_cost = text
-        .find("Delta (treatment - control): estimated cost/merged family +$0.37")
-        .unwrap_or_else(|| panic!("cost delta missing:\n{text}"));
-    let delta_tokens = text
-        .find("Delta tokens/merged family (treatment - control): +1,300,000")
-        .unwrap_or_else(|| panic!("token delta missing:\n{text}"));
-    assert!(delta_cost < delta_tokens, "cost delta must lead token delta:\n{text}");
+    let report = terse_worker_engine_report();
+    let after = experiment_outcome_lines(&report, &resolve_display_tz(true)).join("\n");
+    let before = token_first_readout_lines(&report).join("\n");
+
     assert!(
-        text.contains("[ESTIMATE, API list price as of 2026-11-27, not billing]"),
-        "{text}"
+        before.contains(
+            "treatment: 15 families, 15 merged (100.0%); tokens/merged family 20,600,000 (median 20,600,000, trimmed mean 20,600,000); input 990,000; output 110,000; cache-creation 0; cache-read 19,500,000"
+        ),
+        "before treatment:\n{before}"
+    );
+    assert!(
+        before.contains(
+            "control: 15 families, 15 merged (100.0%); tokens/merged family 19,300,000 (median 19,300,000, trimmed mean 19,300,000); input 896,000; output 104,000; cache-creation 0; cache-read 18,300,000"
+        ),
+        "before control:\n{before}"
+    );
+    assert!(
+        before.contains(
+            "Primary stage filed_work (treatment - control): tokens/merged family +1,300,000 (median +1,300,000)"
+        ),
+        "before primary:\n{before}"
+    );
+    assert!(
+        before.contains(
+            "Delta tokens/merged family (treatment - control): +1,300,000 (median +1,300,000, trimmed mean +1,300,000); input +94,000; output +6,000; cache-creation 0; cache-read +1,200,000"
+        ),
+        "before delta:\n{before}"
+    );
+    assert!(
+        !before.contains("estimated cost"),
+        "token-first before must not mention cost:\n{before}"
+    );
+
+    let cost_line = after
+        .find("estimated cost/merged family $5.03 (median $5.03, trimmed mean $5.03)")
+        .unwrap_or_else(|| panic!("treatment cost missing:\n{after}"));
+    let tokens_line = after
+        .find("tokens/merged family 20,600,000 (median 20,600,000, trimmed mean 20,600,000); input 990,000; output 110,000; cache-creation 0; cache-read 19,500,000")
+        .unwrap_or_else(|| panic!("treatment tokens missing:\n{after}"));
+    assert!(cost_line < tokens_line, "cost must lead tokens:\n{after}");
+    assert!(
+        after.contains("control:")
+            && after.contains("estimated cost/merged family $4.66 (median $4.66, trimmed mean $4.66)"),
+        "{after}"
+    );
+    let delta_cost = after
+        .find("Delta (treatment - control): estimated cost/merged family +$0.37 (median +$0.37, trimmed mean +$0.37)")
+        .unwrap_or_else(|| panic!("cost delta missing:\n{after}"));
+    let delta_tokens = after
+        .find("Delta tokens/merged family (treatment - control): +1,300,000 (median +1,300,000, trimmed mean +1,300,000); input +94,000; output +6,000; cache-creation 0; cache-read +1,200,000")
+        .unwrap_or_else(|| panic!("token delta missing:\n{after}"));
+    assert!(delta_cost < delta_tokens, "cost delta must lead token delta:\n{after}");
+    assert!(
+        after.contains(
+            "Primary stage filed_work (treatment - control): estimated cost/merged family +$0.37 (median +$0.37); tokens/merged family +1,300,000 (median +1,300,000)"
+        ),
+        "{after}"
+    );
+    assert!(
+        after.contains("[ESTIMATE, API list price as of 2026-11-27, not billing]"),
+        "{after}"
     );
 }
 

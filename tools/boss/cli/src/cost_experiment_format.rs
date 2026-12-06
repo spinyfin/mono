@@ -210,6 +210,42 @@ pub(super) fn experiment_outcome_lines(
     lines
 }
 
+/// Pre-change token-first equivalent of the experiment readout: arm lines
+/// lead with tokens, the primary-stage delta is tokens-only, and the family
+/// delta is the token-class line. Used to pin the before/after readout from
+/// the same engine-built outcomes.
+#[cfg(test)]
+pub(super) fn token_first_readout_lines(report: &boss_protocol::ExperimentOutcomesReport) -> Vec<String> {
+    let outcomes = &report.outcomes;
+    let mut lines = Vec::new();
+    for arm in &outcomes.arms {
+        lines.push(format!(
+            "  {}: {} families, {} merged ({}); {}",
+            arm.arm,
+            arm.outcomes.families,
+            arm.outcomes.merged_families,
+            format_optional_share(arm.outcomes.merge_rate),
+            family_token_line(&arm.outcomes),
+        ));
+    }
+    if let Some(deltas) = &outcomes.deltas {
+        if let Some(stage) = &outcomes.primary_stage {
+            match deltas.stage_tokens.iter().find(|entry| entry.stage == *stage) {
+                Some(entry) => lines.push(format!(
+                    "  Primary stage {stage} (treatment - control): tokens/merged family {} (median {})",
+                    format_optional_signed_tokens(entry.mean_tokens_per_merged_family),
+                    format_optional_signed_tokens(entry.median_tokens_per_merged_family),
+                )),
+                None => lines.push(format!(
+                    "  Primary stage {stage} (treatment - control): no run in this stage up to the merge in either arm (see `boss cost rows` for stages that run after it)"
+                )),
+            }
+        }
+        lines.push(format!("  {}", experiment_token_delta_line(deltas)));
+    }
+    lines
+}
+
 fn format_tokens_per_merged(value: Option<f64>, unmeasured: u64) -> String {
     let tokens = value
         .map(|tokens| format_tokens(tokens.round() as i64))

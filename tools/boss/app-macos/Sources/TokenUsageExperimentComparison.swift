@@ -1181,11 +1181,34 @@ enum ExperimentComparisonBuilder {
             orderedStages.removeAll { $0 == primaryStage }
             orderedStages.insert(primaryStage, at: 0)
         }
-        let stageRows = orderedStages.map { stage in
+        let stageRows = orderedStages.flatMap { stage -> [ExperimentComparisonRow] in
             let t = treatment?.stageTokens.first { $0.stage == stage }
             let c = control?.stageTokens.first { $0.stage == stage }
             let d = deltas?.stageTokens.first { $0.stage == stage }
-            return ExperimentComparisonRow(
+            let stageCost = ExperimentComparisonRow(
+                id: "outcome-stage-\(stage)-usd",
+                metric: "\(stage) estimated cost per finished family",
+                detail: stage == primaryStage
+                    ? "Primary stage; API-equivalent list-price estimate over fully priced merged families"
+                    : "API-equivalent list-price estimate over fully priced merged families",
+                treatment: TokenUsageFormatter.estimatedUsdPerFamily(
+                    t?.meanEstimatedUsdPerMergedFamily
+                        ?? (treatment?.estimatedUsdPerMergedFamily != nil ? 0 : nil),
+                    unpricedRuns: treatment?.unpricedRuns ?? 0,
+                    unpricedMerged: treatment?.mergedFamiliesCostUnpriced ?? 0,
+                    unknownReason: reasons.noMerged
+                ),
+                control: TokenUsageFormatter.estimatedUsdPerFamily(
+                    c?.meanEstimatedUsdPerMergedFamily
+                        ?? (control?.estimatedUsdPerMergedFamily != nil ? 0 : nil),
+                    unpricedRuns: control?.unpricedRuns ?? 0,
+                    unpricedMerged: control?.mergedFamiliesCostUnpriced ?? 0,
+                    unknownReason: reasons.noMerged
+                ),
+                delta: hasDeltas ? TokenUsageFormatter.signedUsdDelta(d?.meanEstimatedUsdPerMergedFamily) : nil,
+                betterWhen: .lower
+            )
+            let stageTokens = ExperimentComparisonRow(
                 id: "outcome-stage-\(stage)",
                 metric: "\(stage) tokens per finished family",
                 detail: stage == primaryStage
@@ -1204,6 +1227,7 @@ enum ExperimentComparisonBuilder {
                 delta: hasDeltas ? TokenUsageFormatter.signedTokenDelta(d?.meanTokensPerMergedFamily) : nil,
                 betterWhen: .lower
             )
+            return [stageCost, stageTokens]
         }
         let costMetrics: [FamilyOutcomeMetric] = [
             .estimatedUsdPerFinishedFamily,
