@@ -89,7 +89,7 @@ pub(crate) fn restart_after_answer_from(
         query_execution(tx, &question.execution_id)?.is_some_and(|asking| asking.kind == ExecutionKind::Progression);
     if asked_by_progression {
         let has_pr = crate::dispatch_admission::primary_pr_awaits_review(tx, &task.id)?;
-        if has_pr || !resume_by_disposition || suppress_start {
+        if has_pr || !resume_by_disposition {
             let restore = |property: &str| -> Result<Option<String>> {
                 Ok(tx
                     .query_row(
