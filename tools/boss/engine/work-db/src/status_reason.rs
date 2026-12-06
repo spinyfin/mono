@@ -1134,16 +1134,23 @@ mod tests {
 
         let tree = db.get_work_tree(&product.id).unwrap();
         let full_rt = tree.task_runtimes.iter().find(|r| r.work_item_id == full.id).unwrap();
-        assert_eq!(full_rt.dispatch_wait_reason.as_deref(), Some("review_reservation"));
-        assert_eq!(
-            full_rt.dispatch_wait_label.as_deref(),
-            Some("waiting for a review reservation (last admission attempt: review pool full)")
+        // A leftover capacity marker with no admission candidate is not a
+        // reservation. This root is waiting on merge, not a queued review.
+        assert_eq!(full_rt.dispatch_wait_reason.as_deref(), Some("awaiting_merge"));
+        assert!(
+            full_rt
+                .dispatch_wait_label
+                .as_deref()
+                .is_none_or(|label| !label.contains("review pool full")),
+            "{}",
+            full_rt.dispatch_wait_label.clone().unwrap_or_default()
         );
         let full_card = tree.chores.iter().find(|c| c.id == full.id).unwrap();
-        let full_nav = full_card.navigator.as_ref().and_then(|n| n.root.as_ref()).unwrap();
-        assert_eq!(
-            full_nav.reason_label,
-            "Waiting for a review reservation (last admission attempt: review pool full)"
+        let full_nav = full_card.navigator.as_ref().and_then(|n| n.root.as_ref());
+        assert!(
+            full_nav.is_none_or(|nav| !nav.reason_label.contains("review reservation")),
+            "{}",
+            full_nav.map(|nav| nav.reason_label.as_str()).unwrap_or_default()
         );
 
         let eligible_rt = tree
