@@ -132,6 +132,66 @@ mod tests {
             !script.contains("# COMMAND_TOKENIZER_FRAGMENT"),
             "placeholder must not remain in the materialised script"
         );
+        assert!(
+            script.contains("def shell_nested_bodies("),
+            "nested-shell body extractor must be spliced in"
+        );
+        assert!(
+            !script.contains("# NESTED_SHELL_BODIES_FRAGMENT"),
+            "nested-shell placeholder must not remain in the materialised script"
+        );
+    }
+
+    #[test]
+    fn ci_watch_script_blocks_a_watch_hidden_in_flock_script_or_su() {
+        // `flock`/`script`/`su -c` consume the whole group as a wrapper prefix.
+        // The gate must still inspect the nested body, not fail open.
+        let script = ci_watch_guard_script();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CI_WATCH_GUARD_SCRIPT_NAME);
+        std::fs::write(&path, script).unwrap();
+        for command in [
+            "flock -c 'gh run watch' lk",
+            "flock lk -c 'gh pr checks --watch'",
+            "script -q --command='gh pr checks --watch' out",
+            "su -c 'gh run watch'",
+            "find . -exec gh run watch \\;",
+            "dash -c 'gh run watch'",
+            "bash -c'gh pr checks --watch'",
+            "bash --command 'gh run watch'",
+        ] {
+            let stdin = serde_json::json!({
+                "tool_name": "Bash",
+                "tool_input": {"command": command},
+            })
+            .to_string();
+            let out = std::process::Command::new("python3")
+                .arg(&path)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .and_then(|mut child| {
+                    use std::io::Write as _;
+                    child.stdin.as_mut().unwrap().write_all(stdin.as_bytes()).unwrap();
+                    drop(child.stdin.take());
+                    child.wait_with_output()
+                })
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{command} exited {:?}\nstderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let parsed: serde_json::Value =
+                serde_json::from_str(std::str::from_utf8(&out.stdout).unwrap().trim()).unwrap();
+            assert_eq!(
+                parsed["decision"].as_str().unwrap_or("missing"),
+                "block",
+                "{command}: {parsed}"
+            );
+        }
     }
 
     #[test]

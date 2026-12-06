@@ -830,7 +830,7 @@ def _command_option_body(tokens, index):
         return (tokens[index + 1] if index + 1 < len(tokens) else None), 2
     if token.startswith("--command="):
         return token.split("=", 1)[1], 1
-    if not token.startswith("--") and "c" in token[1:]:
+    if token.startswith("-") and not token.startswith("--") and "c" in token[1:]:
         attached = token[token.index("c") + 1:]
         if attached:
             return attached, 1
@@ -891,9 +891,25 @@ def _shell_nested_bodies_base(group):
     if base in UNINSPECTABLE_CONTROL_WORDS:
         return [], "unsupported shell control or dynamic execution"
     if base in SHELL_PROGRAMS:
-        for index, arg in enumerate(rest[1:], 1):
-            if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", arg) and index + 1 < len(rest):
-                return [rest[index + 1]], None
+        index = 1
+        while index < len(rest):
+            token = rest[index]
+            if token == "--" or not token.startswith("-") or token == "-":
+                break
+            # Shell option clusters retain the next-argument command body.
+            # Only a suffix containing non-option characters is an attached body.
+            if not token.startswith("--") and "c" in token[1:]:
+                suffix = token[token.index("c") + 1:]
+                if all(flag in "abefhiklmnoptuvxBCEHPTs" for flag in suffix):
+                    body = rest[index + 1] if index + 1 < len(rest) else None
+                else:
+                    body, _ = _command_option_body(rest, index)
+            else:
+                body, _ = _command_option_body(rest, index)
+            if body is not None:
+                return [body], None
+            # These options consume a value rather than a script operand.
+            index += 2 if token in ("--rcfile", "--init-file", "-o", "-O") else 1
         return [], "shell stdin or script execution cannot be inspected"
     if base == "find":
         bodies = []
@@ -2197,6 +2213,18 @@ assert not group_is_scratch_safe(['script', '-q', '-c', 'sh m.sh', 'out'])
 assert not group_is_scratch_safe(['su', '-c', 'sh m.sh'])
 assert shell_nested_bodies(['flock', '-c', 'sh m.sh', 'lk'])[0] == ['sh m.sh']
 assert shell_nested_bodies(['script', '-q', '--command=sh m.sh', 'out'])[0] == ['sh m.sh']
+assert shell_nested_bodies(['bash', '-c', 'gh run watch'])[0] == ['gh run watch']
+assert shell_nested_bodies(['dash', '-c', 'gh run watch'])[0] == ['gh run watch']
+assert shell_nested_bodies(['ksh', '-c', 'echo hi'])[0] == ['echo hi']
+assert shell_nested_bodies(['bash', '-cgh pr checks --watch'])[0] == ['gh pr checks --watch']
+assert shell_nested_bodies(['bash', '--command', 'gh run watch'])[0] == ['gh run watch']
+for argv in (['bash', 'scripts/check.sh'], ['bash', '-x', 'src/run.sh'],
+             ['bash', './sync', 'echo'], ['bash', '--', '-c', 'echo hi']):
+    assert shell_nested_bodies(argv) == ([], 'shell stdin or script execution cannot be inspected'), argv
+for flag in ('-ce', '-cl', '-ec'):
+    assert shell_nested_bodies(['bash', flag, 'gh run watch']) == (['gh run watch'], None)
+assert shell_nested_bodies(['bash', '--rcfile', '/etc/bashrc', '-c', 'echo hi']) == (['echo hi'], None)
+
 assert group_is_scratch_safe(['sed', '-n', '-e', 'p', '/etc/hosts'])
 assert not group_is_scratch_safe(['sed', '-n', 'p', '-e', '1e m.sh', '/etc/hosts'])
 assert not group_is_scratch_safe(['sed', '-n', '--e=1e sh m.sh', 'f'])

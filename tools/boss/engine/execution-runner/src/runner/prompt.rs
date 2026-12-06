@@ -17,7 +17,7 @@ use super::work_item::{project_details, work_item_details, work_item_name, work_
 #[path = "prompt/block_boundary.rs"]
 mod block_boundary;
 #[path = "prompt/ci_as_build.rs"]
-mod ci_as_build;
+pub(crate) mod ci_as_build;
 #[path = "prompt/ci_as_checkleft.rs"]
 pub(crate) mod ci_as_checkleft;
 #[path = "prompt/ci_fix_detailed.rs"]

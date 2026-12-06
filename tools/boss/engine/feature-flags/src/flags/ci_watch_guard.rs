@@ -18,10 +18,11 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     description: "Experiment `ci_watch_guard` (token-consumption investigation R4 step 2; no lane). Treated \
                  Claude Standard workers have `gh pr checks --watch` and `gh run watch` refused, with a pointer to the \
                  rule that the engine watches CI. The CI-remediation brief kind is exempt, because that brief \
-                 instructs `gh pr checks --watch`. Control launches are unchanged. Which PR families are treated is \
-                 decided by `ci_watch_guard_ab_split`. Has no effect while `token_experiments` is off. DEFAULT OFF: \
-                 ships inert. Kill switch: set false and the next launch carries no guard; a worker already running \
-                 keeps the one it started with.",
+                 instructs `gh pr checks --watch`. Treated `ci_as_build` and `ci_as_checkleft` runs are exempt for the \
+                 same reason, keyed on their recorded application decision. Control launches are unchanged. Which PR \
+                 families are treated is decided by `ci_watch_guard_ab_split`. Has no effect while `token_experiments` \
+                 is off. DEFAULT OFF: ships inert. Kill switch: set false and the next launch carries no guard; a \
+                 worker already running keeps the one it started with.",
     category: EXPERIMENT_FLAG_CATEGORY,
     default_enabled: false,
     capability_id: None,

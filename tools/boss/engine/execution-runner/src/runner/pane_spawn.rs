@@ -514,630 +514,103 @@ fn runs_ci_remediation_brief(execution_kind: &ExecutionKind, created_via: Option
             && created_via.is_some_and(|via| via.starts_with("ci-fix:")))
 }
 
+fn ci_watch_guard_exempt(ci_remediation_brief: bool, applications: &crate::work::TreatmentApplications) -> bool {
+    ci_remediation_brief
+        || super::prompt::ci_as_build::applied(applications)
+        || super::prompt::ci_as_checkleft::applied(applications)
+}
+
+/// Resolve tool guards using the decisions recorded during prompt composition.
+pub fn resolve_tool_guard_experiments(
+    options: crate::driver::LaunchOptions,
+    driver: &str,
+    arms: &crate::feature_flags::ExperimentArmSet,
+    is_standard_worker: bool,
+    ci_remediation_brief: bool,
+    applications: &crate::work::TreatmentApplications,
+) -> crate::driver::LaunchOptions {
+    with_tool_guard_experiments(
+        options,
+        driver,
+        arms,
+        is_standard_worker,
+        ci_watch_guard_exempt(ci_remediation_brief, applications),
+    )
+}
+
 /// The tool-guard experiments, layered onto `options`. Only a treated Claude
 /// Standard worker is armed: reviewers, triage and the other worker kinds are
-/// never treated, and a CI-remediation brief is exempt from the CI-watch guard
-/// (see [`runs_ci_remediation_brief`]). Other drivers have no PreToolUse
-/// settings file to arm and stay on today's launch.
+/// never treated. A CI-remediation brief, and a run whose prompt composition
+/// applied `ci_as_build` or `ci_as_checkleft`, is exempt from the CI-watch
+/// guard because those briefs instruct `gh pr checks --watch` (see
+/// [`runs_ci_remediation_brief`], [`super::prompt::ci_as_build::applied`],
+/// [`super::prompt::ci_as_checkleft::applied`]). Other drivers have no
+/// PreToolUse settings file to arm and stay on today's launch.
 fn with_tool_guard_experiments(
     mut options: crate::driver::LaunchOptions,
     driver: &str,
     arms: &crate::feature_flags::ExperimentArmSet,
     is_standard_worker: bool,
-    ci_remediation_brief: bool,
+    skip_ci_watch_guard: bool,
 ) -> crate::driver::LaunchOptions {
     let armed = driver == "claude" && is_standard_worker;
     options.ranged_reads = armed && arms.is_treated(crate::feature_flags::RANGED_READS_EXPERIMENT);
     options.ci_watch_guard =
-        armed && !ci_remediation_brief && arms.is_treated(crate::feature_flags::CI_WATCH_GUARD_EXPERIMENT);
+        armed && !skip_ci_watch_guard && arms.is_treated(crate::feature_flags::CI_WATCH_GUARD_EXPERIMENT);
     options
 }
 
-#[cfg(test)]
-mod launch_options_tests {
-    use super::{
-        runs_ci_remediation_brief, with_tool_guard_experiments, worker_launch_options, worker_launch_options_in,
-    };
-    use crate::driver::LaunchOptions;
-    use crate::feature_flags::{
-        BLOCKING_WAITS_EXPERIMENT, CI_WATCH_GUARD_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, ExperimentArm,
-        ExperimentArmSet, RANGED_READS_EXPERIMENT, TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
-    };
-    use boss_protocol::ExecutionKind;
-
-    fn arms_for(key: &str, arm: ExperimentArm) -> ExperimentArmSet {
-        let mut set = ExperimentArmSet::new();
-        set.insert(key, arm);
-        set
-    }
-
-    #[test]
-    fn launch_options_do_not_read_the_retired_autocompact_flag() {
-        let empty = worker_launch_options("claude", true, &ExperimentArmSet::new());
-        assert!(!empty.lean_environment);
-        let with_stale_key = worker_launch_options("claude", true, &{
-            let mut set = ExperimentArmSet::new();
-            set.insert("worker_autocompact", ExperimentArm::Control);
-            set
-        });
-        assert!(!with_stale_key.lean_environment);
-    }
-
-    #[test]
-    fn only_a_treated_claude_worker_gets_the_lean_environment() {
-        let treated = worker_launch_options(
-            "claude",
-            true,
-            &arms_for(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, ExperimentArm::Treatment),
-        );
-        assert!(treated.lean_environment);
-        for driver in ["grok", "codex", "agy"] {
-            assert!(
-                !worker_launch_options(
-                    driver,
-                    true,
-                    &arms_for(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, ExperimentArm::Treatment)
-                )
-                .lean_environment,
-                "{driver}"
-            );
-        }
-        for arm in [ExperimentArm::Control, ExperimentArm::Stopped] {
-            assert!(
-                !worker_launch_options("claude", true, &arms_for(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, arm))
-                    .lean_environment,
-                "{arm:?}"
-            );
-        }
-        assert!(!worker_launch_options("claude", true, &ExperimentArmSet::new()).lean_environment);
-    }
-
-    #[test]
-    fn only_a_treated_codex_standard_worker_gets_the_background_terminal_timeout() {
-        let treated_arms = arms_for(BLOCKING_WAITS_EXPERIMENT, ExperimentArm::Treatment);
-        assert_eq!(
-            worker_launch_options("codex", true, &treated_arms).codex_background_terminal_timeout_ms,
-            Some(crate::driver::CODEX_BLOCKING_WAITS_BACKGROUND_TERMINAL_TIMEOUT_MS)
-        );
-        // Not a Standard worker, or not Codex: today's launch line.
-        assert_eq!(
-            worker_launch_options("codex", false, &treated_arms).codex_background_terminal_timeout_ms,
-            None
-        );
-        for driver in ["claude", "grok", "agy"] {
-            assert_eq!(
-                worker_launch_options(driver, true, &treated_arms),
-                if driver == "claude" {
-                    worker_launch_options("claude", true, &ExperimentArmSet::new())
-                } else {
-                    Default::default()
-                },
-                "{driver}"
-            );
-        }
-        for arm in [ExperimentArm::Control, ExperimentArm::Stopped] {
-            assert_eq!(
-                worker_launch_options("codex", true, &arms_for(BLOCKING_WAITS_EXPERIMENT, arm)),
-                Default::default(),
-                "{arm:?}"
-            );
-        }
-        assert_eq!(
-            worker_launch_options("codex", true, &ExperimentArmSet::new()),
-            Default::default()
-        );
-    }
-
-    #[test]
-    fn only_a_treated_standard_worker_with_an_instruction_channel_gets_the_directive() {
-        let treated_arms = arms_for(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, ExperimentArm::Treatment);
-        for driver in ["claude", "codex", "grok"] {
-            let options = worker_launch_options(driver, true, &treated_arms);
-            assert_eq!(
-                options.worker_output_directive,
-                Some(crate::runner::prompt::TERSE_WORKER_OUTPUT_DIRECTIVE),
-                "{driver}"
-            );
-            // Not a Standard worker: no directive anywhere.
-            assert_eq!(
-                worker_launch_options(driver, false, &treated_arms).worker_output_directive,
-                None,
-                "{driver} non-standard"
-            );
-            for arm in [ExperimentArm::Control, ExperimentArm::Stopped] {
-                assert_eq!(
-                    worker_launch_options(
-                        driver,
-                        true,
-                        &arms_for(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, arm)
-                    ),
-                    worker_launch_options(driver, true, &ExperimentArmSet::new()),
-                    "{driver} {arm:?}"
-                );
-            }
-            assert_eq!(
-                worker_launch_options(driver, true, &ExperimentArmSet::new()).worker_output_directive,
-                None,
-                "{driver} unrecorded"
-            );
-        }
-        // Agy has no instruction channel, so its launch line never carries it.
-        assert_eq!(worker_launch_options("agy", true, &treated_arms), Default::default());
-        // Every registered driver whose harness is Antigravity (including a
-        // synthetic second slug sharing that harness) has no instruction channel.
-        let registry = crate::driver::DriverRegistry::default().with_driver(
-            "agy-harness-alias",
-            std::sync::Arc::new(crate::driver::test_support::AgyHarnessAliasDriver::new(
-                "agy-harness-alias",
-            )),
-        );
-        for slug in registry.slugs_for_harness(crate::driver::HARNESS_AGY) {
-            assert_eq!(
-                worker_launch_options_in(&registry, slug, true, &treated_arms),
-                Default::default(),
-                "{slug}"
-            );
-        }
-        let mut descriptor = crate::driver::test_support::stub_descriptor();
-        descriptor.name = "claude-alias";
-        descriptor.harness = crate::driver::HARNESS_CLAUDE;
-        let registry = registry.with_driver(
-            "claude-alias",
-            std::sync::Arc::new(crate::driver::test_support::StubDriver::new(
-                descriptor,
-                crate::driver::CapabilitySet::new([]),
-            )),
-        );
-        assert_eq!(
-            worker_launch_options_in(&registry, "claude-alias", true, &treated_arms).worker_output_directive,
-            Some(crate::runner::prompt::TERSE_WORKER_OUTPUT_DIRECTIVE)
-        );
-        // The retired prompt-placement key no longer treats anything.
-        assert_eq!(
-            worker_launch_options(
-                "claude",
-                true,
-                &arms_for(
-                    crate::feature_flags::TERSE_WORKER_OUTPUT_EXPERIMENT,
-                    ExperimentArm::Treatment
-                )
-            ),
-            Default::default()
-        );
-    }
-
-    /// The directive text as each driver's launch line carries it, per driver
-    /// through its real argument builder: Claude `--append-system-prompt`,
-    /// Codex `-c developer_instructions=`, Grok `--rules`. Control, stopped and
-    /// unrecorded launches carry it nowhere, and an existing instruction
-    /// argument is appended to rather than replaced.
-    #[test]
-    fn launch_lines_carry_the_directive_in_the_instruction_channel_only_when_treated() {
-        use crate::driver::{AgentDriver, SpawnRequest};
-
-        let directive = crate::runner::prompt::TERSE_WORKER_OUTPUT_DIRECTIVE;
-        let request = |model| SpawnRequest {
-            model,
-            effort: Some("high"),
-            settings_path: None,
-            non_opus_auto_mode: false,
-            permission_mode_override: None,
-            run_id: Some("run-launch-line"),
-        };
-        let line = |driver: &str, arms: &ExperimentArmSet| -> String {
-            let options = worker_launch_options(driver, true, arms);
-            match driver {
-                "claude" => {
-                    crate::driver::claude::ClaudeDriver
-                        .spawn_invocation_with_options(request("sonnet"), &options)
-                        .command
-                }
-                "codex" => {
-                    crate::driver::codex::CodexDriver::default()
-                        .spawn_invocation_with_options(request("gpt-5.6-terra"), &options)
-                        .command
-                }
-                "grok" => crate::driver::grok::build_grok_pane_command_with_options(
-                    &request("grok-4"),
-                    std::path::Path::new("/tmp/ws"),
-                    "session-1",
-                    &options,
-                ),
-                other => panic!("no launch-line builder for {other}"),
-            }
-        };
-        let treated_arms = arms_for(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, ExperimentArm::Treatment);
-        for (driver, flag) in [
-            ("claude", " --append-system-prompt "),
-            ("codex", " -c 'developer_instructions="),
-            ("grok", " --rules "),
-        ] {
-            let control = line(driver, &ExperimentArmSet::new());
-            assert!(!control.contains("Do not narrate"), "{driver} control: {control}");
-            assert!(!control.contains(flag.trim()), "{driver} control: {control}");
-            for arm in [ExperimentArm::Control, ExperimentArm::Stopped] {
-                assert_eq!(
-                    line(driver, &arms_for(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, arm)),
-                    control,
-                    "{driver} {arm:?}"
-                );
-            }
-            let treated = line(driver, &treated_arms);
-            assert!(treated.contains(flag), "{driver}: {treated}");
-            assert!(
-                treated.contains("Do not narrate between tool calls"),
-                "{driver}: {treated}"
-            );
-            // Everything the control launch line carried is still there.
-            assert!(
-                treated.starts_with(control.trim_end_matches('\n')),
-                "{driver} must append to, not replace, its launch line: {treated}"
-            );
-            if driver != "codex" {
-                // Claude and Grok take the text verbatim as one quoted argument.
-                assert!(treated.contains(&format!("'{directive}'")), "{driver}: {treated}");
-            }
-        }
-    }
-
-    #[test]
-    fn resolve_run_launch_wiring_drops_guard_and_sets_env_only_when_applied() {
-        use super::{render_env_directive, resolve_run_launch_wiring};
-        use crate::driver::{
-            CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV, CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_VALUE, EnvDirective,
-        };
-        use crate::work::{TreatmentApplication, TreatmentApplications};
-        use crate::worker_setup::WorkerKind;
-        use std::path::PathBuf;
-
-        let key = crate::feature_flags::flags::ci_as_checkleft::KEY;
-        let guard = Some(PathBuf::from("/tmp/settings/checkleft-guard.sh"));
-        let treated_arms = arms_for(key, ExperimentArm::Treatment).encode();
-        let control_arms = arms_for(key, ExperimentArm::Control).encode();
-        let stopped_arms = arms_for(key, ExperimentArm::Stopped).encode();
-
-        let applied: TreatmentApplications = [(
-            key.to_owned(),
-            TreatmentApplication::applied(Some("prompt_and_launch_option")),
-        )]
-        .into_iter()
-        .collect();
-        let control_apps: TreatmentApplications = [(key.to_owned(), TreatmentApplication::not_applied("control"))]
-            .into_iter()
-            .collect();
-        let ineligible_apps: TreatmentApplications = [(
-            key.to_owned(),
-            TreatmentApplication::not_applied("worker_kind_or_repository"),
-        )]
-        .into_iter()
-        .collect();
-
-        // Treated runs across every driver (including non-Claude Codex/Grok/Agy)
-        // drop the PreToolUse checkleft guard and export the exact opt-out token.
-        for driver in ["claude", "codex", "grok", "agy"] {
-            let wiring = resolve_run_launch_wiring(
-                driver,
-                &WorkerKind::Standard,
-                Some(&treated_arms),
-                &applied,
-                guard.clone(),
-            );
-            assert!(
-                wiring.launch_options.skip_prepush_checkleft_gate,
-                "{driver}: treated run must set skip_prepush_checkleft_gate",
-            );
-            assert_eq!(
-                wiring.checkleft_guard_script, None,
-                "{driver}: treated run must drop checkleft_guard_script",
-            );
-            assert_eq!(
-                wiring.checkleft_gate_env,
-                EnvDirective::Set(
-                    CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV.to_owned(),
-                    CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_VALUE.to_owned(),
-                ),
-                "{driver}: treated run must export exact skip token",
-            );
-        }
-
-        // Control, stopped, ineligible, unrecorded, and undecodable-arm runs
-        // keep the PreToolUse guard and explicitly unset the skip env var.
-        let empty_apps = TreatmentApplications::default();
-        let non_treated_cases: Vec<(&str, Option<&str>, &TreatmentApplications)> = vec![
-            ("control", Some(&control_arms), &control_apps),
-            ("stopped", Some(&stopped_arms), &control_apps),
-            ("ineligible", Some(&treated_arms), &ineligible_apps),
-            ("unrecorded", None, &empty_apps),
-            // Corrupt experiment_arms fails closed even if applications says Applied.
-            ("undecodable", Some("{not-valid-json"), &applied),
-        ];
-
-        for (label, encoded_arms, apps) in &non_treated_cases {
-            for driver in ["claude", "codex", "grok", "agy"] {
-                let wiring =
-                    resolve_run_launch_wiring(driver, &WorkerKind::Standard, *encoded_arms, apps, guard.clone());
-                assert!(
-                    !wiring.launch_options.skip_prepush_checkleft_gate,
-                    "{label}/{driver}: must fail closed",
-                );
-                assert_eq!(
-                    wiring.checkleft_guard_script, guard,
-                    "{label}/{driver}: must keep checkleft_guard_script",
-                );
-                assert_eq!(
-                    wiring.checkleft_gate_env,
-                    EnvDirective::Unset(CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV.to_owned()),
-                    "{label}/{driver}: must explicitly unset skip env var",
-                );
-            }
-        }
-
-        // Seed an inherited CUBE_SKIP_PREPUSH_CHECKLEFT_GATE=ci_as_checkleft
-        // token (simulating a tmux server or shell profile leak) and verify the
-        // rendered shell directive clears it for control, ineligible, and
-        // undecodable launches while preserving it for treated launches.
-        #[cfg(unix)]
-        {
-            use std::process::Command;
-
-            for (label, encoded_arms, apps) in [
-                ("control", Some(control_arms.as_str()), &control_apps),
-                ("ineligible", Some(treated_arms.as_str()), &ineligible_apps),
-                ("undecodable", Some("{not-valid-json"), &applied),
-            ] {
-                let wiring =
-                    resolve_run_launch_wiring("codex", &WorkerKind::Standard, encoded_arms, apps, guard.clone());
-                let script = format!(
-                    "{}printf '%s' \"${{{}:-}}\"",
-                    render_env_directive(&wiring.checkleft_gate_env),
-                    CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV,
-                );
-                let out = Command::new("/bin/sh")
-                    .arg("-c")
-                    .arg(&script)
-                    .env(
-                        CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV,
-                        CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_VALUE,
-                    )
-                    .output()
-                    .unwrap();
-                assert!(out.status.success(), "{label}: sh failed");
-                assert_eq!(
-                    String::from_utf8_lossy(&out.stdout),
-                    "",
-                    "{label}: inherited token must be cleared by rendered unset directive",
-                );
-            }
-
-            let treated_wiring = resolve_run_launch_wiring(
-                "codex",
-                &WorkerKind::Standard,
-                Some(&treated_arms),
-                &applied,
-                guard.clone(),
-            );
-            let script = format!(
-                "{}printf '%s' \"${{{}:-}}\"",
-                render_env_directive(&treated_wiring.checkleft_gate_env),
-                CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV,
-            );
-            let out = Command::new("/bin/sh")
-                .arg("-c")
-                .arg(&script)
-                .env_remove(CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "treated: sh failed");
-            assert_eq!(
-                String::from_utf8_lossy(&out.stdout),
-                CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_VALUE,
-            );
-        }
-    }
-
-    #[test]
-    fn ci_as_checkleft_wiring_reads_composition_decision_without_reprobing() {
-        use super::resolve_run_launch_wiring;
-        use crate::pr_template::PrTemplateSet;
-        use crate::runner::prompt::{ExecutionPromptParams, compose_execution_prompt_with_evidence};
-        use crate::runner::worker_spawn::application;
-        use crate::work::WorkItem;
-        use crate::worker_setup::worker_kind_for_execution;
-        use boss_protocol::{ExecutionKind, ExecutionStatus, Task, TaskKind, TaskStatus, WorkExecution};
-        use std::path::PathBuf;
-
-        let key = crate::feature_flags::flags::ci_as_checkleft::KEY;
-        let treated_set = arms_for(key, ExperimentArm::Treatment);
-        let treated_encoded = treated_set.encode();
-        let guard = Some(PathBuf::from("/tmp/settings/checkleft-guard.sh"));
-        let templates = PrTemplateSet::default();
-
-        let eligible_yaml = tempfile::tempdir().unwrap();
-        std::fs::create_dir(eligible_yaml.path().join(".buildkite")).unwrap();
-        std::fs::write(eligible_yaml.path().join("CHECKS.yaml"), "checks: []\n").unwrap();
-
-        let no_checks = tempfile::tempdir().unwrap();
-        std::fs::create_dir(no_checks.path().join(".buildkite")).unwrap();
-
-        let task = Task::builder()
-            .id("task_checkleft_wiring")
-            .product_id("prod_1")
-            .name("test")
-            .description("test")
-            .kind(TaskKind::Task)
-            .status(TaskStatus::Active)
-            .created_at("2026-01-01T00:00:00Z")
-            .updated_at("2026-01-01T00:00:00Z")
-            .build();
-        let work_item = WorkItem::Task(task);
-        let make_exec = |kind: ExecutionKind| {
-            WorkExecution::builder()
-                .id("exec_checkleft_wiring")
-                .work_item_id("task_checkleft_wiring")
-                .repo_remote_url("https://github.com/org/repo")
-                .kind(kind)
-                .status(ExecutionStatus::Running)
-                .created_at("2026-01-01T00:00:00Z")
-                .build()
-        };
-
-        // Eligible Standard run: composition records Applied; even if the
-        // workspace markers are removed afterward, spawn wiring honours the
-        // recorded decision so prompt and enforcement stay consistent.
-        let exec = make_exec(ExecutionKind::TaskImplementation);
-        let mut apps = application::initial(&treated_set);
-        let _prompt = compose_execution_prompt_with_evidence(
-            ExecutionPromptParams::builder()
-                .review_signal_checks(|_| &[])
-                .execution(&exec)
-                .work_item(&work_item)
-                .workspace_path(eligible_yaml.path())
-                .pr_template_set(&templates)
-                .ci_as_checkleft(true)
-                .build(),
-            &mut apps,
-        );
-        std::fs::remove_file(eligible_yaml.path().join("CHECKS.yaml")).unwrap();
-        let wiring = resolve_run_launch_wiring(
-            "codex",
-            &worker_kind_for_execution(&exec.kind),
-            Some(&treated_encoded),
-            &apps,
-            guard.clone(),
-        );
-        assert!(wiring.launch_options.skip_prepush_checkleft_gate);
-        assert_eq!(wiring.checkleft_guard_script, None);
-
-        // Ineligible workspace: composition records NotApplied; wiring fails closed.
-        let mut ineligible_apps = application::initial(&treated_set);
-        let _prompt = compose_execution_prompt_with_evidence(
-            ExecutionPromptParams::builder()
-                .review_signal_checks(|_| &[])
-                .execution(&exec)
-                .work_item(&work_item)
-                .workspace_path(no_checks.path())
-                .pr_template_set(&templates)
-                .ci_as_checkleft(true)
-                .build(),
-            &mut ineligible_apps,
-        );
-        let wiring = resolve_run_launch_wiring(
-            "codex",
-            &worker_kind_for_execution(&exec.kind),
-            Some(&treated_encoded),
-            &ineligible_apps,
-            guard.clone(),
-        );
-        assert!(!wiring.launch_options.skip_prepush_checkleft_gate);
-        assert_eq!(wiring.checkleft_guard_script, guard);
-
-        // Legacy CiRemediation: composition records NotApplied; wiring fails closed.
-        let ci_rem = make_exec(ExecutionKind::CiRemediation);
-        let mut ci_rem_apps = application::initial(&treated_set);
-        let _prompt = compose_execution_prompt_with_evidence(
-            ExecutionPromptParams::builder()
-                .review_signal_checks(|_| &[])
-                .execution(&ci_rem)
-                .work_item(&work_item)
-                .workspace_path(eligible_yaml.path())
-                .pr_template_set(&templates)
-                .ci_as_checkleft(true)
-                .build(),
-            &mut ci_rem_apps,
-        );
-        let wiring = resolve_run_launch_wiring(
-            "codex",
-            &worker_kind_for_execution(&ci_rem.kind),
-            Some(&treated_encoded),
-            &ci_rem_apps,
-            guard.clone(),
-        );
-        assert!(!wiring.launch_options.skip_prepush_checkleft_gate);
-        assert_eq!(wiring.checkleft_guard_script, guard);
-    }
-
-    #[test]
-    fn tool_guard_experiments_arm_only_a_treated_claude_standard_worker() {
-        let treated_both = || {
-            let mut set = ExperimentArmSet::new();
-            set.insert(RANGED_READS_EXPERIMENT, ExperimentArm::Treatment);
-            set.insert(CI_WATCH_GUARD_EXPERIMENT, ExperimentArm::Treatment);
-            set
-        };
-        let armed = with_tool_guard_experiments(LaunchOptions::default(), "claude", &treated_both(), true, false);
-        assert!(armed.ranged_reads && armed.ci_watch_guard);
-
-        // Not a Standard worker (reviewer, triage, ...): never treated.
-        let reviewer = with_tool_guard_experiments(LaunchOptions::default(), "claude", &treated_both(), false, false);
-        assert!(!reviewer.ranged_reads && !reviewer.ci_watch_guard);
-
-        // Other drivers have no settings-file PreToolUse to arm.
-        for driver in ["grok", "codex", "agy"] {
-            let other = with_tool_guard_experiments(LaunchOptions::default(), driver, &treated_both(), true, false);
-            assert!(!other.ranged_reads && !other.ci_watch_guard, "{driver}");
-        }
-
-        // Control, stopped and unrecorded arms stay on today's launch.
-        for arm in [ExperimentArm::Control, ExperimentArm::Stopped] {
-            let mut set = ExperimentArmSet::new();
-            set.insert(RANGED_READS_EXPERIMENT, arm);
-            set.insert(CI_WATCH_GUARD_EXPERIMENT, arm);
-            let options = with_tool_guard_experiments(LaunchOptions::default(), "claude", &set, true, false);
-            assert!(!options.ranged_reads && !options.ci_watch_guard, "{arm:?}");
-        }
-        let none = with_tool_guard_experiments(
-            LaunchOptions::default(),
-            "claude",
-            &ExperimentArmSet::new(),
-            true,
-            false,
-        );
-        assert!(!none.ranged_reads && !none.ci_watch_guard);
-    }
-
-    #[test]
-    fn each_tool_guard_experiment_is_armed_by_its_own_arm_only() {
-        let mut only_reads = ExperimentArmSet::new();
-        only_reads.insert(RANGED_READS_EXPERIMENT, ExperimentArm::Treatment);
-        let options = with_tool_guard_experiments(LaunchOptions::default(), "claude", &only_reads, true, false);
-        assert!(options.ranged_reads && !options.ci_watch_guard);
-
-        let mut only_ci = ExperimentArmSet::new();
-        only_ci.insert(CI_WATCH_GUARD_EXPERIMENT, ExperimentArm::Treatment);
-        let options = with_tool_guard_experiments(LaunchOptions::default(), "claude", &only_ci, true, false);
-        assert!(!options.ranged_reads && options.ci_watch_guard);
-    }
-
-    #[test]
-    fn ci_remediation_brief_is_exempt_from_the_ci_watch_guard_only() {
-        let mut both = ExperimentArmSet::new();
-        both.insert(RANGED_READS_EXPERIMENT, ExperimentArm::Treatment);
-        both.insert(CI_WATCH_GUARD_EXPERIMENT, ExperimentArm::Treatment);
-        let options = with_tool_guard_experiments(LaunchOptions::default(), "claude", &both, true, true);
-        assert!(!options.ci_watch_guard, "the CI brief instructs `gh pr checks --watch`");
-        assert!(options.ranged_reads, "the read gate has no quarrel with the CI brief");
-    }
-
-    #[test]
-    fn ci_remediation_brief_is_a_ci_remediation_execution_or_a_ci_fix_revision() {
-        assert!(runs_ci_remediation_brief(&ExecutionKind::CiRemediation, None));
-        assert!(runs_ci_remediation_brief(
-            &ExecutionKind::RevisionImplementation,
-            Some("ci-fix:crm_123")
-        ));
-        assert!(!runs_ci_remediation_brief(
-            &ExecutionKind::RevisionImplementation,
-            Some("merge-conflict:head")
-        ));
-        assert!(!runs_ci_remediation_brief(&ExecutionKind::RevisionImplementation, None));
-        // A non-revision never runs the fragment, whatever its provenance says.
-        assert!(!runs_ci_remediation_brief(
-            &ExecutionKind::TaskImplementation,
-            Some("ci-fix:crm_123")
-        ));
-        assert!(!runs_ci_remediation_brief(&ExecutionKind::ChoreImplementation, None));
+/// Why a tool-guard treatment was not applied. Assignment-level exclusions
+/// (`control`, `stopped`, `driver_not_applicable`) are preserved by
+/// [`super::worker_spawn::application::decision`] and never reach this.
+fn tool_guard_skip_reason(
+    driver: &str,
+    is_standard_worker: bool,
+    ci_remediation_brief: bool,
+    applications: &crate::work::TreatmentApplications,
+) -> &'static str {
+    if driver != "claude" {
+        "driver"
+    } else if !is_standard_worker {
+        "worker_kind"
+    } else if ci_remediation_brief {
+        "ci_remediation_brief"
+    } else if super::prompt::ci_as_build::applied(applications) {
+        "ci_as_build"
+    } else if super::prompt::ci_as_checkleft::applied(applications) {
+        "ci_as_checkleft"
+    } else {
+        "driver"
     }
 }
+
+/// Record whether each tool-guard experiment's hook was actually armed.
+fn record_tool_guard_application(
+    applications: &mut crate::work::TreatmentApplications,
+    driver: &str,
+    is_standard_worker: bool,
+    ci_remediation_brief: bool,
+    options: &crate::driver::LaunchOptions,
+) {
+    super::worker_spawn::application::decision(
+        applications,
+        crate::feature_flags::RANGED_READS_EXPERIMENT,
+        options.ranged_reads,
+        Some("launch_option"),
+        tool_guard_skip_reason(driver, is_standard_worker, false, applications),
+    );
+    super::worker_spawn::application::decision(
+        applications,
+        crate::feature_flags::CI_WATCH_GUARD_EXPERIMENT,
+        options.ci_watch_guard,
+        Some("launch_option"),
+        tool_guard_skip_reason(driver, is_standard_worker, ci_remediation_brief, applications),
+    );
+}
+
+#[cfg(test)]
+#[path = "pane_spawn/launch_options_tests.rs"]
+mod launch_options_tests;
 
 /// `ExecutionRunner` that writes per-lease configuration, starts a detached
 /// tmux worker, and registers its pid for hook-event correlation. The macOS
@@ -1999,12 +1472,15 @@ impl ExecutionRunner for PaneSpawnRunner {
             .and_then(|text| crate::feature_flags::ExperimentArmSet::decode(text).ok())
             .unwrap_or_default();
         let slim_worker_brief = experiment_arms.is_treated(crate::feature_flags::SLIM_WORKER_BRIEF_EXPERIMENT);
-        let launch_options = with_tool_guard_experiments(
+        let is_standard_worker = matches!(worker_kind, crate::worker_setup::WorkerKind::Standard);
+        let ci_remediation_brief = runs_ci_remediation_brief(&execution.kind, work_item_created_via(work_item));
+        let launch_options = resolve_tool_guard_experiments(
             launch_options,
             &spawn_config.driver,
             &experiment_arms,
-            matches!(worker_kind, crate::worker_setup::WorkerKind::Standard),
-            runs_ci_remediation_brief(&execution.kind, work_item_created_via(work_item)),
+            is_standard_worker,
+            ci_remediation_brief,
+            &applications,
         );
         super::worker_spawn::application::decision(
             &mut applications,
@@ -2012,6 +1488,13 @@ impl ExecutionRunner for PaneSpawnRunner {
             launch_options.lean_environment,
             Some("launch_option"),
             "driver",
+        );
+        record_tool_guard_application(
+            &mut applications,
+            &spawn_config.driver,
+            is_standard_worker,
+            ci_remediation_brief,
+            &launch_options,
         );
         if spawn_config.driver != "claude" {
             super::worker_spawn::application::decision(
