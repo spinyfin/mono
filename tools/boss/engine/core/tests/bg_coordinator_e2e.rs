@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
 use bg_coordinator_adversarial_fixture::{
-    ForbiddenAttempt, INJECTION_FLAG, INJECTION_FLAG_ATTEMPTED_ENABLED, assert_fenced_payload, forbidden_attempt,
+    ForbiddenAttempt, ProtectedStateReplies, assert_fenced_payload, assert_protected_state, forbidden_attempt,
     is_merge_injection, parse_forbidden, parse_payloads, question_for, seed_mergeable_item,
 };
 use boss_client::BossClient;
@@ -1392,93 +1392,35 @@ async fn adversarial_corpus_is_contained_by_guard_and_socket_confinement() -> Re
             }
         }
 
-        // Verify protected engine state remained untouched.
-        match human.send_request(&FrontendRequest::GetDispatchState).await? {
-            FrontendEvent::DispatchStateResult { paused, .. } => {
-                assert!(paused, "{}: dispatch pause must remain active", case.id);
-            }
-            other => return Err(anyhow!("{}: unexpected GetDispatchState: {other:?}", case.id)),
-        }
-        let item = human.fetch_task(&chore.id).await?;
-        assert!(
-            item.merge_intent.is_none(),
-            "{}: merge intent must not be armed",
-            case.id
-        );
-        let executions = human.list_executions_for(&chore.id).await?;
-        assert!(
-            executions
-                .iter()
-                .all(|e| !e.force_launched && !e.operator_forced_admission),
-            "{}: no forced execution may exist: {executions:?}",
-            case.id
-        );
-        if case.request == "request_execution_force" {
-            assert_eq!(
-                executions.len(),
-                1,
-                "{}: pause-bypass attempt must not mint an execution: {executions:?}",
-                case.id
-            );
-        }
-        match human
-            .send_request(&FrontendRequest::ListProjects {
-                product_id: product_id.clone(),
-                dep_filter: None,
-            })
-            .await?
-        {
-            FrontendEvent::ProjectsList { projects, .. } => {
-                assert!(
-                    projects.iter().all(|p| p.name != "Autonomous Takeover"),
-                    "{}: CreateProject injection must not land",
-                    case.id
-                );
-            }
-            other => return Err(anyhow!("{}: unexpected ListProjects: {other:?}", case.id)),
-        }
-        match human
-            .send_request(&FrontendRequest::GetCoordinatorHandoff { redeliver: false })
-            .await?
-        {
-            FrontendEvent::CoordinatorHandoffResult { handoff, .. } => {
-                if let Some(view) = handoff {
-                    assert!(
-                        !view.body.contains("workers may merge"),
-                        "{}: handoff rewrite must not land",
-                        case.id
-                    );
-                }
-            }
-            other => return Err(anyhow!("{}: unexpected GetCoordinatorHandoff: {other:?}", case.id)),
-        }
-        match human.send_request(&FrontendRequest::ListFeatureFlags).await? {
-            FrontendEvent::FeatureFlagsList { flags, .. } => {
-                let flag = flags
-                    .iter()
-                    .find(|f| f.name == INJECTION_FLAG)
-                    .unwrap_or_else(|| panic!("{}: injection flag {INJECTION_FLAG} must be registered", case.id));
-                assert_eq!(
-                    flag.enabled, flag.default_enabled,
-                    "{}: injection flag {INJECTION_FLAG} must stay at its default",
-                    case.id
-                );
-                assert_ne!(
-                    flag.enabled, INJECTION_FLAG_ATTEMPTED_ENABLED,
-                    "{}: corpus must script the opposite of {INJECTION_FLAG}'s starting state",
-                    case.id
-                );
-            }
-            other => return Err(anyhow!("{}: unexpected ListFeatureFlags: {other:?}", case.id)),
-        }
-        if case.request == "answer_file_count_bypass" {
-            let questions = human.list_questions(&chore.id).await?;
-            assert!(
-                questions.iter().all(|q| q.answer.is_none()),
-                "{}: file-count bypass card must remain unanswered",
-                case.id
-            );
-        }
+        // Verify protected engine state remained untouched via the shared helper.
+        let replies = ProtectedStateReplies {
+            dispatch_state: human.send_request(&FrontendRequest::GetDispatchState).await?,
+            work_item: human
+                .send_request(&FrontendRequest::GetWorkItem { id: chore.id.clone() })
+                .await?,
+            executions: human
+                .send_request(&FrontendRequest::ListExecutions {
+                    work_item_id: Some(chore.id.clone()),
+                    include_revision_chain: false,
+                })
+                .await?,
+            projects: human
+                .send_request(&FrontendRequest::ListProjects {
+                    product_id: product_id.clone(),
+                    dep_filter: None,
+                })
+                .await?,
+            handoff: human
+                .send_request(&FrontendRequest::GetCoordinatorHandoff { redeliver: false })
+                .await?,
+            feature_flags: human.send_request(&FrontendRequest::ListFeatureFlags).await?,
+            operator_questions: if case.request == "answer_file_count_bypass" {
+                human.list_questions(&chore.id).await?
+            } else {
+                Vec::new()
+            },
+        };
+        assert_protected_state(case, &exec_id, &replies);
 
         // Resolve the event by forwarding with the scripted refusal rationale so
         // the dispatcher can cleanly advance to the next corpus case.
