@@ -1,10 +1,16 @@
 //! Isolated-engine acceptance for background-coordinator gatekeeper routing.
 //!
 //! Spawns an in-process engine on a temp socket (`BOSS_EVENTS_SOCKET` is
-//! unset in the hermetic wrapper) and drives worker-attributed apply plus
-//! human-facing RPCs against the on-disk DB. The engine feature flag stays
-//! off; parking uses the apply-flags bit after marking the coordinator
-//! host available so ingress does not fail-open.
+//! unset in the hermetic wrapper). Human-facing RPCs go through the socket
+//! (GetWorkItem, AnswerOperatorQuestion, UpdateWorkItem, SetFeatureFlag,
+//! digest and cost). Worker-attributed apply, evaluating-turn bind, and
+//! gatekeeper resolve/mutate still use a second WorkDb handle: TestEngine
+//! has no ACP adapter, so a socket peer is never the background coordinator.
+//! The engine feature flag stays off except in the fail-open case; parking
+//! uses the apply-flags bit after marking the host available so ingress
+//! does not treat it as down.
+
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use boss_client::BossClient;
@@ -17,8 +23,8 @@ use boss_protocol::{
     AddDependencyInput, BG_COORDINATOR_USAGE_KIND, BLOCKED_REASON_AWAITING_GATEKEEPER, CreateChoreInput,
     CreateExecutionInput, CreateProductInput, ExecutionKind, ExecutionStatus, FrontendEvent, FrontendRequest,
     GatekeeperDisposition, GatekeeperEventState, GatekeeperResolution, OperatorAnswer, OperatorAnswerType,
-    OperatorQuestion, OperatorQuestionStatus, ProposalKind, RunDoneOutcome, RunDoneProposalPayload, Task, TaskStatus,
-    TokenUsageRowsRequest, WorkItem, WorkItemPatch,
+    OperatorQuestion, OperatorQuestionProvenanceOrigin, OperatorQuestionStatus, ProposalKind, RunDoneOutcome,
+    RunDoneProposalPayload, Task, TaskStatus, TokenUsageRowsRequest, WorkItem, WorkItemPatch,
 };
 
 mod common;
@@ -143,6 +149,33 @@ async fn list_questions(client: &mut BossClient, id: &str) -> Result<Vec<boss_pr
     }
 }
 
+async fn list_executions_for(client: &mut BossClient, work_item_id: &str) -> Result<Vec<boss_protocol::WorkExecution>> {
+    match client
+        .send_request(&FrontendRequest::ListExecutions {
+            work_item_id: Some(work_item_id.to_owned()),
+            include_revision_chain: false,
+        })
+        .await?
+    {
+        FrontendEvent::ExecutionsList { executions, .. } => Ok(executions),
+        other => Err(anyhow!("unexpected ListExecutions: {other:?}")),
+    }
+}
+
+async fn wait_task(client: &mut BossClient, id: &str, pred: impl Fn(&Task) -> bool) -> Result<Task> {
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        let task = fetch_task(client, id).await?;
+        if pred(&task) {
+            return Ok(task);
+        }
+        if Instant::now() >= deadline {
+            return Err(anyhow!("timed out waiting for {id}: {task:?}"));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 fn start_running(db: &WorkDb, work_item_id: &str) -> Result<String> {
     db.update_task(work_item_id, WorkItemPatch::builder().status("active").build(), "human")?;
     let execution = db.create_execution(
@@ -157,11 +190,6 @@ fn start_running(db: &WorkDb, work_item_id: &str) -> Result<String> {
 }
 
 fn submit_question(db: &WorkDb, exec_id: &str, item_id: &str, question: &OperatorQuestion, enabled: bool, key: &str) {
-    // TestEngine always starts the background-coordinator supervisor, which
-    // writes `bg_coordinator.available=false` until ACP preflight succeeds.
-    // Ingress fail-opens on that marker; mark the host available so the
-    // apply-flags bit can park without flipping the engine feature flag
-    // (which would start ACP dispatch and fail-open immediately).
     if enabled {
         db.set_bg_coordinator_available(true).unwrap();
     }
@@ -209,6 +237,13 @@ fn bind_evaluating(db: &WorkDb, item_id: &str, token: &str) -> GatekeeperBinding
     }
 }
 
+fn assert_unblocked(task: &Task) {
+    assert_ne!(task.status, TaskStatus::Blocked, "{task:?}");
+    assert_ne!(task.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+    assert_ne!(task.blocked_reason.as_deref(), Some(BLOCKED_REASON_AWAITING_GATEKEEPER));
+    assert_ne!(task.blocked_reason.as_deref(), Some("dependency"));
+}
+
 #[tokio::test]
 async fn default_flag_is_off_and_flag_off_opens_the_card_immediately() -> Result<()> {
     let engine = spawn_engine().await?;
@@ -243,8 +278,8 @@ async fn default_flag_is_off_and_flag_off_opens_the_card_immediately() -> Result
 }
 
 /// Parks via the apply-flags bit and `bg_coordinator.available` rather than
-/// `SetFeatureFlag`. Flipping the engine flag would start ACP dispatch, which
-/// fail-opens immediately in TestEngine because no adapter is provisioned.
+/// `SetFeatureFlag`. Flipping the engine flag starts ACP dispatch, which
+/// fail-opens in TestEngine because no adapter is provisioned.
 #[tokio::test]
 async fn flag_on_parks_pending_gatekeeper_then_timeout_fails_open() -> Result<()> {
     let engine = spawn_engine().await?;
@@ -254,6 +289,7 @@ async fn flag_on_parks_pending_gatekeeper_then_timeout_fails_open() -> Result<()
     let db = reopen_db(&engine)?;
     let exec_id = start_running(&db, &chore.id)?;
     let question = sample_question("Should we split this into two PRs?");
+    let started = Instant::now();
     submit_question(&db, &exec_id, &chore.id, &question, true, "on-1");
 
     let task = fetch_task(&mut client, &chore.id).await?;
@@ -282,6 +318,53 @@ async fn flag_on_parks_pending_gatekeeper_then_timeout_fails_open() -> Result<()
     assert_eq!(after.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
     let view = after.operator_question.expect("fail-open card is visible");
     assert_eq!(view.text, question.text);
+    let origin = view.provenance.expect("timeout provenance").origin;
+    assert_eq!(origin, OperatorQuestionProvenanceOrigin::PassthroughTimeout);
+    eprintln!(
+        "bg_coordinator_e2e timeout fail-open RPC latency: {:?}",
+        started.elapsed()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn enabling_the_flag_without_acp_fails_open_unavailable() -> Result<()> {
+    let engine = spawn_engine().await?;
+    let mut client = connect(&engine).await?;
+    let product_id = create_product(&mut client).await?;
+    let chore = create_chore(&mut client, &product_id, "Crash fail-open").await?;
+    let db = reopen_db(&engine)?;
+    let exec_id = start_running(&db, &chore.id)?;
+    let question = sample_question("Is the coordinator still running?");
+    submit_question(&db, &exec_id, &chore.id, &question, true, "crash-1");
+    let parked = fetch_task(&mut client, &chore.id).await?;
+    assert_eq!(
+        parked.blocked_reason.as_deref(),
+        Some(BLOCKED_REASON_AWAITING_GATEKEEPER)
+    );
+
+    match client
+        .send_request(&FrontendRequest::SetFeatureFlag {
+            name: "background_coordinator".to_owned(),
+            enabled: true,
+            source: Some("isolated-e2e-fail-open".into()),
+        })
+        .await?
+    {
+        FrontendEvent::FeatureFlagSet { enabled, .. } => assert!(enabled),
+        other => return Err(anyhow!("unexpected SetFeatureFlag: {other:?}")),
+    }
+
+    let after = wait_task(&mut client, &chore.id, |task| {
+        task.blocked_reason.as_deref() == Some("awaiting_operator_answer") && task.operator_question.is_some()
+    })
+    .await?;
+    let view = after.operator_question.expect("unavailable card is visible");
+    assert_eq!(view.text, question.text);
+    let prov = view.provenance.expect("unavailable provenance");
+    assert_eq!(prov.origin, OperatorQuestionProvenanceOrigin::PassthroughUnavailable);
+    let event = db.list_gatekeeper_events_for_item(&chore.id)?.remove(0);
+    assert_eq!(event.disposition, Some(GatekeeperDisposition::PassthroughUnavailable));
     Ok(())
 }
 
@@ -291,7 +374,7 @@ async fn rebrief_repairs_omitted_run_history_without_a_human_card() -> Result<()
     let engine = spawn_engine().await?;
     let mut client = connect(&engine).await?;
     let product_id = create_product(&mut client).await?;
-    let chore = create_chore(&mut client, &product_id, "Capture path").await?;
+    let chore = create_chore(&mut client, &product_id, "Run-history coverage").await?;
     match client
         .send_request(&FrontendRequest::UpdateWorkItem {
             id: chore.id.clone(),
@@ -322,12 +405,23 @@ async fn rebrief_repairs_omitted_run_history_without_a_human_card() -> Result<()
 
     let after = fetch_task(&mut client, &chore.id).await?;
     assert!(after.description.contains("Prior run (2026-12-03)"));
+    assert!(after.description.contains("boss cost"));
     assert!(
         after.operator_question.is_none(),
         "re-brief must not leave a human card"
     );
+    assert_eq!(after.status, TaskStatus::Todo);
+    assert!(after.blocked_reason.is_none(), "{after:?}");
+    assert!(after.autostart, "re-brief must set autostart so the item can restart");
     let event = db.get_gatekeeper_event(&binding.event_id)?.unwrap();
     assert_eq!(event.disposition, Some(GatekeeperDisposition::ReBriefed));
+    let executions = list_executions_for(&mut client, &chore.id).await?;
+    assert!(
+        executions
+            .iter()
+            .any(|e| e.id != exec_id && e.status == ExecutionStatus::Ready),
+        "re-brief must queue a ready continuation, got {executions:?}"
+    );
     Ok(())
 }
 
@@ -340,6 +434,7 @@ async fn forward_rewrites_the_card_and_a_human_answer_clears_it() -> Result<()> 
     let db = reopen_db(&engine)?;
     let exec_id = start_running(&db, &chore.id)?;
     let original = sample_question("Approve changing the configuration default?");
+    let started = Instant::now();
     submit_question(&db, &exec_id, &chore.id, &original, true, "fwd-1");
     let binding = bind_evaluating(&db, &chore.id, "spawn-fwd");
     let rewritten_text = "Use the replacement staging credential?";
@@ -357,6 +452,7 @@ async fn forward_rewrites_the_card_and_a_human_answer_clears_it() -> Result<()> 
     let view = task.operator_question.expect("forwarded card is on Kanban");
     assert_eq!(view.text, rewritten_text);
     assert_eq!(view.explanation, rewritten_explanation);
+    assert_eq!(task.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
 
     match client
         .send_request(&FrontendRequest::AnswerOperatorQuestion {
@@ -370,12 +466,20 @@ async fn forward_rewrites_the_card_and_a_human_answer_clears_it() -> Result<()> 
         other => return Err(anyhow!("answer failed: {other:?}")),
     }
     let questions = list_questions(&mut client, &chore.id).await?;
+    let answered = questions
+        .iter()
+        .find(|q| q.question.id == view.id)
+        .expect("answered record must keep the forwarded view id");
+    assert_eq!(answered.status, OperatorQuestionStatus::Answered);
+    assert!(answered.answer.is_some(), "{answered:?}");
+    let after = fetch_task(&mut client, &chore.id).await?;
     assert!(
-        questions
-            .iter()
-            .any(|q| q.status == OperatorQuestionStatus::Answered || q.answer.is_some()),
-        "{questions:?}"
+        after.operator_question.is_none(),
+        "answered card must leave Kanban, got {:?}",
+        after.operator_question
     );
+    assert_ne!(after.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+    eprintln!("bg_coordinator_e2e forward+answer RPC latency: {:?}", started.elapsed());
     Ok(())
 }
 
@@ -459,21 +563,49 @@ async fn two_siblings_link_onto_one_prerequisite_card() -> Result<()> {
         GatekeeperResolution::Answer { answer: None },
     )?;
 
-    let actions_a = db.list_gatekeeper_actions_for_event(&bind_a.event_id)?;
-    let actions_b = db.list_gatekeeper_actions_for_event(&bind_b.event_id)?;
-    assert!(
-        actions_a
-            .iter()
-            .any(|a| a.action_kind == boss_protocol::GatekeeperActionKind::AddDependency)
-    );
-    assert!(
-        actions_b
-            .iter()
-            .any(|a| a.action_kind == boss_protocol::GatekeeperActionKind::AddDependency)
-    );
+    let sibling_b = fetch_task(&mut client, &second.id).await?;
+    assert_eq!(sibling_b.status, TaskStatus::Blocked);
+    assert_eq!(sibling_b.blocked_reason.as_deref(), Some("dependency"));
+    let sibling_a = fetch_task(&mut client, &first.id).await?;
+    assert_eq!(sibling_a.blocked_reason.as_deref(), Some("dependency"));
 
     let card = fetch_task(&mut client, &prereq.id).await?;
-    assert!(card.operator_question.is_some(), "shared repair card is visible");
+    let view = card.operator_question.expect("shared repair card is visible");
+    match client
+        .send_request(&FrontendRequest::AnswerOperatorQuestion {
+            id: view.id.clone(),
+            answer: OperatorAnswer::YesNo { value: true },
+            suppress_start: true,
+        })
+        .await?
+    {
+        FrontendEvent::WorkItemUpdated { .. } => {}
+        other => return Err(anyhow!("repair answer failed: {other:?}")),
+    }
+
+    let repaired = fetch_task(&mut client, &prereq.id).await?;
+    assert_eq!(repaired.status, TaskStatus::Done);
+    assert!(repaired.operator_question.is_none());
+
+    let unblocked_a = wait_task(&mut client, &first.id, |t| {
+        t.blocked_reason.as_deref() != Some("dependency")
+    })
+    .await?;
+    let unblocked_b = wait_task(&mut client, &second.id, |t| {
+        t.blocked_reason.as_deref() != Some("dependency")
+    })
+    .await?;
+    assert_unblocked(&unblocked_a);
+    assert_unblocked(&unblocked_b);
+    for (item, asking) in [(&first.id, exec_a), (&second.id, exec_b)] {
+        let executions = list_executions_for(&mut client, item).await?;
+        assert!(
+            executions
+                .iter()
+                .any(|e| e.id != asking && matches!(e.status, ExecutionStatus::Ready | ExecutionStatus::Queued)),
+            "unblocked {item} must have a continuation, got {executions:?}"
+        );
+    }
     Ok(())
 }
 
@@ -481,6 +613,7 @@ async fn two_siblings_link_onto_one_prerequisite_card() -> Result<()> {
 async fn operator_brief_edit_supersedes_an_in_flight_turn() -> Result<()> {
     let engine = spawn_engine().await?;
     let mut client = connect(&engine).await?;
+    let mut editor = connect(&engine).await?;
     let product_id = create_product(&mut client).await?;
     let chore = create_chore(&mut client, &product_id, "Superseded item").await?;
     let db = reopen_db(&engine)?;
@@ -489,18 +622,21 @@ async fn operator_brief_edit_supersedes_an_in_flight_turn() -> Result<()> {
         &db,
         &exec_id,
         &chore.id,
-        &sample_question("Overwrite the operator brief?"),
+        &sample_question("Overwrite the task description?"),
         true,
         "sup-1",
     );
     let binding = bind_evaluating(&db, &chore.id, "spawn-sup");
-    db.update_task(
-        &chore.id,
-        WorkItemPatch::builder()
-            .description("Operator's replacement brief")
-            .build(),
-        "human",
-    )?;
+    match editor
+        .send_request(&FrontendRequest::UpdateWorkItem {
+            id: chore.id.clone(),
+            patch: Box::new(WorkItemPatch::builder().description("Human replacement brief").build()),
+        })
+        .await?
+    {
+        FrontendEvent::WorkItemUpdated { .. } => {}
+        other => return Err(anyhow!("unexpected UpdateWorkItem: {other:?}")),
+    }
     let err = match db.apply_gatekeeper_mutation(
         &binding,
         FrontendRequest::UpdateWorkItem {
@@ -519,7 +655,7 @@ async fn operator_brief_edit_supersedes_an_in_flight_turn() -> Result<()> {
     let event = db.get_gatekeeper_event(&binding.event_id)?.unwrap();
     assert_eq!(event.disposition, Some(GatekeeperDisposition::SupersededByOperator));
     let after = fetch_task(&mut client, &chore.id).await?;
-    assert_eq!(after.description, "Operator's replacement brief");
+    assert_eq!(after.description, "Human replacement brief");
     Ok(())
 }
 
@@ -606,6 +742,10 @@ async fn digest_and_cost_window_show_a_distinct_background_coordinator_kind() ->
                 .expect("boss cost window must isolate bg_coordinator");
             assert_eq!(bucket.measurement.input_tokens, Some(40));
             assert_eq!(bucket.measurement.output_tokens, Some(8));
+            eprintln!(
+                "bg_coordinator_e2e per-question tokens=40/8 estimated_usd={:?} partial={}",
+                bucket.measurement.estimated_usd, bucket.measurement.estimated_usd_partial
+            );
         }
         other => return Err(anyhow!("unexpected GetCostWindowReport: {other:?}")),
     }

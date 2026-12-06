@@ -23,9 +23,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
-fn runfile(key: &str) -> PathBuf {
-    std::fs::canonicalize(std::env::var(key).unwrap()).unwrap()
-}
+mod isolated_live_engine;
+use isolated_live_engine::{IsolatedEngine, runfile};
 
 fn prepare_fixture_session_dir(root: &Path) -> PathBuf {
     let session_dir = root.join("engine.boss-session");
@@ -63,65 +62,23 @@ fn prepare_boss_bin_dir(root: &Path) -> PathBuf {
     bin_dir
 }
 
-struct Engine(std::process::Child);
-
-impl Engine {
-    fn start(root: &Path, tmux: &Path, boss_bin_dir: &Path) -> Self {
-        let adapter = boss_tmux::quote_for_shell(runfile("BOSS_CHAT_TEST_ADAPTER").to_str().unwrap());
-        let path = std::env::join_paths(
-            [boss_bin_dir.to_path_buf(), tmux.parent().unwrap().to_path_buf()]
-                .into_iter()
-                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
-        )
-        .unwrap();
-        let mut command = std::process::Command::new(runfile("BOSS_CHAT_TEST_ENGINE"));
-        command
-            .env_clear()
-            .env("HOME", std::env::var_os("HOME").unwrap())
-            .env("PATH", path)
-            .env("BOSS_BIN_DIR", boss_bin_dir)
-            .env("BOSS_DB_PATH", root.join("state.db"))
-            .env("BOSS_ENGINE_CONTROL_TOKEN_PATH", root.join("control.json"))
-            .env("BOSS_AGENT_HOST_BIN", runfile("BOSS_AGENT_HOST_BIN"))
-            .env("CLAUDE_CODE_EXECUTABLE", runfile("CLAUDE_CODE_EXECUTABLE"))
-            .env("BOSS_COORDINATOR_ACP_ADAPTER_CMD", adapter)
-            .arg("--socket-path")
-            .arg(root.join("engine.sock"))
-            .current_dir(root)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::fs::File::create(root.join("engine-stderr.log")).unwrap());
-        if let Some(token) = std::env::var_os("CLAUDE_CODE_OAUTH_TOKEN") {
-            command.env("CLAUDE_CODE_OAUTH_TOKEN", token);
+async fn shutdown_engine(engine: &mut IsolatedEngine, app: &mut App, root: &Path) {
+    let token: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("control.json")).unwrap()).unwrap();
+    assert!(matches!(
+        app.request(FrontendRequest::Shutdown {
+            token: token["token"].as_str().unwrap().to_owned(),
+        })
+        .await,
+        FrontendEvent::ShutdownAccepted
+    ));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(status) = engine.0.try_wait().unwrap() {
+            assert!(status.success(), "engine shutdown failed: {status}");
+            break;
         }
-        Self(command.spawn().unwrap())
-    }
-
-    async fn shutdown(&mut self, app: &mut App, root: &Path) {
-        let token: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(root.join("control.json")).unwrap()).unwrap();
-        assert!(matches!(
-            app.request(FrontendRequest::Shutdown {
-                token: token["token"].as_str().unwrap().to_owned(),
-            })
-            .await,
-            FrontendEvent::ShutdownAccepted
-        ));
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            if let Some(status) = self.0.try_wait().unwrap() {
-                assert!(status.success(), "engine shutdown failed: {status}");
-                break;
-            }
-            assert!(tokio::time::Instant::now() < deadline, "engine did not shut down");
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-}
-
-impl Drop for Engine {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        assert!(tokio::time::Instant::now() < deadline, "engine did not shut down");
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -267,7 +224,12 @@ async fn live_chat_reset_delivers_request_writes_fresh_handoff_and_briefs_replac
     let tmux_bin = tmux_fixture::declared_tmux_binary().unwrap();
     let _tmux_guard = tmux_fixture::TmuxServerGuard::new(tmux_bin.clone(), root.join("engine.tmux.sock"));
 
-    let mut engine = Engine::start(root, &tmux_bin, &boss_bin_dir);
+    let mut engine = IsolatedEngine::start_with(
+        root,
+        &tmux_bin,
+        std::slice::from_ref(&boss_bin_dir),
+        &[("BOSS_BIN_DIR", boss_bin_dir.clone().into())],
+    );
     let mut app = App::connect(root).await;
     assert!(matches!(
         app.request(FrontendRequest::SetFeatureFlag {
@@ -354,5 +316,5 @@ async fn live_chat_reset_delivers_request_writes_fresh_handoff_and_briefs_replac
 
     // Wait for the replacement coordinator's first reply on the new generation.
     app.wait_for_coordinator_reply_after(0).await;
-    engine.shutdown(&mut app, root).await;
+    shutdown_engine(&mut engine, &mut app, root).await;
 }

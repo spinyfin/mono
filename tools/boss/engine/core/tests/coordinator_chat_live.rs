@@ -7,7 +7,7 @@
 //! All executables are declared runfiles; credentials must be supplied
 //! explicitly because the test sandbox gives the engine a private HOME.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use boss_protocol::{
@@ -20,68 +20,26 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
-fn runfile(key: &str) -> PathBuf {
-    std::fs::canonicalize(std::env::var(key).unwrap()).unwrap()
-}
+mod isolated_live_engine;
+use isolated_live_engine::IsolatedEngine;
 
-struct Engine(std::process::Child);
-
-impl Engine {
-    fn start(root: &Path, tmux: &Path) -> Self {
-        let adapter = boss_tmux::quote_for_shell(runfile("BOSS_CHAT_TEST_ADAPTER").to_str().unwrap());
-        let path = std::env::join_paths(
-            [tmux.parent().unwrap().to_path_buf()]
-                .into_iter()
-                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
-        )
-        .unwrap();
-        let mut command = std::process::Command::new(runfile("BOSS_CHAT_TEST_ENGINE"));
-        command
-            .env_clear()
-            .env("HOME", std::env::var_os("HOME").unwrap())
-            .env("PATH", path)
-            .env("BOSS_DB_PATH", root.join("state.db"))
-            .env("BOSS_ENGINE_CONTROL_TOKEN_PATH", root.join("control.json"))
-            .env("BOSS_AGENT_HOST_BIN", runfile("BOSS_AGENT_HOST_BIN"))
-            .env("CLAUDE_CODE_EXECUTABLE", runfile("CLAUDE_CODE_EXECUTABLE"))
-            .env("BOSS_COORDINATOR_ACP_ADAPTER_CMD", adapter)
-            .arg("--socket-path")
-            .arg(root.join("engine.sock"))
-            .current_dir(root)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::fs::File::create(root.join("engine-stderr.log")).unwrap());
-        if let Some(token) = std::env::var_os("CLAUDE_CODE_OAUTH_TOKEN") {
-            command.env("CLAUDE_CODE_OAUTH_TOKEN", token);
+async fn shutdown_engine(engine: &mut IsolatedEngine, app: &mut App, root: &Path) {
+    let token: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("control.json")).unwrap()).unwrap();
+    assert!(matches!(
+        app.request(FrontendRequest::Shutdown {
+            token: token["token"].as_str().unwrap().to_owned(),
+        })
+        .await,
+        FrontendEvent::ShutdownAccepted
+    ));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(status) = engine.0.try_wait().unwrap() {
+            assert!(status.success(), "engine shutdown failed: {status}");
+            break;
         }
-        Self(command.spawn().unwrap())
-    }
-
-    async fn shutdown(&mut self, app: &mut App, root: &Path) {
-        let token: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(root.join("control.json")).unwrap()).unwrap();
-        assert!(matches!(
-            app.request(FrontendRequest::Shutdown {
-                token: token["token"].as_str().unwrap().to_owned(),
-            })
-            .await,
-            FrontendEvent::ShutdownAccepted
-        ));
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            if let Some(status) = self.0.try_wait().unwrap() {
-                assert!(status.success(), "engine shutdown failed: {status}");
-                break;
-            }
-            assert!(tokio::time::Instant::now() < deadline, "engine did not shut down");
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-}
-
-impl Drop for Engine {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        assert!(tokio::time::Instant::now() < deadline, "engine did not shut down");
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -259,7 +217,7 @@ async fn live_chat_backend_launch_adopt_and_s16_recovery() {
     let root = temp.path();
     let tmux_bin = tmux_fixture::declared_tmux_binary().unwrap();
     let _tmux_guard = tmux_fixture::TmuxServerGuard::new(tmux_bin.clone(), root.join("engine.tmux.sock"));
-    let mut engine = Engine::start(root, &tmux_bin);
+    let mut engine = IsolatedEngine::start_with(root, &tmux_bin, &[], &[]);
     let mut app = App::connect(root).await;
     assert!(matches!(
         app.request(FrontendRequest::SetFeatureFlag {
@@ -272,13 +230,13 @@ async fn live_chat_backend_launch_adopt_and_s16_recovery() {
     ));
     let initial = app.attach().await;
     app.wait_for_reply().await;
-    engine.shutdown(&mut app, root).await;
+    shutdown_engine(&mut engine, &mut app, root).await;
     drop(app);
     drop(engine);
 
     // Boot a new engine process against the same isolated state. Registration
     // and the supervisor both use the production adoption path.
-    let mut engine = Engine::start(root, &tmux_bin);
+    let mut engine = IsolatedEngine::start_with(root, &tmux_bin, &[], &[]);
     let mut app = App::connect(root).await;
     let adopted = app.attach().await;
     assert_eq!(adopted.spawn_token, initial.spawn_token);
@@ -335,5 +293,5 @@ async fn live_chat_backend_launch_adopt_and_s16_recovery() {
         app.receive().await;
     }
     app.wait_for_reply().await;
-    engine.shutdown(&mut app, root).await;
+    shutdown_engine(&mut engine, &mut app, root).await;
 }

@@ -705,7 +705,10 @@ network_enabled_rust_test(
     name = "coordinator_chat_live_test",
     size = "medium",
     timeout = "moderate",
-    srcs = ["tests/coordinator_chat_live.rs"],
+    srcs = [
+        "tests/coordinator_chat_live.rs",
+        "tests/isolated_live_engine.rs",
+    ],
     crate_root = "tests/coordinator_chat_live.rs",
     data = [
         ":engine",
@@ -742,7 +745,10 @@ network_enabled_rust_test(
     name = "coordinator_chat_handoff_live_test",
     size = "medium",
     timeout = "moderate",
-    srcs = ["tests/coordinator_chat_handoff_live.rs"],
+    srcs = [
+        "tests/coordinator_chat_handoff_live.rs",
+        "tests/isolated_live_engine.rs",
+    ],
     crate_root = "tests/coordinator_chat_handoff_live.rs",
     data = [
         ":engine",
@@ -784,7 +790,10 @@ network_enabled_rust_test(
     name = "bg_coordinator_live_test",
     size = "large",
     timeout = "long",
-    srcs = ["tests/bg_coordinator_live_test.rs"],
+    srcs = [
+        "tests/bg_coordinator_live_test.rs",
+        "tests/isolated_live_engine.rs",
+    ],
     crate_root = "tests/bg_coordinator_live_test.rs",
     data = [
         "src/bg_coordinator/testdata/adversarial_payloads.jsonl",
