@@ -583,6 +583,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Agent-capture path: self-render via cacheDisplay and exit.
         // Never ordered front, never takes focus, no screen-recording grant.
+        // Appearance is applied here so SwiftUI's first layout already
+        // matches `--capture-appearance` rather than flipping after delay.
+        BossCaptureArgs.shared.applyAppearanceIfRequested()
         if BossRevealCapture.state != nil {
             BossRevealCapture.start(updateModel: updateModel)
         } else if let path = BossCaptureArgs.shared.captureTo {

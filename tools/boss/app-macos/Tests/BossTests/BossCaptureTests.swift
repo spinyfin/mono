@@ -36,8 +36,29 @@ final class BossCaptureTests: XCTestCase {
         let empty = BossCaptureArgs.parse(["Boss"])
         XCTAssertNil(empty.captureTo)
         XCTAssertNil(empty.captureBriefMarkdown)
+        XCTAssertNil(empty.captureAppearance)
+        XCTAssertNil(empty.captureSize)
         XCTAssertFalse(empty.isCaptureMode)
         XCTAssertEqual(empty.captureAfter, BossCaptureArgs.defaultCaptureAfter, accuracy: 0.001)
+
+        let chrome = BossCaptureArgs.parse([
+            "Boss",
+            "--capture-to=/tmp/chrome.png",
+            "--capture-appearance=dark",
+            "--capture-size=1600x720",
+        ])
+        XCTAssertEqual(chrome.captureAppearance, "dark")
+        XCTAssertEqual(chrome.captureSize, CGSize(width: 1600, height: 720))
+        XCTAssertEqual(chrome.nsAppearance?.name, .darkAqua)
+
+        let chromeEquals = BossCaptureArgs.parse([
+            "Boss",
+            "--capture-appearance", "light",
+            "--capture-size", "1400x200",
+        ])
+        XCTAssertEqual(chromeEquals.captureAppearance, "light")
+        XCTAssertEqual(chromeEquals.captureSize, CGSize(width: 1400, height: 200))
+        XCTAssertEqual(chromeEquals.nsAppearance?.name, .aqua)
 
         let briefFile = BossCaptureArgs.parse([
             "Boss",

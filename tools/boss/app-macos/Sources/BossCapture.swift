@@ -22,6 +22,12 @@ struct BossCaptureArgs: Equatable, Sendable {
     /// Markdown file for `--capture-reveal-state=revision-brief`. Quiet
     /// capture reads this path instead of compiling a sample into the app.
     var captureBriefMarkdown: String?
+    /// `light` or `dark`. Applied to `NSApp` and the captured window so
+    /// chrome screenshots can pin appearance independently of the host.
+    var captureAppearance: String?
+    /// Optional `widthxheight` content size applied before the grab so
+    /// trailing toolbar items stay out of the overflow chevron.
+    var captureSize: CGSize?
 
     static let defaultCaptureAfter: TimeInterval = 0.6
 
@@ -31,6 +37,8 @@ struct BossCaptureArgs: Equatable, Sendable {
         var captureTo: String?
         var captureAfter = defaultCaptureAfter
         var captureBriefMarkdown: String?
+        var captureAppearance: String?
+        var captureSize: CGSize?
         var i = 1 // skip argv[0]
         while i < arguments.count {
             let arg = arguments[i]
@@ -68,16 +76,72 @@ struct BossCaptureArgs: Equatable, Sendable {
                 i += 1
                 continue
             }
+            if arg == "--capture-appearance", i + 1 < arguments.count {
+                captureAppearance = normalizedAppearance(arguments[i + 1])
+                i += 2
+                continue
+            }
+            if arg.hasPrefix("--capture-appearance=") {
+                captureAppearance = normalizedAppearance(String(arg.dropFirst("--capture-appearance=".count)))
+                i += 1
+                continue
+            }
+            if arg == "--capture-size", i + 1 < arguments.count {
+                captureSize = parseSize(arguments[i + 1])
+                i += 2
+                continue
+            }
+            if arg.hasPrefix("--capture-size=") {
+                captureSize = parseSize(String(arg.dropFirst("--capture-size=".count)))
+                i += 1
+                continue
+            }
             i += 1
         }
         return BossCaptureArgs(
             captureTo: captureTo,
             captureAfter: captureAfter,
-            captureBriefMarkdown: captureBriefMarkdown
+            captureBriefMarkdown: captureBriefMarkdown,
+            captureAppearance: captureAppearance,
+            captureSize: captureSize
         )
     }
 
     var isCaptureMode: Bool { captureTo != nil }
+
+    var nsAppearance: NSAppearance? {
+        switch captureAppearance {
+        case "dark": return NSAppearance(named: .darkAqua)
+        case "light": return NSAppearance(named: .aqua)
+        default: return nil
+        }
+    }
+
+    /// Pin `NSApp` appearance before SwiftUI's first layout when a capture
+    /// requests light or dark explicitly.
+    @MainActor
+    func applyAppearanceIfRequested() {
+        guard let nsAppearance else { return }
+        NSApp.appearance = nsAppearance
+    }
+
+    private static func normalizedAppearance(_ raw: String) -> String? {
+        switch raw {
+        case "dark", "light": return raw
+        default: return nil
+        }
+    }
+
+    private static func parseSize(_ raw: String) -> CGSize? {
+        let parts = raw.lowercased().split(separator: "x", omittingEmptySubsequences: false)
+        guard parts.count == 2,
+              let width = Double(parts[0]),
+              let height = Double(parts[1]),
+              width > 1,
+              height > 1
+        else { return nil }
+        return CGSize(width: width, height: height)
+    }
 }
 
 /// In-process window capture via `cacheDisplay` — no ScreenCaptureKit,
@@ -148,6 +212,16 @@ enum BossWindowCapture {
         guard let window = pickWindow() else {
             throw CaptureError.noWindow
         }
+        let args = BossCaptureArgs.shared
+        args.applyAppearanceIfRequested()
+        if let appearance = args.nsAppearance {
+            window.appearance = appearance
+        }
+        if let size = args.captureSize {
+            window.setContentSize(size)
+        }
+        window.contentView?.layoutSubtreeIfNeeded()
+        window.contentView?.superview?.layoutSubtreeIfNeeded()
         try captureWindow(window, to: path)
     }
 
