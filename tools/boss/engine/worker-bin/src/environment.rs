@@ -94,7 +94,7 @@ pub fn sync_default_checkleft_launcher(
     let defaults_dir = defaults_bin_dir(dir);
     if !workspace_declares_repo_tool(workspace, "checkleft")
         && let Some(repobin_bin) = repobin
-        && host_has_repobin_default_shim("checkleft", path_var, home_dir)
+        && host_has_repobin_default_shim(repobin_bin, "checkleft", path_var, home_dir)
     {
         write_repo_tool_launcher(&defaults_dir, "checkleft", Some(repobin_bin)).map(|_| ())
     } else {
@@ -104,34 +104,94 @@ pub fn sync_default_checkleft_launcher(
     }
 }
 
-fn host_has_repobin_default_shim(name: &str, path_var: Option<&std::ffi::OsStr>, home_dir: Option<&Path>) -> bool {
-    let mut dirs: Vec<PathBuf> = path_var
-        .map(|raw| std::env::split_paths(raw).collect())
-        .unwrap_or_default();
-    if let Some(home) = home_dir {
-        dirs.push(home.join("bin"));
-        dirs.push(home.join(".local/bin"));
+/// Ask `repobin-defaults` which `repobin.yaml` the bundled `repobin` would
+/// actually load, and verify that it configures `name` (and, when loaded from
+/// a peer install directory, that `name` is a repobin multiplexer shim there).
+/// Sharing discovery with `repobin` prevents worker-bin from writing a
+/// `.defaults/<name>` launcher for a later directory when an earlier PATH
+/// directory's `repobin.yaml` shadows it without configuring `name`.
+fn host_has_repobin_default_shim(
+    repobin_bin: &Path,
+    name: &str,
+    path_var: Option<&std::ffi::OsStr>,
+    home_dir: Option<&Path>,
+) -> bool {
+    let Ok(Some(loaded)) = repobin_defaults::load_defaults_for_exe_or_env(repobin_bin, path_var, home_dir) else {
+        return false;
+    };
+    if !loaded.config.tools.contains_key(name) {
+        return false;
     }
-    for candidate_dir in dirs {
-        if candidate_dir.as_os_str().is_empty() {
-            continue;
+    match loaded.peer_dir {
+        Some(peer_dir) => {
+            let candidate = peer_dir.join(name);
+            candidate.is_file() && crate::is_build_from_source_shim(&candidate)
         }
-        // Same directory criterion as `load_defaults_for_exe_or_env` in
-        // `tools/repobin/src/defaults.rs`: a `repobin` entry and a
-        // `repobin.yaml` peer. Then require `name` itself to be a
-        // multiplexer shim in that directory.
-        if std::fs::symlink_metadata(candidate_dir.join("repobin")).is_err() {
-            continue;
-        }
-        if !candidate_dir.join("repobin.yaml").is_file() {
-            continue;
-        }
-        let candidate = candidate_dir.join(name);
-        if candidate.is_file() && crate::is_build_from_source_shim(&candidate) {
-            return true;
-        }
+        None => true,
     }
-    false
+}
+
+/// Refresh a stale host-installed `repobin` (e.g. `~/bin/repobin` beside
+/// `~/bin/repobin.yaml`) from the Boss-bundled `repobin` binary so non-Boss
+/// shells also run the current build.
+///
+/// Safety invariants:
+/// - Only touches the peer install directory selected by
+///   `repobin_defaults::load_defaults_for_exe_or_env`.
+/// - Only replaces a regular file (never overwrites or replaces a symlink,
+///   which may point at a developer checkout or `repobin-shim.sh`).
+/// - Only upgrades when the peer binary's mtime is strictly older than the
+///   bundled binary's mtime (never downgrades a newer local build).
+/// - Uses copy-to-temp + `rename` in the peer directory so concurrent readers
+///   never observe a truncated binary.
+pub fn refresh_stale_host_repobin(
+    bundled_repobin: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+    home_dir: Option<&Path>,
+) -> io::Result<Option<PathBuf>> {
+    let Ok(Some(loaded)) = repobin_defaults::load_defaults_for_exe_or_env(bundled_repobin, path_var, home_dir) else {
+        return Ok(None);
+    };
+    let Some(peer_dir) = loaded.peer_dir else {
+        return Ok(None);
+    };
+    let peer = peer_dir.join("repobin");
+    let peer_symlink_meta = match std::fs::symlink_metadata(&peer) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if !peer_symlink_meta.file_type().is_file() {
+        return Ok(None);
+    }
+    let bundled_canon = std::fs::canonicalize(bundled_repobin)?;
+    let peer_canon = std::fs::canonicalize(&peer)?;
+    if bundled_canon == peer_canon {
+        return Ok(None);
+    }
+    let bundled_meta = std::fs::metadata(&bundled_canon)?;
+    if !bundled_meta.is_file() {
+        return Ok(None);
+    }
+    let peer_is_older = match (peer_symlink_meta.modified().ok(), bundled_meta.modified().ok()) {
+        (Some(peer_mtime), Some(bundled_mtime)) => peer_mtime < bundled_mtime,
+        _ => false,
+    };
+    if !peer_is_older {
+        return Ok(None);
+    }
+
+    let tmp_path = peer_dir.join(format!(".repobin.boss-refresh.{}", std::process::id()));
+    std::fs::copy(&bundled_canon, &tmp_path)?;
+    if let Err(err) = std::fs::set_permissions(&tmp_path, bundled_meta.permissions()) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, &peer) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(Some(peer))
 }
 
 /// True when `<workspace>/REPOBIN.toml` declares `name` under `[tools]` or

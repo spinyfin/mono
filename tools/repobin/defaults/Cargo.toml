@@ -1,0 +1,12 @@
+[package]
+name = "repobin-defaults"
+version.workspace = true
+edition.workspace = true
+workspace = "../../.."
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_yaml = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

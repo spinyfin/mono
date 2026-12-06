@@ -39,15 +39,30 @@ def _opt_binary_impl(ctx):
         command = 'cp "$1" "$2" && chmod +x "$2"',
         mnemonic = "CopyOptExecutable",
     )
+    orig_runfiles = binary[DefaultInfo].default_runfiles
     runfile_files = [
         f
-        for f in binary[DefaultInfo].default_runfiles.files.to_list()
+        for f in orig_runfiles.files.to_list()
         if f != src
     ]
+    symlinks = {
+        s.path: s.target_file
+        for s in orig_runfiles.symlinks.to_list()
+        if s.target_file != src
+    }
+    root_symlinks = {
+        s.path: s.target_file
+        for s in orig_runfiles.root_symlinks.to_list()
+        if s.target_file != src
+    }
     return [
         DefaultInfo(
             executable = out,
-            runfiles = ctx.runfiles(files = runfile_files),
+            runfiles = ctx.runfiles(
+                files = runfile_files,
+                symlinks = symlinks,
+                root_symlinks = root_symlinks,
+            ),
         ),
     ]
 

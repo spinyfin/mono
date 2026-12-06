@@ -34,8 +34,9 @@ pub(super) fn should_skip_checkleft_gate_from_env(value: Option<&OsStr>) -> bool
 /// on the first call after a source change. On a host already running several
 /// Bazel compiles that build can take tens of minutes; a short kill cancels
 /// the client and throws away the compile. Two hours is the floor. A timeout
-/// here is treated the same as a failed probe: resolution falls through to
-/// the legacy `<cwd>/bin/checkleft` / PATH lookup.
+/// here is treated the same as a failed probe: resolution only falls back to
+/// `<cwd>/bin/checkleft` or a standalone (non-repobin) `checkleft` on PATH,
+/// and otherwise keeps the authoritative repobin so the gate fails loudly.
 const CHECKLEFT_PROBE_TIMEOUT: Duration = Duration::from_secs(7200);
 
 /// Upper bound on the real `checkleft run` invocation. `checkleft` drives
@@ -229,10 +230,11 @@ pub(super) fn run_checkleft_gate_impl(
 ///      `$BOSS_BIN_DIR/repobin`, then `<cwd>/bin/repobin`, then on `PATH`
 ///      (the push guard does not search PATH for `repobin`; cube still
 ///      does as a last resort because it is also invoked outside Boss),
-///      gated on a `repobin exec checkleft --version` probe succeeding
-///      first (see [`probe_repobin_checkleft`]) — a bare `checkleft` on
-///      `PATH` can silently resolve to an unrelated, stale build (e.g. an
-///      old `cargo install checkleft` or a stale `~/bin/repobin` copy)
+///      probed via [`probe_repobin_checkleft`] (see
+///      [`resolve_checkleft_bin_with_boss_dir`] for `Ready` / `NotConfigured` /
+///      `Failed` handling) — a bare `checkleft` on `PATH` can silently resolve
+///      to an unrelated, stale build (e.g. an old `cargo install checkleft` or
+///      a stale `~/bin/repobin` copy)
 ///   3. `<cwd>/bin/checkleft` (repobin-installed artifact or shim)
 ///   4. `checkleft` on PATH (standalone binary, or PATH-based repobin only
 ///      when step 2 did not already resolve an authoritative repobin)
@@ -248,6 +250,22 @@ pub(super) fn resolve_checkleft_bin(cwd: &Path) -> Option<Vec<PathBuf>> {
     )
 }
 
+/// Core checkleft command resolver with injectable env inputs for testing.
+///
+/// After probing an authoritative `repobin` (`$BOSS_BIN_DIR/repobin`,
+/// `<cwd>/bin/repobin`, or PATH `repobin`), the three probe outcomes are
+/// handled as follows:
+/// - [`RepobinProbe::Ready`] (exit 0): immediately return `[repobin, "exec", "checkleft"]`.
+/// - [`RepobinProbe::NotConfigured`] (exit 3: `ConfigNotFound` / `ToolNotConfigured` /
+///   `ToolNotConfiguredAnywhere`): fall through to `<cwd>/bin/checkleft` and then
+///   to a standalone (non-repobin) `checkleft` on `PATH`; if `PATH` only has a
+///   repobin multiplexer, return `None` rather than invoking a stale peer.
+/// - [`RepobinProbe::Failed`] (any other non-zero exit, timeout, or exec error):
+///   still allow `<cwd>/bin/checkleft` or a standalone (non-repobin) `checkleft`
+///   on `PATH`, but when the `PATH` candidate is a repobin multiplexer or no
+///   fallback exists, keep `[repobin, "exec", "checkleft"]` so `run` blocks
+///   loudly with the underlying build/materialization error instead of silently
+///   running a stale peer or failing open.
 pub(super) fn resolve_checkleft_bin_with_boss_dir(
     cwd: &Path,
     override_path: Option<std::ffi::OsString>,

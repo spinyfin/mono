@@ -17,6 +17,7 @@ boss-build-info = { path = "../../build-info" }
 boss-build-provenance = { path = "../../build-provenance" }
 boss-log-files = { path = "../../log-files" }
 boss-engine-utils = { path = "../utils" }
+boss-engine-worker-bin = { path = "../worker-bin" }
 clap = { workspace = true, features = ["derive"] }
 libc = "0.2"
 tokio = { workspace = true, features = ["full"] }

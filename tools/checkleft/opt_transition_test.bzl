@@ -117,3 +117,42 @@ def _materialized_impl(ctx):
     return analysistest.end(env)
 
 checkleft_opt_materialized_test = analysistest.make(_materialized_impl)
+
+def _symlink_fixture_binary_impl(ctx):
+    exe = ctx.actions.declare_file(ctx.label.name + ".sh")
+    ctx.actions.write(exe, "#!/bin/sh\nexit 0\n", is_executable = True)
+    data = ctx.actions.declare_file(ctx.label.name + ".data")
+    ctx.actions.write(data, "payload\n")
+    return [
+        DefaultInfo(
+            executable = exe,
+            runfiles = ctx.runfiles(
+                files = [exe, data],
+                symlinks = {
+                    "linked/data": data,
+                    "linked/self": exe,
+                },
+                root_symlinks = {
+                    "root_linked/data": data,
+                    "root_linked/self": exe,
+                },
+            ),
+        ),
+    ]
+
+symlink_fixture_binary = rule(
+    implementation = _symlink_fixture_binary_impl,
+    executable = True,
+)
+
+def _runfiles_symlinks_impl(ctx):
+    env = analysistest.begin(ctx)
+    target = analysistest.target_under_test(env)
+    rf = target[DefaultInfo].default_runfiles
+    symlink_paths = sorted([s.path for s in rf.symlinks.to_list()])
+    root_symlink_paths = sorted([s.path for s in rf.root_symlinks.to_list()])
+    asserts.equals(env, ["linked/data"], symlink_paths)
+    asserts.equals(env, ["root_linked/data"], root_symlink_paths)
+    return analysistest.end(env)
+
+opt_binary_runfiles_symlinks_test = analysistest.make(_runfiles_symlinks_impl)

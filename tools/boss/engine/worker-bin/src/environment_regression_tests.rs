@@ -310,3 +310,147 @@ fn default_checkleft_launcher_requires_a_repobin_entry_beside_yaml() {
         "yaml without a `repobin` entry must not count as a default-mode install"
     );
 }
+
+#[test]
+fn default_checkleft_launcher_follows_repobin_first_matching_yaml() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let bin = root.path().join("worker-bin");
+    let bundle = root.path().join("bundle");
+    let earlier_dir = root.path().join("earlier-bin");
+    let host_home = root.path().join("host-home");
+    let later_dir = host_home.join("bin");
+    std::fs::create_dir_all(&earlier_dir).unwrap();
+    std::fs::create_dir_all(&later_dir).unwrap();
+
+    let bundled_repobin = write_launcher(&bundle, "repobin", "#!/bin/sh\nexit 0\n").unwrap();
+
+    // Earlier PATH directory has repobin + repobin.yaml WITHOUT checkleft.
+    write_launcher(&earlier_dir, "repobin", "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::write(
+        earlier_dir.join("repobin.yaml"),
+        "version: 1\ntools:\n  other:\n    repo: git@github.com:spinyfin/other.git\n",
+    )
+    .unwrap();
+
+    // Later directory (~/bin) has repobin + repobin.yaml WITH checkleft + checkleft shim.
+    write_launcher(&later_dir, "repobin", "#!/bin/sh\nexit 0\n").unwrap();
+    symlink("repobin", later_dir.join("checkleft")).unwrap();
+    std::fs::write(
+        later_dir.join("repobin.yaml"),
+        "version: 1\ntools:\n  checkleft:\n    repo: git@github.com:spinyfin/mono.git\n",
+    )
+    .unwrap();
+
+    let path_var = std::env::join_paths([&earlier_dir, &later_dir]).unwrap();
+    sync_default_checkleft_launcher(
+        &bin,
+        &workspace,
+        Some(&bundled_repobin),
+        Some(&path_var),
+        Some(&host_home),
+    )
+    .unwrap();
+
+    let mut defaults = bin.as_os_str().to_os_string();
+    defaults.push(".defaults");
+    assert!(
+        !std::path::PathBuf::from(defaults).join("checkleft").exists(),
+        "must not write .defaults/checkleft when the first matching repobin.yaml does not configure checkleft"
+    );
+}
+
+#[test]
+fn refresh_stale_host_repobin_upgrades_older_regular_file_and_skips_symlinks_and_newer_builds() {
+    use std::os::unix::fs::symlink;
+    use std::time::{Duration, SystemTime};
+
+    let root = tempfile::tempdir().unwrap();
+    let bundle = root.path().join("bundle");
+    let host_home = root.path().join("home");
+    let host_bin = host_home.join("bin");
+    std::fs::create_dir_all(&host_bin).unwrap();
+
+    let bundled = write_launcher(&bundle, "repobin", "#!/bin/sh\necho new-bundled\n").unwrap();
+    let stale = write_launcher(&host_bin, "repobin", "#!/bin/sh\necho stale-host\n").unwrap();
+    std::fs::write(
+        host_bin.join("repobin.yaml"),
+        "version: 1\ntools:\n  checkleft:\n    repo: git@github.com:spinyfin/mono.git\n",
+    )
+    .unwrap();
+
+    let now = SystemTime::now();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&stale)
+        .unwrap()
+        .set_modified(now - Duration::from_secs(120))
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&bundled)
+        .unwrap()
+        .set_modified(now)
+        .unwrap();
+
+    let refreshed = refresh_stale_host_repobin(&bundled, Some(std::ffi::OsStr::new("/usr/bin")), Some(&host_home))
+        .unwrap()
+        .expect("older regular-file peer repobin must be refreshed");
+    assert_eq!(refreshed, stale);
+    assert_eq!(
+        std::fs::read_to_string(&stale).unwrap(),
+        "#!/bin/sh\necho new-bundled\n"
+    );
+
+    // Calling again when peer is now at least as new as bundled must be a no-op.
+    assert!(
+        refresh_stale_host_repobin(&bundled, Some(std::ffi::OsStr::new("/usr/bin")), Some(&host_home))
+            .unwrap()
+            .is_none(),
+        "up-to-date peer repobin must not be rewritten"
+    );
+
+    // A newer local dev build must never be downgraded.
+    std::fs::write(&stale, "#!/bin/sh\necho local-dev-build\n").unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&stale)
+        .unwrap()
+        .set_modified(now + Duration::from_secs(120))
+        .unwrap();
+    assert!(
+        refresh_stale_host_repobin(&bundled, Some(std::ffi::OsStr::new("/usr/bin")), Some(&host_home))
+            .unwrap()
+            .is_none(),
+        "newer peer repobin must not be downgraded"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&stale).unwrap(),
+        "#!/bin/sh\necho local-dev-build\n"
+    );
+
+    // A symlink peer must never be overwritten or replaced.
+    let target = write_launcher(root.path(), "dev-repobin", "#!/bin/sh\necho dev-target\n").unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&target)
+        .unwrap()
+        .set_modified(now - Duration::from_secs(120))
+        .unwrap();
+    std::fs::remove_file(&stale).unwrap();
+    symlink(&target, &stale).unwrap();
+    assert!(
+        refresh_stale_host_repobin(&bundled, Some(std::ffi::OsStr::new("/usr/bin")), Some(&host_home))
+            .unwrap()
+            .is_none(),
+        "symlink peer repobin must not be modified"
+    );
+    assert!(std::fs::symlink_metadata(&stale).unwrap().file_type().is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "#!/bin/sh\necho dev-target\n"
+    );
+}

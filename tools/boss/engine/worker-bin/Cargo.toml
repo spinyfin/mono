@@ -6,6 +6,7 @@ workspace = "../../../.."
 
 [dependencies]
 boss-worker-processes = { path = "../../worker-processes" }
+repobin-defaults = { path = "../../../repobin/defaults" }
 serde = { workspace = true, features = ["derive"] }
 toml = { workspace = true }
 

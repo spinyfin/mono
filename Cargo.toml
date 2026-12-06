@@ -145,6 +145,7 @@ members = [
   "tools/checkleft_package",
   "tools/cube",
   "tools/repobin",
+  "tools/repobin/defaults",
   "tools/release",
   "tools/changelog",
 ]
