@@ -21,6 +21,8 @@ impl WorkDb {
         for id in chain_helpers::collect_chain_revision_ids_including_deleted(&conn, &root)? {
             if let Some(task) = query_task(&conn, &id)?
                 && task.deleted_at.is_none()
+                && task.archived_at.is_none()
+                && task.archived_by.is_none()
                 && task.status.can_still_change_pr()
             {
                 revisions.push(OpenMergeRevision {
