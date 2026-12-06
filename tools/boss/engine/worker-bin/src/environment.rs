@@ -140,12 +140,11 @@ fn host_has_repobin_default_shim(
 ///   `repobin_defaults::load_defaults_for_exe_or_env`.
 /// - Only replaces a regular file (never overwrites or replaces a symlink,
 ///   which may point at a developer checkout or `repobin-shim.sh`).
-/// - Eligibility is content, not mtime: a previous copy stamps "now", so a
-///   peer can look newer than a later release that was built earlier. Equal
-///   bytes are left alone. Different bytes replace the peer (a local build
-///   that must survive is a symlink).
-/// - The copy preserves the bundled binary's mtime so the on-disk peer
-///   carries build identity, not install time.
+/// - Equal bytes are left alone. Different bytes replace the peer only when
+///   its mtime is strictly older than the bundle's, so a newer local regular-file
+///   build is never downgraded. Unreadable mtimes are not eligible for refresh.
+/// - The copy preserves the bundled binary's mtime so later releases can
+///   refresh it using build time rather than install time.
 /// - Uses copy-to-temp + `rename` in the peer directory so concurrent readers
 ///   never observe a truncated binary.
 pub fn refresh_stale_host_repobin(
@@ -181,16 +180,21 @@ pub fn refresh_stale_host_repobin(
         return Ok(None);
     }
 
+    let (Ok(peer_mtime), Ok(bundled_mtime)) = (peer_symlink_meta.modified(), bundled_meta.modified()) else {
+        return Ok(None);
+    };
+    if peer_mtime >= bundled_mtime {
+        return Ok(None);
+    }
+
     let tmp_path = peer_dir.join(format!(".repobin.boss-refresh.{}", std::process::id()));
     std::fs::copy(&bundled_canon, &tmp_path)?;
     let copy_result = (|| {
         std::fs::set_permissions(&tmp_path, bundled_meta.permissions())?;
-        if let Ok(mtime) = bundled_meta.modified() {
-            std::fs::File::options()
-                .write(true)
-                .open(&tmp_path)?
-                .set_modified(mtime)?;
-        }
+        std::fs::File::options()
+            .write(true)
+            .open(&tmp_path)?
+            .set_modified(bundled_mtime)?;
         std::fs::rename(&tmp_path, &peer)?;
         Ok(())
     })();

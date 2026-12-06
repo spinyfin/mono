@@ -449,10 +449,10 @@ fn refresh_stale_host_repobin_upgrades_divergent_regular_file_and_skips_symlinks
 }
 
 #[test]
-fn refresh_stale_host_repobin_replaces_older_release_when_peer_mtime_is_newer() {
+fn refresh_stale_host_repobin_replaces_older_release_with_preserved_build_mtime() {
     // Two prebuilt releases, both already built (B's mtime is in the past).
-    // After installing A the peer can carry a more recent timestamp than B
-    // (std::fs::copy stamps now). Content, not mtime, decides eligibility.
+    // Installing A preserves its build mtime, allowing a later install of B
+    // to refresh the peer even though B was built before A was installed.
     use std::time::{Duration, SystemTime};
 
     let root = tempfile::tempdir().unwrap();
@@ -486,17 +486,24 @@ fn refresh_stale_host_repobin_replaces_older_release_when_peer_mtime_is_newer() 
         .set_modified(b_built)
         .unwrap();
 
-    let peer = write_launcher(&host_bin, "repobin", "#!/bin/sh\necho release-a\n").unwrap();
+    let peer = write_launcher(&host_bin, "repobin", "#!/bin/sh\necho older-host\n").unwrap();
     std::fs::OpenOptions::new()
         .write(true)
         .open(&peer)
         .unwrap()
-        .set_modified(now)
+        .set_modified(a_built - Duration::from_secs(120))
         .unwrap();
+    refresh_stale_host_repobin(&release_a, Some(std::ffi::OsStr::new("/usr/bin")), Some(&host_home))
+        .unwrap()
+        .expect("install A must refresh the older peer");
+    assert_eq!(
+        std::fs::metadata(&peer).unwrap().modified().unwrap(),
+        std::fs::metadata(&release_a).unwrap().modified().unwrap(),
+    );
 
     let refreshed = refresh_stale_host_repobin(&release_b, Some(std::ffi::OsStr::new("/usr/bin")), Some(&host_home))
         .unwrap()
-        .expect("stale A peer with a newer timestamp than B must still be replaced");
+        .expect("A peer with its preserved build timestamp must be replaced by B");
     assert_eq!(refreshed, peer);
     assert_eq!(std::fs::read_to_string(&peer).unwrap(), "#!/bin/sh\necho release-b\n");
     assert_eq!(
@@ -504,4 +511,44 @@ fn refresh_stale_host_repobin_replaces_older_release_when_peer_mtime_is_newer() 
         std::fs::metadata(&release_b).unwrap().modified().unwrap(),
         "replaced peer must carry B's bundled mtime"
     );
+}
+
+#[test]
+fn refresh_stale_host_repobin_preserves_newer_or_same_age_regular_file_build() {
+    use std::time::{Duration, SystemTime};
+
+    let root = tempfile::tempdir().unwrap();
+    let host_home = root.path().join("home");
+    let host_bin = host_home.join("bin");
+    let bundled = write_launcher(&root.path().join("bundle"), "repobin", "#!/bin/sh\necho bundled\n").unwrap();
+    let peer = write_launcher(&host_bin, "repobin", "#!/bin/sh\necho local-build\n").unwrap();
+    std::fs::write(
+        host_bin.join("repobin.yaml"),
+        "version: 1\ntools:\n  checkleft:\n    repo: git@github.com:spinyfin/mono.git\n",
+    )
+    .unwrap();
+    let built = SystemTime::now() - Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&bundled)
+        .unwrap()
+        .set_modified(built)
+        .unwrap();
+    for peer_mtime in [built, built + Duration::from_secs(120)] {
+        std::fs::File::options()
+            .write(true)
+            .open(&peer)
+            .unwrap()
+            .set_modified(peer_mtime)
+            .unwrap();
+        let before = std::fs::metadata(&peer).unwrap().modified().unwrap();
+        assert!(
+            refresh_stale_host_repobin(&bundled, Some(std::ffi::OsStr::new("/usr/bin")), Some(&host_home))
+                .unwrap()
+                .is_none(),
+            "a newer or same-age regular-file local build must not be downgraded"
+        );
+        assert_eq!(std::fs::read_to_string(&peer).unwrap(), "#!/bin/sh\necho local-build\n");
+        assert_eq!(std::fs::metadata(&peer).unwrap().modified().unwrap(), before);
+    }
 }
