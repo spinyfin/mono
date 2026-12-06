@@ -1,9 +1,16 @@
 //! Authentication admission and metadata-only evidence for isolated homes.
 //!
-//! Credentials are live through the login-keychain bridge, never copied. A
-//! successful probe cannot guarantee the next process can authenticate: the
-//! vendor can remove the shared item after a concurrent refresh/save failure.
-//! Require the pane's own authentication evidence before delivering its brief.
+//! One on-demand owner refreshes the host credential under a cross-process lock.
+//! Each run receives a private token file and forces the vendor's file-only
+//! storage mode, including probes, quota queries and pane launches. Workers
+//! never save or delete the host item, even when their refreshes coincide.
+//!
+//! The short-lived credential_owner.py helper alone reads the secret and writes
+//! a mode-0600 seed. The engine sees only paths and exit status, never token bytes.
+//! The owner keeps its fallback file if the vendor cannot save to the keychain;
+//! no worker shares that file. The ordinary host-tool keychain bridge remains
+//! available for other tools, but is not agy's authentication store anymore.
+//! External interactive agy sessions are outside this ownership protocol.
 
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -16,6 +23,46 @@ use crate::scoped_home::LOGIN_KEYCHAIN_LEAF;
 
 pub(super) const AUTHENTICATED: &str = "ChainedAuth: authenticated via";
 pub(super) const ERROR_PREFIX: &str = "agy credentials missing or invalid in worker home";
+pub(super) const FILE_TOKEN_STORAGE: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
+pub(super) const TOKEN_LEAF: &str = ".gemini/antigravity-cli/antigravity-oauth-token";
+pub(super) const OWNER_SCRIPT: &str = include_str!("credential_owner.py");
+
+pub(super) fn validate_private_token(home: &Path) -> anyhow::Result<()> {
+    let path = home.join(TOKEN_LEAF);
+    super::home::check_private_entry(&path)?;
+    let metadata = fs::metadata(&path).with_context(|| format!("{ERROR_PREFIX}: private token seed is missing"))?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.mode() & 0o777 != 0o600 {
+        bail!("{ERROR_PREFIX}: private token must be a nonempty mode-0600 regular file");
+    }
+    Ok(())
+}
+
+pub(super) fn seed(home: &Path, source: Option<&Path>, binary: &Path) -> anyhow::Result<()> {
+    validate_bridge(home, source)?;
+    let source = source.context("host login keychain")?;
+    super::home::check_private_entry(&home.join(TOKEN_LEAF))?;
+    // Layout/probe tests substitute only the credential provider; the real
+    // owner protocol has independent subprocess concurrency tests.
+    #[cfg(test)]
+    if super::environment::skip_binary_assert() {
+        return crate::initial_prompt::write_private(&home.join(TOKEN_LEAF), br#"{"refresh_token":"fixture-only"}"#);
+    }
+    let mut command = std::process::Command::new("python3");
+    command
+        .args(["-I", "-c", OWNER_SCRIPT])
+        .arg(binary)
+        .arg(source)
+        .arg(home);
+    // Includes lock waiting as well as the bounded vendor/keychain commands.
+    let output = super::environment::run_agy_bounded(&mut command, std::time::Duration::from_secs(120))?;
+    if !output.status.success() {
+        bail!(
+            "{ERROR_PREFIX}: credential owner could not refresh or seed private token ({})",
+            output.status
+        );
+    }
+    validate_private_token(home)
+}
 
 /// Inspect only the bridge, never the contents or items in the keychain.
 pub(super) fn validate_bridge(home: &Path, source: Option<&Path>) -> anyhow::Result<()> {

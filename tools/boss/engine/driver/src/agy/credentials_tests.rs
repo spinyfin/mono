@@ -3,6 +3,19 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::ExitStatusExt;
 
 #[test]
+fn credential_owner_serializes_host_refresh_and_isolates_concurrent_workers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let helper = tmp.path().join("credential_owner.py");
+    fs::write(&helper, OWNER_SCRIPT).unwrap();
+    let mut command = std::process::Command::new("python3");
+    command
+        .args(["-c", include_str!("credential_owner_tests.py")])
+        .arg(helper);
+    let output = super::super::environment::run_agy_bounded(&mut command, std::time::Duration::from_secs(60)).unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
 fn bridge_follows_atomic_replacement_and_rejects_missing_empty_or_wrong_store() {
     let tmp = tempfile::tempdir().unwrap();
     let host = tmp.path().join("host-keychain");

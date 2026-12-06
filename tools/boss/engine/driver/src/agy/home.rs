@@ -3,8 +3,8 @@
 //! The invariant this module enforces is not "each run has a directory":
 //! no two concurrent `agy` runs share a mutable `agy` state artifact, and
 //! the host login home's `~/.gemini` is never one of those artifacts. The login
-//! keychain file is the deliberate credential exception, bridged through
-//! [`crate::scoped_home`].
+//! keychain bridge is for host tools; agy itself uses a private token seeded
+//! by the single credential owner in [`super::credentials`].
 
 use crate::ExecutionWorkspaceKind;
 use crate::scoped_home::trust_path_variants;
@@ -596,7 +596,7 @@ fn provision_home(
     super::credentials::record_inventory(&process_home, &control_dir, "provisioned")?;
     delegates.context("delegating host tool state into scoped agy HOME")?;
     if !skip_posture_assert() {
-        environment.validate_credentials_bridge()?;
+        environment.seed_credentials()?;
     }
 
     assert_agy_posture(&process_home, workspace)?;
