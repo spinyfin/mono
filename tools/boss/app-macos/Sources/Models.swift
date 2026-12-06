@@ -874,6 +874,9 @@ struct WorkMergeIntent: Hashable {
     var approvedHeadSha: String? = nil
     /// The PR head the engine last compared against the approved one.
     var decidedHeadSha: String? = nil
+    /// Engine-authored SHA when the ended finding applies to an older head.
+    /// Render this; do not infer staleness from `decidedHeadSha` or length.
+    var staleHeadSha: String? = nil
     /// Engine code for why it ended.
     var reason: String? = nil
     /// Engine-authored sentence: why it ended and what to do.
@@ -891,6 +894,7 @@ struct WorkMergeIntent: Hashable {
             status: status,
             approvedHeadSha: object["approved_head_sha"] as? String,
             decidedHeadSha: object["decided_head_sha"] as? String,
+            staleHeadSha: object["stale_head_sha"] as? String,
             reason: object["reason"] as? String,
             detail: object["detail"] as? String,
             automaticMerges: (object["automatic_merges"] as? NSNumber)?.intValue ?? 0
@@ -933,6 +937,12 @@ struct WorkMergeIntent: Hashable {
             lines.append("Re-merged automatically \(automaticMerges)×")
         }
         return lines
+    }
+
+    /// Prefix the engine wants on an older-head finding. Empty when the
+    /// finding applies to the current head or the engine did not flag it.
+    var staleHeadPrefix: String {
+        staleHeadSha.map { "Older head \(Self.short($0)): " } ?? ""
     }
 
     private static func short(_ sha: String) -> String { String(sha.prefix(7)) }

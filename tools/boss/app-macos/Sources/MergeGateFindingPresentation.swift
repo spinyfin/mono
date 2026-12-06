@@ -5,6 +5,10 @@ import SwiftUI
 /// merge status popover shows a one-line gate headline, a short first-sentence
 /// summary, and structured, non-hyphenated details behind a disclosure.
 struct MergeGateFindingPresentation: Equatable {
+    /// Inline summary cap shared by every gate-finding parse. Truncation
+    /// is independent of stale-head labelling, which the engine owns.
+    static let maxInlineSummaryChars = 120
+
     let headline: String
     let summary: String?
     let details: [String]
@@ -46,15 +50,26 @@ struct MergeGateFindingPresentation: Equatable {
         defaultHeadline: String
     ) -> (String, String) {
         let prefixes = [
-            "Review before merging again:",
-            "Review before merging:",
+            "Review before merging again",
+            "Review before merging",
         ]
         for prefix in prefixes where text.hasPrefix(prefix) {
-            let rest = String(text.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-            return ("Merge blocked: review needed", rest)
-        }
-        if text == "Review before merging" || text == "Review before merging again" {
-            return ("Merge blocked: review needed", "")
+            let afterPrefix = text.dropFirst(prefix.count)
+            if afterPrefix.hasPrefix(":") {
+                let rest = String(afterPrefix.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+                return ("Merge blocked: review needed", rest)
+            }
+            if afterPrefix.hasPrefix(" ("), let closeIdx = afterPrefix.firstIndex(of: ")") {
+                let qualifier = String(afterPrefix[afterPrefix.index(afterPrefix.startIndex, offsetBy: 1)...closeIdx])
+                let afterParen = afterPrefix[afterPrefix.index(after: closeIdx)...]
+                if afterParen.hasPrefix(":") {
+                    let rest = String(afterParen.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+                    return ("Merge blocked: review needed \(qualifier)", rest)
+                }
+            }
+            if afterPrefix.isEmpty {
+                return ("Merge blocked: review needed", "")
+            }
         }
         let headline = isReviewGate ? "Merge blocked: review needed" : defaultHeadline
         return (headline, text)
@@ -211,8 +226,10 @@ struct MergeGateFindingPresentation: Equatable {
     }
 
     /// Extracts the first sentence outside backtick spans. If no sentence boundary
-    /// is found within 220 characters, truncates cleanly at a word boundary.
+    /// is found within `maxInlineSummaryChars`, truncates cleanly at a word
+    /// boundary so the inline summary stays concise and never becomes a wall of text.
     static func splitFirstSentence(_ line: String) -> (sentence: String, remainder: String?, truncated: Bool) {
+        let maxInlineChars = maxInlineSummaryChars
         let chars = Array(line)
         var inBackticks = false
         var i = 0
@@ -232,7 +249,7 @@ struct MergeGateFindingPresentation: Equatable {
                         let remainder = isEndOfString
                             ? nil
                             : String(chars[(i + 1)...]).trimmingCharacters(in: .whitespaces)
-                        if sentence.count <= 240 {
+                        if sentence.count <= maxInlineChars {
                             return (sentence, remainder?.isEmpty == true ? nil : remainder, false)
                         }
                         break
@@ -242,11 +259,11 @@ struct MergeGateFindingPresentation: Equatable {
             i += 1
         }
 
-        if line.count <= 220 {
+        if line.count <= maxInlineChars {
             return (line, nil, false)
         }
 
-        let limit = line.index(line.startIndex, offsetBy: 200)
+        let limit = line.index(line.startIndex, offsetBy: min(100, line.count))
         let prefix = line[..<limit]
         let cutIdx = prefix.lastIndex(where: { $0.isWhitespace }) ?? limit
         let truncated = String(line[..<cutIdx]).trimmingCharacters(in: .whitespaces) + "…"

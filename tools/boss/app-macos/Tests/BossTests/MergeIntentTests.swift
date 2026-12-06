@@ -76,8 +76,15 @@ final class MergeIntentTests: XCTestCase {
         )
         XCTAssertFalse(ended.isActive)
         XCTAssertEqual(ended.decidedHeadSha, fixed)
+        XCTAssertNil(ended.staleHeadSha)
         XCTAssertEqual(ended.reason, "no_decision")
         XCTAssertEqual(ended.detail, explanation)
+
+        var stalePayload = intentPayload(status: "needs_review", ended: true)
+        stalePayload["stale_head_sha"] = fixed
+        let stale = try XCTUnwrap(WorkMergeIntent.parse(stalePayload))
+        XCTAssertEqual(stale.staleHeadSha, fixed)
+        XCTAssertEqual(stale.staleHeadPrefix, "Older head \(String(fixed.prefix(7))): ")
     }
 
     func testAPayloadWithoutARequestDecodesAsNone() throws {

@@ -204,7 +204,7 @@ struct WorkCardStatus: Equatable, Identifiable {
         if context.showsCIAutoFixedBadge && context.ciFailureBadge == nil {
             detailLines.append("CI was automatically fixed.")
         }
-        result.detail = detailLines.joined(separator: "\n")
+        result.detail = detailLines.uniquedLines().joined(separator: "\n")
         return result
     }
 
@@ -363,7 +363,7 @@ struct WorkCardStatus: Equatable, Identifiable {
         if task.aiReviewState == "reviewed_with_findings" {
             detailLines.append("Finding count is not supplied by the engine.")
         }
-        result.detail = detailLines.joined(separator: "\n")
+        result.detail = detailLines.uniquedLines().joined(separator: "\n")
         result.link = pr
         return ResolvedReview(status: result, hasSignal: hasSignal)
     }
@@ -455,7 +455,6 @@ struct WorkCardStatus: Equatable, Identifiable {
         let blocking = task.mergeBlockingState
         let resolving = blocking?.kind == MergeBlockingKind.resolvingConflict || task.mergeQueueState == "resolving_conflicts"
             || (context.column == .doing && task.status == "blocked" && task.blockedReason == "merge_conflict")
-        var presentsEndedIntentReason = false
         var presentsQueueState = false
         var presentsBlockingStatusLine = false
         var readinessDetail: String? = nil
@@ -483,8 +482,11 @@ struct WorkCardStatus: Equatable, Identifiable {
         } else if blocking?.kind == MergeBlockingKind.queueRejected || blocking?.kind == MergeBlockingKind.mergeBlocked {
             let rawReason = blocking?.statusLine ?? "request rejected"
             let isMergeBlocked = blocking?.kind == MergeBlockingKind.mergeBlocked
-            let isReviewGate = task.mergeIntent?.status == "needs_review"
-                || rawReason.hasPrefix("Review before merging")
+            // Review-gate headline follows the blocking text, not merely a
+            // coexisting needs_review intent: a queue error can sit next to
+            // a distinct ended finding.
+            let isReviewGate = rawReason.hasPrefix("Review before merging")
+                || (isMergeBlocked && task.mergeIntent?.status == "needs_review")
             let defaultHeadline = isMergeBlocked ? "Merge blocked" : "Merge: \(blocking?.badgeLabel ?? "request rejected")"
             let presentation = MergeGateFindingPresentation.parse(
                 rawText: rawReason,
@@ -497,7 +499,6 @@ struct WorkCardStatus: Equatable, Identifiable {
                           popoverTitle: presentation.headline,
                           findingSummary: presentation.summary,
                           findingDetails: presentation.details)
-            presentsEndedIntentReason = isMergeBlocked
             presentsBlockingStatusLine = blocking?.kind == MergeBlockingKind.queueRejected
         } else if task.mergeQueueState == "queued" && queue?.isTrunkTerminal != true {
             let position = queue?.position.map { ", position \($0)" } ?? ""
@@ -527,18 +528,28 @@ struct WorkCardStatus: Equatable, Identifiable {
             result.tone = task.prMergeableState == "mergeable" ? .good : .neutral
             result.summary = task.prMergeableState == "mergeable" ? "Merge: no conflicts" : "Merge: mergeability unknown"
         }
+        // Suppress the ended-intent explanation only when the blocking
+        // presentation already is that explanation. A queue error must not
+        // erase a distinct needs_review finding.
+        var presentsEndedIntentFinding = blockingAlreadyPresentsIntent(blocking, intentDetail: task.mergeIntent?.detail)
+        if !presentsEndedIntentFinding,
+           let intent = task.mergeIntent,
+           shouldPresentEndedIntentFinding(intent, blocking: blocking),
+           let finding = endedIntentFinding(intent: intent, defaultHeadline: result.summary) {
+            result.findingSummary = finding.summary
+            result.findingDetails = finding.details
+            presentsEndedIntentFinding = true
+        }
         // CI-caused rejection belongs to CI alone; an ended intent stays neutral.
         let dequeued = [MergeBlockingKind.queueRejected, MergeBlockingKind.queueRejectedCi, MergeBlockingKind.queueRejectedConflict].contains(blocking?.kind ?? "")
-        // merge_blocked projects the ended intent reason used by the summary.
-        // Compose its metadata here instead of adding two full explanations.
-        let blockDetail: String? = if presentsEndedIntentReason {
+        let blockDetail: String? = if blocking?.kind == MergeBlockingKind.mergeBlocked {
             nil
         } else if let blocking, !(presentsBlockingStatusLine && blocking.tooltip == blocking.statusLine) {
             dequeued ? "Dequeued: " + blocking.tooltip : blocking.tooltip
         } else {
             nil
         }
-        let intentDetail = presentsEndedIntentReason
+        let intentDetail = presentsEndedIntentFinding
             ? task.mergeIntent?.popoverDetailLines.joined(separator: "\n") : task.mergeIntent?.popoverText
         var detailLines: [String] = unrequested ? ["Merge has not been requested yet."] : []
         detailLines.append(contentsOf: [
@@ -572,9 +583,57 @@ struct WorkCardStatus: Equatable, Identifiable {
             MergePopoverDiagnostics.reportUnknownReviewState(task: task, pr: pr)
             detailLines.append("Review state unknown")
         }
-        result.detail = detailLines.joined(separator: "\n")
+        result.detail = detailLines.uniquedLines().joined(separator: "\n")
         result.link = pr
         return result
+    }
+
+    /// True when `merge_blocked` is the ended intent, or a queue rejection
+    /// reused that intent's own sentence as its status line.
+    private static func blockingAlreadyPresentsIntent(_ blocking: WorkMergeBlockingState?, intentDetail: String?) -> Bool {
+        guard let blocking else { return false }
+        if blocking.kind == MergeBlockingKind.mergeBlocked { return true }
+        guard let detail = intentDetail, !detail.isEmpty else { return false }
+        return blocking.statusLine == detail || blocking.tooltip == detail
+    }
+
+    private static func shouldPresentEndedIntentFinding(
+        _ intent: WorkMergeIntent,
+        blocking: WorkMergeBlockingState?
+    ) -> Bool {
+        guard !intent.isActive, let raw = intent.detail, !raw.isEmpty else { return false }
+        if intent.staleHeadSha != nil { return true }
+        if raw.hasPrefix("Review before merging") { return true }
+        // A queue (or other) block that is not the ended intent itself must
+        // still surface a distinct needs_review explanation.
+        return intent.status == "needs_review"
+            && blocking != nil
+            && blocking?.kind != MergeBlockingKind.mergeBlocked
+    }
+
+    /// Structured summary plus disclosure for an ended review-gate finding
+    /// (or an engine-flagged stale head). Stale labelling comes only from
+    /// `staleHeadSha`; summary truncation is independent of that flag.
+    private static func endedIntentFinding(
+        intent: WorkMergeIntent,
+        defaultHeadline: String
+    ) -> (summary: String, details: [String])? {
+        guard !intent.isActive, let raw = intent.detail, !raw.isEmpty else { return nil }
+        let isReviewGate = intent.status == "needs_review" || raw.hasPrefix("Review before merging")
+        guard isReviewGate || intent.staleHeadSha != nil else { return nil }
+        let presentation = MergeGateFindingPresentation.parse(
+            rawText: raw,
+            isReviewGate: isReviewGate,
+            defaultHeadline: defaultHeadline
+        )
+        let headPrefix = intent.staleHeadPrefix
+        if let summary = presentation.summary, !summary.isEmpty {
+            return (headPrefix + summary, presentation.details)
+        }
+        if !headPrefix.isEmpty {
+            return (headPrefix + "previous merge check", presentation.details)
+        }
+        return (presentation.headline, presentation.details)
     }
 
     private static func worker(_ context: WorkCardSnapshotContext) -> Self {
@@ -671,5 +730,14 @@ struct WorkCardStatus: Equatable, Identifiable {
             detail: reasons.joined(separator: "\n"),
             link: pr
         )
+    }
+}
+
+extension Array where Element == String {
+    /// Keeps first occurrence of each line. Used where independent sources
+    /// can emit the same sentence onto one popover.
+    func uniquedLines() -> [String] {
+        var seen = Set<String>()
+        return filter { seen.insert($0).inserted }
     }
 }

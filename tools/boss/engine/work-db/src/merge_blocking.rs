@@ -195,13 +195,15 @@ pub(crate) struct TrunkIntentSummary {
 }
 
 /// Per-task signals loaded from side tables in batch.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, bon::Builder)]
+#[builder(on(String, into))]
 pub(crate) struct MergeBlockingSignals {
     pub trunk_intent: Option<TrunkIntentSummary>,
     pub has_active_conflict_resolution: bool,
     pub stopped_conflict_reason: Option<String>,
     pub has_github_ci_eviction: bool,
     pub has_github_conflict_eviction: bool,
+    pub pr_head_sha: Option<String>,
 }
 
 /// Attach `merge_blocking_state` to every non-revision, non-terminal PR-bearing
@@ -233,6 +235,7 @@ pub(crate) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
         }
         let sig = signals.get(&task.id);
         task.merge_blocking_state = resolve(task, sig);
+        apply_stale_head_on_intent(task, sig);
     }
 }
 
@@ -242,6 +245,21 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
     let placeholders = sql_placeholders(ids.len());
 
     let mut result: HashMap<String, MergeBlockingSignals> = HashMap::new();
+
+    // 0. Current PR head SHA per candidate so ended merge requests on older
+    //    heads can be identified and cleared once a later check covers them.
+    if table_has_column(conn, "tasks", "pr_head_sha")? {
+        let head_sql = format!("SELECT id, pr_head_sha FROM tasks WHERE id IN ({placeholders})");
+        let mut stmt = conn.prepare(&head_sql)?;
+        let head_rows = collect_rows(stmt.query_map(params_from_iter(ids.iter().copied()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?)?;
+        for (id, pr_head_sha) in head_rows {
+            if let Some(sha) = pr_head_sha.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+                result.entry(id).or_default().pr_head_sha = Some(sha);
+            }
+        }
+    }
 
     // 1. Latest Trunk merge intent per work_item_id matching the current PR.
     //    Active rows take precedence over terminal ones; among terminal ones,
@@ -541,17 +559,53 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
     // 4. Ended standing merge request that needs attention on this card.
     // A lapsed hand removal is informational: the PR is mergeable again and
     // the person can merge when ready. It must not demote Ready.
+    // When the PR head has moved past `decided_head_sha` and a later check
+    // covers the current head, stop gating/alarming on the stale head.
+    // Otherwise, when the head moved without a covering check yet, say which
+    // older head the warning applies to.
     if let Some(intent) = task.merge_intent.as_ref()
         && matches!(
             intent.status.as_str(),
             MERGE_INTENT_NEEDS_REVIEW | MERGE_INTENT_LAPSED | MERGE_INTENT_INVALIDATED
         )
     {
-        if intent.reason.as_deref() == Some(MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE) {
-            let detail = intent
-                .detail
-                .clone()
-                .unwrap_or_else(|| "Removed from the merge queue".to_owned());
+        let current_head = signals
+            .and_then(|s| s.pr_head_sha.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let decided_head = intent
+            .decided_head_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let older_head = match (decided_head, current_head) {
+            (Some(decided), Some(current)) if !same_head_sha(decided, current) => {
+                if later_check_covers_current_head(task, current) {
+                    None
+                } else {
+                    Some((decided, current))
+                }
+            }
+            _ => None,
+        };
+        let suppress_stale_intent =
+            matches!((decided_head, current_head), (Some(d), Some(c)) if !same_head_sha(d, c)) && older_head.is_none();
+        if !suppress_stale_intent {
+            let base_detail = if intent.reason.as_deref() == Some(MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE) {
+                intent
+                    .detail
+                    .clone()
+                    .unwrap_or_else(|| "Removed from the merge queue".to_owned())
+            } else {
+                intent
+                    .detail
+                    .clone()
+                    .unwrap_or_else(|| "Merge request needs attention".to_owned())
+            };
+            let detail = match older_head {
+                Some((decided, current)) => annotate_older_head_detail(&base_detail, decided, current),
+                None => base_detail,
+            };
             return Some(MergeBlockingState {
                 kind: MERGE_BLOCKING_KIND_MERGE_BLOCKED.to_owned(),
                 badge_label: "Merge blocked".to_owned(),
@@ -559,16 +613,6 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
                 tooltip: detail,
             });
         }
-        let detail = intent
-            .detail
-            .clone()
-            .unwrap_or_else(|| "Merge request needs attention".to_owned());
-        return Some(MergeBlockingState {
-            kind: MERGE_BLOCKING_KIND_MERGE_BLOCKED.to_owned(),
-            badge_label: "Merge blocked".to_owned(),
-            status_line: detail.clone(),
-            tooltip: detail,
-        });
     }
 
     // 5. GitHub PR merge conflict. A deferred conflict still shows a badge;
@@ -601,6 +645,84 @@ fn stopped_conflict(task: &Task) -> MergeBlockingState {
         status_line: "Automatic conflict resolution stopped — needs a human".to_owned(),
         tooltip,
     }
+}
+
+fn same_head_sha(lhs: &str, rhs: &str) -> bool {
+    let a = lhs.trim();
+    let b = rhs.trim();
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    a.len() >= 7
+        && b.len() >= 7
+        && (a.to_ascii_lowercase().starts_with(&b.to_ascii_lowercase())
+            || b.to_ascii_lowercase().starts_with(&a.to_ascii_lowercase()))
+}
+
+fn later_check_covers_current_head(task: &Task, current_head: &str) -> bool {
+    // CI success is not bound to a head SHA on the task row. Treating a
+    // leftover `ci_required_state == success` as covering the current head
+    // would drop the older-head warning after a push that has not been
+    // checked yet. Only an AI review recorded against this head covers it.
+    task.last_reviewed_sha
+        .as_deref()
+        .is_some_and(|sha| same_head_sha(sha, current_head))
+        && matches!(
+            task.ai_review_state.as_deref(),
+            Some(
+                super::AI_REVIEW_STATE_REVIEWED_ALL_CLEAR
+                    | super::AI_REVIEW_STATE_REVIEWED_CLEAN_PENDING
+                    | super::AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS
+            )
+        )
+}
+
+/// Stamp `MergeIntent::stale_head_sha` from the current PR head so clients
+/// render engine-owned staleness instead of guessing from detail length.
+fn apply_stale_head_on_intent(task: &mut Task, signals: Option<&MergeBlockingSignals>) {
+    let Some(intent) = task.merge_intent.as_mut() else {
+        return;
+    };
+    if intent.is_active()
+        || !matches!(
+            intent.status.as_str(),
+            MERGE_INTENT_NEEDS_REVIEW | MERGE_INTENT_LAPSED | MERGE_INTENT_INVALIDATED
+        )
+    {
+        intent.stale_head_sha = None;
+        return;
+    }
+    let current_head = signals
+        .and_then(|s| s.pr_head_sha.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let decided_head = intent
+        .decided_head_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    intent.stale_head_sha = match (decided_head, current_head) {
+        (Some(decided), Some(current)) if !same_head_sha(decided, current) => Some(decided.to_owned()),
+        _ => None,
+    };
+}
+
+fn short_sha(sha: &str) -> &str {
+    let trimmed = sha.trim();
+    &trimmed[..trimmed.len().min(7)]
+}
+
+fn annotate_older_head_detail(detail: &str, decided: &str, current: &str) -> String {
+    let decided_short = short_sha(decided);
+    let current_short = short_sha(current);
+    for prefix in ["Review before merging again:", "Review before merging:"] {
+        if let Some(rest) = detail.strip_prefix(prefix) {
+            let label = prefix.trim_end_matches(':');
+            let rest = rest.trim_start();
+            return format!("{label} (older head {decided_short}, current head {current_short}): {rest}");
+        }
+    }
+    format!("For older head {decided_short} (current head {current_short}): {detail}")
 }
 
 fn resolving_conflict() -> MergeBlockingState {
@@ -884,6 +1006,10 @@ mod tests {
         assert!(!item.ready_for_review);
         assert_eq!(item.review_section, Some(ReviewSection::Blocked));
 
+        db.connect()
+            .unwrap()
+            .execute("UPDATE tasks SET pr_head_sha = 'bbbbbbb' WHERE id = ?1", [&chore_id])
+            .unwrap();
         db.end_merge_intent(
             &intent.id,
             &crate::MergeIntentEnd {
@@ -1346,6 +1472,286 @@ mod tests {
         assert_eq!(
             resolving.merge_blocking_state.as_ref().map(|s| s.kind.as_str()),
             Some(MERGE_BLOCKING_KIND_RESOLVING_CONFLICT)
+        );
+    }
+
+    #[test]
+    fn stale_ended_intent_identifies_older_head_and_clears_when_later_check_covers_new_head() {
+        let db = test_db();
+        let (product_id, chore_id) = seed_review_chore(&db, "stale-head");
+        let intent = db.record_merge_intent(&chore_id, PR, Some("e004907000")).unwrap();
+        db.end_merge_intent(
+            &intent.id,
+            &crate::MergeIntentEnd {
+                status: MERGE_INTENT_NEEDS_REVIEW,
+                reason: boss_protocol::MERGE_INTENT_REASON_NO_DECISION,
+                detail: Some("Review before merging: The AFTER patch dropped tests.".to_owned()),
+                decided_head_sha: Some("72498e1000".to_owned()),
+            },
+        )
+        .unwrap();
+
+        // Same head: warning still gates even when CI is green.
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET pr_head_sha = '72498e1000', ci_required_state = 'success', pr_mergeable_state = 'mergeable' WHERE id = ?1",
+                [&chore_id],
+            )
+            .unwrap();
+        let same_head = get_chore(&db, &product_id, &chore_id);
+        let blocking = same_head.merge_blocking_state.as_ref().expect("same head still blocks");
+        assert_eq!(blocking.kind, MERGE_BLOCKING_KIND_MERGE_BLOCKED);
+        assert_eq!(
+            blocking.status_line,
+            "Review before merging: The AFTER patch dropped tests."
+        );
+
+        // Head moved on, no later check covers current head yet: identifies which head it applies to.
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET pr_head_sha = 'a73b10d540', ci_required_state = 'in_progress' WHERE id = ?1",
+                [&chore_id],
+            )
+            .unwrap();
+        let moved_uncovered = get_chore(&db, &product_id, &chore_id);
+        let blocking = moved_uncovered
+            .merge_blocking_state
+            .as_ref()
+            .expect("uncovered new head still warns");
+        assert_eq!(blocking.kind, MERGE_BLOCKING_KIND_MERGE_BLOCKED);
+        assert!(
+            blocking.status_line.contains("older head 72498e1"),
+            "{}",
+            blocking.status_line
+        );
+        assert!(
+            blocking.status_line.contains("current head a73b10d"),
+            "{}",
+            blocking.status_line
+        );
+
+        // Later CI success is not bound to this head, so the annotated warning stays.
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET ci_required_state = 'success', pr_mergeable_state = 'mergeable', last_reviewed_sha = '2a1fb2d000' WHERE id = ?1",
+                [&chore_id],
+            )
+            .unwrap();
+        let moved_ci_green = get_chore(&db, &product_id, &chore_id);
+        let blocking = moved_ci_green
+            .merge_blocking_state
+            .as_ref()
+            .expect("unbound CI success does not cover a new head");
+        assert_eq!(blocking.kind, MERGE_BLOCKING_KIND_MERGE_BLOCKED);
+        assert!(
+            blocking.status_line.contains("older head 72498e1"),
+            "{}",
+            blocking.status_line
+        );
+        assert_eq!(
+            moved_ci_green
+                .merge_intent
+                .as_ref()
+                .and_then(|i| i.stale_head_sha.as_deref()),
+            Some("72498e1000")
+        );
+
+        // Later AI review on current head (even without CI) stops gating/alarming.
+        let mut reviewed_task = base_task();
+        reviewed_task.ci_required_state = None;
+        reviewed_task.last_reviewed_sha = Some("a73b10d540".to_owned());
+        reviewed_task.ai_review_state = Some(crate::AI_REVIEW_STATE_REVIEWED_ALL_CLEAR.to_owned());
+        let mut intent_val = ended_intent(
+            MERGE_INTENT_NEEDS_REVIEW,
+            Some(boss_protocol::MERGE_INTENT_REASON_NO_DECISION),
+            Some("Review before merging: The AFTER patch dropped tests."),
+        );
+        intent_val.decided_head_sha = Some("72498e1000".to_owned());
+        reviewed_task.merge_intent = Some(intent_val.clone());
+        let sig = MergeBlockingSignals {
+            pr_head_sha: Some("a73b10d540".to_owned()),
+            ..MergeBlockingSignals::default()
+        };
+        assert_eq!(resolve(&reviewed_task, Some(&sig)), None);
+
+        reviewed_task.ai_review_state = Some(crate::AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS.to_owned());
+        assert_eq!(
+            resolve(&reviewed_task, Some(&sig)),
+            None,
+            "reviewed_with_findings on the current head also covers"
+        );
+    }
+
+    #[test]
+    fn ci_success_left_from_previous_head_does_not_cover_new_head() {
+        let mut task = base_task();
+        task.ci_required_state = Some("success".to_owned());
+        task.pr_mergeable_state = Some("mergeable".to_owned());
+        let mut intent = ended_intent(
+            MERGE_INTENT_NEEDS_REVIEW,
+            Some(boss_protocol::MERGE_INTENT_REASON_NO_DECISION),
+            Some("Review before merging: The AFTER patch dropped tests."),
+        );
+        intent.decided_head_sha = Some("aaaaaaa111".to_owned());
+        task.merge_intent = Some(intent);
+        let sig = MergeBlockingSignals {
+            pr_head_sha: Some("bbbbbbb222".to_owned()),
+            ..MergeBlockingSignals::default()
+        };
+        let blocking = resolve(&task, Some(&sig)).expect("stale warning remains");
+        assert_eq!(blocking.kind, MERGE_BLOCKING_KIND_MERGE_BLOCKED);
+        assert!(
+            blocking.status_line.contains("older head aaaaaaa"),
+            "{}",
+            blocking.status_line
+        );
+        assert!(
+            blocking.status_line.contains("current head bbbbbbb"),
+            "{}",
+            blocking.status_line
+        );
+    }
+
+    #[test]
+    fn annotate_older_head_detail_rewrites_known_prefixes_and_falls_back() {
+        struct Case {
+            name: &'static str,
+            detail: &'static str,
+            expect: &'static str,
+        }
+        let cases = [
+            Case {
+                name: "review-before-merging prefix",
+                detail: "Review before merging: The AFTER patch dropped tests.",
+                expect: "Review before merging (older head 72498e1, current head a73b10d): The AFTER patch dropped tests.",
+            },
+            Case {
+                name: "review-before-merging-again prefix",
+                detail: "Review before merging again: Semantic conflict still needs a person.",
+                expect: "Review before merging again (older head 72498e1, current head a73b10d): Semantic conflict still needs a person.",
+            },
+            Case {
+                name: "generic fallback",
+                detail: "Removed from the merge queue",
+                expect: "For older head 72498e1 (current head a73b10d): Removed from the merge queue",
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                annotate_older_head_detail(case.detail, "72498e1000", "a73b10d540"),
+                case.expect,
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn same_head_sha_accepts_prefix_match_and_rejects_short_or_mismatched() {
+        struct Case {
+            name: &'static str,
+            lhs: &'static str,
+            rhs: &'static str,
+            expect: bool,
+        }
+        let cases = [
+            Case {
+                name: "exact",
+                lhs: "72498e1000",
+                rhs: "72498e1000",
+                expect: true,
+            },
+            Case {
+                name: "case-insensitive",
+                lhs: "72498E1000",
+                rhs: "72498e1000",
+                expect: true,
+            },
+            Case {
+                name: "prefix of at least 7",
+                lhs: "72498e1",
+                rhs: "72498e1000abcd",
+                expect: true,
+            },
+            Case {
+                name: "shorter than 7 does not prefix-match",
+                lhs: "72498e",
+                rhs: "72498e1000",
+                expect: false,
+            },
+            Case {
+                name: "mismatched",
+                lhs: "72498e1000",
+                rhs: "a73b10d540",
+                expect: false,
+            },
+        ];
+        for case in cases {
+            assert_eq!(same_head_sha(case.lhs, case.rhs), case.expect, "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn stale_ended_intent_lapsed_queue_removal_and_missing_heads() {
+        let mut lapsed = base_task();
+        let mut intent = ended_intent(
+            MERGE_INTENT_LAPSED,
+            Some(MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE),
+            Some("Removed from the merge queue"),
+        );
+        intent.decided_head_sha = Some("72498e1000".to_owned());
+        lapsed.merge_intent = Some(intent);
+        let moved = MergeBlockingSignals {
+            pr_head_sha: Some("a73b10d540".to_owned()),
+            ..MergeBlockingSignals::default()
+        };
+        let blocking = resolve(&lapsed, Some(&moved)).expect("lapsed queue removal still surfaces");
+        assert_eq!(blocking.kind, MERGE_BLOCKING_KIND_MERGE_BLOCKED);
+        assert_eq!(
+            blocking.status_line,
+            "For older head 72498e1 (current head a73b10d): Removed from the merge queue"
+        );
+
+        apply_stale_head_on_intent(&mut lapsed, Some(&moved));
+        assert_eq!(
+            lapsed.merge_intent.as_ref().and_then(|i| i.stale_head_sha.as_deref()),
+            Some("72498e1000")
+        );
+
+        let mut missing_current = lapsed.clone();
+        apply_stale_head_on_intent(&mut missing_current, Some(&MergeBlockingSignals::default()));
+        assert_eq!(
+            missing_current
+                .merge_intent
+                .as_ref()
+                .and_then(|i| i.stale_head_sha.as_ref()),
+            None,
+            "no current head means the engine cannot mark the finding stale"
+        );
+
+        let mut missing_decided = base_task();
+        missing_decided.merge_intent = Some(ended_intent(
+            MERGE_INTENT_NEEDS_REVIEW,
+            Some(boss_protocol::MERGE_INTENT_REASON_NO_DECISION),
+            Some("Review before merging: The AFTER patch dropped tests."),
+        ));
+        apply_stale_head_on_intent(&mut missing_decided, Some(&moved));
+        assert_eq!(
+            missing_decided
+                .merge_intent
+                .as_ref()
+                .and_then(|i| i.stale_head_sha.as_ref()),
+            None,
+            "no decided head means the engine cannot mark the finding stale"
+        );
+        let same_head_blocking = resolve(&missing_decided, Some(&moved)).expect("still merge_blocked");
+        assert_eq!(same_head_blocking.kind, MERGE_BLOCKING_KIND_MERGE_BLOCKED);
+        assert_eq!(
+            same_head_blocking.status_line, "Review before merging: The AFTER patch dropped tests.",
+            "missing decided head is not rewritten as an older-head warning"
         );
     }
 }
