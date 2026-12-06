@@ -703,6 +703,9 @@ pub enum FrontendRequest {
         run_id: String,
     },
 
+    /// Read-only redacted excerpt of recent interactive coordinator messages; replies with [`FrontendEvent::CoordinatorConversation`].
+    GetCoordinatorConversation(CoordinatorConversationQuery),
+
     /// Read the stored coordinator session handoff (see
     /// [`CoordinatorHandoffView`]), or `None` when no coordinator session
     /// has ever written one. Backs `boss handoff show`. Replies with

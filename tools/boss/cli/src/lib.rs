@@ -93,6 +93,7 @@ pub(crate) use serde::Serialize;
 mod attach;
 mod buildkite_release;
 mod context;
+mod coordinator;
 mod pr;
 mod propose;
 mod repo_resolution;
@@ -388,6 +389,10 @@ pub(crate) async fn run_cli(cli: Cli) -> Result<(), CliError> {
         Commands::Gatekeeper { command } => {
             let ctx = RunContext::from_flags(&cli.global)?;
             gatekeeper::run(command, &ctx).await
+        }
+        Commands::Coordinator { command } => {
+            let ctx = RunContext::from_flags(&cli.global)?;
+            coordinator::run(command, &ctx).await
         }
         Commands::Guidance { command } => {
             let ctx = RunContext::from_flags(&cli.global)?;

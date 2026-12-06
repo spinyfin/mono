@@ -38,6 +38,22 @@ impl ServerState {
                 .current_boss_pid()
                 .zip(peer_pid)
                 .is_some_and(|(root, pid)| is_descendant_of_any(pid, &[root]));
+        // Interactive coordinator conversation reads are confined exclusively
+        // to the authenticated background coordinator (verified kernel peer
+        // pid). Workers, progression sessions, interactive sessions, unknown
+        // callers, and connections without kernel peer identity are denied.
+        if matches!(request, R::GetCoordinatorConversation(_)) {
+            if matches!(peer, PeerClass::BackgroundCoordinator) && peer_pid.is_some() {
+                return None;
+            }
+            return Some(WorkerTierDenial {
+                verb: variant_name(request),
+                reason: WorkerTierDenialReason::CoordinatorOnly,
+                message: "Only the engine's background coordinator may read interactive coordinator conversation."
+                    .to_owned(),
+                use_instead: None,
+            });
+        }
         let reason = if human_only && (background || interactive) {
             WorkerTierDenialReason::HumanOnly
         } else if background {

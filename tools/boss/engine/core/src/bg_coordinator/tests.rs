@@ -41,6 +41,10 @@ fn environment_refuses_other_sessions_and_installs_the_guard_inline() {
         std::fs::read_to_string(paths.directory.join("CLAUDE.md")).unwrap(),
         environment::SYSTEM_PROMPT
     );
+    assert!(environment::SYSTEM_PROMPT.contains("boss coordinator conversation"));
+    assert!(environment::SYSTEM_PROMPT.contains("--grep"));
+    assert!(environment::SYSTEM_PROMPT.contains("<interactive-coordinator-conversation>"));
+    assert!(environment::SYSTEM_PROMPT.contains("cite"));
     assert_eq!(
         std::fs::read_to_string(paths.directory.join(".claude/settings.local.json")).unwrap(),
         settings
@@ -63,8 +67,16 @@ with tempfile.TemporaryDirectory() as directory:
         return permitted({'tool_name': 'Bash', 'tool_input': {'command': command}}, root)
     assert bash('boss task show example')
     assert bash('boss handoff show')
+    assert bash('boss coordinator conversation')
+    assert bash('boss coordinator conversation --since 4h --limit 25 --grep "No space left" --json')
+    assert bash('boss coordinator conversation --before 1765000000000:gen-1:10')
     assert bash('boss gatekeeper notes write ' + str(root / 'scratch/notes.md') + ' --gatekeeper-event gk_1 --spawn-token tok')
     assert not bash('boss handoff show --redeliver')
+    assert not bash('boss coordinator')
+    assert not bash('boss coordinator send "hello"')
+    assert not bash('boss coordinator reset')
+    assert not bash('boss coordinator conversation --socket /tmp/other.sock')
+    assert not bash('boss coordinator conversation --output /tmp/out.txt')
     assert not bash('boss gatekeeper notes write /etc/passwd --gatekeeper-event gk_1 --spawn-token tok')
     assert not permitted([], root)
     assert not permitted({'tool_name': 'Bash', 'tool_input': {

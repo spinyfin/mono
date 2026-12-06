@@ -22,6 +22,14 @@ use boss_protocol::{
 /// Answer while there is no chat service and no recorded startup/runtime error.
 const NOT_RUNNING: &str = "the chat backend is not running";
 
+/// Test-only overrides stored inside [`CoordinatorChatSlot`].
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct CoordinatorChatTestOverrides {
+    pub(super) launch: Option<ChatLaunchContext>,
+    pub(super) conversation_redactor: Option<Arc<dyn boss_engine_coordinator_chat::conversation::ConversationRedactor>>,
+}
+
 /// Live state for the engine's coordinator chat backend, kept inside
 /// [`ServerState`].
 #[derive(Default)]
@@ -38,9 +46,9 @@ pub(super) struct CoordinatorChatSlot {
     /// running and cleared when a healthy service is installed or switched back
     /// to the terminal backend.
     pub(super) failure_reason: Option<String>,
-    /// Test-only overrides merged into `coordinator_chat_launch_context`.
+    /// Test-only overrides for launch settings and conversation redaction.
     #[cfg(test)]
-    pub(super) test_launch_overrides: Option<ChatLaunchContext>,
+    pub(super) test_overrides: CoordinatorChatTestOverrides,
 }
 
 struct AppChatReplacementObserver(std::sync::Weak<ServerState>);
@@ -63,7 +71,7 @@ impl boss_engine_runtime::coordinator_tmux::chat_backend::ChatReplacementObserve
 
 impl ServerState {
     /// The running coordinator chat service, if there is one.
-    fn coordinator_chat(&self) -> Option<Arc<dyn ChatBackend>> {
+    pub(super) fn coordinator_chat(&self) -> Option<Arc<dyn ChatBackend>> {
         self.coordinator_chat
             .lock()
             .expect("coordinator_chat lock")
@@ -112,7 +120,46 @@ impl ServerState {
         self.coordinator_chat
             .lock()
             .expect("coordinator_chat lock")
-            .test_launch_overrides = overrides;
+            .test_overrides
+            .launch = overrides;
+    }
+
+    /// Overrides the redactor used by `GetCoordinatorConversation` in tests.
+    #[cfg(test)]
+    pub(super) fn set_test_conversation_redactor(
+        &self,
+        redactor: Option<Arc<dyn boss_engine_coordinator_chat::conversation::ConversationRedactor>>,
+    ) {
+        self.coordinator_chat
+            .lock()
+            .expect("coordinator_chat lock")
+            .test_overrides
+            .conversation_redactor = redactor;
+    }
+
+    /// Returns the configured test conversation redactor, if any.
+    #[cfg(test)]
+    pub(super) fn test_conversation_redactor(
+        &self,
+    ) -> Option<Arc<dyn boss_engine_coordinator_chat::conversation::ConversationRedactor>> {
+        self.coordinator_chat
+            .lock()
+            .expect("coordinator_chat lock")
+            .test_overrides
+            .conversation_redactor
+            .clone()
+    }
+
+    /// Returns the configured test generation store root override, if any.
+    #[cfg(test)]
+    pub(super) fn test_generation_store_root_override(&self) -> Option<PathBuf> {
+        self.coordinator_chat
+            .lock()
+            .expect("coordinator_chat lock")
+            .test_overrides
+            .launch
+            .as_ref()
+            .and_then(|o| o.generation_store_root_override.clone())
     }
 
     /// Backend selected for the next freshly created coordinator session.
@@ -136,7 +183,7 @@ impl ServerState {
         let (live_service, test_overrides) = {
             let slot = self.coordinator_chat.lock().expect("coordinator_chat lock");
             #[cfg(test)]
-            let overrides = slot.test_launch_overrides.clone();
+            let overrides = slot.test_overrides.launch.clone();
             #[cfg(not(test))]
             let overrides: Option<ChatLaunchContext> = None;
             (slot.live_service.clone(), overrides)

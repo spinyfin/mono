@@ -473,6 +473,74 @@ pub enum CoordinatorChatAgentStatus {
     Unknown,
 }
 
+/// Query parameters for [`crate::FrontendRequest::GetCoordinatorConversation`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CoordinatorConversationQuery {
+    /// Opaque paging cursor (`<ts_ms>:<generation>:<seq>`) to fetch older messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    /// Case-insensitive substring filter applied strictly *after* redaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grep: Option<String>,
+    /// Maximum messages to return (engine default 50, hard cap 200).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// Maximum total UTF-8 bytes of returned message text (engine default 32 KiB, hard cap 64 KiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u32>,
+    /// Inclusive lower time bound (Unix epoch seconds). Defaults to 24h ago.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_epoch_s: Option<i64>,
+    /// Inclusive upper time bound (Unix epoch seconds). Defaults to now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_epoch_s: Option<i64>,
+}
+
+/// Speaker role in a redacted interactive coordinator conversation excerpt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordinatorConversationRole {
+    Owner,
+    Coordinator,
+    #[serde(other)]
+    Unknown,
+}
+
+/// One redacted owner or coordinator message from the interactive coordinator chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CoordinatorConversationMessage {
+    pub generation: String,
+    pub role: CoordinatorConversationRole,
+    pub seq: u64,
+    pub text: String,
+    pub timestamp: String,
+    pub ts_ms: u64,
+}
+
+/// One redacted, nonce-fenced page of recent interactive coordinator conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CoordinatorConversationPage {
+    pub data_warning: String,
+    pub fenced_text: String,
+    #[serde(default)]
+    #[builder(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    #[builder(default)]
+    pub messages: Vec<CoordinatorConversationMessage>,
+    pub since_epoch_s: i64,
+    pub total_matched: usize,
+    #[serde(default)]
+    #[builder(default)]
+    pub truncated_by_bytes: bool,
+    pub until_epoch_s: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

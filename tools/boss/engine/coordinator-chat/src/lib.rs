@@ -18,6 +18,7 @@
 //! fetches, and reconnects with replay. [`retention`] creates and prunes the
 //! per-generation directories the files live in.
 
+pub mod conversation;
 mod images;
 pub mod intent;
 pub mod queue;
