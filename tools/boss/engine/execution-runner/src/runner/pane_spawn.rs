@@ -535,7 +535,9 @@ fn with_tool_guard_experiments(
 
 #[cfg(test)]
 mod launch_options_tests {
-    use super::{runs_ci_remediation_brief, with_tool_guard_experiments, worker_launch_options, worker_launch_options_in};
+    use super::{
+        runs_ci_remediation_brief, with_tool_guard_experiments, worker_launch_options, worker_launch_options_in,
+    };
     use crate::driver::LaunchOptions;
     use crate::feature_flags::{
         BLOCKING_WAITS_EXPERIMENT, CI_WATCH_GUARD_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, ExperimentArm,

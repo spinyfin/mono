@@ -1967,13 +1967,14 @@ pub const TERSE_WORKER_OUTPUT_DIRECTIVE: &str = "**Do not narrate between tool c
 /// launch line aside from Claude's permanent `--autocompact` window.
 /// Later launch experiments append fields here, with [`Default`] leaving
 /// existing call sites on the control path.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, bon::Builder)]
 pub struct LaunchOptions {
     /// Launch Claude without the personal environment: disable skills and slash commands, ignore inherited MCP
     /// servers, exclude the user-level `CLAUDE.md` and `~/.claude/settings.json` via `--setting-sources project,local`
     /// (user `permissions` / `autoMode` settings are dropped; the worker `--settings` file supplies the bypass/auto
     /// acknowledgement keys so treated interactive launches do not stop on "Yes, I accept"), and remove unused
     /// built-in tools by name. `false` keeps today's launch line.
+    #[builder(default)]
     pub lean_environment: bool,
     /// Codex `background_terminal_max_timeout` in milliseconds: the longest
     /// an empty `write_stdin` poll may wait for a running command. `None`
@@ -1995,10 +1996,13 @@ pub struct LaunchOptions {
     /// export [`CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV`] on the worker so cube's
     /// push path skips the gate for this run only. `false` (the default) keeps
     /// every pre-push checkleft gate enforced.
+    #[builder(default)]
     pub skip_prepush_checkleft_gate: bool,
     /// Lower the per-read output cap (see [`experiment_guards`]); the engine arms the ranged-read gate.
+    #[builder(default)]
     pub ranged_reads: bool,
     /// The engine arms the CI-watch gate (see [`experiment_guards`]).
+    #[builder(default)]
     pub ci_watch_guard: bool,
 }
 
