@@ -2125,12 +2125,11 @@ pub async fn update_pr_poll_state(
             work_db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url),
             Ok(Some(_))
         )
+        && let Some(url) = github_queue_url.as_deref()
     {
-        if let Some(url) = github_queue_url.as_deref() {
-            merge_queue_detail = Some(boss_engine_storage_values::merge_queue_section::pending_github_detail(
-                url,
-            ));
-        }
+        merge_queue_detail = Some(boss_engine_storage_values::merge_queue_section::pending_github_detail(
+            url,
+        ));
     }
     // A direct GitHub merge intent is per-row, not a product-wide exception:
     // the first probe after `gh pr merge --auto --squash` can legitimately

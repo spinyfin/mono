@@ -5,13 +5,12 @@ pub(super) async fn accept(
     work_db: &WorkDb,
     publisher: &dyn boss_execution_contracts::ExecutionPublisher,
     event_bus: &EventBus,
-    identity: (&str, &str, &str),
+    identity: (&str, &str, &str, Option<&str>),
     reply: (&Arc<SessionSink>, &str),
     (head_sha, confirmation): (&str, &str),
     reply_already_sent: bool,
-    base_branch: Option<&str>,
 ) {
-    let (product_id, work_item_id, pr_url) = identity;
+    let (product_id, work_item_id, pr_url, base_branch) = identity;
     let (sink, request_id) = reply;
     match work_db.record_confirmed_waiting_merge_intent(work_item_id, pr_url, head_sha, confirmation) {
         Ok(_) => {
