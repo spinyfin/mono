@@ -95,7 +95,7 @@ fn containment_root(execution: &ExecutionRecord, observation: &ObservationConfig
         Some(ingress.directory.clone())
     } else {
         DriverRegistry::default()
-            .require(&execution.driver_id)?
+            .require_for_transcript(&execution.driver_id)?
             .transcript_containment_root(&execution.run_id)?
     })
 }
@@ -149,7 +149,7 @@ pub async fn watermark(
     let root = match &execution.observation {
         Some(observation) => containment_root(execution, observation)?,
         None => DriverRegistry::default()
-            .require(&execution.driver_id)?
+            .require_for_transcript(&execution.driver_id)?
             .transcript_containment_root(&execution.run_id)?,
     };
     let chunk = raw::read_contained(path, root.as_deref(), &checkpoint.cursor, 0).await?;
@@ -397,7 +397,7 @@ async fn poll_source(journal: &SharedJournal, execution: &ExecutionRecord, stamp
     }
     let mut turn_stopped = false;
     if observation.file.is_some() {
-        let driver = DriverRegistry::default().require(&execution.driver_id)?;
+        let driver = DriverRegistry::default().require_for_transcript(&execution.driver_id)?;
         let mut session = driver.progress_session(&ProgressSessionConfig {
             run_id: Some(run.run_id.clone()),
             source: ProgressStreamSource::AgentJsonlFile,
