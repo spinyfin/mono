@@ -1673,9 +1673,16 @@ mod tests {
         // Record two distinct matching entries (different witness closures -> distinct content keys):
         // first recorded (older, later in manifest) stays valid; second recorded (newer, first in manifest)
         // will have its cached binary removed.
-        let valid_bin = record_in(&cache_root, &repo_root, target, &env_key, &exe, &[src_a.clone()])
-            .unwrap()
-            .expect("first entry must cache");
+        let valid_bin = record_in(
+            &cache_root,
+            &repo_root,
+            target,
+            &env_key,
+            &exe,
+            std::slice::from_ref(&src_a),
+        )
+        .unwrap()
+        .expect("first entry must cache");
         let missing_bin = record_in(&cache_root, &repo_root, target, &env_key, &exe, &[src_a, src_b])
             .unwrap()
             .expect("second entry must cache");

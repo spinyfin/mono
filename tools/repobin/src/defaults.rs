@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub use repobin_defaults::{DEFAULTS_FILE_NAME, DefaultsConfig, DefaultsTool, LoadedDefaults, defaults_path};
+pub use repobin_defaults::{DEFAULTS_FILE_NAME, DefaultsConfig, DefaultsTool, LoadedDefaults};
 
 use crate::app::RepobinError;
 
@@ -109,11 +109,12 @@ mod tests {
     use std::fs;
     use std::sync::atomic::AtomicBool;
 
+    use repobin_defaults::defaults_path;
     use tempfile::TempDir;
 
     use super::{
-        DEFAULTS_FILE_NAME, DefaultsConfig, DefaultsTool, defaults_path, load_defaults_at,
-        take_stale_peer_warning_once, write_defaults,
+        DEFAULTS_FILE_NAME, DefaultsConfig, DefaultsTool, load_defaults_at, take_stale_peer_warning_once,
+        write_defaults,
     };
 
     #[test]
