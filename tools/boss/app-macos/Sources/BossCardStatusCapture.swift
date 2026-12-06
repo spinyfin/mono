@@ -284,9 +284,20 @@ enum BossCardStatusCapture {
             showsTerminalButton: true, showsMergeWhenReady: true
         )
 
-        // 6. Long post-conflict-resolution merge gate finding (#4027 shape).
+        // 6. Long post-conflict-resolution merge gate finding (structured gate shape).
         let longFinding = """
-        Review before merging: The repaired patch diverges from the approved patch in two behavioral respects after conflict resolution. (1) `operator_question_flags_require_a_complete_question_and_typed_answer` now rejects an empty `--explanation-file` path instead of reading from standard input when the worker invokes `bossctl_propose_done_with_question`, which breaks legacy callers that pass `-` or rely on `stdin_fallback_reader`. (2) `progression_verbs_pin_their_wire_shapes` drops the fallback branch for `merge_blocking_state` when `decided_head_sha` differs from `approved_head_sha`, causing `work_board_card_status_projection` to omit the conflict-cleared notice on `in_review` cards. Missing tests: `operator_question_flags_require_a_complete_question_and_typed_answer_stdin`, `progression_verbs_pin_their_wire_shapes_fallback`, `merge_blocking_state_preserves_conflict_cleared_footer`. (tools/boss/engine/core/src/merge_intent.rs, tools/boss/engine/core/src/operator_question_flags.rs, tools/boss/engine/work-db/src/merge_blocking.rs, tools/boss/protocol/src/progression_verbs.rs)
+        Review before merging: The conflict-fix result dropped tests and reverted documentation that the original PR change added to `.buildkite/steps/ci_test.py`.
+
+        Differences:
+        - Removed tests: `test_pull_request_checks_out_verified_github_merge_ref_before_bazel`, `merge_ref_has_a_stale_base`, `merge_ref_parents_are_missing`
+        - Reverted docs: the comment explaining why the GitHub merge ref must be checked out before Bazel
+        - Behavior change: the conflict-fix result restores the previous checkout path instead of using the verified merge ref
+
+        Primary concern:
+        The conflict-fix result undoes the original PR change's coverage for a stale or incomplete GitHub merge ref.
+
+        Files:
+        - `.buildkite/steps/ci_test.py`
         """
         var longGate = baseTask(id: "mp-6", name: "Long merge-gate finding (#4027 shape)", number: 4027)
         longGate.aiReviewState = "not_reviewed"
@@ -362,10 +373,10 @@ enum BossCardStatusCapture {
             Spacer(minLength: 0)
         }
         .padding(24)
-        .frame(width: 1140, height: 1580, alignment: .topLeading)
+        .frame(width: 1280, height: 1680, alignment: .topLeading)
         .background(Color(nsColor: .windowBackgroundColor))
         let captureWindow = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1140, height: 1580),
+            contentRect: NSRect(x: 0, y: 0, width: 1280, height: 1680),
             styleMask: [.titled], backing: .buffered, defer: false
         )
         captureWindow.contentView = NSHostingView(rootView: view)

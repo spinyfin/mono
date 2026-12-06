@@ -285,8 +285,40 @@ struct MergeGateFindingPresentation: Equatable {
         return tail == "e.g." || tail == "i.e."
     }
 
+    enum LineKind: Equatable {
+        case heading
+        case bullet
+        case body
+    }
+
+    static let sectionHeadings: Set<String> = [
+        "Differences:",
+        "Primary concern:",
+        "Files:",
+    ]
+
+    static func lineKind(for line: String) -> LineKind {
+        if sectionHeadings.contains(line) { return .heading }
+        if line.hasPrefix("- ") { return .bullet }
+        if isNumberedItem(line) { return .bullet }
+        return .body
+    }
+
+    static func bulletText(_ line: String) -> String {
+        if line.hasPrefix("- ") {
+            return String(line.dropFirst(2))
+        }
+        return line
+    }
+
+    private static func isNumberedItem(_ line: String) -> Bool {
+        guard line.hasPrefix("("), let close = line.firstIndex(of: ")") else { return false }
+        let inner = line[line.index(after: line.startIndex)..<close]
+        return !inner.isEmpty && inner.allSatisfy(\.isNumber)
+    }
+
     /// Builds an `AttributedString` where backtick-delimited spans render in
-    /// monospace and wrap only at `/` or `_` without automatic hyphenation.
+    /// monospace and wrap only at `/`, `_`, or `.` without automatic hyphenation.
     static func attributedString(
         for text: String,
         textStyle: Font.TextStyle
@@ -326,19 +358,26 @@ struct MergeGateFindingPresentation: Equatable {
             }
         }
 
-        return output
+        let ns = NSMutableAttributedString(attributedString: NSAttributedString(output))
+        if ns.length > 0 {
+            let paragraphStyle = NSMutableParagraphStyle()
+            paragraphStyle.hyphenationFactor = 0
+            paragraphStyle.lineBreakMode = .byWordWrapping
+            ns.addAttribute(.paragraphStyle, value: paragraphStyle, range: NSRange(location: 0, length: ns.length))
+        }
+        return AttributedString(ns)
     }
 
-    /// Inserts zero-width spaces after `/` and `_` inside code spans so line
-    /// wrapping breaks at path separators and underscores rather than
-    /// hyphenating or splitting mid-word.
+    /// Inserts zero-width spaces after `/`, `_`, and `.` inside code spans so
+    /// line wrapping breaks at path and identifier boundaries rather than
+    /// hyphenating or splitting mid-token.
     static func insertBreakOpportunities(in code: String) -> String {
         var result = ""
         result.reserveCapacity(code.count + 8)
         let chars = Array(code)
         for (idx, ch) in chars.enumerated() {
             result.append(ch)
-            if (ch == "/" || ch == "_") && idx + 1 < chars.count {
+            if (ch == "/" || ch == "_" || ch == ".") && idx + 1 < chars.count {
                 result.append("\u{200B}")
             }
         }
@@ -358,5 +397,6 @@ struct MergeGateFindingText: View {
 
     var body: some View {
         Text(MergeGateFindingPresentation.attributedString(for: text, textStyle: textStyle))
+            .help(text)
     }
 }

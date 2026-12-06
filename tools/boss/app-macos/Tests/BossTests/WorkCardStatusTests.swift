@@ -1366,6 +1366,75 @@ final class WorkCardStatusTests: XCTestCase {
             "Missing tests: `test_empty_explanation_file`, `test_missing_blocking_state`.",
             "Files: tools/boss/engine/core/src/merge_intent.rs, tools/boss/engine/work-db/src/merge_blocking.rs",
         ])
+        XCTAssertEqual(MergeGateFindingPresentation.lineKind(for: merge.findingDetails[0]), .bullet)
+        XCTAssertEqual(MergeGateFindingPresentation.lineKind(for: merge.findingDetails[3]), .body)
+        XCTAssertEqual(
+            merge.detail,
+            "97039ca → 8d2a356\nConflict cleared automatically.\nAI review: current head not reviewed"
+        )
+        assertNoBodyLineRepeatsTitle(merge)
+    }
+
+    func testStructuredMergeGateFindingKeepsVerdictHeadingsAndBullets() {
+        let structuredFinding = """
+        Review before merging: The conflict-fix result dropped tests and reverted documentation that the original PR change added to `.buildkite/steps/ci_test.py`.
+
+        Differences:
+        - Removed tests: `test_pull_request_checks_out_verified_github_merge_ref_before_bazel`, `merge_ref_has_a_stale_base`, `merge_ref_parents_are_missing`
+        - Reverted docs: the comment explaining why the GitHub merge ref must be checked out before Bazel
+        - Behavior change: the conflict-fix result restores the previous checkout path instead of using the verified merge ref
+
+        Primary concern:
+        The conflict-fix result undoes the original PR change's coverage for a stale or incomplete GitHub merge ref.
+
+        Files:
+        - `.buildkite/steps/ci_test.py`
+        """
+        var blockedTask = task()
+        blockedTask.mergeIntent = .init(
+            status: "needs_review",
+            approvedHeadSha: "97039ca1234",
+            decidedHeadSha: "8d2a3561234",
+            detail: structuredFinding
+        )
+        blockedTask.mergeBlockingState = .init(
+            kind: MergeBlockingKind.mergeBlocked,
+            badgeLabel: "Merge blocked",
+            statusLine: structuredFinding,
+            tooltip: structuredFinding
+        )
+        blockedTask.aiReviewState = "not_reviewed"
+        let context = WorkCardSnapshotContext(column: .review, showsConflictClearedBadge: true)
+        let merge = status(blockedTask, .merge, context: context)
+
+        XCTAssertEqual(merge.popoverTitle, "Merge blocked: review needed")
+        XCTAssertEqual(
+            merge.findingSummary,
+            "The conflict-fix result dropped tests and reverted documentation that the original PR change added to `.buildkite/steps/ci_test.py`."
+        )
+        XCTAssertEqual(merge.findingDetails, [
+            "Differences:",
+            "- Removed tests: `test_pull_request_checks_out_verified_github_merge_ref_before_bazel`, `merge_ref_has_a_stale_base`, `merge_ref_parents_are_missing`",
+            "- Reverted docs: the comment explaining why the GitHub merge ref must be checked out before Bazel",
+            "- Behavior change: the conflict-fix result restores the previous checkout path instead of using the verified merge ref",
+            "Primary concern:",
+            "The conflict-fix result undoes the original PR change's coverage for a stale or incomplete GitHub merge ref.",
+            "Files:",
+            "- `.buildkite/steps/ci_test.py`",
+        ])
+        XCTAssertEqual(MergeGateFindingPresentation.lineKind(for: "Differences:"), .heading)
+        XCTAssertEqual(MergeGateFindingPresentation.lineKind(for: "Primary concern:"), .heading)
+        XCTAssertEqual(MergeGateFindingPresentation.lineKind(for: "Files:"), .heading)
+        XCTAssertEqual(
+            MergeGateFindingPresentation.lineKind(for: merge.findingDetails[1]),
+            .bullet
+        )
+        XCTAssertEqual(
+            MergeGateFindingPresentation.bulletText(merge.findingDetails[1]),
+            "Removed tests: `test_pull_request_checks_out_verified_github_merge_ref_before_bazel`, `merge_ref_has_a_stale_base`, `merge_ref_parents_are_missing`"
+        )
+        XCTAssertFalse(merge.findingSummary?.contains("BEFORE") == true)
+        XCTAssertFalse(merge.findingDetails.contains { $0.contains("BEFORE") || $0.contains("AFTER") })
         XCTAssertEqual(
             merge.detail,
             "97039ca → 8d2a356\nConflict cleared automatically.\nAI review: current head not reviewed"
@@ -1379,11 +1448,16 @@ final class WorkCardStatusTests: XCTestCase {
         let rendered = String(attributed.characters)
         XCTAssertFalse(rendered.contains("`"))
         XCTAssertTrue(rendered.contains("operator_\u{200B}question_\u{200B}flags"))
-        XCTAssertTrue(rendered.contains("tools/\u{200B}boss/\u{200B}engine/\u{200B}core.rs"))
+        XCTAssertTrue(rendered.contains("tools/\u{200B}boss/\u{200B}engine/\u{200B}core.\u{200B}rs"))
+        let ns = NSAttributedString(attributed)
+        let style = ns.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
+        XCTAssertEqual(style?.hyphenationFactor, 0)
 
         let runs = Array(attributed.runs)
         let codeRun = runs.first { String(attributed[$0.range].characters).contains("operator_") }
         XCTAssertEqual(codeRun?.font, .system(.caption, design: .monospaced))
+        XCTAssertFalse(rendered.contains("-fore"))
+        XCTAssertFalse(rendered.contains("be-fore"))
     }
 
     func testDependencyBlockedRevisionNamesPrTitleStateAndClickableLink() {

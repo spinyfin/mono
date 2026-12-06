@@ -46,7 +46,9 @@ pub struct FilePatch {
 
 #[derive(Debug, Serialize)]
 pub struct RangeDiff {
+    #[serde(rename = "original_pr_change")]
     pub before: PrDiff,
+    #[serde(rename = "conflict_fix_result")]
     pub after: PrDiff,
 }
 
