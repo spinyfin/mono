@@ -195,7 +195,8 @@ pub(crate) struct TrunkIntentSummary {
 }
 
 /// Per-task signals loaded from side tables in batch.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, bon::Builder)]
+#[builder(on(String, into))]
 pub(crate) struct MergeBlockingSignals {
     pub trunk_intent: Option<TrunkIntentSummary>,
     pub has_active_conflict_resolution: bool,
