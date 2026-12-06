@@ -56,7 +56,7 @@ use rusqlite::{OptionalExtension, Transaction};
 
 use super::automations::query_automation;
 use super::*;
-use crate::deferred_scope::DEFERRED_SCOPE_MARKER;
+use crate::deferred_scope::{marker_line as deferred_scope_marker_line, record_deferred_scope_in_tx};
 use crate::event_publish::PendingEvents;
 use boss_engine_storage_values::attention_kinds::{WORKER_BLOCKED_ATTENTION_KIND, WORKER_ESCALATION_ATTENTION_KIND};
 use boss_protocol::{
@@ -846,15 +846,11 @@ fn apply_wait(tx: &Transaction<'_>, execution_id: &str, payload_json: &str, prop
 /// `payload.summary`/`payload.reason` cannot contain `"` or a newline —
 /// `boss_engine_proposal_validation::validate_payload` rejects those for
 /// `deferred_scope` precisely because they would corrupt this quoted,
-/// single-line marker — so building the marker line here by direct
-/// interpolation is safe.
+/// single-line marker. The shared `marker_line` helper still sanitizes.
 fn apply_deferred_scope(tx: &Transaction<'_>, execution_id: &str, payload_json: &str) -> Result<ApplyOutcome> {
     let payload: DeferredScopeProposalPayload =
         serde_json::from_str(payload_json).context("deferred_scope proposal payload_json did not deserialize")?;
-    let marker_line = format!(
-        "{DEFERRED_SCOPE_MARKER} summary=\"{}\" reason=\"{}\"",
-        payload.summary, payload.reason,
-    );
+    let marker_line = deferred_scope_marker_line(&payload.summary, &payload.reason);
     let body = format!(
         "Worker deferred part of this task's scope.\n\n\
          - execution: `{execution_id}`\n\n\
@@ -864,21 +860,21 @@ fn apply_deferred_scope(tx: &Transaction<'_>, execution_id: &str, payload_json: 
          deferral (e.g. it is genuinely out of scope for this task). Either way, resolving this \
          item records that a human made that call, rather than the remainder silently vanishing.",
     );
-    let mut outcome = create_attention_item_row(
+    let epoch = boss_engine_utils::epoch_time::now_epoch_secs();
+    let recorded = record_deferred_scope_in_tx(
         tx,
-        execution_id,
-        boss_engine_storage_values::attention_kinds::DEFERRED_SCOPE_ATTENTION_KIND,
+        Some(execution_id),
         "Worker deferred scope",
         body,
-    )?;
-
-    let item = crate::deferred_scope::DeferredScopeItem {
         marker_line,
-        parse_warning: None,
-    };
-    let epoch = boss_engine_utils::epoch_time::now_epoch_secs();
-    outcome.post_commit_audit_line = Some(crate::deferred_scope::render_audit_line(epoch, &item));
-    Ok(outcome)
+        epoch,
+    )?;
+    Ok(ApplyOutcome {
+        applied_ref: recorded.attention_id,
+        post_commit_audit_line: Some(recorded.audit_line),
+        review_batch_quorum_outcome: None,
+        pending_events: PendingEvents::new(),
+    })
 }
 
 /// `followup_task` is [`ProposalApplyPolicy::Gated`] — task creation always

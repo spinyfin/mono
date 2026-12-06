@@ -30,12 +30,73 @@
 //! prefix — not a substring scan — so prose that merely mentions the
 //! protocol never trips it.
 
+use anyhow::Result;
 use boss_engine_utils::quoted_field::extract_quoted;
+use boss_protocol::CreateAttentionItemInput;
+use rusqlite::Connection;
 
 /// `[deferred-scope]` marker prefix.
 pub use boss_engine_storage_values::audit_text::DEFERRED_SCOPE_MARKER;
 
 pub use boss_engine_storage_values::attention_kinds::DEFERRED_SCOPE_ATTENTION_KIND;
+
+/// Collapse whitespace and strip double quotes so a `[deferred-scope]` marker
+/// stays a single well-formed line.
+pub(crate) fn sanitize_marker_field(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ").replace('"', "'")
+}
+
+/// `[deferred-scope] summary="…" reason="…"` line shared by proposal apply
+/// and owner-accepted scope-disposition recording.
+pub(crate) fn marker_line(summary: &str, reason: &str) -> String {
+    format!(
+        "{DEFERRED_SCOPE_MARKER} summary=\"{}\" reason=\"{}\"",
+        sanitize_marker_field(summary),
+        sanitize_marker_field(reason),
+    )
+}
+
+/// Attention id (when an execution was available) plus the audit line to
+/// append to the work item description.
+pub(crate) struct RecordedDeferredScope {
+    pub attention_id: Option<String>,
+    pub audit_line: String,
+}
+
+/// File a `deferred_scope` attention item (when `execution_id` is present) and
+/// render the matching `[deferred-scope] epoch …` audit line. Shared by
+/// `proposal_apply::apply_deferred_scope` and owner-accepted scope
+/// dispositions so both paths emit one marker format.
+pub(crate) fn record_deferred_scope_in_tx(
+    tx: &Connection,
+    execution_id: Option<&str>,
+    title: &str,
+    body_markdown: String,
+    marker_line: String,
+    epoch: i64,
+) -> Result<RecordedDeferredScope> {
+    let attention_id = if let Some(execution_id) = execution_id {
+        let input = CreateAttentionItemInput::builder()
+            .execution_id(execution_id.to_owned())
+            .kind(DEFERRED_SCOPE_ATTENTION_KIND.to_owned())
+            .title(title.to_owned())
+            .body_markdown(body_markdown)
+            .build();
+        Some(crate::workitems::insert_attention_item_row(tx, &input)?.id)
+    } else {
+        None
+    };
+    Ok(RecordedDeferredScope {
+        attention_id,
+        audit_line: render_audit_line(
+            epoch,
+            &DeferredScopeItem {
+                marker_line,
+                parse_warning: None,
+            },
+        ),
+    })
+}
 
 /// One `[deferred-scope]` marker detected in a worker's Stop-boundary text.
 #[derive(Debug, Clone, PartialEq, Eq)]

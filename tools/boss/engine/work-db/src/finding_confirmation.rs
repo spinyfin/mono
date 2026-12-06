@@ -22,7 +22,7 @@
 //! is written back onto the rejections ([`record_answer`]), where
 //! `boss report findings` reads it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use super::*;
 use boss_pr_review::{ParsedRevisionFinding, ReviewFindingSeverity, parse_revision_findings};
@@ -176,7 +176,24 @@ fn owed_rejections(
                 .collect()
         })
         .unwrap_or_default();
-    Ok((rows, titles))
+    Ok((coalesce_owed_by_finding_id(rows), titles))
+}
+
+/// One card item per finding id. Duplicate disposition rows (unique only on
+/// `proposal_id`) keep the latest evidence; `record_per_item_answer` still
+/// updates every linked row for that finding.
+fn coalesce_owed_by_finding_id(rows: Vec<OwedRejection>) -> Vec<OwedRejection> {
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut out = Vec::new();
+    for row in rows {
+        if let Some(&i) = index.get(&row.finding_id) {
+            out[i] = row;
+        } else {
+            index.insert(row.finding_id.clone(), out.len());
+            out.push(row);
+        }
+    }
+    out
 }
 
 /// Whether `answer_type` is an engine-owned per-finding scope-disposition
@@ -211,8 +228,12 @@ fn matches_choices(question: &OperatorQuestion, pair: (&str, &str)) -> bool {
     choices.len() == 2 && choices.iter().any(|c| c == pair.0) && choices.iter().any(|c| c == pair.1)
 }
 
-fn is_pure_scope(owed: &[OwedRejection]) -> bool {
-    !owed.is_empty() && owed.iter().all(|r| r.disposition == boss_protocol::SCOPE_DISPOSITION)
+fn has_scope(owed: &[OwedRejection]) -> bool {
+    owed.iter().any(|r| r.disposition == boss_protocol::SCOPE_DISPOSITION)
+}
+
+fn is_scope_disposition(disposition: &str) -> bool {
+    disposition == boss_protocol::SCOPE_DISPOSITION
 }
 
 fn matches_scope_confirmation(question: &OperatorQuestion, owed: &[OwedRejection]) -> bool {
@@ -224,6 +245,7 @@ fn matches_scope_confirmation(question: &OperatorQuestion, owed: &[OwedRejection
     }
     matches_choices(question, (SCOPE_ACCEPT, SCOPE_FIX))
         || matches_choices(question, (LEGACY_CONFIRM_SCOPE, LEGACY_REJECT_SCOPE))
+        || matches_choices(question, (CONFIRM_MIXED, REJECT_MIXED))
 }
 
 fn decision_choices(owed: &[OwedRejection]) -> (&'static str, &'static str) {
@@ -252,7 +274,7 @@ fn one_line_finding_summary(detail: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let first_sentence = trimmed.find(". ").map(|idx| &trimmed[..=idx]).unwrap_or(trimmed);
+    let first_sentence = first_sentence_cut(trimmed);
     const MAX_CHARS: usize = 180;
     if first_sentence.chars().count() <= MAX_CHARS {
         return Some(first_sentence.to_owned());
@@ -275,8 +297,33 @@ fn one_line_finding_summary(detail: &str) -> Option<String> {
     }
 }
 
-/// Extract the first GitHub PR review-comment or issue-comment URL from `texts`.
-fn extract_review_comment_url(texts: &[&str]) -> Option<String> {
+/// Cut at `. ` only when it ends a sentence: skip `e.g.` / `i.e.` / `etc.`
+/// and cuts whose following character is lowercase.
+fn first_sentence_cut(text: &str) -> &str {
+    const ABBREVIATIONS: &[&str] = &[
+        "e.g.", "i.e.", "etc.", "vs.", "cf.", "mr.", "mrs.", "ms.", "dr.", "approx.",
+    ];
+    let mut search_from = 0;
+    while let Some(rel) = text[search_from..].find(". ") {
+        let period = search_from + rel;
+        let prefix = &text[..=period];
+        let is_abbrev = ABBREVIATIONS
+            .iter()
+            .any(|abbrev| prefix.to_ascii_lowercase().ends_with(abbrev));
+        let next = text[period + 2..].chars().next();
+        let follows_lowercase = next.is_some_and(|ch| ch.is_lowercase());
+        if !is_abbrev && !follows_lowercase {
+            return prefix;
+        }
+        search_from = period + 2;
+    }
+    text
+}
+
+/// Extract the first GitHub PR review-comment or issue-comment URL from
+/// reviewer-authored `texts` that belongs to `subject_pr`.
+fn extract_review_comment_url(texts: &[&str], subject_pr: Option<&str>) -> Option<String> {
+    let subject_pr = subject_pr.filter(|url| !url.trim().is_empty())?;
     for text in texts {
         let mut cursor = *text;
         while let Some(pos) = cursor.find("https://github.com/") {
@@ -290,6 +337,7 @@ fn extract_review_comment_url(texts: &[&str]) -> Option<String> {
                 && (fragment.starts_with("discussion_r")
                     || fragment.starts_with("pullrequestreview-")
                     || fragment.starts_with("issuecomment-"))
+                && boss_github::pr_url::same_pr(url, subject_pr)
             {
                 return Some(url.to_owned());
             }
@@ -297,6 +345,21 @@ fn extract_review_comment_url(texts: &[&str]) -> Option<String> {
         }
     }
     None
+}
+
+fn source_link_for_finding(
+    reviewer_texts: &[&str],
+    pr_url: Option<&str>,
+    pr_number: Option<i64>,
+) -> (Option<String>, Option<String>) {
+    if let Some(url) = extract_review_comment_url(reviewer_texts, pr_url) {
+        return (Some(url), Some("Review comment".to_owned()));
+    }
+    if let Some(url) = pr_url {
+        let label = pr_number.map_or_else(|| "PR".to_owned(), |n| format!("PR #{n}"));
+        return (Some(url.to_owned()), Some(label));
+    }
+    (None, None)
 }
 
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
@@ -326,9 +389,69 @@ fn cites_separate_pr(text: &str) -> bool {
     has_pr_ref && has_separate_wording
 }
 
-/// Per-finding recommendation grounded in concrete signals from the finding and
-/// worker evidence. Returns an explicit `"No recommendation."` (and `None`
-/// choice) whenever the engine has no clear basis rather than a generic prompt.
+fn production_data_needles() -> &'static [&'static str] {
+    &[
+        "production calibration",
+        "production data",
+        "production snapshot",
+        "production database",
+        "production db",
+        "live production",
+        "prod data",
+        "prod snapshot",
+    ]
+}
+
+fn external_access_needles() -> &'static [&'static str] {
+    &[
+        "requires credentials",
+        "live credentials",
+        "external credentials",
+        "production credentials",
+        "requires human",
+        "requires operator",
+        "manual operator",
+        "cannot be run in this environment",
+        "cannot run in sandbox",
+        "sandbox prevents",
+    ]
+}
+
+fn contradicts_production_need(text: &str) -> bool {
+    contains_any(
+        text,
+        &[
+            "production data is not needed",
+            "production data not needed",
+            "does not require production",
+            "doesn't require production",
+            "does not need production",
+            "doesn't need production",
+            "no production data",
+            "without production data",
+        ],
+    )
+}
+
+fn looks_automatable(reviewer_text: &str) -> bool {
+    contains_any(
+        reviewer_text,
+        &[
+            "add a test",
+            "missing test",
+            "unit test",
+            "integration test",
+            "empty-input",
+            "end-to-end test",
+            "test coverage",
+            "missing coverage",
+        ],
+    )
+}
+
+/// Per-finding recommendation grounded in reviewer- or engine-owned signals.
+/// Worker evidence never sets `recommended_choice` by itself; at most it is
+/// quoted as an attributed note.
 fn scope_finding_recommendation(
     finding: Option<&ParsedRevisionFinding>,
     evidence: &str,
@@ -336,75 +459,50 @@ fn scope_finding_recommendation(
     let title = finding.map_or("", |f| f.title.as_str());
     let detail = finding.map_or("", |f| f.detail.as_str());
     let rationale = finding.and_then(|f| f.resolution_rationale.as_deref()).unwrap_or("");
-    let combined = format!("{title}\n{detail}\n{rationale}\n{evidence}").to_ascii_lowercase();
+    let reviewer = format!("{title}\n{detail}\n{rationale}").to_ascii_lowercase();
+    let worker = evidence.to_ascii_lowercase();
 
-    let needs_production_data = contains_any(
-        &combined,
-        &[
-            "production calibration",
-            "production data",
-            "production snapshot",
-            "production database",
-            "production db",
-            "live production",
-            "prod data",
-            "prod snapshot",
-        ],
-    );
-    if needs_production_data {
+    if looks_automatable(&reviewer) {
+        return ("Automatable in this PR.".into(), Some(SCOPE_FIX));
+    }
+
+    let reviewer_production = contains_any(&reviewer, production_data_needles());
+    if reviewer_production && contradicts_production_need(&worker) {
+        return ("No recommendation.".into(), None);
+    }
+    if reviewer_production {
         return (
             "Worker cannot do this: requires production data.".into(),
             Some(SCOPE_ACCEPT),
         );
     }
 
-    let needs_external_access = contains_any(
-        &combined,
-        &[
-            "requires credentials",
-            "live credentials",
-            "external credentials",
-            "production credentials",
-            "requires human",
-            "requires operator",
-            "manual operator",
-            "cannot be run in this environment",
-            "cannot run in sandbox",
-            "sandbox prevents",
-        ],
-    );
-    if needs_external_access {
+    if contains_any(&reviewer, external_access_needles()) {
         return (
             "Worker cannot do this: requires external credentials or manual access.".into(),
             Some(SCOPE_ACCEPT),
         );
     }
 
-    if cites_separate_pr(evidence) {
+    let reviewer_blob = format!("{title}\n{detail}\n{rationale}");
+    if cites_separate_pr(&reviewer_blob) {
         return (
-            "Tracked in a separate PR cited in the evidence.".into(),
+            "Tracked in a separate PR cited by the finding.".into(),
             Some(SCOPE_ACCEPT),
         );
     }
 
-    let finding_text = format!("{title}\n{detail}").to_ascii_lowercase();
-    let looks_automatable = contains_any(
-        &finding_text,
-        &[
-            "add a test",
-            "missing test",
-            "unit test",
-            "integration test",
-            "empty-input",
-            "described only in prose",
-            "rpc routing",
-            "end-to-end test",
-            "test coverage",
-            "missing coverage",
-        ],
-    );
-    if looks_automatable {
-        return ("Automatable in this PR.".into(), Some(SCOPE_FIX));
+    if contains_any(&worker, production_data_needles()) {
+        return ("Worker states this needs production data.".into(), None);
+    }
+    if contains_any(&worker, external_access_needles()) {
+        return (
+            "Worker states this needs external credentials or manual access.".into(),
+            None,
+        );
+    }
+    if cites_separate_pr(evidence) {
+        return ("Worker states this is tracked in a separate PR.".into(), None);
     }
 
     ("No recommendation.".into(), None)
@@ -467,6 +565,8 @@ fn build_scope_decision_question(
 ) -> OperatorQuestion {
     let pr_url = subject.as_ref().and_then(|s| s.pr_url.as_deref());
     let pr_number = subject.as_ref().and_then(|s| s.pr_number);
+    let scope_count = owed.iter().filter(|r| is_scope_disposition(&r.disposition)).count();
+    let rejection_count = owed.len().saturating_sub(scope_count);
     let items: Vec<OperatorChoiceItem> = owed
         .iter()
         .map(|r| {
@@ -480,14 +580,11 @@ fn build_scope_decision_question(
             let file = finding.and_then(|f| non_empty_trimmed(&f.file));
             let evidence = non_empty_trimmed(&r.evidence);
             let (recommendation, recommended_choice) = scope_finding_recommendation(finding, &r.evidence);
-            let comment_url = extract_review_comment_url(&[detail, rationale, &r.evidence]);
-            let (source_url, source_label) = if let Some(url) = comment_url {
-                (Some(url), Some("Review comment".to_owned()))
-            } else if let Some(url) = pr_url {
-                let label = pr_number.map_or_else(|| "PR review".to_owned(), |n| format!("PR #{n} review"));
-                (Some(url.to_owned()), Some(label))
+            let (source_url, source_label) = source_link_for_finding(&[detail, rationale], pr_url, pr_number);
+            let kind_detail = if is_scope_disposition(&r.disposition) {
+                "Proposed as deferred scope.".to_owned()
             } else {
-                (None, None)
+                format!("Rejected as {}.", r.disposition)
             };
             OperatorChoiceItem::builder()
                 .id(r.finding_id.clone())
@@ -495,6 +592,7 @@ fn build_scope_decision_question(
                 .severity(r.severity.clone())
                 .maybe_summary(summary)
                 .maybe_file(file)
+                .detail(kind_detail)
                 .maybe_evidence(evidence)
                 .recommendation(recommendation)
                 .maybe_recommended_choice(recommended_choice.map(str::to_owned))
@@ -503,22 +601,27 @@ fn build_scope_decision_question(
                 .build()
         })
         .collect();
-    let text = if items.len() == 1 {
-        let first = &owed[0];
-        format!(
+    let text = match (scope_count, rejection_count, owed.first()) {
+        (1, 0, Some(first)) => format!(
             "Decide whether to leave finding {} ({}) out of this PR?",
             first.finding_id, first.severity
-        )
-    } else {
-        format!(
-            "Decide whether to leave {} review findings out of this PR?",
-            items.len()
-        )
+        ),
+        (n, 0, _) => format!("Decide whether to leave {n} review findings out of this PR?"),
+        (n, m, _) => format!(
+            "Decide whether to leave {n} finding(s) out of this PR and confirm {m} other finding(s) were wrongly raised?"
+        ),
     };
-    let explanation = "The revision proposes leaving the listed review findings out of this PR. \
-                       Accepting a finding records it as deferred scope with the worker's evidence; \
-                       requiring a fix resumes this revision with only the rejected findings in scope."
-        .to_owned();
+    let explanation = if rejection_count == 0 {
+        "The revision proposes leaving the listed review findings out of this PR. \
+         Accepting a finding records it as deferred scope with the worker's evidence; \
+         requiring a fix resumes this revision with only the rejected findings in scope."
+            .to_owned()
+    } else {
+        "The revision proposes leaving some findings out of this PR and rejects others as wrongly raised. \
+         Accepting a scope finding records it as deferred scope with the worker's evidence. \
+         Accepting a rejection confirms it. Requiring a fix resumes this revision with only those findings in scope."
+            .to_owned()
+    };
     OperatorQuestion {
         text,
         answer_type: OperatorAnswerType::PerItemChoice {
@@ -594,7 +697,7 @@ fn build_decision_question(
     titles: &HashMap<String, ParsedRevisionFinding>,
     subject: Option<OperatorQuestionSubject>,
 ) -> OperatorQuestion {
-    if is_pure_scope(owed) {
+    if has_scope(owed) {
         return build_scope_decision_question(owed, titles, subject);
     }
     let (confirm, reject) = decision_choices(owed);
@@ -629,7 +732,7 @@ pub(crate) fn resolve_stored_question(
         return Ok(question.clone());
     }
     let (owed, titles) = owed_rejections(conn, &execution.work_item_id)?;
-    if is_pure_scope(&owed) && matches_scope_confirmation(question, &owed) {
+    if has_scope(&owed) && matches_scope_confirmation(question, &owed) {
         let subject = resolve_question_subject(conn, &execution.work_item_id)?;
         return Ok(build_scope_decision_question(&owed, &titles, subject));
     }
@@ -661,8 +764,12 @@ pub(crate) fn refuse_unconfirmed_finish(
     }
     let subject = resolve_question_subject(conn, &execution.work_item_id)?;
     let decision = build_decision_question(&owed, &titles, subject);
-    let (confirm, reject) = decision_choices(&owed);
-    let matches_required = if is_pure_scope(&owed) {
+    let (confirm, reject) = if has_scope(&owed) {
+        (SCOPE_ACCEPT, SCOPE_FIX)
+    } else {
+        decision_choices(&owed)
+    };
+    let matches_required = if has_scope(&owed) {
         question.is_some_and(|q| matches_scope_confirmation(q, &owed))
     } else {
         question.is_some_and(|q| matches_choices(q, (confirm, reject)))
@@ -670,7 +777,7 @@ pub(crate) fn refuse_unconfirmed_finish(
     if outcome == RunDoneOutcome::Blocked && matches_required {
         return Ok(None);
     }
-    let explanation = decision_explanation(&owed, &titles);
+    let explanation = decision.explanation.clone();
     let question_text = decision.text;
     let lead = match (outcome, question) {
         (RunDoneOutcome::Blocked, Some(_)) => {
@@ -901,8 +1008,20 @@ pub(crate) fn record_per_item_answer(
     Ok(())
 }
 
-fn sanitize_marker_field(raw: &str) -> String {
-    raw.split_whitespace().collect::<Vec<_>>().join(" ").replace('"', "'")
+fn dispositions_for_question(tx: &Connection, question_id: &str) -> Result<HashMap<String, String>> {
+    let mut stmt = tx.prepare(
+        "SELECT finding_id, disposition FROM pr_review_finding_dispositions
+         WHERE confirmation_question_id = ?1
+         ORDER BY created_at, id",
+    )?;
+    let mut map = HashMap::new();
+    for row in stmt.query_map([question_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })? {
+        let (finding_id, disposition) = row?;
+        map.insert(finding_id, disposition);
+    }
+    Ok(map)
 }
 
 /// Outcome of applying a per-finding scope-disposition answer to a revision task.
@@ -948,11 +1067,22 @@ pub(crate) fn apply_per_item_answer_in_tx(
     let OperatorAnswerType::PerItemChoice { items, .. } = &question.answer_type else {
         anyhow::bail!("apply_per_item_answer_in_tx called for non-per-item question");
     };
-    let mut accepted: Vec<&OperatorChoiceItem> = Vec::new();
+    let dispositions = dispositions_for_question(tx, &question.id)?;
+    let is_scope_item = |item: &OperatorChoiceItem| {
+        dispositions
+            .get(&item.id)
+            .map(String::as_str)
+            .is_some_and(is_scope_disposition)
+    };
+    let mut accepted_scope: Vec<&OperatorChoiceItem> = Vec::new();
     let mut rejected: Vec<&OperatorChoiceItem> = Vec::new();
     for item in items {
         match selected.get(&item.id).map(String::as_str) {
-            Some(SCOPE_ACCEPT | LEGACY_CONFIRM_SCOPE) => accepted.push(item),
+            Some(SCOPE_ACCEPT | LEGACY_CONFIRM_SCOPE) => {
+                if is_scope_item(item) {
+                    accepted_scope.push(item);
+                }
+            }
             Some(SCOPE_FIX | LEGACY_REJECT_SCOPE) => rejected.push(item),
             _ => {}
         }
@@ -975,7 +1105,7 @@ pub(crate) fn apply_per_item_answer_in_tx(
         };
 
     let mut audit_lines = Vec::new();
-    for item in &accepted {
+    for item in &accepted_scope {
         let evidence_raw = item
             .evidence
             .clone()
@@ -993,42 +1123,32 @@ pub(crate) fn apply_per_item_answer_in_tx(
             })
             .unwrap_or_else(|| "Accepted as deferred scope by the repo owner.".to_owned());
         let severity = item.severity.as_deref().unwrap_or("review");
-        let summary_field = sanitize_marker_field(&format!("{} [{severity}] {}", item.id, item.label));
-        let reason_field = sanitize_marker_field(&evidence_raw);
-        let marker_line = format!(
-            "{} summary=\"{summary_field}\" reason=\"{reason_field}\"",
-            crate::deferred_scope::DEFERRED_SCOPE_MARKER
+        let summary_field = format!("{} [{severity}] {}", item.id, item.label);
+        let marker = crate::deferred_scope::marker_line(&summary_field, &evidence_raw);
+        let body = format!(
+            "Repo owner accepted leaving finding `{}` ([{severity}] {}) out of this PR.\n\n\
+             - finding: `{}` — {}\n\
+             - evidence: {}\n\
+             - execution: `{}`\n\n\
+             Marker (verbatim):\n\n```\n{marker}\n```\n\n\
+             Decide whether to create a followup task for this deferred finding, or close \
+             the item once no further tracking is needed.",
+            item.id,
+            item.label,
+            item.id,
+            item.label,
+            evidence_raw.trim(),
+            deferred_execution_id.as_deref().unwrap_or(""),
         );
-        if let Some(exec_id) = deferred_execution_id.as_deref() {
-            let body = format!(
-                "Repo owner accepted leaving finding `{}` ([{severity}] {}) out of this PR.\n\n\
-                 - finding: `{}` — {}\n\
-                 - evidence: {}\n\
-                 - execution: `{exec_id}`\n\n\
-                 Marker (verbatim):\n\n```\n{marker_line}\n```\n\n\
-                 Decide whether to create a followup task for this deferred finding, or close \
-                 the item once no further tracking is needed.",
-                item.id,
-                item.label,
-                item.id,
-                item.label,
-                evidence_raw.trim(),
-            );
-            let input = CreateAttentionItemInput::builder()
-                .execution_id(exec_id.to_owned())
-                .kind(crate::deferred_scope::DEFERRED_SCOPE_ATTENTION_KIND.to_owned())
-                .title(format!("Deferred scope: {} — {}", item.id, item.label))
-                .body_markdown(body)
-                .build();
-            let _ = crate::workitems::insert_attention_item_row(tx, &input)?;
-        }
-        audit_lines.push(crate::deferred_scope::render_audit_line(
+        let recorded = crate::deferred_scope::record_deferred_scope_in_tx(
+            tx,
+            deferred_execution_id.as_deref(),
+            &format!("Deferred scope: {} — {}", item.id, item.label),
+            body,
+            marker,
             epoch,
-            &crate::deferred_scope::DeferredScopeItem {
-                marker_line,
-                parse_warning: None,
-            },
-        ));
+        )?;
+        audit_lines.push(recorded.audit_line);
     }
 
     let mut block = format!(
@@ -1053,9 +1173,9 @@ pub(crate) fn apply_per_item_answer_in_tx(
                 item.id, severity, item.label
             ));
         }
-        if !accepted.is_empty() {
+        if !accepted_scope.is_empty() {
             block.push_str("\n### Accepted as deferred scope (out of scope — do not fix)\n\n");
-            for item in &accepted {
+            for item in &accepted_scope {
                 let severity = item.severity.as_deref().unwrap_or("review");
                 let ev = item.evidence.as_deref().unwrap_or("");
                 block.push_str(&format!(
@@ -1356,6 +1476,7 @@ mod tests {
                 items[0].source_url.as_deref(),
                 Some("https://github.com/org/repo/pull/42")
             );
+            assert_eq!(items[0].source_label.as_deref(), Some("PR #42"));
             assert_eq!(subject.as_ref().and_then(|s| s.pr_number), Some(42));
             let task = query_task(&db.connect().unwrap(), &revision_id).unwrap().unwrap();
             let tree = db.get_work_tree(&task.product_id).unwrap();
@@ -1550,7 +1671,7 @@ mod tests {
             assert_eq!(subject.as_ref().and_then(|s| s.pr_number), Some(4315));
             assert_eq!(items.len(), 2);
 
-            // C2: high, automatable locally -> recommends Fix in this PR; links to PR #4315 review.
+            // C2: high, automatable locally -> recommends Fix in this PR; links to the PR page.
             assert_eq!(items[0].id, "C2");
             assert_eq!(items[0].severity.as_deref(), Some("high"));
             assert!(items[0].label.contains("Full-stack gaps"));
@@ -1562,6 +1683,7 @@ mod tests {
                 items[0].source_url.as_deref(),
                 Some("https://github.com/spinyfin/mono/pull/4315")
             );
+            assert_eq!(items[0].source_label.as_deref(), Some("PR #4315"));
 
             // C3: high, production calibration -> recommends Accept; links directly to review comment URL.
             assert_eq!(items[1].id, "C3");
@@ -1712,6 +1834,94 @@ mod tests {
             assert_eq!(rec, "No recommendation.");
             assert_eq!(choice, None);
         }
+
+        // A test-writing finding that merely mentions a production database is still automatable.
+        {
+            let (rec, choice) = scope_finding_recommendation(
+                Some(
+                    &ParsedRevisionFinding::builder()
+                        .id("C10")
+                        .severity(ReviewFindingSeverity::Medium)
+                        .sources(vec!["claude_reviewer".into()])
+                        .title("Add a test for the importer")
+                        .detail("Add a test covering the importer against a production database dump fixture.")
+                        .file("src/importer.rs")
+                        .build(),
+                ),
+                "src/importer.rs:10 already has a fixture.",
+            );
+            assert_eq!(rec, "Automatable in this PR.");
+            assert_eq!(choice, Some(SCOPE_FIX));
+        }
+
+        // Reviewer production-data wording contradicted by worker evidence is not a verdict.
+        {
+            let (rec, choice) = scope_finding_recommendation(
+                Some(
+                    &ParsedRevisionFinding::builder()
+                        .id("C11")
+                        .severity(ReviewFindingSeverity::High)
+                        .sources(vec!["claude_reviewer".into()])
+                        .title("Capture production calibration")
+                        .detail("Production calibration snapshot requires live production database metrics.")
+                        .file("docs/calibration.md")
+                        .build(),
+                ),
+                "Production data is not needed; a local fixture covers this at docs/calibration.md:3.",
+            );
+            assert_eq!(rec, "No recommendation.");
+            assert_eq!(choice, None);
+        }
+
+        // Worker evidence alone is an attributed note, never a recommended choice.
+        {
+            let (rec, choice) = scope_finding_recommendation(
+                Some(
+                    &ParsedRevisionFinding::builder()
+                        .id("C12")
+                        .severity(ReviewFindingSeverity::Medium)
+                        .sources(vec!["claude_reviewer".into()])
+                        .title("Rename helper module")
+                        .detail("Consider renaming the helper module for clarity.")
+                        .file("src/helper.rs")
+                        .build(),
+                ),
+                "Needs live production data at src/helper.rs:10.",
+            );
+            assert_eq!(rec, "Worker states this needs production data.");
+            assert_eq!(choice, None);
+        }
+    }
+
+    #[test]
+    fn one_line_summary_skips_abbreviations_and_lowercase_continuations() {
+        assert_eq!(
+            one_line_finding_summary("Handle the empty case, e.g. when the list is empty.").as_deref(),
+            Some("Handle the empty case, e.g. when the list is empty.")
+        );
+        assert_eq!(
+            one_line_finding_summary("Do the first thing. Then do the second.").as_deref(),
+            Some("Do the first thing.")
+        );
+    }
+
+    #[test]
+    fn source_link_ignores_worker_evidence_and_foreign_prs() {
+        let (url, label) = source_link_for_finding(
+            &["No comment URL in the finding body."],
+            Some("https://github.com/spinyfin/mono/pull/4315"),
+            Some(4315),
+        );
+        assert_eq!(url.as_deref(), Some("https://github.com/spinyfin/mono/pull/4315"));
+        assert_eq!(label.as_deref(), Some("PR #4315"));
+
+        let (url, label) = source_link_for_finding(
+            &["See https://github.com/other/repo/pull/9#discussion_r1."],
+            Some("https://github.com/spinyfin/mono/pull/4315"),
+            Some(4315),
+        );
+        assert_eq!(url.as_deref(), Some("https://github.com/spinyfin/mono/pull/4315"));
+        assert_eq!(label.as_deref(), Some("PR #4315"));
     }
 
     #[test]

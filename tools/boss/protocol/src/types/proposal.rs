@@ -1440,7 +1440,7 @@ pub struct OperatorChoiceItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_url: Option<String>,
     /// Display text for `source_url` (for example `"Review comment"` or
-    /// `"PR #4315 review"`).
+    /// `"PR #4315"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_label: Option<String>,
 }
