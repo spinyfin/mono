@@ -87,28 +87,35 @@ impl WorkDb {
             provenance,
             &now,
         )?;
-        if candidate_raise || origin_gap || matches!(task.status, TaskStatus::Done | TaskStatus::Archived) {
-            // Candidate Raises and origin gaps do not own the origin item's worker hold.
-        } else if crate::question_lookup::item_has_open_operator_question(&tx, &task.id)? {
-            let remaining_detail = crate::question_lookup::open_question_blocked_detail(&tx, &task.id)?;
-            crate::task_status_audit::execute(
-                &tx,
-                &basis,
-                actor,
-                "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer',
-                 blocked_detail = COALESCE(?2, blocked_detail), autostart = 0, last_status_actor = ?3,
-                 updated_at = ?4 WHERE id = ?1",
-                params![task.id, remaining_detail, actor, now],
-            )?;
-        } else {
-            crate::task_status_audit::execute(
-                &tx,
-                &basis,
-                actor,
-                "UPDATE tasks SET status = 'blocked', blocked_reason = 'question_dismissed', blocked_detail = ?2,
-                 autostart = 0, last_status_actor = ?3, updated_at = ?4 WHERE id = ?1",
-                params![task.id, note, actor, now],
-            )?;
+        let preserve_live_execution = matches!(task.status, TaskStatus::Active | TaskStatus::Todo)
+            && crate::question_lookup::item_has_non_terminal_execution(&tx, &task.id)?;
+        // Candidate Raises and origin gaps do not own the origin item's worker hold.
+        if !candidate_raise
+            && !origin_gap
+            && !preserve_live_execution
+            && !matches!(task.status, TaskStatus::Done | TaskStatus::Archived)
+        {
+            if crate::question_lookup::item_has_open_operator_question(&tx, &task.id)? {
+                let remaining_detail = crate::question_lookup::open_question_blocked_detail(&tx, &task.id)?;
+                crate::task_status_audit::execute(
+                    &tx,
+                    &basis,
+                    actor,
+                    "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer',
+                     blocked_detail = COALESCE(?2, blocked_detail), autostart = 0, last_status_actor = ?3,
+                     updated_at = ?4 WHERE id = ?1",
+                    params![task.id, remaining_detail, actor, now],
+                )?;
+            } else {
+                crate::task_status_audit::execute(
+                    &tx,
+                    &basis,
+                    actor,
+                    "UPDATE tasks SET status = 'blocked', blocked_reason = 'question_dismissed', blocked_detail = ?2,
+                     autostart = 0, last_status_actor = ?3, updated_at = ?4 WHERE id = ?1",
+                    params![task.id, note, actor, now],
+                )?;
+            }
         }
         if crate::merge_intent_decision::is_merge_intent_decision_item(&task) {
             touched_work_item_ids.extend(self.dismiss_merge_intent_decision_in_tx(
