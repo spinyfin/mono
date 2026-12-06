@@ -519,3 +519,140 @@ async fn top_pricing_gaps_resolve_null_launch_tuples_outside_the_limit() {
     assert_eq!(report.rows[0].run_id, "r_guide");
     assert!(!report.pricing_gaps.iter().any(|m| m == "claude-opus-5-5"));
 }
+
+#[tokio::test]
+async fn usage_rows_handler_reports_duration_across_real_dispatch_resume_and_finish() {
+    let (state, _dir) = seeded_state();
+    let db = &state.work_db;
+    let product = db
+        .create_product(
+            boss_protocol::CreateProductInput::builder()
+                .name("duration-handler-product")
+                .build(),
+        )
+        .unwrap();
+    let task = db
+        .create_chore(
+            boss_protocol::CreateChoreInput::builder()
+                .product_id(product.id.clone())
+                .name("resumed duration handler test")
+                .repo_remote_url("https://github.com/org/repo.git")
+                .build(),
+        )
+        .unwrap();
+    let execution = db
+        .request_execution(
+            boss_protocol::RequestExecutionInput::builder()
+                .work_item_id(task.id.clone())
+                .build(),
+        )
+        .unwrap();
+    db.record_execution_launch_config(&execution.id, "claude", "opus", None)
+        .unwrap();
+
+    // First run start via the real dispatch writer.
+    let (started_exec, first_run) = db
+        .start_execution_run(&execution.id, "worker-1", "mono", "lease-1", "ws-1", "/tmp/ws-1")
+        .unwrap();
+    let initial_started: i64 = started_exec
+        .started_at
+        .as_deref()
+        .expect("first start sets started_at")
+        .parse()
+        .unwrap();
+    // Anchor first start 120s earlier so we verify the second start_execution_run
+    // preserves started_at (COALESCE) and wall spans first start -> final finish.
+    let first_started = initial_started - 120;
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET started_at = ?2, created_at = ?2 WHERE id = ?1",
+            rusqlite::params![&execution.id, first_started.to_string()],
+        )
+        .unwrap();
+
+    // Pause run 1 into waiting_human, requeue to ready, and resume run 2 through
+    // the real start_execution_run writer.
+    db.finish_execution_run(
+        boss_work_db::FinishExecutionRunInput::builder()
+            .execution_id(execution.id.clone())
+            .run_id(first_run.id)
+            .execution_status(boss_protocol::ExecutionStatus::WaitingHuman)
+            .run_status("completed")
+            .clear_workspace_lease(false)
+            .build(),
+    )
+    .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'ready' WHERE id = ?1",
+            rusqlite::params![&execution.id],
+        )
+        .unwrap();
+    let (resumed_exec, second_run) = db
+        .start_execution_run(&execution.id, "worker-2", "mono", "lease-2", "ws-2", "/tmp/ws-2")
+        .unwrap();
+    assert_eq!(
+        resumed_exec.started_at.as_deref(),
+        Some(first_started.to_string().as_str()),
+        "resumed start_execution_run must preserve first started_at"
+    );
+
+    // Final finish via the real finish_execution_run writer.
+    let (finished_exec, _run, _attn) = db
+        .finish_execution_run(
+            boss_work_db::FinishExecutionRunInput::builder()
+                .execution_id(execution.id.clone())
+                .run_id(second_run.id)
+                .execution_status(boss_protocol::ExecutionStatus::Completed)
+                .run_status("completed")
+                .build(),
+        )
+        .unwrap();
+    let final_finished: i64 = finished_exec
+        .finished_at
+        .as_deref()
+        .expect("finish_execution_run stamps finished_at")
+        .parse()
+        .unwrap();
+    let expected_wall_ms = (final_finished - first_started) * 1_000;
+    assert!(
+        expected_wall_ms >= 120_000,
+        "wall must include the 120s elapsed since first start"
+    );
+
+    let payload = reply(
+        &state,
+        handle_get_token_usage_rows,
+        FrontendRequest::GetTokenUsageRows(boss_protocol::TokenUsageRowsRequest {
+            since_epoch_s: first_started - 10,
+            until_epoch_s: final_finished + 10,
+            filters: vec![boss_protocol::UsageFilter {
+                dimension: UsageDimension::Driver,
+                values: vec!["claude".to_owned()],
+            }],
+            group_by: Vec::new(),
+            experiment: None,
+            roll_up_revisions: true,
+            estimate_usd: false,
+        }),
+    )
+    .await;
+
+    // Round-trip through JSON wire encoding just as the CLI does.
+    let wire = serde_json::to_string(&payload).unwrap();
+    let decoded: FrontendEvent = serde_json::from_str(&wire).unwrap();
+    let FrontendEvent::TokenUsageRows { report } = decoded else {
+        panic!("expected TokenUsageRows, got {decoded:?}");
+    };
+    let duration = report.duration.as_ref().expect("handler must populate duration");
+    assert_eq!(duration.wall.coverage.eligible, 1);
+    assert_eq!(duration.wall.coverage.measured, 1);
+    assert_eq!(duration.wall.median_ms, Some(expected_wall_ms as f64));
+    assert_eq!(duration.groups.len(), 1);
+    assert_eq!(duration.groups[0].driver, "claude");
+    assert_eq!(duration.outcomes.len(), 1);
+    assert_eq!(duration.outcomes[0].executions, 1);
+    assert_eq!(duration.outcomes[0].status, "completed");
+}

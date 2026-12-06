@@ -3,7 +3,9 @@
 //!
 //! [`crate::FrontendRequest::GetTokenUsageRows`] returns the task → execution →
 //! run tree for a time window with every figure already computed by the engine:
-//! direct and inclusive totals, per-group sums, coverage and caveats.
+//! direct and inclusive totals, per-group sums, coverage and caveats, plus an
+//! optional execution-duration section (raw wall and complete-active) selected
+//! by first execution start rather than run creation.
 //! [`crate::FrontendRequest::GetTokenUsageSeries`] returns bucketed totals and
 //! normalizer ratios (tokens per run, per completed execution, per active hour,
 //! per completed task, per distinct PR) with honest range coverage. A client
@@ -1009,6 +1011,217 @@ pub struct UsageObservedExperiment {
     pub arms: Vec<UsageExperimentArm>,
 }
 
+/// Sample unit for execution-duration statistics. Always one `work_executions`
+/// row; never a run, turn, or family.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DurationSampleUnit {
+    #[default]
+    Execution,
+}
+
+impl DurationSampleUnit {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Execution => "execution",
+        }
+    }
+}
+
+/// How executions are chosen for duration statistics relative to `[since, until)`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DurationWindowBasis {
+    /// First `work_executions.started_at` in the window. Never-started rows
+    /// use `created_at` only for the never-started count, not for elapsed time.
+    #[default]
+    ExecutionFirstStart,
+}
+
+impl DurationWindowBasis {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExecutionFirstStart => "execution_first_start",
+        }
+    }
+}
+
+/// Which duration quantity a [`DurationStatistic`] describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DurationMetric {
+    /// `1000 * (finished_at - started_at)` for a terminal started execution.
+    /// Includes host sleep, engine downtime, and every wait after first start.
+    RawWall,
+    /// Sum of recorded `agent_active_ms` across every recovered run of one
+    /// execution. Only complete measurements enter quantiles.
+    CompleteActive,
+    /// Age of a still-running (right-censored) execution at `as_of`.
+    CensoredAge,
+}
+
+impl DurationMetric {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RawWall => "raw_wall",
+            Self::CompleteActive => "complete_active",
+            Self::CensoredAge => "censored_age",
+        }
+    }
+}
+
+/// Mutually exclusive eligibility counts for one duration metric.
+///
+/// For `RawWall` and `CompleteActive`:
+/// `measured + missing + partial + unsupported + invalid == eligible`.
+/// `eligible` is the terminal, started population. `censored` (started,
+/// non-terminal), `never_started` (terminal, unstarted), and `pending`
+/// (non-terminal, unstarted) sit outside that denominator.
+///
+/// For `CensoredAge`: `eligible` is the still-running (right-censored)
+/// started population (`measured + invalid == eligible`), and `censored`
+/// equals that same running count.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+pub struct DurationCoverage {
+    #[serde(default)]
+    #[builder(default)]
+    pub censored: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub eligible: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub invalid: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub measured: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub missing: u32,
+    /// Terminal executions with `started_at IS NULL` (ended without ever starting).
+    #[serde(default)]
+    #[builder(default)]
+    pub never_started: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub partial: u32,
+    /// Non-terminal executions with `started_at IS NULL` (queued, ready, claimed,
+    /// waiting on dependency, etc.) — distinct from `never_started`.
+    #[serde(default)]
+    #[builder(default)]
+    pub pending: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub unsupported: u32,
+}
+
+/// How many executions carry one duration caveat code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurationCaveatCount {
+    pub code: String,
+    pub executions: u32,
+}
+
+/// Execution count and raw-wall statistic for one execution outcome
+/// (`end_reason` / status) within a duration cohort.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct ExecutionDurationOutcome {
+    /// Stable end-reason machine value (e.g. `completed:delivered`,
+    /// `failed:pane_death`, `orphaned:stale_worker_auto_reap`, `cancelled:explicit`).
+    pub end_reason: String,
+    /// Human-readable label for `end_reason`.
+    pub end_reason_label: String,
+    /// Execution status (`completed`, `failed`, `orphaned`, `cancelled`, `abandoned`, etc.).
+    pub status: String,
+    /// Total executions in this outcome across eligible, censored, never-started, and pending states.
+    pub executions: u32,
+    /// Raw-wall statistic and coverage for executions in this outcome.
+    pub wall: DurationStatistic,
+}
+
+/// Mean, median and p90 over measured samples of one duration metric.
+///
+/// No samples means null quantiles, never zero. Median averages the middle
+/// pair; p90 is nearest-rank `ceil(0.9 * n)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+pub struct DurationStatistic {
+    pub coverage: DurationCoverage,
+    pub metric: DurationMetric,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p90_ms: Option<f64>,
+    /// Lower-bound sum over partial complete-active executions. Never a
+    /// complete-sample quantile. Absent when no partial execution exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_sum_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sum_ms: Option<i64>,
+}
+
+/// One driver × pipeline stage × execution kind × experiment arm cell.
+///
+/// Driver is the execution's recorded launch tuple. Current-routing inference
+/// is not a launch driver and is kept distinct from unknown via `driver_source`
+/// and `driver_label`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct ExecutionDurationGroup {
+    pub complete_active: DurationStatistic,
+    pub driver: String,
+    pub driver_source: DriverSource,
+    pub execution_kind: String,
+    pub experiment_arm: String,
+    pub pipeline_stage: String,
+    pub wall: DurationStatistic,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_label: Option<String>,
+    /// Execution counts and raw-wall statistics broken down by `end_reason` / status.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub outcomes: Vec<ExecutionDurationOutcome>,
+}
+
+/// Execution-duration section of [`TokenUsageRowsReport`].
+///
+/// Optional on the wire so an older engine omits it and an older client
+/// ignores it. Corrected (sleep-excluded) wall is absent until host-timing
+/// evidence exists; clients must not treat omission as zero.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct ExecutionDurationReport {
+    pub as_of_epoch_s: i64,
+    pub complete_active: DurationStatistic,
+    pub sample_unit: DurationSampleUnit,
+    pub wall: DurationStatistic,
+    pub window_basis: DurationWindowBasis,
+    #[serde(default)]
+    #[builder(default)]
+    pub caveats: Vec<DurationCaveatCount>,
+    /// Age of still-running (right-censored) started executions at `as_of_epoch_s`.
+    /// Its `coverage.eligible` and `coverage.censored` both count that running population.
+    pub censored_age: DurationStatistic,
+    #[serde(default)]
+    #[builder(default)]
+    pub groups: Vec<ExecutionDurationGroup>,
+    #[serde(default)]
+    #[builder(default)]
+    pub notes: Vec<UsageNote>,
+    /// Execution counts and raw-wall statistics broken down by `end_reason` / status
+    /// across the selected cohort.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub outcomes: Vec<ExecutionDurationOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+    /// Sleep-excluded wall. Absent until host-timing evidence exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_excl_sleep: Option<DurationStatistic>,
+}
+
 /// Reply to [`crate::FrontendRequest::GetTokenUsageRows`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
@@ -1041,6 +1254,11 @@ pub struct TokenUsageRowsReport {
     #[serde(default)]
     #[builder(default)]
     pub dimension_values: Vec<UsageDimensionValues>,
+    /// Execution-duration statistics for the same request window. Selected by
+    /// first execution start, independent of whether a run recorded tokens.
+    /// Absent on reports from engines that do not compute duration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<ExecutionDurationReport>,
     #[serde(default)]
     #[builder(default)]
     pub group_by: Vec<UsageDimension>,

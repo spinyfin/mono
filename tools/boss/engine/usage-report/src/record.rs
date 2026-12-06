@@ -186,11 +186,74 @@ pub struct UsageTaskRecord {
     pub effort_level: Option<String>,
 }
 
+/// One `work_executions` row selected for duration, including executions with
+/// no `work_runs` row and executions still running at `as_of`.
+///
+/// Distinct from [`UsageExecutionRecord`]: that type is finished-only for the
+/// series builder and requires `finished_at`. Duration needs never-started and
+/// unfinished rows, so both timestamps are optional.
+#[derive(Debug, Clone, PartialEq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct UsageDurationExecutionRecord {
+    /// Canonical arm set from the launch record; NULL means not recorded.
+    pub experiment_arms: Option<String>,
+    pub review_member_role: Option<String>,
+    pub execution_id: String,
+    pub work_item_id: String,
+    pub execution_kind: String,
+    pub execution_status: String,
+    pub execution_created_at_epoch_s: i64,
+    pub execution_finished_at_epoch_s: Option<i64>,
+    pub execution_started_at_epoch_s: Option<i64>,
+    pub execution_pr_url: Option<String>,
+    pub execution_host_id: Option<String>,
+    /// Effective driver and how it was obtained.
+    #[builder(default)]
+    pub driver: RecordedDriver,
+    pub execution_model: Option<String>,
+    pub execution_effort: Option<String>,
+    pub execution_run_done_outcome: Option<String>,
+    pub execution_error_text: Option<String>,
+    pub execution_abandon_reason: Option<String>,
+    #[builder(default)]
+    pub execution_launch_failed: bool,
+    pub owning_task_id: Option<String>,
+}
+
+impl UsageDurationExecutionRecord {
+    /// As [`UsageRunRecord::task_key`].
+    pub fn task_key(&self) -> &str {
+        self.owning_task_id.as_deref().unwrap_or(&self.work_item_id)
+    }
+}
+
+/// One recovered `work_runs` row of a duration-selected execution.
+///
+/// Carries only what complete-active needs. Selection is by execution, not by
+/// the token window, so a run created outside `[since, until)` still counts.
+#[derive(Debug, Clone, PartialEq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct UsageDurationRunRecord {
+    pub execution_id: String,
+    pub run_id: String,
+    pub agent_active_ms: Option<i64>,
+    /// Whether `agent_active_ms` is proven to cover every turn of this run
+    /// (no open, truncated, or untimed turns). `None` when the storage layer
+    /// does not record per-run turn completeness; non-null totals without
+    /// `Some(true)` are treated as lower bounds (`Partial`).
+    pub active_time_complete: Option<bool>,
+}
+
 /// Everything the rows builder needs for one window.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UsageWindowRecords {
     pub runs: Vec<UsageRunRecord>,
     pub tasks: Vec<UsageTaskRecord>,
+    /// Executions whose first start (or, if never started, `created_at`) falls
+    /// in the request window. Includes rows with no token-bearing run.
+    pub duration_executions: Vec<UsageDurationExecutionRecord>,
+    /// Every recovered run of [`Self::duration_executions`], once each.
+    pub duration_runs: Vec<UsageDurationRunRecord>,
 }
 
 /// One `work_executions` row that finished in the requested window.
@@ -238,6 +301,40 @@ impl UsageExecutionRecord {
     /// As [`UsageRunRecord::task_key`].
     pub fn task_key(&self) -> &str {
         self.owning_task_id.as_deref().unwrap_or(&self.work_item_id)
+    }
+}
+
+/// Error returned when converting a [`UsageDurationExecutionRecord`] without a
+/// `finished_at` timestamp into a finished-only [`UsageExecutionRecord`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MissingFinishedAtError;
+
+impl TryFrom<UsageDurationExecutionRecord> for UsageExecutionRecord {
+    type Error = MissingFinishedAtError;
+
+    fn try_from(record: UsageDurationExecutionRecord) -> Result<Self, Self::Error> {
+        let execution_finished_at_epoch_s = record.execution_finished_at_epoch_s.ok_or(MissingFinishedAtError)?;
+        Ok(Self {
+            experiment_arms: record.experiment_arms,
+            review_member_role: record.review_member_role,
+            execution_id: record.execution_id,
+            work_item_id: record.work_item_id,
+            execution_kind: record.execution_kind,
+            execution_status: record.execution_status,
+            execution_created_at_epoch_s: record.execution_created_at_epoch_s,
+            execution_finished_at_epoch_s,
+            execution_started_at_epoch_s: record.execution_started_at_epoch_s,
+            execution_pr_url: record.execution_pr_url,
+            execution_host_id: record.execution_host_id,
+            driver: record.driver,
+            execution_model: record.execution_model,
+            execution_effort: record.execution_effort,
+            execution_run_done_outcome: record.execution_run_done_outcome,
+            execution_error_text: record.execution_error_text,
+            execution_abandon_reason: record.execution_abandon_reason,
+            execution_launch_failed: record.execution_launch_failed,
+            owning_task_id: record.owning_task_id,
+        })
     }
 }
 

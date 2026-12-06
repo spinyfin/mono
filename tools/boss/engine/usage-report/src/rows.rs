@@ -229,6 +229,7 @@ pub fn build_usage_rows_report(
         .truncated(truncated)
         .until_epoch_s(query.until_epoch_s)
         .dimension_values(dimension_values)
+        .duration(crate::duration::build_execution_duration_report(query, records))
         .group_by(query.group_by.clone())
         .groups(groups)
         .pricing_gaps(gaps.into_iter().collect())

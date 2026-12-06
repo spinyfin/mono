@@ -614,3 +614,219 @@ fn the_guide_owner_joins_and_the_per_task_fetches_seek_indexes() {
         );
     }
 }
+
+fn insert_duration_execution(
+    db: &WorkDb,
+    execution_id: &str,
+    work_item_id: &str,
+    status: &str,
+    times: (i64, Option<i64>, Option<i64>),
+    driver: Option<&str>,
+) {
+    let (created, started, finished) = times;
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at, started_at, finished_at, driver)
+         VALUES (?1, ?2, 'chore_implementation', ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            execution_id,
+            work_item_id,
+            status,
+            REPO,
+            created.to_string(),
+            started.map(|v| v.to_string()),
+            finished.map(|v| v.to_string()),
+            driver,
+        ],
+    )
+    .unwrap();
+}
+
+fn insert_duration_run(db: &WorkDb, run_id: &str, execution_id: &str, created: i64, active_ms: Option<i64>) {
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "INSERT INTO work_runs (id, execution_id, agent_id, status, created_at, agent_active_ms)
+         VALUES (?1, ?2, 'worker', 'completed', ?3, ?4)",
+        params![run_id, execution_id, created.to_string(), active_ms],
+    )
+    .unwrap();
+}
+
+#[test]
+fn duration_selects_executions_by_first_start_including_no_token_runs() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let task = create_active_chore(&db, &product, "duration");
+    insert_duration_execution(
+        &db,
+        "in_window",
+        &task,
+        "completed",
+        (1_100, Some(1_100), Some(1_160)),
+        Some("claude"),
+    );
+    insert_duration_run(&db, "run_in", "in_window", 5_000, Some(1_000));
+    insert_duration_execution(
+        &db,
+        "no_runs",
+        &task,
+        "failed",
+        (1_200, Some(1_200), Some(1_230)),
+        Some("codex"),
+    );
+    insert_duration_execution(
+        &db,
+        "outside",
+        &task,
+        "completed",
+        (3_000, Some(3_000), Some(3_010)),
+        Some("claude"),
+    );
+    insert_duration_run(&db, "run_out", "outside", 1_150, Some(9_000));
+    insert_duration_execution(&db, "never", &task, "failed", (1_150, None, None), Some("claude"));
+
+    let records = db.usage_records_for_window(1_000, 2_000).unwrap();
+    let mut ids: Vec<_> = records
+        .duration_executions
+        .iter()
+        .map(|e| e.execution_id.as_str())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["in_window", "never", "no_runs"]);
+    assert!(
+        records.runs.iter().all(|run| run.run_id != "run_in"),
+        "a run created outside the token window is not a token row"
+    );
+    let duration_run_ids: Vec<_> = records.duration_runs.iter().map(|r| r.run_id.as_str()).collect();
+    assert_eq!(duration_run_ids, ["run_in"]);
+    assert_eq!(records.duration_runs[0].agent_active_ms, Some(1_000));
+
+    let query = boss_usage_report::UsageRowsQuery::builder()
+        .since_epoch_s(1_000)
+        .until_epoch_s(2_000)
+        .generated_at_epoch_s(4_000)
+        .capture_start_epoch_s(0)
+        .retention_max_age_secs(14 * 86_400)
+        .build();
+    let report = boss_usage_report::build_usage_rows_report(&query, &records, None);
+    let duration = report.duration.expect("duration section");
+    assert_eq!(duration.wall.coverage.measured, 2);
+    assert_eq!(duration.wall.coverage.never_started, 1);
+    assert_eq!(duration.wall.median_ms, Some(45_000.0));
+    assert_eq!(duration.complete_active.coverage.measured, 0);
+    assert_eq!(duration.complete_active.coverage.partial, 1);
+    assert!(duration.complete_active.median_ms.is_none());
+    assert_eq!(duration.complete_active.partial_sum_ms, Some(1_000));
+    assert!(
+        duration
+            .notes
+            .iter()
+            .any(|n| n.code == boss_usage_report::duration::note::ACTIVE_COMPLETENESS_UNPROVEN)
+    );
+}
+
+#[test]
+fn duration_follows_multi_run_resumed_unfinished_and_invalid_executions() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let task = create_active_chore(&db, &product, "resume");
+    insert_duration_execution(
+        &db,
+        "resume",
+        &task,
+        "completed",
+        (1_100, Some(1_100), Some(1_800)),
+        Some("claude"),
+    );
+    insert_duration_run(&db, "first", "resume", 1_100, Some(100));
+    insert_duration_run(&db, "again", "resume", 1_700, Some(250));
+    insert_duration_execution(
+        &db,
+        "live",
+        &task,
+        "running",
+        (1_400, Some(1_400), None),
+        Some("claude"),
+    );
+    insert_duration_run(&db, "live_run", "live", 1_400, Some(50));
+    insert_duration_execution(
+        &db,
+        "bad",
+        &task,
+        "completed",
+        (1_500, Some(1_500), Some(1_100)),
+        Some("claude"),
+    );
+
+    let records = db.usage_records_for_window(1_000, 2_000).unwrap();
+    let query = boss_usage_report::UsageRowsQuery::builder()
+        .since_epoch_s(1_000)
+        .until_epoch_s(2_000)
+        .generated_at_epoch_s(2_000)
+        .capture_start_epoch_s(0)
+        .retention_max_age_secs(14 * 86_400)
+        .build();
+    let duration = boss_usage_report::build_usage_rows_report(&query, &records, None)
+        .duration
+        .unwrap();
+    assert_eq!(duration.wall.coverage.measured, 1);
+    assert_eq!(duration.wall.median_ms, Some(700_000.0));
+    assert_eq!(duration.complete_active.coverage.measured, 0);
+    assert_eq!(duration.complete_active.coverage.partial, 1);
+    assert!(duration.complete_active.median_ms.is_none());
+    assert_eq!(duration.complete_active.partial_sum_ms, Some(350));
+    assert_eq!(duration.wall.coverage.censored, 1);
+    assert_eq!(duration.censored_age.median_ms, Some(600_000.0));
+    assert_eq!(duration.wall.coverage.invalid, 1);
+}
+
+#[test]
+fn duration_window_query_seeks_expression_index_and_upgrades_existing_db() {
+    let (dir, db) = open_db();
+    let sql = crate::cost_report_db::duration_window_sql();
+    let conn = db.connect().unwrap();
+    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+    let plan = stmt
+        .query_map(params![1_000_i64, 2_000_i64], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+        .join("\n");
+    drop(stmt);
+    drop(conn);
+    assert!(
+        plan.contains("work_executions_duration_window_idx"),
+        "duration_window_sql must seek work_executions_duration_window_idx; plan was:\n{plan}"
+    );
+    let scans = full_table_scans(&plan);
+    assert!(
+        scans.is_empty(),
+        "duration_window_sql must not full-scan a table: {scans:?}; plan was:\n{plan}"
+    );
+
+    let path = db.path().to_path_buf();
+    {
+        let conn = db.connect().unwrap();
+        conn.execute_batch(&format!(
+            "DROP INDEX work_executions_duration_window_idx;
+             DELETE FROM schema_migrations WHERE id = '{}';",
+            crate::cost_report_db::DURATION_WINDOW_INDEX_MIGRATION_ID,
+        ))
+        .unwrap();
+    }
+    drop(db);
+    let upgraded = WorkDb::open(path).unwrap();
+    let conn = upgraded.connect().unwrap();
+    let restored: i64 = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'work_executions_duration_window_idx')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        restored, 1,
+        "reopening WorkDb must restore work_executions_duration_window_idx"
+    );
+    drop(dir);
+}

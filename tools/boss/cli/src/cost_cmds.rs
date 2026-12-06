@@ -870,6 +870,9 @@ fn print_usage_rows_report(report: &boss_protocol::TokenUsageRowsReport, depth: 
     println!("  Calls: {}", format_call_stats(&report.overall_calls));
     println!("  Tools: {}", format_tool_call_stats(&report.overall_tool_calls));
     print_usage_coverage(&report.coverage);
+    if let Some(duration) = &report.duration {
+        print!("{}", format_duration_report(duration));
+    }
     print_observed_experiments(&report.observed_experiments);
     print_pricing_gaps(&report.pricing_gaps);
 
@@ -910,6 +913,125 @@ fn print_observed_experiments(observed: &[boss_protocol::UsageObservedExperiment
                 if arm.families == 1 { "y" } else { "ies" },
             );
         }
+    }
+}
+
+pub(crate) fn format_duration_report(report: &boss_protocol::ExecutionDurationReport) -> String {
+    let mut out = String::new();
+    out.push('\n');
+    out.push_str("Duration (one execution per sample; window: first start in this range; includes host sleep)\n");
+    if let Some(reason) = &report.unavailable_reason {
+        out.push_str(&format!("  Unavailable: {reason}\n"));
+        for note in &report.notes {
+            out.push_str(&format!("  NOTE ({}): {}\n", note.code, note.detail));
+        }
+        return out;
+    }
+    out.push_str(&format!("  Raw wall: {}\n", format_duration_stat(&report.wall)));
+    out.push_str(&format!("    {}\n", format_duration_coverage(&report.wall.coverage)));
+    out.push_str(&format!(
+        "  Complete active: {}\n",
+        format_duration_stat(&report.complete_active)
+    ));
+    out.push_str(&format!(
+        "    {}\n",
+        format_duration_coverage(&report.complete_active.coverage)
+    ));
+    if report.wall.coverage.censored > 0 || report.censored_age.coverage.eligible > 0 {
+        out.push_str(&format!(
+            "  Censored age (still running): {} ({} measured / {} running, {} invalid)\n",
+            format_duration_stat(&report.censored_age),
+            report.censored_age.coverage.measured,
+            report.censored_age.coverage.eligible,
+            report.censored_age.coverage.invalid,
+        ));
+    }
+    out.push_str("  Wall, excluding host sleep: not reported (no host-timing evidence)\n");
+    for caveat in &report.caveats {
+        out.push_str(&format!(
+            "  Caveat {}: {} execution(s)\n",
+            caveat.code, caveat.executions
+        ));
+    }
+    if !report.outcomes.is_empty() {
+        out.push_str("  By outcome:\n");
+        for outcome in &report.outcomes {
+            out.push_str(&format!(
+                "    {} ({}): {} exec(s); wall {} ({})\n",
+                outcome.end_reason,
+                outcome.end_reason_label,
+                outcome.executions,
+                format_duration_stat(&outcome.wall),
+                format_duration_coverage(&outcome.wall.coverage),
+            ));
+        }
+    }
+    if !report.groups.is_empty() {
+        out.push_str("  By launch driver × stage × kind × arm:\n");
+        for group in &report.groups {
+            let driver = group.driver_label.as_deref().unwrap_or(match group.driver_source {
+                boss_protocol::DriverSource::Resolved => "not recorded (inferred from routing)",
+                boss_protocol::DriverSource::Unknown => "not recorded (unknown)",
+                boss_protocol::DriverSource::LaunchTuple => group.driver.as_str(),
+            });
+            out.push_str(&format!(
+                "    {driver} / {} / {} / {}:\n      wall: {} ({})\n      active: {} ({})\n",
+                group.pipeline_stage,
+                group.execution_kind,
+                group.experiment_arm,
+                format_duration_stat(&group.wall),
+                format_duration_coverage(&group.wall.coverage),
+                format_duration_stat(&group.complete_active),
+                format_duration_coverage(&group.complete_active.coverage),
+            ));
+            for outcome in &group.outcomes {
+                out.push_str(&format!(
+                    "      outcome {}: {} exec(s); wall {} ({})\n",
+                    outcome.end_reason,
+                    outcome.executions,
+                    format_duration_stat(&outcome.wall),
+                    format_duration_coverage(&outcome.wall.coverage),
+                ));
+            }
+        }
+    }
+    for note in &report.notes {
+        out.push_str(&format!("  NOTE ({}): {}\n", note.code, note.detail));
+    }
+    out
+}
+
+fn format_duration_stat(stat: &boss_protocol::DurationStatistic) -> String {
+    match (stat.median_ms, stat.p90_ms, stat.mean_ms) {
+        (None, None, None) => "no measured samples".to_owned(),
+        (median, p90, mean) => format!(
+            "median {}, p90 {}, mean {}",
+            format_optional_duration_ms(median),
+            format_optional_duration_ms(p90),
+            format_optional_duration_ms(mean),
+        ),
+    }
+}
+
+fn format_duration_coverage(coverage: &boss_protocol::DurationCoverage) -> String {
+    format!(
+        "{} measured / {} eligible; {} missing, {} partial, {} unsupported, {} invalid; {} censored, {} never started, {} pending",
+        coverage.measured,
+        coverage.eligible,
+        coverage.missing,
+        coverage.partial,
+        coverage.unsupported,
+        coverage.invalid,
+        coverage.censored,
+        coverage.never_started,
+        coverage.pending,
+    )
+}
+
+fn format_optional_duration_ms(value: Option<f64>) -> String {
+    match value {
+        Some(ms) if ms >= 0.0 => format_unsigned_duration_secs((ms / 1000.0).round() as u64),
+        _ => "unknown".to_owned(),
     }
 }
 
@@ -2822,6 +2944,10 @@ mod tests {
 #[cfg(test)]
 #[path = "cost_experiment_tests.rs"]
 mod experiment_tests;
+
+#[cfg(test)]
+#[path = "cost_duration_tests.rs"]
+mod duration_tests;
 
 #[path = "cost_experiment_health.rs"]
 mod experiment_health;
