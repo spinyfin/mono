@@ -352,8 +352,10 @@ time.sleep(30)
             binary = root / 'agy'
             binary.write_text('#!/bin/sh\nexit 45\n')
             binary.chmod(0o700)
-            with self.assertRaises(owner.OwnerError) as raised:
-                owner.seed(binary, root / 'owner', source, root / 'worker')
+            with patch.object(owner, 'read_keychain',
+                              side_effect=subprocess.CalledProcessError(1, 'security')):
+                with self.assertRaises(owner.OwnerError) as raised:
+                    owner.seed(binary, root / 'owner', source, root / 'worker')
             self.assertEqual(raised.exception.code, owner.KEYCHAIN_ITEM)
             self.assertFalse((root / 'worker' / owner.TOKEN).exists())
             with patch.object(os, 'replace', side_effect=OSError('denied')):
@@ -484,6 +486,100 @@ time.sleep(30)
                 os.environ.pop('VENDOR_PID', None)
                 os.environ.pop('VENDOR_CHILD', None)
                 os.environ.pop('LATE_WRITE', None)
+
+    def test_nonzero_vendor_exit_kills_descendant_and_releases_lock(self):
+        crashing_vendor = r'''#!/usr/bin/env python3
+import os, pathlib, time
+child_marker = pathlib.Path(os.environ["VENDOR_CHILD"])
+late = pathlib.Path(os.environ["LATE_WRITE"])
+target = pathlib.Path(os.environ["HOME"]) / "Library/Keychains/login.keychain-db"
+child = os.fork()
+if child == 0:
+    time.sleep(0.5)
+    target.resolve().write_bytes(b"late-overwrite")
+    late.write_text("wrote")
+    os._exit(0)
+child_marker.write_text(str(child))
+os._exit(45)
+'''
+
+        def pid_alive(pid):
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return False
+            return True
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'keychain'
+            source.write_bytes(RAW)
+            binary = root / 'agy'
+            binary.write_text(crashing_vendor)
+            binary.chmod(0o700)
+            vendor_child_path = root / 'vendor.child'
+            late = root / 'late-write'
+            os.environ['VENDOR_CHILD'] = str(vendor_child_path)
+            os.environ['LATE_WRITE'] = str(late)
+            try:
+                with patch.object(owner, 'read_keychain',
+                                  side_effect=lambda source: owner.validate_token(source.read_bytes())):
+                    with self.assertRaises(owner.OwnerError) as raised:
+                        owner.seed(binary, root / 'owner', source, root / 'worker')
+                self.assertEqual(raised.exception.code, owner.VENDOR)
+                self.assertTrue(vendor_child_path.exists())
+                child_pid = int(vendor_child_path.read_text())
+                self.assertFalse(pid_alive(child_pid))
+                binary.write_text('#!/bin/sh\nexit 0\n')
+                binary.chmod(0o700)
+                with patch.object(owner, 'read_keychain',
+                                  side_effect=lambda source: owner.validate_token(source.read_bytes())):
+                    owner.seed(binary, root / 'owner', source, root / 'worker-two')
+                self.assertTrue((root / 'worker-two' / owner.TOKEN).exists())
+                time.sleep(0.8)
+                self.assertFalse(late.exists())
+                self.assertEqual(source.read_bytes(), RAW)
+            finally:
+                os.environ.pop('VENDOR_CHILD', None)
+                os.environ.pop('LATE_WRITE', None)
+
+    def test_filesystem_and_lock_errors_map_to_stage_codes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'keychain'
+            source.write_bytes(RAW)
+            binary = root / 'agy'
+            binary.write_text('#!/bin/sh\nexit 0\n')
+            binary.chmod(0o700)
+            fallback = root / 'owner' / 'home' / owner.TOKEN
+            fallback.parent.mkdir(parents=True)
+            fallback.write_bytes(RAW)
+            with patch.object(owner, 'read_keychain',
+                              side_effect=subprocess.CalledProcessError(1, 'security')), patch.object(
+                Path, 'read_bytes', side_effect=OSError('unreadable fallback')
+            ):
+                with self.assertRaises(owner.OwnerError) as raised:
+                    owner.publish(root / 'worker' / owner.TOKEN, source, fallback)
+            self.assertEqual(raised.exception.code, owner.OWNER_DIR)
+            existing = root / 'existing' / owner.TOKEN
+            existing.parent.mkdir(parents=True)
+            existing.write_bytes(RAW)
+            with patch.object(Path, 'read_bytes', side_effect=OSError('unreadable token')):
+                with self.assertRaises(owner.OwnerError) as raised:
+                    owner.seed(binary, root / 'owner', source, root / 'existing')
+            self.assertEqual(raised.exception.code, owner.OWNER_DIR)
+            with patch.object(os, 'chmod', side_effect=OSError('chmod denied')):
+                with self.assertRaises(owner.OwnerError) as raised:
+                    owner.seed(binary, root / 'owner', source, root / 'existing')
+            self.assertEqual(raised.exception.code, owner.OWNER_DIR)
+            lock_file = root / 'refresh.lock'
+            lock_file.write_text('')
+            with open(lock_file, 'r+') as handle, patch.object(
+                owner.fcntl, 'flock', side_effect=OSError('flock failed')
+            ):
+                with self.assertRaises(owner.OwnerError) as raised:
+                    owner.lock_exclusive(handle)
+            self.assertEqual(raised.exception.code, owner.LOCK)
 
 
 if __name__ == '__main__':

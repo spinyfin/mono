@@ -82,8 +82,8 @@ fn owner_failure(status: std::process::ExitStatus) -> String {
         Some(OWNER_KEYCHAIN_ITEM) => "host keychain item absent or unreadable",
         Some(OWNER_VALIDATE) => "token decode or validation failed",
         Some(OWNER_ALIASED) => "aliased credential path refused",
-        Some(OWNER_DIR) => "owner directory is not writable",
-        Some(OWNER_LOCK) => "timed out waiting for the host credential lock",
+        Some(OWNER_DIR) => "owner directory or token file is not accessible",
+        Some(OWNER_LOCK) => "host credential lock failed or timed out",
         _ => "credential owner could not refresh or seed private token",
     };
     format!("{ERROR_PREFIX}: {detail} ({status})")

@@ -26,6 +26,8 @@ const OWNER_PYTHON_CASES: &[&str] = &[
     "CredentialOwnerTests.test_missing_host_item_and_failed_vendor_is_keychain_item",
     "CredentialOwnerTests.test_queued_owner_waits_out_a_slow_vendor",
     "CredentialOwnerTests.test_sigkill_helper_reaps_vendor_and_releases_lock",
+    "CredentialOwnerTests.test_nonzero_vendor_exit_kills_descendant_and_releases_lock",
+    "CredentialOwnerTests.test_filesystem_and_lock_errors_map_to_stage_codes",
 ];
 
 #[test]
@@ -76,8 +78,8 @@ fn owner_exit_codes_name_the_failure_stage_without_secrets() {
         (4, "host keychain item absent or unreadable"),
         (5, "token decode or validation failed"),
         (6, "aliased credential path refused"),
-        (7, "owner directory is not writable"),
-        (8, "timed out waiting for the host credential lock"),
+        (7, "owner directory or token file is not accessible"),
+        (8, "host credential lock failed or timed out"),
         (1, "credential owner could not refresh or seed private token"),
     ] {
         let error = owner_failure(std::process::ExitStatus::from_raw(code << 8));

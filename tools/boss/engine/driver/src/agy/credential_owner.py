@@ -48,6 +48,8 @@ def private_path(path):
             info = parent.lstat()
         except FileNotFoundError:
             continue
+        except OSError:
+            raise OwnerError(OWNER_DIR) from None
         if stat.S_ISLNK(info.st_mode) or (stat.S_ISREG(info.st_mode) and info.st_nlink != 1):
             raise OwnerError(ALIASED)
 
@@ -183,6 +185,8 @@ def lock_exclusive(lock):
             if time.monotonic() >= deadline:
                 raise OwnerError(LOCK)
             time.sleep(0.05)
+        except OSError:
+            raise OwnerError(LOCK) from None
 
 
 def close_fd(fd):
@@ -197,6 +201,20 @@ def reap_pid(pid):
         return os.waitpid(pid, 0)
     except ChildProcessError:
         return pid, 0
+
+
+def kill_vendor_group(vendor):
+    try:
+        os.killpg(vendor, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    deadline = time.monotonic() + STOP_WAIT_S
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(vendor, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.01)
 
 
 def stop_supervised_vendor(pid):
@@ -219,28 +237,39 @@ def stop_supervised_vendor(pid):
 def supervise_vendor(binary, env, reader):
     # Own session so an engine SIGKILL of the helper group cannot drop the
     # lock while the vendor tree is still writing. The vendor then starts
-    # another session so timeout/EOF can kill its /usr/bin/security
-    # grandchild without killing this supervisor first.
+    # another session so timeout/EOF or leader exit can kill its descendants
+    # without killing this supervisor first.
     os.setsid()
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(signum, signal.SIG_IGN)
+    ready_r, ready_w = os.pipe()
     vendor = os.fork()
     if vendor == 0:
-        os.close(reader)
-        for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            signal.signal(signum, signal.SIG_DFL)
-        os.setsid()
-        null = os.open(os.devnull, os.O_RDWR)
-        os.dup2(null, 0)
-        os.dup2(null, 1)
-        os.dup2(null, 2)
-        if null > 2:
-            os.close(null)
-        os.execve(str(binary), [str(binary), "--log-file", "/dev/null", "models"], env)
-        os._exit(127)
+        try:
+            os.close(ready_r)
+            os.close(reader)
+            for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                signal.signal(signum, signal.SIG_DFL)
+            os.setsid()
+            os.close(ready_w)
+            null = os.open(os.devnull, os.O_RDWR)
+            os.dup2(null, 0)
+            os.dup2(null, 1)
+            os.dup2(null, 2)
+            if null > 2:
+                os.close(null)
+            os.execve(str(binary), [str(binary), "--log-file", "/dev/null", "models"], env)
+        finally:
+            os._exit(127)
+    os.close(ready_w)
+    try:
+        os.read(ready_r, 1)
+    finally:
+        close_fd(ready_r)
     while True:
         ended, status = os.waitpid(vendor, os.WNOHANG)
         if ended:
+            kill_vendor_group(vendor)
             if os.WIFEXITED(status):
                 os._exit(os.WEXITSTATUS(status))
             os._exit(128 + (os.WTERMSIG(status) or 1))
@@ -249,8 +278,12 @@ def supervise_vendor(binary, env, reader):
             try:
                 os.killpg(vendor, signal.SIGKILL)
             except ProcessLookupError:
-                pass
+                try:
+                    os.kill(vendor, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
             reap_pid(vendor)
+            kill_vendor_group(vendor)
             os._exit(1)
 
 
@@ -289,8 +322,8 @@ def wait_supervised_vendor(pid, writer):
 
 
 def run_vendor(binary, env, lock_fd):
-    # Keep the lock across vendor exec, matching pass_fds, so a writer
-    # that outlives an abrupt supervisor death still excludes a second owner.
+    # The vendor inherits the lock fd across exec so a writer that outlives
+    # an abrupt supervisor death still excludes a second owner.
     os.set_inheritable(lock_fd, True)
     reader, writer = os.pipe()
     pid = os.fork()
@@ -331,19 +364,46 @@ def prepare_owner_home(owner, source):
         raise OwnerError(OWNER_DIR) from None
 
 
+def path_exists(path):
+    try:
+        return path.exists()
+    except OSError:
+        raise OwnerError(OWNER_DIR) from None
+
+
+def read_token_file(path):
+    private_path(path)
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        raise OwnerError(OWNER_DIR) from None
+    try:
+        return validate_token(raw)
+    except (ValueError, json.JSONDecodeError, UnicodeDecodeError):
+        raise OwnerError(VALIDATE) from None
+
+
+def keep_existing_token(destination):
+    private_path(destination)
+    if not path_exists(destination):
+        return False
+    read_token_file(destination)
+    try:
+        os.chmod(destination, 0o600)
+    except OSError:
+        raise OwnerError(OWNER_DIR) from None
+    return True
+
+
 def publish(destination, source, fallback):
     raw = try_read_keychain(source)
     if raw is not None:
-        if fallback.exists():
+        if path_exists(fallback):
             discard_fallback(fallback)
         atomic_seed(destination, raw)
         return
-    if fallback.exists():
-        private_path(fallback)
-        try:
-            raw = validate_token(fallback.read_bytes())
-        except (ValueError, json.JSONDecodeError, UnicodeDecodeError):
-            raise OwnerError(VALIDATE) from None
+    if path_exists(fallback):
+        raw = read_token_file(fallback)
         atomic_seed(destination, raw)
         return
     raise OwnerError(KEYCHAIN_ITEM)
@@ -351,14 +411,8 @@ def publish(destination, source, fallback):
 
 def seed(binary, owner, source, home):
     destination = home / TOKEN
-    private_path(destination)
     # A resumed home owns its refreshed copy. Never replace it with an older seed.
-    if destination.exists():
-        try:
-            validate_token(destination.read_bytes())
-        except (ValueError, json.JSONDecodeError, UnicodeDecodeError):
-            raise OwnerError(VALIDATE) from None
-        os.chmod(destination, 0o600)
+    if keep_existing_token(destination):
         return
     try:
         private_path(owner)
@@ -373,19 +427,13 @@ def seed(binary, owner, source, home):
         raise OwnerError(OWNER_DIR) from None
     with os.fdopen(lock_fd, "r+") as lock:
         lock_exclusive(lock)
-        private_path(destination)
-        if destination.exists():
-            try:
-                validate_token(destination.read_bytes())
-            except (ValueError, json.JSONDecodeError, UnicodeDecodeError):
-                raise OwnerError(VALIDATE) from None
-            os.chmod(destination, 0o600)
+        if keep_existing_token(destination):
             return
         fallback = owner / "home" / TOKEN
         stored = try_read_keychain(source)
         had_item = stored is not None
         if had_item and not needs_refresh(stored):
-            if fallback.exists():
+            if path_exists(fallback):
                 discard_fallback(fallback)
             atomic_seed(destination, stored)
             return
