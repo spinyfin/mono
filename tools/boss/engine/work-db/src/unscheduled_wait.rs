@@ -1028,7 +1028,9 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
     let mut undecided = Vec::new();
     for task in rest {
         let review = reviews.get(&roots[&task.id]);
-        let outcome = review.and_then(|review| review.gate_outcome.as_deref());
+        let outcome = review
+            .filter(|_| task.review_required_state.as_deref() != Some("approved"))
+            .and_then(|review| review.gate_outcome.as_deref());
         let revision_pending = review
             .and_then(|review| review.findings_revision_id.as_deref())
             .and_then(|id| others.get(id))

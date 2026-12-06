@@ -407,3 +407,31 @@ fn skipped_noop_chain_clearance_does_not_claim_verified_clean() {
         Some(REVIEW_GATE_OUTCOME_SKIPPED_NOOP)
     );
 }
+
+#[test]
+fn approved_owner_with_a_skipped_head_awaits_merge() {
+    for outcome in [REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP, REVIEW_GATE_OUTCOME_SKIPPED_NOOP] {
+        let (db, product, id, execution) = fixture();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET review_required_state = 'approved' WHERE id = ?1",
+                [&id],
+            )
+            .unwrap();
+        db.record_settled_review_skip(&execution, &id, Some("new"), outcome, None)
+            .unwrap();
+        assert_eq!(
+            db.get_task_runtime(&id).unwrap().dispatch_wait_reason.as_deref(),
+            Some("awaiting_merge")
+        );
+        assert_eq!(
+            card(&db, &product, &id)
+                .ai_review_badge
+                .unwrap()
+                .skip_gate_outcome
+                .as_deref(),
+            Some(outcome)
+        );
+    }
+}

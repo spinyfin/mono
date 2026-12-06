@@ -622,8 +622,8 @@ pub trait BranchVerifier: Send + Sync {
     /// Returns a canonical, comparable signature of the file-level diff
     /// between `base` and `head` in `repo_slug`: every changed file's name,
     /// rename source path, status, and unified patch text (with each hunk's
-    /// `@@ -a,b +c,d @@` line-position range normalized away — see
-    /// `normalize_complete_patch` — so a hunk that shifted position
+    /// `@@ -a,b +c,d @@` line-position range normalized away by
+    /// `boss_engine_unified_patch::normalize` so a hunk that shifted position
     /// because an unrelated upstream commit edited the same file above it
     /// doesn't register as a content change), sorted by filename. Two
     /// calls whose underlying content is identical return byte-identical
@@ -883,7 +883,14 @@ fn diff_signature_from_json(trimmed: &str) -> Result<String> {
                 String::new()
             }
             Some(patch) if !patch.is_empty() => {
-                normalize_complete_patch(patch, file.counts.additions, file.counts.deletions)?
+                let expected_counts = match (file.counts.additions, file.counts.deletions) {
+                    (None, None) => None,
+                    (additions, deletions) => Some(boss_engine_unified_patch::ExpectedCounts {
+                        additions: additions.unwrap_or(0),
+                        deletions: deletions.unwrap_or(0),
+                    }),
+                };
+                boss_engine_unified_patch::normalize(patch, expected_counts).map_err(|_| invalid_patch())?
             }
             _ => anyhow::bail!("incomplete compare cannot establish patch identity"),
         };
@@ -914,93 +921,6 @@ async fn fetch_compare_files_json_cmd(repo_slug: &str, base: &str, head: &str) -
 
 fn invalid_patch() -> anyhow::Error {
     anyhow!("incomplete compare cannot establish patch identity")
-}
-
-fn hunk_range(text: &str, prefix: char) -> Result<(u64, u64)> {
-    let text = text.strip_prefix(prefix).ok_or_else(invalid_patch)?;
-    let (start, count) = text.split_once(',').unwrap_or((text, "1"));
-    let number = |value: &str| -> Result<u64> {
-        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err(invalid_patch());
-        }
-        value.parse::<u64>().map_err(|_| invalid_patch())
-    };
-    let start = number(start)?;
-    let count = number(count)?;
-    if start == 0 && count != 0 {
-        return Err(invalid_patch());
-    }
-    start.checked_add(count).ok_or_else(invalid_patch)?;
-    Ok((start, count))
-}
-
-/// Validate complete unified hunks and strip numeric line-position ranges,
-/// keeping content bytes including carriage returns. Same completeness
-/// contract as merge-intent-review's patch reader: a truncated hunk must
-/// not compare equal to a complete one.
-fn normalize_complete_patch(patch: &str, additions: Option<u64>, deletions: Option<u64>) -> Result<String> {
-    let mut remaining = None;
-    let mut previous_ends = None;
-    let mut added = 0u64;
-    let mut deleted = 0u64;
-    let mut can_mark_no_newline = false;
-    let mut normalized = Vec::new();
-    for line in patch.split_inclusive('\n') {
-        let line = line.strip_suffix('\n').unwrap_or(line);
-        let structural_line = line.strip_suffix('\r').unwrap_or(line);
-        if let Some(header) = structural_line.strip_prefix("@@ ") {
-            if remaining.is_some_and(|counts| counts != (0, 0)) {
-                return Err(invalid_patch());
-            }
-            let (ranges, heading) = header.split_once(" @@").ok_or_else(invalid_patch)?;
-            if !heading.is_empty() && !heading.starts_with(' ') {
-                return Err(invalid_patch());
-            }
-            let (old, new) = ranges.split_once(' ').ok_or_else(invalid_patch)?;
-            let (old_start, old_count) = hunk_range(old, '-')?;
-            let (new_start, new_count) = hunk_range(new, '+')?;
-            if old_count == 0 && new_count == 0 {
-                return Err(invalid_patch());
-            }
-            if previous_ends.is_some_and(|(old_end, new_end)| old_start < old_end || new_start < new_end) {
-                return Err(invalid_patch());
-            }
-            previous_ends = Some((old_start + old_count, new_start + new_count));
-            remaining = Some((old_count, new_count));
-            normalized.push(format!("@@{heading}"));
-            can_mark_no_newline = false;
-            continue;
-        }
-        if structural_line == r"\ No newline at end of file" && can_mark_no_newline {
-            normalized.push(line.to_owned());
-            can_mark_no_newline = false;
-            continue;
-        }
-        let (old, new) = remaining.as_mut().ok_or_else(invalid_patch)?;
-        let (consume_old, consume_new) = match line.as_bytes().first() {
-            Some(b' ') => (1, 1),
-            Some(b'-') => {
-                deleted += 1;
-                (1, 0)
-            }
-            Some(b'+') => {
-                added += 1;
-                (0, 1)
-            }
-            _ => return Err(invalid_patch()),
-        };
-        *old = old.checked_sub(consume_old).ok_or_else(invalid_patch)?;
-        *new = new.checked_sub(consume_new).ok_or_else(invalid_patch)?;
-        can_mark_no_newline = true;
-        normalized.push(line.to_owned());
-    }
-    if remaining != Some((0, 0)) {
-        return Err(invalid_patch());
-    }
-    if additions.is_some_and(|count| count != added) || deletions.is_some_and(|count| count != deleted) {
-        return Err(invalid_patch());
-    }
-    Ok(normalized.join("\n"))
 }
 
 /// Shell out to `gh pr view <pr_number> -R <repo_slug> --json title,body`
