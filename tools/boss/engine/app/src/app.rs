@@ -2891,7 +2891,13 @@ async fn handle_frontend_connection(
             .recv_instant(recv_instant)
             .decode_ms(decode_ms)
             .build();
-        let dispatch_fut = dispatch::dispatch_request(ctx, request, bulk_read);
+        // Construct the dispatch future on the heap. Calling the async fn
+        // here would leave its state machine in this connection's poll
+        // frame, which grows with every `FrontendRequest` variant and has
+        // overflowed Linux CI's thread (`control_verbs_test`, then
+        // `held_answer_agent_diagnosed_launch_command_starts_it`).
+        let dispatch_fut =
+            boss_engine_utils::heap_future::on_heap(|| dispatch::dispatch_request(ctx, request, bulk_read));
         if let Some(waiting) = waiting_read {
             let sink = sink.clone();
             let session_id = session_id.clone();
