@@ -1049,6 +1049,7 @@ mod proposals;
 mod query_ensure;
 pub mod queue_ci_evidence;
 mod review_badge;
+mod review_batch_member_lookup;
 mod review_batch_quota;
 mod review_batch_solo;
 mod review_batches;
