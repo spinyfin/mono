@@ -2326,7 +2326,7 @@ mod tests {
                 .task_driver(driver_slug)
                 .reasoning(ReasoningMode::Investigation)
                 .build();
-            if driver_slug == "grok" {
+            if menu.design_investigation_model.is_none() {
                 assert!(matches!(
                     resolve_spawn_config_in(&registry, &investigation),
                     Err(SpawnResolutionError::IneligibleDesignInvestigationDriver { .. })
