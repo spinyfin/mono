@@ -131,6 +131,43 @@ fn map_trunk_merge_intent(row: &Row<'_>) -> rusqlite::Result<TrunkMergeIntent> {
     })
 }
 
+pub(crate) fn insert_trunk_merge_intent_in_tx(
+    conn: &Connection,
+    input: &TrunkMergeIntentInsertInput,
+    submit_count: i64,
+) -> Result<Option<TrunkMergeIntent>> {
+    let id = next_id("tmi");
+    let now = now_string();
+    let initial_state_at = input.initial_trunk_state.as_ref().map(|_| now.as_str());
+    let rows = conn.execute(
+        "INSERT OR IGNORE INTO trunk_merge_intents
+            (id, work_item_id, pr_url, pr_number, repo, target_branch, status,
+             last_trunk_state, last_trunk_state_at, submit_count, created_at,
+             adopted_at_head_sha, adopted_at_check_completed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            id,
+            input.work_item_id,
+            input.pr_url,
+            input.pr_number,
+            input.repo,
+            input.target_branch,
+            input.initial_trunk_state,
+            initial_state_at,
+            submit_count,
+            now,
+            input.adopted_at_head_sha,
+            input.adopted_at_check_completed_at,
+        ],
+    )?;
+    if rows == 0 {
+        return Ok(None);
+    }
+    let inserted = query_trunk_merge_intent(conn, &id)?
+        .with_context(|| format!("unknown trunk_merge_intent after insert: {id}"))?;
+    Ok(Some(inserted))
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Insert a fresh `active` `trunk_merge_intents` row for `input`.
@@ -142,37 +179,9 @@ impl WorkDb {
     pub fn insert_trunk_merge_intent(&self, input: TrunkMergeIntentInsertInput) -> Result<Option<TrunkMergeIntent>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let id = next_id("tmi");
-        let now = now_string();
-        let initial_state_at = input.initial_trunk_state.as_ref().map(|_| now.as_str());
-        let rows = tx.execute(
-            "INSERT OR IGNORE INTO trunk_merge_intents
-                (id, work_item_id, pr_url, pr_number, repo, target_branch, status,
-                 last_trunk_state, last_trunk_state_at, submit_count, created_at,
-                 adopted_at_head_sha, adopted_at_check_completed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?8, 1, ?9, ?10, ?11)",
-            params![
-                id,
-                input.work_item_id,
-                input.pr_url,
-                input.pr_number,
-                input.repo,
-                input.target_branch,
-                input.initial_trunk_state,
-                initial_state_at,
-                now,
-                input.adopted_at_head_sha,
-                input.adopted_at_check_completed_at,
-            ],
-        )?;
-        if rows == 0 {
-            tx.commit()?;
-            return Ok(None);
-        }
-        let inserted = query_trunk_merge_intent(&tx, &id)?
-            .with_context(|| format!("unknown trunk_merge_intent after insert: {id}"))?;
+        let inserted = insert_trunk_merge_intent_in_tx(&tx, &input, 1)?;
         tx.commit()?;
-        Ok(Some(inserted))
+        Ok(inserted)
     }
 
     /// The active `trunk_merge_intents` row for `work_item_id`, if any.

@@ -113,7 +113,7 @@ async fn assess_comparison(
         }
         Ok(Decision::NeedsReview(detail)) => {
             match kind {
-                ReviewKind::Repair => db.end_merge_intent_after_review(&intent.id, head, &detail)?,
+                ReviewKind::Repair => db.hold_merge_intent_after_review(&intent.id, head, &detail)?,
                 ReviewKind::ReviewFix => {
                     let mut fallback = boss_protocol::MergeRepairReview::fallback(detail);
                     fallback.summary = "The review fix needs your review before merging.".into();

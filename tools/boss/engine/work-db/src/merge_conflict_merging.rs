@@ -351,7 +351,7 @@ pub(crate) fn stop(conn: &Connection, id: &str, reason: &str) -> Result<bool> {
         crate::merge_intent_continuation::pause_for_review(
             conn,
             id,
-            boss_protocol::MERGE_INTENT_REASON_OWNER_DECLINED,
+            boss_protocol::MERGE_INTENT_REASON_RESOLUTION_STOPPED,
             "Merge cancelled: conflict resolution was stopped manually.",
         )?;
     }
