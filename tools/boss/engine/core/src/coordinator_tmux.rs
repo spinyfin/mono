@@ -1352,6 +1352,17 @@ fn prepare_session_start_brief(
     let state = work_db.coordinator_handoff_state();
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let transcript_dir = coordinator_handoff::existing_transcript_dir(working_directory);
+    let (background_activity, background_activity_error) =
+        match work_db.gatekeeper_digest(None, coordinator_handoff::START_BRIEF_GATEKEEPER_LIMIT) {
+            Ok(digest) => (Some(digest), None),
+            Err(error) => {
+                tracing::error!(
+                    error = %format!("{error:#}"),
+                    "coordinator handoff: could not read background coordinator activity"
+                );
+                (None, Some(format!("{error:#}")))
+            }
+        };
     let brief = coordinator_handoff::compose_start_brief(
         StartBriefInputs::builder()
             .state(&state)
@@ -1361,6 +1372,8 @@ fn prepare_session_start_brief(
             .maybe_transcript_dir(transcript_dir.as_deref())
             .guidance(guidance)
             .maybe_guidance_error(guidance_error)
+            .maybe_background_activity(background_activity.as_ref())
+            .maybe_background_activity_error(background_activity_error.as_deref())
             .build(),
     );
     let (handoff_written_at, written_by_previous) = match &state {

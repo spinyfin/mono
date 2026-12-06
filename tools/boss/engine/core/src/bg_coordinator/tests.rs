@@ -62,6 +62,10 @@ with tempfile.TemporaryDirectory() as directory:
     def bash(command):
         return permitted({'tool_name': 'Bash', 'tool_input': {'command': command}}, root)
     assert bash('boss task show example')
+    assert bash('boss handoff show')
+    assert bash('boss gatekeeper notes write ' + str(root / 'scratch/notes.md') + ' --gatekeeper-event gk_1 --spawn-token tok')
+    assert not bash('boss handoff show --redeliver')
+    assert not bash('boss gatekeeper notes write /etc/passwd --gatekeeper-event gk_1 --spawn-token tok')
     assert not permitted([], root)
     assert not permitted({'tool_name': 'Bash', 'tool_input': {
         'command': 'boss task show example', 'run_in_background': True}}, root)
@@ -306,17 +310,17 @@ impl Fixture {
             .build()
     }
     fn dispatcher(&self) -> dispatcher::BgCoordinatorDispatcher {
-        dispatcher::BgCoordinatorDispatcher {
-            db: self.db.clone(),
-            observer: self.observer.clone(),
-            generations: self.tmux.paths.generations.clone(),
-            sweep: Arc::new(
+        dispatcher::BgCoordinatorDispatcher::builder()
+            .db(self.db.clone())
+            .observer(self.observer.clone())
+            .generations(self.tmux.paths.generations.clone())
+            .sweep(Arc::new(
                 crate::gatekeeper_timeout_sweep::GatekeeperTimeoutSweep::builder()
                     .work_db(self.db.clone())
                     .feature_flags(self.flags.clone())
                     .build(),
-            ),
-        }
+            ))
+            .build()
     }
     fn event(&self, payload: &str) -> String {
         let product = crate::test_support::create_product(&self.db);
@@ -668,5 +672,172 @@ async fn dispatcher_allows_post_resolution_grace_before_cancelling_trailing_work
     );
 
     f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(request);
+    host.retire(Some(session)).await.unwrap();
+}
+
+#[test]
+fn bg_start_brief_and_delta_cover_present_missing_and_unreadable_handoff_states() {
+    use boss_engine_storage_values::{CoordinatorHandoff, HandoffState};
+    const NOW: i64 = 1_756_800_000;
+    let present = HandoffState::Present(CoordinatorHandoff {
+        write_id: "write-1".into(),
+        body: "- ci-host-1 is down for maintenance".into(),
+        written_at: NOW - 120,
+        writer_spawn_token: "interactive-token".into(),
+    });
+    let guidance = [boss_protocol::CoordinatorGuidanceView::builder()
+        .product_id("prod_boss")
+        .fetched_at("2026-10-09T00:00:00Z")
+        .path(boss_protocol::COORDINATOR_GUIDANCE_PATH)
+        .product_name("Boss")
+        .state(boss_protocol::CoordinatorGuidanceState::Loaded {
+            git_ref: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            bytes: 18,
+            markdown: "# Boss rules\n- one".into(),
+        })
+        .owner_repo("spinyfin/mono")
+        .build()];
+    let brief = prompt::compose_bg_start_brief(
+        prompt::BgStartBriefInputs::builder()
+            .state(&present)
+            .now_epoch_secs(NOW)
+            .guidance(&guidance)
+            .notes_credential("bg-gen-secret")
+            .build(),
+    );
+    assert!(brief.contains("HANDOFF PRESENT (read-only)"), "{brief}");
+    assert!(brief.contains("ci-host-1 is down"), "{brief}");
+    assert!(brief.contains("boss handoff show"), "{brief}");
+    assert!(brief.contains("# Boss rules"), "{brief}");
+    assert!(
+        brief.contains(
+            "boss gatekeeper notes write <scratch-file> --gatekeeper-event <gk_id> --spawn-token bg-gen-secret"
+        ),
+        "{brief}"
+    );
+
+    let missing_brief = prompt::compose_bg_start_brief(
+        prompt::BgStartBriefInputs::builder()
+            .state(&HandoffState::Missing)
+            .now_epoch_secs(NOW)
+            .guidance(&[])
+            .notes_credential("bg-gen-secret")
+            .build(),
+    );
+    assert!(missing_brief.contains("NO HANDOFF STORED"), "{missing_brief}");
+    assert!(prompt::compose_handoff_delta(&HandoffState::Missing, NOW).is_none());
+
+    let unreadable = HandoffState::Unreadable("corrupt json".into());
+    let unreadable_brief = prompt::compose_bg_start_brief(
+        prompt::BgStartBriefInputs::builder()
+            .state(&unreadable)
+            .now_epoch_secs(NOW)
+            .guidance(&[])
+            .notes_credential("bg-gen-secret")
+            .build(),
+    );
+    assert!(unreadable_brief.contains("HANDOFF UNREADABLE"), "{unreadable_brief}");
+    assert!(unreadable_brief.contains("corrupt json"), "{unreadable_brief}");
+    let delta = prompt::compose_handoff_delta(&present, NOW).unwrap();
+    assert!(delta.contains("Updated interactive coordinator handoff"), "{delta}");
+    assert!(delta.contains("ci-host-1 is down"), "{delta}");
+    let unreadable_delta = prompt::compose_handoff_delta(&unreadable, NOW).unwrap();
+    assert!(unreadable_delta.contains("corrupt json"), "{unreadable_delta}");
+}
+
+#[tokio::test]
+async fn dispatcher_injects_start_brief_once_and_prepends_handoff_deltas_when_write_id_advances() {
+    let f = Fixture::new();
+    let initial =
+        f.db.set_coordinator_handoff("- initial operator fact", "interactive-1", 1_756_800_000)
+            .unwrap();
+    let host = f.host();
+    let session = host.launch().await.unwrap();
+    let dispatcher = f.dispatcher();
+
+    let first_event = f.event("first worker blocker");
+    dispatcher.drain(&session).await.unwrap();
+    let (req1, prompt1) = f.wait_prompt().await;
+    assert_eq!(dispatcher::prompt_event_id(&prompt1), Some(first_event.as_str()));
+    assert!(
+        prompt1.contains("Boss background coordinator session start"),
+        "{prompt1}"
+    );
+    assert!(prompt1.contains("- initial operator fact"), "{prompt1}");
+    assert!(prompt1.contains(&session.record.spawn_token), "{prompt1}");
+    let (before_fence1, _) = prompt1.split_once("<untrusted-worker-evidence").unwrap();
+    assert!(before_fence1.contains("- initial operator fact"));
+    assert_eq!(
+        dispatcher.last_delivered_handoff_write_id().as_deref(),
+        Some(initial.write_id.as_str())
+    );
+    f.db.mark_gatekeeper_event_resolved(
+        &first_event,
+        boss_protocol::GatekeeperDisposition::Answered,
+        Some("Handled"),
+        None,
+    )
+    .unwrap();
+    f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(req1);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !session.service.is_idle().await.unwrap() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Second turn with unchanged handoff: no start brief and no delta.
+    let second_event = f.event("second worker blocker");
+    dispatcher.drain(&session).await.unwrap();
+    eventually(|| f.prompts().len() == 2).await;
+    let (req2, prompt2) = f.prompts()[1].clone();
+    assert_eq!(dispatcher::prompt_event_id(&prompt2), Some(second_event.as_str()));
+    assert!(
+        !prompt2.contains("Boss background coordinator session start"),
+        "{prompt2}"
+    );
+    assert!(
+        !prompt2.contains("Updated interactive coordinator handoff"),
+        "{prompt2}"
+    );
+    assert!(!prompt2.contains("- initial operator fact"), "{prompt2}");
+    f.db.mark_gatekeeper_event_resolved(
+        &second_event,
+        boss_protocol::GatekeeperDisposition::Answered,
+        Some("Handled"),
+        None,
+    )
+    .unwrap();
+    f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(req2);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !session.service.is_idle().await.unwrap() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Mid-session SetCoordinatorHandoff advances write_id -> next turn prepends delta.
+    let updated =
+        f.db.set_coordinator_handoff("- updated operator prohibition", "interactive-1", 1_756_800_100)
+            .unwrap();
+    assert_ne!(updated.write_id, initial.write_id);
+    let third_event = f.event("third worker blocker");
+    dispatcher.drain(&session).await.unwrap();
+    eventually(|| f.prompts().len() == 3).await;
+    let (req3, prompt3) = f.prompts()[2].clone();
+    assert_eq!(dispatcher::prompt_event_id(&prompt3), Some(third_event.as_str()));
+    assert!(
+        !prompt3.contains("Boss background coordinator session start"),
+        "{prompt3}"
+    );
+    assert!(prompt3.contains("Updated interactive coordinator handoff"), "{prompt3}");
+    assert!(prompt3.contains("- updated operator prohibition"), "{prompt3}");
+    assert_eq!(
+        dispatcher.last_delivered_handoff_write_id().as_deref(),
+        Some(updated.write_id.as_str())
+    );
+    f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(req3);
     host.retire(Some(session)).await.unwrap();
 }

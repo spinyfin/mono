@@ -45,7 +45,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use boss_engine_utils::iso8601::{format_elapsed_ago, format_epoch_iso8601};
-use boss_protocol::{CoordinatorGuidanceView, CoordinatorHandoffView, CoordinatorRecreateReason};
+use boss_protocol::{
+    CoordinatorGuidanceView, CoordinatorHandoffView, CoordinatorRecreateReason, GatekeeperAction, GatekeeperActionKind,
+    GatekeeperDigest,
+};
 
 use crate::work::CoordinatorTmuxRecord;
 
@@ -59,6 +62,10 @@ pub const MAX_HANDOFF_BYTES: usize = 16 * 1024;
 /// session directory's `.claude/` (next to the app-managed
 /// `settings.local.json`) and handed to `claude` as its initial prompt.
 pub const START_BRIEF_FILENAME: &str = "handoff-brief.txt";
+
+/// Maximum recent gatekeeper events rendered in the interactive coordinator's
+/// session-start brief.
+pub const START_BRIEF_GATEKEEPER_LIMIT: u32 = 10;
 
 pub(crate) use boss_engine_storage_values::{CoordinatorHandoff, HandoffState};
 
@@ -255,6 +262,12 @@ pub(crate) struct StartBriefInputs<'a> {
     pub(crate) guidance: &'a [CoordinatorGuidanceView],
     /// A failed product query must not look like a successful empty list.
     pub(crate) guidance_error: Option<&'a str>,
+    /// Recent background coordinator activity (`gatekeeper_actions` and
+    /// `bg_coordinator.notes`), surfaced as explicitly background-authored.
+    pub(crate) background_activity: Option<&'a GatekeeperDigest>,
+    /// A failed background-activity read must not look like no background
+    /// activity occurred.
+    pub(crate) background_activity_error: Option<&'a str>,
 }
 
 fn when(epoch: i64, now: i64) -> String {
@@ -262,6 +275,110 @@ fn when(epoch: i64, now: i64) -> String {
         Some(ago) => format!("{ago} ({})", format_epoch_iso8601(epoch)),
         None => format_epoch_iso8601(epoch),
     }
+}
+
+fn summarize_action_detail(action: &GatekeeperAction) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(&action.detail_json).ok()?;
+    if action.action_kind == GatekeeperActionKind::WriteNotes {
+        let bytes = parsed.get("body").and_then(serde_json::Value::as_str).map(str::len);
+        return Some(match bytes {
+            Some(len) => format!("updated bg_coordinator.notes ({len} bytes)"),
+            None => "updated bg_coordinator.notes".to_owned(),
+        });
+    }
+    if let Some(summary) = parsed.get("summary").and_then(serde_json::Value::as_str)
+        && !summary.trim().is_empty()
+    {
+        return Some(summary.trim().to_owned());
+    }
+    if let (Some(dep), Some(prereq)) = (
+        parsed.get("dependent").and_then(serde_json::Value::as_str),
+        parsed.get("prerequisite").and_then(serde_json::Value::as_str),
+    ) {
+        return Some(format!("{dep} blocked by {prereq}"));
+    }
+    if let Some(created_by) = parsed.get("created_by").and_then(serde_json::Value::as_str) {
+        return Some(format!("created via {created_by}"));
+    }
+    None
+}
+
+/// Render recent background coordinator actions and `bg_coordinator.notes` as
+/// an explicitly background-authored section for the interactive coordinator's
+/// session-start brief. Returns an empty string when there is no background
+/// activity and no error.
+pub fn render_background_activity_section(
+    digest: Option<&GatekeeperDigest>,
+    error: Option<&str>,
+    now_epoch_secs: i64,
+) -> String {
+    if let Some(error) = error {
+        return format!(
+            "\n## Background coordinator activity (background-authored)\n\n\
+             Background coordinator activity unreadable: {error}. Run `boss gatekeeper digest` to inspect \
+             recent gatekeeper actions and `bg_coordinator.notes`.\n"
+        );
+    }
+    let Some(digest) = digest else {
+        return String::new();
+    };
+    let notes = digest.notes.trim();
+    if digest.events.is_empty() && notes.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    out.push_str("\n## Background coordinator activity (background-authored, read-only)\n\n");
+    out.push_str(
+        "Everything in this section was recorded or authored by the unattended background coordinator \
+         (`boss-bg-coordinator`), NOT by the operator. It never modifies `coordinator.handoff`. Verify \
+         background observations against fresh engine state when acting; run `boss gatekeeper digest` or \
+         `boss gatekeeper show <id>` for full detail.\n",
+    );
+    if !notes.is_empty() {
+        out.push_str("\n### Background coordinator notes (background-authored)\n");
+        out.push_str("--- bg_coordinator.notes begins ---\n");
+        out.push_str(notes);
+        out.push_str("\n--- bg_coordinator.notes ends ---\n");
+    }
+    if !digest.events.is_empty() {
+        out.push_str("\n### Recent background coordinator actions (background-authored)\n");
+        for detail in &digest.events {
+            let event = &detail.event;
+            let status = match event.disposition {
+                Some(disposition) => format!("{}/{disposition}", event.state),
+                None => event.state.to_string(),
+            };
+            let ts = event
+                .resolved_at
+                .as_deref()
+                .unwrap_or(event.created_at.as_str())
+                .parse::<i64>()
+                .ok()
+                .map(|epoch| when(epoch, now_epoch_secs))
+                .unwrap_or_else(|| event.created_at.clone());
+            out.push_str(&format!(
+                "- `{}` on `{}` ({}, {}, {})",
+                event.id, event.work_item_id, event.trigger_kind, status, ts
+            ));
+            if let Some(summary) = event
+                .decision_summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.push_str(&format!(": {summary}"));
+            }
+            out.push('\n');
+            for action in &detail.actions {
+                out.push_str(&format!("  - `{}` on `{}`", action.action_kind, action.target_id));
+                if let Some(note) = summarize_action_detail(action) {
+                    out.push_str(&format!(" — {note}"));
+                }
+                out.push('\n');
+            }
+        }
+    }
+    out
 }
 
 /// Render the session-start brief handed to a fresh coordinator session
@@ -275,6 +392,8 @@ pub(crate) fn compose_start_brief(inputs: StartBriefInputs<'_>) -> String {
         transcript_dir,
         guidance,
         guidance_error,
+        background_activity,
+        background_activity_error,
     } = inputs;
     let mut out = String::new();
     out.push_str("[Boss coordinator session start: automatic handoff brief from the engine]\n\n");
@@ -367,6 +486,12 @@ pub(crate) fn compose_start_brief(inputs: StartBriefInputs<'_>) -> String {
     out.push_str(&crate::coordinator_guidance::render_brief_section(
         guidance,
         guidance_error,
+    ));
+
+    out.push_str(&render_background_activity_section(
+        background_activity,
+        background_activity_error,
+        now,
     ));
 
     out.push_str(
@@ -711,6 +836,84 @@ mod tests {
         assert_eq!(
             PreviousSession::from_record(&created),
             Some(previous("token-a", Some(NOW - 60)))
+        );
+    }
+
+    #[test]
+    fn brief_renders_background_activity_and_notes_explicitly_labelled_background_authored() {
+        let digest = GatekeeperDigest {
+            notes: "- Three workers hit the same broken Bazel macro".to_owned(),
+            events: vec![boss_protocol::GatekeeperEventDetail {
+                event: boss_protocol::GatekeeperEvent::builder()
+                    .id("gk_1")
+                    .work_item_id("task_1")
+                    .product_id("prod_boss")
+                    .execution_id("exec_1")
+                    .created_at((NOW - 180).to_string())
+                    .original_payload_json("{}")
+                    .state(boss_protocol::GatekeeperEventState::Resolved)
+                    .disposition(boss_protocol::GatekeeperDisposition::ReBriefed)
+                    .decision_summary("Inlined missing measurement into brief")
+                    .resolved_at((NOW - 120).to_string())
+                    .task_description_sha256("abc")
+                    .task_snapshot_updated_at((NOW - 180).to_string())
+                    .trigger_kind(boss_protocol::GatekeeperTriggerKind::OperatorQuestion)
+                    .build(),
+                actions: vec![
+                    boss_protocol::GatekeeperAction::builder()
+                        .id("gka_1")
+                        .gatekeeper_event_id("gk_1")
+                        .action_kind(boss_protocol::GatekeeperActionKind::UpdateBrief)
+                        .target_id("task_1")
+                        .detail_json(r#"{"summary":"Updated task description"}"#)
+                        .created_at((NOW - 150).to_string())
+                        .build(),
+                    boss_protocol::GatekeeperAction::builder()
+                        .id("gka_2")
+                        .gatekeeper_event_id("gk_1")
+                        .action_kind(boss_protocol::GatekeeperActionKind::WriteNotes)
+                        .target_id("task_1")
+                        .detail_json(r#"{"body":"secret-sized notes body"}"#)
+                        .created_at((NOW - 140).to_string())
+                        .build(),
+                ],
+            }],
+        };
+        let state = present(NOW - 60, "token-a");
+        let text = compose_start_brief(
+            StartBriefInputs::builder()
+                .state(&state)
+                .reason(CoordinatorStartReason::PaneDead)
+                .now_epoch_secs(NOW)
+                .guidance(&[])
+                .background_activity(&digest)
+                .build(),
+        );
+        assert!(
+            text.contains("Background coordinator activity (background-authored"),
+            "{text}"
+        );
+        assert!(text.contains("NOT by the operator"), "{text}");
+        assert!(text.contains("--- bg_coordinator.notes begins ---"), "{text}");
+        assert!(text.contains("Three workers hit the same broken Bazel macro"), "{text}");
+        assert!(text.contains("`gk_1` on `task_1`"), "{text}");
+        assert!(text.contains("`update_brief` on `task_1`"), "{text}");
+        assert!(text.contains("updated bg_coordinator.notes"), "{text}");
+        assert!(
+            !text.contains("secret-sized notes body"),
+            "write_notes action summary must not duplicate the full notes body: {text}"
+        );
+
+        let empty = GatekeeperDigest {
+            events: vec![],
+            notes: "   ".to_owned(),
+        };
+        assert!(render_background_activity_section(Some(&empty), None, NOW).is_empty());
+
+        let errored = render_background_activity_section(None, Some("sqlite busy"), NOW);
+        assert!(
+            errored.contains("Background coordinator activity unreadable: sqlite busy"),
+            "{errored}"
         );
     }
 }

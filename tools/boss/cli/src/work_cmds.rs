@@ -1576,6 +1576,17 @@ pub(crate) async fn run_show_leaf(
         )
         .await,
     );
+    // Background coordinator activity (`gatekeeper_actions` targeting this item
+    // plus `bg_coordinator.notes`). Additive and silently omitted for workers.
+    let background_activity = gatekeeper_activity_from_reply(
+        client
+            .send_request(&FrontendRequest::GetGatekeeperDigest {
+                product_id: None,
+                work_item_id: Some(item.id.clone()),
+                limit: Some(10),
+            })
+            .await,
+    );
     let merge_history = crate::merge_intent_history::history(&field_audit);
     let mut task_json = task_json_with_runtime(&item, &runtime)?;
     // These keys share a namespace with `Task`'s own serialized fields, so a
@@ -1627,6 +1638,9 @@ pub(crate) async fn run_show_leaf(
             )
             .map_err(CliError::internal)?,
         );
+        if let Some(digest) = &background_activity {
+            map.insert("background_activity".to_owned(), background_activity_json(digest));
+        }
     } else {
         return Err(CliError::internal(anyhow::anyhow!("task JSON was not an object")));
     }
@@ -1657,6 +1671,9 @@ pub(crate) async fn run_show_leaf(
         }
         print_attention_items_section(&attention_items);
         print_attention_groups_section(&attention_groups);
+        if let Some(digest) = &background_activity {
+            print_background_activity_section(digest);
+        }
         print_runtime_section(&runtime);
         print_dependency_section(&detail);
         print_executions_section(&execution_runs, executions_total, &item.id);

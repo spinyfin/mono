@@ -121,13 +121,12 @@ impl Host {
         let preflight = chat_backend::run_preflight(Some(&self.chat)).await?;
         chat_backend::ensure_private_socket_dir(&self.paths.host_socket)?;
         let generation = chat_backend::create_generation(self.paths.generations.clone())?;
-        let mut record = BgCoordinatorRecord {
-            spawn_token: crate::engine_control::generate_token(),
-            generation_id: generation.id().to_owned(),
-            model: self.model.clone(),
-            pane_id: None,
-            started_at: boss_engine_utils::epoch_time::now_epoch_secs(),
-        };
+        let mut record = BgCoordinatorRecord::builder()
+            .spawn_token(crate::engine_control::generate_token())
+            .generation_id(generation.id())
+            .model(&self.model)
+            .started_at(boss_engine_utils::epoch_time::now_epoch_secs())
+            .build();
         // Persist intent before tmux creation so an interrupted setup can be
         // identified and safely killed on the next pass.
         self.db.save_bg_coordinator_record(&record)?;

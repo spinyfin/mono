@@ -2,6 +2,7 @@
 pub mod dispatcher;
 pub mod environment;
 pub mod lifecycle;
+pub mod prompt;
 mod supervisor;
 #[cfg(test)]
 mod tests;

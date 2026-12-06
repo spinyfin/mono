@@ -149,6 +149,7 @@ pub(crate) async fn run(command: GatekeeperCommand, ctx: &RunContext) -> Result<
         GatekeeperCommand::Resolve(args) => args.request()?,
         GatekeeperCommand::Digest { product, limit } => FrontendRequest::GetGatekeeperDigest {
             product_id: product,
+            work_item_id: None,
             limit: Some(limit),
         },
         GatekeeperCommand::Show { event } => FrontendRequest::GetGatekeeperEvent { event_id: event },
@@ -156,6 +157,7 @@ pub(crate) async fn run(command: GatekeeperCommand, ctx: &RunContext) -> Result<
             command: NotesCommand::Show,
         } => FrontendRequest::GetGatekeeperDigest {
             product_id: None,
+            work_item_id: None,
             limit: Some(1),
         },
         GatekeeperCommand::Notes {
@@ -278,6 +280,30 @@ mod tests {
                 command: NotesCommand::Show
             }
         ));
+        let GatekeeperCommand::Notes {
+            command:
+                NotesCommand::Write {
+                    file,
+                    gatekeeper_event,
+                    spawn_token,
+                },
+        } = parse(&[
+            "boss",
+            "gatekeeper",
+            "notes",
+            "write",
+            "/tmp/bg-coordinator/scratch/notes.md",
+            "--gatekeeper-event",
+            "gk_event",
+            "--spawn-token",
+            "gen-secret",
+        ])
+        else {
+            panic!("notes write")
+        };
+        assert_eq!(file, std::path::PathBuf::from("/tmp/bg-coordinator/scratch/notes.md"));
+        assert_eq!(gatekeeper_event, "gk_event");
+        assert_eq!(spawn_token, "gen-secret");
     }
 
     #[test]

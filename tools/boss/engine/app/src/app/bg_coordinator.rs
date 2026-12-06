@@ -97,6 +97,7 @@ impl ServerState {
                 .host(host)
                 .feature_flags(self.feature_flags.clone())
                 .publisher(self.publisher.clone())
+                .design_docs(self.design_docs.clone())
                 .build(),
         );
         self.bg_coordinator

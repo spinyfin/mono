@@ -11,7 +11,10 @@
 use boss_protocol::{CoordinatorHandoffAuthorizationDelivery, CoordinatorHandoffView, FrontendEvent, FrontendRequest};
 use clap::{Args, Subcommand};
 
-use crate::{CliError, RunContext, connect_for_work, print_entity, unexpected_event};
+use crate::{
+    CliError, RunContext, background_activity_json, connect_for_work, gatekeeper_activity_from_reply,
+    print_background_activity_section, print_entity, unexpected_event,
+};
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum HandoffCommand {
@@ -134,17 +137,36 @@ async fn run_show(ctx: &RunContext, redeliver: bool) -> Result<(), CliError> {
         "handoff show",
         FrontendEvent::CoordinatorHandoffResult { handoff, authorization_delivery } => (handoff, authorization_delivery),
     )?;
-    print_entity(
-        ctx,
-        &serde_json::json!({ "handoff": handoff, "authorization_delivery": authorization_delivery }),
-        || {
-            print_handoff(&handoff);
-            if let Some(delivery) = &authorization_delivery {
-                println!("---");
-                println!("{}", describe_authorization_delivery(delivery));
-            }
-        },
-    )
+    let background_activity = gatekeeper_activity_from_reply(
+        client
+            .send_request(&FrontendRequest::GetGatekeeperDigest {
+                product_id: None,
+                work_item_id: None,
+                limit: Some(10),
+            })
+            .await,
+    );
+    let json_payload = match &background_activity {
+        Some(digest) => serde_json::json!({
+            "handoff": handoff,
+            "authorization_delivery": authorization_delivery,
+            "background_activity": background_activity_json(digest),
+        }),
+        None => serde_json::json!({
+            "handoff": handoff,
+            "authorization_delivery": authorization_delivery,
+        }),
+    };
+    print_entity(ctx, &json_payload, || {
+        print_handoff(&handoff);
+        if let Some(delivery) = &authorization_delivery {
+            println!("---");
+            println!("{}", describe_authorization_delivery(delivery));
+        }
+        if let Some(digest) = &background_activity {
+            print_background_activity_section(digest);
+        }
+    })
 }
 
 /// The credential line a coordinator-ancestry `show --redeliver` prints: where the

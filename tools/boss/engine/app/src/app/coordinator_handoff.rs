@@ -27,7 +27,7 @@ fn current_spawn_token(work_db: &WorkDb) -> Result<Option<String>, String> {
 }
 
 fn coordinator_peer(state: &ServerState, peer: Option<libc::pid_t>) -> bool {
-    !state.classify_peer(peer).is_agent()
+    matches!(state.classify_peer(peer), PeerClass::Other)
         && matches!((peer, state.current_boss_pid()), (Some(peer), Some(root)) if is_descendant_of_any(peer, &[root]))
 }
 
@@ -43,7 +43,8 @@ pub(super) async fn handle_get_coordinator_handoff(ctx: Dispatch, req: FrontendR
     let FrontendRequest::GetCoordinatorHandoff { redeliver } = req else {
         unreachable!()
     };
-    if server_state.classify_peer(peer_pid).is_agent() {
+    let peer_class = server_state.classify_peer(peer_pid);
+    if peer_class.is_agent() {
         let expected = work_db.coordinator_handoff_authorization().ok().flatten();
         boss_engine_runtime::audit::record_event(
             "coordinator_handoff_rejected",
@@ -57,6 +58,22 @@ pub(super) async fn handle_get_coordinator_handoff(ctx: Dispatch, req: FrontendR
             &sink,
             &request_id,
             "coordinator handoff is unavailable to agents".to_owned(),
+        );
+    }
+    if peer_class == PeerClass::BackgroundCoordinator && redeliver {
+        let expected = work_db.coordinator_handoff_authorization().ok().flatten();
+        boss_engine_runtime::audit::record_event(
+            "coordinator_handoff_rejected",
+            &serde_json::json!({
+                "pid": peer_pid,
+                "caller": rejected_caller(peer_pid, expected.as_deref().unwrap_or_default(), ""),
+                "reason": "handoff credential redelivery is unavailable to the background coordinator",
+            }),
+        );
+        return send_work_error(
+            &sink,
+            &request_id,
+            "coordinator handoff redelivery is unavailable to the background coordinator".to_owned(),
         );
     }
     // Only an explicit coordinator-ancestry request recovers the credential:
@@ -131,21 +148,23 @@ pub(super) async fn handle_verify_coordinator_reset_request(ctx: Dispatch, req: 
     else {
         unreachable!()
     };
-    if server_state.classify_peer(peer_pid).is_agent() {
+    let peer_class = server_state.classify_peer(peer_pid);
+    if peer_class.is_agent() || peer_class == PeerClass::BackgroundCoordinator {
         let expected = server_state.work_db.coordinator_handoff_authorization().ok().flatten();
+        let reason = if peer_class == PeerClass::BackgroundCoordinator {
+            "handoff verify is unavailable to the background coordinator"
+        } else {
+            "handoff verify is unavailable to agents"
+        };
         boss_engine_runtime::audit::record_event(
             "coordinator_handoff_rejected",
             &serde_json::json!({
                 "pid": peer_pid,
                 "caller": rejected_caller(peer_pid, expected.as_deref().unwrap_or_default(), ""),
-                "reason": "handoff verify is unavailable to agents",
+                "reason": reason,
             }),
         );
-        return send_work_error(
-            &sink,
-            &request_id,
-            "coordinator handoff is unavailable to agents".to_owned(),
-        );
+        return send_work_error(&sink, &request_id, reason.to_owned());
     }
     let current = current_spawn_token(&server_state.work_db).ok().flatten();
     let pending = if authorization {
@@ -516,7 +535,9 @@ pub(super) async fn handle_set_coordinator_handoff(ctx: Dispatch, req: FrontendR
             !expected.is_empty() && constant_time_eq(expected.as_bytes(), authorization.as_bytes())
         });
     if !permitted {
-        let reason = if coordinator_pid.is_none() {
+        let reason = if server_state.classify_peer(peer_pid) == PeerClass::BackgroundCoordinator {
+            "background coordinator has read-only access to coordinator handoff; writes require the interactive coordinator"
+        } else if coordinator_pid.is_none() {
             "coordinator pid unknown"
         } else {
             "requires coordinator ancestry and the private session credential; agents are forbidden"

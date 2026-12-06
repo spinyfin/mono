@@ -15,13 +15,19 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, bon::Builder)]
+#[builder(on(String, into))]
 pub struct BgCoordinatorRecord {
     pub spawn_token: String,
     pub generation_id: String,
     pub model: String,
     pub pane_id: Option<String>,
     pub started_at: i64,
+    #[serde(default)]
+    #[builder(default)]
+    pub start_brief_delivered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_delivered_handoff_write_id: Option<String>,
 }
 
 /// One durable gatekeeper event resolved by a background coordinator generation.
@@ -53,6 +59,26 @@ impl WorkDb {
 
     pub fn save_bg_coordinator_record(&self, record: &BgCoordinatorRecord) -> Result<()> {
         self.set_metadata(RECORD, &serde_json::to_string(record)?)
+    }
+
+    /// Persist handoff sync progress for `generation_id` without overwriting a
+    /// newer generation that replaced it concurrently.
+    pub fn record_bg_coordinator_handoff_sync(
+        &self,
+        generation_id: &str,
+        start_brief_delivered: bool,
+        last_delivered_handoff_write_id: Option<&str>,
+    ) -> Result<bool> {
+        let Some(mut record) = self.bg_coordinator_record()? else {
+            return Ok(false);
+        };
+        if record.generation_id != generation_id {
+            return Ok(false);
+        }
+        record.start_brief_delivered = start_brief_delivered;
+        record.last_delivered_handoff_write_id = last_delivered_handoff_write_id.map(str::to_owned);
+        self.save_bg_coordinator_record(&record)?;
+        Ok(true)
     }
 
     /// Written before ingress starts and whenever hosting health changes.
@@ -204,13 +230,14 @@ mod tests {
         let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
         db.record_coordinator_tmux_spawn_intent("boss-coordinator", "interactive", "opus", None)
             .unwrap();
-        db.save_bg_coordinator_record(&BgCoordinatorRecord {
-            spawn_token: "background".into(),
-            generation_id: "generation".into(),
-            model: "opus".into(),
-            pane_id: None,
-            started_at: 1,
-        })
+        db.save_bg_coordinator_record(
+            &BgCoordinatorRecord::builder()
+                .spawn_token("background")
+                .generation_id("generation")
+                .model("opus")
+                .started_at(1)
+                .build(),
+        )
         .unwrap();
         assert_eq!(db.bg_coordinator_record().unwrap().unwrap().spawn_token, "background");
         assert_eq!(
