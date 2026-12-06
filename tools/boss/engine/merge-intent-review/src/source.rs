@@ -357,8 +357,10 @@ fn lockfile_status_is_mode_change(entry: &RawEntry) -> bool {
 }
 
 fn needs_independent_mode_check(entry: &RawEntry) -> bool {
-    lockfile_status_is_mode_change(entry)
-        || (entry.file.patch.is_none() && entry.file.additions == 0 && entry.file.deletions == 0)
+    // GitHub's JSON compare omits mode headers. Any patchless lockfile —
+    // including large +N/−N omissions — must consult unified-diff headers,
+    // not only the mode-only 0/0 shape.
+    lockfile_status_is_mode_change(entry) || entry.file.patch.is_none()
 }
 
 /// Byte-equal regeneration cannot prove file mode or git object type. GitHub's

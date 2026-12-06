@@ -253,11 +253,26 @@ pub(super) fn parse_unified_diff(diff: &str) -> Result<BTreeMap<String, ParsedFi
     Ok(entries)
 }
 
+/// Git always emits `new file mode` / `deleted file mode` for added and
+/// removed files. Regular-file modes (blob 100644 or executable 100755) are
+/// the inventory's ordinary add/delete, not a mode or object-type change.
+/// Anything else (symlink 120000, gitlink 160000, …) is a type change.
+/// `old mode` / `new mode` always mean an existing file's mode flipped.
+fn is_regular_git_file_mode(mode: &str) -> bool {
+    matches!(mode.trim(), "100644" | "100755")
+}
+
 fn is_mode_or_type_header(line: &str) -> bool {
-    line.starts_with("old mode ")
-        || line.starts_with("new mode ")
-        || line.starts_with("deleted file mode ")
-        || line.starts_with("new file mode ")
+    if line.starts_with("old mode ") || line.starts_with("new mode ") {
+        return true;
+    }
+    if let Some(mode) = line
+        .strip_prefix("deleted file mode ")
+        .or_else(|| line.strip_prefix("new file mode "))
+    {
+        return !is_regular_git_file_mode(mode);
+    }
+    false
 }
 
 fn parse_diff_git_paths(line: &str) -> Result<(Option<String>, Option<String>), SourceError> {
@@ -328,4 +343,29 @@ fn take_git_path_token(rest: &str, idx: &mut usize) -> Result<String, SourceErro
         return Err(invalid_diff());
     }
     Ok(rest[start..*idx].to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_and_deleted_regular_file_modes_are_not_mode_changes() {
+        for header in [
+            "new file mode 100644",
+            "new file mode 100755",
+            "deleted file mode 100644",
+            "deleted file mode 100755",
+        ] {
+            assert!(!is_mode_or_type_header(header), "{header}");
+        }
+        for header in [
+            "old mode 100644",
+            "new mode 100755",
+            "new file mode 120000",
+            "deleted file mode 160000",
+        ] {
+            assert!(is_mode_or_type_header(header), "{header}");
+        }
+    }
 }

@@ -173,6 +173,20 @@ impl CommandRunner for ScriptedLockRunner {
     }
 }
 
+/// Content-only unified diff for a patchless lockfile whose JSON inventory
+/// omitted the patch. Used so the independent mode check can consult headers
+/// without treating the add/delete as a mode change.
+fn content_only_unified_diff(path: &str) -> String {
+    format!(
+        "diff --git a/{path} b/{path}\n\
+--- a/{path}\n\
++++ b/{path}\n\
+@@ -1 +1 @@\n\
+-old\n\
++new\n"
+    )
+}
+
 fn pr_metadata(changed_files: u64) -> boss_github::pr_files::PrComparisonMetadata {
     boss_github::pr_files::PrComparisonMetadata::builder()
         .number(3839)
@@ -275,7 +289,10 @@ async fn module_bazel_lock_missing_patch_verifies_when_regenerated_equal_and_blo
         metadata: pr_metadata(1),
         before,
         after,
-        diffs: HashMap::new(),
+        diffs: HashMap::from([(
+            ("old-main".into(), "approved".into()),
+            content_only_unified_diff("MODULE.bazel.lock"),
+        )]),
         diff_requests: Mutex::new(Vec::new()),
     };
     let model = NoopReviewer::new();
@@ -603,7 +620,16 @@ async fn verified_package_lockfile_combines_with_semantic_review_and_runtime_fla
         metadata: pr_metadata(2),
         before,
         after,
-        diffs: HashMap::new(),
+        diffs: HashMap::from([
+            (
+                ("old-main".into(), "approved".into()),
+                content_only_unified_diff("pnpm-lock.yaml"),
+            ),
+            (
+                ("new-main".into(), "repaired".into()),
+                content_only_unified_diff("pnpm-lock.yaml"),
+            ),
+        ]),
         diff_requests: Mutex::new(Vec::new()),
     };
     let model = CannedReviewer {
@@ -778,6 +804,112 @@ Binary files a/fixtures/large_golden.txt and b/fixtures/large_golden.txt differ\
     );
 }
 
+/// Git always emits `new file mode` / `deleted file mode` for added and
+/// removed files. Regular-file modes still recover complete patches from
+/// `Accept: application/vnd.github.diff`; a non-regular mode fails closed.
+#[tokio::test]
+async fn added_and_removed_large_text_files_recover_from_unified_diff_regular_modes_only() {
+    let model = NoopReviewer::new();
+    let added_json = |base: &str, sha: &str| {
+        json!({
+            "merge_base_commit": {"sha": base},
+            "files": [{
+                "filename": "fixtures/large_golden.txt",
+                "status": "added",
+                "additions": 2,
+                "deletions": 0,
+                "sha": sha
+            }]
+        })
+    };
+    let added_diff = concat!(
+        "diff --git a/fixtures/large_golden.txt b/fixtures/large_golden.txt\n",
+        "new file mode 100644\n",
+        "index 0000000..2222222\n",
+        "--- /dev/null\n",
+        "+++ b/fixtures/large_golden.txt\n",
+        "@@ -0,0 +1,2 @@\n",
+        "+new golden line\n",
+        "+diff --git a/spoofed.rs b/spoofed.rs\n",
+    );
+    let added_fetcher = DualFetcher {
+        metadata: pr_metadata(1),
+        before: added_json("old-main", "sha-before"),
+        after: added_json("new-main", "sha-after"),
+        diffs: HashMap::from([
+            (("old-main".into(), "approved".into()), added_diff.into()),
+            (("new-main".into(), "repaired".into()), added_diff.into()),
+        ]),
+        diff_requests: Mutex::new(Vec::new()),
+    };
+    assert_eq!(
+        run_gate(true, &added_fetcher, None, &model).await.unwrap(),
+        Decision::Equivalent("The PR's changes are unchanged after rebasing onto main.".into())
+    );
+
+    let removed_json = |base: &str, sha: &str| {
+        json!({
+            "merge_base_commit": {"sha": base},
+            "files": [{
+                "filename": "fixtures/large_golden.txt",
+                "status": "removed",
+                "additions": 0,
+                "deletions": 2,
+                "sha": sha
+            }]
+        })
+    };
+    let removed_diff = concat!(
+        "diff --git a/fixtures/large_golden.txt b/fixtures/large_golden.txt\n",
+        "deleted file mode 100644\n",
+        "index 1111111..0000000\n",
+        "--- a/fixtures/large_golden.txt\n",
+        "+++ /dev/null\n",
+        "@@ -1,2 +0,0 @@\n",
+        "-old golden line\n",
+        "-diff --git a/spoofed.rs b/spoofed.rs\n",
+    );
+    let removed_fetcher = DualFetcher {
+        metadata: pr_metadata(1),
+        before: removed_json("old-main", "sha-before"),
+        after: removed_json("new-main", "sha-after"),
+        diffs: HashMap::from([
+            (("old-main".into(), "approved".into()), removed_diff.into()),
+            (("new-main".into(), "repaired".into()), removed_diff.into()),
+        ]),
+        diff_requests: Mutex::new(Vec::new()),
+    };
+    assert_eq!(
+        run_gate(true, &removed_fetcher, None, &model).await.unwrap(),
+        Decision::Equivalent("The PR's changes are unchanged after rebasing onto main.".into())
+    );
+
+    let symlink_diff = concat!(
+        "diff --git a/fixtures/large_golden.txt b/fixtures/large_golden.txt\n",
+        "new file mode 120000\n",
+        "index 0000000..2222222\n",
+        "--- /dev/null\n",
+        "+++ b/fixtures/large_golden.txt\n",
+        "@@ -0,0 +1,2 @@\n",
+        "+new golden line\n",
+        "+diff --git a/spoofed.rs b/spoofed.rs\n",
+    );
+    let symlink_fetcher = DualFetcher {
+        metadata: pr_metadata(1),
+        before: added_json("old-main", "sha-before"),
+        after: added_json("new-main", "sha-after"),
+        diffs: HashMap::from([
+            (("old-main".into(), "approved".into()), symlink_diff.into()),
+            (("new-main".into(), "repaired".into()), symlink_diff.into()),
+        ]),
+        diff_requests: Mutex::new(Vec::new()),
+    };
+    assert!(matches!(
+        run_gate(true, &symlink_fetcher, None, &model).await.unwrap(),
+        Decision::NeedsReview(detail) if detail.contains("file mode changed")
+    ));
+}
+
 /// Security / fail-closed check: a rename into `MODULE.bazel.lock` must never
 /// be treated as an eligible generated lockfile regeneration.
 #[tokio::test]
@@ -871,6 +1003,83 @@ new mode 100755\n";
     assert!(
         matches!(verdict, Decision::NeedsReview(ref detail) if detail.contains("file mode changed") && detail.contains("Cargo.lock")),
         "mode-only lockfile change must fail closed, got {verdict:?}"
+    );
+    assert_eq!(verifier.requests.lock().unwrap().len(), 1);
+}
+
+/// A patchless lockfile with non-zero additions/deletions that also flips
+/// file mode still blocks: byte-equal regeneration is not mode evidence, and
+/// the independent check must consult unified-diff headers for every
+/// patchless lockfile, not only the 0/0 shape.
+#[tokio::test]
+async fn patchless_lockfile_with_content_and_mode_change_still_blocks() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(ws.path().join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+    let lock_body = "version = 4\n";
+    std::fs::write(ws.path().join("Cargo.lock"), lock_body).unwrap();
+
+    let runner = Arc::new(ScriptedLockRunner {
+        base_files: HashMap::from([("Cargo.lock".into(), Some(lock_body.into()))]),
+        regenerated: HashMap::from([("Cargo.lock".into(), Ok(lock_body.into()))]),
+        side_effect_on_cargo: None,
+        calls: Mutex::new(Vec::new()),
+    });
+    let runner_for_factory = runner;
+    let verifier = Arc::new(WorkspaceBackedVerifier {
+        workspace_path: ws.path().to_path_buf(),
+        resolvers: Arc::new(move |base: &str| {
+            let mut reg = ResolverRegistry::empty();
+            reg.register(Box::new(
+                inject::cargo_lock(runner_for_factory.clone()).with_base_revision(base.to_owned()),
+            ));
+            reg
+        }),
+        requests: Mutex::new(Vec::new()),
+    });
+
+    let patchless_content = json!({
+        "merge_base_commit": {"sha": "new-main"},
+        "files": [{
+            "filename": "Cargo.lock",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 5,
+            "sha": "lock-blob"
+        }]
+    });
+    let mode_and_content_diff = "\
+diff --git a/Cargo.lock b/Cargo.lock\n\
+old mode 100644\n\
+new mode 100755\n\
+--- a/Cargo.lock\n\
++++ b/Cargo.lock\n\
+@@ -1,5 +1,5 @@\n\
+-a\n\
+-b\n\
+-c\n\
+-d\n\
+-e\n\
++f\n\
++g\n\
++h\n\
++i\n\
++j\n";
+    let fetcher = DualFetcher {
+        metadata: pr_metadata(1),
+        before: patchless_content.clone(),
+        after: patchless_content,
+        diffs: HashMap::from([
+            (("new-main".into(), "approved".into()), mode_and_content_diff.into()),
+            (("new-main".into(), "repaired".into()), mode_and_content_diff.into()),
+        ]),
+        diff_requests: Mutex::new(Vec::new()),
+    };
+    let verdict = run_gate(true, &fetcher, Some(verifier.clone()), &NoopReviewer::new())
+        .await
+        .unwrap();
+    assert!(
+        matches!(verdict, Decision::NeedsReview(ref detail) if detail.contains("file mode changed") && detail.contains("Cargo.lock")),
+        "patchless lockfile with content and mode change must fail closed, got {verdict:?}"
     );
     assert_eq!(verifier.requests.lock().unwrap().len(), 1);
 }
