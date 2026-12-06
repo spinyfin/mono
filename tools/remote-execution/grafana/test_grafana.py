@@ -237,6 +237,45 @@ class DashboardsTest(unittest.TestCase):
             self.assertNotEqual(0, bad_result.returncode)
             self.assertFalse(bad_target.exists())
 
+    def test_normalize_preserves_semantic_empty_values(self):
+        dashboard = {
+            "title": "Semantic Empty",
+            "uid": "nativelink-overview",
+            "panels": [
+                {
+                    "type": "row",
+                    "title": "Collapsed empty row",
+                    "id": 1,
+                    "collapsed": True,
+                    "panels": [],
+                    "gridPos": {"x": 0, "y": 0, "w": 24, "h": 1},
+                },
+                {
+                    "type": "stat",
+                    "title": "Stat",
+                    "id": 2,
+                    "datasource": {"type": "prometheus", "uid": "PBFA97CFB590B2093"},
+                    "gridPos": {"x": 0, "y": 1, "w": 12, "h": 4},
+                    "options": {
+                        "legend": {"calcs": []},
+                        "reduceOptions": {"calcs": [], "fields": ""},
+                    },
+                    "targets": [{"refId": "A", "expr": "", "legendFormat": ""}],
+                },
+            ],
+        }
+        normalised = parse(normalize_dashboard(copy.deepcopy(dashboard), "nativelink-overview"))
+        row, stat = normalised["panels"]
+        # Collapsed rows keep their explicit panels array.
+        self.assertEqual([], row["panels"])
+        # reduceOptions.calcs: [] and expr: "" are meaningful and must survive.
+        self.assertEqual([], stat["options"]["reduceOptions"]["calcs"])
+        self.assertEqual("", stat["targets"][0]["expr"])
+        # Known-default empty keys are still pruned.
+        self.assertNotIn("calcs", stat["options"]["legend"])
+        self.assertNotIn("fields", stat["options"]["reduceOptions"])
+        self.assertNotIn("legendFormat", stat["targets"][0])
+
     def test_normalize_target_resolution(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

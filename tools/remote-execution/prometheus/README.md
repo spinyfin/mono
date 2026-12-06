@@ -10,11 +10,12 @@ The root-owned helper `install.py` validates the incoming config with both `vali
 
 ### One-time enablement on headcrash
 
-**Until a host administrator installs the Prometheus helper and sudoers rule on `headcrash`, `publish.sh` publishes Grafana dashboards and skips Prometheus with a message on stderr. Prometheus config is not published until these steps are done:**
+**Until a host administrator imports any unversioned live jobs and installs the Prometheus helper and sudoers rule on `headcrash`, `publish.sh` publishes Grafana dashboards and skips Prometheus with a message on stderr. Prometheus config is not published until these steps are done:**
 
-1. From a reviewed `mono` checkout on `headcrash`, install `install.py` (`0755`), `validate.py` (`0644`), and `../root_fs.py` (`0644`) into `/usr/local/libexec/nativelink-prometheus/`, owned by `root:root` in a `0755` `root:root` directory.
-2. Confirm `/etc/prometheus` is `root:root` and not group/world writable, `/usr/local/bin/promtool` exists, and `systemctl show -p CanReload --value prometheus.service` returns `yes` (if not, define `ExecReload=/bin/kill -HUP $MAINPID` in `prometheus.service` and run `systemctl daemon-reload`).
-3. Add this rule via `visudo` (empty argument string forbids arguments):
+1. **Diff the live `/etc/prometheus/prometheus.yml` on `headcrash` against `tools/remote-execution/prometheus/prometheus.yml` and version any missing live jobs first.** In particular, `grafana/dashboards/buildkite-pipelines.json` reads metrics from the live `buildkite` and `buildkite-agents` scrape jobs on `headcrash`, whose targets, scrape intervals, and labels are not yet checked into this repository. Copy those jobs (and any other live jobs present on `headcrash`) into `tools/remote-execution/prometheus/prometheus.yml`, add `buildkite` and `buildkite-agents` to `REQUIRED_JOBS` in `tools/remote-execution/prometheus/validate.py`, remove them from `UNVERSIONED_LIVE_JOBS` in `tools/remote-execution/prometheus/test_prometheus.py`, and merge that change to `main` **before** enabling the helper below. Enabling the helper first would atomically replace `/etc/prometheus/prometheus.yml`, stop scraping those exporters, and blank the Buildkite Pipelines dashboard.
+2. From a reviewed `mono` checkout on `headcrash`, install `install.py` (`0755`), `validate.py` (`0644`), and `../root_fs.py` (`0644`) into `/usr/local/libexec/nativelink-prometheus/`, owned by `root:root` in a `0755` `root:root` directory.
+3. Confirm `/etc/prometheus` is `root:root` and not group/world writable, `/usr/local/bin/promtool` exists, and `systemctl show -p CanReload --value prometheus.service` returns `yes` (if not, define `ExecReload=/bin/kill -HUP $MAINPID` in `prometheus.service` and run `systemctl daemon-reload`).
+4. Add this rule via `visudo` (empty argument string forbids arguments):
 
    ```sudoers
    nativelink-publisher ALL=(root) NOPASSWD: /usr/local/libexec/nativelink-prometheus/install.py ""

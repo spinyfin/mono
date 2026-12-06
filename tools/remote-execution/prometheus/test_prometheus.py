@@ -1,5 +1,6 @@
 """Tests for Prometheus config validation, publishing, and node_exporter setup."""
 
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -16,6 +17,36 @@ sys.path.append(str(HERE.parent))
 
 import install
 from validate import run_promtool, validate_config
+
+# Live jobs on headcrash referenced by grafana/dashboards/buildkite-pipelines.json
+# whose targets and intervals are not yet checked into the repo. Diff against the
+# live /etc/prometheus/prometheus.yml on headcrash, add them to prometheus.yml and
+# REQUIRED_JOBS in validate.py, and remove them here before enabling the helper.
+UNVERSIONED_LIVE_JOBS = frozenset({"buildkite", "buildkite-agents"})
+
+
+def _extract_job_names(text):
+    """Collect job names from PromQL job="a" and job=~"a|b" label matchers."""
+    found = set()
+    for op, value in re.findall(r'job(=~?)"([^"]+)"', text):
+        if op == "=":
+            found.add(value)
+        else:
+            for part in value.split("|"):
+                if part:
+                    found.add(part)
+    return found
+
+
+def _iter_strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for child in value.values():
+            yield from _iter_strings(child)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _iter_strings(item)
 
 
 class PrometheusConfigTest(unittest.TestCase):
@@ -113,17 +144,43 @@ class PrometheusConfigTest(unittest.TestCase):
             self.assertEqual(mtime_before, config_path.stat().st_mtime_ns)
             reload_service.assert_called_once_with()
 
+    def test_extract_job_names(self):
+        self.assertEqual(
+            {"node", "buildkite", "buildkite-agents"},
+            _extract_job_names('up{job="node"} + sum(up{job=~"buildkite|buildkite-agents"})'),
+        )
+
     def test_alerting_jobs_exist_in_prometheus_config(self):
         config = validate_config(self.valid_text)
         jobs = {job["job_name"] for job in config["scrape_configs"]}
         alerting_dir = HERE.parent / "grafana" / "alerting"
         referenced = set()
         for path in sorted(alerting_dir.glob("*.yaml")):
-            referenced.update(re.findall(r'job="([^"]+)"', path.read_text()))
+            referenced.update(_extract_job_names(path.read_text()))
         self.assertTrue(referenced, "grafana/alerting must name at least one Prometheus job")
         self.assertTrue(
             referenced <= jobs,
             f"alert rules reference scrape jobs missing from prometheus.yml: {sorted(referenced - jobs)}",
+        )
+
+    def test_dashboard_jobs_exist_in_prometheus_config(self):
+        config = validate_config(self.valid_text)
+        jobs = {job["job_name"] for job in config["scrape_configs"]}
+        dashboards_dir = HERE.parent / "grafana" / "dashboards"
+        referenced = set()
+        for path in sorted(dashboards_dir.glob("*.json")):
+            data = json.loads(path.read_text())
+            for text in _iter_strings(data):
+                referenced.update(_extract_job_names(text))
+        self.assertTrue(referenced, "grafana/dashboards must name at least one Prometheus job")
+        self.assertTrue(
+            UNVERSIONED_LIVE_JOBS.isdisjoint(jobs),
+            f"remove now-versioned jobs from UNVERSIONED_LIVE_JOBS: {sorted(UNVERSIONED_LIVE_JOBS & jobs)}",
+        )
+        missing = referenced - jobs - UNVERSIONED_LIVE_JOBS
+        self.assertFalse(
+            missing,
+            f"dashboards reference scrape jobs missing from prometheus.yml: {sorted(missing)}",
         )
 
     def test_publish_retries_reload_after_failed_reload(self):

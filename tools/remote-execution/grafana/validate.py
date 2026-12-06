@@ -91,22 +91,52 @@ def validate_dashboard(dashboard, uid):
     panels(dashboard["panels"])
 
 
-def _prune_empty(value):
-    """Drop empty Grafana-export noise so normalised JSON stays reviewable and under file/size."""
+# Known-default keys that Grafana exports as empty strings, lists, or mappings.
+# Only these keys (optionally scoped to their parent key) are pruned when empty
+# so meaningful empty values like options.reduceOptions.calcs: [] or expr: ""
+# are preserved.
+_PRUNE_EMPTY_STR_KEYS = frozenset({"description", "legendFormat", "textFormat", "weekStart"})
+_PRUNE_EMPTY_DICT_KEYS = frozenset({"fieldConfig", "options", "templating", "timepicker"})
+_PRUNE_SCOPED_EMPTY = {
+    ("fieldConfig", "defaults"): ({},),
+    ("fieldConfig", "overrides"): ([],),
+    ("defaults", "mappings"): ([],),
+    ("legend", "calcs"): ([],),
+    ("options", "fields"): ({},),
+    ("reduceOptions", "fields"): ("",),
+    ("templating", "list"): ([],),
+}
+
+
+def _should_prune_empty(parent_key, key, cleaned, container):
+    if cleaned == "" and key in _PRUNE_EMPTY_STR_KEYS:
+        return True
+    if cleaned == {} and key in _PRUNE_EMPTY_DICT_KEYS:
+        return True
+    scoped = _PRUNE_SCOPED_EMPTY.get((parent_key, key))
+    if scoped is not None and cleaned in scoped:
+        return True
+    if key == "panels" and cleaned == [] and container.get("type") == "row" and not container.get("collapsed"):
+        return True
+    return False
+
+
+def _prune_empty(value, parent_key=None):
+    """Drop allowlisted Grafana-export noise so normalised JSON stays reviewable and under file/size."""
     if isinstance(value, dict):
         pruned = {}
         for key, child in value.items():
             if key == "pluginVersion":
                 continue
-            cleaned = _prune_empty(child)
-            if cleaned in ("", [], {}):
-                continue
+            cleaned = _prune_empty(child, parent_key=key)
             if key == "collapsed" and cleaned is False:
+                continue
+            if _should_prune_empty(parent_key, key, cleaned, value):
                 continue
             pruned[key] = cleaned
         return pruned
     if isinstance(value, list):
-        return [_prune_empty(item) for item in value]
+        return [_prune_empty(item, parent_key=parent_key) for item in value]
     return value
 
 

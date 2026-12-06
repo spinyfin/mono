@@ -105,3 +105,8 @@ scrape_configs:
         labels: { instance: skaffen }
       - targets: ["100.97.39.14:9112"]
         labels: { instance: zakalwe }
+  # Note: the live `buildkite` and `buildkite-agents` scrape jobs on headcrash
+  # (used by grafana/dashboards/buildkite-pipelines.json) are not yet checked
+  # into this file because their targets/intervals live only on headcrash.
+  # Diff against /etc/prometheus/prometheus.yml and add them here (and to
+  # REQUIRED_JOBS in validate.py) before enabling the Prometheus helper.
