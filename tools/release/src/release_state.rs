@@ -3,9 +3,12 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::version::{highest_matching_tag, matching_tag_counter};
-use crate::{Command, CommandRunner, ReleaseConfig, ReleaseError, Result};
+use crate::{Command, CommandRunner, ReleaseConfig, ReleaseError, Result, retry_command};
 
 const RELEASE_LIST_ATTEMPTS: usize = 3;
+const REMOTE_TAG_ATTEMPTS: usize = 3;
+const API_TIMEOUT: Duration = Duration::from_secs(60);
+const TAG_LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The release fields needed by resolution and skip decisions. GitHub's API
 /// supplies more fields, which Serde intentionally ignores.
@@ -99,7 +102,7 @@ fn list_releases(runner: &impl CommandRunner, repo: &str) -> Result<Vec<GitHubRe
     );
     let mut last_error = String::new();
     for attempt in 1..=RELEASE_LIST_ATTEMPTS {
-        match runner.run(&command) {
+        match runner.run_with_timeout(&command, API_TIMEOUT) {
             Ok(output) if output.success => return Ok(serde_json::from_str(&output.stdout)?),
             Ok(output) => last_error = output.stderr,
             Err(error) => last_error = error.to_string(),
@@ -129,12 +132,15 @@ fn list_remote_tags(runner: &impl CommandRunner, tag_prefix: &str) -> Result<Vec
             format!("refs/tags/{tag_prefix}*"),
         ],
     );
-    let output = runner
-        .run(&command)
-        .map_err(|error| ReleaseError::RemoteTagsUnavailable(error.to_string()))?;
-    if !output.success {
-        return Err(ReleaseError::RemoteTagsUnavailable(output.stderr));
-    }
+    let output = retry_command(
+        runner,
+        "git ls-remote",
+        &command,
+        API_TIMEOUT,
+        REMOTE_TAG_ATTEMPTS,
+        Duration::from_secs(5),
+    )
+    .map_err(ReleaseError::RemoteTagsUnavailable)?;
     Ok(parse_remote_tags(&output.stdout))
 }
 
@@ -169,17 +175,38 @@ fn verify_remote_tags(
             format!("repos/{}/releases/tags/{remote_tag}", config.repo),
         ],
     );
-    match runner.run(&command) {
-        Ok(output) if output.success => Err(ReleaseError::ReleaseListUnderreported {
-            api_tag: highest_api.map(|(_, tag)| tag),
-            remote_tag,
-        }),
-        Ok(_) => Err(ReleaseError::LeakedRemoteTag { tag: remote_tag }),
-        Err(error) => Err(ReleaseError::ReleaseTagLookupUnavailable {
-            tag: remote_tag,
-            detail: error.to_string(),
-        }),
+    let mut last_detail = String::new();
+    for attempt in 1..=REMOTE_TAG_ATTEMPTS {
+        match runner.run_with_timeout(&command, TAG_LOOKUP_TIMEOUT) {
+            Ok(output) if output.success => {
+                return Err(ReleaseError::ReleaseListUnderreported {
+                    api_tag: highest_api.map(|(_, tag)| tag),
+                    remote_tag,
+                });
+            }
+            Ok(output) => {
+                // HTTP 404 means the tag genuinely has no release; do not retry.
+                let stderr_lower = output.stderr.to_ascii_lowercase();
+                if !stderr_lower.contains("500")
+                    && !stderr_lower.contains("502")
+                    && !stderr_lower.contains("503")
+                    && !stderr_lower.contains("504")
+                    && !stderr_lower.contains("timeout")
+                {
+                    return Err(ReleaseError::LeakedRemoteTag { tag: remote_tag });
+                }
+                last_detail = output.stderr;
+            }
+            Err(error) => last_detail = error.to_string(),
+        }
+        if attempt < REMOTE_TAG_ATTEMPTS {
+            runner.sleep(Duration::from_secs((attempt * 5) as u64));
+        }
     }
+    Err(ReleaseError::ReleaseTagLookupUnavailable {
+        tag: remote_tag,
+        detail: format!("failed after {REMOTE_TAG_ATTEMPTS} attempts: {last_detail}"),
+    })
 }
 
 fn parse_remote_tags(stdout: &str) -> Vec<String> {
@@ -363,6 +390,8 @@ mod tests {
             success(RELEASES),
             success(remote_tags),
             Err(RunnerError::new("network unavailable")),
+            Err(RunnerError::new("network unavailable")),
+            Err(RunnerError::new("network unavailable")),
         ]);
 
         let error = query_release_state(&runner, &config, Some(MANIFEST)).expect_err("unknown tag state must fail");
@@ -371,16 +400,23 @@ mod tests {
             matches!(error, ReleaseError::ReleaseTagLookupUnavailable { .. }),
             "{error}"
         );
+        assert!(error.to_string().contains("3 attempts"), "{error}");
     }
 
     #[test]
     fn reports_an_unavailable_remote_tag_list() {
         let config = ReleaseConfig::parse(CONFIG).expect("parse config");
-        let runner = FixtureRunner::new([success(RELEASES), Err(RunnerError::new("network unavailable"))]);
+        let runner = FixtureRunner::new([
+            success(RELEASES),
+            Err(RunnerError::new("network unavailable")),
+            Err(RunnerError::new("network unavailable")),
+            Err(RunnerError::new("network unavailable")),
+        ]);
 
         let error = query_release_state(&runner, &config, Some(MANIFEST)).expect_err("remote tags must be available");
 
         assert!(matches!(error, ReleaseError::RemoteTagsUnavailable(_)), "{error}");
+        assert!(error.to_string().contains("3 attempts"), "{error}");
     }
 
     #[test]

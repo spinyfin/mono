@@ -21,9 +21,15 @@ path = "src/main.rs"
 anyhow = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 git_changelog = { path = "../changelog" }
+reqwest = { workspace = true }
+rustls = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "time"] }
 toml = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full"] }

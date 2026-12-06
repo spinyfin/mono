@@ -5,6 +5,7 @@
 //! network connection or a checkout with remote credentials.
 
 pub mod commands;
+pub mod http_download;
 
 mod config;
 mod decision;
@@ -14,8 +15,9 @@ mod version;
 
 pub use config::{NotesConfig, NotesSource, ReleaseConfig, VersionConfig, VersionScheme};
 pub use decision::{SkipDecision, SkipInput, SkipReason, Trigger, assert_allowed_trigger, should_skip, skip_log_line};
+pub use http_download::{DownloadConfig, DownloadRequest};
 pub use release_state::{GitHubRelease, LastReleases, ReleaseState, query_release_state, resolve_last_release};
-pub use runner::{Command, CommandOutput, CommandRunner, ProcessCommandRunner, RunnerError};
+pub use runner::{Command, CommandOutput, CommandRunner, ProcessCommandRunner, RunnerError, retry_command};
 pub use version::{NextVersion, compute_next_version};
 
 use thiserror::Error;
