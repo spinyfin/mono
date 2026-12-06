@@ -1808,12 +1808,12 @@ mod tests {
         assert_eq!(item.kind, proposal_apply::ATTENTION_PROPOSAL_DEFAULT_KIND);
     }
 
-    /// `effort_escalation` auto-applies the same as the legacy
-    /// `[effort-escalation]` marker: a `worker_escalation`-kind attention
-    /// item. That row, while unresolved, is the entire auto-nudge-pause
-    /// mechanism (`unresolved_worker_signal_reason` in `completion.rs`
-    /// re-derives it reactively), so asserting the row exists open with
-    /// the right kind is asserting the pause takes effect.
+    /// Flag-off `effort_escalation` files a `worker_escalation`-kind
+    /// attention item (the prior behaviour). That row, while unresolved, is
+    /// the entire auto-nudge-pause mechanism
+    /// (`unresolved_worker_signal_reason` in completion re-derives it
+    /// reactively), so asserting the row exists open with the right kind is
+    /// asserting the pause takes effect.
     #[test]
     fn auto_apply_effort_escalation_files_a_worker_escalation_attention() {
         let (_dir, db) = open_db();

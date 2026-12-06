@@ -483,6 +483,31 @@ impl WorkerCompletionHandler {
         }
     }
 
+    /// Detect a retired `[effort-escalation]` text marker and send the
+    /// corrective nudge. Used by kind-specific finalizers that return before
+    /// the generic detect/nudge path, without invoking PR-production logic.
+    async fn nudge_legacy_effort_escalation_marker_if_present(
+        &self,
+        execution: &crate::work::WorkExecution,
+    ) -> Option<StopOutcome> {
+        let legacy = on_heap(|| self.detect_legacy_effort_escalation_marker(execution)).await;
+        if !legacy {
+            return None;
+        }
+        Some(
+            on_heap(|| {
+                self.nudge_or_park(
+                    execution,
+                    PROBE_LEGACY_EFFORT_ESCALATION_MARKER,
+                    LEGACY_EFFORT_ESCALATION_MARKER_FINGERPRINT,
+                    None,
+                    StopOutcome::AwaitingInput,
+                )
+            })
+            .await,
+        )
+    }
+
     /// Decide what one turn boundary means for `execution_id`.
     ///
     /// Every future awaited here is built by [`on_heap`]. This function has
@@ -576,6 +601,9 @@ impl WorkerCompletionHandler {
         // branch precedes all of them. A driver-reported fatal error is
         // recorded as a failed progression run, never against the item.
         if execution.kind == ExecutionKind::Progression {
+            if let Some(outcome) = on_heap(|| self.nudge_legacy_effort_escalation_marker_if_present(&execution)).await {
+                return outcome;
+            }
             let driver_error = if turn_end.map(|end| end.reason) == Some(boss_protocol::StopReason::Other) {
                 let recovered = on_heap(|| self.recover_fatal_driver_detail(execution_id)).await;
                 if let (Some(signal), Some(driver)) = (&recovered.signal, recovered.driver_name.as_deref())
@@ -700,6 +728,20 @@ impl WorkerCompletionHandler {
             }
             let (contribution, attention) = self.declared_run_done_no_op_inputs(&execution);
             return on_heap(|| self.finalize_no_op_completion_retaining(&execution, contribution, attention)).await;
+        }
+
+        // Kind-specific finalizers return before the generic detect/nudge
+        // path. Catch a retired effort-escalation text marker here so those
+        // workers still get the corrective reply, without PR production.
+        if matches!(
+            execution.kind,
+            ExecutionKind::AutomationTriage
+                | ExecutionKind::AnswerAgent
+                | ExecutionKind::PrReviewGuide
+                | ExecutionKind::PrReview
+        ) && let Some(outcome) = on_heap(|| self.nudge_legacy_effort_escalation_marker_if_present(&execution)).await
+        {
+            return outcome;
         }
 
         // Maint task 6: an `automation_triage` execution never opens a PR.
@@ -1008,6 +1050,7 @@ impl WorkerCompletionHandler {
         // gets a corrective reply, sent below once the turn-loop gate passes.
         let legacy_effort_escalation_marker =
             on_heap(|| self.detect_legacy_effort_escalation_marker(&execution)).await;
+
 
         // proposal_channel_error: a `boss propose` submission failed during
         // this execution's Stop-boundary window. File an attention and

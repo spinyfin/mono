@@ -62,6 +62,20 @@ impl ProviderLimitRequeue {
     }
 }
 
+/// Kinds whose effort-escalation successor is a same-kind `ready` row
+/// with no extra membership/attempt linkage. Reviewers, conflict
+/// resolution, CI remediation, and other side-table kinds recover
+/// through their own retry paths.
+fn mints_generic_effort_escalation_successor(kind: &ExecutionKind) -> bool {
+    matches!(
+        kind,
+        ExecutionKind::TaskImplementation
+            | ExecutionKind::ChoreImplementation
+            | ExecutionKind::InvestigationImplementation
+            | ExecutionKind::RevisionImplementation
+    )
+}
+
 /// Column list `map_execution` reads, qualified with the `we` alias.
 pub(super) const EXECUTION_COLUMNS: &str = "we.id, we.work_item_id, we.kind, we.status, we.repo_remote_url, we.cube_repo_id, we.cube_lease_id, we.cube_workspace_id, we.workspace_path, we.priority, we.preferred_workspace_id, we.created_at, we.started_at, we.finished_at, we.pre_start_failure_count, we.dispatch_not_before, we.pr_url, we.pr_head_before, we.prefer_is_soft, we.worker_branch_prefix, we.transient_failure_count, we.allow_dirty, we.branch_naming, we.dispatch_wait_reason, we.dispatch_wait_since, we.driver_runtime_state, we.driver, we.model, we.effort_level, we.pr_head_after, we.last_error, we.superseded_by_pr, we.host_id, we.dispatch_wait_blocker_id, we.created_via, we.launch_failed, we.force_launched, we.operator_forced_admission, we.progression_disposition";
 
@@ -685,7 +699,12 @@ impl WorkDb {
             params![existing.work_item_id, execution_id],
             |row| row.get(0),
         )?;
-        let successor_execution = if !has_other_live_or_queued
+        // Generic INSERT copies `kind` but none of the side-table linkage
+        // (review-batch membership, conflict/CI attempt rows keyed by worker
+        // stamp). Those kinds recover through their own retry paths — a
+        // cancelled PrReview member is already a dead-member candidate.
+        let successor_execution = if mints_generic_effort_escalation_successor(&existing.kind)
+            && !has_other_live_or_queued
             && let Some(task) = query_task(&tx, &existing.work_item_id)?
             && task.deleted_at.is_none()
             && !task.status.is_terminal()

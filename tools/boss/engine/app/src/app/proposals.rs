@@ -1008,21 +1008,10 @@ pub(super) async fn submit_for_caller(
                 }
             }
             if !already_submitted && let Some(applied) = effort_escalation_applied {
-                boss_engine_runtime::audit::record_event(
-                    "effort_escalation_applied",
-                    &serde_json::json!({
-                        "escalation_id": applied.escalation_id,
-                        "proposal_id": proposal.id,
-                        "execution_id": caller.execution_id,
-                        "work_item_id": applied.work_item_id,
-                        "product_id": applied.product_id,
-                        "original_level": applied.original_level.as_str(),
-                        "new_level": applied.new_level.as_str(),
-                        "matched_rule": "worker escalation",
-                        "reason": applied.reason,
-                        "max_notice_id": applied.max_notice_id,
-                    }),
-                );
+                // Audit is staged transactionally in work-db (`push_audit`);
+                // the app layer only publishes UI follow-up (max notice,
+                // work-item changed). A second `record_event` here would
+                // double-emit once ENGINE_AUDIT_SINK is installed.
                 if let Some(notice_id) = applied.max_notice_id.as_deref() {
                     tracing::warn!(
                         execution_id = %caller.execution_id,
@@ -1061,7 +1050,8 @@ pub(super) async fn submit_for_caller(
                 && proposal.state == boss_protocol::ProposalState::Proposed;
             let apply_proposal_id = apply_after_submit.then(|| proposal.id.clone());
             let finalize_guide = guide_accepted(kind, proposal.state);
-            let finalize_effort_escalation = effort_escalation_auto_applied(server_state, kind, proposal.state);
+            let finalize_effort_escalation =
+                effort_escalation_run_release_owed(kind, proposal.state, proposal.applied_ref.as_deref());
             Ok(Submission::Accepted(Accepted {
                 proposal,
                 already_submitted,
@@ -1136,14 +1126,20 @@ fn guide_accepted(kind: ProposalKind, state: boss_protocol::ProposalState) -> bo
     kind == ProposalKind::ReviewGuide && state == boss_protocol::ProposalState::Applied
 }
 
-fn effort_escalation_auto_applied(
-    server_state: &ServerState,
+/// Whether this accepted proposal actually applied an effort change and
+/// therefore still owes a run release. Discriminated by the durable
+/// `applied_ref` prefix (`esc_` from the `effort_escalations` row), not
+/// the live `auto_apply_effort_escalation` flag: a flag-off attention-only
+/// submit stores `attn_…`, and replaying that key after the flag is turned
+/// on must not cancel the worker.
+fn effort_escalation_run_release_owed(
     kind: ProposalKind,
     state: boss_protocol::ProposalState,
+    applied_ref: Option<&str>,
 ) -> bool {
     kind == ProposalKind::EffortEscalation
         && state == boss_protocol::ProposalState::Applied
-        && server_state.feature_flags.is_enabled("auto_apply_effort_escalation")
+        && applied_ref.is_some_and(|applied_ref| applied_ref.starts_with("esc_"))
 }
 
 impl Accepted {
@@ -1168,7 +1164,8 @@ impl Accepted {
         let finalize_guide = guide_accepted(proposal.kind, proposal.state);
         let finalize_reporting_member = reporting_member_accepted(proposal.kind, proposal.state);
         let finalize_run_done_declaration = run_done_declaration_accepted(server_state, proposal.kind, proposal.state);
-        let finalize_effort_escalation = effort_escalation_auto_applied(server_state, proposal.kind, proposal.state);
+        let finalize_effort_escalation =
+            effort_escalation_run_release_owed(proposal.kind, proposal.state, proposal.applied_ref.as_deref());
         if !(finalize_guide || finalize_reporting_member || finalize_run_done_declaration || finalize_effort_escalation)
         {
             return None;
@@ -1479,5 +1476,37 @@ pub(super) async fn handle_list_proposals(ctx: Dispatch, req: FrontendRequest) {
                 ProposalSubmissionError::new(ProposalErrorCode::Internal, format!("failed to list proposals: {err}")),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod effort_escalation_release_owed_tests {
+    use super::*;
+
+    #[test]
+    fn esc_applied_ref_owes_release() {
+        assert!(effort_escalation_run_release_owed(
+            ProposalKind::EffortEscalation,
+            boss_protocol::ProposalState::Applied,
+            Some("esc_abc"),
+        ));
+    }
+
+    #[test]
+    fn attention_applied_ref_does_not_owe_release() {
+        assert!(!effort_escalation_run_release_owed(
+            ProposalKind::EffortEscalation,
+            boss_protocol::ProposalState::Applied,
+            Some("attn_abc"),
+        ));
+    }
+
+    #[test]
+    fn missing_applied_ref_does_not_owe_release() {
+        assert!(!effort_escalation_run_release_owed(
+            ProposalKind::EffortEscalation,
+            boss_protocol::ProposalState::Applied,
+            None,
+        ));
     }
 }

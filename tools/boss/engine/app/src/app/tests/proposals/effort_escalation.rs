@@ -195,3 +195,91 @@ async fn effort_escalation_flag_off_restores_prior_attention_and_keeps_run_live(
         "with flag off, execution stays live awaiting manual ack",
     );
 }
+
+#[tokio::test]
+async fn effort_escalation_flag_off_submit_then_flag_on_replay_does_not_release() {
+    let fx = WorkerFixture::new_running();
+    fx.server_state
+        .feature_flags
+        .set("auto_apply_effort_escalation", false)
+        .unwrap();
+    let payload = json!({"requested_level": "large", "reason": "flag toggle replay"});
+    let (first, _) = submitted(
+        call_with_peer(
+            &fx.server_state,
+            Some(fx.peer_pid),
+            submit_request_keyed(
+                &fx.execution_id,
+                ProposalKind::EffortEscalation,
+                payload.clone(),
+                "esc-toggle",
+            ),
+        )
+        .await,
+    );
+    assert!(
+        first.applied_ref.as_deref().is_some_and(|r| r.starts_with("attn_")),
+        "flag-off submit stores an attention applied_ref; got {:?}",
+        first.applied_ref,
+    );
+
+    fx.server_state
+        .feature_flags
+        .set("auto_apply_effort_escalation", true)
+        .unwrap();
+    let (replay, already) = submitted(
+        call_with_peer(
+            &fx.server_state,
+            Some(fx.peer_pid),
+            submit_request_keyed(&fx.execution_id, ProposalKind::EffortEscalation, payload, "esc-toggle"),
+        )
+        .await,
+    );
+    assert!(already, "same idempotency key must replay");
+    assert_eq!(replay.id, first.id);
+    let WorkItem::Chore(task) = fx.server_state.work_db.get_work_item(&fx.work_item_id).unwrap() else {
+        panic!("expected chore");
+    };
+    assert!(
+        task.effort_level.is_none(),
+        "replay of an attention-only proposal must not change effort",
+    );
+    assert!(
+        fx.server_state
+            .work_db
+            .get_execution(&fx.execution_id)
+            .unwrap()
+            .status
+            .is_live(),
+        "replay after enabling auto-apply must not cancel the still-live run",
+    );
+}
+
+#[tokio::test]
+async fn effort_escalation_flag_on_apply_then_flag_off_rederive_still_releases() {
+    let fx = WorkerFixture::new_running();
+    assert!(fx.server_state.feature_flags.is_enabled("auto_apply_effort_escalation"));
+    let (proposal, _) = submitted(
+        submit(
+            &fx,
+            ProposalKind::EffortEscalation,
+            json!({"requested_level": "large", "reason": "applied then kill-switch"}),
+        )
+        .await,
+    );
+    assert!(
+        proposal.applied_ref.as_deref().is_some_and(|r| r.starts_with("esc_")),
+        "flag-on apply stores an effort_escalations applied_ref; got {:?}",
+        proposal.applied_ref,
+    );
+    fx.server_state
+        .feature_flags
+        .set("auto_apply_effort_escalation", false)
+        .unwrap();
+    let rederived =
+        crate::app::proposals::Accepted::rederive(&fx.server_state, &fx.server_state.work_db, proposal.clone());
+    assert!(
+        rederived.is_some(),
+        "recovery must still owe run release from the durable esc_ applied_ref after the flag is turned off",
+    );
+}

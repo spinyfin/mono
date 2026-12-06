@@ -70,11 +70,11 @@ pub enum CancelSource {
     StaleRevisionRetirement,
     /// `request_execution` abandoned a governing execution whose worker is gone.
     StaleGoverningExecution,
-    /// A source written by a newer engine; accepted only when reading.
     /// A live worker submitted an accepted `effort_escalation` proposal; the
     /// engine applied the new effort level and released this execution so the
     /// next dispatch picks it up instead of holding a slot idle.
     EffortEscalation,
+    /// A source written by a newer engine; accepted only when reading.
     #[serde(other)]
     Unrecognized,
 }

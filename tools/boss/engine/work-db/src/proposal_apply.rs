@@ -738,6 +738,44 @@ fn apply_attention(tx: &Transaction<'_>, execution_id: &str, payload_json: &str)
 /// When `auto_apply_effort_escalation_enabled` is `false` (runtime kill
 /// switch), preserves the prior behaviour: files an open `worker_escalation`
 /// attention item that pauses the auto-nudge loop until acknowledged.
+fn file_effort_escalation_attention(
+    tx: &Transaction<'_>,
+    execution_id: &str,
+    payload: &EffortEscalationProposalPayload,
+    proposal_id: &str,
+    payload_json: &str,
+    background_coordinator_enabled: bool,
+) -> Result<ApplyOutcome> {
+    let body = format!(
+        "Worker proposed an effort escalation to `{level}`.\n\n\
+         - execution: `{execution_id}`\n\n\
+         Reason:\n\n{reason}\n\n\
+         The auto-nudge \"produce a PR\" loop is paused for this execution while this item is \
+         unresolved. Acking the worker (e.g. `bossctl probe`) resolves it and resumes normal \
+         nudging.",
+        level = payload.requested_level,
+        reason = payload.reason,
+    );
+    let outcome = create_attention_item_row(
+        tx,
+        execution_id,
+        WORKER_ESCALATION_ATTENTION_KIND,
+        "Worker requested an effort escalation",
+        body,
+    )?;
+    if background_coordinator_enabled {
+        let ingress = crate::gatekeeper::ingress_live_signal_in_tx(
+            tx,
+            execution_id,
+            Some(proposal_id),
+            boss_protocol::GatekeeperTriggerKind::EffortEscalation,
+            payload_json,
+        )?;
+        tracing::debug!(?ingress, execution_id, "gatekeeper ingress decision");
+    }
+    Ok(outcome)
+}
+
 fn apply_effort_escalation(
     tx: &Transaction<'_>,
     execution_id: &str,
@@ -749,42 +787,30 @@ fn apply_effort_escalation(
     let payload: EffortEscalationProposalPayload =
         serde_json::from_str(payload_json).context("effort_escalation proposal payload_json did not deserialize")?;
     if !auto_apply_effort_escalation_enabled {
-        let body = format!(
-            "Worker proposed an effort escalation to `{level}`.\n\n\
-             - execution: `{execution_id}`\n\n\
-             Reason:\n\n{reason}\n\n\
-             The auto-nudge \"produce a PR\" loop is paused for this execution while this item is \
-             unresolved. Acking the worker (e.g. `bossctl probe`) resolves it and resumes normal \
-             nudging.",
-            level = payload.requested_level,
-            reason = payload.reason,
-        );
-        let outcome = create_attention_item_row(
+        return Ok(ApplyDecision::Applied(file_effort_escalation_attention(
             tx,
             execution_id,
-            WORKER_ESCALATION_ATTENTION_KIND,
-            "Worker requested an effort escalation",
-            body,
-        )?;
-        if background_coordinator_enabled {
-            let ingress = crate::gatekeeper::ingress_live_signal_in_tx(
-                tx,
-                execution_id,
-                Some(proposal_id),
-                boss_protocol::GatekeeperTriggerKind::EffortEscalation,
-                payload_json,
-            )?;
-            tracing::debug!(?ingress, execution_id, "gatekeeper ingress decision");
-        }
-        return Ok(ApplyDecision::Applied(outcome));
+            &payload,
+            proposal_id,
+            payload_json,
+            background_coordinator_enabled,
+        )?));
     }
 
     let execution = query_execution(tx, execution_id).require("execution", execution_id)?;
     let Some(task) = query_task(tx, &execution.work_item_id)? else {
-        return Ok(ApplyDecision::Rejected(format!(
-            "effort escalation applies only to task/chore work items; `{}` is not a task row",
-            execution.work_item_id
-        )));
+        // Product/project design, automation triage, and similar non-task
+        // work items have no `tasks.effort_level` to update. File the same
+        // coordinator-visible attention the flag-off path files rather than
+        // silently rejecting the worker's request.
+        return Ok(ApplyDecision::Applied(file_effort_escalation_attention(
+            tx,
+            execution_id,
+            &payload,
+            proposal_id,
+            payload_json,
+            background_coordinator_enabled,
+        )?));
     };
     if task.deleted_at.is_some() {
         return Ok(ApplyDecision::Rejected(format!(
@@ -888,6 +914,19 @@ fn apply_effort_escalation(
             "max_notice_id": max_notice.as_ref().map(|item| item.id.as_str()),
         }),
     );
+
+    // Notify-only: auto-apply already wrote the effort change. Ingress still
+    // surfaces the event (including `max`) to the background coordinator.
+    if background_coordinator_enabled {
+        let ingress = crate::gatekeeper::ingress_live_signal_in_tx(
+            tx,
+            execution_id,
+            Some(proposal_id),
+            boss_protocol::GatekeeperTriggerKind::EffortEscalation,
+            payload_json,
+        )?;
+        tracing::debug!(?ingress, execution_id, "gatekeeper ingress decision");
+    }
 
     Ok(ApplyDecision::Applied(ApplyOutcome {
         applied_ref: Some(escalation_id.clone()),

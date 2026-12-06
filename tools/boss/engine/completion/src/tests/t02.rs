@@ -903,6 +903,96 @@ async fn malformed_legacy_effort_escalation_marker_also_triggers_corrective_nudg
 }
 
 #[tokio::test]
+async fn pr_review_legacy_effort_escalation_marker_triggers_corrective_nudge() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _product_id, _chore_id, execution_id, _pr_url) = pr_review_exec_fixture(workspace.path(), None);
+    write_assistant_transcript(
+        &db,
+        workspace.path(),
+        &execution_id,
+        "Review is too large for this pass.\n\n\
+         [effort-escalation] requested_level=large reason=\"review spans several subsystems\"\n",
+    );
+    let detector = StubPrDetector::ok(None);
+    let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), detector);
+
+    let outcome = handler.on_stop(&execution_id).await;
+    assert_eq!(
+        outcome,
+        StopOutcome::AwaitingInput,
+        "pr_review finalizer must not swallow the retired marker; got {outcome:?}",
+    );
+    let queued = probes.snapshot();
+    assert_eq!(queued.len(), 1, "expected exactly one corrective nudge; got {queued:?}");
+    assert!(
+        queued[0].1.contains("not supported") && queued[0].1.contains("propose effort-escalation"),
+        "corrective nudge must instruct `boss propose effort-escalation`; got: {}",
+        queued[0].1,
+    );
+    let items = db.list_attention_items(&execution_id).unwrap();
+    assert!(
+        items
+            .iter()
+            .all(|i| i.kind != worker_escalation::WORKER_ESCALATION_ATTENTION_KIND),
+        "retired marker must not file worker_escalation attention; got {items:?}",
+    );
+}
+
+#[tokio::test]
+async fn review_guide_legacy_effort_escalation_marker_triggers_corrective_nudge() {
+    let (dir, db) = crate::test_support::open_db();
+    let db = Arc::new(db);
+    let product = crate::test_support::create_product(&db);
+    let root = crate::test_support::create_active_chore(&db, &product, "guide producer");
+    let (series, comparison) = crate::test_support::seed_review_guide_series(&db, &root);
+    let attempt = db
+        .create_pr_review_guide_attempt(&series, &comparison, boss_review_guide::PROMPT_VERSION)
+        .unwrap();
+    let execution = db.create_pr_review_guide_execution(&comparison, "acme/widget").unwrap();
+    db.bind_pr_review_guide_attempt_execution(&attempt.id, &execution.id)
+        .unwrap();
+    db.start_execution_run(
+        &execution.id,
+        "review-1",
+        "mono",
+        "lease-1",
+        "ws-1",
+        dir.path().to_str().unwrap(),
+    )
+    .unwrap();
+    write_assistant_transcript(
+        &db,
+        dir.path(),
+        &execution.id,
+        "Guide work is bigger than estimated.\n\n\
+         [effort-escalation] requested_level=large reason=\"guide spans several subsystems\"\n",
+    );
+    let harness = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let outcome = harness.handler.on_stop(&execution.id).await;
+    assert_eq!(
+        outcome,
+        StopOutcome::AwaitingInput,
+        "review-guide finalizer must not swallow the retired marker; got {outcome:?}",
+    );
+    let queued = harness.probes.snapshot();
+    assert_eq!(queued.len(), 1, "expected exactly one corrective nudge; got {queued:?}");
+    assert!(
+        queued[0].1.contains("propose effort-escalation"),
+        "got: {}",
+        queued[0].1,
+    );
+    let attempt = db
+        .pr_review_guide_attempt_for_execution(&execution.id)
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        attempt.status, "failed",
+        "corrective nudge must not fail the guide attempt; got {}",
+        attempt.status
+    );
+}
+
+#[tokio::test]
 async fn finalize_effort_escalation_releases_pane_lease_and_queues_successor() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
