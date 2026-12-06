@@ -265,9 +265,10 @@ pub(super) async fn refusal_conflict_probe(server_state: &ServerState, pr_url: &
     }
 }
 
-/// Handle a Merge press on a card already blocked on `merge_conflict`,
-/// respecting the product's merge mechanism (Direct vs TrunkQueue) and the
-/// open-revision confirmation snapshot.
+/// Handle a Merge press on a card already known to have a merge conflict
+/// (`blocked` on `merge_conflict`, or `in_review` with `pr_mergeable_state ==
+/// "conflicting"`), respecting the product's merge mechanism (Direct vs
+/// TrunkQueue) and the open-revision confirmation snapshot.
 pub(super) async fn handle_blocked_conflict_merge(
     server_state: &Arc<ServerState>,
     work_db: &Arc<WorkDb>,
@@ -277,6 +278,35 @@ pub(super) async fn handle_blocked_conflict_merge(
     mechanism: boss_engine_runtime::merge_mechanism::MergeMechanism,
     confirmed_now: &[boss_protocol::OpenMergeRevision],
 ) {
+    handle_known_conflict_merge(
+        server_state,
+        work_db,
+        (sink, request_id),
+        (product_id, work_item_id, pr_url),
+        mechanism,
+        (confirmed_now, merge_when_ready::MergeAction::Requested),
+    )
+    .await;
+}
+
+pub(super) async fn handle_known_conflict_merge(
+    server_state: &Arc<ServerState>,
+    work_db: &Arc<WorkDb>,
+    (sink, request_id): (&Arc<SessionSink>, &str),
+    (product_id, work_item_id, pr_url): (&str, String, String),
+    mechanism: boss_engine_runtime::merge_mechanism::MergeMechanism,
+    (confirmed_now, accepted_action): (&[boss_protocol::OpenMergeRevision], merge_when_ready::MergeAction),
+) {
+    if !work_db.product_auto_pr_maintenance_enabled(product_id).unwrap_or(true) {
+        super::review::refuse_merge_when_ready(
+            sink,
+            request_id,
+            &work_item_id,
+            "Automatic PR repairs are turned off for this product; resolve the PR conflicts on GitHub before merging."
+                .to_owned(),
+        );
+        return;
+    }
     match mechanism {
         boss_engine_runtime::merge_mechanism::MergeMechanism::Direct => {
             let confirmation = match work_db.remember_confirmed_merge_revisions(&work_item_id, &pr_url, confirmed_now) {
@@ -304,6 +334,7 @@ pub(super) async fn handle_blocked_conflict_merge(
                 ConflictEvidence {
                     confirmed: true,
                     base_branch: None,
+                    head_sha: None,
                 },
             )
             .await;
@@ -321,7 +352,7 @@ pub(super) async fn handle_blocked_conflict_merge(
                     FrontendEvent::MergeWhenReadyAccepted {
                         work_item_id,
                         pr_url,
-                        action: merge_when_ready::MergeAction::Requested.as_str().to_owned(),
+                        action: accepted_action.as_str().to_owned(),
                     },
                 );
             } else {

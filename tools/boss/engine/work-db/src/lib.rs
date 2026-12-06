@@ -901,6 +901,7 @@ pub mod merge_evidence;
 mod merge_intent;
 mod merge_intent_audit;
 mod merge_intent_continuation;
+pub mod merge_intent_decision;
 mod merge_popover;
 mod metrics_db;
 mod navigator_projection;

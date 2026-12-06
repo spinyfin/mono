@@ -1,12 +1,20 @@
 use super::*;
 use boss_engine_merge_intent_review::{Decision, RepairReview, ReviewFixContext};
+use boss_protocol::MERGE_INTENT_REASON_AWAITING_OWNER_DECISION;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Assessment {
+    Approved,
+    Progress,
+    Unchanged,
+}
 
 pub(super) async fn assess(
     db: &WorkDb,
     intent: &MergeIntent,
     head: &str,
     review: &dyn RepairReview,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Assessment> {
     assess_comparison(db, intent, head, review, ReviewKind::Repair).await
 }
 
@@ -19,7 +27,7 @@ pub(super) async fn assess_review_fix(
     intent: &MergeIntent,
     head: &str,
     review: &dyn RepairReview,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Assessment> {
     assess_comparison(db, intent, head, review, ReviewKind::ReviewFix).await
 }
 
@@ -44,17 +52,21 @@ async fn assess_comparison(
     head: &str,
     review: &dyn RepairReview,
     kind: ReviewKind,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Assessment> {
     if intent.decided_head_sha.as_deref() == Some(head)
+        && intent.reason.as_deref() != Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
         && (kind == ReviewKind::Repair || intent.reason.as_deref() != Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX))
     {
-        return Ok(true);
+        return Ok(Assessment::Approved);
+    }
+    if db.is_merge_intent_awaiting_owner_decision(&intent.id, Some(head))? {
+        return Ok(Assessment::Unchanged);
     }
     let Some(attempt) = db.claim_merge_repair_review(&intent.id, head)? else {
-        return Ok(false);
+        return Ok(Assessment::Unchanged);
     };
     if attempt > 3 {
-        return end_without_decision(
+        return hold_for_owner_decision(
             db,
             intent,
             head,
@@ -75,22 +87,29 @@ async fn assess_comparison(
             if db.merge_intent_revision_generation(&intent.work_item_id)? != revision_count
                 || db.merge_intent_repair_pending(intent)?
             {
-                return Ok(false);
+                return Ok(Assessment::Progress);
             }
             (result, Some(revision_count))
         }
     };
     match result {
-        Ok(Decision::Equivalent(summary)) => match revision_count {
-            Some(generation) => db.record_merge_intent_review_fix_continued(&intent.id, head, &summary, generation),
-            None => db.record_merge_intent_review(&intent.id, head, &summary),
-        },
+        Ok(Decision::Equivalent(summary)) => {
+            let recorded = match revision_count {
+                Some(generation) => db.record_merge_intent_review_fix_continued(&intent.id, head, &summary, generation)?,
+                None => db.record_merge_intent_review(&intent.id, head, &summary)?,
+            };
+            return Ok(if recorded {
+                Assessment::Approved
+            } else {
+                Assessment::Unchanged
+            });
+        }
         Ok(Decision::StructuredNeedsReview(review)) => {
             match kind {
                 ReviewKind::Repair => db.end_merge_intent_after_structured_review(&intent.id, head, &review)?,
                 ReviewKind::ReviewFix => db.end_merge_intent_after_structured_review_fix(&intent.id, head, &review)?,
             };
-            Ok(false)
+            return Ok(Assessment::Progress);
         }
         Ok(Decision::NeedsReview(detail)) => {
             match kind {
@@ -101,27 +120,19 @@ async fn assess_comparison(
                     db.end_merge_intent_after_structured_review_fix(&intent.id, head, &fallback)?;
                 }
             };
-            Ok(false)
+            return Ok(Assessment::Progress);
         }
         Err(err) => {
             db.record_merge_repair_review_failure(&intent.id, head, "transient", &err.to_string())?;
             if attempt < 3 {
-                return Ok(false);
+                return Ok(Assessment::Progress);
             }
-            end_without_decision(db, intent, head, format!("{} failed three times: {err}", kind.label()))
+            return hold_for_owner_decision(db, intent, head, format!("{} failed three times: {err}", kind.label()));
         }
     }
 }
 
-fn end_without_decision(db: &WorkDb, intent: &MergeIntent, head: &str, detail: String) -> anyhow::Result<bool> {
-    db.end_merge_intent(
-        &intent.id,
-        &MergeIntentEnd {
-            status: MERGE_INTENT_NEEDS_REVIEW,
-            reason: MERGE_INTENT_REASON_NO_DECISION,
-            detail: Some(format!("Review before merging: {detail}")),
-            decided_head_sha: Some(head.to_owned()),
-        },
-    )?;
-    Ok(false)
+fn hold_for_owner_decision(db: &WorkDb, intent: &MergeIntent, head: &str, detail: String) -> anyhow::Result<Assessment> {
+    db.hold_merge_intent_for_owner_decision(&intent.id, Some(head), &detail, true)?;
+    Ok(Assessment::Progress)
 }

@@ -349,7 +349,7 @@ mod tests {
     #[test]
     fn needs_review_merge_blocked_label_requests_owner_review() {
         use boss_protocol::{
-            MERGE_BLOCKING_KIND_MERGE_BLOCKED, MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_NO_DECISION,
+            MERGE_BLOCKING_KIND_MERGE_BLOCKED, MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_OWNER_DECLINED,
             MergeBlockingState, MergeIntent,
         };
         let mut t = ready_card();
@@ -359,7 +359,7 @@ mod tests {
                 .work_item_id("t1")
                 .pr_url("https://github.com/org/repo/pull/1")
                 .status(MERGE_INTENT_NEEDS_REVIEW)
-                .reason(MERGE_INTENT_REASON_NO_DECISION)
+                .reason(MERGE_INTENT_REASON_OWNER_DECLINED)
                 .detail("Review the change, then merge again.")
                 .requested_at("1")
                 .build(),

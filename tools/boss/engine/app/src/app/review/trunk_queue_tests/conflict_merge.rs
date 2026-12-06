@@ -752,4 +752,316 @@ async fn a_blocked_conflict_handoff_failure_is_plain_language() {
     );
 }
 
+struct PanickingMergeProbe;
+
+#[async_trait]
+impl MergeProbe for PanickingMergeProbe {
+    async fn probe(&self, pr_url: &str) -> anyhow::Result<PrLifecycleProbe> {
+        panic!("full CommandMergeProbe must never block conflict-merge recording on {pr_url}");
+    }
+}
+
+struct PanickingDirectMergeExecutor;
+
+#[async_trait]
+impl boss_engine_runtime::merge_when_ready::DirectMergeExecutor for PanickingDirectMergeExecutor {
+    async fn execute(&self, pr_url: &str) -> anyhow::Result<boss_engine_runtime::merge_when_ready::DirectMergeSuccess> {
+        panic!("known-conflicting PR merge click must not invoke gh pr merge on {pr_url}");
+    }
+
+    async fn disarm(&self, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+struct ObservedConflictExecutor {
+    head_sha: &'static str,
+    base_branch: &'static str,
+}
+
+#[async_trait]
+impl boss_engine_runtime::merge_when_ready::DirectMergeExecutor for ObservedConflictExecutor {
+    async fn execute(&self, _: &str) -> anyhow::Result<boss_engine_runtime::merge_when_ready::DirectMergeSuccess> {
+        Err(anyhow::Error::new(MergeFailure::Conflict).context(
+            boss_engine_runtime::merge_when_ready::MergeConflictObserved {
+                head_sha: self.head_sha.to_owned(),
+                base_ref_name: Some(self.base_branch.to_owned()),
+            },
+        ))
+    }
+
+    async fn disarm(&self, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// Reproduces `spinyfin/mono#4027`: an older `"Review before merging"` block
+/// (`needs_review` or an active `awaiting_owner_decision` hold with an open
+/// decision chore from an earlier head `72498e1e`) is present on the work item,
+/// a later revision pushed `a73b10d5`, and the PR now conflicts again. Clicking
+/// Merge must immediately record `accepted`, retire any old decision chore,
+/// clear the stale block, and start conflict resolution without invoking
+/// `gh pr merge` or the multi-subprocess `MergeProbe`.
+#[tokio::test]
+async fn merge_click_on_conflicting_pr_with_old_review_block_immediately_records_intent_and_starts_resolution() {
+    let server = MockServer::start().await;
+    let (state, _temp) = state_with(
+        Some(Arc::new(PanickingDirectMergeExecutor)),
+        Some(Arc::new(PanickingMergeProbe)),
+        trunk_client_for(server.uri()),
+    );
+    let product = create_test_product_with_repo(
+        &state.work_db,
+        "mono-4027-sequence",
+        Some("git@github.com:spinyfin/mono.git"),
+    );
+    let pr = "https://github.com/spinyfin/mono/pull/4027";
+    let id = in_review_chore(&state.work_db, &product.id, "fix-merge-click", pr);
+
+    // 1. Earlier intent approved at `e0049071` was held on `72498e1e` by repair review.
+    let old_intent = state.work_db.record_merge_intent(&id, pr, Some("e0049071")).unwrap();
+    state
+        .work_db
+        .end_merge_intent_after_review(&old_intent.id, "72498e1e", "removed two assertions")
+        .unwrap();
+    let tree_before = state.work_db.get_work_tree(&product.id).unwrap();
+    assert_eq!(
+        tree_before
+            .chores
+            .iter()
+            .filter(
+                |c| boss_work_db::merge_intent_decision::is_merge_intent_decision_item(c)
+                    && c.status == TaskStatus::Blocked
+            )
+            .count(),
+        1,
+        "repair review hold must have raised an open decision chore"
+    );
+
+    // 2. Later revision pushed `a73b10d5`, and the PR now conflicts with `main`.
+    state
+        .work_db
+        .update_task_pr_poll_state(
+            &id,
+            boss_work_db::PrPollStateInput {
+                caller: "mono_4027_test",
+                ci_required_state: "success",
+                review_required_state: "approved",
+                pr_mergeable_state: "conflicting",
+                pr_head_sha: Some("a73b10d5"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let before_click = chore(&state, &id);
+    assert_eq!(
+        before_click.merge_blocking_state.as_ref().map(|b| b.kind.as_str()),
+        Some("conflict"),
+        "old 72498e1e review block must not survive onto a73b10d5"
+    );
+
+    let mut reconcile = state.event_bus.subscribe(boss_event_bus::TopicFilter::kind(
+        boss_event_bus::EventKind::PrReconcileRequested,
+    ));
+
+    // 3. Owner clicks Merge on the conflicting PR -> immediately records intent & starts resolution!
+    assert_resolving(press_merge(&state, &id).await);
+
+    match reconcile.recv().await {
+        Some(boss_event_bus::Event::PrReconcileRequested { pr_url }) => assert_eq!(pr_url, pr),
+        other => panic!("expected PrReconcileRequested wake, got {other:?}"),
+    }
+    let after_click = chore(&state, &id);
+    assert_eq!(after_click.merge_queue_state.as_deref(), Some("resolving_conflicts"));
+    let active = after_click
+        .merge_intent
+        .as_ref()
+        .expect("fresh merge intent must be recorded immediately");
+    assert!(active.is_active());
+    assert_ne!(active.id, old_intent.id);
+    assert_eq!(active.approved_head_sha.as_deref(), Some("a73b10d5"));
+
+    let tree_after = state.work_db.get_work_tree(&product.id).unwrap();
+    assert_eq!(
+        tree_after
+            .chores
+            .iter()
+            .filter(
+                |c| boss_work_db::merge_intent_decision::is_merge_intent_decision_item(c)
+                    && c.status == TaskStatus::Blocked
+            )
+            .count(),
+        0,
+        "any open merge-intent decision chore must be retired on fresh Merge click"
+    );
+}
+
+/// Even when `pr_mergeable_state` was not yet polled as `"conflicting"` in SQLite
+/// (and an ended `needs_review` block is still on the card for the current head),
+/// a live conflict discovered by `DirectMergeExecutor` immediately records the
+/// probed `head_sha` and `base_branch` without calling the heavy `MergeProbe`.
+#[tokio::test]
+async fn live_conflict_with_existing_review_block_records_probed_head_and_base_without_merge_probe() {
+    let server = MockServer::start().await;
+    let executor = Arc::new(ObservedConflictExecutor {
+        head_sha: "a73b10d5",
+        base_branch: "release",
+    });
+    let (state, _temp) = state_with(
+        Some(executor),
+        Some(Arc::new(PanickingMergeProbe)),
+        trunk_client_for(server.uri()),
+    );
+    let product = create_test_product_with_repo(
+        &state.work_db,
+        "live-conflict-old-block",
+        Some("git@github.com:spinyfin/mono.git"),
+    );
+    let pr = "https://github.com/spinyfin/mono/pull/4028";
+    let id = in_review_chore(&state.work_db, &product.id, "live-conflict-chore", pr);
+    let prior = state.work_db.record_merge_intent(&id, pr, Some("72498e1e")).unwrap();
+    state
+        .work_db
+        .end_merge_intent(
+            &prior.id,
+            &boss_work_db::MergeIntentEnd {
+                status: boss_protocol::MERGE_INTENT_NEEDS_REVIEW,
+                reason: boss_protocol::MERGE_INTENT_REASON_OWNER_DECLINED,
+                detail: Some("Review before merging: prior head declined.".to_owned()),
+                decided_head_sha: Some("72498e1e".to_owned()),
+            },
+        )
+        .unwrap();
+
+    assert_resolving(press_merge(&state, &id).await);
+
+    let after = chore(&state, &id);
+    assert_eq!(after.merge_queue_state.as_deref(), Some("resolving_conflicts"));
+    assert!(
+        after
+            .merge_queue_detail
+            .as_deref()
+            .is_some_and(|d| d.contains("Resolving conflicts with release")),
+        "probed baseRefName must be used directly without calling MergeProbe: {:?}",
+        after.merge_queue_detail
+    );
+    let active = after.merge_intent.expect("standing request recorded");
+    assert!(active.is_active());
+    assert_eq!(active.approved_head_sha.as_deref(), Some("a73b10d5"));
+}
+
+/// Genuine blocks preventing merging surface a specific plain-language reason on
+/// the card instead of entering conflict resolution or showing a conflict banner.
+#[tokio::test]
+async fn merge_click_with_genuine_block_surfaces_specific_reason_instead_of_conflict_banner() {
+    let server = MockServer::start().await;
+    let (state, temp) = state_with(
+        Some(Arc::new(PanickingDirectMergeExecutor)),
+        Some(Arc::new(PanickingMergeProbe)),
+        trunk_client_for(server.uri()),
+    );
+    let product = create_test_product_with_repo(
+        &state.work_db,
+        "genuine-blocks-product",
+        Some("git@github.com:spinyfin/mono.git"),
+    );
+
+    // 1. Parked conflicting PR -> refuses naming park.
+    let parked_pr = "https://github.com/spinyfin/mono/pull/4101";
+    let parked_id = in_review_chore(&state.work_db, &product.id, "parked-conflict", parked_pr);
+    state
+        .work_db
+        .update_task_pr_poll_state(
+            &parked_id,
+            boss_work_db::PrPollStateInput {
+                caller: "test",
+                ci_required_state: "success",
+                review_required_state: "approved",
+                pr_mergeable_state: "conflicting",
+                pr_head_sha: Some("head-1"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    state
+        .work_db
+        .park_work_item_as_actor(&parked_id, true, Some("hold"), "human")
+        .unwrap();
+    match press_merge(&state, &parked_id).await {
+        FrontendEvent::WorkError { message } => {
+            assert_eq!(message, "Unpark this item before merging.");
+        }
+        other => panic!("expected WorkError naming park, got {other:?}"),
+    }
+    assert!(chore(&state, &parked_id).merge_intent.is_none());
+
+    // 2. Reviewer requested changes on a conflicting PR -> refuses naming review changes.
+    let changes_pr = "https://github.com/spinyfin/mono/pull/4102";
+    let changes_id = in_review_chore(&state.work_db, &product.id, "changes-requested", changes_pr);
+    state
+        .work_db
+        .update_task_pr_poll_state(
+            &changes_id,
+            boss_work_db::PrPollStateInput {
+                caller: "test",
+                ci_required_state: "success",
+                review_required_state: "changes_requested",
+                pr_mergeable_state: "conflicting",
+                pr_head_sha: Some("head-2"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    match press_merge(&state, &changes_id).await {
+        FrontendEvent::WorkError { message } => {
+            assert_eq!(message, "Address the requested review changes before merging.");
+        }
+        other => panic!("expected WorkError naming requested changes, got {other:?}"),
+    }
+    assert!(chore(&state, &changes_id).merge_intent.is_none());
+
+    // 3. Automatic PR repairs disabled on a conflicting PR -> refuses naming disabled repairs.
+    let maint_off_product = create_test_product_with_repo(
+        &state.work_db,
+        "maint-off-product",
+        Some("git@github.com:spinyfin/mono.git"),
+    );
+    rusqlite::Connection::open(temp.path().join("state.db"))
+        .unwrap()
+        .execute(
+            "UPDATE products SET auto_pr_maintenance_enabled = 0 WHERE id = ?1",
+            [&maint_off_product.id],
+        )
+        .unwrap();
+    let maint_pr = "https://github.com/spinyfin/mono/pull/4103";
+    let maint_id = in_review_chore(&state.work_db, &maint_off_product.id, "maint-off", maint_pr);
+    state
+        .work_db
+        .update_task_pr_poll_state(
+            &maint_id,
+            boss_work_db::PrPollStateInput {
+                caller: "test",
+                ci_required_state: "success",
+                review_required_state: "approved",
+                pr_mergeable_state: "conflicting",
+                pr_head_sha: Some("head-3"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    match press_merge(&state, &maint_id).await {
+        FrontendEvent::WorkError { message } => {
+            assert!(
+                message.contains("Automatic PR repairs are turned off"),
+                "unexpected message: {message}"
+            );
+        }
+        other => panic!("expected WorkError naming disabled PR repairs, got {other:?}"),
+    }
+    assert_ne!(
+        chore(&state, &maint_id).merge_queue_state.as_deref(),
+        Some("resolving_conflicts")
+    );
+}
+
 mod continuation;

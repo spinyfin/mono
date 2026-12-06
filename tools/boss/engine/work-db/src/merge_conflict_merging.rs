@@ -351,6 +351,7 @@ pub(crate) fn stop(conn: &Connection, id: &str, reason: &str) -> Result<bool> {
         crate::merge_intent_continuation::pause_for_review(
             conn,
             id,
+            boss_protocol::MERGE_INTENT_REASON_OWNER_DECLINED,
             "Merge cancelled: conflict resolution was stopped manually.",
         )?;
     }
@@ -752,12 +753,22 @@ impl WorkDb {
     /// standing merge request in a single transaction. If either write fails,
     /// neither takes effect.
     pub fn start_merge_conflict_resolution_with_intent(&self, id: &str, pr_url: &str, base: &str) -> Result<bool> {
+        self.start_merge_conflict_resolution_with_intent_at_head(id, pr_url, base, None)
+    }
+
+    pub fn start_merge_conflict_resolution_with_intent_at_head(
+        &self,
+        id: &str,
+        pr_url: &str,
+        base: &str,
+        approved_head_sha: Option<&str>,
+    ) -> Result<bool> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if !start(&tx, id, pr_url, base)? {
             return Ok(false);
         }
-        crate::merge_intent::record_merge_intent_in_tx(&tx, id, pr_url, None)?;
+        crate::merge_intent::record_merge_intent_in_tx(&tx, id, pr_url, approved_head_sha)?;
         tx.commit()?;
         Ok(true)
     }
