@@ -27,7 +27,9 @@ its stream, cannot be read without root. A separate root-only collector
 (fseventsd_clients.py) writes that to a file this exporter serves when it is
 present and fresh. Similarly, the separate root-only watchdog
 (fseventsd_watchdog.py) writes its restart counter, last-restart timestamp and
-rate-limit state to a root-owned file this exporter serves when present.
+rate-limit state to a root-owned file this exporter serves when present and
+fresh. State older than watchdog_max_age is still exported so last-check age
+is visible, but the active rate-limited gauge is forced to 0.
 
 The exporter never touches the directories it counts: paths are only ever
 strings from the event stream. It only reads; it never signals fseventsd.
@@ -89,6 +91,9 @@ DEFAULTS = {
     "clients_file": "/private/var/run/fseventsd-clients.json",
     "clients_max_age": 1800,
     "watchdog_file": "/private/var/db/fseventsd-watchdog/state.json",
+    # Well over 2x the 180 s LaunchDaemon interval, so a slow restart cannot
+    # look stale, but a disabled or crashed watchdog drops the active gauge.
+    "watchdog_max_age": 900,
 }
 
 TOP_STATS = "pid,mem,cmprs,threads,ports,faults,pageins,msgsent,msgrecv"
@@ -659,20 +664,28 @@ class Monitor:
             return None
 
     def watchdog(self):
-        """The root-only watchdog's latest state, or None if absent or unreadable."""
+        """The root-only watchdog's latest state, or None if absent or unreadable.
+
+        State older than watchdog_max_age is still returned (so last-check age
+        stays visible) with rate_limited forced to 0 and stale set.
+        """
         try:
             with open(self.config["watchdog_file"]) as source:
                 state = json.load(source)
             if not isinstance(state, dict):
                 return None
+            timestamp = float(state["timestamp"])
+            stale = self.clock() - timestamp > self.config["watchdog_max_age"]
+            rate_limited = 0 if stale else (1 if int(state.get("rate_limited", 0)) else 0)
             return {
-                "timestamp": float(state["timestamp"]),
+                "timestamp": timestamp,
                 "threshold_bytes": int(state["threshold_bytes"]),
                 "restarts_total": int(state["restarts_total"]),
                 "last_restart_timestamp_seconds": float(state["last_restart_timestamp_seconds"]),
                 "rate_limited_total": int(state.get("rate_limited_total", 0)),
-                "rate_limited": 1 if int(state.get("rate_limited", 0)) else 0,
+                "rate_limited": rate_limited,
                 "restart_failures_total": int(state.get("restart_failures_total", 0)),
+                "stale": stale,
             }
         except (OSError, ValueError, KeyError, TypeError):
             return None
@@ -761,6 +774,9 @@ class Monitor:
                         {(("process", name),): row[key] for name, row in ranked[:MAX_CLIENT_NAMES]})
         wd = self.watchdog()
         if wd:
+            out.add("fseventsd_watchdog_up", "gauge",
+                    "1 if the watchdog state file is newer than watchdog_max_age; 0 if the file is present but stale.",
+                    0 if wd["stale"] else 1)
             out.add("fseventsd_watchdog_restarts_total", "counter",
                     "Times the fseventsd watchdog restarted fseventsd after its footprint exceeded the threshold.",
                     wd["restarts_total"])
@@ -771,7 +787,7 @@ class Monitor:
                     "Times the fseventsd watchdog suppressed a restart because the threshold was exceeded again within the rate-limit window.",
                     wd["rate_limited_total"])
             out.add("fseventsd_watchdog_rate_limited", "gauge",
-                    "1 if the watchdog's last check saw a threshold breach suppressed by the rate limit; 0 otherwise.",
+                    "1 if the watchdog's last check saw a threshold breach suppressed by the rate limit; 0 if not, or if the state is stale.",
                     wd["rate_limited"])
             out.add("fseventsd_watchdog_restart_failures_total", "counter",
                     "Times the watchdog tried to restart fseventsd and the restart or recovery verification failed.",

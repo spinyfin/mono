@@ -26,6 +26,10 @@ LABEL = "com.brianduff.fseventsd-watchdog"
 DEFAULT_THRESHOLD_MB = 512
 DEFAULT_MIN_RESTART_INTERVAL_MINUTES = 30
 DEFAULT_CHECK_INTERVAL_SECONDS = 180
+DEFAULT_VERIFY_TIMEOUT_SECONDS = 60.0
+STATE_WAIT_POLL_SECONDS = 0.1
+# Extra time on top of verify_timeout for launchctl bootstrap/kickstart.
+STATE_WAIT_CUSHION_SECONDS = 10.0
 
 
 def plan(threshold_mb=DEFAULT_THRESHOLD_MB,
@@ -51,6 +55,7 @@ def plan(threshold_mb=DEFAULT_THRESHOLD_MB,
     config = {
         "threshold_bytes": int(threshold_mb * (1 << 20)),
         "min_restart_interval_seconds": int(min_restart_interval_minutes * 60),
+        "verify_timeout_seconds": DEFAULT_VERIFY_TIMEOUT_SECONDS,
         "state_file": str(state_file),
     }
     config.update(overrides or {})
@@ -75,7 +80,19 @@ def plan(threshold_mb=DEFAULT_THRESHOLD_MB,
         "plist_path": plist_path,
         "config": config,
         "job": job,
+        "state_wait_attempts": state_wait_attempts(config),
     }
+
+
+def state_wait_attempts(config):
+    """How many 0.1 s polls to wait for the first state write after kickstart.
+
+    The first run may restart fseventsd and only then write a final outcome, so
+    the bound is the configured verify window plus a kickstart cushion.
+    """
+    verify = float(config.get("verify_timeout_seconds", DEFAULT_VERIFY_TIMEOUT_SECONDS))
+    deadline = max(STATE_WAIT_POLL_SECONDS, verify + STATE_WAIT_CUSHION_SECONDS)
+    return max(1, int(deadline / STATE_WAIT_POLL_SECONDS))
 
 
 def _install_root_file(path, content_bytes, mode):
@@ -146,7 +163,8 @@ def install(args):
 
     subprocess.run(["/bin/launchctl", "kickstart", f"system/{LABEL}"], check=True)
 
-    for attempt in range(200):
+    wait_attempts = steps["state_wait_attempts"]
+    for attempt in range(wait_attempts):
         if state_file.exists():
             try:
                 state = json.loads(state_file.read_text())
@@ -154,9 +172,9 @@ def install(args):
                     break
             except (OSError, ValueError, TypeError):
                 pass
-        if attempt == 199:
+        if attempt == wait_attempts - 1:
             raise RuntimeError(f"the watchdog did not update {state_file}; see {steps['log_path']}")
-        time.sleep(0.1)
+        time.sleep(STATE_WAIT_POLL_SECONDS)
 
     print(steps["config_path"].read_text(), end="")
     print(state_file.read_text(), end="")

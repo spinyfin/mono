@@ -37,7 +37,7 @@ DEFAULT_STATE_FILE = "/private/var/db/fseventsd-watchdog/state.json"
 DEFAULTS = {
     "threshold_bytes": 512 << 20,
     "min_restart_interval_seconds": 1800,
-    "verify_timeout_seconds": 15.0,
+    "verify_timeout_seconds": 60.0,
     "verify_poll_seconds": 0.25,
     "state_file": DEFAULT_STATE_FILE,
 }
@@ -130,6 +130,7 @@ def empty_state(config):
         "rate_limited": 0,
         "last_rate_limited_timestamp_seconds": 0.0,
         "restart_failures_total": 0,
+        "pending_restart_old_pid": 0,
         "last_check_footprint_bytes": None,
         "last_action": "init",
     }
@@ -144,7 +145,8 @@ def load_state(path, config, log=None):
         if not isinstance(raw, dict):
             raise ValueError("state root is not an object")
         for key in ("restarts_total", "last_restart_before_bytes", "last_restart_after_bytes",
-                    "rate_limited_total", "rate_limited", "restart_failures_total"):
+                    "rate_limited_total", "rate_limited", "restart_failures_total",
+                    "pending_restart_old_pid"):
             if key in raw and raw[key] is not None:
                 base[key] = int(raw[key])
         for key in ("timestamp", "last_restart_timestamp_seconds",
@@ -212,8 +214,33 @@ def verify_restarted(old_pid, sample, timeout_seconds, poll_seconds, mono=time.m
         sleep(poll_seconds)
 
 
+def _record_restart_success(state, footprint, after):
+    """Credit a verified restart; the attempt timestamp is already persisted."""
+    after_bytes = after.get("phys_footprint_bytes") if after else None
+    state["restarts_total"] += 1
+    state["last_restart_before_bytes"] = footprint
+    state["last_restart_after_bytes"] = after_bytes if after_bytes is not None else 0
+    state["rate_limited"] = 0
+    state["pending_restart_old_pid"] = 0
+    state["last_check_footprint_bytes"] = after_bytes if after_bytes is not None else footprint
+    state["last_action"] = "restarted"
+    return after_bytes
+
+
+def _record_restart_failure(state, footprint, last_check_footprint=None):
+    """Record a failed restart; the attempt timestamp is already persisted."""
+    state["restart_failures_total"] += 1
+    state["last_restart_before_bytes"] = footprint
+    state["last_restart_after_bytes"] = 0
+    state["rate_limited"] = 0
+    state["pending_restart_old_pid"] = 0
+    state["last_check_footprint_bytes"] = last_check_footprint
+    state["last_action"] = "restart_failed"
+
+
 def run_once(config, sample=sample_process, kill=kill_fseventsd, clock=time.time,
-             mono=time.monotonic, sleep=time.sleep, dry_run=False, verbose=False, log=None):
+             mono=time.monotonic, sleep=time.sleep, dry_run=False, verbose=False, log=None,
+             persist=write_state):
     """Run one watchdog check, update state, and return the decision and state."""
     merged = dict(DEFAULTS, **(config or {}))
     threshold = int(merged["threshold_bytes"])
@@ -230,10 +257,37 @@ def run_once(config, sample=sample_process, kill=kill_fseventsd, clock=time.time
     state = load_state(state_file, merged, log=emit)
     before = sample()
     footprint = before.get("phys_footprint_bytes") if before else None
-    action = decide(footprint, threshold, state["last_restart_timestamp_seconds"], min_interval, now)
-
     after = None
     state["timestamp"] = now
+
+    # A prior run persisted the cooldown timestamp and then died before the
+    # outcome write. Finish that attempt without issuing another killall.
+    if not dry_run and state.get("last_action") == "restart_pending":
+        old_pid = int(state.get("pending_restart_old_pid") or 0)
+        pending_footprint = state.get("last_restart_before_bytes") or footprint
+        if before is not None and old_pid and before.get("pid") != old_pid:
+            recovered, after = True, before
+        elif old_pid:
+            recovered, after = verify_restarted(
+                old_pid, sample, float(merged["verify_timeout_seconds"]),
+                float(merged["verify_poll_seconds"]), mono=mono, sleep=sleep)
+        else:
+            recovered, after = False, None
+        if recovered:
+            after_bytes = _record_restart_success(state, pending_footprint, after)
+            emit(f"{stamp} restarted fseventsd: pid {old_pid} -> {after['pid']}, "
+                 f"footprint {format_mib(pending_footprint)} -> {format_mib(after_bytes)}, "
+                 f"threshold {format_mib(threshold)} (credited pending attempt)")
+            persist(state, state_file)
+            return {"action": "restarted", "state": state, "before": before, "after": after}
+        _record_restart_failure(state, pending_footprint)
+        emit(f"{stamp} ERROR: fseventsd pid {old_pid or 'unknown'} "
+             f"(footprint {format_mib(pending_footprint)}) did not relaunch with a new pid "
+             f"within {merged['verify_timeout_seconds']}s (pending attempt)")
+        persist(state, state_file)
+        return {"action": "restart_failed", "state": state, "before": before, "after": after}
+
+    action = decide(footprint, threshold, state["last_restart_timestamp_seconds"], min_interval, now)
 
     if action == "unavailable":
         reason = "fseventsd is not running" if before is None else (
@@ -242,7 +296,7 @@ def run_once(config, sample=sample_process, kill=kill_fseventsd, clock=time.time
         state["last_action"] = "unavailable"
         emit(f"{stamp} WARNING: {reason}; taking no action")
         if not dry_run:
-            write_state(state, state_file)
+            persist(state, state_file)
         return {"action": action, "state": state, "before": before, "after": None}
 
     if action == "ok":
@@ -254,7 +308,7 @@ def run_once(config, sample=sample_process, kill=kill_fseventsd, clock=time.time
             emit(f"{stamp} {prefix}ok: fseventsd pid {before['pid']}, "
                  f"footprint {format_mib(footprint)} <= threshold {format_mib(threshold)}")
         if not dry_run:
-            write_state(state, state_file)
+            persist(state, state_file)
         return {"action": action, "state": state, "before": before, "after": None}
 
     if action == "rate_limited":
@@ -270,7 +324,7 @@ def run_once(config, sample=sample_process, kill=kill_fseventsd, clock=time.time
              f"but restart is rate-limited ({elapsed:.0f}s since last restart, "
              f"min interval {min_interval}s); suppressing restart to avoid loop")
         if not dry_run:
-            write_state(state, state_file)
+            persist(state, state_file)
         return {"action": action, "state": state, "before": before, "after": None}
 
     # action == "restart"
@@ -279,49 +333,45 @@ def run_once(config, sample=sample_process, kill=kill_fseventsd, clock=time.time
              f"footprint {format_mib(footprint)} > threshold {format_mib(threshold)}")
         return {"action": action, "state": state, "before": before, "after": None}
 
+    # Persist the cooldown timestamp before killall so a crash or a failed
+    # later write cannot issue another restart inside the rate-limit window.
+    state["last_restart_timestamp_seconds"] = now
+    state["last_restart_before_bytes"] = footprint
+    state["pending_restart_old_pid"] = before["pid"]
+    state["last_check_footprint_bytes"] = footprint
+    state["last_action"] = "restart_pending"
+    state["rate_limited"] = 0
+    try:
+        persist(state, state_file)
+    except Exception as error:
+        emit(f"{stamp} ERROR: could not persist restart-attempt timestamp before killall: "
+             f"{error}; aborting without restarting fseventsd")
+        raise
+
     returncode, error_text = kill()
     if returncode != 0:
-        state["restart_failures_total"] += 1
-        state["last_restart_timestamp_seconds"] = now
-        state["last_restart_before_bytes"] = footprint
-        state["last_restart_after_bytes"] = 0
-        state["rate_limited"] = 0
-        state["last_check_footprint_bytes"] = footprint
-        state["last_action"] = "restart_failed"
+        _record_restart_failure(state, footprint, last_check_footprint=footprint)
         emit(f"{stamp} ERROR: killall fseventsd failed (exit {returncode}: "
              f"{error_text or 'no output'}) for pid {before['pid']} "
              f"at footprint {format_mib(footprint)}")
-        write_state(state, state_file)
+        persist(state, state_file)
         return {"action": "restart_failed", "state": state, "before": before, "after": None}
 
     recovered, after = verify_restarted(
         before["pid"], sample, float(merged["verify_timeout_seconds"]),
         float(merged["verify_poll_seconds"]), mono=mono, sleep=sleep)
     if recovered:
-        after_bytes = after.get("phys_footprint_bytes")
-        state["restarts_total"] += 1
-        state["last_restart_timestamp_seconds"] = now
-        state["last_restart_before_bytes"] = footprint
-        state["last_restart_after_bytes"] = after_bytes if after_bytes is not None else 0
-        state["rate_limited"] = 0
-        state["last_check_footprint_bytes"] = after_bytes if after_bytes is not None else footprint
-        state["last_action"] = "restarted"
+        after_bytes = _record_restart_success(state, footprint, after)
         emit(f"{stamp} restarted fseventsd: pid {before['pid']} -> {after['pid']}, "
              f"footprint {format_mib(footprint)} -> {format_mib(after_bytes)}, "
              f"threshold {format_mib(threshold)}")
-        write_state(state, state_file)
+        persist(state, state_file)
         return {"action": "restarted", "state": state, "before": before, "after": after}
 
-    state["restart_failures_total"] += 1
-    state["last_restart_timestamp_seconds"] = now
-    state["last_restart_before_bytes"] = footprint
-    state["last_restart_after_bytes"] = 0
-    state["rate_limited"] = 0
-    state["last_check_footprint_bytes"] = None
-    state["last_action"] = "restart_failed"
+    _record_restart_failure(state, footprint)
     emit(f"{stamp} ERROR: fseventsd pid {before['pid']} (footprint {format_mib(footprint)}) "
          f"did not relaunch with a new pid within {merged['verify_timeout_seconds']}s")
-    write_state(state, state_file)
+    persist(state, state_file)
     return {"action": "restart_failed", "state": state, "before": before, "after": after}
 
 

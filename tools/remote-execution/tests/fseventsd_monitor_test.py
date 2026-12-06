@@ -937,6 +937,85 @@ class WatchdogTest(unittest.TestCase):
             self.assertEqual(result2["state"]["restart_failures_total"], 1)
             self.assertIn("killall fseventsd failed", logs[-1])
 
+    def test_failed_pre_restart_write_aborts_without_killall(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = os.path.join(directory, "state.json")
+            kills = []
+            logs = []
+            config = {"threshold_bytes": 512 * self.MIB, "min_restart_interval_seconds": 1800,
+                      "state_file": state_path}
+
+            def boom(_state, _path):
+                raise OSError("disk full")
+
+            with self.assertRaises(OSError):
+                watchdog.run_once(
+                    config,
+                    sample=lambda: {"pid": 103, "phys_footprint_bytes": 600 * self.MIB},
+                    kill=lambda: kills.append("killall") or (0, ""),
+                    clock=lambda: 1796100000.0, log=logs.append, persist=boom,
+                )
+            self.assertEqual(kills, [])
+            self.assertTrue(any("persist restart-attempt timestamp" in line for line in logs))
+            self.assertFalse(os.path.exists(state_path))
+
+    def test_resumes_from_persisted_pending_restart_attempt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = os.path.join(directory, "state.json")
+            config = {"threshold_bytes": 512 * self.MIB, "min_restart_interval_seconds": 1800,
+                      "verify_timeout_seconds": 1.0, "verify_poll_seconds": 0.5,
+                      "state_file": state_path}
+            pending = watchdog.empty_state(config)
+            pending.update({
+                "timestamp": 1796100000.0,
+                "last_restart_timestamp_seconds": 1796100000.0,
+                "last_restart_before_bytes": 600 * self.MIB,
+                "pending_restart_old_pid": 103,
+                "last_action": "restart_pending",
+            })
+            watchdog.write_state(pending, state_path)
+            kills = []
+            credited = watchdog.run_once(
+                config,
+                sample=lambda: {"pid": 204, "phys_footprint_bytes": 6 * self.MIB},
+                kill=lambda: kills.append("killall") or (0, ""),
+                clock=lambda: 1796100180.0, log=lambda _: None,
+            )
+            self.assertEqual(credited["action"], "restarted")
+            self.assertEqual(kills, [])
+            self.assertEqual(credited["state"]["restarts_total"], 1)
+            self.assertEqual(credited["state"]["pending_restart_old_pid"], 0)
+            self.assertEqual(credited["state"]["last_action"], "restarted")
+            self.assertEqual(credited["state"]["last_restart_timestamp_seconds"], 1796100000.0)
+
+            failed_path = os.path.join(directory, "pending-fail.json")
+            failed_pending = dict(pending, pending_restart_old_pid=103)
+            watchdog.write_state(failed_pending, failed_path)
+            config_fail = dict(config, state_file=failed_path)
+            mono = [0.0]
+            failed = watchdog.run_once(
+                config_fail,
+                sample=lambda: {"pid": 103, "phys_footprint_bytes": 600 * self.MIB},
+                kill=lambda: kills.append("killall") or (0, ""),
+                clock=lambda: 1796100180.0,
+                mono=lambda: mono[0],
+                sleep=lambda s: mono.__setitem__(0, mono[0] + s),
+                log=lambda _: None,
+            )
+            self.assertEqual(failed["action"], "restart_failed")
+            self.assertEqual(kills, [])
+            self.assertEqual(failed["state"]["restart_failures_total"], 1)
+            self.assertEqual(failed["state"]["last_action"], "restart_failed")
+            # Cooldown from the pending timestamp still suppresses another kill.
+            later = watchdog.run_once(
+                config_fail,
+                sample=lambda: {"pid": 103, "phys_footprint_bytes": 600 * self.MIB},
+                kill=lambda: kills.append("killall") or (0, ""),
+                clock=lambda: 1796100180.0, log=lambda _: None,
+            )
+            self.assertEqual(later["action"], "rate_limited")
+            self.assertEqual(kills, [])
+
     def test_missing_process_or_footprint_and_dry_run_take_no_destructive_action(self):
         with tempfile.TemporaryDirectory() as directory:
             state_path = os.path.join(directory, "state.json")
@@ -971,7 +1050,8 @@ class WatchdogTest(unittest.TestCase):
             config = {"threshold_bytes": 512 * self.MIB, "min_restart_interval_seconds": 1800,
                       "state_file": state_path}
             # Absent state file: exporter omits watchdog metrics cleanly.
-            watched = monitor({"watchdog_file": state_path})
+            now = [1796100180.0]
+            watched = monitor({"watchdog_file": state_path}, now=now)
             self.assertNotIn("fseventsd_watchdog_restarts_total", watched.metrics())
 
             # After a restart and a rate-limited breach, exporter serves every metric.
@@ -991,6 +1071,16 @@ class WatchdogTest(unittest.TestCase):
             self.assertEqual(got["fseventsd_watchdog_restart_failures_total"], 0)
             self.assertEqual(got["fseventsd_watchdog_last_check_timestamp_seconds"], 1796100180.0)
             self.assertEqual(got["fseventsd_watchdog_threshold_bytes"], 512 * self.MIB)
+            self.assertEqual(got["fseventsd_watchdog_up"], 1)
+
+            # Stale state (watchdog disabled/crashed) keeps last-check visible
+            # but forces the active rate-limited gauge to 0.
+            now = [1796100180.0 + exporter.DEFAULTS["watchdog_max_age"] + 1]
+            stale = samples(monitor({"watchdog_file": state_path}, now=now).metrics())
+            self.assertEqual(stale["fseventsd_watchdog_up"], 0)
+            self.assertEqual(stale["fseventsd_watchdog_rate_limited"], 0)
+            self.assertEqual(stale["fseventsd_watchdog_rate_limited_total"], 1)
+            self.assertEqual(stale["fseventsd_watchdog_last_check_timestamp_seconds"], 1796100180.0)
 
             # Corrupt JSON is ignored by the exporter and recovered on the next watchdog check.
             for broken in ("", "[]", '{"restarts_total": "many"}'):
@@ -1000,6 +1090,7 @@ class WatchdogTest(unittest.TestCase):
                 config, sample=lambda: {"pid": 204, "phys_footprint_bytes": 30 * self.MIB},
                 kill=lambda: (0, ""), clock=lambda: 1796100360.0, log=lambda _: None)
             self.assertEqual(recovered["action"], "ok")
+            now[0] = 1796100360.0
             self.assertEqual(samples(watched.metrics())["fseventsd_watchdog_restarts_total"], 0)
 
     def test_watchdog_is_root_only_and_matches_exporter_state_path(self):
@@ -1053,9 +1144,15 @@ class DeploymentTest(unittest.TestCase):
         self.assertEqual(steps["config"], {
             "threshold_bytes": 512 << 20,
             "min_restart_interval_seconds": 1800,
+            "verify_timeout_seconds": watchdog.DEFAULTS["verify_timeout_seconds"],
             "state_file": watchdog.DEFAULT_STATE_FILE,
         })
+        self.assertEqual(steps["state_wait_attempts"],
+                         watchdog_installer.state_wait_attempts(steps["config"]))
+        self.assertGreater(steps["state_wait_attempts"] * watchdog_installer.STATE_WAIT_POLL_SECONDS,
+                           steps["config"]["verify_timeout_seconds"])
         job = steps["job"]
+        self.assertGreater(exporter.DEFAULTS["watchdog_max_age"], 2 * job["StartInterval"])
         self.assertEqual(job["Label"], "com.brianduff.fseventsd-watchdog")
         self.assertEqual(job["ProgramArguments"], [
             "/usr/bin/python3",
@@ -1147,8 +1244,10 @@ class GrafanaTest(unittest.TestCase):
                        "fseventsd_resident_bytes", "changes(fseventsd_start_time_seconds",
                        "fseventsd_watchdog_restarts_total",
                        "fseventsd_watchdog_last_restart_timestamp_seconds",
+                       "fseventsd_watchdog_last_check_timestamp_seconds",
                        "fseventsd_watchdog_rate_limited",
                        "fseventsd_watchdog_rate_limited_total",
+                       "fseventsd_watchdog_restart_failures_total",
                        "fseventsd_monitor_events_total", "fseventsd_event_ids_total",
                        "fseventsd_client_ports", "fseventsd_client_queued_messages",
                        "fseventsd_monitor_cpu_seconds_total",
@@ -1183,6 +1282,7 @@ class GrafanaTest(unittest.TestCase):
         self.assertIn("event_table_too_large", dict(exporter.LOG_EVENTS))
         self.assertIn(preview.OVERFLOW_SERIES, self.alerts)
         self.assertIn(preview.WATCHDOG_RATE_LIMITED_SERIES, self.alerts)
+        self.assertIn(preview.WATCHDOG_RESTART_FAILURES_SERIES, self.alerts)
         self.assertEqual(set(re.findall(r"dashboardUid: (\S+)", self.alerts)), {"mac-fseventsd"})
         panels = {panel["id"]: panel for panel in self.dashboard["panels"]}
         for panel_id in re.findall(r"panelId: (\d+)", self.alerts):
@@ -1218,6 +1318,8 @@ class GrafanaTest(unittest.TestCase):
         self.assertEqual(outcomes["watchdog healthy, no rate-limit hits"], 0)
         self.assertEqual(outcomes["watchdog currently suppressing a restart"], 1)
         self.assertEqual(outcomes["watchdog suppressed a restart in the last hour"], 1)
+        self.assertEqual(outcomes["watchdog restart failed in the last hour"], 1)
+        self.assertEqual(outcomes["watchdog restart failure at the window edge"], 1)
         self.assertEqual(preview.synthetic("fseventsd_up == bool 0", {"fseventsd_up": "vector(0)"}),
                          "vector(0) == bool 0")
 

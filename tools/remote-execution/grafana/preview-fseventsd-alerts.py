@@ -47,15 +47,20 @@ MONITOR_CASES = (
     ("scrape failed, so the exporter's series are absent",
      "vector(0)", "fseventsd_preview_absent", "fseventsd_preview_absent", "fseventsd_preview_absent", 1),
 )
-# (name, rate_limited gauge, increase of rate_limited_total over the hour, 1 if Alerting)
+# (name, rate_limited gauge, increase of rate_limited_total, increase of
+# restart_failures_total, 1 if Alerting)
 WATCHDOG_RATE_LIMITED_CASES = (
-    ("watchdog healthy, no rate-limit hits", 0, 0, 0),
-    ("watchdog currently suppressing a restart", 1, 0, 1),
-    ("watchdog suppressed a restart in the last hour", 0, 1, 1),
-    ("watchdog suppression at the window edge", 0, 0.97, 1),
-    ("watchdog actively and repeatedly rate-limited", 1, 3, 1),
+    ("watchdog healthy, no rate-limit hits", 0, 0, 0, 0),
+    ("watchdog currently suppressing a restart", 1, 0, 0, 1),
+    ("watchdog suppressed a restart in the last hour", 0, 1, 0, 1),
+    ("watchdog suppression at the window edge", 0, 0.97, 0, 1),
+    ("watchdog actively and repeatedly rate-limited", 1, 3, 0, 1),
+    ("watchdog restart failed in the last hour", 0, 0, 1, 1),
+    ("watchdog restart failure at the window edge", 0, 0, 0.97, 1),
+    ("watchdog restart failed and also rate-limited", 1, 1, 1, 1),
 )
 WATCHDOG_RATE_LIMITED_SERIES = "increase(fseventsd_watchdog_rate_limited_total[1h])"
+WATCHDOG_RESTART_FAILURES_SERIES = "increase(fseventsd_watchdog_restart_failures_total[1h])"
 
 
 def synthetic(expr, substitutions):
@@ -84,10 +89,11 @@ def cases(rules):
             "fseventsd_monitor_footprint_up": footprint,
             "fseventsd_monitor_last_sample_timestamp_seconds": sampled}), expected
     rate_limited = rules["mac-fseventsd-watchdog-rate-limited"]
-    for name, active, increase, expected in WATCHDOG_RATE_LIMITED_CASES:
+    for name, active, increase, failures, expected in WATCHDOG_RATE_LIMITED_CASES:
         yield rate_limited, name, synthetic(rate_limited["data"][0]["model"]["expr"], {
             "fseventsd_watchdog_rate_limited": f"vector({active})",
-            WATCHDOG_RATE_LIMITED_SERIES: f"vector({increase})"}), expected
+            WATCHDOG_RATE_LIMITED_SERIES: f"vector({increase})",
+            WATCHDOG_RESTART_FAILURES_SERIES: f"vector({failures})"}), expected
 
 
 if __name__ == "__main__":
