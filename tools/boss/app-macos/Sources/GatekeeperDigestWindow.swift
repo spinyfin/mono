@@ -256,7 +256,7 @@ struct GatekeeperDigestWindow: View {
 
     private var notesCard: some View {
         DisclosureGroup(isExpanded: $notesExpanded) {
-            GatekeeperCoordinatorNotesMarkdown(markdown: digest.notes)
+            GatekeeperCoordinatorNotesMarkdown(markdown: digest.notes, style: .panel)
                 .padding(.top, 6)
         } label: {
             Label("Background coordinator notes", systemImage: "note.text")
@@ -553,7 +553,7 @@ struct GatekeeperBeforeAfterInspector: View {
                             } else if let summaryText = parsed.summaryText,
                                       summaryText != detail.event.decisionSummary {
                                 if action.actionKind == .writeNotes {
-                                    GatekeeperCoordinatorNotesMarkdown(markdown: summaryText)
+                                    GatekeeperCoordinatorNotesMarkdown(markdown: summaryText, style: .compact)
                                 } else {
                                     Text(summaryText)
                                         .font(.caption)
@@ -585,12 +585,33 @@ struct GatekeeperBeforeAfterInspector: View {
 /// Background-coordinator notes through the shared `StructuredText` +
 /// `bossMarkdown()` renderer used by the transcript, comments, and release notes.
 struct GatekeeperCoordinatorNotesMarkdown: View {
+    enum Style {
+        /// Full-width "Background coordinator notes" panel: matches `.callout` (12pt)
+        /// body size and primary foreground colour.
+        case panel
+        /// Half-width After-column "Updated notes" card: matches `.caption` (10pt)
+        /// body size and secondary foreground colour alongside sibling action cards.
+        case compact
+
+        /// Scale relative to macOS's 13pt system body font so prose, headings, and
+        /// inline code stay proportional to the surrounding card typography.
+        var fontScale: CGFloat {
+            switch self {
+            case .panel: return 12.0 / 13.0
+            case .compact: return 10.0 / 13.0
+            }
+        }
+    }
+
     let markdown: String
+    var style: Style = .panel
 
     var body: some View {
         StructuredText(markdown: markdown)
             .bossMarkdown()
+            .textual.fontScale(style.fontScale)
             .textual.textSelection(.enabled)
+            .foregroundStyle(style == .compact ? .secondary : .primary)
             .frame(maxWidth: .infinity, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
     }
