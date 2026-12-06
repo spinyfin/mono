@@ -556,7 +556,7 @@ struct WorkEditSheet: View {
                                             .font(.caption)
                                             .foregroundStyle(.orange)
                                             .fixedSize(horizontal: false, vertical: true)
-                                        SettingsLink {
+                                        Button(action: { model.settingsWindowOpener?() }) {
                                             Text("Open Settings…")
                                                 .font(.caption)
                                         }

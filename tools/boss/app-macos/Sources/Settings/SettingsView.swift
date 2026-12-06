@@ -11,60 +11,44 @@ struct SettingsView: View {
     @EnvironmentObject private var chatModel: ChatViewModel
     @EnvironmentObject private var updateModel: UpdateModel
 
+    var tab: SettingsTab = .workers
+
     var body: some View {
-        TabView {
-            WorkerSettingsPane()
-                .tabItem {
-                    Label("Workers", systemImage: "person.2")
-                }
-            EngineConfigPane()
-                .tabItem {
-                    Label("Engine", systemImage: "gearshape")
-                }
-            BackupSettingsPane()
-                .tabItem {
-                    Label("Backups", systemImage: "externaldrive.badge.icloud")
-                }
-            HostRegistryPane()
-                .tabItem {
-                    Label("Hosts", systemImage: "server.rack")
-                }
-            FeatureFlagsViewer()
-                .tabItem {
-                    Label("Feature Flags", systemImage: "flag")
-                }
-            TrunkSettingsPane()
-                .tabItem {
-                    Label("Trunk", systemImage: "arrow.triangle.merge")
-                }
-            UpdateSettingsView(model: updateModel)
-                .tabItem {
-                    Label("Updates", systemImage: "arrow.down.circle")
-                }
+        pane
+            .environmentObject(chatModel)
+            .onAppear {
+                chatModel.refreshSettings()
+                chatModel.refreshOffsiteBackup()
+                // Engine health is fetched on every reconnect, but the
+                // user may open Settings against a long-lived session
+                // where the API-key state changed (a restart with a new
+                // env var). Re-poll on appear so the pane shows the
+                // current truth, not a snapshot from minutes ago.
+                chatModel.refreshEngineHealth()
+                chatModel.refreshDriverTrafficSplit()
+                // Cheap: the engine serves its cache unless the TTL has expired,
+                // so this is not three provider calls per Settings open. It is
+                // fire-and-forget either way — the window never waits on it.
+                chatModel.refreshDriverQuota()
+            }
+            .frame(
+                minWidth: SettingsWindowConfigurator.minContentSize.width,
+                maxWidth: .infinity,
+                minHeight: SettingsWindowConfigurator.minContentSize.height,
+                maxHeight: .infinity
+            )
+    }
+
+    @ViewBuilder private var pane: some View {
+        switch tab {
+        case .workers: WorkerSettingsPane()
+        case .engine: EngineConfigPane()
+        case .backups: BackupSettingsPane()
+        case .hosts: HostRegistryPane()
+        case .flags: FeatureFlagsViewer()
+        case .trunk: TrunkSettingsPane()
+        case .updates: UpdateSettingsView(model: updateModel)
         }
-        .environmentObject(chatModel)
-        .onAppear {
-            chatModel.refreshSettings()
-            chatModel.refreshOffsiteBackup()
-            // Engine health is fetched on every reconnect, but the
-            // user may open Settings against a long-lived session
-            // where the API-key state changed (a restart with a new
-            // env var). Re-poll on appear so the pane shows the
-            // current truth, not a snapshot from minutes ago.
-            chatModel.refreshEngineHealth()
-            chatModel.refreshDriverTrafficSplit()
-            // Cheap: the engine serves its cache unless the TTL has expired,
-            // so this is not three provider calls per Settings open. It is
-            // fire-and-forget either way — the window never waits on it.
-            chatModel.refreshDriverQuota()
-        }
-        .frame(
-            minWidth: SettingsWindowConfigurator.minContentSize.width,
-            maxWidth: .infinity,
-            minHeight: SettingsWindowConfigurator.minContentSize.height,
-            maxHeight: .infinity
-        )
-        .background(SettingsWindowConfigurator())
     }
 }
 

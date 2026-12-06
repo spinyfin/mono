@@ -1,37 +1,74 @@
 import AppKit
+import UpdateCore
 import SwiftUI
 
-/// Makes the hosting Settings window user-resizable and remembers its frame.
-///
-/// SwiftUI's `Settings` scene sizes its window to the selected tab's content
-/// and, by default, does not offer a resize affordance. This reaches the
-/// backing `NSWindow` once it exists, adds `.resizable`, enforces a content
-/// minimum so every pane stays usable, and registers a frame autosave name so
-/// AppKit restores the size on the next launch.
-struct SettingsWindowConfigurator: NSViewRepresentable {
-    static let frameAutosaveName = "BossSettingsWindow"
+/// Settings owns its AppKit window instead of mutating a SwiftUI Settings
+/// scene during view attachment. The scene can overwrite those mutations
+/// when it applies the selected tab's sizing policy.
+enum SettingsWindowConfigurator {
     static let minContentSize = NSSize(width: 560, height: 400)
+    static let sizeKey = "boss.settings.contentSize"
+}
 
-    func makeNSView(context: Context) -> NSView {
-        let view = ConfiguratorView(frame: .zero)
-        return view
-    }
+enum SettingsTab: String, CaseIterable {
+    case workers = "Workers", engine = "Engine", backups = "Backups", hosts = "Hosts"
+    case flags = "Feature Flags", trunk = "Trunk", updates = "Updates"
 
-    func updateNSView(_ nsView: NSView, context: Context) {}
-
-    /// Applies the configuration whenever the view lands in a window.
-    final class ConfiguratorView: NSView {
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            guard let window else { return }
-            SettingsWindowConfigurator.configure(window)
+    var symbol: String {
+        switch self {
+        case .workers: "person.2"
+        case .engine: "gearshape"
+        case .backups: "externaldrive.badge.icloud"
+        case .hosts: "server.rack"
+        case .flags: "flag"
+        case .trunk: "arrow.triangle.merge"
+        case .updates: "arrow.down.circle"
         }
     }
+}
 
-    @MainActor
-    static func configure(_ window: NSWindow) {
-        window.styleMask.insert(.resizable)
-        window.contentMinSize = minContentSize
-        window.setFrameAutosaveName(frameAutosaveName)
+@MainActor
+final class SettingsWindowController: NSWindowController, NSWindowDelegate {
+    let tabs = NSTabViewController()
+    private let defaults: UserDefaults
+
+    init(chatModel: ChatViewModel, updateModel: UpdateModel, defaults: UserDefaults = BossDefaults.store) {
+        self.defaults = defaults
+        let minimum = SettingsWindowConfigurator.minContentSize
+        let saved = defaults.string(forKey: SettingsWindowConfigurator.sizeKey).map(NSSizeFromString)
+        let size = saved.map { NSSize(width: max(minimum.width, $0.width), height: max(minimum.height, $0.height)) }
+            ?? NSSize(width: 760, height: 600)
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered, defer: false
+        )
+        super.init(window: window)
+        window.title = "Settings"
+        window.isReleasedWhenClosed = false
+        tabs.tabStyle = .toolbar
+        // AppKit must preserve the user's size when selecting a different tab.
+        tabs.tabView.translatesAutoresizingMaskIntoConstraints = true
+        for tab in SettingsTab.allCases {
+            let host = NSHostingController(rootView: SettingsView(tab: tab)
+                .environmentObject(chatModel).environmentObject(updateModel))
+            host.sizingOptions = []
+            let item = NSTabViewItem(viewController: host)
+            item.label = tab.rawValue
+            item.image = NSImage(systemSymbolName: tab.symbol, accessibilityDescription: tab.rawValue)
+            tabs.addTabViewItem(item)
+        }
+        window.contentViewController = tabs
+        window.contentMinSize = minimum
+        window.setContentSize(size)
+        window.center()
+        window.delegate = self
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func windowDidResize(_ notification: Notification) {
+        guard let window else { return }
+        defaults.set(NSStringFromSize(window.contentLayoutRect.size), forKey: SettingsWindowConfigurator.sizeKey)
     }
 }
