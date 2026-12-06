@@ -19,7 +19,8 @@
 #
 # Asset name Boss-1.0.N.zip and tag scheme boss-v1.0.N are unchanged.
 #
-# Only triggered on the main branch (see pipeline.yml `if:` condition).
+# Only triggered on the main branch (see the boss-release `if:` in
+# pipeline-verify.yml).
 #
 # Secret sources (in priority order):
 #   1. Env var already set (Pipeline Settings → Environment Variables).

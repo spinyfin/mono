@@ -41,6 +41,22 @@ fi
 assert_eq "spinyfin/mono" "$CI_BOSS_RELEASE_REPO" "release.toml repo"
 assert_eq "boss-v" "$CI_BOSS_RELEASE_TAG_PREFIX" "release.toml tag_prefix"
 assert_eq "1.0" "$CI_BOSS_RELEASE_MAJOR_MINOR" "release.toml major_minor"
+for required_path in \
+  "tools/boss/" \
+  ".buildkite/steps/boss-release.sh" \
+  ".buildkite/pipeline.yml" \
+  ".buildkite/pipeline-verify.yml" \
+  ".buildkite/steps/bazel-step-flags.sh" \
+  ".buildkite/steps/boss-release-build.sh" \
+  ".buildkite/steps/boss-release-output.py" \
+  ".buildkite/steps/boss-release-skip.sh" \
+  ".buildkite/steps/boss-release-decide.sh" \
+  ".buildkite/steps/boss-release-warm.sh"
+do
+  if ! printf '%s\n' "$CI_BOSS_RELEASE_CHANGE_PATHS" | grep -qxF "$required_path"; then
+    fail "release.toml change_paths missing ${required_path}: ${CI_BOSS_RELEASE_CHANGE_PATHS}"
+  fi
+done
 
 if ci_boss_load_release_config "${tmpdir}/does-not-exist.toml"; then
   fail "missing release.toml should fail config load"
@@ -50,6 +66,34 @@ printf '%s\n' 'repo = "x/y"' 'tag_prefix = "v"' '[version]' 'scheme = "alpha-cou
   > "${tmpdir}/alpha.toml"
 if ci_boss_load_release_config "${tmpdir}/alpha.toml"; then
   fail "non-patch-counter scheme should fail config load"
+fi
+
+printf '%s\n' 'repo = "x/y"' 'tag_prefix = "v"' 'change_paths = [oops]' \
+  '[version]' 'scheme = "patch-counter"' 'major_minor = "1.0"' \
+  > "${tmpdir}/bad-paths.toml"
+if ci_boss_load_release_config "${tmpdir}/bad-paths.toml"; then
+  fail "malformed change_paths should fail config load"
+fi
+
+printf '%s\n' 'repo = "x/y"' 'tag_prefix = "v"' 'change_paths = [' \
+  '  "tool/",' '  "ci.yml",' ']' \
+  '[version]' 'scheme = "patch-counter"' 'major_minor = "1.0"' \
+  > "${tmpdir}/multiline-paths.toml"
+if ! ci_boss_load_release_config "${tmpdir}/multiline-paths.toml"; then
+  fail "multi-line change_paths should parse"
+fi
+if ! printf '%s\n' "$CI_BOSS_RELEASE_CHANGE_PATHS" | grep -qxF "tool/"; then
+  fail "multi-line change_paths missing tool/: ${CI_BOSS_RELEASE_CHANGE_PATHS}"
+fi
+if ! printf '%s\n' "$CI_BOSS_RELEASE_CHANGE_PATHS" | grep -qxF "ci.yml"; then
+  fail "multi-line change_paths missing ci.yml: ${CI_BOSS_RELEASE_CHANGE_PATHS}"
+fi
+
+printf '%s\n' 'repo = "x/y"' 'tag_prefix = "v"' 'change_paths = [' '"tool/"' \
+  '[version]' 'scheme = "patch-counter"' 'major_minor = "1.0"' \
+  > "${tmpdir}/unclosed-paths.toml"
+if ci_boss_load_release_config "${tmpdir}/unclosed-paths.toml"; then
+  fail "unclosed change_paths should fail config load"
 fi
 
 # Re-load real config for the remaining unit checks.
@@ -78,11 +122,42 @@ if (( checked == 0 )); then
   fail "shared corpus ${corpus} had no cases"
 fi
 
-# Skip message matches prepare's AlreadyReleased log line.
+# Skip messages match prepare's AlreadyReleased / NoRelevantChanges log lines.
 assert_eq \
   "release skipped: HEAD is already boss-v1.0.1102 — re-releasing the same commit is a no-op" \
   "$(ci_boss_already_released_skip_message "boss-v1.0.1102")" \
   "already-released skip message"
+assert_eq \
+  "release skipped: no release-affecting changes since boss-v1.0.1102" \
+  "$(ci_boss_no_relevant_changes_skip_message "boss-v1.0.1102")" \
+  "no-relevant-changes skip message"
+assert_eq \
+  "release skipped: boss-v1.0.1102 is an unpublished draft for HEAD; scheduled runs do not resume drafts automatically" \
+  "$(ci_boss_scheduled_draft_skip_message "boss-v1.0.1102")" \
+  "scheduled-draft skip message"
+
+# Path matching agrees with should_skip in tools/release/src/decision.rs.
+if ! ci_boss_path_matches_change_path "tools/boss/release.toml" "tools/boss/"; then
+  fail "directory prefix should match a child path"
+fi
+if ! ci_boss_path_matches_change_path "tools/boss" "tools/boss/"; then
+  fail "directory prefix should match the trimmed path exactly"
+fi
+if ci_boss_path_matches_change_path "tools/boss-extra/x.md" "tools/boss"; then
+  fail "sibling path should not match a prefix"
+fi
+if ! ci_boss_path_matches_change_path ".buildkite/steps/boss-release.sh" ".buildkite/steps/boss-release.sh"; then
+  fail "exact file path should match"
+fi
+CI_BOSS_RELEASE_CHANGE_PATHS=$'tools/boss/\n.buildkite/steps/boss-release.sh'
+if ! ci_boss_changes_affect_release $'docs/readme.md\ntools/boss/src/lib.rs'; then
+  fail "a configured path among others should be relevant"
+fi
+if ci_boss_changes_affect_release $'docs/readme.md\n.buildkite/steps/checks.sh'; then
+  fail "docs-only changes should not be relevant"
+fi
+# Restore the real config's change_paths after the matcher cases.
+ci_boss_load_release_config "${workspace}/tools/boss/release.toml"
 
 # Latest published family tag is the max matching published row, not GitHub order
 # and not another release family.
@@ -305,16 +380,19 @@ if grep -q 'ci-env stub sourced' "$TRACE_FILE"; then
   fail "ui published should not source ci-env.sh: $(cat "$TRACE_FILE")"
 fi
 
-# 3. Scheduled + stranded draft: reaches prepare and logs the reason.
+# 3. Scheduled + stranded draft: skips without prepare (prepare would refuse).
 : > "$TRACE_FILE"
-if ! (BUILDKITE_SOURCE=schedule STUB_GH_RELEASE_ROWS=$'boss-v1.0.2\tfalse\nboss-v1.0.3\ttrue' \
-  run_stub_step "${tmpdir}/tagged"); then
-  fail "scheduled draft tagged boss-release.sh should exit 0 through stub prepare"
+if ! out="$(BUILDKITE_SOURCE=schedule STUB_GH_RELEASE_ROWS=$'boss-v1.0.2\tfalse\nboss-v1.0.3\ttrue' \
+  run_stub_step "${tmpdir}/tagged")"; then
+  fail "scheduled draft tagged boss-release.sh should exit 0"
 fi
-if ! grep -q 'prepare-invoked' "$TRACE_FILE"; then
-  fail "scheduled draft tagged HEAD should invoke bin/release prepare: $(cat "$TRACE_FILE")"
+assert_eq \
+  "release skipped: boss-v1.0.3 is an unpublished draft for HEAD; scheduled runs do not resume drafts automatically" \
+  "$out" \
+  "scheduled draft skip output"
+if grep -q 'ci-env stub sourced\|prepare-invoked' "$TRACE_FILE"; then
+  fail "scheduled draft should not source ci-env or prepare: $(cat "$TRACE_FILE")"
 fi
-assert_stderr_has "release early-skip not taken: release is a draft" "scheduled draft should log fall-through"
 
 # 4. UI trigger + stranded draft: reaches prepare and logs the reason.
 : > "$TRACE_FILE"
@@ -358,26 +436,39 @@ if ! grep -q 'prepare-invoked' "$TRACE_FILE"; then
 fi
 assert_stderr_has "release early-skip not taken: gh error: gh: HTTP 401" "gh error should log captured stderr"
 
-# 8. Untagged HEAD: reaches prepare without a fall-through log.
+# 8. Scheduled + untagged HEAD with no release-affecting changes: skip.
 : > "$TRACE_FILE"
-if ! (BUILDKITE_SOURCE=schedule run_stub_step "${tmpdir}/untagged"); then
-  fail "untagged boss-release.sh should exit 0 through stub prepare"
+if ! out="$(BUILDKITE_SOURCE=schedule run_stub_step "${tmpdir}/untagged")"; then
+  fail "scheduled untagged no-relevant-changes boss-release.sh should exit 0"
+fi
+assert_eq \
+  "release skipped: no release-affecting changes since boss-v1.0.3" \
+  "$out" \
+  "scheduled no-relevant-changes skip output"
+if grep -q 'ci-env stub sourced\|prepare-invoked' "$TRACE_FILE"; then
+  fail "scheduled no-relevant-changes should not source ci-env or prepare: $(cat "$TRACE_FILE")"
+fi
+
+# 8b. UI + untagged HEAD: change detection does not apply; reaches prepare.
+: > "$TRACE_FILE"
+if ! (BUILDKITE_SOURCE=ui run_stub_step "${tmpdir}/untagged"); then
+  fail "ui untagged boss-release.sh should exit 0 through stub prepare"
 fi
 if ! grep -q 'ci-env stub sourced' "$TRACE_FILE"; then
-  fail "untagged HEAD should source ci-env.sh: $(cat "$TRACE_FILE")"
+  fail "ui untagged HEAD should source ci-env.sh: $(cat "$TRACE_FILE")"
 fi
 if ! grep -q 'prepare-invoked' "$TRACE_FILE"; then
-  fail "untagged HEAD should invoke bin/release prepare: $(cat "$TRACE_FILE")"
+  fail "ui untagged HEAD should invoke bin/release prepare: $(cat "$TRACE_FILE")"
 fi
 if grep -q 'bazel invoked' "$TRACE_FILE"; then
-  fail "untagged path invoked bazel: $(cat "$TRACE_FILE")"
+  fail "ui untagged path invoked bazel: $(cat "$TRACE_FILE")"
 fi
 signing_check_step="$(grep -n 'sign-boss-app invoked: preflight --notary' "$TRACE_FILE" | head -1 | cut -d: -f1)"
 prepare_step="$(grep -n 'prepare-invoked' "$TRACE_FILE" | head -1 | cut -d: -f1)"
 if [[ -z "$signing_check_step" || -z "$prepare_step" ]] || (( signing_check_step >= prepare_step )); then
-  fail "untagged HEAD should check the signing identity before bin/release prepare: $(cat "$TRACE_FILE")"
+  fail "ui untagged HEAD should check the signing identity before bin/release prepare: $(cat "$TRACE_FILE")"
 fi
-assert_stderr_lacks "release early-skip not taken" "untagged HEAD should not log a family-tag fall-through"
+assert_stderr_lacks "release early-skip not taken" "ui untagged HEAD should not log a family-tag fall-through"
 
 # 9. HEAD carries an older published family tag than GitHub's latest: prepare.
 : > "$TRACE_FILE"
@@ -425,9 +516,9 @@ signing_line="$(grep -nF "$signing_pat" "$step_sh" | head -1 | cut -d: -f1)"
 prepare_pat='TAG="$(bin/release prepare'
 prepare_line="$(grep -nF "$prepare_pat" "$step_sh" | head -1 | cut -d: -f1)"
 if [[ -z "$fetch_line" || -z "$skip_line" || -z "$env_line" || -z "$signing_line" || -z "$prepare_line" ]]; then
-  fail "expected fetch, skip, ci-env source, signing check, and prepare in boss-release.sh"
+  fail "expected fetch and skip in boss-release-skip.sh, and ci-env source, signing check, and prepare in boss-release.sh"
 elif (( fetch_line >= skip_line || env_line >= signing_line || signing_line >= prepare_line )); then
-  fail "expected fetch (${fetch_line}) < skip (${skip_line}) < ci-env (${env_line}) < signing check (${signing_line}) < prepare (${prepare_line})"
+  fail "expected fetch (${fetch_line}) < skip (${skip_line}) in boss-release-skip.sh, then ci-env (${env_line}) < signing check (${signing_line}) < prepare (${prepare_line}) in boss-release.sh"
 fi
 
 source_line="$(grep -nF '/boss-release-skip.sh"' "$step_sh" | head -1 | cut -d: -f1)"
@@ -451,11 +542,61 @@ for source_kind in schedule ui api; do
       if grep -q 'upload\|bazel invoked\|ci-env' "$TRACE_FILE"; then
         fail "already released $source_kind must upload no verification or warm jobs"
       fi
+    elif [[ "$source_kind" == schedule ]]; then
+      if grep -q 'upload\|bazel invoked\|ci-env' "$TRACE_FILE"; then
+        fail "scheduled no-relevant-changes must upload no verification or warm jobs: $(cat "$TRACE_FILE")"
+      fi
     elif ! grep -qF 'upload pipeline upload .buildkite/pipeline-verify.yml' "$TRACE_FILE"; then
-      fail "new commit $source_kind must upload the complete verification graph"
+      fail "new commit $source_kind must upload the release fragment: $(cat "$TRACE_FILE")"
     fi
   done
 done
+
+printf 'touched\n' > "${tmpdir}/work/tools/boss/touched.txt"
+git -C "${tmpdir}/work" add tools/boss/touched.txt
+git -C "${tmpdir}/work" commit -m "release affecting" >/dev/null
+git -C "${tmpdir}/work" push origin HEAD:main >/dev/null 2>&1
+relevant_sha="$(git -C "${tmpdir}/work" rev-parse HEAD)"
+clone_at "${tmpdir}/relevant" "$relevant_sha"
+: > "$TRACE_FILE"
+(
+  cd "${tmpdir}/relevant"
+  BUILDKITE_SOURCE=schedule bash "${steps_dir}/boss-release-decide.sh"
+)
+if ! grep -qF 'upload pipeline upload .buildkite/pipeline-verify.yml' "$TRACE_FILE"; then
+  fail "scheduled relevant changes must upload the release fragment: $(cat "$TRACE_FILE")"
+fi
+: > "$TRACE_FILE"
+if ! (BUILDKITE_SOURCE=schedule run_stub_step "${tmpdir}/relevant"); then
+  fail "scheduled relevant-changes boss-release.sh should exit 0 through stub prepare"
+fi
+if ! grep -q 'prepare-invoked' "$TRACE_FILE"; then
+  fail "scheduled relevant-changes HEAD should invoke bin/release prepare: $(cat "$TRACE_FILE")"
+fi
+
+export STUB_GH_RELEASE_ROWS=$'boss-v1.0.2\tfalse\nboss-v1.0.3\ttrue'
+for source_kind in schedule ui api; do
+  : > "$TRACE_FILE"
+  (
+    cd "${tmpdir}/tagged"
+    BUILDKITE_SOURCE="$source_kind" bash "${steps_dir}/boss-release-decide.sh"
+  )
+  if [[ "$source_kind" == schedule ]]; then
+    if grep -q 'upload\|bazel invoked\|ci-env' "$TRACE_FILE"; then
+      fail "scheduled draft HEAD must upload no verification or warm jobs: $(cat "$TRACE_FILE")"
+    fi
+  elif ! grep -qF 'upload pipeline upload .buildkite/pipeline-verify.yml' "$TRACE_FILE"; then
+    fail "draft HEAD $source_kind must upload the release fragment: $(cat "$TRACE_FILE")"
+  fi
+done
+: > "$TRACE_FILE"
+(
+  cd "${tmpdir}/tagged"
+  BUILDKITE_SOURCE=schedule RELEASE_RESUME_DRAFT=1 bash "${steps_dir}/boss-release-decide.sh"
+)
+if ! grep -qF 'upload pipeline upload .buildkite/pipeline-verify.yml' "$TRACE_FILE"; then
+  fail "scheduled draft with RELEASE_RESUME_DRAFT=1 must upload the release fragment: $(cat "$TRACE_FILE")"
+fi
 
 if ((failures > 0)); then
   echo "${failures} failure(s)" >&2

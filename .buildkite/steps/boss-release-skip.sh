@@ -1,20 +1,28 @@
 #!/usr/bin/env bash
-# Shared early no-op decision; a confirmed published HEAD exits the caller.
-# Cheap already-tagged skip. ci-env.sh installs bin/release via repobin, which
-# builds //tools/release before `prepare` can see that HEAD is already the
-# latest published boss-v* commit. On a no-op check that build is most of the
-# step. Fetch tags first (Buildkite checkouts do not). Skip here only when:
+# Shared early no-op decision; a confirmed no-op exits the caller.
+# Cheap already-tagged / no-relevant-changes / scheduled-draft skip. ci-env.sh
+# installs bin/release via repobin, which builds //tools/release before
+# `prepare` can see that the run is a no-op. On a no-op check that build is
+# most of the step. Fetch tags first (Buildkite checkouts do not). Skip here
+# when:
 #   1. resume-draft (RELEASE_RESUME_DRAFT / CHECKLEFT_RESUME_DRAFT) is not 1,
 #   2. tools/boss/release.toml parses cleanly,
-#   3. HEAD carries a version-family tag, and
-#   4. that tag is also the highest published family GitHub Release (drafts
-#      excluded; other families such as checkleft ignored). Matches
-#      `should_skip` AlreadyReleased: head_sha == last_published_sha.
-# A HEAD pinned to an older published family tag, a draft, a missing release,
-# a gh error, a config parse error, resume-draft, and an untagged HEAD all
-# fall through to `bin/release prepare`. When a family tag is on HEAD (or
-# release.toml fails to parse) and the skip is not taken, one stderr line
-# names the reason.
+#   3. and one of:
+#        a. HEAD carries a version-family tag that is also the highest
+#           published family GitHub Release (drafts excluded; other families
+#           such as checkleft ignored). Matches `should_skip` AlreadyReleased:
+#           head_sha == last_published_sha.
+#        b. BUILDKITE_SOURCE=schedule, HEAD is untagged, and `git diff
+#           --name-only <latest-published-sha> HEAD` matches no change_paths
+#           from release.toml. Matches `should_skip` NoRelevantChanges.
+#        c. BUILDKITE_SOURCE=schedule and HEAD carries a family tag that is
+#           an unpublished draft. `prepare` refuses to resume that draft.
+# A HEAD pinned to an older published family tag, a UI/API draft, a missing
+# release, a gh error, a config parse error, resume-draft, an untagged UI/API
+# HEAD, and a scheduled HEAD with release-affecting changes all fall through
+# to `bin/release prepare` (or, for decide, to uploading the release
+# fragment). When a family tag is on HEAD (or release.toml fails to parse)
+# and the skip is not taken, one stderr line names the reason.
 # shellcheck source=fetch-boss-tags.sh
 source "$(dirname "${BASH_SOURCE[0]}")/fetch-boss-tags.sh"
 # shellcheck source=boss-head-release-tag.sh
@@ -39,9 +47,13 @@ elif tag="$(ci_boss_head_release_tag)"; then
     head_draft="$(printf '%s\n' "$CI_BOSS_RELEASE_ROWS" | ci_boss_row_draft_for_tag "$tag")"
     if [[ "$head_draft" == "false" ]]; then
       ci_boss_early_skip_not_taken "newer published release exists"
+    elif [[ "$head_draft" == "true" && "${BUILDKITE_SOURCE:-}" == "schedule" ]]; then
+      echo "$(ci_boss_scheduled_draft_skip_message "$tag")"
+      exit 0
     else
       ci_boss_early_skip_not_taken "release is a draft"
     fi
   fi
+elif [[ "${BUILDKITE_SOURCE:-}" == "schedule" ]]; then
+  ci_boss_try_skip_no_relevant_changes
 fi
-

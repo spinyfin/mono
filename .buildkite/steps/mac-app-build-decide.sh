@@ -15,12 +15,13 @@
 # check resolves either way. Branch protection accepts that status from
 # Buildkite alone, which is why a skip is a step that passes rather than a
 # status posted from here. Both have the key `mac-app-build-branch`, because
-# `mac-app-build` is taken in every build by the step in pipeline-verify.yml, even
+# `mac-app-build` is taken in every build by the step in pipeline.yml, even
 # where its `if` excludes it.
 #
-# pipeline-verify.yml runs this step only for builds that may skip. Builds of the
+# pipeline.yml runs this step only for builds that may skip. Builds of the
 # default branch, merge-queue branches, release branches and tags have the real
-# step in pipeline-verify.yml itself and never get here.
+# step in pipeline.yml itself (or the mac-app-build-release copy uploaded by
+# boss-release-decide) and never get here.
 #
 # It fails open. Unless the decision is an explicit `skip`, the real step is
 # uploaded: when the decision cannot be made, when anything here fails, and when
