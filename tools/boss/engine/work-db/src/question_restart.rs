@@ -126,6 +126,26 @@ pub(crate) fn restart_after_answer_from(
         crate::dep_helpers::maybe_engine_unblock_dependent(pending, tx, &task.id, now)?;
         return Ok(RestartAfterAnswer::none());
     }
+    if crate::question_lookup::item_has_open_operator_question(tx, &task.id)? {
+        let remaining_detail = crate::question_lookup::open_question_blocked_detail(tx, &task.id)?;
+        crate::task_status_audit::execute(
+            tx,
+            &basis,
+            actor,
+            "UPDATE tasks
+             SET description = ?2,
+                 status = 'blocked',
+                 blocked_reason = 'awaiting_operator_answer',
+                 blocked_detail = COALESCE(?5, blocked_detail),
+                 autostart = 0,
+                 last_status_actor = ?4,
+                 updated_at = ?3
+             WHERE id = ?1 AND deleted_at IS NULL AND status NOT IN ('done', 'archived')",
+            params![task.id, description, now, actor, remaining_detail],
+        )?;
+        stage_task_board_change(pending, tx, &task.id)?;
+        return Ok(RestartAfterAnswer::none());
+    }
     let clear_resume_halt = resume_by_disposition && !background_admission;
     if clear_resume_halt {
         crate::task_status_audit::execute(
