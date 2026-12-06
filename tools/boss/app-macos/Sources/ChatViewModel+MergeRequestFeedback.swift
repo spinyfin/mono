@@ -46,10 +46,6 @@ extension ChatViewModel {
 
     func presentInitialMergeConfirmation(for taskID: String) {
         recordMergeClick(for: taskID, outcome: "showing confirmation")
-        mergeFeedbackNotice = MergeFeedbackNotice(
-            taskID: taskID, message: "Confirm Merge When Ready to queue this PR. This action cannot be undone."
-        )
-        scheduleMergeFeedbackDismiss(for: taskID)
     }
 
     func beginMergeRequestFeedback(for taskID: String) {

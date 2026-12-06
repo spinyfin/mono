@@ -1526,10 +1526,11 @@ final class ChatViewModel: ObservableObject {
     /// expanded. Set and auto-dismissed from `ChatViewModel+EventHandling`.
     @Published var mergeFeedbackNotice: MergeFeedbackNotice?
 
-    /// Per-card merge failure or pending-decision notice, rendered on the
-    /// board card and review-guide header. Correlated work errors settle only
-    /// their own merge request; legacy uncorrelated errors fail all pending
-    /// attempts. Cleared on retry, acceptance, or explicit dismissal.
+    /// Per-card merge failure notice, rendered on the board card and
+    /// review-guide header. Correlated work errors settle only their own
+    /// merge request; legacy uncorrelated errors fail all pending attempts.
+    /// Cleared on retry, acceptance, confirmation presentation, or explicit
+    /// dismissal. Open-revisions confirmation copy lives on the modal.
     @Published var mergeErrorNoticesByTaskID: [String: String] = [:]
 
     /// Dismiss a per-task merge failure notice set via

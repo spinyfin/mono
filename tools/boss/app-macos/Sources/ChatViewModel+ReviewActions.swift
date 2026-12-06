@@ -62,7 +62,11 @@ extension ChatViewModel {
         if pendingMergeRevisionConfirmation?.workItemID == task.id
             || queuedMergeRevisionConfirmations.contains(where: { $0.workItemID == task.id }) {
             recordMergeClick(for: task.id, outcome: "awaiting revision decision")
-            mergeErrorNoticesByTaskID[task.id] = "Merge needs confirmation because revisions are open. Answer the pending confirmation to continue."
+            // The open-revisions modal is already showing, will re-present
+            // after the false→true transition below, or is queued to present
+            // after the current other-task dialog. Do not also raise an
+            // inline banner that only restates that confirmation.
+            mergeErrorNoticesByTaskID.removeValue(forKey: task.id)
             if let pending = pendingMergeRevisionConfirmation, pending.workItemID == task.id {
                 // Force a new presentation transition without changing the consent
                 // payload or sending an RPC. Old window callbacks stay invalid.
@@ -102,7 +106,11 @@ extension ChatViewModel {
         mergingWhenReadyIDs.remove(workItemID)
         mergeRequestStartedAt.removeValue(forKey: workItemID)
         mergeRequestIDsByTaskID.removeValue(forKey: workItemID)
-        mergeErrorNoticesByTaskID[workItemID] = "Merge needs confirmation because revisions are open. Answer the pending confirmation to continue."
+        // The modal is the confirmation UI. A queued confirmation for a
+        // different card presents as soon as the current dialog is
+        // dismissed; a status banner on that card would only duplicate the
+        // upcoming modal (and would point at the wrong dialog while it waits).
+        mergeErrorNoticesByTaskID.removeValue(forKey: workItemID)
         let origin = mergeRevisionConfirmationOrigins[workItemID] ?? .board
         let confirmation = MergeRevisionConfirmation(
             workItemID: workItemID, revisions: revisions, origin: origin

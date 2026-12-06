@@ -65,7 +65,7 @@ final class MergeRequestRecoveryTests: XCTestCase {
         model.confirmMergeRevision(workItemID: task.id, confirmationID: pending.id)
         XCTAssertEqual(model.pendingMergeRevisionConfirmation, repeated)
         XCTAssertFalse(model.mergingWhenReadyIDs.contains(task.id))
-        XCTAssertTrue(try XCTUnwrap(row.value?.mergeErrorMessage).contains("pending confirmation"))
+        XCTAssertNil(row.value?.mergeErrorMessage, "the modal is the confirmation UI; no duplicate inline banner")
         model.confirmMergeRevision(workItemID: task.id, confirmationID: repeated.id)
         XCTAssertEqual(sends, 2)
     }
