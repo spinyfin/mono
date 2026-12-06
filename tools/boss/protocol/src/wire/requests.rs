@@ -1109,6 +1109,9 @@ pub enum FrontendRequest {
         /// and the engine falls back to its own envelope `request_id`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fetch_seq: Option<i64>,
+        /// Optional selective Done-section loading contract; when omitted, returns the full board tree.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        done_sections: Option<crate::DoneSectionSelection>,
     },
 
     /// Abort an in-progress device-flow authorization. The engine

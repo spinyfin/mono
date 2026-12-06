@@ -34,6 +34,7 @@ async fn load_with_topic_progress(state: &Arc<ServerState>, product_id: &str) ->
                 &state.work_revision,
                 &state.metrics,
                 &product_id,
+                None,
                 &mut trace,
             )
             .unwrap();
@@ -243,6 +244,7 @@ async fn get_work_tree_enqueues_all_progress_before_the_reply() {
                 product_id: product.id.clone(),
                 fetch_seq: None,
                 delta,
+                done_sections: None,
             },
         )
         .await;

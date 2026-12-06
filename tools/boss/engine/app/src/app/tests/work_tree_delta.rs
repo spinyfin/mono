@@ -41,6 +41,7 @@ async fn send_fetch(
             product_id: product.into(),
             fetch_seq: None,
             delta,
+            done_sections: None,
         },
     )
     .await;
@@ -539,4 +540,342 @@ async fn work_tree_delta_handler_moves_deletes_and_recovers_full_snapshots() {
             .base_sequence
             .is_none()
     );
+}
+
+async fn fetch_selective(
+    state: &Arc<ServerState>,
+    sink: &Arc<SessionSink>,
+    product: &str,
+    delta: bool,
+    done_sections: Option<boss_protocol::DoneSectionSelection>,
+) -> FrontendEvent {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(10_000);
+    let id = format!("sel-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let ctx = Dispatch::builder()
+        .server_state(state.clone())
+        .work_db(state.work_db.clone())
+        .sink(sink.clone())
+        .session_id("board-selective")
+        .request_id(id.clone())
+        .recv_instant(Instant::now())
+        .decode_ms(0.0)
+        .build();
+    work_items::handle_get_work_tree(
+        ctx,
+        FrontendRequest::GetWorkTree {
+            product_id: product.into(),
+            fetch_seq: None,
+            delta,
+            done_sections,
+        },
+    )
+    .await;
+    let reply = sink.next().await.unwrap();
+    assert_eq!(reply.request_id.as_deref(), Some(id.as_str()));
+    reply.payload
+}
+
+fn mark_done_at(db: &boss_work_db::WorkDb, task_id: &str, completed_at: &str) {
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'done', completed_at = ?2, updated_at = ?2 WHERE id = ?1",
+            rusqlite::params![task_id, completed_at],
+        )
+        .unwrap();
+}
+
+fn mark_merging(db: &boss_work_db::WorkDb, task_id: &str) {
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'in_review', merge_queue_state = 'queued' WHERE id = ?1",
+            rusqlite::params![task_id],
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn selective_done_sections_collapse_expand_deltas_deps_and_rollover() {
+    let (state, _dir) = test_server_state();
+    let db = &state.work_db;
+    let product = boss_engine_runtime::test_support::create_test_product_named(db, "selective-board");
+    let project = db
+        .create_project(
+            boss_protocol::CreateProjectInput::builder()
+                .product_id(product.id.clone())
+                .name("Alpha")
+                .goal("ship")
+                .no_design_task(true)
+                .build(),
+        )
+        .unwrap();
+
+    // Reference time: Wednesday 2026-04-08T12:00:00Z (UTC, Sunday week-start).
+    let now_utc = boss_engine_utils::iso8601::parse_stored_timestamp("2026-04-08T12:00:00Z").unwrap();
+
+    let open_task = db
+        .create_task(
+            boss_protocol::CreateTaskInput::builder()
+                .product_id(product.id.clone())
+                .project_id(project.id.clone())
+                .name("Open task")
+                .description("open")
+                .build(),
+        )
+        .unwrap();
+    let merging_task = db
+        .create_task(
+            boss_protocol::CreateTaskInput::builder()
+                .product_id(product.id.clone())
+                .project_id(project.id.clone())
+                .name("Merging task")
+                .description("merging")
+                .build(),
+        )
+        .unwrap();
+    mark_merging(db, &merging_task.id);
+    // Park the merging task to verify parked sidebar counts survive collapse.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET parked_at = '2026-04-08T10:00:00Z', parked_by = 'human' WHERE id = ?1",
+            rusqlite::params![&merging_task.id],
+        )
+        .unwrap();
+
+    let today_chore = boss_engine_runtime::test_support::create_test_chore(db, &product.id, "Today chore");
+    mark_done_at(db, &today_chore.id, "2026-04-08T09:00:00Z");
+
+    let yesterday_task = db
+        .create_task(
+            boss_protocol::CreateTaskInput::builder()
+                .product_id(product.id.clone())
+                .project_id(project.id.clone())
+                .name("Yesterday task")
+                .description("yesterday")
+                .build(),
+        )
+        .unwrap();
+    mark_done_at(db, &yesterday_task.id, "2026-04-07T23:30:00Z");
+
+    let last_week_chore = boss_engine_runtime::test_support::create_test_chore(db, &product.id, "Last week chore");
+    mark_done_at(db, &last_week_chore.id, "2026-04-01T12:00:00Z");
+
+    let earlier_prereq = boss_engine_runtime::test_support::create_test_chore(db, &product.id, "Earlier prereq");
+    mark_done_at(db, &earlier_prereq.id, "2026-02-01T12:00:00Z");
+
+    let earlier_isolated_a = boss_engine_runtime::test_support::create_test_chore(db, &product.id, "Earlier iso A");
+    let earlier_isolated_b = boss_engine_runtime::test_support::create_test_chore(db, &product.id, "Earlier iso B");
+    mark_done_at(db, &earlier_isolated_a.id, "2026-01-15T12:00:00Z");
+    mark_done_at(db, &earlier_isolated_b.id, "2026-01-10T12:00:00Z");
+
+    // Visible open_task depends on hidden earlier_prereq; isolated earlier pair has no path to visible cards.
+    db.add_dependency(boss_protocol::AddDependencyInput {
+        dependent: open_task.id.clone(),
+        prerequisite: earlier_prereq.id.clone(),
+        relation: Some("blocks".into()),
+    })
+    .unwrap();
+    db.add_dependency(boss_protocol::AddDependencyInput {
+        dependent: earlier_isolated_a.id.clone(),
+        prerequisite: earlier_isolated_b.id.clone(),
+        relation: Some("blocks".into()),
+    })
+    .unwrap();
+
+    // 1. Omitted done_sections preserves full tree and omits new wire fields.
+    let legacy_sink = make_session_sink();
+    let legacy_event = fetch_selective(&state, &legacy_sink, &product.id, false, None).await;
+    let legacy_json = serde_json::to_value(&legacy_event).unwrap();
+    assert!(legacy_json.get("done_sections").is_none());
+    assert!(legacy_json.get("dependency_refs").is_none());
+    let FrontendEvent::WorkTree { tasks, chores, .. } = legacy_event else {
+        panic!("expected WorkTree");
+    };
+    assert_eq!(tasks.len() + chores.len(), 8);
+
+    // 2. Selective load with ONLY "today" expanded (merging, yesterday, last-week, earlier collapsed).
+    let sel_today_only =
+        boss_protocol::DoneSectionSelection::for_local_day(now_utc, 0, 1, [boss_protocol::DONE_BUCKET_TODAY.into()]);
+    let sel_sink = make_session_sink();
+    let first = update(fetch_selective(&state, &sel_sink, &product.id, true, Some(sel_today_only.clone())).await);
+    assert!(first.base_sequence.is_none());
+    let loaded_task_ids: std::collections::BTreeSet<_> = first.changes["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(first.changes["chores"].as_array().unwrap().iter())
+        .map(|row| row["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        loaded_task_ids,
+        std::collections::BTreeSet::from([open_task.id.clone(), today_chore.id.clone()])
+    );
+
+    // Verify scoped counts across every collapsible Done bucket.
+    let sections: Vec<boss_protocol::DoneSectionSummary> =
+        serde_json::from_value(first.changes["done_sections"].clone()).unwrap();
+    let by_id: std::collections::HashMap<_, _> = sections.iter().map(|s| (s.id.as_str(), s)).collect();
+    assert!(!by_id["merging"].expanded);
+    assert_eq!(by_id["merging"].total_count, 1);
+    assert_eq!(by_id["merging"].project_counts.get(&project.id), Some(&1));
+    assert_eq!(by_id["merging"].parked_project_counts.get(&project.id), Some(&1));
+    assert!(by_id["today"].expanded);
+    assert_eq!(by_id["today"].total_count, 1);
+    assert_eq!(by_id["today"].chore_count, 1);
+    assert!(!by_id["yesterday"].expanded);
+    assert_eq!(by_id["yesterday"].total_count, 1);
+    assert_eq!(by_id["yesterday"].project_counts.get(&project.id), Some(&1));
+    assert_eq!(by_id["last-week"].total_count, 1);
+    assert_eq!(by_id["last-week"].chore_count, 1);
+    assert_eq!(by_id["earlier"].total_count, 3);
+    assert_eq!(by_id["earlier"].chore_count, 3);
+
+    // Verify compact dependency_refs includes hidden prerequisite of visible open_task,
+    // and excludes isolated collapsed-Done items.
+    let dep_refs: Vec<boss_protocol::WorkItemReference> =
+        serde_json::from_value(first.changes["dependency_refs"].clone()).unwrap();
+    assert_eq!(dep_refs.len(), 1);
+    assert_eq!(dep_refs[0].id, earlier_prereq.id);
+    assert_eq!(dep_refs[0].name, "Earlier prereq");
+    assert_eq!(dep_refs[0].status, boss_protocol::TaskStatus::Done);
+
+    // Existing ID & short-ID retrieval RPCs remain usable for hidden collapsed items.
+    for selector in [
+        earlier_prereq.id.clone(),
+        boss_protocol::short_id_wire_form(earlier_prereq.short_id.unwrap()),
+    ] {
+        let lookup_sink = make_session_sink();
+        let ctx = Dispatch::builder()
+            .server_state(state.clone())
+            .work_db(state.work_db.clone())
+            .sink(lookup_sink.clone())
+            .session_id("lookup")
+            .request_id("lookup-1")
+            .recv_instant(Instant::now())
+            .decode_ms(0.0)
+            .build();
+        work_items::handle_get_work_item(ctx, FrontendRequest::GetWorkItem { id: selector }).await;
+        let FrontendEvent::WorkItemResult {
+            item: boss_protocol::WorkItem::Chore(fetched),
+        } = lookup_sink.next().await.unwrap().payload
+        else {
+            panic!("expected WorkItemResult::Chore");
+        };
+        assert_eq!(fetched.id, earlier_prereq.id);
+    }
+
+    // 3. Hidden-row update & bucket move while collapsed produce NO task/chore/runtime upserts.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET name = 'Earlier iso A renamed' WHERE id = ?1",
+            rusqlite::params![&earlier_isolated_a.id],
+        )
+        .unwrap();
+    let hidden_edit = update(fetch_selective(&state, &sel_sink, &product.id, true, Some(sel_today_only.clone())).await);
+    assert_eq!(hidden_edit.base_sequence, Some(first.sequence));
+    assert_eq!(hidden_edit.changes, serde_json::json!({}));
+
+    // Move last_week_chore into earlier (both collapsed): ONLY done_sections counts change!
+    mark_done_at(db, &last_week_chore.id, "2026-01-20T12:00:00Z");
+    let bucket_move = update(fetch_selective(&state, &sel_sink, &product.id, true, Some(sel_today_only.clone())).await);
+    assert!(bucket_move.changes.get("tasks").is_none());
+    assert!(bucket_move.changes.get("chores").is_none());
+    assert!(bucket_move.changes.get("task_runtimes").is_none());
+    assert!(bucket_move.changes["done_sections"].get("order").is_none());
+    let moved_upserts: Vec<boss_protocol::DoneSectionSummary> =
+        serde_json::from_value(bucket_move.changes["done_sections"]["upserts"].clone()).unwrap();
+    let moved_map: std::collections::HashMap<_, _> = moved_upserts.iter().map(|s| (s.id.as_str(), s)).collect();
+    assert_eq!(moved_map["last-week"].total_count, 0);
+    assert_eq!(moved_map["earlier"].total_count, 4);
+
+    // 4. Expand "earlier" and "merging": all hidden rows become reachable and dep_refs clears.
+    let sel_expanded = boss_protocol::DoneSectionSelection::for_local_day(
+        now_utc,
+        0,
+        1,
+        [
+            boss_protocol::DONE_BUCKET_MERGING.into(),
+            boss_protocol::DONE_BUCKET_TODAY.into(),
+            boss_protocol::DONE_BUCKET_EARLIER.into(),
+        ],
+    );
+    let expanded = update(fetch_selective(&state, &sel_sink, &product.id, true, Some(sel_expanded)).await);
+    assert_eq!(expanded.changes["tasks"]["upserts"].as_array().unwrap().len(), 1);
+    assert_eq!(expanded.changes["tasks"]["upserts"][0]["id"], merging_task.id);
+    assert_eq!(expanded.changes["chores"]["upserts"].as_array().unwrap().len(), 4);
+    assert_eq!(
+        expanded.changes["dependency_refs"],
+        serde_json::json!({"upserts": [], "order": []})
+    );
+
+    // Collapse back to today-only: rows tombstone cleanly via `order` with empty `upserts`.
+    let collapsed = update(fetch_selective(&state, &sel_sink, &product.id, true, Some(sel_today_only)).await);
+    assert_eq!(collapsed.changes["tasks"]["upserts"], serde_json::json!([]));
+    assert_eq!(collapsed.changes["tasks"]["order"], serde_json::json!([open_task.id]));
+    assert_eq!(collapsed.changes["chores"]["upserts"], serde_json::json!([]));
+    assert_eq!(
+        collapsed.changes["chores"]["order"],
+        serde_json::json!([today_chore.id])
+    );
+
+    // 5. Timezone difference & day/week rollover:
+    // yesterday_task was completed at 2026-04-07T23:30:00Z.
+    // At 2026-04-08T01:30:00Z in UTC-5 (Tuesday 20:30 local), it is "today" (expanded)!
+    let tz_now = boss_engine_utils::iso8601::parse_stored_timestamp("2026-04-08T01:30:00Z").unwrap();
+    let sel_minus5 = boss_protocol::DoneSectionSelection::for_local_day(
+        tz_now,
+        -5 * 3600,
+        1,
+        [boss_protocol::DONE_BUCKET_TODAY.into()],
+    );
+    let FrontendEvent::WorkTree {
+        tasks: tz_tasks,
+        done_sections: tz_sections,
+        ..
+    } = fetch_selective(&state, &make_session_sink(), &product.id, false, Some(sel_minus5)).await
+    else {
+        panic!("expected WorkTree");
+    };
+    assert!(tz_tasks.iter().any(|t| t.id == yesterday_task.id));
+    assert_eq!(tz_sections.iter().find(|s| s.id == "today").unwrap().total_count, 2);
+
+    // Roll forward 14 days in UTC: every completed task moves into "earlier".
+    let sel_rolled = boss_protocol::DoneSectionSelection::for_local_day(
+        now_utc + 14 * 86_400,
+        0,
+        1,
+        [boss_protocol::DONE_BUCKET_TODAY.into()],
+    );
+    let FrontendEvent::WorkTree {
+        tasks: rolled_tasks,
+        chores: rolled_chores,
+        done_sections: rolled_sections,
+        ..
+    } = fetch_selective(&state, &make_session_sink(), &product.id, false, Some(sel_rolled)).await
+    else {
+        panic!("expected WorkTree");
+    };
+    assert_eq!(rolled_tasks.len(), 1); // only open_task
+    assert!(rolled_chores.is_empty());
+    assert_eq!(rolled_sections.iter().find(|s| s.id == "today").unwrap().total_count, 0);
+    assert_eq!(
+        rolled_sections.iter().find(|s| s.id == "earlier").unwrap().total_count,
+        6
+    );
+
+    // 6. Cache separation: legacy full-tree fetch on the same ServerState still returns all 8 rows.
+    let FrontendEvent::WorkTree {
+        tasks: full_tasks,
+        chores: full_chores,
+        done_sections: full_sections,
+        ..
+    } = fetch_selective(&state, &make_session_sink(), &product.id, false, None).await
+    else {
+        panic!("expected WorkTree");
+    };
+    assert_eq!(full_tasks.len() + full_chores.len(), 8);
+    assert!(full_sections.is_empty());
 }

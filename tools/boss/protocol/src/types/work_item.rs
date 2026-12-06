@@ -415,4 +415,17 @@ pub struct WorkTree {
     #[serde(default)]
     #[builder(default)]
     pub planner_runs: Vec<PlannerRunSummary>,
+    /// Per-bucket Done-section counts and scope metadata when selective
+    /// Done-section loading was requested on `GetWorkTree`. Empty (and
+    /// omitted from the wire) for legacy full-tree fetches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub done_sections: Vec<crate::DoneSectionSummary>,
+    /// Compact metadata for tasks/chores omitted from `tasks`/`chores`
+    /// (in collapsed Done buckets) that are referenced by a visible item's
+    /// dependency edge. Empty (and omitted from the wire) for full-tree
+    /// fetches or when no visible dependency references a collapsed item.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub dependency_refs: Vec<crate::WorkItemReference>,
 }

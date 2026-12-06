@@ -200,6 +200,7 @@ async fn eight_and_thirty_two_readers_preserve_worker_write_and_agents_latency()
                         product_id,
                         fetch_seq: None,
                         delta: true,
+                        done_sections: None,
                     },
                     None,
                 )

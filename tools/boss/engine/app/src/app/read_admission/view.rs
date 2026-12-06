@@ -20,11 +20,19 @@ pub(in crate::app) fn key(request: &FrontendRequest) -> String {
                 refresh: false,
             })
         }
-        // Sequence ids and snapshot/delta encoding do not change the product view.
-        FrontendRequest::GetWorkTree { product_id, .. } => serde_json::to_string(&FrontendRequest::GetWorkTree {
+        // Sequence ids and snapshot/delta encoding do not change the product view,
+        // but Done-section selection and boundaries do.
+        FrontendRequest::GetWorkTree {
+            product_id,
+            done_sections,
+            ..
+        } => serde_json::to_string(&FrontendRequest::GetWorkTree {
             product_id: product_id.clone(),
             fetch_seq: None,
             delta: false,
+            done_sections: done_sections
+                .as_ref()
+                .map(boss_protocol::DoneSectionSelection::canonicalized),
         }),
         _ => serde_json::to_string(request),
     }

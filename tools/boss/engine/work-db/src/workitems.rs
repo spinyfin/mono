@@ -1330,6 +1330,20 @@ impl WorkDb {
         now: i64,
         validity: Option<&mut HashMap<String, (bool, Option<i64>)>>,
     ) -> Result<WorkTree> {
+        Self::assemble_work_tree_with_selection(conn, product_id, trace, caches, now, validity, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn assemble_work_tree_with_selection(
+        conn: &Connection,
+        product_id: &str,
+        trace: &mut PopulationTrace,
+        caches: Option<&BoardCaches>,
+        now: i64,
+        validity: Option<&mut HashMap<String, (bool, Option<i64>)>>,
+        done_sections_selection: Option<&boss_protocol::DoneSectionSelection>,
+        selective_index_out: Option<&mut Option<super::done_sections::SelectiveIndex>>,
+    ) -> Result<WorkTree> {
         let runtime_cache = caches.map(|caches| &caches.runtimes);
         let review_cache = caches.map(|caches| &caches.reviews);
         trace.enter_stage(segment::DB_PRODUCT);
@@ -1352,24 +1366,44 @@ impl WorkDb {
         };
         trace.record_query(segment::DB_PROJECTS, elapsed_ms(t), projects.len());
 
-        trace.enter_stage(segment::DB_TASKS);
-        let t = Instant::now();
-        // The tasks lane holds every project-member kind plus chores and
-        // follow-ups carrying a project_id; the chores lane holds only
-        // project-less rows. Board order puts the design task (ordinal 0)
-        // first in the project's task chain.
-        let tasks = super::board_patch::read_lane(conn, product_id, super::board_patch::Lane::Tasks)?;
-        trace.record_query(segment::DB_TASKS, elapsed_ms(t), tasks.len());
+        let (tasks, mut chores, done_sections, selective_index) = if let Some(selection) = done_sections_selection {
+            let parked_projects: std::collections::HashSet<&str> = projects
+                .iter()
+                .filter(|p| p.parked_at.is_some())
+                .map(|p| p.id.as_str())
+                .collect();
+            trace.enter_stage("db.done_sections.classify");
+            let t_classify = Instant::now();
+            let index = super::done_sections::classify_board(conn, product_id, &parked_projects, selection)?;
+            trace.record_query("db.done_sections.classify", elapsed_ms(t_classify), index.row_count());
 
-        trace.enter_stage(segment::DB_CHORES);
-        let t = Instant::now();
-        // `project_id IS NULL` keeps project members out of the backlog.
-        // `status != 'archived'` keeps archived leaf items off the
-        // kanban board (same treatment as archived projects), while
-        // leaving them queryable/listable via `boss task|chore list
-        // --include-archived` (they are NOT tombstoned, unlike delete).
-        let mut chores = super::board_patch::read_lane(conn, product_id, super::board_patch::Lane::Chores)?;
-        trace.record_query(segment::DB_CHORES, elapsed_ms(t), chores.len());
+            trace.enter_stage(segment::DB_TASKS);
+            let t_read = Instant::now();
+            let (tasks, chores) = super::board_patch::read_lanes_for_ids(conn, product_id, &index.visible_ids)?;
+            trace.record_query(segment::DB_TASKS, elapsed_ms(t_read), tasks.len() + chores.len());
+            let summaries = index.done_sections.clone();
+            (tasks, chores, summaries, Some(index))
+        } else {
+            trace.enter_stage(segment::DB_TASKS);
+            let t = Instant::now();
+            // The tasks lane holds every project-member kind plus chores and
+            // follow-ups carrying a project_id; the chores lane holds only
+            // project-less rows. Board order puts the design task (ordinal 0)
+            // first in the project's task chain.
+            let tasks = super::board_patch::read_lane(conn, product_id, super::board_patch::Lane::Tasks)?;
+            trace.record_query(segment::DB_TASKS, elapsed_ms(t), tasks.len());
+
+            trace.enter_stage(segment::DB_CHORES);
+            let t = Instant::now();
+            // `project_id IS NULL` keeps project members out of the backlog.
+            // `status != 'archived'` keeps archived leaf items off the
+            // kanban board (same treatment as archived projects), while
+            // leaving them queryable/listable via `boss task|chore list
+            // --include-archived` (they are NOT tombstoned, unlike delete).
+            let chores = super::board_patch::read_lane(conn, product_id, super::board_patch::Lane::Chores)?;
+            trace.record_query(segment::DB_CHORES, elapsed_ms(t), chores.len());
+            (tasks, chores, Vec::new(), None)
+        };
 
         // Carry the total item count on every aggregate segment so cost
         // correlates with cardinality (parity with the app-side `items`).
@@ -1397,6 +1431,19 @@ impl WorkDb {
         trace.enter_stage(segment::DB_DEPENDENCIES);
         let t = Instant::now();
         let dependencies = collect_product_dependencies(conn, product_id)?;
+        let dependency_refs = if let Some(index) = &selective_index {
+            let project_ids: std::collections::HashSet<&str> = projects.iter().map(|p| p.id.as_str()).collect();
+            super::done_sections::collect_hidden_dependency_refs(
+                conn,
+                product_id,
+                &index.visible_ids,
+                &index.rows,
+                &project_ids,
+                &dependencies,
+            )?
+        } else {
+            Vec::new()
+        };
         trace.record_query(segment::DB_DEPENDENCIES, elapsed_ms(t), dependencies.len());
 
         // Derived per-card fields (revision projections, review/CI flags,
@@ -1404,12 +1451,20 @@ impl WorkDb {
         // card is the card this tree would have produced.
         let runtime_index: HashMap<&str, &TaskRuntime> =
             task_runtimes.iter().map(|r| (r.work_item_id.as_str(), r)).collect();
+        let card_scope = if selective_index.is_some() {
+            board_patch::CardScope::Subset
+        } else {
+            board_patch::CardScope::WholeProduct
+        };
+        if let Some(out) = selective_index_out {
+            *out = selective_index;
+        }
         let mut tasks = super::board_patch::attach_board_derivations(
             conn,
             tasks,
             &mut chores,
             product_id,
-            board_patch::CardScope::WholeProduct,
+            card_scope,
             "get_work_tree",
             trace,
             review_cache,
@@ -1449,6 +1504,8 @@ impl WorkDb {
             attention_groups,
             attention_members,
             planner_runs,
+            done_sections,
+            dependency_refs,
         })
     }
 

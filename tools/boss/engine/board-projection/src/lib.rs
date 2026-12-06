@@ -55,6 +55,14 @@ impl Projection {
         self.tree.dependencies = dependencies;
     }
 
+    pub fn set_done_sections(&mut self, done_sections: Vec<boss_protocol::DoneSectionSummary>) {
+        self.tree.done_sections = done_sections;
+    }
+
+    pub fn set_dependency_refs(&mut self, dependency_refs: Vec<boss_protocol::WorkItemReference>) {
+        self.tree.dependency_refs = dependency_refs;
+    }
+
     /// Expand the OLD graph before reading the new one. Both ends of a link
     /// matter: ancestors read descendant status, descendants read root PRs.
     pub fn affected(&self, seeds: impl IntoIterator<Item = String>) -> Result<BTreeSet<String>, Recovery> {

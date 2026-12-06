@@ -1778,10 +1778,23 @@ pub(super) async fn handle_get_work_tree(ctx: Dispatch, req: FrontendRequest) {
         product_id,
         fetch_seq,
         delta,
+        done_sections,
     } = req
     else {
         unreachable!()
     };
+
+    let done_sections = match done_sections {
+        Some(selection) => {
+            if let Err(err) = selection.validate() {
+                send_work_error(&sink, &request_id, err);
+                return;
+            }
+            Some(selection.canonicalized())
+        }
+        None => None,
+    };
+    let board_view_key = serde_json::to_string(&(&product_id, &done_sections)).expect("serializable board view key");
 
     // Open a population-timing trace for this fetch. The window started at
     // line receipt (`recv_instant`); the decode segment was already timed in
@@ -1802,13 +1815,14 @@ pub(super) async fn handle_get_work_tree(ctx: Dispatch, req: FrontendRequest) {
     sink.board_reads
         .lock()
         .expect("board reads poisoned")
-        .begin(&request_id, product_id.clone());
+        .begin(&request_id, board_view_key);
     let started = Instant::now();
     let loaded = server_state.work_tree_loads.load(
         &work_db,
         &server_state.work_revision,
         &server_state.metrics,
         &product_id,
+        done_sections.as_ref(),
         &mut trace,
     );
     trace.record_plain(
@@ -1869,6 +1883,8 @@ pub(super) async fn handle_get_work_tree(ctx: Dispatch, req: FrontendRequest) {
                     attention_groups: tree.attention_groups,
                     attention_members: tree.attention_members,
                     planner_runs: tree.planner_runs,
+                    done_sections: tree.done_sections,
+                    dependency_refs: tree.dependency_refs,
                 },
             );
         }

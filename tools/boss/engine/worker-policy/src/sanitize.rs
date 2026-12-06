@@ -178,6 +178,8 @@ impl FrontendEventWorkerVisitor for WorkerSanitizer {
             attention_groups,
             attention_members,
             planner_runs,
+            done_sections,
+            dependency_refs,
         ): (
             Product,
             Vec<Project>,
@@ -190,6 +192,8 @@ impl FrontendEventWorkerVisitor for WorkerSanitizer {
             Vec<AttentionGroup>,
             Vec<Attention>,
             Vec<PlannerRunSummary>,
+            Vec<boss_protocol::DoneSectionSummary>,
+            Vec<boss_protocol::WorkItemReference>,
         ),
     ) -> (
         Product,
@@ -203,6 +207,8 @@ impl FrontendEventWorkerVisitor for WorkerSanitizer {
         Vec<AttentionGroup>,
         Vec<Attention>,
         Vec<PlannerRunSummary>,
+        Vec<boss_protocol::DoneSectionSummary>,
+        Vec<boss_protocol::WorkItemReference>,
     ) {
         // GetWorkTree is a taxonomy read, but idea bodies are coordinator-only.
         (
@@ -217,6 +223,8 @@ impl FrontendEventWorkerVisitor for WorkerSanitizer {
             attention_groups,
             attention_members,
             planner_runs,
+            done_sections,
+            dependency_refs,
         )
     }
 }

@@ -52,27 +52,37 @@ impl WorkTreeCache {
     }
 }
 
+fn collection_key(field: &str) -> Option<&'static str> {
+    match field {
+        "tasks" | "chores" | "projects" | "ideas" | "attention_items" | "attention_groups" | "attention_members"
+        | "done_sections" | "dependency_refs" => Some("id"),
+        "planner_runs" => Some("project_id"),
+        "task_runtimes" => Some("work_item_id"),
+        _ => None,
+    }
+}
+
 /// Keyed collections carry only changed records, plus the authoritative ID order
 /// when membership/order changes. Omitted IDs are tombstones. Small unkeyed
 /// values (product and dependency edges) are replaced only when changed.
 fn diff(old: &Value, next: &Value) -> Value {
     let mut changes = Map::new();
-    for (field, value) in next.as_object().expect("tree object") {
-        if old.get(field) == Some(value) {
+    let old_obj = old.as_object().expect("tree object");
+    let next_obj = next.as_object().expect("tree object");
+    for (field, value) in next_obj {
+        if old_obj.get(field) == Some(value) {
             continue;
         }
-        let key = match field.as_str() {
-            "tasks" | "chores" | "projects" | "ideas" | "attention_items" | "attention_groups"
-            | "attention_members" => "id",
-            "planner_runs" => "project_id",
-            "task_runtimes" => "work_item_id",
-            _ => {
-                changes.insert(field.clone(), json!({"replace": value}));
-                continue;
-            }
+        let Some(key) = collection_key(field) else {
+            changes.insert(field.clone(), json!({"replace": value}));
+            continue;
         };
         let rows = value.as_array().expect("collection");
-        let before = old[field].as_array().expect("collection");
+        let before = old_obj
+            .get(field)
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let by_id: HashMap<_, _> = before.iter().map(|row| (row[key].as_str().expect("id"), row)).collect();
         let upserts: Vec<_> = rows
             .iter()
@@ -85,6 +95,15 @@ fn diff(old: &Value, next: &Value) -> Value {
             patch["order"] = json!(order);
         }
         changes.insert(field.clone(), patch);
+    }
+    // Optional keyed collections serialized with `skip_serializing_if = "Vec::is_empty"`
+    // disappear from `next_obj` when they become empty; emit an empty order so
+    // the client tombstones any previously held rows. Restricted to the new
+    // selective-Done fields so existing top-level fields never gain null replaces.
+    for field in ["done_sections", "dependency_refs"] {
+        if old_obj.contains_key(field) && !next_obj.contains_key(field) {
+            changes.insert(field.to_owned(), json!({"upserts": [], "order": []}));
+        }
     }
     Value::Object(changes)
 }
@@ -114,5 +133,65 @@ mod tests {
         assert!(cache.update_value(next.clone()).base_sequence.is_none());
         cache.clear();
         assert!(cache.update_value(next).base_sequence.is_none());
+    }
+
+    #[test]
+    fn done_sections_and_dependency_refs_diff_by_id_and_tombstone_when_omitted() {
+        let mut cache = WorkTreeCache::default();
+        let first = json!({
+            "product": {"id": "p1"},
+            "tasks": [{"id": "t1"}],
+            "done_sections": [
+                {"id": "today", "expanded": true, "total_count": 1},
+                {"id": "earlier", "expanded": false, "total_count": 10}
+            ],
+            "dependency_refs": [
+                {"id": "t_old", "name": "Old", "status": "done", "kind": "chore"}
+            ]
+        });
+        assert!(cache.update_value(first).base_sequence.is_none());
+
+        // Collapsed count update: no tasks delta, only the changed bucket summary,
+        // and omitted dependency_refs emits an empty order tombstone.
+        let second = json!({
+            "product": {"id": "p1"},
+            "tasks": [{"id": "t1"}],
+            "done_sections": [
+                {"id": "today", "expanded": true, "total_count": 1},
+                {"id": "earlier", "expanded": false, "total_count": 11}
+            ]
+        });
+        let patch = cache.update_value(second);
+        assert_eq!(patch.base_sequence, Some(1));
+        assert!(patch.changes.get("tasks").is_none());
+        assert_eq!(
+            patch.changes["done_sections"]["upserts"],
+            json!([{"id": "earlier", "expanded": false, "total_count": 11}])
+        );
+        assert!(patch.changes["done_sections"].get("order").is_none());
+        assert_eq!(patch.changes["dependency_refs"], json!({"upserts": [], "order": []}));
+    }
+
+    #[test]
+    fn disappearing_non_done_optional_field_does_not_emit_null_replace() {
+        let mut cache = WorkTreeCache::default();
+        let first = json!({
+            "product": {"id": "p1"},
+            "tasks": [{"id": "t1"}],
+            "legacy_optional": "present"
+        });
+        assert!(cache.update_value(first).base_sequence.is_none());
+
+        let second = json!({
+            "product": {"id": "p1"},
+            "tasks": [{"id": "t1"}]
+        });
+        let patch = cache.update_value(second);
+        assert_eq!(patch.base_sequence, Some(1));
+        assert!(
+            patch.changes.get("legacy_optional").is_none(),
+            "existing optional fields must not receive null replace: {:?}",
+            patch.changes
+        );
     }
 }
