@@ -601,7 +601,7 @@ fn coverage_emits_notes_for_every_boundary_and_pricing_gap() {
     let mut pre = run("r_pre", "e_pre", "t_pre", COMPLETED_AT_START - DAY);
     pre.driver = RecordedDriver::Unknown;
 
-    // Post-capture Grok run (recorded driver, subscription-unpriced, no active_ms).
+    // Post-capture Grok run (recorded driver, incomplete cache usage, no active_ms).
     let mut grok = with_tokens(
         run("r_grok", "e_grok", "t_grok", DAY0 + 100),
         Some(500),
@@ -689,7 +689,7 @@ fn coverage_emits_notes_for_every_boundary_and_pricing_gap() {
         dim_notes.iter().any(|n| n.epoch_s == Some(DAY0 + 100)),
         "grouped dimension boundary must be stamped: {dim_notes:?}"
     );
-    assert_eq!(report.pricing_gaps, vec!["<synthetic>"]);
+    assert_eq!(report.pricing_gaps, vec!["<synthetic>", "grok-4.5-build"]);
 }
 
 #[test]

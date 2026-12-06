@@ -376,9 +376,9 @@ fn dimension_values(
 }
 
 /// Distinct models a requested USD estimate left out, among measured runs.
-/// Subscription-billed (`subscription_unpriced`) and credit-billed
-/// (`credit_billed_unpriced`) drivers are excluded by driver rather than a
-/// pricing gap, so they are omitted.
+/// Credit-billed (`credit_billed_unpriced`) drivers are excluded by driver
+/// rather than a pricing gap, so they are omitted. Unmeasured runs have no
+/// tokens to price and are not pricing gaps.
 pub(crate) fn pricing_gaps(runs: &[&RunFacts<'_>]) -> BTreeSet<String> {
     runs.iter()
         .filter(|facts| {
@@ -386,6 +386,7 @@ pub(crate) fn pricing_gaps(runs: &[&RunFacts<'_>]) -> BTreeSet<String> {
                 && matches!(
                     facts.usd,
                     UsdOutcome::Unpriceable(c) if !crate::classify::is_driver_unpriced_cause(c)
+                        && c != crate::classify::cause::UNMEASURED
                 )
         })
         .map(|facts| model_label(facts.rec))

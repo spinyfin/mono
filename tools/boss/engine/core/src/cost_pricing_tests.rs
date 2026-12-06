@@ -1,0 +1,154 @@
+use super::*;
+use boss_usage_report::{RunTokens, UsdOutcome, price_run_tokens};
+
+fn tokens(prompt: Option<i64>) -> PricedTokens {
+    PricedTokens::builder()
+        .input(1_000_000)
+        .output(1_000_000)
+        .cache_creation(0)
+        .cache_read(1_000_000)
+        .maybe_prompt_tokens(prompt)
+        .build()
+}
+
+#[test]
+fn every_model_has_verified_base_and_cache_rates() {
+    let cases = [
+        ("claude-fable-5-1", 10., 50., Some(12.5), Some(20.), 0.25),
+        ("claude-fable-5-2", 8., 40., Some(10.), Some(16.), 0.20),
+        ("claude-opus-5-5", 4., 20., Some(5.), Some(8.), 0.20),
+        ("claude-sonnet-5-5", 2., 10., Some(2.5), Some(4.), 0.10),
+        ("claude-haiku-5-5", 0.1, 0.5, Some(0.125), Some(0.2), 0.01),
+        ("gpt-6-astra", 10., 50., Some(12.5), Some(25.), 1.),
+        ("gpt-6.1-sol", 2., 10., Some(2.5), Some(5.), 0.1),
+        ("gemini-4-hydrogen", 1.5, 7.5, None, None, 0.075),
+        ("gemini-4-neon", 3., 15., None, None, 0.15),
+        ("gemini-4-carbon", 4., 20., None, None, 0.2),
+        ("grok-4.6", 2., 6., None, None, 0.5),
+        ("grok-4.6-build", 2., 6., None, None, 0.5),
+    ];
+    assert_eq!(cases.len(), MODEL_PRICING.len());
+    for (model, input, output, cache_write, cache_write_long, read) in cases {
+        assert_eq!(
+            price_for_model(model),
+            Some(ModelPriceUsdPerMillion {
+                input,
+                output,
+                cache_write,
+                cache_write_long,
+                cache_read: Some(read)
+            }),
+            "{model}"
+        );
+        let est = RateTableUsdEstimator.estimate_usd(model, tokens(None)).unwrap();
+        assert!((est - input - output - read).abs() < 1e-9, "{model}: {est}");
+    }
+}
+
+#[test]
+fn matching_is_version_specific_and_independent_of_table_order() {
+    assert_eq!(price_for_model("CLAUDE-FABLE-5-1").unwrap().input, 10.);
+    assert_eq!(price_for_model("claude-fable-5-2-20261101").unwrap().input, 8.);
+    assert!(model_pricing("grok-4.6-build").unwrap().proxy);
+    for suffix in ["low", "medium", "high", "xhigh"] {
+        assert_eq!(
+            price_for_model(&format!("gemini-4-neon-{suffix}")),
+            price_for_model("gemini-4-neon")
+        );
+    }
+    for model in [
+        "fable",
+        "claude-fable-5-3",
+        "claude-opus-6",
+        "claude-haiku-4-5",
+        "claude-fable-5-20",
+        "gpt-6-astra-law",
+        "prefix-gpt-6-astra",
+        "grok-4.6-build-2",
+        "<synthetic>",
+        "",
+    ] {
+        assert!(price_for_model(model).is_none(), "{model}");
+    }
+}
+
+#[test]
+fn context_tier_boundaries_and_missing_prompt_are_explicit() {
+    for (model, boundary, base, long) in [
+        ("gpt-6-astra", 272_001, 61., 97.),
+        ("gpt-6.1-sol", 272_001, 12.1, 19.2),
+        ("claude-haiku-5-5", 100_001, 0.61, 3.05),
+        ("grok-4.6", 200_000, 8.5, 17.),
+        ("grok-4.6-build", 200_000, 8.5, 17.),
+    ] {
+        for (prompt, expected) in [
+            (None, base),
+            (Some(boundary - 1), base),
+            (Some(boundary), long),
+            (Some(boundary + 1), long),
+        ] {
+            let est = RateTableUsdEstimator
+                .estimate_usd_detailed(model, tokens(prompt))
+                .unwrap();
+            assert!((est.usd - expected).abs() < 1e-9, "{model} {prompt:?}: {}", est.usd);
+            assert_eq!(est.notes.context.unwrap().contains("not recorded"), prompt.is_none());
+        }
+    }
+}
+
+#[test]
+fn cache_lifetimes_are_not_conflated_across_providers() {
+    let mut t = tokens(Some(0));
+    t.cache_creation = 1_000_000;
+    t.cache_creation_5m = Some(400_000);
+    t.cache_creation_1h = Some(600_000);
+    let haiku = RateTableUsdEstimator
+        .estimate_usd_detailed("claude-haiku-5-5", t)
+        .unwrap();
+    assert!((haiku.usd - 0.78).abs() < 1e-9);
+    assert!(!haiku.unsplit_cache_write);
+    let codex = RateTableUsdEstimator.estimate_usd_detailed("gpt-6.1-sol", t).unwrap();
+    assert!((codex.usd - 14.6).abs() < 1e-9);
+    assert!(codex.unsplit_cache_write);
+    assert!(RateTableUsdEstimator.estimate_usd("gemini-4-neon", t).is_none());
+    t.cache_creation_5m = None;
+    let haiku = RateTableUsdEstimator
+        .estimate_usd_detailed("claude-haiku-5-5", t)
+        .unwrap();
+    assert!((haiku.usd - 0.735).abs() < 1e-9);
+    assert!(haiku.unsplit_cache_write);
+}
+
+#[test]
+fn subscription_estimates_and_build_proxy_are_labelled() {
+    for (driver, model, proxy) in [
+        ("grok", "grok-4.6-build", true),
+        ("agy", "gemini-4-neon-high", false),
+        ("agy-3p", "claude-sonnet-5-5", false),
+    ] {
+        let outcome = price_run_tokens(
+            Some(driver),
+            RunTokens {
+                input: Some(1_000_000),
+                output: Some(0),
+                cache_creation: Some(0),
+                cache_read: Some(0),
+            },
+            Some(model),
+            None,
+            None,
+            None,
+            Some(&RateTableUsdEstimator),
+        );
+        let UsdOutcome::Estimate { notes, .. } = outcome else {
+            panic!("{model}: {outcome:?}")
+        };
+        assert!(notes.subscription);
+        assert_eq!(notes.proxy.is_some(), proxy);
+        assert!(
+            notes
+                .iter()
+                .any(|(_, detail)| detail == "API-equivalent estimate (subscription driver)")
+        );
+    }
+}

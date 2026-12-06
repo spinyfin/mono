@@ -1034,7 +1034,7 @@ fn build_coverage(
             code: note::PRICING_GAPS.to_owned(),
             epoch_s: None,
             detail: format!(
-                "the USD estimate leaves out runs it cannot price (unverified rates, subscription billing, gross input or unknown tokens); models: {}",
+                "the USD estimate leaves out runs it cannot price (unverified rates, gross input or unknown tokens); models: {}",
                 gaps.iter().cloned().collect::<Vec<_>>().join(", ")
             ),
         });

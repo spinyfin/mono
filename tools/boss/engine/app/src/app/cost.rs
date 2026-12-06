@@ -672,7 +672,7 @@ mod tests {
              INSERT INTO work_runs (id, execution_id, agent_id, status, created_at, model, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens)
                VALUES ('r2', 'e2', 'w', 'completed', '3000', 'claude-fable-5-2', 0, 0, 1000000, 0);
              INSERT INTO work_runs (id, execution_id, agent_id, status, created_at, model, input_tokens, output_tokens, cache_creation_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, cache_read_tokens)
-               VALUES ('r3', 'e3', 'w', 'completed', '4000', 'claude-haiku-4-5-20251001', 0, 0, 1000000, 400000, 600000, 0);",
+               VALUES ('r3', 'e3', 'w', 'completed', '4000', 'claude-haiku-5-5', 0, 0, 1000000, 400000, 600000, 0);",
         )
         .unwrap();
         drop(conn);
@@ -707,14 +707,20 @@ mod tests {
                 .iter()
                 .any(|c| c.code == boss_usage_report::caveat::UNSPLIT_CACHE_WRITE)
         );
-        // r3: Haiku with split 1h writes falls back to single $1.00 rate and carries unsplit_cache_write caveat.
-        assert!((r3.estimated_usd.unwrap() - 1.00).abs() < 1e-9);
+        // r3: Haiku 5.5 uses both published lifetimes: 0.4 * $0.125 + 0.6 * $0.20.
+        assert!((r3.estimated_usd.unwrap() - 0.17).abs() < 1e-9);
         assert!(
-            r3.caveats
+            !r3.caveats
                 .iter()
                 .any(|c| c.code == boss_usage_report::caveat::UNSPLIT_CACHE_WRITE)
         );
-        assert_eq!(report.overall.unsplit_cache_write_runs, 2);
+        assert!(
+            r3.caveats
+                .iter()
+                .any(|c| c.detail.as_deref() == Some("base tier assumed: per-request prompt size not recorded"))
+        );
+        assert_eq!(report.overall.unsplit_cache_write_runs, 1);
+        assert_eq!(report.overall.unpriced_tokens, Some(0));
     }
 
     async fn ask_series(

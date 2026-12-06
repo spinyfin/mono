@@ -2593,8 +2593,8 @@ mod tests {
         assert!(report.spans_capture_boundary);
         assert!(report.overall.runs_unmeasured == 4 && report.overall.runs_zero == 1);
 
-        // Grok and Antigravity: measured but partial, and never priced even
-        // though the Antigravity model name is one an API table could match.
+        // Grok and Antigravity: incomplete cache usage blocks pricing even
+        // when the model is in the API table; missing usage is never zero.
         let all_runs: Vec<_> = report
             .tasks
             .iter()
@@ -2609,7 +2609,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("a partial {driver} run"));
             assert_eq!(run.tokens.as_ref().unwrap().cache_creation, None);
             assert_eq!(run.agent_active_ms, None);
-            assert_eq!(run.unpriceable_cause.as_deref(), Some(cause::SUBSCRIPTION_UNPRICED));
+            assert_eq!(run.unpriceable_cause.as_deref(), Some(cause::TOKENS_INCOMPLETE));
         }
 
         // The context shape: Claude and Codex record all four figures, Grok

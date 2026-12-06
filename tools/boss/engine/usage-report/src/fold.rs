@@ -18,7 +18,11 @@ use boss_protocol::{
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum UsdOutcome {
     NotRequested,
-    Estimate { usd: f64, unsplit_cache_write: bool },
+    Estimate {
+        usd: f64,
+        unsplit_cache_write: bool,
+        notes: crate::PricingNotes,
+    },
     Unpriceable(&'static str),
 }
 
@@ -167,12 +171,17 @@ pub struct RunFold {
     priced_usd: f64,
     usd_partial: bool,
     unsplit_cache_write_runs: u32,
+    unpriced_tokens: Option<i64>,
+    pricing_notes: BTreeSet<String>,
     contains_gross: bool,
 }
 
 impl RunFold {
     pub fn add(&mut self, run: &RunSample<'_>) {
         self.total += 1;
+        if run.usd != UsdOutcome::NotRequested {
+            self.unpriced_tokens.get_or_insert(0);
+        }
         if let Some(duration) = run.agent_active_ms {
             self.agent_active_ms = self.agent_active_ms.saturating_add(duration);
             self.runs_with_active_time += 1;
@@ -223,15 +232,21 @@ impl RunFold {
             UsdOutcome::Estimate {
                 usd,
                 unsplit_cache_write,
+                notes,
             } => {
                 self.priced_runs += 1;
                 self.priced_usd += usd;
+                self.pricing_notes
+                    .extend(notes.iter().map(|(_, detail)| detail.to_owned()));
                 if unsplit_cache_write {
                     self.unsplit_cache_write_runs += 1;
                 }
             }
             UsdOutcome::Unpriceable(cause) if crate::classify::is_driver_unpriced_cause(cause) => {}
-            UsdOutcome::Unpriceable(_) => self.usd_partial = true,
+            UsdOutcome::Unpriceable(_) => {
+                self.usd_partial = true;
+                *self.unpriced_tokens.get_or_insert(0) += tokens.known_total();
+            }
         }
     }
 
@@ -269,6 +284,8 @@ impl RunFold {
             .total_tokens(self.input + self.output + self.cache_creation + self.cache_read)
             .maybe_estimated_usd((self.priced_runs > 0).then_some(self.priced_usd))
             .unsplit_cache_write_runs(self.unsplit_cache_write_runs)
+            .maybe_unpriced_tokens(self.unpriced_tokens)
+            .pricing_notes(self.pricing_notes.iter().cloned().collect())
             .contains_gross(self.contains_gross)
             .build()
     }
@@ -574,6 +591,7 @@ mod tests {
             UsdOutcome::Estimate {
                 usd: 1.5,
                 unsplit_cache_write: false,
+                notes: crate::PricingNotes::default(),
             },
         ));
         fold.add(&sample(all(1), UsdOutcome::Unpriceable("x")));
@@ -584,21 +602,26 @@ mod tests {
     }
 
     #[test]
-    fn subscription_unpriced_does_not_mark_usd_partial() {
+    fn unpriced_subscription_tokens_mark_usd_partial() {
         let mut fold = RunFold::default();
         fold.add(&sample(
             all(1),
             UsdOutcome::Estimate {
                 usd: 1.5,
                 unsplit_cache_write: true,
+                notes: crate::PricingNotes {
+                    subscription: true,
+                    ..Default::default()
+                },
             },
         ));
         fold.add(&sample(
             all(1),
-            UsdOutcome::Unpriceable(crate::classify::cause::SUBSCRIPTION_UNPRICED),
+            UsdOutcome::Unpriceable(crate::classify::cause::UNKNOWN_MODEL),
         ));
         let m = fold.finish();
-        assert!(!m.estimated_usd_partial);
+        assert!(m.estimated_usd_partial);
+        assert_eq!(m.unpriced_tokens, Some(4));
         assert_eq!(m.estimated_usd, Some(1.5));
         assert_eq!(m.unsplit_cache_write_runs, 1);
     }

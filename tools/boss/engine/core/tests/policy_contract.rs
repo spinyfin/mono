@@ -8,11 +8,14 @@ mod cost_pricing {
         };
 
         #[test]
-        fn matches_family_substring_case_insensitively() {
-            assert_eq!(price_for_model("claude-sonnet-5-20260101"), price_for_model("SONNET"));
-            assert!(price_for_model("claude-opus-5").is_some());
-            assert!(price_for_model("claude-fable-5").is_some());
-            assert!(price_for_model("claude-haiku-4-5-20251001").is_some());
+        fn matches_version_case_insensitively() {
+            assert_eq!(
+                price_for_model("claude-sonnet-5-5-20260101"),
+                price_for_model("CLAUDE-SONNET-5-5")
+            );
+            assert!(price_for_model("claude-opus-5-5").is_some());
+            assert!(price_for_model("claude-fable-5-2").is_some());
+            assert!(price_for_model("claude-haiku-5-5-20251001").is_some());
         }
 
         #[test]
@@ -27,7 +30,7 @@ mod cost_pricing {
                 input: 2.0,
                 output: 10.0,
                 cache_write: Some(2.50),
-                cache_write_1h: Some(4.0),
+                cache_write_long: Some(4.0),
                 cache_read: Some(0.10),
             };
             // 1M input + 1M output + 1M cache-write + 1M cache-read tokens.
@@ -53,7 +56,7 @@ mod cost_pricing {
 
         #[test]
         fn zero_tokens_estimate_to_zero() {
-            let price = price_for_model("sonnet").expect("sonnet priced");
+            let price = price_for_model("claude-sonnet-5-5").expect("sonnet priced");
             assert_eq!(estimate_usd(price, 0, 0, 0, 0), Some(0.0));
         }
     }

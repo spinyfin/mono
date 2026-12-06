@@ -4,6 +4,10 @@
 
 use crate::*;
 
+#[path = "cost_pricing_output.rs"]
+mod pricing_output;
+use pricing_output::*;
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum CostCommand {
     /// Compare Sol-eligible PRs by Sol/Astra arm, including revisions and retries.
@@ -230,7 +234,7 @@ pub(crate) struct CostRowsArgs {
 
     /// Include an estimated USD figure alongside the token totals. See
     /// `boss cost task --usd`'s help for the pricing-table caveat; Grok and
-    /// Antigravity (`agy`, `agy-3p`) are subscription-billed and never priced.
+    /// Antigravity (`agy`, `agy-3p`) receive labelled API-equivalent estimates.
     #[arg(long)]
     pub(crate) usd: bool,
 
@@ -276,8 +280,7 @@ pub(crate) struct CostSeriesArgs {
     pub(crate) filters: Vec<boss_protocol::UsageFilter>,
 
     /// Include an estimated USD figure alongside the token totals. Always
-    /// labelled as an estimate; Grok and Antigravity (`agy`, `agy-3p`) are
-    /// never priced.
+    /// labelled as an estimate, including API-equivalent subscription estimates.
     #[arg(long)]
     pub(crate) usd: bool,
 
@@ -559,33 +562,6 @@ fn format_tokens(n: i64) -> String {
     result
 }
 
-fn format_measurement_usd_summary(m: &CostMeasurement) -> Option<String> {
-    let usd = m.estimated_usd?;
-    let mut notes = Vec::new();
-    if m.estimated_usd_partial {
-        notes.push("PARTIAL — see pricing gaps".to_owned());
-    }
-    if m.unsplit_cache_write_runs > 0 {
-        notes.push(format!(
-            "unsplit_cache_write ×{} — priced at single 5m cache-write rate",
-            m.unsplit_cache_write_runs
-        ));
-    }
-    if notes.is_empty() {
-        Some(format!("${usd:.2} (ESTIMATE, not billing truth)"))
-    } else {
-        Some(format!("${usd:.2}, {} (ESTIMATE, not billing truth)", notes.join("; ")))
-    }
-}
-
-fn format_top_row_usd(row: &boss_protocol::CostTopRow) -> String {
-    match row.estimated_usd {
-        Some(value) if row.unsplit_cache_write => format!("${value:.2} (unsplit_cache_write)"),
-        Some(value) => format!("${value:.2}"),
-        None => "—".to_owned(),
-    }
-}
-
 fn print_pricing_gaps(gaps: &[String]) {
     if gaps.is_empty() {
         return;
@@ -648,7 +624,17 @@ fn print_top_cost_report(report: &TopCostReport, tz: &DisplayTz) {
         return;
     }
     println!();
-    let include_usd = report.rows.iter().any(|row| row.estimated_usd.is_some());
+    let include_usd = report.rows.iter().any(|row| row.estimated_usd.is_some()) || !report.pricing_gaps.is_empty();
+    if include_usd {
+        let total = report.rows.iter().map(|row| row.total_tokens).sum();
+        let unpriced = report
+            .rows
+            .iter()
+            .filter(|row| row.estimated_usd.is_none())
+            .map(|row| row.total_tokens)
+            .sum();
+        println!("  Displayed top rows — {}", format_unpriced_share(unpriced, total));
+    }
     let mut headers = vec!["WORK ITEM", "KIND", "MODEL", "TOKENS", "STARTED", "STATUS"];
     if include_usd {
         headers.push("USD (EST)");
@@ -679,7 +665,7 @@ fn print_top_cost_report(report: &TopCostReport, tz: &DisplayTz) {
         let unsplit_count = report.rows.iter().filter(|row| row.unsplit_cache_write).count();
         if unsplit_count > 0 {
             println!(
-                "  USD figures: (ESTIMATE, not billing truth; {unsplit_count} row(s) labelled unsplit_cache_write used the single 5m cache-write rate)"
+                "  USD figures: (ESTIMATE, not billing truth; {unsplit_count} row(s) labelled unsplit_cache_write used the short-retention cache-write rate (Claude 5m / OpenAI 30m))"
             );
         } else {
             println!("  USD figures: (ESTIMATE, not billing truth)");
@@ -1200,7 +1186,7 @@ fn usage_tree_rows(
                 }
                 if usd {
                     row.push(match (run.estimated_usd, run.unpriceable_cause.as_deref()) {
-                        (Some(value), _) => format_usd_estimate(value),
+                        (Some(value), _) => with_pricing_caveats(format_usd_estimate(value), &run.caveats),
                         (None, Some(cause)) => format!("— ({cause})"),
                         (None, None) => "—".to_owned(),
                     });
@@ -2067,6 +2053,21 @@ fn print_usage_series_report(report: &boss_protocol::TokenUsageSeriesReport, usd
     print_pricing_gaps(&report.pricing_gaps);
 
     let rows = series_table_rows(report, usd, tz);
+    if usd {
+        let measurements: Vec<_> = report
+            .buckets
+            .iter()
+            .flat_map(|b| &b.cells)
+            .map(|c| &c.measurement)
+            .collect();
+        let total = measurements.iter().map(|m| m.total_tokens).sum();
+        let unpriced = measurements.iter().filter_map(|m| m.unpriced_tokens).sum();
+        println!("  {}", format_unpriced_share(unpriced, total));
+        let notes: std::collections::BTreeSet<_> = measurements.iter().flat_map(|m| &m.pricing_notes).collect();
+        for note in notes {
+            println!("  USD: {note}");
+        }
+    }
     println!();
     if rows.is_empty() {
         println!("  (no buckets with facts in this window)");
@@ -2724,7 +2725,9 @@ mod tests {
         unsplit.unsplit_cache_write_runs = 1;
         assert_eq!(
             format_measurement_usd_summary(&unsplit).as_deref(),
-            Some("$23.60, unsplit_cache_write ×1 — priced at single 5m cache-write rate (ESTIMATE, not billing truth)")
+            Some(
+                "$23.60, unsplit_cache_write ×1 — priced at short-retention cache-write rate (Claude 5m / OpenAI 30m) (ESTIMATE, not billing truth)"
+            )
         );
 
         let mut partial_and_unsplit = unsplit.clone();
@@ -2732,7 +2735,7 @@ mod tests {
         assert_eq!(
             format_measurement_usd_summary(&partial_and_unsplit).as_deref(),
             Some(
-                "$23.60, PARTIAL — see pricing gaps; unsplit_cache_write ×1 — priced at single 5m cache-write rate (ESTIMATE, not billing truth)"
+                "$23.60, PARTIAL — see pricing gaps; unsplit_cache_write ×1 — priced at short-retention cache-write rate (Claude 5m / OpenAI 30m) (ESTIMATE, not billing truth)"
             )
         );
 
@@ -2866,7 +2869,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         let row = rows[0].join(" | ");
         assert!(row.contains("| agy-3p |"), "{row}");
-        assert!(row.ends_with("| —"), "subscription driver stays unpriced: {row}");
+        assert!(row.ends_with("| —"), "missing estimate stays unknown: {row}");
     }
 }
 

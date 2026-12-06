@@ -6,8 +6,8 @@ use super::credits::{
 };
 use super::{
     CostBucket, CostMeasurement, DisplayTz, TaskCostReport, WindowCostReport, format_epoch, format_measurement_tokens,
-    format_measurement_usd_summary, format_optional_tokens, format_tokens, new_dynamic_table, print_pricing_gaps,
-    print_table,
+    format_measurement_usd_summary, format_optional_tokens, format_tokens, format_unpriced_share, new_dynamic_table,
+    print_pricing_gaps, print_table,
 };
 
 /// Shared headline summary for `boss cost task`, `boss cost window`, and
@@ -69,6 +69,9 @@ pub(super) fn print_measurement_summary(m: &CostMeasurement) {
         }
     } else if let Some(causes) = format_unpriced_causes(&m.unpriced_causes) {
         println!("  Estimated cost: unpriced ({causes})");
+    }
+    if let Some(unpriced) = m.unpriced_tokens {
+        println!("  {}", format_unpriced_share(unpriced, m.total_tokens));
     }
 }
 

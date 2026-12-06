@@ -425,6 +425,7 @@ fn record_usd(record: &CostRunRecord, want_usd: bool) -> UsdOutcome {
         record.model.as_deref(),
         record.cache_creation_5m_tokens,
         record.cache_creation_1h_tokens,
+        record.peak_context_tokens.or(record.first_call_context_tokens),
         want_usd.then_some(&cost_pricing::RateTableUsdEstimator),
     )
 }
@@ -440,6 +441,7 @@ fn usd_row_fields(usd: UsdOutcome) -> (Option<f64>, bool) {
         UsdOutcome::Estimate {
             usd,
             unsplit_cache_write,
+            ..
         } => (Some(usd), unsplit_cache_write),
         _ => (None, false),
     }
@@ -1111,7 +1113,7 @@ mod tests {
     #[test]
     fn usd_estimate_is_partial_when_a_model_is_unpriced() {
         let mut priced = with_claude_driver(measured(record("run_1", "exec_1"), 1_000_000, 0, 0, 0));
-        priced.model = Some("claude-sonnet-5".to_owned());
+        priced.model = Some("claude-sonnet-5-5".to_owned());
         let mut unpriced = with_claude_driver(measured(record("run_2", "exec_1"), 1_000_000, 0, 0, 0));
         unpriced.model = Some("gpt-5-codex".to_owned());
         let report = build_task_cost_report("task_1", None, "t", &[priced, unpriced], true, 0);
@@ -1149,30 +1151,30 @@ mod tests {
         zero_write.model = Some("claude-fable-5-2".to_owned());
 
         let mut haiku_1h = with_claude_driver(measured(record("run_haiku", "exec_haiku"), 0, 0, 1_000_000, 0));
-        haiku_1h.model = Some("claude-haiku-4-5-20251001".to_owned());
+        haiku_1h.model = Some("claude-haiku-5-5-20261001".to_owned());
         haiku_1h.cache_creation_5m_tokens = Some(400_000);
         haiku_1h.cache_creation_1h_tokens = Some(600_000);
 
         let all = vec![split.clone(), unsplit.clone(), zero_write.clone(), haiku_1h.clone()];
 
         let task = build_task_cost_report("task_1", None, "t", &all, true, 0);
-        assert_eq!(task.overall.unsplit_cache_write_runs, 2);
+        assert_eq!(task.overall.unsplit_cache_write_runs, 1);
         assert!(task.pricing_gaps.is_empty());
         assert_eq!(task.by_execution[0].measurement.unsplit_cache_write_runs, 0);
         assert_eq!(task.by_execution[1].measurement.unsplit_cache_write_runs, 1);
         assert_eq!(task.by_execution[2].measurement.unsplit_cache_write_runs, 0);
-        assert_eq!(task.by_execution[3].measurement.unsplit_cache_write_runs, 1);
+        assert_eq!(task.by_execution[3].measurement.unsplit_cache_write_runs, 0);
 
         let window = build_window_cost_report(0, i64::MAX, &all, true, 0);
-        assert_eq!(window.overall.unsplit_cache_write_runs, 2);
+        assert_eq!(window.overall.unsplit_cache_write_runs, 1);
         let fable_bucket = window.by_model.iter().find(|b| b.label == "claude-fable-5-2").unwrap();
         assert_eq!(fable_bucket.measurement.unsplit_cache_write_runs, 1);
         let haiku_bucket = window
             .by_model
             .iter()
-            .find(|b| b.label == "claude-haiku-4-5-20251001")
+            .find(|b| b.label == "claude-haiku-5-5-20261001")
             .unwrap();
-        assert_eq!(haiku_bucket.measurement.unsplit_cache_write_runs, 1);
+        assert_eq!(haiku_bucket.measurement.unsplit_cache_write_runs, 0);
 
         let top = build_top_cost_report(0, i64::MAX, 10, &all, true, 0);
         assert!(top.pricing_gaps.is_empty());
@@ -1180,8 +1182,8 @@ mod tests {
         assert!(!by_id("run_split").unsplit_cache_write);
         assert!(by_id("run_unsplit").unsplit_cache_write);
         assert!(!by_id("run_zero").unsplit_cache_write);
-        assert!(by_id("run_haiku").unsplit_cache_write);
-        assert!((by_id("run_haiku").estimated_usd.unwrap() - 1.0).abs() < 1e-9);
+        assert!(!by_id("run_haiku").unsplit_cache_write);
+        assert!((by_id("run_haiku").estimated_usd.unwrap() - 0.17).abs() < 1e-9);
 
         // When USD is not requested, no unsplit indicator is set.
         let top_no_usd = build_top_cost_report(0, i64::MAX, 10, &all, false, 0);
@@ -1210,9 +1212,9 @@ mod tests {
     }
 
     #[test]
-    fn grok_and_agy_drivers_are_unpriced_even_with_complete_tokens() {
+    fn grok_and_agy_drivers_have_labelled_api_equivalent_estimates() {
         for (driver, model) in [
-            (DRIVER_SLUG_GROK, "claude-sonnet-5"),
+            (DRIVER_SLUG_GROK, "claude-sonnet-5-5"),
             (DRIVER_SLUG_AGY, "gemini-4-hydrogen-low"),
             (DRIVER_SLUG_AGY, "gemini-4-neon-xhigh"),
             (DRIVER_SLUG_AGY, "gemini-4-carbon-high"),
@@ -1223,10 +1225,17 @@ mod tests {
             r.driver = Some(driver.to_owned());
             r.model = Some(model.to_owned());
             let report = build_task_cost_report("task_1", None, "t", &[r], true, 0);
-            assert!(report.overall.estimated_usd.is_none());
+            assert!(report.overall.estimated_usd.is_some());
+            assert!(
+                report
+                    .overall
+                    .pricing_notes
+                    .iter()
+                    .any(|s| s == "API-equivalent estimate (subscription driver)")
+            );
             assert!(
                 !report.overall.estimated_usd_partial,
-                "subscription-billed drivers are excluded by driver, not a pricing gap"
+                "priced subscription runs are not a pricing gap"
             );
             assert!(report.pricing_gaps.is_empty());
         }
@@ -1457,7 +1466,7 @@ mod tests {
         partial.cache_creation_tokens = None;
         partial.cache_read_tokens = None;
         partial.driver = Some(DRIVER_SLUG_CLAUDE.to_owned());
-        partial.model = Some("claude-sonnet-5".to_owned());
+        partial.model = Some("claude-sonnet-5-5".to_owned());
         let mut unknown = measured(record("run_unknown_model", "exec_unknown_model"), 5, 0, 0, 0);
         unknown.driver = Some(DRIVER_SLUG_CLAUDE.to_owned());
         unknown.model = Some("not-a-priced-model".to_owned());
@@ -1472,9 +1481,9 @@ mod tests {
     fn top_row_usd_and_caveats_share_one_unpriceable_cause() {
         let mut unresolved = measured(record("run_unresolved", "exec_unresolved"), 1_000_000, 0, 0, 0);
         unresolved.driver = None;
-        unresolved.model = Some("claude-sonnet-5".to_owned());
+        unresolved.model = Some("claude-sonnet-5-5".to_owned());
         let mut priced = with_claude_driver(measured(record("run_priced", "exec_priced"), 1_000_000, 0, 0, 0));
-        priced.model = Some("claude-sonnet-5".to_owned());
+        priced.model = Some("claude-sonnet-5-5".to_owned());
 
         let top = build_top_cost_report(0, i64::MAX, 10, &[unresolved, priced], true, 0);
         let by_id = |id: &str| top.rows.iter().find(|r| r.run_id == id).unwrap();
@@ -1489,7 +1498,7 @@ mod tests {
         let priced_row = by_id("run_priced");
         assert!(priced_row.estimated_usd.is_some());
         assert!(caveat_codes(priced_row).contains(&"estimate_only"));
-        assert_eq!(top.pricing_gaps, vec!["claude-sonnet-5".to_owned()]);
+        assert_eq!(top.pricing_gaps, vec!["claude-sonnet-5-5".to_owned()]);
     }
 
     #[test]
