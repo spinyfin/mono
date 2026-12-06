@@ -1102,13 +1102,25 @@ final class WorkCardStatusTests: XCTestCase {
         card.inProgressRevisionStatus = StatusReasonSummary(
             tone: "pending",
             summary: "Waiting for mono#4255 to merge (dependency)",
-            detail: "Fix lint — mono#4255 (in review)"
+            detail: "Fix lint — mono#4255 (in review)\nExtra operator context",
+            blockers: [
+                WaitBlockerRef(
+                    workItemID: "task_lint",
+                    productID: "fixture",
+                    shortID: 4255,
+                    title: "Fix lint",
+                    status: "in_review",
+                    prURL: "https://github.com/spinyfin/mono/pull/4255",
+                    prLabel: "mono#4255",
+                    stateLabel: "in review"
+                ),
+            ]
         )
         let prerequisite = WorkBlockedPrerequisite(
             workItemID: "task_lint",
             productID: "fixture",
             prURL: "https://github.com/spinyfin/mono/pull/4255",
-            summary: "Waiting for PR #4255 to merge: Fix lint",
+            summary: "Waiting for mono#4255 to merge: Fix lint",
             humanActionLabel: "needs your merge",
             needsHumanAction: true
         )
@@ -1119,8 +1131,10 @@ final class WorkCardStatusTests: XCTestCase {
             prerequisites: [prerequisite]
         )
         let revision = status(card, .revision, context: .init(column: .review))
+        XCTAssertEqual(revision.tone, .attention)
         XCTAssertEqual(revision.summary, "Revision: Waiting for mono#4255 to merge (dependency)")
-        XCTAssertEqual(revision.detail, "Fix lint — mono#4255 (in review)")
+        XCTAssertEqual(revision.detail, "Extra operator context")
+        XCTAssertTrue(revision.blockerLinks.isEmpty)
         XCTAssertEqual(revision.prerequisites.count, 1)
         XCTAssertEqual(revision.prerequisites.first?.workItemID, "task_lint")
         XCTAssertEqual(revision.prerequisites.first?.humanActionLabel, "needs your merge")
@@ -1470,15 +1484,37 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertEqual(projTaskStatus.summary, "Blocked: waiting for dependencies")
         XCTAssertEqual(projTaskStatus.prerequisites.map(\.summary), ["Waiting for Step 1 to finish"])
 
-        // Fallback when a blocked chore has no engine block_state.
+        // Prefer engine blockedStatusSummary when present on a blocked card.
+        var engineBlockedChore = task(id: "task_chore_engine", kind: "chore")
+        engineBlockedChore.status = "blocked"
+        engineBlockedChore.prURL = nil
+        engineBlockedChore.blockedStatusSummary = StatusReasonSummary(
+            tone: "attention",
+            summary: "Blocked: awaiting gatekeeper decision"
+        )
+        let engineBlockedStatus = status(engineBlockedChore, .revision, context: WorkCardSnapshotContext(column: .backlog))
+        XCTAssertEqual(engineBlockedStatus.tone, .attention)
+        XCTAssertEqual(engineBlockedStatus.summary, "Blocked: awaiting gatekeeper decision")
+
+        // Fallback when a blocked chore has neither blockedStatusSummary nor blockState.
+        let recorded = OSAllocatedUnfairLock(initialState: [RevisionPopoverDiagnostics.UnknownRevisionBlockRecord]())
+        RevisionPopoverDiagnostics.resetForTesting()
+        RevisionPopoverDiagnostics.setObserverForTesting { record in
+            recorded.withLock { $0.append(record) }
+        }
+        defer {
+            RevisionPopoverDiagnostics.setObserverForTesting(nil)
+            RevisionPopoverDiagnostics.resetForTesting()
+        }
         var fallbackChore = task(id: "task_chore_fallback", kind: "chore")
         fallbackChore.status = "blocked"
         fallbackChore.prURL = nil
         fallbackChore.blockedReason = "human"
         let fallbackStatus = status(fallbackChore, .revision, context: WorkCardSnapshotContext(column: .backlog))
         XCTAssertEqual(fallbackStatus.tone, .pending)
-        XCTAssertEqual(fallbackStatus.summary, "Blocked: reason not reported as requiring human action")
+        XCTAssertEqual(fallbackStatus.summary, "Blocked: reason unknown")
         XCTAssertEqual(fallbackStatus.detail, "human")
+        XCTAssertEqual(recorded.withLock { $0.map(\.taskID) }, ["task_chore_fallback"])
     }
 
     func testStandaloneBlockedRevisionRendersEngineBlockStateAndFallback() throws {
@@ -1519,11 +1555,11 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertEqual(attention.summary, "Revision: needs attention")
         XCTAssertEqual(attention.detail, "Needs operator answer")
 
-        // Fallback when engine block_state is absent.
+        // Fallback when engine blockedStatusSummary and blockState are absent.
         standalone.blockState = nil
         standalone.blockedReason = "human"
         let fallback = status(standalone, .revision, context: WorkCardSnapshotContext(column: .doing))
         XCTAssertEqual(fallback.tone, .pending)
-        XCTAssertEqual(fallback.summary, "Revision: blocked; reason not reported as requiring human action")
+        XCTAssertEqual(fallback.summary, "Revision: blocked — reason unknown")
     }
 }

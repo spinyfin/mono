@@ -1621,13 +1621,18 @@ fn attach_task_projections_with_merge_presentation(
     }
     let rev_runtime_index: std::collections::HashMap<&str, &TaskRuntime> =
         rev_runtimes.iter().map(|r| (r.work_item_id.as_str(), r)).collect();
-    if let Err(err) = super::status_reason::attach(conn, &mut tasks, &mut chores, &rev_runtime_index, Some(trace)) {
-        tracing::warn!(
-            ?err,
-            task_id = %task.id,
-            "attach_task_derived_projections: status_reason failed; ignoring"
-        );
-    }
+    let gating_by_item =
+        match super::status_reason::attach(conn, &mut tasks, &mut chores, &rev_runtime_index, Some(trace)) {
+            Ok(gating) => gating,
+            Err(err) => {
+                tracing::warn!(
+                    ?err,
+                    task_id = %task.id,
+                    "attach_task_derived_projections: status_reason failed; ignoring"
+                );
+                std::collections::HashMap::new()
+            }
+        };
     super::board_patch::attach_conflict_deferral(conn, &mut tasks, &mut chores, "attach_task_derived_projections");
     crate::merge_blocking::attach(conn, &mut tasks, &mut chores, "attach_task_derived_projections");
     crate::github_dequeue_identity::attach_in_progress_ci_fix_revision_flag(
@@ -1669,7 +1674,13 @@ fn attach_task_projections_with_merge_presentation(
     attach_review_section(&mut tasks, &mut chores);
     // Derive unmet prerequisite summaries and block states after review and
     // merge-conflict projections are attached.
-    crate::blocked_prerequisites::attach(conn, &mut tasks, &mut chores, "attach_task_derived_projections");
+    crate::blocked_prerequisites::attach(
+        conn,
+        &mut tasks,
+        &mut chores,
+        &gating_by_item,
+        "attach_task_derived_projections",
+    );
     if let Err(err) = attach_pr_updated_at(conn, &mut tasks, &mut chores) {
         tracing::warn!(?err, task_id = %task.id, "attach_task_derived_projections: pr_updated_at failed; ignoring");
     }

@@ -115,6 +115,89 @@ impl BlockerRow {
     }
 }
 
+/// Inputs for classifying an `in_review` PR's state into `(tone, label)`.
+///
+/// `BlockerRow` populates the base SQL columns; `blocked_prerequisites`
+/// additionally supplies projected `Task` fields (in-progress revision,
+/// merge-blocking, AI review state, and merge-readiness).
+#[derive(Default, bon::Builder)]
+pub(crate) struct PrStateInputs<'a> {
+    pub(crate) merge_queue_state: Option<&'a str>,
+    pub(crate) merge_queue_detail: Option<&'a str>,
+    pub(crate) pr_mergeable_state: Option<&'a str>,
+    pub(crate) ci_required_state: Option<&'a str>,
+    pub(crate) review_required_state: Option<&'a str>,
+    #[builder(default)]
+    pub(crate) has_in_progress_revision: bool,
+    #[builder(default)]
+    pub(crate) in_revision_blocked_only: bool,
+    #[builder(default)]
+    pub(crate) merge_blocking_blocks_review: bool,
+    #[builder(default)]
+    pub(crate) ai_reviewing: bool,
+    pub(crate) ai_review_state: Option<&'a str>,
+    #[builder(default)]
+    pub(crate) ready_for_review: bool,
+}
+
+/// Classify an `in_review` PR's state using the shared precedence ladder.
+/// Returns `(tone, label)` where `label` is `None` when no more specific
+/// state applies (callers like `pr_state_label` default that to `"in review"`).
+pub(crate) fn classify_pr_state(inputs: &PrStateInputs<'_>) -> (&'static str, Option<String>) {
+    if inputs.merge_queue_state == Some("queued") {
+        if let Some(pos) = inputs
+            .merge_queue_detail
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|val| val.get("position").and_then(|p| p.as_i64()))
+        {
+            return ("pending", Some(format!("in merge queue, position {pos}")));
+        }
+        return ("pending", Some("in merge queue".to_owned()));
+    }
+    if inputs.merge_queue_state == Some("auto_merge_enabled") {
+        return ("pending", Some("merge requested".to_owned()));
+    }
+    if inputs.has_in_progress_revision {
+        if inputs.in_revision_blocked_only {
+            return ("attention", Some("revision blocked".to_owned()));
+        }
+        return ("pending", Some("revision in progress".to_owned()));
+    }
+    if inputs.pr_mergeable_state == Some("conflicting") {
+        return ("attention", Some("merge conflict".to_owned()));
+    }
+    if inputs.merge_blocking_blocks_review {
+        return ("attention", Some("needs your attention".to_owned()));
+    }
+    if inputs.review_required_state == Some("changes_requested") {
+        return ("attention", Some("changes requested".to_owned()));
+    }
+    if inputs.ci_required_state == Some("fail") {
+        return ("attention", Some("CI failed".to_owned()));
+    }
+    if inputs.ai_reviewing
+        || matches!(
+            inputs.ai_review_state,
+            Some(AI_REVIEW_STATE_REVIEWING | AI_REVIEW_STATE_REVIEW_QUEUED)
+        )
+    {
+        return ("pending", Some("AI review in progress".to_owned()));
+    }
+    if inputs.ai_review_state == Some(AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS) {
+        return ("pending", Some("AI review findings".to_owned()));
+    }
+    if inputs.ai_review_state == Some(AI_REVIEW_STATE_NOT_REVIEWED) {
+        return ("pending", Some("awaiting AI review".to_owned()));
+    }
+    if inputs.ci_required_state == Some("in_progress") {
+        return ("pending", Some("CI running".to_owned()));
+    }
+    if inputs.ready_for_review {
+        return ("attention", Some("needs your merge".to_owned()));
+    }
+    ("pending", None)
+}
+
 fn pr_state_label(
     merge_queue_state: Option<&str>,
     merge_queue_detail: Option<&str>,
@@ -122,31 +205,17 @@ fn pr_state_label(
     ci_required_state: Option<&str>,
     review_required_state: Option<&str>,
 ) -> String {
-    if merge_queue_state == Some("queued") {
-        if let Some(pos) = merge_queue_detail
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-            .and_then(|val| val.get("position").and_then(|p| p.as_i64()))
-        {
-            return format!("in merge queue, position {pos}");
-        }
-        return "in merge queue".to_owned();
-    }
-    if merge_queue_state == Some("auto_merge_enabled") {
-        return "merge requested".to_owned();
-    }
-    if pr_mergeable_state == Some("conflicting") {
-        return "merge conflict".to_owned();
-    }
-    if ci_required_state == Some("fail") {
-        return "CI failed".to_owned();
-    }
-    if ci_required_state == Some("in_progress") {
-        return "CI running".to_owned();
-    }
-    if review_required_state == Some("changes_requested") {
-        return "changes requested".to_owned();
-    }
-    "in review".to_owned()
+    classify_pr_state(
+        &PrStateInputs::builder()
+            .maybe_merge_queue_state(merge_queue_state)
+            .maybe_merge_queue_detail(merge_queue_detail)
+            .maybe_pr_mergeable_state(pr_mergeable_state)
+            .maybe_ci_required_state(ci_required_state)
+            .maybe_review_required_state(review_required_state)
+            .build(),
+    )
+    .1
+    .unwrap_or_else(|| "in review".to_owned())
 }
 
 /// Build an enriched [`DispatchWaitBlocker`] for a single work item or project
@@ -248,14 +317,25 @@ fn known_blocked_reason(reason: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
-fn short_blocked_label(reason: &str) -> String {
-    if let Some((_, phrase)) = known_blocked_reason(reason) {
-        phrase.to_owned()
+/// Classify a non-empty, trimmed `blocked_reason` string into
+/// `(tone, human_phrase, reason_unknown)`.
+///
+/// Shared between `status_reason` and `blocked_prerequisites` so both
+/// surfaces agree on tone/actionability, wording, and unknown-reason handling.
+pub(crate) fn classify_blocked_reason_code(reason: &str) -> (&'static str, String, bool) {
+    if reason.eq_ignore_ascii_case("unknown") {
+        ("pending", "reason unknown".to_owned(), true)
+    } else if let Some((tone, phrase)) = known_blocked_reason(reason) {
+        (tone, phrase.to_owned(), false)
     } else if is_machine_code(reason) {
-        format!("reason unknown ({reason})")
+        ("pending", format!("reason unknown ({reason})"), true)
     } else {
-        reason.to_owned()
+        ("attention", reason.to_owned(), false)
     }
+}
+
+fn short_blocked_label(reason: &str) -> String {
+    classify_blocked_reason_code(reason).1
 }
 
 fn is_machine_code(raw: &str) -> bool {
@@ -687,8 +767,26 @@ fn summarize_open_revisions(
         .build()
 }
 
+/// Walk a revision chain upward through `parent_lookup` to its non-revision
+/// chain root (bounded at 20 hops to guard against cycles).
+pub(crate) fn walk_to_root(start: &str, parent_lookup: &HashMap<String, (TaskKind, Option<String>)>) -> Option<String> {
+    let mut cur = start.to_owned();
+    for _ in 0..20 {
+        let (kind, parent_id) = parent_lookup.get(&cur)?;
+        if *kind != TaskKind::Revision {
+            return Some(cur);
+        }
+        cur = parent_id.clone()?;
+    }
+    None
+}
+
 /// Attach `blocked_status_summary` on every `status == blocked` card and
 /// `in_progress_revision_status` on every chain-root card with open revisions.
+///
+/// Returns the resolved `gating_by_item` map so downstream passes (such as
+/// `blocked_prerequisites::attach`) can reuse it without repeating
+/// `gating_prereqs_for` queries.
 ///
 /// Runs zero SQL statements when no card is blocked on a dependency or waiting
 /// on a blocker. Otherwise each dependency-blocked (or waiting-dependency)
@@ -702,30 +800,19 @@ pub(crate) fn attach(
     chores: &mut [Task],
     runtimes: &HashMap<&str, &TaskRuntime>,
     mut trace: Option<&mut PopulationTrace>,
-) -> Result<()> {
+) -> Result<HashMap<String, Vec<String>>> {
     // 1. Build chain-root lookup for open revisions.
     let mut parent_lookup: HashMap<String, (TaskKind, Option<String>)> = HashMap::new();
     for t in tasks.iter().chain(chores.iter()) {
         parent_lookup.insert(t.id.clone(), (t.kind.clone(), t.parent_task_id.clone()));
     }
-    let walk_to_root = |start: &str| -> Option<String> {
-        let mut cur = start.to_owned();
-        for _ in 0..20 {
-            let (kind, parent_id) = parent_lookup.get(&cur)?;
-            if *kind != TaskKind::Revision {
-                return Some(cur);
-            }
-            cur = parent_id.clone()?;
-        }
-        None
-    };
 
     // Group open revision indices by chain root.
     let mut open_revs_by_root: HashMap<String, Vec<usize>> = HashMap::new();
     for (idx, t) in tasks.iter().enumerate() {
         if t.kind == TaskKind::Revision
             && t.status.can_still_change_pr()
-            && let Some(root_id) = walk_to_root(&t.id)
+            && let Some(root_id) = walk_to_root(&t.id, &parent_lookup)
         {
             open_revs_by_root.entry(root_id).or_default().push(idx);
         }
@@ -804,7 +891,7 @@ pub(crate) fn attach(
         }
         task.in_progress_revision_status = root_rev_summaries.remove(&task.id).map(Box::new);
     }
-    Ok(())
+    Ok(gating_by_item)
 }
 
 #[cfg(test)]
