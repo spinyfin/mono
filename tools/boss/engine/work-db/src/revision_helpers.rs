@@ -1570,6 +1570,32 @@ pub(crate) fn attach_task_merge_readiness(
     attach_task_projections_with_merge_presentation(conn, task, trace, false)
 }
 
+/// Project the subset of derived fields needed to format a prerequisite
+/// summary (`revision_seq`, `has_in_progress_revision`,
+/// `in_revision_blocked_only`, `merge_blocking_state`, `ready_for_review`,
+/// `ai_reviewing`, `ai_review_state`, `review_section`), without recursing
+/// into `blocked_prerequisites`.
+pub(crate) fn project_prereq_task(conn: &Connection, task: &mut Task) -> Result<()> {
+    let (mut tasks, mut chores) = load_chain_slices_for_projection(conn, task)?;
+    tasks = attach_revision_projections(tasks, &chores);
+    attach_in_progress_revision_flag(&mut tasks, &mut chores);
+    crate::merge_blocking::attach(conn, &mut tasks, &mut chores, "project_prereq_task");
+    attach_ready_for_review_flag(&mut tasks, &mut chores);
+    if let Err(err) = attach_ai_reviewing_flag(conn, &mut tasks, &mut chores) {
+        tracing::warn!(?err, task_id = %task.id, "project_prereq_task: ai_reviewing failed; ignoring");
+    }
+    if let Err(err) = attach_ai_review_state(conn, &mut tasks, &mut chores) {
+        tracing::warn!(?err, task_id = %task.id, "project_prereq_task: ai_review_state failed; ignoring");
+    }
+    crate::merge_conflict_merging::project(conn, &mut tasks, &mut chores);
+    attach_review_section(&mut tasks, &mut chores);
+    if let Some(projected) = tasks.iter().chain(chores.iter()).find(|t| t.id == task.id) {
+        copy_derived_projection_fields(task, projected);
+    }
+    crate::merge_conflict_merging::project(conn, std::slice::from_mut(task), &mut []);
+    Ok(())
+}
+
 fn attach_task_projections_with_merge_presentation(
     conn: &Connection,
     task: &mut Task,
@@ -1603,13 +1629,18 @@ fn attach_task_projections_with_merge_presentation(
     }
     let rev_runtime_index: std::collections::HashMap<&str, &TaskRuntime> =
         rev_runtimes.iter().map(|r| (r.work_item_id.as_str(), r)).collect();
-    if let Err(err) = super::status_reason::attach(conn, &mut tasks, &mut chores, &rev_runtime_index, Some(trace)) {
-        tracing::warn!(
-            ?err,
-            task_id = %task.id,
-            "attach_task_derived_projections: status_reason failed; ignoring"
-        );
-    }
+    let gating_by_item =
+        match super::status_reason::attach(conn, &mut tasks, &mut chores, &rev_runtime_index, Some(trace)) {
+            Ok(gating) => gating,
+            Err(err) => {
+                tracing::warn!(
+                    ?err,
+                    task_id = %task.id,
+                    "attach_task_derived_projections: status_reason failed; ignoring"
+                );
+                std::collections::HashMap::new()
+            }
+        };
     super::board_patch::attach_conflict_deferral(conn, &mut tasks, &mut chores, "attach_task_derived_projections");
     crate::merge_blocking::attach(conn, &mut tasks, &mut chores, "attach_task_derived_projections");
     crate::github_dequeue_identity::attach_in_progress_ci_fix_revision_flag(
@@ -1649,6 +1680,15 @@ fn attach_task_projections_with_merge_presentation(
     }
     // Reads `ai_review_state`, so it must follow attach_ai_review_state.
     attach_review_section(&mut tasks, &mut chores);
+    // Derive unmet prerequisite summaries and block states after review and
+    // merge-conflict projections are attached.
+    crate::blocked_prerequisites::attach(
+        conn,
+        &mut tasks,
+        &mut chores,
+        &gating_by_item,
+        "attach_task_derived_projections",
+    );
     if let Err(err) = attach_pr_updated_at(conn, &mut tasks, &mut chores) {
         tracing::warn!(?err, task_id = %task.id, "attach_task_derived_projections: pr_updated_at failed; ignoring");
     }
@@ -1689,6 +1729,9 @@ fn copy_derived_projection_fields(dst: &mut Task, src: &Task) {
     dst.has_attachments = src.has_attachments;
     dst.conflict_resolution_deferred = src.conflict_resolution_deferred;
     dst.merge_blocking_state = src.merge_blocking_state.clone();
+    dst.blocked_prerequisites = src.blocked_prerequisites.clone();
+    dst.block_state = src.block_state.clone();
+    dst.revision_block_state = src.revision_block_state.clone();
     dst.auto_stop_notice = src.auto_stop_notice.clone();
     dst.ai_reviewing = src.ai_reviewing;
     dst.ai_review_stage = src.ai_review_stage.clone();

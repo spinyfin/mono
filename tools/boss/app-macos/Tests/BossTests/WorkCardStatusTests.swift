@@ -446,11 +446,17 @@ final class WorkCardStatusTests: XCTestCase {
         var task = task()
         task.hasInProgressRevision = true
         task.inRevisionBlockedOnly = true
-        for (reason, tone) in [("dependency", WorkCardStatus.Tone.pending), ("human", .attention)] {
-            let context = WorkCardSnapshotContext(column: .review, inReviewRevisions: [
-                .init(id: "revision", revisionSeq: 1, name: "Fix", revisionParentPrUrl: task.prURL, blockedReason: reason)
-            ])
-            XCTAssertEqual(status(task, .revision, context: context).tone, tone)
+        for (needsHuman, summary, tone) in [
+            (false, "Revision: waiting for dependencies", WorkCardStatus.Tone.pending),
+            (true, "Revision: needs attention", WorkCardStatus.Tone.attention),
+        ] {
+            task.revisionBlockState = WorkItemBlockState(
+                summary: summary,
+                needsHumanAction: needsHuman,
+                details: [],
+                prerequisites: []
+            )
+            XCTAssertEqual(status(task, .revision, context: WorkCardSnapshotContext(column: .review)).tone, tone)
         }
     }
 
@@ -830,12 +836,15 @@ final class WorkCardStatusTests: XCTestCase {
         var revisionTask = task()
         revisionTask.hasInProgressRevision = true
         revisionTask.inRevisionBlockedOnly = true
-        let revisionContext = WorkCardSnapshotContext(column: .review, inReviewRevisions: [
-            .init(id: "rev-1", revisionSeq: 1, name: "Fix", revisionParentPrUrl: revisionTask.prURL, blockedReason: "dependency")
-        ])
-        let revision = status(revisionTask, .revision, context: revisionContext)
+        revisionTask.revisionBlockState = WorkItemBlockState(
+            summary: "Revision: waiting for dependencies",
+            needsHumanAction: false,
+            details: [],
+            prerequisites: []
+        )
+        let revision = status(revisionTask, .revision, context: WorkCardSnapshotContext(column: .review))
         XCTAssertEqual(revision.summary, "Revision: waiting for dependencies")
-        XCTAssertEqual(revision.detail, "dependency")
+        XCTAssertEqual(revision.detail, "")
         assertNoBodyLineRepeatsTitle(revision)
     }
 
@@ -1086,6 +1095,52 @@ final class WorkCardStatusTests: XCTestCase {
         assertNoBodyLineRepeatsTitle(rev)
     }
 
+    func testRevisionStatusSummaryKeepsPrerequisiteActions() {
+        var card = task()
+        card.hasInProgressRevision = true
+        card.inRevisionBlockedOnly = true
+        card.inProgressRevisionStatus = StatusReasonSummary(
+            tone: "pending",
+            summary: "Waiting for mono#4255 to merge (dependency)",
+            detail: "Fix lint — mono#4255 (in review)\nExtra operator context",
+            blockers: [
+                WaitBlockerRef(
+                    workItemID: "task_lint",
+                    productID: "fixture",
+                    shortID: 4255,
+                    title: "Fix lint",
+                    status: "in_review",
+                    prURL: "https://github.com/spinyfin/mono/pull/4255",
+                    prLabel: "mono#4255",
+                    stateLabel: "in review"
+                ),
+            ]
+        )
+        let prerequisite = WorkBlockedPrerequisite(
+            workItemID: "task_lint",
+            productID: "fixture",
+            prURL: "https://github.com/spinyfin/mono/pull/4255",
+            summary: "Waiting for mono#4255 to merge: Fix lint",
+            humanActionLabel: "needs your merge",
+            needsHumanAction: true
+        )
+        card.revisionBlockState = WorkItemBlockState(
+            summary: "Revision: needs attention",
+            needsHumanAction: true,
+            details: [],
+            prerequisites: [prerequisite]
+        )
+        let revision = status(card, .revision, context: .init(column: .review))
+        XCTAssertEqual(revision.tone, .attention)
+        XCTAssertEqual(revision.summary, "Revision: Waiting for mono#4255 to merge (dependency)")
+        XCTAssertEqual(revision.detail, "Extra operator context")
+        XCTAssertTrue(revision.blockerLinks.isEmpty)
+        XCTAssertEqual(revision.prerequisites.count, 1)
+        XCTAssertEqual(revision.prerequisites.first?.workItemID, "task_lint")
+        XCTAssertEqual(revision.prerequisites.first?.humanActionLabel, "needs your merge")
+        XCTAssertEqual(revision.prerequisites.first?.prURL, prerequisite.prURL)
+    }
+
     func testReviewReservationWaitPropagatesToCardAIReviewAndMergePopovers() {
         var card = task()
         card.aiReviewState = "not_reviewed"
@@ -1271,4 +1326,240 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertEqual(rt.dispatchWaitBlocker?.stateLabel, "in review")
     }
 
+
+
+    func testBlockedRevisionRendersUnmetPrerequisitesWithLinksAndHumanAction() throws {
+        let client = EngineClient(socketPath: "/tmp/nonexistent-boss-test.sock")
+        let payload: [String: Any] = [
+            "id": "task_followup",
+            "product_id": "prod_1",
+            "kind": "followup",
+            "name": "Post-merge findings follow-up",
+            "description": "",
+            "status": "in_review",
+            "pr_url": "https://github.com/spinyfin/mono/pull/4100",
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+            "has_in_progress_revision": true,
+            "in_revision_blocked_only": true,
+            "revision_block_state": [
+                "summary": "Revision: needs attention",
+                "needs_human_action": true,
+                "details": [],
+                "prerequisites": [
+                    [
+                        "work_item_id": "chore_4255",
+                        "product_id": "prod_1",
+                        "pr_url": "https://github.com/spinyfin/mono/pull/4255",
+                        "summary": "Waiting for PR #4255 to merge: Fix lint",
+                        "human_action_label": "needs your merge",
+                        "needs_human_action": true,
+                    ],
+                    [
+                        "work_item_id": "rev_2",
+                        "product_id": "prod_1",
+                        "summary": "Waiting for revision R2 (Address review) to finish",
+                        "needs_human_action": false,
+                    ],
+                ],
+            ],
+        ]
+        let parsed = try XCTUnwrap(client.parseTask(payload))
+        let revision = status(parsed, .revision, context: WorkCardSnapshotContext(column: .review))
+        XCTAssertEqual(revision.tone, .attention)
+        XCTAssertEqual(revision.summary, "Revision: needs attention")
+        XCTAssertEqual(revision.prerequisites.count, 2)
+        XCTAssertEqual(revision.prerequisites[0].summary, "Waiting for PR #4255 to merge: Fix lint")
+        XCTAssertEqual(revision.prerequisites[0].prURL, "https://github.com/spinyfin/mono/pull/4255")
+        XCTAssertEqual(revision.prerequisites[0].humanActionLabel, "needs your merge")
+        XCTAssertEqual(revision.prerequisites[1].summary, "Waiting for revision R2 (Address review) to finish")
+        XCTAssertNil(revision.prerequisites[1].prURL)
+        XCTAssertEqual(revision.prerequisites[1].workItemID, "rev_2")
+
+        // Render the popover with and without prerequisites to verify visible output.
+        func renderPopover(_ status: WorkCardStatus) throws -> Data {
+            let host = NSHostingView(
+                rootView: WorkCardStatusPopoverContent(
+                    status: status,
+                    onRevealRevision: {},
+                    onRevealPrerequisite: { _ in }
+                )
+                .background(Color(nsColor: .windowBackgroundColor))
+            )
+            host.appearance = NSAppearance(named: .aqua)
+            host.frame = NSRect(origin: .zero, size: host.fittingSize)
+            host.layoutSubtreeIfNeeded()
+            let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: rep)
+            return try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+        }
+
+        var withoutPrereqs = revision
+        withoutPrereqs.prerequisites = []
+        XCTAssertNotEqual(
+            try renderPopover(revision),
+            try renderPopover(withoutPrereqs),
+            "Blocked revision popover must visibly render unmet prerequisites and their links"
+        )
+
+        // Fallback when no reason or prerequisites are recorded.
+        var noReasonTask = task()
+        noReasonTask.hasInProgressRevision = true
+        noReasonTask.inRevisionBlockedOnly = true
+        let fallback = status(noReasonTask, .revision, context: WorkCardSnapshotContext(column: .review))
+        XCTAssertEqual(fallback.summary, "Revision: blocked — reason unknown")
+        XCTAssertEqual(fallback.tone, .pending)
+    }
+
+    func testBlockedChoreAndProjectTaskRenderEngineBlockStateAndPrerequisites() throws {
+        let client = EngineClient(socketPath: "/tmp/nonexistent-boss-test.sock")
+
+        // Blocked chore waiting on an unfinished project and an open PR.
+        let chorePayload: [String: Any] = [
+            "id": "task_chore_blocked",
+            "product_id": "prod_1",
+            "kind": "chore",
+            "name": "Cleanup legacy auth",
+            "description": "",
+            "status": "blocked",
+            "blocked_reason": "dependency",
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+            "block_state": [
+                "summary": "Blocked: needs attention",
+                "needs_human_action": true,
+                "details": [],
+                "prerequisites": [
+                    [
+                        "work_item_id": "proj_auth",
+                        "product_id": "prod_1",
+                        "summary": "Waiting for project Auth migration to finish",
+                        "human_action_label": "in progress",
+                        "needs_human_action": false,
+                    ],
+                    [
+                        "work_item_id": "task_pr_4255",
+                        "product_id": "prod_1",
+                        "pr_url": "https://github.com/spinyfin/mono/pull/4255",
+                        "summary": "Waiting for PR #4255 to merge: Fix lint",
+                        "human_action_label": "needs your merge",
+                        "needs_human_action": true,
+                    ],
+                ],
+            ],
+        ]
+        let blockedChore = try XCTUnwrap(client.parseTask(chorePayload))
+        let choreStatus = status(blockedChore, .revision, context: WorkCardSnapshotContext(column: .backlog))
+        XCTAssertEqual(choreStatus.tone, .attention)
+        XCTAssertEqual(choreStatus.summary, "Blocked: needs attention")
+        XCTAssertEqual(choreStatus.symbol, "exclamationmark.octagon.fill")
+        XCTAssertEqual(choreStatus.prerequisites.count, 2)
+        XCTAssertEqual(choreStatus.prerequisites[0].workItemID, "proj_auth")
+        XCTAssertEqual(choreStatus.prerequisites[0].summary, "Waiting for project Auth migration to finish")
+        XCTAssertEqual(choreStatus.prerequisites[1].prURL, "https://github.com/spinyfin/mono/pull/4255")
+        XCTAssertTrue(choreStatus.prerequisites[1].needsHumanAction)
+
+        // Blocked project task waiting on dependencies without human action.
+        var projectTask = task(id: "task_proj_1", kind: "project_task")
+        projectTask.status = "blocked"
+        projectTask.prURL = nil
+        projectTask.blockedReason = "dependency"
+        projectTask.blockState = WorkItemBlockState(
+            summary: "Blocked: waiting for dependencies",
+            needsHumanAction: false,
+            details: [],
+            prerequisites: [
+                WorkBlockedPrerequisite(
+                    workItemID: "task_prev",
+                    productID: "prod_1",
+                    prURL: nil,
+                    summary: "Waiting for Step 1 to finish",
+                    humanActionLabel: "in progress",
+                    needsHumanAction: false
+                ),
+            ]
+        )
+        let projTaskStatus = status(projectTask, .revision, context: WorkCardSnapshotContext(column: .backlog))
+        XCTAssertEqual(projTaskStatus.tone, .pending)
+        XCTAssertEqual(projTaskStatus.summary, "Blocked: waiting for dependencies")
+        XCTAssertEqual(projTaskStatus.prerequisites.map(\.summary), ["Waiting for Step 1 to finish"])
+
+        // Prefer engine blockedStatusSummary when present on a blocked card.
+        var engineBlockedChore = task(id: "task_chore_engine", kind: "chore")
+        engineBlockedChore.status = "blocked"
+        engineBlockedChore.prURL = nil
+        engineBlockedChore.blockedStatusSummary = StatusReasonSummary(
+            tone: "attention",
+            summary: "Blocked: awaiting gatekeeper decision"
+        )
+        let engineBlockedStatus = status(engineBlockedChore, .revision, context: WorkCardSnapshotContext(column: .backlog))
+        XCTAssertEqual(engineBlockedStatus.tone, .attention)
+        XCTAssertEqual(engineBlockedStatus.summary, "Blocked: awaiting gatekeeper decision")
+
+        // Fallback when a blocked chore has neither blockedStatusSummary nor blockState.
+        let recorded = OSAllocatedUnfairLock(initialState: [RevisionPopoverDiagnostics.UnknownRevisionBlockRecord]())
+        RevisionPopoverDiagnostics.resetForTesting()
+        RevisionPopoverDiagnostics.setObserverForTesting { record in
+            recorded.withLock { $0.append(record) }
+        }
+        defer {
+            RevisionPopoverDiagnostics.setObserverForTesting(nil)
+            RevisionPopoverDiagnostics.resetForTesting()
+        }
+        var fallbackChore = task(id: "task_chore_fallback", kind: "chore")
+        fallbackChore.status = "blocked"
+        fallbackChore.prURL = nil
+        fallbackChore.blockedReason = "human"
+        let fallbackStatus = status(fallbackChore, .revision, context: WorkCardSnapshotContext(column: .backlog))
+        XCTAssertEqual(fallbackStatus.tone, .pending)
+        XCTAssertEqual(fallbackStatus.summary, "Blocked: reason unknown")
+        XCTAssertEqual(fallbackStatus.detail, "human")
+        XCTAssertEqual(recorded.withLock { $0.map(\.taskID) }, ["task_chore_fallback"])
+    }
+
+    func testStandaloneBlockedRevisionRendersEngineBlockStateAndFallback() throws {
+        var standalone = task(id: "task_rev_3", kind: "revision")
+        standalone.status = "blocked"
+        standalone.prURL = nil
+        standalone.revisionParentPrUrl = "https://github.com/spinyfin/mono/pull/4100"
+        standalone.blockedReason = "dependency"
+        standalone.blockState = WorkItemBlockState(
+            summary: "Revision: waiting for dependencies",
+            needsHumanAction: false,
+            details: [],
+            prerequisites: [
+                WorkBlockedPrerequisite(
+                    workItemID: "task_rev_2",
+                    productID: "prod_1",
+                    prURL: nil,
+                    summary: "Waiting for revision R2 (Address review) to finish",
+                    humanActionLabel: nil,
+                    needsHumanAction: false
+                ),
+            ]
+        )
+        let pending = status(standalone, .revision, context: WorkCardSnapshotContext(column: .doing))
+        XCTAssertEqual(pending.tone, .pending)
+        XCTAssertEqual(pending.symbol, "arrow.triangle.2.circlepath")
+        XCTAssertEqual(pending.summary, "Revision: waiting for dependencies")
+        XCTAssertEqual(pending.prerequisites.map(\.summary), ["Waiting for revision R2 (Address review) to finish"])
+
+        standalone.blockState = WorkItemBlockState(
+            summary: "Revision: needs attention",
+            needsHumanAction: true,
+            details: ["Needs operator answer"],
+            prerequisites: []
+        )
+        let attention = status(standalone, .revision, context: WorkCardSnapshotContext(column: .doing))
+        XCTAssertEqual(attention.tone, .attention)
+        XCTAssertEqual(attention.summary, "Revision: needs attention")
+        XCTAssertEqual(attention.detail, "Needs operator answer")
+
+        // Fallback when engine blockedStatusSummary and blockState are absent.
+        standalone.blockState = nil
+        standalone.blockedReason = "human"
+        let fallback = status(standalone, .revision, context: WorkCardSnapshotContext(column: .doing))
+        XCTAssertEqual(fallback.tone, .pending)
+        XCTAssertEqual(fallback.summary, "Revision: blocked — reason unknown")
+    }
 }

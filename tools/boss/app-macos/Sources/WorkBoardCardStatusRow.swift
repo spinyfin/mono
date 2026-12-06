@@ -21,6 +21,7 @@ struct WorkBoardCardStatusRow: View, @MainActor Equatable {
     var onFocusAgent: (() -> Void)? = nil
     var onRevealFindings: (() -> Void)? = nil
     var onRevealRevision: (() -> Void)? = nil
+    var onRevealPrerequisite: ((WorkBlockedPrerequisite) -> Void)? = nil
     var onRevisionHover: ((Bool) -> Void)? = nil
     /// Optional counter for tooltip-bearing button body evaluations.
     var didEvaluateStatus: ((WorkCardStatus.Kind) -> Void)? = nil
@@ -34,7 +35,8 @@ struct WorkBoardCardStatusRow: View, @MainActor Equatable {
                 WorkBoardCardStatusButton(
                     status: status, isPresented: presented == status.id, presented: $presented,
                     onCheckWorker: onCheckWorker, onFocusAgent: onFocusAgent, onRevealFindings: onRevealFindings,
-                    onRevealRevision: onRevealRevision, onRevisionHover: onRevisionHover,
+                    onRevealRevision: onRevealRevision, onRevealPrerequisite: onRevealPrerequisite,
+                    onRevisionHover: onRevisionHover,
                     didEvaluateStatus: didEvaluateStatus
                 )
                 .equatable()
@@ -56,6 +58,7 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
     let onFocusAgent: (() -> Void)?
     let onRevealFindings: (() -> Void)?
     let onRevealRevision: (() -> Void)?
+    let onRevealPrerequisite: ((WorkBlockedPrerequisite) -> Void)?
     let onRevisionHover: ((Bool) -> Void)?
     let didEvaluateStatus: ((WorkCardStatus.Kind) -> Void)?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -97,7 +100,8 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
                 status: status,
                 onFocusAgent: onFocusAgent.map { action in { presented = nil; action() } },
                 onRevealFindings: onRevealFindings.map { action in { presented = nil; action() } },
-                onRevealRevision: onRevealRevision.map { action in { presented = nil; action() } }
+                onRevealRevision: onRevealRevision.map { action in { presented = nil; action() } },
+                onRevealPrerequisite: onRevealPrerequisite.map { action in { prereq in presented = nil; action(prereq) } }
             )
         }
         .onHover { hovering in
@@ -112,12 +116,43 @@ struct WorkCardStatusPopoverContent: View {
     var onFocusAgent: (() -> Void)? = nil
     var onRevealFindings: (() -> Void)? = nil
     var onRevealRevision: (() -> Void)? = nil
+    var onRevealPrerequisite: ((WorkBlockedPrerequisite) -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             WorkCardStatusDetail(status: status, detailsExpanded: detailsExpanded)
             ForEach(status.blockerLinks, id: \.url) { blocker in
                 Link(blocker.name, destination: blocker.url)
+            }
+            if !status.prerequisites.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(status.prerequisites) { prereq in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(prereq.summary)
+                                .font(.caption)
+                                .textSelection(.enabled)
+                            HStack(spacing: 8) {
+                                if let actionLabel = prereq.humanActionLabel, !actionLabel.isEmpty {
+                                    Text(actionLabel)
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(prereq.needsHumanAction ? Color.red : Color.secondary)
+                                }
+                                if let rawPR = prereq.prURL, let prURL = URL(string: rawPR),
+                                   ["https", "http"].contains(prURL.scheme?.lowercased() ?? "") {
+                                    Link("Open PR", destination: prURL)
+                                        .font(.caption2)
+                                }
+                                if let onRevealPrerequisite {
+                                    Button(prereq.workItemID.hasPrefix("proj_") ? "Show project" : "Show card") {
+                                        onRevealPrerequisite(prereq)
+                                    }
+                                    .font(.caption2)
+                                    .buttonStyle(.link)
+                                }
+                            }
+                        }
+                    }
+                }
             }
             ForEach(status.builds, id: \.url) { build in
                 Link(build.name, destination: build.url)

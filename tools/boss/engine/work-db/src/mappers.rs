@@ -368,6 +368,9 @@ pub(crate) fn map_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         review_blocked_reason: None,
         review_blocked_category: None,
         merge_blocking_state: None,
+        blocked_prerequisites: Vec::new(),
+        block_state: None,
+        revision_block_state: None,
         // Derived; populated after mapping by attach_navigator.
         navigator: None,
         // Resolved per-task doc-link state. Computed by

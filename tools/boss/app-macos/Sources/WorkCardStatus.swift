@@ -139,6 +139,7 @@ struct WorkCardStatus: Equatable, Identifiable {
     var blockerLinks: [BuildLink] = []
     var linkTitle: String = "Open pull request"
     var workerPersona: String? = nil
+    var prerequisites: [WorkBlockedPrerequisite] = []
 
     private struct ResolvedReview {
         let status: WorkCardStatus
@@ -615,8 +616,12 @@ struct WorkCardStatus: Equatable, Identifiable {
         }
     }
 
-    private static func blockerLinks(from blockers: [WaitBlockerRef]) -> [BuildLink] {
+    private static func blockerLinks(
+        from blockers: [WaitBlockerRef],
+        excludingWorkItemIDs coveredIDs: Set<String> = []
+    ) -> [BuildLink] {
         blockers.compactMap { blocker in
+            if coveredIDs.contains(blocker.workItemID) { return nil }
             guard let raw = blocker.prURL, let url = URL(string: raw),
                   ["https", "http"].contains(url.scheme)
             else { return nil }
@@ -626,50 +631,147 @@ struct WorkCardStatus: Equatable, Identifiable {
         }
     }
 
+    private static func filteredDetailLines(
+        _ rawDetail: String?,
+        excludingSummaries excluded: [String],
+        blockers: [WaitBlockerRef],
+        prerequisites: [WorkBlockedPrerequisite]
+    ) -> String {
+        let coveredIDs = Set(prerequisites.map(\.workItemID))
+        let coveredBlockerLines: Set<String> = Set(
+            blockers
+                .filter { coveredIDs.contains($0.workItemID) }
+                .map { blocker in
+                    let state = blocker.stateLabel ?? blocker.status
+                    if let pr = blocker.prLabel, !pr.isEmpty {
+                        return "\(blocker.title) — \(pr) (\(state))"
+                    }
+                    if let shortID = blocker.shortID {
+                        let prefix = blocker.kind == "project" ? "P" : "T"
+                        return "\(prefix)\(shortID): \(blocker.title) (\(state))"
+                    }
+                    return "\(blocker.title) (\(state))"
+                }
+        )
+        let lines = (rawDetail ?? "")
+            .split(separator: "\n")
+            .map(String.init)
+            .filter { line in
+                !line.isEmpty && !excluded.contains(line) && !coveredBlockerLines.contains(line)
+            }
+        return lines.joined(separator: "\n")
+    }
+
     private static func revision(_ task: WorkTask, context: WorkCardSnapshotContext, pr: URL?) -> Self {
         let active = pr != nil && task.hasInProgressRevision
+        let blockedRevision = active && task.inRevisionBlockedOnly
         if active, let engineStatus = task.inProgressRevisionStatus {
             if engineStatus.reasonUnknown {
                 RevisionPopoverDiagnostics.reportUnknownRevisionBlock(task: task, pr: pr, hasEngineSummary: true)
             }
+            let revBlock = task.revisionBlockState
+            let prerequisites = revBlock?.prerequisites ?? task.blockedPrerequisites
+            let coveredIDs = Set(prerequisites.map(\.workItemID))
+            let needsHumanAction = (revBlock?.needsHumanAction == true)
+                || prerequisites.contains(where: \.needsHumanAction)
+            let tone: Tone = needsHumanAction ? .attention : toneFromEngine(engineStatus.tone)
             let summary = "Revision: \(engineStatus.summary)"
-            let detailLines = (engineStatus.detail ?? "")
-                .split(separator: "\n")
-                .map(String.init)
-                .filter { !$0.isEmpty && $0 != summary && $0 != engineStatus.summary }
+            let detail = filteredDetailLines(
+                engineStatus.detail,
+                excludingSummaries: [summary, engineStatus.summary],
+                blockers: engineStatus.blockers,
+                prerequisites: prerequisites
+            )
             var result = Self(
                 id: .revision,
-                tone: toneFromEngine(engineStatus.tone),
+                tone: tone,
                 symbol: "arrow.triangle.2.circlepath",
                 summary: summary,
-                detail: detailLines.joined(separator: "\n"),
-                link: pr
+                detail: detail,
+                link: pr,
+                prerequisites: prerequisites
             )
-            result.blockerLinks = blockerLinks(from: engineStatus.blockers)
+            result.blockerLinks = blockerLinks(from: engineStatus.blockers, excludingWorkItemIDs: coveredIDs)
             return result
         }
-        let blocked = active && task.inRevisionBlockedOnly
-        let reasons = context.inReviewRevisions.compactMap(\.blockedReason)
-        let actionable = ["human", "review_feedback", "merge_conflict", "ci_failure_exhausted", "deletion_signoff"]
-        let needsHuman = reasons.contains { actionable.contains($0) }
-        let summary: String
-        if !blocked {
-            summary = active ? "Revision: queued or running" : "Revision: none in flight"
-        } else if needsHuman {
-            summary = "Revision: needs attention"
-        } else if reasons.contains("dependency") {
-            summary = "Revision: waiting for dependencies"
-        } else {
+        if blockedRevision {
+            if let revBlock = task.revisionBlockState {
+                if revBlock.summary.localizedCaseInsensitiveContains("reason unknown") {
+                    RevisionPopoverDiagnostics.reportUnknownRevisionBlock(task: task, pr: pr, hasEngineSummary: true)
+                }
+                return Self(id: .revision, tone: revBlock.needsHumanAction ? .attention : .pending,
+                            symbol: "arrow.triangle.2.circlepath",
+                            summary: revBlock.summary,
+                            detail: revBlock.details.joined(separator: "\n"),
+                            link: pr,
+                            prerequisites: revBlock.prerequisites)
+            }
             RevisionPopoverDiagnostics.reportUnknownRevisionBlock(task: task, pr: pr, hasEngineSummary: false)
-            summary = "Revision: blocked — reason unknown"
+            let reasons = context.inReviewRevisions.compactMap(\.blockedReason)
+            return Self(id: .revision, tone: .pending,
+                        symbol: "arrow.triangle.2.circlepath",
+                        summary: "Revision: blocked — reason unknown",
+                        detail: reasons.joined(separator: "\n"), link: pr,
+                        prerequisites: task.blockedPrerequisites)
         }
-        return Self(
-            id: .revision,
-            tone: blocked ? (needsHuman ? .attention : .pending) : active ? .progress : .neutral,
-            symbol: "arrow.triangle.2.circlepath",
-            summary: summary,
-            detail: reasons.joined(separator: "\n"),
-            link: pr
-        )
+        if task.status == "blocked" {
+            let symbol = task.kind == "revision" ? "arrow.triangle.2.circlepath" : "exclamationmark.octagon.fill"
+            if let engineStatus = task.blockedStatusSummary {
+                if engineStatus.reasonUnknown {
+                    RevisionPopoverDiagnostics.reportUnknownRevisionBlock(task: task, pr: pr, hasEngineSummary: true)
+                }
+                let blockState = task.blockState
+                let prerequisites = blockState?.prerequisites ?? task.blockedPrerequisites
+                let coveredIDs = Set(prerequisites.map(\.workItemID))
+                let needsHumanAction = (blockState?.needsHumanAction == true)
+                    || prerequisites.contains(where: \.needsHumanAction)
+                let tone: Tone = needsHumanAction ? .attention : toneFromEngine(engineStatus.tone)
+                let summary = engineStatus.summary
+                let detail = filteredDetailLines(
+                    engineStatus.detail,
+                    excludingSummaries: [summary],
+                    blockers: engineStatus.blockers,
+                    prerequisites: prerequisites
+                )
+                var result = Self(
+                    id: .revision,
+                    tone: tone,
+                    symbol: symbol,
+                    summary: summary,
+                    detail: detail,
+                    link: pr,
+                    prerequisites: prerequisites
+                )
+                result.blockerLinks = blockerLinks(from: engineStatus.blockers, excludingWorkItemIDs: coveredIDs)
+                return result
+            }
+            if let blockState = task.blockState {
+                if blockState.summary.localizedCaseInsensitiveContains("reason unknown") {
+                    RevisionPopoverDiagnostics.reportUnknownRevisionBlock(task: task, pr: pr, hasEngineSummary: true)
+                }
+                return Self(id: .revision, tone: blockState.needsHumanAction ? .attention : .pending,
+                            symbol: symbol,
+                            summary: blockState.summary,
+                            detail: blockState.details.joined(separator: "\n"),
+                            link: pr,
+                            prerequisites: blockState.prerequisites)
+            }
+            RevisionPopoverDiagnostics.reportUnknownRevisionBlock(task: task, pr: pr, hasEngineSummary: false)
+            let fallbackSummary = task.kind == "revision"
+                ? "Revision: blocked — reason unknown"
+                : "Blocked: reason unknown"
+            let detail = (task.blockedDetail?.isEmpty == false ? task.blockedDetail : nil)
+                ?? task.blockedReason
+                ?? ""
+            return Self(id: .revision, tone: .pending,
+                        symbol: symbol,
+                        summary: fallbackSummary,
+                        detail: detail, link: pr,
+                        prerequisites: task.blockedPrerequisites)
+        }
+        return Self(id: .revision, tone: active ? .progress : .neutral,
+                    symbol: "arrow.triangle.2.circlepath",
+                    summary: active ? "Revision: queued or running" : "Revision: none in flight",
+                    detail: "", link: pr)
     }
 }

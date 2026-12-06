@@ -882,6 +882,7 @@ pub use trunk_merge_intents::{
     TRUNK_INTENT_AWAITING_RESUBMIT, TRUNK_INTENT_SUBMIT_FAILED, TRUNK_INTENT_SUPERSEDED_BY_CONFLICT,
     TRUNK_INTENT_WITHDRAW,
 };
+mod blocked_prerequisites;
 pub mod board_caches;
 mod board_notifications;
 mod board_patch;
