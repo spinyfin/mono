@@ -806,7 +806,7 @@ impl WorkDb {
         let mut conn = self.connect()?;
         let mut tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let execution = query_execution(&tx, execution_id).require("execution", execution_id)?;
-        if execution.status.is_terminal() {
+        if execution.status.is_terminal() || execution.status == ExecutionStatus::WaitingDependency {
             return Ok(None);
         }
         if !execution.status.is_live() {
@@ -864,6 +864,21 @@ impl WorkDb {
             diagnostic.push_str(&format!("\n\n{}\n\n{}", question.text, question.explanation));
         }
         let trimmed = diagnostic.trim();
+        let mut pending = PendingEvents::new();
+
+        if let Some(completion) = crate::prerequisite_edge_resolution::try_finish_edge_answered_completion(
+            &tx,
+            &mut pending,
+            &execution,
+            trimmed,
+            &now,
+            original_lease_id.clone(),
+            original_workspace_id.clone(),
+        )? {
+            commit_and_publish(tx, pending, &self.event_bus)?;
+            return Ok(Some(completion));
+        }
+
         tx.execute(
             "UPDATE work_executions
              SET status = 'failed',
@@ -883,7 +898,6 @@ impl WorkDb {
         // a task does. The question card is what makes the decision answerable,
         // so folding the question into a `worker_failed` detail would leave
         // the row looking failed when it is waiting on a human.
-        let mut pending = PendingEvents::new();
         let auto_split = question.filter(|q| q.answer_type.over_limit_split().is_some());
         let auto_applied = if let (Some(question), Some(task)) = (
             auto_split,
@@ -901,26 +915,9 @@ impl WorkDb {
         } else {
             false
         };
-        // An edge may have answered the declaration before this completion
-        // terminalized the asking run. Do not create a fallback or park again.
-        let edge_answer = tx.query_row(
-            &format!("{} WHERE execution_id = ?1 AND status = 'answered' AND answered_by = 'dependency_edge' ORDER BY answered_at DESC LIMIT 1", crate::mappers::OPERATOR_QUESTION_RECORD_SELECT),
-            [execution_id],
-            crate::mappers::map_question,
-        ).optional()?;
-        if let Some(record) = &edge_answer {
-            crate::task_status_audit::execute(
-                &tx,
-                "edge_answer_completion",
-                "engine",
-                "UPDATE tasks SET status = 'todo', blocked_reason = NULL, blocked_detail = NULL, autostart = 1, last_status_actor = 'engine', updated_at = ?2 WHERE id = ?1 AND status = 'active'",
-                params![work_item_id, now],
-            )?;
-            crate::prerequisite_edge_resolution::queue_after_edge(&tx, &work_item_id, &record.question)?;
-        }
         let mut attentions = Vec::new();
         let mut preserved_attentions = Vec::new();
-        if !auto_applied && edge_answer.is_none() {
+        if !auto_applied {
             if let Some(question) = auto_split {
                 let proposal_id: String = tx.query_row(
                     "SELECT id FROM worker_proposals WHERE execution_id = ?1 AND kind = 'run_done' AND state = 'applied' ORDER BY created_at DESC, id DESC LIMIT 1",
@@ -1009,7 +1006,14 @@ impl WorkDb {
                         )
                 })
             {
-                super::pr_flow::withdraw_questions(&tx, &work_item_id, "task_not_parkable")?;
+                crate::prerequisite_edge_resolution::withdraw_unparkable_questions_preserving_pending(
+                    &tx,
+                    &work_item_id,
+                    execution_id,
+                    pending_gatekeeper,
+                    question,
+                    &mut attentions,
+                )?;
             }
         }
 

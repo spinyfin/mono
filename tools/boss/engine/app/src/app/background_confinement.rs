@@ -56,6 +56,17 @@ impl ServerState {
             {
                 return None;
             }
+            if matches!(peer, PeerClass::BackgroundCoordinator)
+                && let R::ResolveGatekeeperEvent { event_id, .. } = request
+                && self
+                    .work_db
+                    .get_gatekeeper_event(event_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|ev| ev.disposition == Some(boss_protocol::GatekeeperDisposition::QuestionWithdrawn))
+            {
+                return None;
+            }
             // These human-only boundaries remain closed for background sessions.
             // Pending questions are resolved via ResolveGatekeeperEvent, never
             // AnswerOperatorQuestion.

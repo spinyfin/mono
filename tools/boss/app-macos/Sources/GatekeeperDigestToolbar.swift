@@ -237,6 +237,9 @@ private struct GatekeeperPopoverRow: View {
     let onReveal: () -> Void
 
     private var summaryLine: String {
+        if let withdrawnHeadline = detail.event.withdrawnOutcomeHeadline {
+            return withdrawnHeadline
+        }
         if let summary = detail.event.decisionSummary,
            !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return summary
@@ -329,31 +332,33 @@ struct GatekeeperFilterPillBar: View {
     let summary: GatekeeperDigestSummary
 
     var body: some View {
-        HStack(spacing: 6) {
-            ForEach(GatekeeperDigestFilter.allCases) { filter in
-                let count = summary.count(for: filter)
-                let isSelected = selection == filter
-                let isDegradedPill = filter == .bypassed && count > 0
-                Button {
-                    selection = filter
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(filter.label)
-                        if count > 0 || filter == .all {
-                            Text("\(count)")
-                                .monospacedDigit()
-                                .opacity(isSelected ? 0.9 : 0.7)
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(GatekeeperDigestFilter.allCases) { filter in
+                    let count = summary.count(for: filter)
+                    let isSelected = selection == filter
+                    let isDegradedPill = filter == .bypassed && count > 0
+                    Button {
+                        selection = filter
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(filter.label)
+                            if count > 0 || filter == .all {
+                                Text("\(count)")
+                                    .monospacedDigit()
+                                    .opacity(isSelected ? 0.9 : 0.7)
+                            }
                         }
+                        .font(.caption.weight(isSelected ? .semibold : .medium))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule().fill(pillFill(isSelected: isSelected, isDegraded: isDegradedPill))
+                        )
+                        .foregroundStyle(pillForeground(isSelected: isSelected, isDegraded: isDegradedPill))
                     }
-                    .font(.caption.weight(isSelected ? .semibold : .medium))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(
-                        Capsule().fill(pillFill(isSelected: isSelected, isDegraded: isDegradedPill))
-                    )
-                    .foregroundStyle(pillForeground(isSelected: isSelected, isDegraded: isDegradedPill))
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
         }
     }
@@ -393,7 +398,7 @@ struct GatekeeperDispositionBadge: View {
             return .blue
         case .forwarded, .raisedCard:
             return .purple
-        case .supersededByOperator:
+        case .supersededByOperator, .supersededByNewerEvent, .questionWithdrawn:
             return .secondary
         default:
             return event.state.isActive ? .teal : .secondary

@@ -1574,6 +1574,15 @@ impl WorkDb {
                 current.status
             );
         }
+        tx.execute(
+            "UPDATE worker_proposals
+             SET state = 'superseded',
+                 decided_by = 'policy',
+                 decided_at = ?2,
+                 decision_reason = 'superseded when a resumed run started on the same execution'
+             WHERE execution_id = ?1 AND kind = 'run_done' AND state IN ('proposed', 'applied')",
+            params![execution_id, now],
+        )?;
 
         // Auto-advance the work item's kanban status to `active` so
         // the card moves into the Doing column when work begins.

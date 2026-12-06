@@ -292,6 +292,13 @@ pub(crate) fn supersede_active_events_for_item_in_tx(
              WHERE work_item_id = ?1 AND status = 'pending_gatekeeper'",
             [work_item_id],
         )?;
+    } else {
+        conn.execute(
+            "UPDATE operator_questions
+             SET status = 'withdrawn', withdrawn_reason = 'superseded_by_newer_event'
+             WHERE work_item_id = ?1 AND execution_id = ?2 AND status = 'pending_gatekeeper'",
+            params![work_item_id, incoming_execution_id],
+        )?;
     }
     Ok(changed)
 }
@@ -495,10 +502,10 @@ pub(crate) fn restore_and_promote_queued_questions_in_tx(
     for (ev_id, state) in &snapshot.active_events {
         conn.execute(
             "UPDATE gatekeeper_events
-             SET state = ?2, disposition = NULL, resolved_at = NULL
+             SET state = ?2, disposition = NULL, decision_summary = NULL, resolved_at = NULL
              WHERE id = ?1
                AND state = 'resolved'
-               AND disposition = 'superseded_by_operator'",
+               AND disposition IN ('superseded_by_operator', 'question_withdrawn')",
             params![ev_id, state],
         )?;
     }
@@ -770,7 +777,9 @@ fn create_question_fallback(conn: &Connection, event: &GatekeeperEvent) -> Resul
             .query_row(
                 "SELECT COALESCE(original_question_json, question_json)
                  FROM operator_questions
-                 WHERE id = ?1 AND status = 'withdrawn' AND withdrawn_reason = 'task_not_parkable'",
+                 WHERE id = ?1
+                   AND (status = 'pending_gatekeeper'
+                        OR (status = 'withdrawn' AND withdrawn_reason = 'task_not_parkable'))",
                 [oq_id],
                 |row| row.get(0),
             )
@@ -940,16 +949,16 @@ pub(crate) fn ingress_operator_question_in_tx(
     if !parkable {
         // Keep the typed answer contract even when the task itself cannot park.
         let question_id = next_id("oq");
-        let preserved = insert_question_row(
-            conn,
-            &task,
-            (execution_id, proposal_id, &question_id),
-            question,
-            worker,
-            ("withdrawn", None),
-        )?;
-        sinks.preserved_attentions.extend(preserved);
         if let Some(disposition) = cap_disposition {
+            let preserved = insert_question_row(
+                conn,
+                &task,
+                (execution_id, proposal_id, &question_id),
+                question,
+                worker,
+                ("withdrawn", None),
+            )?;
+            sinks.preserved_attentions.extend(preserved);
             let event = GatekeeperEvent::builder()
                 .id(event_id.clone())
                 .work_item_id(task.id.clone())
@@ -1002,10 +1011,15 @@ pub(crate) fn ingress_operator_question_in_tx(
             .created_at(now)
             .build();
         insert_gatekeeper_event_row(conn, &event)?;
-        conn.execute(
-            "UPDATE operator_questions SET gatekeeper_event_id = ?2 WHERE id = ?1",
-            params![question_id, event_id],
+        let preserved = insert_question_row(
+            conn,
+            &task,
+            (execution_id, proposal_id, &question_id),
+            question,
+            worker,
+            ("pending_gatekeeper", Some(&event_id)),
         )?;
+        sinks.preserved_attentions.extend(preserved);
         return Ok(GatekeeperIngressOutcome::Queued {
             event_id,
             operator_question_id: Some(question_id),
@@ -1400,6 +1414,14 @@ fn promote_gatekeeper_event_passthrough_in_tx(
         }
         GatekeeperTriggerKind::UnparkableQuestion => {
             question_attention = create_question_fallback(tx, &event)?;
+            if let Some(oq_id) = event.operator_question_id.as_deref() {
+                tx.execute(
+                    "UPDATE operator_questions
+                     SET status = 'withdrawn', withdrawn_reason = 'task_not_parkable'
+                     WHERE id = ?1 AND status = 'pending_gatekeeper'",
+                    [oq_id],
+                )?;
+            }
         }
         GatekeeperTriggerKind::LiveBlocked | GatekeeperTriggerKind::EffortEscalation => {
             // The `work_attention_items` row pausing auto-nudges is already filed.
@@ -1648,6 +1670,24 @@ impl WorkDb {
         let promoted = promote_gatekeeper_event_passthrough_in_tx(&tx, &mut pending, event_id, disposition, &now)?;
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(promoted)
+    }
+
+    /// Return gatekeeper events claimed by `spawn_token` whose pending worker
+    /// question was withdrawn (`disposition = 'question_withdrawn'`), oldest
+    /// first, so the dispatcher can inform the coordinator generation.
+    pub fn withdrawn_gatekeeper_events_for_spawn_token(&self, spawn_token: &str) -> Result<Vec<GatekeeperEvent>> {
+        if spawn_token.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(&format!(
+            "{GATEKEEPER_EVENT_SELECT}
+             WHERE coordinator_spawn_token = ?1
+               AND state = 'resolved'
+               AND disposition = 'question_withdrawn'
+             ORDER BY CAST(COALESCE(resolved_at, created_at) AS INTEGER) ASC, id ASC"
+        ))?;
+        collect_rows(stmt.query_map([spawn_token], map_gatekeeper_event)?)
     }
 
     /// Atomically promote every active `gatekeeper_events` row whose age from

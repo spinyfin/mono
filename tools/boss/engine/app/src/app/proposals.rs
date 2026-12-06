@@ -556,9 +556,9 @@ pub(super) async fn submit_for_caller(
     canonical_json: &str,
     idempotency_key: &str,
 ) -> std::result::Result<Submission, ProposalSubmissionError> {
-    // Ended peers may recover an acknowledgement, but cannot create new work.
+    // Ended or parked-on-dependency peers may recover an acknowledgement, but cannot create new work.
     match work_db.get_execution(&caller.execution_id) {
-        Ok(execution) if execution.status.is_terminal() => {
+        Ok(execution) if execution.status.is_terminal() || execution.status == ExecutionStatus::WaitingDependency => {
             match work_db.find_worker_proposal_by_idempotency_key(&caller.execution_id, idempotency_key) {
                 Ok(Some(proposal)) if proposal.kind == kind => {
                     return Ok(Submission::Replayed(proposal));

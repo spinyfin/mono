@@ -1515,6 +1515,10 @@ mod floor_tests {
             Box::new(|c| super::super::schema_gatekeeper_guard::migrate(c).unwrap()),
         ));
         steps.push((
+            super::super::schema_gatekeeper_withdrawn::MIGRATION_ID,
+            Box::new(|c| super::super::schema_gatekeeper_withdrawn::migrate(c).unwrap()),
+        ));
+        steps.push((
             super::super::attentions::lifecycle::MIGRATION_ID,
             Box::new(|c| super::super::attentions::lifecycle::migrate(c).unwrap()),
         ));

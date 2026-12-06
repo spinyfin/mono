@@ -112,6 +112,95 @@ final class GatekeeperDigestTests: XCTestCase {
         XCTAssertTrue(bypassed.allSatisfy(\.event.isPassthrough))
     }
 
+    func testWithdrawnQuestionDisplaysPlainReasonExcludesBypassedAndSupportsFilter() {
+        let epoch = Int(referenceNow.timeIntervalSince1970)
+        let prereqWithdrawn = GatekeeperEventDetail(
+            event: GatekeeperEvent(
+                id: "gk_wd_prereq",
+                workItemID: "task_dep",
+                productID: "prod_1",
+                executionID: "exec_wd_1",
+                createdAt: String(epoch - 120),
+                originalPayloadJSON: """
+                {"outcome":"blocked","question":{"text":"Wait for Prereq?","explanation":"Ctx","answer_type":{"kind":"link_prerequisite_task","work_item_id":"task_p","name":"Prereq"}}}
+                """,
+                state: .resolved,
+                taskDescriptionSHA256: "sha",
+                taskSnapshotUpdatedAt: String(epoch - 130),
+                triggerKind: .operatorQuestion,
+                decisionSummary: "question withdrawn: task_not_parkable",
+                disposition: .questionWithdrawn,
+                operatorQuestionID: "oq_wd_1",
+                proposalID: "prp_wd_1",
+                resolvedAt: String(epoch - 115),
+                resultQuestionID: nil,
+                startedAt: String(epoch - 118)
+            ),
+            actions: []
+        )
+        let restartedWithdrawn = GatekeeperEventDetail(
+            event: GatekeeperEvent(
+                id: "gk_wd_restart",
+                workItemID: "task_restart",
+                productID: "prod_1",
+                executionID: "exec_wd_2",
+                createdAt: String(epoch - 240),
+                originalPayloadJSON: #"{"reason":"test"}"#,
+                state: .resolved,
+                taskDescriptionSHA256: "sha",
+                taskSnapshotUpdatedAt: String(epoch - 250),
+                triggerKind: .operatorQuestion,
+                decisionSummary: "question withdrawn: restarted_without_answer",
+                disposition: .questionWithdrawn,
+                operatorQuestionID: "oq_wd_2",
+                proposalID: "prp_wd_2",
+                resolvedAt: String(epoch - 235),
+                resultQuestionID: nil,
+                startedAt: nil
+            ),
+            actions: []
+        )
+        let answered = makeDetail(id: "gk_ans_ok", createdAt: epoch - 60, disposition: .answered)
+        let events = [answered, prereqWithdrawn, restartedWithdrawn]
+
+        XCTAssertFalse(prereqWithdrawn.event.isPassthrough)
+        XCTAssertEqual(prereqWithdrawn.event.statusBadgeLabel, "Withdrawn")
+        XCTAssertEqual(
+            prereqWithdrawn.event.withdrawnOutcomeHeadline,
+            "Withdrawn: the task already waits on that prerequisite"
+        )
+        XCTAssertEqual(
+            restartedWithdrawn.event.withdrawnOutcomeHeadline,
+            "Withdrawn: the worker restarted before the question was answered"
+        )
+
+        let summary = GatekeeperDigestSummary.compute(from: events, window: .hours24, now: referenceNow)
+        XCTAssertEqual(summary.total, 3)
+        XCTAssertEqual(summary.answeredBucketCount, 1)
+        XCTAssertEqual(summary.withdrawn, 2)
+        XCTAssertEqual(summary.bypassed, 0)
+        XCTAssertFalse(
+            GatekeeperDigestChrome.isDegraded(summary24h: summary, isUnhealthy: false),
+            "withdrawn questions must not trigger degraded passthrough"
+        )
+        XCTAssertEqual(summary.headline, "3 questions (24h): 1 answered, 2 withdrawn")
+
+        XCTAssertTrue(
+            GatekeeperDigestChrome.filteredEvents(from: events, window: .hours24, filter: .bypassed, now: referenceNow)
+                .isEmpty
+        )
+        XCTAssertEqual(
+            GatekeeperDigestChrome.filteredEvents(from: events, window: .hours24, filter: .withdrawn, now: referenceNow)
+                .map(\.id),
+            ["gk_wd_prereq", "gk_wd_restart"]
+        )
+        XCTAssertEqual(
+            GatekeeperDigestChrome.filteredEvents(from: events, window: .hours24, filter: .all, now: referenceNow)
+                .count,
+            3
+        )
+    }
+
     // MARK: - Window, product, and disposition filters
 
     func testTimeWindowProductAndDispositionFilters() {

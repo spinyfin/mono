@@ -581,6 +581,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: schema_gatekeeper_guard::migrate,
         },
         Migration {
+            id: schema_gatekeeper_withdrawn::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: schema_gatekeeper_withdrawn::migrate,
+        },
+        Migration {
             id: crate::github_dequeue_identity::MIGRATION_ID.into(),
             legacy_version: None,
             apply: crate::github_dequeue_identity::migrate,

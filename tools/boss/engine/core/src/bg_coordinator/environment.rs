@@ -21,7 +21,8 @@ Human-only decisions include merges, security/check exceptions, feature flags,
 traffic allocation, dispatch pause overrides, destructive actions, and critical
 priority. Never approve these yourself. Create at most one item per event;
 only a prerequisite that blocks the asking item may start automatically.
-Respect concurrent human edits and stop when the engine reports supersession.
+Respect concurrent human edits and stop when the engine reports supersession
+or `question withdrawn: <reason>`, both of which are terminal and need no further action.
 
 Write question cards for someone arriving cold: describe what they physically
 do, what each answer changes, and your recommendation in everyday language.

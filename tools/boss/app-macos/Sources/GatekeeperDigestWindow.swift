@@ -317,6 +317,9 @@ struct GatekeeperDigestEventCard: View {
     }
 
     private var headlineText: String {
+        if let withdrawnHeadline = detail.event.withdrawnOutcomeHeadline {
+            return withdrawnHeadline
+        }
         if let summary = detail.event.decisionSummary,
            !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return summary
@@ -499,7 +502,12 @@ struct GatekeeperBeforeAfterInspector: View {
                 .foregroundStyle(.secondary)
 
             VStack(alignment: .leading, spacing: 8) {
-                if let summary = detail.event.decisionSummary,
+                if let withdrawnHeadline = detail.event.withdrawnOutcomeHeadline {
+                    Text(withdrawnHeadline)
+                        .font(.callout.weight(.medium))
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if let summary = detail.event.decisionSummary,
                    !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Text(summary)
                         .font(.callout.weight(.medium))
@@ -510,6 +518,8 @@ struct GatekeeperBeforeAfterInspector: View {
                 if detail.actions.isEmpty {
                     Text(detail.event.isPassthrough
                          ? "Bypassed coordinator — original worker question passed through unchanged."
+                         : detail.event.disposition == .questionWithdrawn
+                         ? "The engine withdrew this worker question before any coordinator mutation was needed; nothing bypassed to you."
                          : "No mutations recorded for this event.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
