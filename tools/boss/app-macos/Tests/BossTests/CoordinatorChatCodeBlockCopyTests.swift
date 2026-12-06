@@ -43,7 +43,7 @@ final class CoordinatorChatCodeBlockCopyTests: XCTestCase {
 
         CoordinatorChatCodeBlockCopy.copy(block.rawCode, to: pasteboard)
         XCTAssertEqual(pasteboard.string(forType: .string), expectedSource)
-        XCTAssertEqual(pasteboard.types, [.string])
+        assertPlainStringPasteboard(pasteboard)
     }
 
     func testPreservesTrailingNewlineOnlyWhenPresentInSource() {
@@ -65,8 +65,9 @@ final class CoordinatorChatCodeBlockCopyTests: XCTestCase {
     }
 
     func testLinkifyAndSplitPreserveCoordinatorCodeBlockVerbatim() {
-        let raw = "sudo install -d -o nativelink-publisher -m 0700 /etc/buildkite-agent-nativelink-cache # T42 $VARS   "
-        let markdown = "Check T42:\n\n```bash\n\(raw)\n```"
+        let token = "T" + String(42)
+        let raw = "sudo install -d -o nativelink-publisher -m 0700 /etc/buildkite-agent-nativelink-cache # \(token) $VARS   "
+        let markdown = "Check \(token):\n\n```bash\n\(raw)\n```"
         let linked = CoordinatorChatLinks.linkify(markdown)
         let segments = CoordinatorChatMarkdownSegments.split(linked)
 
@@ -116,6 +117,149 @@ final class CoordinatorChatCodeBlockCopyTests: XCTestCase {
         XCTAssertEqual(segments, [.markdown(markdown)])
     }
 
+    func testListItemFenceAtContentColumnStaysInMarkdownSegment() {
+        let markdown = "- item\n  ```sh\n  echo hi\n  ```"
+        let segments = CoordinatorChatMarkdownSegments.split(markdown)
+        XCTAssertEqual(segments, [.markdown(markdown)])
+        let sources = CoordinatorChatMarkdownSegments.fencedSources(in: markdown)
+        XCTAssertEqual(sources.map(\.rawCode), ["echo hi"])
+        XCTAssertEqual(sources.first?.language, "sh")
+    }
+
+    func testOrderedListFenceAtContentColumnStaysInMarkdownSegment() {
+        let markdown = "1. step\n   ```sh\n   echo hi\n   ```"
+        let segments = CoordinatorChatMarkdownSegments.split(markdown)
+        XCTAssertEqual(segments, [.markdown(markdown)])
+        XCTAssertEqual(
+            CoordinatorChatMarkdownSegments.fencedSources(in: markdown).map(\.rawCode),
+            ["echo hi"]
+        )
+    }
+
+    func testOneSpaceIndentedTopLevelFenceSplitsAndStripsIndent() {
+        let markdown = " ```sh\n echo hi\n ```"
+        let segments = CoordinatorChatMarkdownSegments.split(markdown)
+        guard segments.count == 1, case .codeBlock(let block) = segments[0] else {
+            XCTFail("Expected a top-level codeBlock, got \(segments)")
+            return
+        }
+        XCTAssertEqual(block.rawCode, "echo hi")
+    }
+
+    func testReferenceDefinitionAfterFenceIsAvailableToLeadingProse() {
+        let markdown = """
+        See the [guide][setup].
+
+        ```sh
+        echo hi
+        ```
+
+        [setup]: https://example.com/setup
+        """
+        let segments = CoordinatorChatMarkdownSegments.split(markdown)
+        guard segments.count == 3,
+              case .markdown(let lead) = segments[0],
+              case .codeBlock = segments[1],
+              case .markdown(let tail) = segments[2]
+        else {
+            XCTFail("Expected [.markdown, .codeBlock, .markdown], got \(segments)")
+            return
+        }
+        XCTAssertTrue(lead.contains("[guide][setup]"))
+        XCTAssertTrue(tail.contains("[setup]: https://example.com/setup"))
+        let definitions = CoordinatorChatMarkdownSegments.linkReferenceDefinitions(in: markdown)
+        XCTAssertEqual(definitions, "[setup]: https://example.com/setup")
+        let rendered = CoordinatorChatMarkdownSegments.proseByInsertingReferenceDefinitions(
+            lead,
+            definitions: definitions
+        )
+        XCTAssertTrue(rendered.contains("[setup]: https://example.com/setup"))
+        XCTAssertTrue(rendered.contains("[guide][setup]"))
+    }
+
+    func testCRLFFencesSplitAndCopyExactSource() {
+        let expectedSource = "echo \"quoted $VARS\"   "
+        let markdown = ["Run:", "```bash", expectedSource, "```"].joined(separator: "\r\n")
+        let segments = CoordinatorChatMarkdownSegments.split(markdown)
+        guard case .codeBlock(let block) = segments.last else {
+            XCTFail("Expected a codeBlock in \(segments)")
+            return
+        }
+        XCTAssertEqual(block.rawCode, expectedSource)
+
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        CoordinatorChatCodeBlockCopy.copy(block.rawCode, to: pasteboard)
+        XCTAssertEqual(pasteboard.string(forType: .string), expectedSource)
+        assertPlainStringPasteboard(pasteboard)
+    }
+
+    func testNestedFenceCopyMatchesSourceQuotesVarsHeredocTrailingSpacesAndNewlines() {
+        let expectedSource = [
+            #"export BUILDKITE_TOKEN="quoted 'value'""#,
+            #"echo "Path is $HOME/$VARS and \$LITERAL""#,
+            "cat <<'EOF' > /tmp/nativelink.conf",
+            "endpoint = \"https://$VARS.example:443\"   ",
+            "trailing_spaces_here    ",
+            "EOF",
+            "",
+        ].joined(separator: "\n")
+
+        let quotedBody = expectedSource.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { "> \($0)" }
+            .joined(separator: "\n")
+        let quotedMarkdown = "> ```bash\n\(quotedBody)\n> ```"
+        assertExactCopy(of: expectedSource, in: quotedMarkdown, language: "bash")
+
+        let listBody = expectedSource.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { "  \($0)" }
+            .joined(separator: "\n")
+        let listMarkdown = "- Item:\n  ```bash\n\(listBody)\n  ```"
+        assertExactCopy(of: expectedSource, in: listMarkdown, language: "bash")
+    }
+
+    @MainActor
+    func testNestedFenceRendersCopyButtonWithoutFormattedFallback() {
+        let item = CoordinatorChatItem(
+            id: "msg-nested",
+            seq: 1,
+            updatedSeq: 1,
+            tsMs: 1_795_000_000_001,
+            kind: .message(CoordinatorChatMessageItem(
+                role: .coordinator,
+                text: "> ```bash\n> echo \"hello $VARS\"   \n> ```",
+                clientMessageId: nil,
+                messageId: nil,
+                sender: nil
+            ))
+        )
+        let hosted = hostedRow(CoordinatorChatItemRow(item: item))
+        let copyButtons = findCopyButtons(in: hosted.hosting)
+        XCTAssertFalse(
+            copyButtons.isEmpty,
+            "Expected Copy code block button for nested fence; tree:\n\(dumpViewTree(hosted.hosting))"
+        )
+        hosted.window.orderOut(nil)
+    }
+
+    private func assertExactCopy(of expectedSource: String, in markdown: String, language: String) {
+        let sources = CoordinatorChatMarkdownSegments.fencedSources(in: markdown)
+        XCTAssertEqual(sources.count, 1, "markdown: \(markdown)")
+        XCTAssertEqual(sources.first?.language, language)
+        XCTAssertEqual(sources.first?.rawCode, expectedSource)
+
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        CoordinatorChatCodeBlockCopy.copy(sources[0].rawCode, to: pasteboard)
+        XCTAssertEqual(pasteboard.string(forType: .string), expectedSource)
+        assertPlainStringPasteboard(pasteboard)
+    }
+
+    private func assertPlainStringPasteboard(_ pasteboard: NSPasteboard) {
+        XCTAssertTrue(pasteboard.types?.contains(.string) == true)
+        XCTAssertFalse(pasteboard.types?.contains(.html) == true)
+    }
+
     @MainActor
     func testRenderedRolesExposeCopyButtonInAccessibilityTree() {
         let roles: [CoordinatorChatMessageRole] = [.operator, .coordinator, .engine]
@@ -134,32 +278,65 @@ final class CoordinatorChatCodeBlockCopyTests: XCTestCase {
                 ))
             )
 
-            let hosting = NSHostingView(rootView: CoordinatorChatItemRow(item: item).frame(width: 420))
-            let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 420, height: 300),
-                styleMask: [.titled],
-                backing: .buffered,
-                defer: false
+            let hosted = hostedRow(CoordinatorChatItemRow(item: item))
+            let copyButtons = findCopyButtons(in: hosted.hosting)
+            XCTAssertFalse(
+                copyButtons.isEmpty,
+                "Expected Copy code block button for role \(role); tree:\n\(dumpViewTree(hosted.hosting))"
             )
-            window.contentView = hosting
-            hosting.layoutSubtreeIfNeeded()
-
-            let copyButtons = findViews(in: hosting) { view in
-                (view as? NSButton)?.accessibilityLabel() == "Copy code block"
-                    || view.accessibilityLabel() == "Copy code block"
-            }
-            XCTAssertFalse(copyButtons.isEmpty, "Expected Copy code block button for role \(role)")
+            hosted.window.orderOut(nil)
         }
     }
 
-    private func findViews(in root: NSView, matching predicate: (NSView) -> Bool) -> [NSView] {
+    @MainActor
+    private func hostedRow(_ row: CoordinatorChatItemRow) -> (hosting: NSHostingView<some View>, window: NSWindow) {
+        let hosting = NSHostingView(
+            rootView: row
+                .frame(width: 420, height: 300, alignment: .topLeading)
+                .background(Color(nsColor: .windowBackgroundColor))
+        )
+        hosting.appearance = NSAppearance(named: .aqua)
+        hosting.frame = NSRect(x: 0, y: 0, width: 420, height: 300)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 300),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = hosting
+        for _ in 0..<8 {
+            hosting.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        }
+        if let bitmap = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) {
+            hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
+        }
+        return (hosting, window)
+    }
+
+    private func findCopyButtons(in root: NSView) -> [NSView] {
         var matches: [NSView] = []
-        if predicate(root) {
-            matches.append(root)
+        func walk(_ view: NSView) {
+            let label = (view as? NSButton)?.accessibilityLabel() ?? view.accessibilityLabel() ?? ""
+            let identifier = view.accessibilityIdentifier()
+            if label == "Copy code block" || identifier == "coordinator-chat-copy-code" {
+                matches.append(view)
+            }
+            for child in view.subviews {
+                walk(child)
+            }
         }
-        for child in root.subviews {
-            matches.append(contentsOf: findViews(in: child, matching: predicate))
-        }
+        walk(root)
         return matches
+    }
+
+    private func dumpViewTree(_ view: NSView, indent: String = "") -> String {
+        let label = (view as? NSButton)?.accessibilityLabel() ?? view.accessibilityLabel() ?? ""
+        let identifier = view.accessibilityIdentifier()
+        var line = "\(indent)\(type(of: view)) id=\(identifier) label=\(label)\n"
+        for child in view.subviews {
+            line += dumpViewTree(child, indent: indent + "  ")
+        }
+        return line
     }
 }

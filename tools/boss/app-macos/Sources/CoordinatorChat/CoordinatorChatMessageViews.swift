@@ -223,8 +223,12 @@ struct CoordinatorChatStreamingRow: View, @MainActor Equatable {
 
 /// Reusable `Equatable` wrapper around `StructuredText(markdown:).bossMarkdown()`.
 ///
-/// Splits top-level fenced code blocks out of prose so each block's copy button
-/// reads its exact raw text from the message model without per-line views.
+/// Splits document-level fenced code blocks out of prose so each of those
+/// blocks' copy buttons reads its exact raw text from the message model.
+/// Fences nested in lists or quotes stay in the markdown segment; copy still
+/// uses the source slice via `CoordinatorChatCodeBlockCopyCursor`. Reference
+/// definitions from the original message are prepended onto prose segments so
+/// they keep resolving across a split.
 struct CoordinatorChatMarkdownBlockView: View, @MainActor Equatable {
     let markdown: String
 
@@ -234,32 +238,46 @@ struct CoordinatorChatMarkdownBlockView: View, @MainActor Equatable {
 
     var body: some View {
         let segments = CoordinatorChatMarkdownSegments.split(markdown)
+        let definitions = CoordinatorChatMarkdownSegments.linkReferenceDefinitions(in: markdown)
         if segments.count == 1 {
-            segmentView(segments[0])
+            segmentView(segments[0], definitions: definitions)
         } else {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
-                    segmentView(segment)
+                    segmentView(segment, definitions: definitions)
                 }
             }
         }
     }
 
     @ViewBuilder
-    private func segmentView(_ segment: CoordinatorChatMarkdownSegment) -> some View {
+    private func segmentView(
+        _ segment: CoordinatorChatMarkdownSegment,
+        definitions: String
+    ) -> some View {
         switch segment {
         case .markdown(let prose):
-            StructuredText(markdown: prose)
+            let rendered = CoordinatorChatMarkdownSegments.proseByInsertingReferenceDefinitions(
+                prose,
+                definitions: definitions
+            )
+            let nested = CoordinatorChatMarkdownSegments.fencedSources(in: prose)
+            StructuredText(markdown: rendered)
+                .environment(\.codeBlockCopyEnabled, !nested.isEmpty)
+                .environment(\.codeBlockRawText, nested.count == 1 ? nested[0].rawCode : nil)
+                .environment(
+                    \.codeBlockCopyCursor,
+                    nested.count <= 1 ? nil : CoordinatorChatCodeBlockCopyCursor(sources: nested)
+                )
                 .bossMarkdown()
                 .textual.textSelection(.enabled)
-                .environment(\.codeBlockCopyEnabled, true)
                 .frame(maxWidth: .infinity, alignment: .leading)
         case .codeBlock(let block):
             StructuredText(markdown: block.fenceMarkdown)
-                .bossMarkdown()
-                .textual.textSelection(.enabled)
                 .environment(\.codeBlockCopyEnabled, true)
                 .environment(\.codeBlockRawText, block.rawCode)
+                .bossMarkdown()
+                .textual.textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
