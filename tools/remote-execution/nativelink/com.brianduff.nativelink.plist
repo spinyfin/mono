@@ -16,7 +16,9 @@
   macOS attributes permissions to nativelink itself. It needs "Developer Tools"
   and "Local Network" (Privacy & Security): the first so macOS does not
   malware-scan every freshly staged compiler, the second to reach the hub.
-  Replacing the binary means granting both again.
+  Install with install-macos-worker.sh: the Developer ID team, identifier and
+  executable path stay stable across upgrades. Grant removable-volume access
+  once for this signed identity; see macos-worker-signing.md.
 -->
 <dict>
   <key>Label</key>

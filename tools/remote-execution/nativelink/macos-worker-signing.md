@@ -1,0 +1,82 @@
+# Signed Mac workers and removable storage
+
+This ships inert until the owner builds and reinstalls the signed worker on each Mac and grants access once. It changes neither worker slots nor store caps. Keep the executable at `~/nativelink/nativelink`; only the store/work directory moves to the SSD.
+
+## Why signing is required
+
+On 2026-12-06, a read-only inspection of zakalwe's installed executable reported `Signature=adhoc`, `TeamIdentifier=not set`, and a designated requirement containing only its cdhash. The previous build/install recipe did not apply a Developer ID signature. A rebuild changes that hash. [Apple explains why ad-hoc identities change across versions and documents the Developer ID designated requirement](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements). This supports the signing diagnosis; it does not prove that every historical disk stall was a TCC prompt.
+
+`build-worker.sh` now calls Boss's `sign-boss-app.sh sign-tool` after building. It uses the same certificate selection, team validation, private-key preflight and temporary-keychain cleanup as Boss. The identity is `com.brianduff.nativelink`, anchored to Apple's Developer ID chain and `BOSS_DEVELOPER_TEAM_ID`. It has hardened runtime and a secure timestamp, with no entitlement exceptions. No version, build hash or certificate fingerprint enters the designated requirement, so renewal within the same team keeps the identity.
+
+Boss's app entitlements are empty; its JavaScript adapter has separate JIT exceptions that NativeLink does not need. Signing does not grant disk access. Boss notarizes its distributed app/installer via `notarytool` and staples the ticket; the locally built, privately copied NativeLink executable is signed but is not a notarized release artifact. Notarization and the TCC grant are separate. Do not remove quarantine or disable Gatekeeper if distributing the worker through a channel that requires notarization; use a notarized distribution package in that case.
+
+## Build once, install on each Mac
+
+Use the same `BOSS_DEVELOPER_ID_APPLICATION` and `BOSS_DEVELOPER_TEAM_ID` as the Boss release, from the trusted release configuration. Never infer the expected team from the incoming worker. [Boss signing setup](../../boss/docs/boss-app-signing.md) describes the certificate and secrets. For a manual build, the certificate/private key may already be in the login keychain, optionally selected by `BOSS_CODESIGN_KEYCHAIN`. Alternatively supply `BOSS_DEVELOPER_ID_P12_BASE64` and `BOSS_DEVELOPER_ID_P12_PASSWORD`; the signer imports them into a temporary keychain and removes it on exit. A missing or unusable identity fails the build with no unsigned replacement output. Never commit these values or share the private key with every worker.
+
+Boss CI reads those same settings from Buildkite secrets via `.buildkite/steps/boss-signing-env.sh`, with the `.p12` required on pool hosts. NativeLink is still a manual build, not a new CI release job. Its Bazel subprocess does not receive the private-key/password variables. Only the build Mac needs signing credentials; the receiving Macs need the expected Team ID and the trusted checkout for verification.
+
+```sh
+# On the signing Mac, after configuring the Boss signing environment:
+REPO=/absolute/path/to/mono
+bash "$REPO/tools/remote-execution/nativelink/build-worker.sh" \
+  --src "$HOME/nativelink-src" --out "$HOME/nativelink-1.8.6"
+```
+
+Copy the resulting `nativelink` and `nativelink.sha256` together into a staging directory on each Mac. The digest is of the signed bytes. Check it with `shasum -a 256 -c /absolute/staging/nativelink.sha256` from that staging directory. Drain jobs before stopping a worker; don't interrupt active remote actions. Then, as the worker's login user:
+
+```sh
+REPO=/absolute/path/to/mono
+export BOSS_DEVELOPER_TEAM_ID=<the same ten-character team as Boss>
+launchctl bootout "gui/$(id -u)/com.brianduff.nativelink"
+bash "$REPO/tools/remote-execution/nativelink/install-macos-worker.sh" \
+  /absolute/staging/nativelink
+```
+
+For a first install there is no loaded job to boot out. The installer refuses a loaded LaunchAgent, copies to a private staging directory on the destination filesystem, runs `codesign --verify --strict` against the expected Developer ID requirement, checks the Team ID, identifier, hardened runtime, timestamp and exact stable designated requirement, then atomically replaces the executable. A verification failure leaves the previous binary intact. Use this installer for upgrades and rollback too; do not rename or copy an unverified binary directly into the live path. Roll back only to a previously verified signed build of a compatible store version.
+
+## One-time grant and action responsibility
+
+At each Mac's screen, open System Settings → Privacy & Security → Full Disk Access. Add the installed `~/nativelink/nativelink` using **+**, then **Command-Shift-G** to enter its full path, and enable it. If choosing the narrower grant, allow the removable-volume prompt for NativeLink and check Files and Folders → NativeLink → Removable Volumes. Full Disk Access is the persistent alternative if the OS does not expose a durable removable-volume toggle. An old ad-hoc entry is a different identity: replace that entry with the newly signed executable once. Keep Developer Tools and Local Network enabled as needed for compilation and hub connectivity. Restart the job after granting access.
+
+The plist's first program argument is the native executable, not a shell. `worker-macos.json5` launches actions through `action-env.sh`, which ends with `exec "$@"`; it does not start a separate launchd service or daemonize. These are ordinary descendants of NativeLink; [Apple documents that a process directly launching a helper is responsible for it](https://developer.apple.com/documentation/security/applying-launch-environment-and-library-constraints). The expected responsible process is therefore NativeLink, not the shell or compiler. Do not sign shell scripts or re-sign downloaded compilers with the worker identity, and do not grant Full Disk Access to a general-purpose interpreter. Source inspection alone cannot certify TCC attribution for every action or macOS version.
+
+Verify that expectation on each host during rollout, with the job started by **launchd**, not Terminal (Terminal's own grant can mask problems):
+
+```sh
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.brianduff.nativelink.plist"
+/usr/bin/log stream --level debug --predicate 'subsystem == "com.apple.TCC"'
+```
+
+While the log stream is open, run normal remote builds that execute on this worker and read/write their action directory on the SSD. Confirm the worker registers, actions complete, and no new prompt appears. Where TCC logs attribution, check that the responsible path is `~/nativelink/nativelink` and the accessing subprocess is the expected action tool. A cache-only build or absence of log messages is not evidence of subprocess access. Repeat after a restart and after installing the next signed build. Compare `codesign -d -r-` output for both builds; it must be identical.
+
+If a helper is attributed independently, stop that rollout and inspect the actual installed plist and helper launch chain. Restore the direct NativeLink launch and ordinary child execution if a wrapper/service was introduced. A genuinely separate native helper needs its own stable signed identity and explicit grant; do not broaden permissions for `/bin/bash`, disable TCC/SIP, edit the TCC database or run the worker as root. The automated tests cover signing/installation refusals, not interactive TCC or host-specific attribution. Those require the owner's grant and this on-host validation.
+
+## Move zakalwe's data back to the SSD
+
+Drain the worker, boot out the LaunchAgent and install the signed binary as above. Confirm `/Volumes/ssd` is the mounted external **APFS** disk with enough free space, writable by the worker user. Both `store` and `work` must stay on that same filesystem for clonefile. Do not create a replacement mount-point directory on the boot disk if the SSD is absent.
+
+```sh
+diskutil info /Volumes/ssd
+df -h /Volumes/ssd
+plutil -extract EnvironmentVariables.NL_WORKER_DATA raw -o - \
+  "$HOME/Library/LaunchAgents/com.brianduff.nativelink.plist"
+```
+
+The current source on zakalwe is `~/nativelink-data/v1.8`. With the worker stopped, copy into a **new, empty staging directory** on the SSD; don't merge it into the old November store. The example deliberately refuses an existing staging path. Preserve any existing `/Volumes/ssd/nativelink/v1.8` under an unused backup name before promoting the copy.
+
+```sh
+mkdir /Volumes/ssd/nativelink/v1.8-migration
+rsync -a "$HOME/nativelink-data/v1.8/" /Volumes/ssd/nativelink/v1.8-migration/
+rsync -anrc --itemize-changes --delete "$HOME/nativelink-data/v1.8/" /Volumes/ssd/nativelink/v1.8-migration/
+# The checksum dry-run must show no differences. If v1.8 exists, first move
+# it to a unique backup path; do not overwrite an existing backup.
+test ! -e /Volumes/ssd/nativelink/v1.8 && \
+  mv /Volumes/ssd/nativelink/v1.8-migration /Volumes/ssd/nativelink/v1.8
+plutil -replace EnvironmentVariables.NL_WORKER_DATA \
+  -string /Volumes/ssd/nativelink/v1.8 \
+  "$HOME/Library/LaunchAgents/com.brianduff.nativelink.plist"
+plutil -lint "$HOME/Library/LaunchAgents/com.brianduff.nativelink.plist"
+```
+
+Leave the slot and store-cap settings unchanged. Refresh the [volume probe configuration](../README.md#mac-worker-volume-stalls) with the existing agent bazelrc paths, because it snapshots `NL_WORKER_DATA`. Grant access, bootstrap, and verify actual remote actions and TCC attribution as above. Only after that succeeds, remove the old **internal** `~/nativelink-data/v1.8` copy to reclaim space, after checking the exact path and the active plist. Do not delete either copy while actions are running. If validation fails, boot out and restore the old `NL_WORKER_DATA` value while diagnosing; retain both copies until recovery is verified.

@@ -207,25 +207,38 @@ fi
 echo "--- [build-worker] building and running the tests that cover the patches"
 (
   cd "$src"
-  bazel test -c opt "${patch_tests[@]}" //:nativelink
+  # Signing credentials are used only after Bazel has produced the binary.
+  unset BOSS_DEVELOPER_ID_P12_BASE64 BOSS_DEVELOPER_ID_P12_PASSWORD
+  unset BOSS_CODESIGN_KEYCHAIN_PASSWORD APP_STORE_CONNECT_PRIVATE_KEY
+  bazel test -c opt --remote_download_outputs=toplevel "${patch_tests[@]}" //:nativelink
 )
 
 mkdir -p "$out"
-install -m 755 "$src/bazel-bin/nativelink" "$out/nativelink"
-reported="$("$out/nativelink" --version)"
+stage="$(mktemp -d "$out/.build.XXXXXX")"
+trap 'rm -rf -- "$stage"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+install -m 755 "$src/bazel-bin/nativelink" "$stage/nativelink"
+reported="$("$stage/nativelink" --version)"
 [[ "$reported" == "nativelink ${reported_version}" ]] ||
   die "the binary reports '${reported}', expected 'nativelink ${reported_version}'"
 if [[ "$platform" == "Darwin" ]]; then
   # A release built with Nix once linked a library by its /nix/store path and
   # did not start on a Mac without Nix. A source build links the system copy;
   # check rather than assume.
-  if otool -L "$out/nativelink" | grep -q '/nix/store'; then
+  if otool -L "$stage/nativelink" | grep -q '/nix/store'; then
     die "the binary links a /nix/store library and will not start on a worker"
   fi
-  (cd "$out" && shasum -a 256 nativelink > nativelink.sha256)
+  # Reuse Boss's Developer ID identity/keychain handling, with a stable tool
+  # identifier. No unsigned output is published when signing fails.
+  bash "$script_dir/../../boss/installer/sign-boss-app.sh" \
+    sign-tool "$stage/nativelink" com.brianduff.nativelink
+  (cd "$stage" && shasum -a 256 nativelink > nativelink.sha256)
 else
-  (cd "$out" && sha256sum nativelink > nativelink.sha256)
+  (cd "$stage" && sha256sum nativelink > nativelink.sha256)
 fi
+mv -f "$stage/nativelink" "$out/nativelink"
+mv -f "$stage/nativelink.sha256" "$out/nativelink.sha256"
 echo "--- [build-worker] built $out/nativelink"
 echo "${reported}, sha256 $(cut -d' ' -f1 "$out/nativelink.sha256")"
 if [[ "$role" == "hub" ]]; then

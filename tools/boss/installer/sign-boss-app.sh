@@ -23,6 +23,9 @@
 #       Print what `sign` would sign, in order, without signing.
 #   sign-boss-app.sh sign <Boss.app>
 #       Sign every Mach-O inside-out, then the bundle, then verify.
+#   sign-boss-app.sh sign-tool|verify-tool <Mach-O> <identifier>
+#       Sign or verify a standalone tool using the same Developer ID policy.
+#       Verification needs only BOSS_DEVELOPER_TEAM_ID, never a private key.
 #   sign-boss-app.sh notarize <Boss.app> <out.zip>
 #       Notarize a signed app, staple the ticket, assess it with Gatekeeper
 #       and write the distributable zip.
@@ -132,6 +135,7 @@ usage() {
     "usage: sign-boss-app.sh preflight [--notary]" \
     "       sign-boss-app.sh plan <Boss.app>" \
     "       sign-boss-app.sh sign <Boss.app>" \
+    "       sign-boss-app.sh sign-tool|verify-tool <Mach-O> <identifier>" \
     "       sign-boss-app.sh notarize <Boss.app> <out.zip>" \
     "       sign-boss-app.sh notarize-file <signed.pkg|dmg>" \
     "       sign-boss-app.sh release-zip <in.zip> <out.zip>" >&2
@@ -945,6 +949,10 @@ main() {
     preflight) cmd_preflight "$@" ;;
     plan) cmd_plan "$@" ;;
     sign) cmd_sign "$@" ;;
+    sign-tool | verify-tool)
+      source "${SCRIPT_DIR}/sign-standalone-tool.sh"
+      cmd_tool "${command}" "$@"
+      ;;
     notarize) cmd_notarize "$@" ;;
     notarize-file) cmd_notarize_file "$@" ;;
     release-zip) cmd_release_zip "$@" ;;

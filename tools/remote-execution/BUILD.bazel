@@ -1,5 +1,18 @@
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
+sh_test(
+    name = "macos_worker_signing_test",
+    size = "medium",
+    srcs = ["tests/macos_worker_signing_test.sh"],
+    data = [
+        "nativelink/build-worker.sh",
+        "nativelink/install-macos-worker.sh",
+        "//tools/boss/installer:sign-boss-app.sh",
+        "//tools/boss/installer:sign-standalone-tool.sh",
+        "//tools/boss/installer:signing_test_tools",
+    ],
+)
+
 # The remote-execution deployment: NativeLink configs, units and scripts for
 # the hub and the Linux and macOS workers. Nothing here is built by bazel or used by a
 # build; the files are installed on the hosts by hand (README.md). The tests
