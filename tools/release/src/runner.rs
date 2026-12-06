@@ -13,8 +13,8 @@ const SSH_KEEPALIVE_OPTIONS: &[&str] = &[
 ];
 
 /// Inactivity on stdout/stderr after which a still-running child is treated as stalled.
-/// Applied only to commands that stream output; silent transfers (gh release
-/// upload) use the overall timeout alone.
+/// Applied only to commands that stream output; silent transfers (`gh release
+/// upload`) and `git ls-remote` use the overall timeout alone.
 pub const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// One subprocess invocation, represented as data so tests can inject a
@@ -191,8 +191,10 @@ fn effective_args(command: &Command) -> Vec<String> {
         ];
         let mut rest = command.args.iter().cloned();
         if let Some(sub) = rest.next() {
+            let add_progress =
+                git_subcommand_supports_progress(&sub) && !command.args.iter().any(|arg| arg == "--progress");
             args.push(sub);
-            if !command.args.iter().any(|arg| arg == "--progress") {
+            if add_progress {
                 args.push("--progress".to_owned());
             }
             args.extend(rest);
@@ -208,6 +210,14 @@ fn is_git_network_subcommand(args: &[String]) -> bool {
         .is_some_and(|sub| matches!(sub.as_str(), "fetch" | "ls-remote" | "push" | "clone"))
 }
 
+fn git_subcommand_supports_progress(subcommand: &str) -> bool {
+    matches!(subcommand, "fetch" | "push" | "clone")
+}
+
+fn is_git_ls_remote(command: &Command) -> bool {
+    command.program == "git" && command.args.first().is_some_and(|sub| sub == "ls-remote")
+}
+
 fn is_gh_release_upload(command: &Command) -> bool {
     command.program == "gh"
         && command
@@ -217,11 +227,13 @@ fn is_gh_release_upload(command: &Command) -> bool {
 }
 
 /// Output-inactivity stall is only a progress signal when the child writes
-/// stdout/stderr. `gh release upload` is silent with piped stdio, so it uses
-/// the overall timeout alone. Git fetch/push/clone/ls-remote get `--progress`
-/// (forced onto stderr even without a TTY) and SSH keepalives.
+/// stdout/stderr. `gh release upload` is silent with piped stdio and
+/// `git ls-remote` does not support `--progress` (printing nothing until the
+/// server replies), so both use the overall timeout plus transport keepalives
+/// alone. Git fetch/push/clone get `--progress` (forced onto stderr even
+/// without a TTY) and SSH keepalives.
 fn stall_timeout_for(command: &Command) -> Option<Duration> {
-    if is_gh_release_upload(command) {
+    if is_gh_release_upload(command) || is_git_ls_remote(command) {
         None
     } else {
         Some(STALL_TIMEOUT)
@@ -483,6 +495,56 @@ mod tests {
         let merged = merge_git_ssh_command(None, Some("ssh -i /tmp/from-config"));
         assert!(merged.starts_with("ssh -i /tmp/from-config"), "{merged}");
         assert!(merged.contains("ServerAliveInterval=15"), "{merged}");
+    }
+
+    #[test]
+    fn git_ls_remote_omits_progress_and_keeps_transport_timeouts() {
+        let cmd = Command::new("git", ["ls-remote", "--tags", "origin", "refs/tags/boss-v*"]);
+        let args = effective_args(&cmd);
+        assert!(args.windows(2).any(|w| w[0] == "-c" && w[1] == "http.lowSpeedLimit=1"));
+        assert!(args.windows(2).any(|w| w[0] == "-c" && w[1] == "http.lowSpeedTime=30"));
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "-c" && w[1].starts_with("core.sshCommand=") && w[1].contains("ConnectTimeout=30")),
+            "{args:?}"
+        );
+        assert!(!args.iter().any(|arg| arg == "--progress"), "{args:?}");
+        assert_eq!(
+            &args[args.len() - 4..],
+            ["ls-remote", "--tags", "origin", "refs/tags/boss-v*"]
+        );
+        assert_eq!(stall_timeout_for(&cmd), None);
+    }
+
+    #[test]
+    fn process_runner_runs_real_git_ls_remote_against_local_bare_repo() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bare = dir.path().join("remote.git");
+        let work = dir.path().join("work");
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .status()
+                .expect("spawn git");
+            assert!(status.success(), "git {args:?} failed with {status}");
+        };
+        let bare_str = bare.to_str().expect("utf8 path");
+        let work_str = work.to_str().expect("utf8 path");
+        run_git(&["init", "--bare", bare_str]);
+        run_git(&["init", work_str]);
+        run_git(&["-C", work_str, "config", "user.email", "test@example.com"]);
+        run_git(&["-C", work_str, "config", "user.name", "Test"]);
+        run_git(&["-C", work_str, "commit", "--allow-empty", "-m", "initial"]);
+        run_git(&["-C", work_str, "tag", "boss-v0.1.0"]);
+        run_git(&["-C", work_str, "push", bare_str, "refs/tags/boss-v0.1.0"]);
+
+        let runner = ProcessCommandRunner;
+        let cmd = Command::new("git", ["ls-remote", "--tags", bare_str, "refs/tags/boss-v*"]);
+        let out = runner
+            .run_with_timeout(&cmd, Duration::from_secs(10))
+            .expect("git ls-remote should succeed");
+        assert!(out.success, "stderr: {}", out.stderr);
+        assert!(out.stdout.contains("refs/tags/boss-v0.1.0"), "stdout: {}", out.stdout);
     }
 
     #[test]

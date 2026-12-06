@@ -248,19 +248,20 @@ fn spawn_reader(
     std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 8192];
-        loop {
+        let result = loop {
             match pipe.read(&mut chunk) {
-                Ok(0) => break,
+                Ok(0) => break Ok(buf),
                 Ok(n) => {
                     buf.extend_from_slice(&chunk[..n]);
                     if let Ok(mut guard) = last_progress.lock() {
                         *guard = Instant::now();
                     }
                 }
-                Err(_) => break,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => break Err(err),
             }
-        }
-        let _ = tx.send(Ok(buf));
+        };
+        let _ = tx.send(result);
     });
 }
 
@@ -428,6 +429,62 @@ mod tests {
             "SIGTERM grace hung: {:?}",
             started.elapsed()
         );
+    }
+
+    struct ScriptedReader {
+        steps: std::collections::VecDeque<std::io::Result<Vec<u8>>>,
+    }
+
+    impl Read for ScriptedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.steps.pop_front() {
+                None => Ok(0),
+                Some(Ok(bytes)) => {
+                    let n = bytes.len().min(buf.len());
+                    buf[..n].copy_from_slice(&bytes[..n]);
+                    Ok(n)
+                }
+                Some(Err(err)) => Err(err),
+            }
+        }
+    }
+
+    #[test]
+    fn spawn_reader_retries_interrupted_and_propagates_hard_error() {
+        let reader = ScriptedReader {
+            steps: std::collections::VecDeque::from([
+                Ok(b"partial".to_vec()),
+                Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "eintr")),
+                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe broke")),
+            ]),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let last_progress = Arc::new(Mutex::new(Instant::now()));
+        spawn_reader(reader, tx, last_progress);
+        let err = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reader must send result")
+            .expect_err("hard read error must not return truncated Ok");
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe, "{err}");
+    }
+
+    #[test]
+    fn spawn_reader_retries_interrupted_until_eof() {
+        let reader = ScriptedReader {
+            steps: std::collections::VecDeque::from([
+                Ok(b"hello ".to_vec()),
+                Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "eintr")),
+                Ok(b"world".to_vec()),
+            ]),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let last_progress = Arc::new(Mutex::new(Instant::now()));
+        spawn_reader(reader, tx, last_progress);
+        let data = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reader must send result")
+            .expect("Interrupted must be retried until EOF");
+        assert_eq!(data, b"hello world");
     }
 
     #[test]
