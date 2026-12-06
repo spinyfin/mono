@@ -780,10 +780,16 @@ pub fn resolve_spawn_config_in_with_evidence(
         model_source = ModelResolutionSource::DriverDefaultAfterProductDefaultMismatch;
     }
 
-    // Only an engine default can yield to model ownership here. Traffic
-    // allocations are revalidated against the split before launch; choosing
-    // another driver here would bypass its share and eligibility constraints.
-    if model_source == ModelResolutionSource::TaskOverride && driver_source == DriverResolutionSource::EngineDefault {
+    // Only an engine default can yield to model ownership here, and only when
+    // the current engine default does not already natively own the model.
+    // Traffic allocations are revalidated against the split before launch;
+    // choosing another driver here would bypass its share and eligibility
+    // constraints.
+    let current_natively_owns_model = registry.get(&driver).is_some_and(|d| d.natively_owns_model(&model));
+    if model_source == ModelResolutionSource::TaskOverride
+        && driver_source == DriverResolutionSource::EngineDefault
+        && !current_natively_owns_model
+    {
         let replacement = registry.native_owner_for_model(&model).map(str::to_owned);
         if let Some(replacement) = replacement {
             driver = replacement;

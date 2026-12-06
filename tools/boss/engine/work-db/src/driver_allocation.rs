@@ -318,12 +318,7 @@ fn eligible_drivers_for_in(
         .eligible_drivers_for_kind(kind, Some(execution_kind), candidates)
         .into_iter()
         .filter(|slug| registry.get(slug).is_some_and(|driver| driver.launch_implemented()))
-        .filter(|slug| {
-            !design_or_investigation_tier
-                || registry
-                    .get(slug)
-                    .is_some_and(|driver| driver.descriptor().model_menu.design_investigation_model.is_some())
-        })
+        .filter(|slug| !design_or_investigation_tier || driver_has_design_investigation_model_in(registry, slug))
         .filter(|slug| {
             model_override.is_none_or(|model| {
                 registry
@@ -523,11 +518,15 @@ pub fn driver_clears_dispatch_gate(driver_slug: &str, task_kind: &TaskKind, exec
 /// mirroring the substitution [`boss_engine_effort::resolve_spawn_config_in`]
 /// applies at spawn time for a `TrafficAllocation`/`EngineDefault`-sourced
 /// driver.
-pub(crate) fn driver_has_design_investigation_model(driver_slug: &str) -> bool {
-    let registry = boss_engine_driver::DriverRegistry::default();
+fn driver_has_design_investigation_model_in(registry: &boss_engine_driver::DriverRegistry, driver_slug: &str) -> bool {
     registry
         .get(driver_slug)
         .is_some_and(|driver| driver.descriptor().model_menu.design_investigation_model.is_some())
+}
+
+pub(crate) fn driver_has_design_investigation_model(driver_slug: &str) -> bool {
+    let registry = boss_engine_driver::DriverRegistry::default();
+    driver_has_design_investigation_model_in(&registry, driver_slug)
 }
 
 /// Whether a driver pin may govern an execution of `(task_kind, execution_kind)`.

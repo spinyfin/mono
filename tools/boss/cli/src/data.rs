@@ -2725,7 +2725,10 @@ pub(crate) fn compose_prompt_text(name: &str, description: Option<&str>) -> Stri
     }
 }
 
-/// Validate explicit driver/model pairs against the selected menu. Native
+/// Validate explicit driver/model pairs against the selected menu when the
+/// driver is known to this CLI binary (dispatchable or guard-only). Unknown
+/// driver slugs pass through so the engine remains authoritative under
+/// CLI/engine version skew, matching `--driver` without `--model`. Native
 /// ownership only controls driver selection when no driver was specified.
 pub(crate) fn validate_driver_model_pair(driver: Option<&str>, model: Option<&str>) -> Result<(), CliError> {
     validate_driver_model_pair_in(boss_engine::driver::DriverRegistry::shared(), driver, model)
@@ -2742,9 +2745,9 @@ fn validate_driver_model_pair_in(
     let Some(m) = model.map(str::trim).filter(|m| !m.is_empty()) else {
         return Ok(());
     };
-    let selected = registry
-        .require(&d.to_ascii_lowercase())
-        .map_err(|error| CliError::usage(error.to_string()))?;
+    let Some(selected) = registry.get_for_guard(&d.to_ascii_lowercase()) else {
+        return Ok(());
+    };
     if !selected.descriptor().model_menu.accepts_model(m) {
         return Err(CliError::usage(format!(
             "model slug `{m}` is not valid for `--driver {d}`; pass a model slug valid for `{d}` or omit `--model`"
@@ -2781,9 +2784,13 @@ mod driver_model_pair_tests {
             assert!(error.to_string().contains("agy-3p"));
         }
         assert!(validate_driver_model_pair_in(&registry, Some("claude"), Some("gpt-6-astra")).is_err());
-        assert!(validate_driver_model_pair_in(&registry, Some("missing"), Some("opus")).is_err());
+        // Guard-only drivers are validated against their compiled model menu.
+        assert!(validate_driver_model_pair_in(&registry, Some("kiro"), Some("claude-sonnet-5.5")).is_ok());
+        assert!(validate_driver_model_pair_in(&registry, Some("kiro"), Some("gpt-6-astra")).is_err());
+        // Unknown / unregistered slugs fall through so the engine decides.
+        assert!(validate_driver_model_pair_in(&registry, Some("missing"), Some("opus")).is_ok());
         assert!(validate_driver_model_pair_in(&registry, Some(" AGY-3P "), Some(" OpUs ")).is_ok());
-        assert!(validate_driver_model_pair(Some("agy-3p"), Some("opus")).is_err());
+        assert!(validate_driver_model_pair(Some("agy-3p"), Some("opus")).is_ok());
     }
 }
 

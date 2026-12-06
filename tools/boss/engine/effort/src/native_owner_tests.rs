@@ -21,6 +21,22 @@ fn unpinned_claude_override_selects_its_native_owner() {
 }
 
 #[test]
+fn owner_swap_keeps_engine_default_when_it_already_natively_owns_model() {
+    // Register a second native owner with a lexicographically smaller slug
+    // than the engine default ("claude") so overlapping native vocabularies
+    // would swap if the resolver did not check the current driver first.
+    let registry = registry().with_driver("aaa-claude", Arc::new(ClaudeDriver));
+    let cfg = resolve_spawn_config_in(
+        &registry,
+        &SpawnResolutionInput::builder().model_override("opus").build(),
+    )
+    .unwrap();
+    assert_eq!(cfg.driver, "claude");
+    assert_eq!(cfg.driver_source, DriverResolutionSource::EngineDefault);
+    assert_eq!(cfg.model, "opus");
+}
+
+#[test]
 fn owner_swap_ignores_a_lexicographically_earlier_hosted_driver() {
     // Make the engine default incompatible so this exercises the owner swap,
     // rather than succeeding on the default Claude menu before searching.

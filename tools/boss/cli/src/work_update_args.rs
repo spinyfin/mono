@@ -120,7 +120,7 @@ pub(crate) struct TaskUpdateArgs {
     #[arg(long = "unset-reasoning")]
     pub(crate) unset_reasoning: bool,
 
-    /// Agent driver override (e.g. `claude`, `copilot`, `codex`).
+    /// Agent driver override (e.g. `claude`, `codex`, `grok`, `agy`).
     /// Mutually exclusive with `--unset-driver`.
     #[arg(long, value_name = "DRIVER", conflicts_with = "unset_driver")]
     pub(crate) driver: Option<String>,
