@@ -1087,6 +1087,10 @@ mod floor_tests {
                 Box::new(|c| super::super::merge_blocking::migrate_github_queue_departures(c).unwrap()),
             ),
             (
+                super::super::merge_blocking::CI_REMEDIATIONS_BOARD_JOURNAL_MIGRATION_ID,
+                Box::new(|c| super::super::merge_blocking::migrate_ci_remediations_board_journal(c).unwrap()),
+            ),
+            (
                 merge_evidence::MIGRATION_ID,
                 Box::new(|c| merge_evidence::migrate(c).unwrap()),
             ),

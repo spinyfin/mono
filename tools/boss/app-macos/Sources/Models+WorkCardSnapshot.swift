@@ -56,6 +56,7 @@ struct WorkCardSnapshotContext: Equatable {
     var runtime: WorkTaskRuntime? = nil
     var liveState: WorkerLiveState? = nil
     var workerCheck: LiveWorkerStateStore.CheckState? = nil
+    var prCheck: LiveWorkerStateStore.CheckState? = nil
     var dispatchWaitBlocker: DispatchWaitBlocker? = nil
     var dispatchFailures: [DispatchFailureAttempt] = []
     /// Pre-resolved free-text live-status subtitle. Callers compute any

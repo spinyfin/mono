@@ -91,6 +91,8 @@ enum BossCardStatusCapture {
         if index >= 11 {
             context.ciRepairStatus = "abandoned"
             if index >= 12 {
+                task.ciRequiredState = "fail"
+                task.ciRequiredDetail = #"[{"name":"buildkite/mono/checks","state":"passed","status_label":"passed","target_url":"https://buildkite.com/spinyfin/mono/builds/1"},{"name":"merge-group","conclusion":"FAILURE","target_url":"https://buildkite.com/spinyfin/mono/builds/2","surface":"merge_queue","pr_head_ci_state":"success"}]"#
                 task.mergeBlockingState = WorkMergeBlockingState(kind: MergeBlockingKind.queueRejectedCi,
                     badgeLabel: "CI", statusLine: "Current head failed in queue", tooltip: "Required merge-group checks failed")
             }
@@ -98,6 +100,58 @@ enum BossCardStatusCapture {
             task.hasInProgressCiFixRevision = index == 13
         }
         return WorkCardSnapshot.build(task: task, context: context)
+    }
+
+    static func ciPopoverStatus(_ variant: Int) -> WorkCardStatus {
+        var task = WorkTask(
+            id: "ci-popover-\(variant)", productID: "fixture", projectID: "project", kind: "task",
+            name: "PR checks", description: "", status: "in_review", priority: "medium", ordinal: variant,
+            prURL: "https://github.com/spinyfin/mono/pull/4181", deletedAt: nil,
+            createdAt: "2026-12-03T12:00:00Z", updatedAt: "2026-12-03T12:00:00Z"
+        )
+        var context = WorkCardSnapshotContext(column: .review)
+        switch variant {
+        case 0:
+            task.ciRequiredState = "success"
+            task.prMergeableState = "conflicting"
+            task.mergeBlockingState = WorkMergeBlockingState(
+                kind: MergeBlockingKind.conflict, badgeLabel: "Conflict",
+                statusLine: "Pull request has merge conflicts",
+                tooltip: "This pull request has merge conflicts with its base branch."
+            )
+            task.ciRequiredDetail = #"""
+            [
+                {"name":"buildkite/mono/bazel-build-test","state":"passed","status_label":"passed","target_url":"https://buildkite.com/spinyfin/mono/builds/101"},
+                {"name":"buildkite/mono/checks","state":"passed","status_label":"passed","target_url":"https://buildkite.com/spinyfin/mono/builds/102"},
+                {"name":"buildkite/mono/mac-app-build","state":"passed","status_label":"passed","target_url":"https://buildkite.com/spinyfin/mono/builds/103"}
+            ]
+            """#
+        case 1:
+            task.ciRequiredState = "in_progress"
+            context.prCheck = .checking
+            task.ciRequiredDetail = #"""
+            [
+                {"name":"buildkite/mono/checks","state":"passed","status_label":"passed","target_url":"https://buildkite.com/spinyfin/mono/builds/104"},
+                {"name":"buildkite/mono/bazel-build-test","state":"pending","status_label":"running","target_url":"https://buildkite.com/spinyfin/mono/builds/105"},
+                {"name":"buildkite/mono/mac-app-build","state":"pending","status_label":"queued","target_url":"https://buildkite.com/spinyfin/mono/builds/106"}
+            ]
+            """#
+        default:
+            task.ciRequiredState = "fail"
+            task.mergeBlockingState = WorkMergeBlockingState(
+                kind: MergeBlockingKind.queueRejectedCi, badgeLabel: "Queue rejected: CI",
+                statusLine: "Merge queue rejected due to failing checks",
+                tooltip: "The merge queue evicted this pull request because required checks failed."
+            )
+            task.ciRequiredDetail = #"""
+            [
+                {"name":"buildkite/mono/bazel-build-test","state":"passed","status_label":"passed","target_url":"https://buildkite.com/spinyfin/mono/builds/107"},
+                {"name":"buildkite/mono/checks","state":"passed","status_label":"passed","target_url":"https://buildkite.com/spinyfin/mono/builds/108"},
+                {"name":"buildkite/mono/bazel-build-test (merge queue)","conclusion":"FAILURE","target_url":"https://buildkite.com/spinyfin/mono/builds/109","surface":"merge_queue","pr_head_ci_state":"success"}
+            ]
+            """#
+        }
+        return WorkCardStatus.build(task: task, context: context).first { $0.id == .ci }!
     }
 
     static func workerCheckStatus(_ phase: Int) -> WorkCardStatus {
@@ -129,13 +183,19 @@ enum BossCardStatusCapture {
                         .background(.background, in: RoundedRectangle(cornerRadius: 8))
                 }
             }
+            HStack(alignment: .top, spacing: 20) {
+                ForEach(0..<3) { variant in
+                    WorkCardStatusPopoverContent(status: ciPopoverStatus(variant))
+                        .background(.background, in: RoundedRectangle(cornerRadius: 8))
+                }
+            }
             Spacer(minLength: 0)
         }
         .padding(24)
-        .frame(width: 1216, height: 1120, alignment: .topLeading)
+        .frame(width: 1216, height: 1360, alignment: .topLeading)
         .background(Color(nsColor: .windowBackgroundColor))
         let captureWindow = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1216, height: 1120),
+            contentRect: NSRect(x: 0, y: 0, width: 1216, height: 1360),
             styleMask: [.titled], backing: .buffered, defer: false
         )
         captureWindow.contentView = NSHostingView(rootView: view)

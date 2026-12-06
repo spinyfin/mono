@@ -7,6 +7,7 @@
 // worker session — see that file's doc comment for why this stands in for
 // "an actual worker session" without spawning a real `claude` process.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
@@ -23,6 +24,8 @@ use boss_engine_merge_poller::{
 fn self_pid() -> libc::pid_t {
     std::process::id() as libc::pid_t
 }
+
+static FIXTURE_PR_SEQ: AtomicUsize = AtomicUsize::new(42);
 
 /// A chore with a bound PR, plus a `ready` execution for it with
 /// [`self_pid`] registered as the worker running it.
@@ -59,7 +62,8 @@ impl PrFixture {
         let product = boss_engine_runtime::test_support::create_test_product(db);
         let task = boss_engine_runtime::test_support::create_test_chore(db, product.id.clone(), "Ship it");
         let execution = boss_engine_runtime::test_support::create_execution_started_now(db, &task.id);
-        let pr_url = "https://github.com/example/repo/pull/42".to_owned();
+        let n = FIXTURE_PR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pr_url = format!("https://github.com/example/repo/pull/{n}");
         db.connect()
             .unwrap()
             .execute(
@@ -911,4 +915,153 @@ async fn set_pr_status_observation_reports_whether_classification_inputs_moved()
         )
         .unwrap();
     assert_eq!(ci, None, "CI for the previous head is dropped on a head change");
+}
+
+#[tokio::test]
+async fn recheck_pr_checks_reconciles_stale_failed_card_to_current_green_head() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let probe = Arc::new(FixedProbe::open(
+        "CONFLICTING",
+        "DIRTY",
+        "new_green_head",
+        calls.clone(),
+    ));
+    let fx = PrFixture::new_with_probe(Some(probe));
+    let db = &fx.server_state.work_db;
+    db.update_work_item(
+        &fx.task_id,
+        boss_protocol::WorkItemPatch {
+            status: Some("in_review".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET ci_required_state = 'fail', pr_head_sha = 'old_failed_head', pr_mergeable_state = 'mergeable' WHERE id = ?1",
+            rusqlite::params![fx.task_id],
+        )
+        .unwrap();
+
+    let sink = make_session_sink();
+    let ctx = dispatch_with_peer(&fx.server_state, &sink, None);
+    crate::app::dispatch::dispatch_request(
+        ctx,
+        FrontendRequest::RecheckPrChecks {
+            work_item_id: fx.task_id.clone(),
+        },
+        false,
+    )
+    .await;
+
+    let response = sole_response(&sink).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "must probe GitHub live on click");
+    let FrontendEvent::WorkRuntimePatch { items, absent, .. } = response else {
+        panic!("expected WorkRuntimePatch, got {response:?}");
+    };
+    assert!(absent.is_empty());
+    assert_eq!(items.len(), 1);
+    let WorkItem::Chore(updated) = &items[0].item else {
+        panic!("expected chore item, got {:?}", items[0].item);
+    };
+    let snapshot = db.get_pr_status_snapshot(&fx.task_id).unwrap().unwrap();
+    assert_eq!(snapshot.head_sha.as_deref(), Some("new_green_head"));
+    assert_eq!(updated.ci_required_state.as_deref(), Some("success"));
+    assert_eq!(
+        updated.merge_blocking_state.as_ref().map(|s| s.kind.as_str()),
+        Some(boss_protocol::MERGE_BLOCKING_KIND_CONFLICT)
+    );
+}
+
+#[tokio::test]
+async fn recheck_pr_checks_surfaces_work_error_when_probe_fails() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let probe = Arc::new(ErrProbe {
+        message: "gh api rate limit exceeded",
+        calls: calls.clone(),
+    });
+    let fx = PrFixture::new_with_probe(Some(probe));
+    fx.server_state
+        .work_db
+        .update_work_item(
+            &fx.task_id,
+            boss_protocol::WorkItemPatch {
+                status: Some("in_review".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let sink = make_session_sink();
+    let ctx = dispatch_with_peer(&fx.server_state, &sink, None);
+    crate::app::dispatch::dispatch_request(
+        ctx,
+        FrontendRequest::RecheckPrChecks {
+            work_item_id: fx.task_id.clone(),
+        },
+        false,
+    )
+    .await;
+
+    let response = sole_response(&sink).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let FrontendEvent::WorkError { message } = response else {
+        panic!("expected WorkError on probe failure, got {response:?}");
+    };
+    assert!(
+        message.contains("Could not refresh checks") && message.contains("rate limit"),
+        "unexpected error message: {message}"
+    );
+}
+
+#[tokio::test]
+async fn recheck_pr_checks_returns_stored_patch_when_throttled() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let probe = Arc::new(FixedProbe::open("MERGEABLE", "CLEAN", "green_head", calls.clone()));
+    let fx = PrFixture::new_with_probe(Some(probe));
+    fx.server_state
+        .work_db
+        .update_work_item(
+            &fx.task_id,
+            boss_protocol::WorkItemPatch {
+                status: Some("in_review".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let sink = make_session_sink();
+    let ctx = dispatch_with_peer(&fx.server_state, &sink, None);
+    crate::app::dispatch::dispatch_request(
+        ctx,
+        FrontendRequest::RecheckPrChecks {
+            work_item_id: fx.task_id.clone(),
+        },
+        false,
+    )
+    .await;
+    let _ = sole_response(&sink).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let sink = make_session_sink();
+    let ctx = dispatch_with_peer(&fx.server_state, &sink, None);
+    crate::app::dispatch::dispatch_request(
+        ctx,
+        FrontendRequest::RecheckPrChecks {
+            work_item_id: fx.task_id.clone(),
+        },
+        false,
+    )
+    .await;
+    let response = sole_response(&sink).await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "cooldown must skip a second live probe for the same PR"
+    );
+    assert!(
+        matches!(response, FrontendEvent::WorkRuntimePatch { .. }),
+        "throttled recheck still returns the stored card patch, got {response:?}"
+    );
 }

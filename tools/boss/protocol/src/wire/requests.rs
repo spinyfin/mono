@@ -2023,6 +2023,11 @@ pub enum FrontendRequest {
         run_id: String,
     },
 
+    /// Re-fetch the bound PR's check/mergeability/merge-queue state and emit a runtime card patch.
+    RecheckPrChecks {
+        work_item_id: String,
+    },
+
     /// Re-evaluate current pane/driver liveness and return a fresh worker snapshot.
     RecheckWorkerLiveness {
         run_id: String,
