@@ -665,15 +665,18 @@ fn trunk_queue_details_url_extracts_target_url_from_trunk_leaf_ignoring_non_trun
         }),
     ];
     assert_eq!(
-        super::trunk_queue_details_url(&leaves).as_deref(),
-        Some("https://app.trunk.io/flunge/merge-queue/c1478ade-ef63-4ba9-86de-b45801e5fb5e/1156"),
+        super::trunk_queue_details_for_branch(&leaves, "main"),
+        Some((
+            "main".to_owned(),
+            "https://app.trunk.io/flunge/merge-queue/c1478ade-ef63-4ba9-86de-b45801e5fb5e/1156".to_owned()
+        )),
     );
 
     let without_trunk = [serde_json::json!({
         "name": "buildkite/flunge-ci",
         "detailsUrl": "https://buildkite.com/flunge/flunge-ci/builds/1",
     })];
-    assert_eq!(super::trunk_queue_details_url(&without_trunk), None);
+    assert_eq!(super::trunk_queue_details_for_branch(&without_trunk, "main"), None);
 }
 
 #[test]

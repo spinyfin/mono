@@ -495,12 +495,6 @@ fn leaf_details_url(leaf: &serde_json::Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Extract the `detailsUrl` (or `targetUrl`) from the latest `"Trunk Merge Queue (<branch>)"`
-/// check leaf on the PR head, regardless of its conclusion.
-pub(crate) fn trunk_queue_details_url(leaves: &[serde_json::Value]) -> Option<String> {
-    latest_trunk_queue_leaf(leaves).and_then(leaf_details_url)
-}
-
 /// Latest `"Trunk Merge Queue (<branch>)"` leaf whose parsed branch equals
 /// `expected_branch`, plus its details URL. Used so a stale check for a
 /// previous base (e.g. `Trunk Merge Queue (main)` after a retarget to
