@@ -75,7 +75,7 @@ pub const TRUNCATED_HEAD_BYTES: usize = 256;
 /// reply is salvageable.
 pub const MAX_REDACTION_RATIO: f32 = 0.9;
 
-/// Single-pass redactor: run every pattern in [`secret_patterns`]
+/// Single-pass redactor: run the credential and summarizer patterns
 /// against `input` and return a string with every match replaced by
 /// [`REDACTED`].
 ///
@@ -84,10 +84,77 @@ pub const MAX_REDACTION_RATIO: f32 = 0.9;
 /// fine; false negatives are not.
 pub fn redact_text(input: &str) -> String {
     let mut out = input.to_owned();
-    for re in secret_patterns() {
+    for re in credential_patterns().iter().chain(secret_patterns()) {
         out = re.replace_all(&out, REDACTED).into_owned();
     }
     out
+}
+
+/// Redact identifiable credentials without hiding repository paths or commit hashes.
+pub fn redact_credentials(input: &str) -> String {
+    let mut out = input.to_owned();
+    for re in credential_patterns() {
+        out = re.replace_all(&out, REDACTED).into_owned();
+    }
+    out
+}
+
+/// Apply credential rules to nested JSON, including short values under secret keys.
+pub fn redact_credential_values(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = redact_credentials(text),
+        Value::Array(items) => items.iter_mut().for_each(redact_credential_values),
+        Value::Object(map) => {
+            let keyed_secret = map.get("key").and_then(Value::as_str).is_some_and(credential_key);
+            for (key, nested) in map {
+                if credential_key(key) || (key == "value" && keyed_secret) {
+                    *nested = Value::String(REDACTED.to_owned());
+                } else {
+                    redact_credential_values(nested);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn credential_key(key: &str) -> bool {
+    static KEY: OnceLock<Regex> = OnceLock::new();
+    KEY.get_or_init(|| Regex::new(r"(?i)^(?:[a-z0-9_-]*(?:password|passwd|secret|token|api[_-]?key|cookie)|pwd|authorization|aws_[a-z_]*key[a-z_]*)$").unwrap()).is_match(key)
+}
+
+fn credential_patterns() -> &'static [Regex] {
+    static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        [
+            // Anthropic API keys (`sk-ant-...` and the older `sk-...`).
+            r"sk-[A-Za-z0-9_\-]{20,}",
+            // GitHub personal access tokens (modern + legacy prefixes).
+            r"gh[pousr]_[A-Za-z0-9]{20,}",
+            // AWS access key ids (well-known prefix + body shape).
+            r"AKIA[0-9A-Z]{16}",
+            r"ASIA[0-9A-Z]{16}",
+            // Bearer tokens — anything that quacks like one.
+            r"(?i)Bearer\s+[A-Za-z0-9._\-]{16,}",
+            // Generic key/value pairs that say "password=foo" or
+            // "token: bar" — match the value, not the label.
+            r#"(?i)\b(password|passwd|pwd|api[_\-]?key|secret|token)["']?\s*[:=]\s*["']?[^\s,;"']{6,}"#,
+            // Compound credential names (`refresh_token=...`,
+            // `id_token: ...`, `session_cookie=...`) that the label list
+            // above misses because `_` is a word character.
+            r#"(?i)\b[a-z0-9_\-]*(password|passwd|secret|token|api[_\-]?key|cookie)["']?\s*[:=]\s*["']?[^\s,;"']{4,}"#,
+            // Whole authorization header values (any scheme).
+            r#"(?i)\bauthorization["']?\s*[:=]\s*[^\r\n]+"#,
+            // AWS-shaped key/value pairs without the prefixes above.
+            r"(?i)aws_[a-z_]*key[a-z_]*\s*[:=]\s*\S+",
+            // Slack bot/user tokens.
+            r"xox[abprs]-[A-Za-z0-9\-]{10,}",
+            r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+        ]
+        .iter()
+        .map(|pattern| Regex::new(pattern).expect("credential pattern must compile"))
+        .collect()
+    })
 }
 
 /// True iff `s` is empty after trimming, or [`REDACTED`] /
@@ -306,30 +373,8 @@ fn secret_patterns() -> &'static [Regex] {
     static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
     PATTERNS.get_or_init(|| {
         let raw_patterns: &[&str] = &[
-            // Anthropic API keys (`sk-ant-...` and the older `sk-...`).
-            r"sk-[A-Za-z0-9_\-]{20,}",
-            // GitHub personal access tokens (modern + legacy prefixes).
-            r"gh[pousr]_[A-Za-z0-9]{20,}",
-            // AWS access key ids (well-known prefix + body shape).
-            r"AKIA[0-9A-Z]{16}",
-            r"ASIA[0-9A-Z]{16}",
-            // Bearer tokens — anything that quacks like one.
-            r"(?i)Bearer\s+[A-Za-z0-9._\-]{16,}",
-            // Generic key/value pairs that say "password=foo" or
-            // "token: bar" — match the value, not the label.
-            r#"(?i)\b(password|passwd|pwd|api[_\-]?key|secret|token)["']?\s*[:=]\s*["']?[^\s,;"']{6,}"#,
-            // Compound credential names (`refresh_token=...`,
-            // `id_token: ...`, `session_cookie=...`) that the label list
-            // above misses because `_` is a word character.
-            r#"(?i)\b[a-z0-9_\-]*(password|passwd|secret|token|api[_\-]?key|cookie)["']?\s*[:=]\s*["']?[^\s,;"']{4,}"#,
-            // Whole authorization header values (any scheme).
-            r#"(?i)\bauthorization["']?\s*[:=]\s*[^\r\n]+"#,
             // E-mail addresses and similar account identifiers.
             r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}",
-            // AWS-shaped key/value pairs without the prefixes above.
-            r"(?i)aws_[a-z_]*key[a-z_]*\s*[:=]\s*\S+",
-            // Slack bot/user tokens.
-            r"xox[abprs]-[A-Za-z0-9\-]{10,}",
             // Generic 40+ character hex run (anything that looks like
             // a SHA-1+ digest or a hex-encoded credential).
             r"\b[0-9a-fA-F]{40,}\b",
@@ -352,6 +397,28 @@ fn secret_patterns() -> &'static [Regex] {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn credential_rules_preserve_evidence_and_redact_nested_short_secrets() {
+        let path = "tools/boss/engine/driver/src/kiro/transcript.rs";
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let mut value = json!({
+            "path":path, "sha":sha, "input_tokens":123,
+            "password":"hunter2", "nested":[{"refresh_token":"rose"}],
+            "metadata":{"key":"authorization", "value":"Basic short"},
+            "pem":"-----BEGIN PRIVATE KEY-----\nshort\n-----END PRIVATE KEY-----",
+            "aws":"AKIAIOSFODNN7EXAMPLE",
+        });
+        redact_credential_values(&mut value);
+        assert_eq!(value["path"], path);
+        assert_eq!(value["sha"], sha);
+        assert_eq!(value["input_tokens"], 123);
+        assert_eq!(value["password"], REDACTED);
+        assert_eq!(value["nested"][0]["refresh_token"], REDACTED);
+        assert_eq!(value["metadata"]["value"], REDACTED);
+        assert_eq!(value["pem"], REDACTED);
+        assert_eq!(value["aws"], REDACTED);
+    }
 
     #[test]
     fn redacts_anthropic_api_key() {

@@ -251,6 +251,9 @@ async fn kiro_rechecks_integrity_and_blocks_approval_dialogs_while_unregistered(
         }
         provisioned
     };
+    // Integrity rechecks resolve the same store as provisioning, including
+    // after the temporary host HOME has been restored.
+    let _store = boss_engine_driver::test_support::transcript_store_override(&homes_root.join("transcripts"));
     let _ = driver.descriptor();
 
     let fake = Arc::new(FakeTmux::default());

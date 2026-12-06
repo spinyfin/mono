@@ -302,25 +302,15 @@ fn stamp(mut out: Value, raw: &Value) -> Value {
 /// Credential-redact the consumer-facing reshape. The native `messages.jsonl`
 /// row is left untouched so resume can reread the source file.
 fn redact_canonical(mut value: Value) -> Value {
-    redact_value(&mut value);
-    value
-}
-
-fn redact_value(value: &mut Value) {
-    match value {
-        Value::String(text) => *text = boss_engine_live_status_redact::redact_text(text),
-        Value::Object(map) => {
-            for nested in map.values_mut() {
-                redact_value(nested);
-            }
-        }
-        Value::Array(items) => {
-            for nested in items {
-                redact_value(nested);
-            }
-        }
-        _ => {}
+    // Preserve the canonical input used by should_drop_entry. Suppress the
+    // correlated output here as well so retained transcript renderers are safe.
+    if boss_engine_live_status_redact::should_drop_entry(&value)
+        && value.get("type").and_then(Value::as_str) == Some("tool_result")
+    {
+        value["content"] = json!(boss_engine_live_status_redact::REDACTED);
     }
+    boss_engine_live_status_redact::redact_credential_values(&mut value);
+    value
 }
 
 /// Per-tail correlation state for one Kiro transcript tail.

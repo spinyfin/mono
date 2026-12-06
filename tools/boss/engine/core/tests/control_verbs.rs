@@ -560,6 +560,174 @@ async fn agents_transcript_reports_the_execution_driver_slug() -> Result<()> {
 }
 
 #[tokio::test]
+async fn kiro_execution_transcript_survives_resume_and_home_teardown() -> Result<()> {
+    use boss_engine::driver::{AgentDriver, SpawnRequest, kiro::*, transcript_store::persistable_transcript_path};
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut engine = spawn_engine().await?;
+    let mut client = BossClient::connect_socket(engine.socket_str()).await?;
+    let SeededExecution { execution_id, .. } = seed_execution(&mut client).await?;
+    let fixture = tempfile::tempdir()?;
+    let workspace = fixture.path().join("workspace");
+    let homes = fixture.path().join("homes");
+    let auth = fixture.path().join("auth");
+    std::fs::create_dir_all(&workspace)?;
+    std::fs::create_dir_all(&auth)?;
+    std::fs::write(auth.join("data.sqlite3"), "fixture credentials")?;
+    let binary = fixture.path().join("kiro-cli");
+    std::fs::write(
+        &binary,
+        "#!/bin/sh\ncase \"$1\" in\n--version) echo 'kiro-cli 3.8.1';;\nwhoami) echo '{\"account\":{\"provider\":\"social\"}}';;\nesac\n",
+    )?;
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))?;
+
+    // Scope only Kiro's fixture paths; the engine retains its own isolated HOME.
+    struct KiroEnvironment(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl Drop for KiroEnvironment {
+        fn drop(&mut self) {
+            for (key, prior) in self.0.drain(..) {
+                unsafe {
+                    match prior {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
+    let _environment = KiroEnvironment(
+        [KIRO_HOMES_ROOT_ENV, KIRO_BIN_ENV, KIRO_AUTH_DIR_ENV]
+            .into_iter()
+            .map(|key| (key, std::env::var_os(key)))
+            .collect(),
+    );
+    unsafe {
+        std::env::set_var(KIRO_HOMES_ROOT_ENV, &homes);
+        std::env::set_var(KIRO_BIN_ENV, &binary);
+        std::env::set_var(KIRO_AUTH_DIR_ENV, &auth);
+    }
+    let driver = KiroDriver::default();
+    let state = driver
+        .provision_workspace(&workspace, "brief", &execution_id)
+        .await?
+        .unwrap();
+    let runtime = KiroRuntimeState::from_driver_runtime_state(&state)?;
+    let forwarder = fixture.path().join("bin/boss-event");
+    std::fs::create_dir_all(forwarder.parent().unwrap())?;
+    std::fs::write(&forwarder, "#!/bin/sh\ncat >/dev/null\n")?;
+    std::fs::set_permissions(&forwarder, std::fs::Permissions::from_mode(0o755))?;
+    driver
+        .write_permission_config(
+            &boss_engine::driver::PermissionInput::builder()
+                .worker_kind(boss_engine::driver::WorkerKind::Standard)
+                .workspace_path(workspace.clone())
+                .events_socket_path(fixture.path().join("boss-data/events.sock"))
+                .boss_event_path(forwarder)
+                .run_id(execution_id.as_str())
+                .lease_id("fixture-lease")
+                .execution_kind("task_implementation")
+                .is_remote(false)
+                .build(),
+            &workspace,
+        )
+        .await?;
+
+    let workspace_key = workspace_root_key(std::slice::from_ref(&workspace));
+    let session_id = "retained-session";
+    let session_dir = runtime.kiro_home.join("sessions").join(&workspace_key).join(session_id);
+    std::fs::create_dir_all(&session_dir)?;
+    std::fs::write(session_dir.join("session.json"), "{}")?;
+    std::fs::write(
+        runtime.control_dir.join("bound-session.json"),
+        serde_json::json!({"session_id":session_id, "workspace_key":workspace_key}).to_string(),
+    )?;
+    let messages = session_dir.join("messages.jsonl");
+    let captured = include_str!("../../driver/src/kiro/testdata/transcript.jsonl");
+    std::fs::write(&messages, captured)?;
+    std::fs::write(
+        runtime.control_dir.join("input-admission.json"),
+        serde_json::json!({
+            "admitted":1, "permitted":null, "interrupting":false, "stopped":false,
+        })
+        .to_string(),
+    )?;
+
+    let durable = persistable_transcript_path(&messages);
+    assert_ne!(durable, messages);
+    let db = WorkDb::open(engine.db_path.clone())?;
+    db.record_execution_launch_config(&execution_id, "kiro", KIRO_SONNET_MODEL, None)?;
+    db.create_run(CreateRunInput {
+        execution_id: execution_id.clone(),
+        agent_id: "fixture-agent".to_owned(),
+        status: Some("done".to_owned()),
+        transcript_path: Some(durable.display().to_string()),
+        artifacts_path: None,
+        result_summary: None,
+        error_text: None,
+        started_at: None,
+        finished_at: None,
+    })?;
+    let mut snapshots = Vec::new();
+    for after_teardown in [false, true] {
+        if after_teardown {
+            let plan = driver.spawn_resume_invocation(
+                SpawnRequest::builder()
+                    .model(KIRO_SONNET_MODEL)
+                    .effort("high")
+                    .non_opus_auto_mode(false)
+                    .run_id(execution_id.as_str())
+                    .build(),
+                session_id,
+            );
+            assert!(plan.command.contains("--resume-id"), "{}", plan.command);
+            assert!(plan.command.contains(session_id));
+            driver
+                .teardown_workspace(Some(&workspace), &execution_id, Some(&state))
+                .await?;
+            std::fs::remove_dir_all(&runtime.container_dir)?;
+            assert!(!runtime.control_dir.exists());
+            assert!(!runtime.kiro_home.exists());
+            // Discard the engine's live registry and transcript-path cache.
+            engine.restart().await?;
+            client = BossClient::connect_socket(engine.socket_str()).await?;
+        }
+        let response = client
+            .send_request(&FrontendRequest::TailRunTranscript {
+                run_id: execution_id.clone(),
+                lines: 0,
+            })
+            .await?;
+        let FrontendEvent::RunTranscriptTail {
+            run_id: returned_execution,
+            transcript_path,
+            driver,
+            lines,
+            ..
+        } = response
+        else {
+            return Err(anyhow!("expected transcript tail, got {response:?}"));
+        };
+        assert_eq!(returned_execution, execution_id);
+        assert_eq!(transcript_path, durable.display().to_string());
+        assert_eq!(driver.as_deref(), Some("kiro"));
+        assert_eq!(lines.join("\n"), captured.trim_end());
+        let resolved =
+            boss_engine::driver::DriverRegistry::shared().require_for_transcript(driver.as_deref().unwrap())?;
+        let events =
+            boss_engine::driver_transcript::parse_transcript_with_driver(Some(resolved.as_ref()), &lines.join("\n"));
+        let rendered = boss_engine::transcript_markdown::render_text(&events, &Default::default());
+        assert!(rendered.contains("KIRO_TERMINAL_AUTHORIZED_READ"));
+        assert!(events.iter().any(|event| matches!(
+            event.kind,
+            boss_engine::transcript_markdown::TranscriptEventKind::ToolResult { .. }
+        )));
+        snapshots.push((execution_id.clone(), transcript_path, driver, rendered));
+    }
+    assert_eq!(snapshots[0], snapshots[1]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn get_run_via_execution_id_returns_run_record() -> Result<()> {
     // Regression test for AI #1: `bossctl agents status <exec_id>`
     // must return the run record for a completed execution. Before this

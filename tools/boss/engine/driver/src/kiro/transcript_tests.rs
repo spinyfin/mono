@@ -174,19 +174,7 @@ fn sensitive_read_is_dropped_after_canonical_reshape() {
     });
     let out = normalize_native_record(raw);
     assert_eq!(out["content"][0]["name"], "Read");
-    let rendered = out.to_string();
-    assert!(
-        !rendered.contains("/Users/demo/.ssh/id_rsa"),
-        "credential-bearing path must not appear in the consumer reshape: {out}"
-    );
-    let drop_shape = json!({
-        "type": "assistant",
-        "content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "/Users/demo/.ssh/id_rsa"}}],
-    });
-    assert!(
-        boss_engine_live_status_redact::should_drop_entry(&drop_shape),
-        "canonical Read of ~/.ssh must still be droppable before the output redaction layer"
-    );
+    assert!(boss_engine_live_status_redact::should_drop_entry(&out));
 }
 
 const AWS_CANARY: &str = "AKIAIOSFODNN7EXAMPLE";
@@ -544,4 +532,24 @@ fn driver_level_hook_payload_does_not_stamp_an_unbound_transcript_path() {
         "transcript_path": "/tmp/unbound/messages.jsonl",
     });
     assert_eq!(KiroDriver::default().transcript_path_for_session(&raw), None);
+}
+
+#[test]
+fn keyed_credentials_are_hidden_while_paths_and_hashes_survive() {
+    let path = "tools/boss/engine/driver/src/kiro/transcript.rs";
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    for payload in [
+        json!({"type":"session_metadata", "value":{"password":"hunter2", "nested":{"refresh_token":"violet-rose-42"}, "path":path, "sha":sha}}),
+        json!({"type":"session_metadata", "key":"refresh_token", "value":"violet-rose-42"}),
+        json!({"type":"tool_call", "toolName":"read_file", "toolCallId":"c", "args":{"path":path, "sha":sha, "password":"hunter2", "refresh_token":"violet-rose-42"}}),
+    ] {
+        let out = normalize_native_record(json!({"payload":payload}));
+        let rendered = out.to_string();
+        assert!(!rendered.contains("hunter2"), "{rendered}");
+        assert!(!rendered.contains("violet-rose-42"), "{rendered}");
+        if payload.get("key").is_none() {
+            assert!(rendered.contains(path), "{rendered}");
+            assert!(rendered.contains(sha), "{rendered}");
+        }
+    }
 }

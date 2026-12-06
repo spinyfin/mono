@@ -439,6 +439,7 @@ rust_test(
         "tests/control_verbs.rs",
         "tests/control_verbs/remediation_verbs.rs",
     ],
+    compile_data = ["//tools/boss/engine/driver:kiro_transcript_fixture"],
     crate_root = "tests/control_verbs.rs",
     edition = "2024",
     proc_macro_deps = all_crate_deps(

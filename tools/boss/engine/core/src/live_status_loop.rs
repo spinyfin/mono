@@ -897,6 +897,22 @@ pub(crate) fn normalize_lines(
         .collect()
 }
 
+fn ingest_transcript_generation(
+    driver: &dyn AgentDriver,
+    session: &mut Option<Box<dyn TranscriptSessionNormalizer>>,
+    buffer: &mut Vec<Value>,
+    generation: &mut u64,
+    next_generation: u64,
+    lines: Vec<Value>,
+) {
+    if *generation != next_generation {
+        *session = driver.transcript_session();
+        buffer.clear();
+        *generation = next_generation;
+    }
+    buffer.extend(normalize_lines(driver, session, lines));
+}
+
 fn start_transcript_tail(
     driver: &dyn AgentDriver,
     run_id: &str,
@@ -946,6 +962,7 @@ async fn run_slot_loop(cfg: SlotConfig, mut rx: mpsc::UnboundedReceiver<Trigger>
     let mut tail: Option<TranscriptTail> = None;
     let mut last_path_lookup: Option<Instant> = None;
     let mut tailed_path: Option<PathBuf> = None;
+    let mut transcript_generation = 0;
     let mut transcript_session = driver.transcript_session();
     let mut transcript_buffer: Vec<Value> = Vec::new();
     let mut post_tool_use_count: u32 = 0;
@@ -1241,7 +1258,14 @@ async fn run_slot_loop(cfg: SlotConfig, mut rx: mpsc::UnboundedReceiver<Trigger>
                     new_lines_count = new_lines.len();
                     // Normalise through the run's driver before anything
                     // downstream (redaction, summarisation) sees the entry.
-                    transcript_buffer.extend(normalize_lines(driver.as_ref(), &mut transcript_session, new_lines));
+                    ingest_transcript_generation(
+                        driver.as_ref(),
+                        &mut transcript_session,
+                        &mut transcript_buffer,
+                        &mut transcript_generation,
+                        t.generation(),
+                        new_lines,
+                    );
                 }
                 Err(err) => {
                     tracing::warn!(slot_id, ?err, "live_status: transcript tail error");
@@ -1597,6 +1621,89 @@ mod tests {
         assert_eq!(
             normalized[1]["tool_input"]["command"],
             "cat /Users/operator/.ssh/id_rsa"
+        );
+    }
+
+    #[test]
+    fn kiro_rendering_keeps_evidence_without_keyed_credentials() {
+        let driver = crate::driver::DriverRegistry::shared()
+            .require_for_transcript("kiro")
+            .unwrap();
+        let path = "tools/boss/engine/driver/src/kiro/transcript.rs";
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let lines = vec![
+            serde_json::json!({"payload":{"type":"assistant", "content":[{"type":"text", "text":format!("{path} {sha} AKIAIOSFODNN7EXAMPLE")}]}}),
+            serde_json::json!({"payload":{"type":"tool_call", "toolName":"read_file", "toolCallId":"c", "args":{"path":path, "password":"hunter2", "refresh_token":"violet-rose-42"}}}),
+            serde_json::json!({"payload":{"type":"session_metadata", "value":{"password":"hunter2", "refresh_token":"violet-rose-42"}}}),
+        ];
+        let normalized = normalize_lines(driver.as_ref(), &mut driver.transcript_session(), lines);
+        let events = crate::transcript_markdown::parse_transcript_values(normalized);
+        let rendered = crate::transcript_markdown::render_text(&events, &Default::default());
+        assert!(rendered.contains(path), "{rendered}");
+        assert!(rendered.contains(sha), "{rendered}");
+        for secret in ["hunter2", "violet-rose-42", "AKIAIOSFODNN7EXAMPLE"] {
+            assert!(!rendered.contains(secret), "{rendered}");
+        }
+    }
+
+    #[tokio::test]
+    async fn kiro_sensitive_results_and_truncation_use_production_ingestion() {
+        let driver = crate::driver::DriverRegistry::shared()
+            .require_for_transcript("kiro")
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("messages.jsonl");
+        let call = serde_json::json!({"payload":{"type":"tool_call", "toolName":"read_file", "toolCallId":"c", "args":{"path":"/Users/x/.config/app/creds"}}});
+        let result = serde_json::json!({"payload":{"type":"tool_result", "toolCallId":"c", "content":"violet-rose-42", "success":true}});
+        std::fs::write(&path, format!("{call}\n{result}\n")).unwrap();
+        let mut tail = TranscriptTail::new(path.clone());
+        let mut session = driver.transcript_session();
+        let mut buffer = Vec::new();
+        let mut generation = 0;
+        let lines = tail.poll().await.unwrap();
+        ingest_transcript_generation(
+            driver.as_ref(),
+            &mut session,
+            &mut buffer,
+            &mut generation,
+            tail.generation(),
+            lines,
+        );
+        assert!(boss_engine_live_status_redact::should_drop_entry(&buffer[0]));
+        assert!(live_status::redact_and_assemble(&buffer).is_empty());
+        assert!(!serde_json::to_string(&buffer).unwrap().contains("violet-rose-42"));
+        let events = crate::transcript_markdown::parse_transcript_values(buffer.clone());
+        let rendered = crate::transcript_markdown::render_text(&events, &Default::default());
+        assert!(!rendered.contains("violet-rose-42"), "{rendered}");
+
+        // Leave a pending call in the old generation, then truncate to an
+        // orphan result with the same id. Old correlation must not survive.
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        use std::io::Write;
+        writeln!(file, "{call}").unwrap();
+        let lines = tail.poll().await.unwrap();
+        ingest_transcript_generation(
+            driver.as_ref(),
+            &mut session,
+            &mut buffer,
+            &mut generation,
+            tail.generation(),
+            lines,
+        );
+        std::fs::write(&path, format!("{result}\n")).unwrap();
+        let lines = tail.poll().await.unwrap();
+        ingest_transcript_generation(
+            driver.as_ref(),
+            &mut session,
+            &mut buffer,
+            &mut generation,
+            tail.generation(),
+            lines,
+        );
+        assert_eq!(buffer.len(), 1, "replayed rows must replace the old buffer");
+        assert!(
+            buffer[0].get("tool_name").is_none(),
+            "stale call correlation survived truncation"
         );
     }
 

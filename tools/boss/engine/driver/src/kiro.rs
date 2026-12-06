@@ -557,8 +557,10 @@ impl AgentDriver for KiroDriver {
     }
 
     fn progress_observation_wiring(&self, config: &ProgressObservationConfig) -> ProgressIngress {
-        let directory = match home::kiro_home_for_run(&config.run_id) {
-            Ok(home) => home.join("sessions"),
+        let directory = match home::kiro_home_for_run(&config.run_id)
+            .and_then(|home| home::verified_sessions_dir(&home, &config.run_id))
+        {
+            Ok(directory) => directory,
             Err(error) => {
                 tracing::error!(run_id = %config.run_id, %error, "Kiro progress observation refused");
                 return ProgressIngress::HookCallback(crate::ProgressObservationWiring {
