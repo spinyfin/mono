@@ -80,7 +80,27 @@ enum BossCoordinatorChatCapture {
         let model = CoordinatorChatModel()
         let captureAgents = CommandLine.arguments.contains("--capture-background-agents")
         let captureAutoUpgradeNotice = CommandLine.arguments.contains("--capture-auto-upgrade-notice")
-        if captureAutoUpgradeNotice {
+        let captureCodeBlocks = CommandLine.arguments.contains("--capture-code-blocks")
+        if captureCodeBlocks {
+            model.loadFixture(
+                items: codeBlockFixtureItems(),
+                state: CoordinatorChatConnectionState(
+                    authState: .authenticated,
+                    cancelRequested: false,
+                    lastSeq: 3,
+                    phase: .idle,
+                    supportsAsyncTasks: true,
+                    supportsBackgroundSubagents: true,
+                    agentName: "claude-agent-acp",
+                    agentVersion: "0.110.0-boss.2",
+                    mode: "auto",
+                    model: "claude-opus-4-6",
+                    sessionId: "fixture-session-code-blocks",
+                    usage: fixtureUsage()
+                ),
+                inProgress: nil
+            )
+        } else if captureAutoUpgradeNotice {
             model.loadFixture(
                 items: [
                     CoordinatorChatItem(
@@ -326,7 +346,9 @@ enum BossCoordinatorChatCapture {
         }
 
         let size: NSSize
-        if captureAutoUpgradeNotice {
+        if captureCodeBlocks {
+            size = NSSize(width: 440, height: 760)
+        } else if captureAutoUpgradeNotice {
             size = NSSize(width: 420, height: 520)
         } else if captureAgents {
             size = NSSize(width: 480, height: scenario == .activity ? 1900 : 1100)
@@ -381,6 +403,69 @@ enum BossCoordinatorChatCapture {
                 exit(1)
             }
         }
+    }
+
+    private static func codeBlockFixtureItems() -> [CoordinatorChatItem] {
+        [
+            CoordinatorChatItem(
+                id: "cb-engine-1",
+                seq: 1,
+                updatedSeq: 1,
+                tsMs: 1_795_000_000_001,
+                kind: .message(CoordinatorChatMessageItem(
+                    role: .engine,
+                    text: """
+                    Environment check:
+                    ```bash
+                    export CACHE_DIR="/var/lib/buildkite-agent"
+                    ```
+                    """,
+                    clientMessageId: nil,
+                    messageId: nil,
+                    sender: nil
+                ))
+            ),
+            CoordinatorChatItem(
+                id: "cb-user-2",
+                seq: 2,
+                updatedSeq: 2,
+                tsMs: 1_795_000_000_002,
+                kind: .message(CoordinatorChatMessageItem(
+                    role: .operator,
+                    text: """
+                    Run this setup command:
+                    ```bash
+                    sudo install -d -o nativelink-publisher -m 0700 /etc/buildkite-agent-nativelink-cache
+                    ```
+                    """,
+                    clientMessageId: "client-cb-2",
+                    messageId: nil,
+                    sender: nil
+                ))
+            ),
+            CoordinatorChatItem(
+                id: "cb-coord-3",
+                seq: 3,
+                updatedSeq: 3,
+                tsMs: 1_795_000_000_003,
+                kind: .message(CoordinatorChatMessageItem(
+                    role: .coordinator,
+                    text: """
+                    Here is the multi-line script with a long line and heredoc:
+
+                    ```bash
+                    sudo install -d -o nativelink-publisher -m 0700 /etc/buildkite-agent-nativelink-cache && echo "ready"
+                    cat <<'EOF' > /etc/buildkite-agent-nativelink-cache/env
+                    ENDPOINT="https://cache.internal.example:443"
+                    EOF
+                    ```
+                    """,
+                    clientMessageId: nil,
+                    messageId: "m-cb-3",
+                    sender: nil
+                ))
+            ),
+        ]
     }
 
     static func fixtureItems() -> [CoordinatorChatItem] {

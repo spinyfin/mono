@@ -222,6 +222,9 @@ struct CoordinatorChatStreamingRow: View, @MainActor Equatable {
 }
 
 /// Reusable `Equatable` wrapper around `StructuredText(markdown:).bossMarkdown()`.
+///
+/// Splits top-level fenced code blocks out of prose so each block's copy button
+/// reads its exact raw text from the message model without per-line views.
 struct CoordinatorChatMarkdownBlockView: View, @MainActor Equatable {
     let markdown: String
 
@@ -230,10 +233,35 @@ struct CoordinatorChatMarkdownBlockView: View, @MainActor Equatable {
     }
 
     var body: some View {
-        StructuredText(markdown: markdown)
-            .bossMarkdown()
-            .textual.textSelection(.enabled)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        let segments = CoordinatorChatMarkdownSegments.split(markdown)
+        if segments.count == 1 {
+            segmentView(segments[0])
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
+                    segmentView(segment)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func segmentView(_ segment: CoordinatorChatMarkdownSegment) -> some View {
+        switch segment {
+        case .markdown(let prose):
+            StructuredText(markdown: prose)
+                .bossMarkdown()
+                .textual.textSelection(.enabled)
+                .environment(\.codeBlockCopyEnabled, true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        case .codeBlock(let block):
+            StructuredText(markdown: block.fenceMarkdown)
+                .bossMarkdown()
+                .textual.textSelection(.enabled)
+                .environment(\.codeBlockCopyEnabled, true)
+                .environment(\.codeBlockRawText, block.rawCode)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 }
 

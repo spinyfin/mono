@@ -25,6 +25,18 @@ private struct MarkdownCompactHeadingsKey: EnvironmentKey {
     static let defaultValue = false
 }
 
+/// Enables the lightweight top-right copy button overlay on compact code blocks
+/// (used by coordinator chat messages).
+private struct CodeBlockCopyEnabledKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+/// Exact raw text for a segmented fenced code block, read directly from the
+/// message model on copy so no syntax-highlight attributes or formatting leak.
+private struct CodeBlockRawTextKey: EnvironmentKey {
+    static let defaultValue: String? = nil
+}
+
 extension EnvironmentValues {
     var markdownCompactHeadings: Bool {
         get { self[MarkdownCompactHeadingsKey.self] }
@@ -39,6 +51,16 @@ extension EnvironmentValues {
     var markdownEditorialStyle: Bool {
         get { self[MarkdownEditorialStyleKey.self] }
         set { self[MarkdownEditorialStyleKey.self] = newValue }
+    }
+
+    var codeBlockCopyEnabled: Bool {
+        get { self[CodeBlockCopyEnabledKey.self] }
+        set { self[CodeBlockCopyEnabledKey.self] = newValue }
+    }
+
+    var codeBlockRawText: String? {
+        get { self[CodeBlockRawTextKey.self] }
+        set { self[CodeBlockRawTextKey.self] = newValue }
     }
 }
 
@@ -558,25 +580,134 @@ struct BossCodeBlockStyle: StructuredText.CodeBlockStyle {
             .textual.blockSpacing(.init(top: 0, bottom: 16))
             .proseMeasureClamped()
         } else {
-            Overflow {
+            BossCompactCodeBlockView(configuration: configuration)
+        }
+    }
+}
+
+private struct BossCompactCodeBlockView: View {
+    let configuration: StructuredText.CodeBlockStyle.Configuration
+    @Environment(\.codeBlockCopyEnabled) private var copyEnabled
+    @Environment(\.codeBlockRawText) private var rawText
+
+    @State private var isHovered = false
+    @State private var copied = false
+    @State private var contentWidth: CGFloat = 0
+    @State private var resetTask: Task<Void, Never>?
+    @FocusState private var isCopyFocused: Bool
+
+    var body: some View {
+        AvailableWidthReader { availableWidth in
+            let hasHorizontalOverflow = availableWidth.map { contentWidth > $0 + 1 } ?? false
+            Overflow { state in
+                let viewportWidth = state.containerWidth ?? availableWidth
                 configuration.label
                     .textual.lineSpacing(.fontScaled(0.225))
                     .textual.fontScale(0.85)
                     .fixedSize(horizontal: false, vertical: true)
                     .monospaced()
-                    .padding(12)
+                    .padding(.top, 12)
+                    .padding(.bottom, hasHorizontalOverflow ? 18 : 12)
+                    .padding(.leading, 12)
+                    .padding(.trailing, copyEnabled ? 68 : 12)
+                    .onGeometryChange(for: CGFloat.self, of: \.size.width) { width in
+                        contentWidth = width
+                    }
+                    .frame(minWidth: viewportWidth, alignment: .leading)
             }
+            .scrollIndicators(.visible, axes: .horizontal)
+            .overlay(alignment: .trailing) {
+                if hasHorizontalOverflow {
+                    horizontalOverflowIndicator
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if copyEnabled {
+                    copyButton
+                        .padding(6)
+                }
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(Color(nsColor: .quaternaryLabelColor).opacity(0.18))
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color(nsColor: .separatorColor), lineWidth: 0.5)
+        )
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .onDisappear {
+            resetTask?.cancel()
+            resetTask = nil
+        }
+        .textual.blockSpacing(.init(top: 0, bottom: 16))
+        .proseMeasureClamped()
+    }
+
+    private var horizontalOverflowIndicator: some View {
+        ZStack(alignment: .bottomTrailing) {
+            LinearGradient(
+                colors: [
+                    Color.clear,
+                    Color(nsColor: .textBackgroundColor).opacity(0.75),
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+            .frame(width: 28)
+
+            Image(systemName: "chevron.right")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .padding(.trailing, 5)
+                .padding(.bottom, 5)
+        }
+        .allowsHitTesting(false)
+    }
+
+    private var copyButton: some View {
+        Button {
+            if let rawText {
+                CoordinatorChatCodeBlockCopy.copy(rawText)
+            } else {
+                configuration.codeBlock.copyToPasteboard()
+            }
+            copied = true
+            resetTask?.cancel()
+            resetTask = Task {
+                try? await Task.sleep(for: .seconds(1.5))
+                guard !Task.isCancelled else { return }
+                copied = false
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                Text(copied ? "Copied" : "Copy")
+            }
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(copied ? Color.accentColor : Color.secondary)
+            .opacity(isHovered || isCopyFocused || copied ? 1.0 : 0.82)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
             .background(
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(Color(nsColor: .quaternaryLabelColor).opacity(0.18))
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(BossMarkdownPalette.surface)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(Color(nsColor: .separatorColor), lineWidth: 0.5)
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .stroke(Color(nsColor: .separatorColor).opacity(0.8), lineWidth: 0.5)
             )
-            .textual.blockSpacing(.init(top: 0, bottom: 16))
-            .proseMeasureClamped()
         }
+        .buttonStyle(.plain)
+        .focused($isCopyFocused)
+        .animation(.easeInOut(duration: 0.12), value: isHovered)
+        .animation(.easeInOut(duration: 0.12), value: copied)
+        .help(copied ? "Copied" : "Copy code block")
+        .accessibilityLabel(copied ? "Copied code block" : "Copy code block")
     }
 }
 
