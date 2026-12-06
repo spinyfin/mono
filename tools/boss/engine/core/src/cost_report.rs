@@ -22,8 +22,9 @@ use boss_protocol::{
 use boss_usage_report::{
     CaveatInput, RunFold, RunSample, RunTokens, UsdOutcome, cause,
     classify::{effective_usage_unavailable, is_credit_billed_run, is_driver_unpriced_cause},
-    effective_run_model, fold::CreditFold, input_convention, normalise_run_tokens, price_run_tokens,
-    priceable_run_model, run_caveats,
+    effective_run_model,
+    fold::CreditFold,
+    input_convention, normalise_run_tokens, price_run_tokens, priceable_run_model, run_caveats,
 };
 
 use crate::cost_pricing;

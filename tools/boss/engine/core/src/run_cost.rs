@@ -928,7 +928,6 @@ impl RunCostTail {
             });
     }
 
-
     async fn poll_grok_usage_sidecar(&mut self, updates_path: &Path, containment_root: Option<&Path>) {
         let usage_path = updates_path.with_file_name("usage.json");
         let bytes = match crate::transcript_tail::raw::read_tail(&usage_path, containment_root, 4 * 1024 * 1024).await {
@@ -975,7 +974,6 @@ fn transcript_absent(path: &Path) -> bool {
         Err(_) => false,
     }
 }
-
 
 fn agy_sessions_dir_and_cid(transcript_path: &Path) -> Option<(PathBuf, std::ffi::OsString)> {
     if transcript_path.file_name().and_then(|n| n.to_str()) != Some("transcript_full.jsonl") {
