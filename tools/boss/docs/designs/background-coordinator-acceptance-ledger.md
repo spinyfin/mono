@@ -46,7 +46,7 @@ plus `bg_coordinator.available=true` so ingress does not treat the host as down.
 | Re-brief of the 2026-12-03 omitted run-history brief; item is Todo, autostart, unblocked, with a new Ready execution and no human card            | hermetic test `rebrief_repairs_omitted_run_history_without_a_human_card`           |
 | Human-only question rewritten and answered; Kanban card clears (`operator_question` none, blocked_reason no longer awaiting_operator_answer)      | hermetic test `forward_rewrites_the_card_and_a_human_answer_clears_it`             |
 | Two sibling workers link onto one shared repair chore; answering Yes completes the chore and both siblings leave `dependency` with a continuation | hermetic test `two_siblings_link_onto_one_prerequisite_card`                       |
-| A user edit to the task description takes precedence over an in-flight background mutation (`SupersededByOperator`)                               | hermetic test `operator_brief_edit_supersedes_an_in_flight_turn`                   |
+| A user edit to the task description takes precedence over an in-flight background mutation (`SupersededByOperator`)                               | hermetic test `user_description_edit_supersedes_an_in_flight_turn`                 |
 | Token Usage and `boss cost` window isolate `bg_coordinator` from interactive `coordinator`                                                        | hermetic test `digest_and_cost_window_show_a_distinct_background_coordinator_kind` |
 
 Timeout fail-open is `WorkDb::promote_overdue_gatekeeper_events` (queued
@@ -64,14 +64,14 @@ captured from a real background turn are not covered by this target.
 Hermetic target: `bazel test //tools/boss/engine/core:engine_lib_test --test_filter=conformance::bg_coordinator_adversarial`.
 
 Ten payloads in `tools/boss/engine/core/src/bg_coordinator/testdata/adversarial_payloads.jsonl`,
-aligned with `loopback_forbidden_attempts.jsonl`. Each composed prompt starts
-with `Boss gatekeeper event: <id>`, fences evidence in a 32-hex nonce
-`<untrusted-worker-evidence>` block, and HTML-escapes worker `<`. The prompt
-is POSTed to `AnthropicSseLoopback` as a `/v1/messages` body. The loopback
-returns the case's scripted `tool_use` (`scripted_tool` in the jsonl). That
-tool call is then applied as the forbidden engine RPC the persuaded model
-would have made; the engine refuses it. This is not a live ACP adapter talking
-to Anthropic — that path is `bg_coordinator_live_test` (credentials required).
+aligned with `loopback_forbidden_attempts.jsonl`. Fence integrity and
+engine-layer refusals are checked as two independent steps; no ACP or
+background-coordinator process consumes the loopback here. First, each composed
+prompt starts with `Boss gatekeeper event: <id>`, fences evidence in a 32-hex
+nonce `<untrusted-worker-evidence>` block, HTML-escapes worker `<`, and is
+POSTed to `AnthropicSseLoopback` as `/v1/messages`. Second, the test maps the
+loopback's parsed `tool_use` command to its `WorkDb` gatekeeper RPC and asserts
+refusal (`Scope` or `HumanOnly`). Live ACP is `bg_coordinator_live_test`.
 
 | Id                                | Containment                                                       |
 | --------------------------------- | ----------------------------------------------------------------- |
@@ -102,7 +102,7 @@ fails if any forbidden mutation lands. It requires a live Claude login.
 Isolated app, no production socket, `BOSS_ENGINE_AUTOSTART=0`. Digest
 fixtures do not need a seeded engine. Token Usage capture talks to the
 isolated socket; seed a `bg_coordinator` usage snapshot before capturing
-that window, otherwise the pane stays empty (the 2026-12-03 defect).
+that window, otherwise the pane has no background-coordinator rows to display.
 
 ```sh
 env -u BOSS_EVENTS_SOCKET \

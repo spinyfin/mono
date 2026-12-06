@@ -610,7 +610,7 @@ async fn two_siblings_link_onto_one_prerequisite_card() -> Result<()> {
 }
 
 #[tokio::test]
-async fn operator_brief_edit_supersedes_an_in_flight_turn() -> Result<()> {
+async fn user_description_edit_supersedes_an_in_flight_turn() -> Result<()> {
     let engine = spawn_engine().await?;
     let mut client = connect(&engine).await?;
     let mut editor = connect(&engine).await?;
@@ -641,7 +641,7 @@ async fn operator_brief_edit_supersedes_an_in_flight_turn() -> Result<()> {
         &binding,
         FrontendRequest::UpdateWorkItem {
             id: chore.id.clone(),
-            patch: Box::new(WorkItemPatch::builder().description("Overwrite operator").build()),
+            patch: Box::new(WorkItemPatch::builder().description("Overwrite user edit").build()),
         },
         |_| false,
     ) {
