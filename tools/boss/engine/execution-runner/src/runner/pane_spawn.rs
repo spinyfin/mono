@@ -796,14 +796,18 @@ mod launch_options_tests {
         let control_arms = arms_for(key, ExperimentArm::Control).encode();
         let stopped_arms = arms_for(key, ExperimentArm::Stopped).encode();
 
-        let applied: TreatmentApplications = [(key.to_owned(), TreatmentApplication::Applied)].into_iter().collect();
-        let control_apps: TreatmentApplications =
-            [(key.to_owned(), TreatmentApplication::NotApplied("control".into()))]
-                .into_iter()
-                .collect();
+        let applied: TreatmentApplications = [(
+            key.to_owned(),
+            TreatmentApplication::applied(Some("prompt_and_launch_option")),
+        )]
+        .into_iter()
+        .collect();
+        let control_apps: TreatmentApplications = [(key.to_owned(), TreatmentApplication::not_applied("control"))]
+            .into_iter()
+            .collect();
         let ineligible_apps: TreatmentApplications = [(
             key.to_owned(),
-            TreatmentApplication::NotApplied("worker_kind_or_repository".into()),
+            TreatmentApplication::not_applied("worker_kind_or_repository"),
         )]
         .into_iter()
         .collect();
@@ -1999,6 +2003,7 @@ impl ExecutionRunner for PaneSpawnRunner {
             &mut applications,
             crate::feature_flags::CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
             launch_options.lean_environment,
+            Some("launch_option"),
             "driver",
         );
         if spawn_config.driver != "claude" {
@@ -2006,6 +2011,7 @@ impl ExecutionRunner for PaneSpawnRunner {
                 &mut applications,
                 crate::feature_flags::BLOCKING_WAITS_EXPERIMENT,
                 launch_options.codex_background_terminal_timeout_ms.is_some(),
+                Some("launch_option"),
                 if matches!(worker_kind, crate::worker_setup::WorkerKind::Standard) {
                     "driver"
                 } else {
@@ -2172,6 +2178,11 @@ impl ExecutionRunner for PaneSpawnRunner {
             .tmux_worker_host(slot_id, &execution.id)
             .context("local dispatch requires a tmux worker host")?;
 
+        let recorded_launch_options = boss_protocol::LaunchOptionsSummary {
+            lean_environment: launch_options.lean_environment,
+            codex_background_terminal_timeout_ms: launch_options.codex_background_terminal_timeout_ms,
+            skip_prepush_checkleft_gate: launch_options.skip_prepush_checkleft_gate,
+        };
         self.work_db.record_launch_evidence(
             &crate::work::LaunchEvidenceInput::builder()
                 .execution_id(&execution.id)
@@ -2181,6 +2192,8 @@ impl ExecutionRunner for PaneSpawnRunner {
                 .maybe_arms(evidence_arms.as_deref())
                 .applications(&applications)
                 .transport("local")
+                .maybe_instruction_payload(launch_options.worker_output_directive)
+                .maybe_launch_options((!recorded_launch_options.is_empty()).then_some(&recorded_launch_options))
                 .build(),
         )?;
         self.work_db.begin_prompt_confirmation(&execution.id)?;

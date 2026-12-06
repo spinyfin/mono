@@ -660,8 +660,13 @@ async fn terse_worker_output_records_applied_and_persists_prompt_placement() {
     };
     assert_eq!(
         records[0].applications.get(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
-        Some(&TreatmentApplication::Applied),
-        "expected Applied outcome"
+        Some(&TreatmentApplication::applied(Some("instructions"))),
+        "expected Applied outcome on instructions channel"
+    );
+    assert_eq!(
+        records[0].instruction_payload.as_deref(),
+        Some(TERSE_WORKER_OUTPUT_DIRECTIVE),
+        "expected instruction-channel payload to be persisted with launch evidence"
     );
     let LaunchPrompt::Text(persisted_prompt) = work_db
         .launch_prompt(&execution.id, records[0].launch_id, 1024 * 1024)

@@ -93,18 +93,16 @@ pub(super) fn reason_text(reason: &str) -> String {
     }
 }
 
-/// For treatments delivered outside the persisted prompt body (on the driver's
-/// launch line or as a launch option), explain where the treatment went so
-/// `agents prompt` does not show "applied" above a prompt body that lacks it.
-fn launch_line_delivery_note(key: &str, driver: &str) -> Option<&'static str> {
-    match (key, driver) {
-        ("terse_worker_output_instructions", "claude" | "codex" | "grok") => Some(
-            "delivered through the driver's instruction channel on the launch line, not part of the prompt body below",
-        ),
-        ("blocking_waits", "codex") | ("claude_lean_environment_v2", "claude") => {
-            Some("delivered as a driver launch option, not part of the prompt body below")
-        }
-        _ => None,
+/// A recorded delivery channel in plain words. Unknown channels are shown as
+/// recorded, with underscores read as spaces.
+fn channel_text(channel: &str) -> String {
+    match channel {
+        "prompt" => "in prompt body".to_owned(),
+        "instructions" => "driver instruction channel".to_owned(),
+        "launch_option" => "driver launch option".to_owned(),
+        "prompt_and_launch_option" => "prompt body and driver launch option".to_owned(),
+        "model" => "model/effort routing".to_owned(),
+        other => other.replace('_', " "),
     }
 }
 
@@ -206,9 +204,11 @@ fn family_lines(lines: &mut Vec<String>, family: &ExperimentFamily, run_arms: &B
 }
 
 /// `agents prompt` output: a header naming the launch and its recorded
-/// experiment outcomes, then the prompt body exactly as persisted.
+/// experiment outcomes, launch options and driver instruction-channel payload
+/// (when present), then the prompt body exactly as persisted.
 pub(super) fn prompt_text(
     execution_id: &str,
+    requested_launch: Option<i64>,
     state: LaunchPromptState,
     launch: Option<&LaunchPromptSummary>,
     prompt: Option<&str>,
@@ -230,10 +230,14 @@ pub(super) fn prompt_text(
     }
     match launch {
         None => {
-            outln!(
-                out,
-                "execution {execution_id}: no launch prompt was recorded (it launched before prompts were recorded, or never reached launch)"
-            );
+            if let Some(launch_id) = requested_launch {
+                outln!(out, "execution {execution_id}: has no recorded launch {launch_id}");
+            } else {
+                outln!(
+                    out,
+                    "execution {execution_id}: no launch prompt was recorded (it launched before prompts were recorded, or never reached launch)"
+                );
+            }
             return out;
         }
         Some(launch) => {
@@ -255,8 +259,8 @@ pub(super) fn prompt_text(
                     for (key, arm) in arms {
                         let detail = match (arm.as_str(), launch.applications.get(key)) {
                             ("treatment", Some(a)) if a.applied => {
-                                if let Some(note) = launch_line_delivery_note(key, &launch.driver) {
-                                    format!("treatment, applied ({note})")
+                                if let Some(channel) = a.channel.as_deref() {
+                                    format!("treatment, applied ({})", channel_text(channel))
                                 } else {
                                     "treatment, applied".to_owned()
                                 }
@@ -270,6 +274,25 @@ pub(super) fn prompt_text(
                         };
                         outln!(out, "  {key}: {detail}");
                     }
+                }
+            }
+            if let Some(options) = launch.launch_options.as_ref().filter(|options| !options.is_empty()) {
+                outln!(out, "launch options:");
+                if options.lean_environment {
+                    outln!(out, "  lean_environment: true");
+                }
+                if let Some(timeout_ms) = options.codex_background_terminal_timeout_ms {
+                    outln!(out, "  codex_background_terminal_timeout_ms: {timeout_ms}");
+                }
+                if options.skip_prepush_checkleft_gate {
+                    outln!(out, "  skip_prepush_checkleft_gate: true");
+                }
+            }
+            if let Some(instructions) = launch.instruction_payload.as_deref().filter(|text| !text.is_empty()) {
+                outln!(out, "--- driver instructions ---");
+                out.push_str(instructions);
+                if !instructions.ends_with('\n') {
+                    out.push('\n');
                 }
             }
         }
@@ -329,7 +352,7 @@ pub(crate) async fn agents_prompt(
     socket_path: &Option<String>,
     json: bool,
     agent: String,
-    launch: Option<i64>,
+    requested_launch: Option<i64>,
 ) -> Result<()> {
     let mut client = connect(socket_path).await?;
     let states = fetch_live_states(&mut client).await?;
@@ -337,7 +360,7 @@ pub(crate) async fn agents_prompt(
     let response = client
         .send_request(&FrontendRequest::GetExecutionLaunchPrompt {
             execution_id,
-            launch_id: launch,
+            launch_id: requested_launch,
         })
         .await
         .context("sending GetExecutionLaunchPrompt")?;
@@ -350,7 +373,14 @@ pub(crate) async fn agents_prompt(
         } => {
             print!(
                 "{}",
-                prompt_text(&execution_id, state, launch.as_ref(), prompt.as_deref(), json)
+                prompt_text(
+                    &execution_id,
+                    requested_launch,
+                    state,
+                    launch.as_ref(),
+                    prompt.as_deref(),
+                    json
+                )
             );
             Ok(())
         }

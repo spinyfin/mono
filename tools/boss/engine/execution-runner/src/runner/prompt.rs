@@ -320,6 +320,7 @@ fn compose_execution_prompt_body(
         applications,
         crate::feature_flags::CI_AS_BUILD_EXPERIMENT,
         ci_as_build,
+        Some("prompt"),
         if !standard_worker { "worker_kind" } else { "repository" },
     );
     let ci_as_checkleft = ci_as_checkleft
@@ -329,6 +330,7 @@ fn compose_execution_prompt_body(
         applications,
         crate::feature_flags::flags::ci_as_checkleft::KEY,
         ci_as_checkleft,
+        Some("prompt_and_launch_option"),
         "worker_kind_or_repository",
     );
     let cube = boss_engine_worker_bin::WORKER_CUBE_INVOCATION;
@@ -2412,6 +2414,7 @@ fn compose_ci_remediation_fragment_with_evidence(
             applications,
             crate::feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT,
             false,
+            None,
             "queue_ci_verification",
         );
         return compose_queue_ci_fragment(attempt, bazel_workspace);
@@ -2426,6 +2429,7 @@ fn compose_ci_remediation_fragment_with_evidence(
         applications,
         crate::feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT,
         detailed_section.is_some(),
+        Some("prompt"),
         "failure_detail_unavailable",
     );
     let mut out = String::new();
