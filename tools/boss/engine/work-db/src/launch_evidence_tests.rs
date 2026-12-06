@@ -163,13 +163,33 @@ fn evidence_preserves_each_launch_and_bounds_prompt_reads() {
         older[0].instruction_payload.as_deref(),
         Some("Be concise between tool calls.")
     );
-    assert_eq!(older[0].instruction_payloads, instruction_payloads);
-    assert_eq!(older[0].experiment_directives, experiment_directives);
+    assert_eq!(
+        older[0].instruction_payloads.as_deref(),
+        Some(instruction_payloads.as_slice())
+    );
+    assert_eq!(
+        older[0].experiment_directives.as_deref(),
+        Some(experiment_directives.as_slice())
+    );
     assert_eq!(older[0].launch_options.as_ref(), Some(&options));
     assert_eq!(latest[0].instruction_payload, None);
-    assert!(latest[0].instruction_payloads.is_empty());
-    assert!(latest[0].experiment_directives.is_empty());
+    assert_eq!(latest[0].instruction_payloads.as_deref(), Some(&[][..]));
+    assert_eq!(latest[0].experiment_directives.as_deref(), Some(&[][..]));
     assert_eq!(latest[0].launch_options, None);
+    // Pre-migration rows have NULL in instruction_payloads / experiment_directives
+    // and read back as None (distinct from Some([]) on new launches).
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE worker_launch_evidence SET instruction_payloads = NULL, experiment_directives = NULL WHERE id = ?1",
+            [second],
+        )
+        .unwrap();
+    let StoredLaunchEvidence::Recorded(legacy_latest) = db.launch_evidence(&execution.id, None, 1).unwrap() else {
+        panic!("missing legacy launch")
+    };
+    assert_eq!(legacy_latest[0].instruction_payloads, None);
+    assert_eq!(legacy_latest[0].experiment_directives, None);
     // Legacy applications JSON without a channel still parses cleanly.
     let legacy: TreatmentApplications =
         serde_json::from_str(r#"{"a":{"outcome":"applied"},"b":{"outcome":"not_applied","reason":"driver"}}"#).unwrap();

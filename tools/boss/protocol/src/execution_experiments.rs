@@ -146,13 +146,15 @@ pub struct LaunchPromptSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instruction_payload: Option<String>,
     /// Exact instruction-channel payloads passed to the driver at launch,
-    /// each paired with the flag or config key used.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub instruction_payloads: Vec<LaunchInstructionPayload>,
+    /// each paired with the flag or config key used. `Some([])` means recorded
+    /// with no payloads passed; `None` means unrecorded (a pre-migration row).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instruction_payloads: Option<Vec<LaunchInstructionPayload>>,
     /// Experiment directives included in this launch (via a driver instruction
     /// channel or inlined in the prompt body) and their experiment versions.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub experiment_directives: Vec<LaunchExperimentDirective>,
+    /// `Some([])` means recorded with no directives; `None` means unrecorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experiment_directives: Option<Vec<LaunchExperimentDirective>>,
     /// Non-default driver launch options applied to this launch, when any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_options: Option<LaunchOptionsSummary>,

@@ -80,10 +80,8 @@ pub struct LaunchEvidenceSummary {
     pub arms: Option<String>,
     pub applications: TreatmentApplications,
     pub instruction_payload: Option<String>,
-    #[builder(default)]
-    pub instruction_payloads: Vec<boss_protocol::LaunchInstructionPayload>,
-    #[builder(default)]
-    pub experiment_directives: Vec<boss_protocol::LaunchExperimentDirective>,
+    pub instruction_payloads: Option<Vec<boss_protocol::LaunchInstructionPayload>>,
+    pub experiment_directives: Option<Vec<boss_protocol::LaunchExperimentDirective>>,
     pub launch_options: Option<boss_protocol::LaunchOptionsSummary>,
 }
 
@@ -220,12 +218,8 @@ impl WorkDb {
             .filter(|options| !options.is_empty())
             .map(serde_json::to_string)
             .transpose()?;
-        let instruction_payloads_json = (!input.instruction_payloads.is_empty())
-            .then(|| serde_json::to_string(input.instruction_payloads))
-            .transpose()?;
-        let experiment_directives_json = (!input.experiment_directives.is_empty())
-            .then(|| serde_json::to_string(input.experiment_directives))
-            .transpose()?;
+        let instruction_payloads_json = serde_json::to_string(input.instruction_payloads)?;
+        let experiment_directives_json = serde_json::to_string(input.experiment_directives)?;
         conn.execute(
             "INSERT INTO worker_launch_evidence
              (execution_id, run_id, driver, model, transport, created_at, prompt, arms, applications, prompt_bytes, instruction_payload, instruction_payloads, experiment_directives, launch_options)
@@ -286,8 +280,8 @@ impl WorkDb {
                     applications: BTreeMap::new(),
                     prompt_pruned_at: row.get(9)?,
                     instruction_payload: row.get(10)?,
-                    instruction_payloads: Vec::new(),
-                    experiment_directives: Vec::new(),
+                    instruction_payloads: None,
+                    experiment_directives: None,
                     launch_options: None,
                 },
                 row.get::<_, String>(8)?,
@@ -303,12 +297,10 @@ impl WorkDb {
                 parse_launch_json(execution_id, summary.launch_id, "applications", &applications).unwrap_or_default();
             summary.instruction_payloads = instruction_payloads
                 .as_deref()
-                .and_then(|raw| parse_launch_json(execution_id, summary.launch_id, "instruction_payloads", raw))
-                .unwrap_or_default();
+                .and_then(|raw| parse_launch_json(execution_id, summary.launch_id, "instruction_payloads", raw));
             summary.experiment_directives = experiment_directives
                 .as_deref()
-                .and_then(|raw| parse_launch_json(execution_id, summary.launch_id, "experiment_directives", raw))
-                .unwrap_or_default();
+                .and_then(|raw| parse_launch_json(execution_id, summary.launch_id, "experiment_directives", raw));
             summary.launch_options = launch_options
                 .as_deref()
                 .and_then(|raw| parse_launch_json(execution_id, summary.launch_id, "launch_options", raw));

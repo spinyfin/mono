@@ -243,8 +243,8 @@ fn summary(arms_value: Option<BTreeMap<String, String>>, outcomes: &[(&str, Opti
         arms: arms_value,
         applications: launch(outcomes).applications,
         instruction_payload: None,
-        instruction_payloads: Vec::new(),
-        experiment_directives: Vec::new(),
+        instruction_payloads: Some(Vec::new()),
+        experiment_directives: Some(Vec::new()),
         launch_options: None,
     }
 }
@@ -274,16 +274,16 @@ fn prompt_view_renders_recorded_channel_launch_options_and_driver_instructions()
     launch.applications.get_mut("blocking_waits").unwrap().channel = Some("launch_option".to_owned());
     launch.applications.get_mut("codex_review_sol").unwrap().channel = Some("model".to_owned());
     launch.instruction_payload = Some("Do not narrate between tool calls.".to_owned());
-    launch.instruction_payloads = vec![LaunchInstructionPayload {
+    launch.instruction_payloads = Some(vec![LaunchInstructionPayload {
         channel: "developer_instructions".to_owned(),
         payload: "Do not narrate between tool calls.".to_owned(),
-    }];
-    launch.experiment_directives = vec![LaunchExperimentDirective {
+    }]);
+    launch.experiment_directives = Some(vec![LaunchExperimentDirective {
         experiment: "terse_worker_output_instructions".to_owned(),
         version: Some("v2".to_owned()),
         directive: "Do not narrate between tool calls.".to_owned(),
         channel: "developer_instructions".to_owned(),
-    }];
+    }]);
     launch.launch_options = Some(LaunchOptionsSummary {
         lean_environment: false,
         codex_background_terminal_timeout_ms: Some(900_000),
@@ -404,16 +404,16 @@ fn prompt_json_is_the_stored_record() {
     );
     launch.applications.get_mut("terse_worker_output").unwrap().channel = Some("instructions".to_owned());
     launch.instruction_payload = Some("Keep it brief.".to_owned());
-    launch.instruction_payloads = vec![LaunchInstructionPayload {
+    launch.instruction_payloads = Some(vec![LaunchInstructionPayload {
         channel: "--append-system-prompt".to_owned(),
         payload: "Keep it brief.".to_owned(),
-    }];
-    launch.experiment_directives = vec![LaunchExperimentDirective {
+    }]);
+    launch.experiment_directives = Some(vec![LaunchExperimentDirective {
         experiment: "terse_worker_output".to_owned(),
         version: Some("v1".to_owned()),
         directive: "Keep it brief.".to_owned(),
         channel: "--append-system-prompt".to_owned(),
-    }];
+    }]);
     launch.launch_options = Some(LaunchOptionsSummary {
         lean_environment: true,
         codex_background_terminal_timeout_ms: None,
@@ -448,4 +448,59 @@ fn prompt_json_is_the_stored_record() {
     );
     assert_eq!(value["launch"]["experiment_directives"][0]["version"], "v1");
     assert_eq!(value["launch"]["launch_options"]["lean_environment"], true);
+}
+
+#[test]
+fn prompt_view_and_json_distinguish_empty_recorded_instructions_from_legacy_unrecorded_rows() {
+    let empty_recorded = summary(arms(&[]), &[]);
+    let text = prompt_text(
+        "exec_new",
+        None,
+        LaunchPromptState::Recorded,
+        Some(&empty_recorded),
+        Some("hello"),
+        false,
+    );
+    assert!(text.contains("Launch instructions: none\n"), "{text}");
+    assert!(!text.contains("none recorded"), "{text}");
+
+    let json_text = prompt_text(
+        "exec_new",
+        None,
+        LaunchPromptState::Recorded,
+        Some(&empty_recorded),
+        Some("hello"),
+        true,
+    );
+    let value: serde_json::Value = serde_json::from_str(json_text.trim()).expect("json");
+    assert_eq!(value["launch"]["instruction_payloads"], serde_json::json!([]));
+    assert_eq!(value["launch"]["experiment_directives"], serde_json::json!([]));
+
+    let mut legacy = summary(arms(&[]), &[]);
+    legacy.instruction_payloads = None;
+    legacy.experiment_directives = None;
+    let legacy_text = prompt_text(
+        "exec_legacy",
+        None,
+        LaunchPromptState::Recorded,
+        Some(&legacy),
+        Some("hello"),
+        false,
+    );
+    assert!(
+        legacy_text.contains("Launch instructions: none recorded\n"),
+        "{legacy_text}"
+    );
+
+    let legacy_json_text = prompt_text(
+        "exec_legacy",
+        None,
+        LaunchPromptState::Recorded,
+        Some(&legacy),
+        Some("hello"),
+        true,
+    );
+    let legacy_value: serde_json::Value = serde_json::from_str(legacy_json_text.trim()).expect("json");
+    assert!(legacy_value["launch"].get("instruction_payloads").is_none());
+    assert!(legacy_value["launch"].get("experiment_directives").is_none());
 }
