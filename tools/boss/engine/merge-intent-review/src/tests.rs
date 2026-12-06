@@ -58,9 +58,19 @@ fn review_request_forces_the_typed_tool_schema() {
 #[tokio::test]
 async fn pure_rebase_compares_each_pr_patch_and_does_not_review_main_changes() {
     let comparison = RangeDiff {
-        before: source::parse_diff(&diff("old-main", "@@ -1 +1 @@ fn feature\n-old\n+approved"), "approved").unwrap(),
+        before: source::parse_diff(
+            &diff(
+                "old-main",
+                "@@ -1,3 +1,3 @@ fn feature\n old context\n-old\n+approved\n more",
+            ),
+            "approved",
+        )
+        .unwrap(),
         after: source::parse_diff(
-            &diff("new-main", "@@ -100 +100 @@ fn feature\n-old\n+approved"),
+            &diff(
+                "new-main",
+                "@@ -100,3 +100,3 @@ fn moved\n new context\n-old\n+approved\n later",
+            ),
             "rebased",
         )
         .unwrap(),
@@ -71,6 +81,112 @@ async fn pure_rebase_compares_each_pr_patch_and_does_not_review_main_changes() {
         Decision::Equivalent(_)
     ));
     assert!(model.prompts.lock().unwrap().is_empty());
+}
+
+fn files_diff(base: &str, files: &[(&str, &str)]) -> serde_json::Value {
+    json!({
+        "merge_base_commit": {"sha": base},
+        "files": files.iter().map(|(name, patch)| json!({
+            "filename": name,
+            "status": "modified",
+            "patch": patch,
+            "additions": patch.lines().filter(|s| s.starts_with('+')).count(),
+            "deletions": patch.lines().filter(|s| s.starts_with('-')).count()
+        })).collect::<Vec<_>>(),
+    })
+}
+
+#[tokio::test]
+async fn lockfile_only_regeneration_does_not_need_review() {
+    let source = "@@ -1 +1 @@\n-old\n+approved";
+    let before = files_diff(
+        "old-main",
+        &[
+            ("src/feature.rs", source),
+            ("Cargo.lock", "@@ -1 +1 @@\n-old-lock\n+approved-lock"),
+            ("MODULE.bazel.lock", "@@ -1 +1 @@\n-old-mod\n+approved-mod"),
+        ],
+    );
+    let after = files_diff(
+        "new-main",
+        &[
+            (
+                "src/feature.rs",
+                "@@ -40,3 +40,3 @@\n context\n-old\n+approved\n trailing",
+            ),
+            ("Cargo.lock", "@@ -8 +8 @@\n-regenerated-a\n+regenerated-b"),
+        ],
+    );
+    let comparison = RangeDiff {
+        before: source::parse_diff(&before, "approved").unwrap(),
+        after: source::parse_diff(&after, "rebased").unwrap(),
+    };
+    let model = reviewer("needs_review", "must not be called", &["src/feature.rs"]);
+    assert!(matches!(
+        assess_comparison(&comparison, &model).await.unwrap(),
+        Decision::Equivalent(_)
+    ));
+    assert!(model.prompts.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn authored_line_change_needs_review_and_names_the_files() {
+    let comparison = RangeDiff {
+        before: source::parse_diff(
+            &files_diff(
+                "base",
+                &[
+                    ("src/feature.rs", "@@ -1 +1 @@\n-old\n+filter(driver)"),
+                    ("Cargo.lock", "@@ -1 +1 @@\n-old-lock\n+new-lock"),
+                ],
+            ),
+            "approved",
+        )
+        .unwrap(),
+        after: source::parse_diff(
+            &files_diff(
+                "new-base",
+                &[
+                    ("src/feature.rs", "@@ -1 +1 @@\n-old\n+enroll_every_driver()"),
+                    ("Cargo.lock", "@@ -1 +1 @@\n-other-lock\n+repaired-lock"),
+                ],
+            ),
+            "repaired",
+        )
+        .unwrap(),
+    };
+    let model = reviewer(
+        "needs_review",
+        "Enrolls every driver instead of only the approved drivers.",
+        &["src/feature.rs"],
+    );
+    let decision = assess_comparison(&comparison, &model).await.unwrap();
+    match decision {
+        Decision::NeedsReview(detail) => {
+            assert!(detail.contains("src/feature.rs"), "{detail}");
+            assert!(detail.contains("Enrolls every driver"), "{detail}");
+            assert!(!detail.contains("Cargo.lock"), "{detail}");
+        }
+        other => panic!("expected needs_review, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn comparison_failure_needs_review_and_says_why() {
+    let mut value = diff("base", "@@ -1 +1 @@\n-old\n+new");
+    value.as_object_mut().unwrap().remove("merge_base_commit");
+    assert!(matches!(
+        source::parse_diff(&value, "head"),
+        Err(SourceError::Incomplete(detail)) if detail.contains("merge base")
+    ));
+    assert!(matches!(
+        from_source_error(SourceError::Incomplete("comparison has no merge base".into())),
+        Ok(Decision::NeedsReview(detail)) if detail.contains("merge base")
+    ));
+    assert!(matches!(
+        from_source_error(SourceError::Fetch("failed to fetch the approved head".into())),
+        Err(TransientFailure(detail)) if detail.contains("failed to fetch")
+    ));
 }
 
 #[tokio::test]
@@ -143,7 +259,7 @@ async fn incomplete_or_invalid_model_output_needs_review() {
     };
     assert!(matches!(
         assess_comparison(&comparison, &model).await.unwrap(),
-        Decision::NeedsReview(ref detail) if detail.contains("emit_repair_review")
+        Decision::NeedsReview(ref detail) if detail.contains("emit_repair_review") && detail.contains("src/feature.rs")
     ));
     assert_eq!(
         parse_decision(
@@ -318,6 +434,27 @@ fn normalization_keeps_two_hunk_boundaries_and_headings() {
         parsed.files,
         source::parse_diff(&diff("base", &moved), "head").unwrap().files
     );
+}
+
+#[test]
+fn authored_lines_drop_context_and_hunk_headers() {
+    assert_eq!(
+        patch::authored_lines("@@ fn first\n context\n-old\n+new\n trailing\n@@\n-before\n+after"),
+        vec!["-old", "+new", "-before", "+after"]
+    );
+    assert_eq!(
+        patch::authored_lines("@@\n-old\n\\ No newline at end of file\n+new\n\\ No newline at end of file"),
+        vec![
+            "-old",
+            r"\ No newline at end of file",
+            "+new",
+            r"\ No newline at end of file"
+        ]
+    );
+    assert!(patch::is_generated_lockfile("Cargo.lock"));
+    assert!(patch::is_generated_lockfile("tools/foo/MODULE.bazel.lock"));
+    assert!(!patch::is_generated_lockfile("Cargo.lock.rs"));
+    assert!(!patch::is_generated_lockfile("src/feature.rs"));
 }
 
 #[test]
@@ -526,5 +663,33 @@ async fn patchless_renames_require_review_even_with_matching_blob_identity() {
             source::parse_diff(&after, "repaired"),
             Err(SourceError::Incomplete(_))
         ));
+    }
+}
+
+#[tokio::test]
+async fn needs_review_uses_all_authored_changes_despite_model_file_selection() {
+    let before = files_diff(
+        "base",
+        &[
+            ("src/first.rs", "@@ -1 +1 @@\n-old\n+approved"),
+            ("src/second.rs", "@@ -1 +1 @@\n-old\n+approved"),
+            ("src/unchanged.rs", "@@ -1 +1 @@\n-old\n+same"),
+            ("Cargo.lock", "@@ -1 +1 @@\n-old\n+lock"),
+        ],
+    );
+    let mut after = before.clone();
+    for file in after["files"].as_array_mut().unwrap().iter_mut().take(2) {
+        file["patch"] = json!("@@ -1 +1 @@\n-old\n+changed");
+    }
+    let comparison = RangeDiff {
+        before: source::parse_diff(&before, "approved").unwrap(),
+        after: source::parse_diff(&after, "repaired").unwrap(),
+    };
+    for selection in ["src/unchanged.rs", "Cargo.lock", "src/first.rs"] {
+        let model = reviewer("needs_review", "Behavior changed", &[selection]);
+        assert_eq!(
+            assess_comparison(&comparison, &model).await.unwrap(),
+            Decision::NeedsReview("Behavior changed (src/first.rs, src/second.rs)".into())
+        );
     }
 }

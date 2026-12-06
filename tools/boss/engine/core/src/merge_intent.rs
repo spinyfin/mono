@@ -9,7 +9,8 @@
 //!
 //! The request sticks through verified conflict and CI repairs. Changed heads
 //! must pass semantic comparison against the originally approved patch before
-//! resubmission. Ready-section gates still block unaddressed review findings.
+//! resubmission: a new SHA is not itself a review. Ready-section gates still
+//! block unaddressed review findings.
 //! Repeated submissions without a new repair are bounded by
 //! [`MAX_AUTOMATIC_MERGES`]; new equivalent repairs get a fresh allowance.
 
@@ -227,25 +228,23 @@ fn decide(intent: &MergeIntent, current_head: Option<&str>, facts: Facts) -> Out
         });
     };
     let unchanged = approved == current;
-    let started = match (remediation.ci_fixes > 0, remediation.conflict_resolutions > 0) {
-        (true, true) => Some("automatic CI and conflict fixes changed the PR"),
-        (true, false) => Some("an automatic CI fix changed the PR"),
-        (false, true) => Some("an automatic conflict fix changed the PR"),
-        (false, false) => None,
-    };
-    let fixes = started.filter(|_| facts.head_accounted_for);
+    let started = remediation.ci_fixes > 0 || remediation.conflict_resolutions > 0;
+    let fixes = started && facts.head_accounted_for;
     // The request sticks when the PR is what was approved, or when only the
     // engine's own fixes changed it and semantic review can judge the
     // result. A head that moved with no fix to account for it never does.
-    let basis = if unchanged && fixes.is_some() {
+    // A new head from an accounted repair is compared even when this product
+    // does not merge through GitHub: a SHA change is not itself a review.
+    let basis = if unchanged && fixes {
         Some(RemergeBasis::Unchanged)
-    } else if fixes.is_some() {
+    } else if fixes {
         Some(RemergeBasis::Repair)
     } else {
         None
     };
-    if let Some(basis) = basis.filter(|_| facts.can_remerge) {
-        if intent.automatic_merges >= MAX_AUTOMATIC_MERGES
+    if let Some(basis) = basis.filter(|b| facts.can_remerge || *b == RemergeBasis::Repair) {
+        if facts.can_remerge
+            && intent.automatic_merges >= MAX_AUTOMATIC_MERGES
             && intent.decided_head_sha.as_deref().unwrap_or(approved) == current
         {
             return Outcome::Return(MergeIntentEnd {
@@ -275,23 +274,14 @@ fn decide(intent: &MergeIntent, current_head: Option<&str>, facts: Facts) -> Out
     }
     let heads = format!("({} → {})", short(approved), short(current));
     // What to do and why come first: a card shows about two lines of this.
-    let (reason, detail) = match fixes {
-        None if started.is_some() => (
-            MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION,
-            format!("Review before merging again: the PR changed beyond what the automatic fixes account for {heads}."),
-        ),
-        None => (
-            MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION,
-            format!("Review before merging again: the PR changed without an automatic fix {heads}."),
-        ),
-        Some(what) => (
-            MERGE_INTENT_REASON_NO_DECISION,
-            format!("Review before merging again: {what} {heads}."),
-        ),
+    let detail = if started {
+        format!("Review before merging again: the PR changed beyond what the automatic fixes account for {heads}.")
+    } else {
+        format!("Review before merging again: the PR changed without an automatic fix {heads}.")
     };
     Outcome::Return(MergeIntentEnd {
         status: MERGE_INTENT_NEEDS_REVIEW,
-        reason,
+        reason: MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION,
         detail: Some(detail),
         decided_head_sha: Some(current.to_owned()),
     })
@@ -588,6 +578,24 @@ async fn settle(
                 && !continuation::assess(db, &intent, &head, review).await?
             {
                 return Ok(Some(Settled::ReviewProgress));
+            }
+            if !facts.can_remerge {
+                if parked_trunk.is_some() {
+                    db.mark_active_trunk_intent_awaiting_resubmit(
+                        &candidate.work_item_id,
+                        &[crate::work::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT],
+                    )?;
+                    let detail = boss_engine_merge_poller::trunk_merge::optimistic_pending_detail_json();
+                    db.set_task_merge_queue_state(&candidate.work_item_id, Some("queued"), Some(&detail))?;
+                    return Ok(Some(Settled::RecoveredParkedResubmit));
+                }
+                let end = MergeIntentEnd {
+                    status: MERGE_INTENT_LAPSED,
+                    reason: MERGE_INTENT_REASON_ATTEMPT_ENDED,
+                    detail: Some("Merge again to retry: the repair preserves the approved changes, but no queue submission remains.".into()),
+                    decided_head_sha: Some(head),
+                };
+                return Ok(db.end_merge_intent(&intent.id, &end)?.then_some(Settled::Ended(end)));
             }
             remerge(db, candidate, executor, &intent, head, basis).await
         }
