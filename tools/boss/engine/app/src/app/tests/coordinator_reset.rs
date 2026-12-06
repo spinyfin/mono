@@ -1489,3 +1489,135 @@ async fn coordinator_reattach_and_reset_after_app_restart_propagate_current_app_
         "new coordinator session must never receive stale app pid: {new_session:?}"
     );
 }
+
+#[tokio::test]
+async fn coordinator_attach_and_reset_pin_live_app_pid_when_startup_app_pid_is_unset() {
+    let f = fixture(Duration::from_millis(50)).await;
+    f.runner.faults.lock().unwrap().fail = Some("inbox idle".to_owned());
+
+    // Starting state when `current_parent_pid()` discarded an exited startup
+    // `BOSS_APP_PID` (or none was set): no trust root is pinned yet.
+    assert_eq!(f.state.current_app_pid(), None);
+
+    let current_app_pid = std::process::id() as libc::pid_t;
+
+    // An autonomous caller must not be able to claim the unset app trust root.
+    let mut worker_proc = boss_engine_runtime::test_support::spawn_group_leader_sleeper();
+    let worker_pid = worker_proc.id() as libc::pid_t;
+    f.state.worker_registry.register(worker_pid, "exec_worker".to_owned());
+    let worker_sink = make_session_sink();
+    let mut worker_ctx = dispatch(&f.state, &worker_sink, "register-worker");
+    worker_ctx.session_id = "session-worker".to_owned();
+    worker_ctx.peer_pid = Some(worker_pid);
+    sessions::handle_register_app_session(worker_ctx, FrontendRequest::RegisterAppSession).await;
+    assert!(
+        matches!(next_event(&worker_sink).await.1, FrontendEvent::Error { .. }),
+        "worker caller must be rejected from RegisterAppSession"
+    );
+    assert_eq!(
+        f.state.current_app_pid(),
+        None,
+        "rejected autonomous registration must leave app_pid unset"
+    );
+    f.state.worker_registry.unregister(worker_pid);
+
+    // The live app registers: trust root pins to the observed peer pid.
+    let app_sink = make_session_sink();
+    let mut register_ctx = dispatch(&f.state, &app_sink, "register-live-app");
+    register_ctx.session_id = "session-live-app".to_owned();
+    register_ctx.peer_pid = Some(current_app_pid);
+    sessions::handle_register_app_session(register_ctx, FrontendRequest::RegisterAppSession).await;
+    assert_eq!(f.state.current_app_pid(), Some(current_app_pid));
+
+    // Once pinned, a different live process must be rejected rather than
+    // hitting the permissive `None` branch.
+    let hijacker_sink = make_session_sink();
+    let mut hijacker_ctx = dispatch(&f.state, &hijacker_sink, "register-hijacker");
+    hijacker_ctx.session_id = "session-hijacker".to_owned();
+    hijacker_ctx.peer_pid = Some(worker_pid);
+    sessions::handle_register_app_session(hijacker_ctx, FrontendRequest::RegisterAppSession).await;
+    assert!(
+        matches!(next_event(&hijacker_sink).await.1, FrontendEvent::Error { .. }),
+        "different live peer must be rejected after initial app pin"
+    );
+    assert_eq!(f.state.current_app_pid(), Some(current_app_pid));
+    worker_proc.kill().expect("kill helper process");
+    worker_proc.wait().expect("reap helper process");
+
+    let expected_pid_str = current_app_pid.to_string();
+    wait_until(
+        "initial registration from unset app_pid must propagate BOSS_APP_PID to coordinator attach",
+        || {
+            f.runner.calls().iter().any(|call| {
+                call.get(2..)
+                    == Some(
+                        &[
+                            "set-environment".to_owned(),
+                            "-t".to_owned(),
+                            "boss-coordinator".to_owned(),
+                            "BOSS_APP_PID".to_owned(),
+                            expected_pid_str.clone(),
+                        ][..],
+                    )
+            })
+        },
+    )
+    .await;
+
+    loop {
+        match next_event(&app_sink).await.1 {
+            FrontendEvent::EngineRequest {
+                request_id,
+                request: EngineToAppRequest::AttachCoordinatorPane(_),
+            } => {
+                f.state
+                    .deliver_app_response(
+                        "session-live-app",
+                        &request_id,
+                        EngineToAppResponse::AttachCoordinatorPane {
+                            result: Ok(boss_protocol::AttachCoordinatorPaneResult {}),
+                        },
+                    )
+                    .await;
+                break;
+            }
+            _ => continue,
+        }
+    }
+
+    let mut reset_ctx = dispatch(&f.state, &app_sink, "reset-after-initial-pin");
+    reset_ctx.session_id = "session-live-app".to_owned();
+    reset_ctx.peer_pid = Some(current_app_pid);
+    sessions::handle_recreate_coordinator(
+        reset_ctx,
+        FrontendRequest::RecreateCoordinator {
+            expected_spawn_token: TOKEN.to_owned(),
+            reason: CoordinatorRecreateReason::OperatorReset,
+            force_without_handoff: true,
+        },
+    )
+    .await;
+
+    wait_until(
+        "coordinator reset must spawn new-session with pinned BOSS_APP_PID",
+        || {
+            f.runner
+                .calls()
+                .iter()
+                .any(|call| call.get(2).map(String::as_str) == Some("new-session"))
+        },
+    )
+    .await;
+    let new_session = f
+        .runner
+        .calls()
+        .into_iter()
+        .find(|call| call.get(2).map(String::as_str) == Some("new-session"))
+        .expect("new-session call");
+    assert!(
+        new_session
+            .windows(2)
+            .any(|pair| pair[0] == "-e" && pair[1] == format!("BOSS_APP_PID={expected_pid_str}")),
+        "new coordinator session must receive pinned app pid: {new_session:?}"
+    );
+}
