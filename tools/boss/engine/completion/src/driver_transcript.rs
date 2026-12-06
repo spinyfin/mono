@@ -293,10 +293,10 @@ pub fn normalized_transcript_values<'a>(
     })
 }
 
-/// Resolve `execution_id`'s driver and parse `content` through it — the
+/// Resolve `execution_id`'s recorded launch driver and parse `content` through it — the
 /// one-call form every post-hoc transcript read should use.
 pub fn parse_execution_transcript(work_db: &WorkDb, execution_id: &str, content: &str) -> Vec<TranscriptEvent> {
-    let driver = driver_for_execution(work_db, execution_id);
+    let driver = driver_for_spawned_execution(work_db, execution_id);
     parse_transcript_with_driver(driver.as_deref(), content)
 }
 
@@ -721,6 +721,38 @@ mod tests {
         assert_eq!(
             driver_slug_for_transcript_run(&db, &execution.id).as_deref(),
             Some("kiro"),
+        );
+    }
+
+    #[test]
+    fn retained_parse_uses_guard_only_stamp_instead_of_live_codex_policy() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let chore = create_test_chore(&db, &product.id, "retained transcript");
+        db.update_work_item(
+            &chore.id,
+            WorkItemPatch {
+                driver: Some("codex".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let execution = create_ready_chore_execution(&db, &chore.id);
+        db.record_execution_launch_config(&execution.id, "kiro", "claude-sonnet-5.5", None)
+            .unwrap();
+        let live = driver_for_execution(&db, &execution.id).unwrap();
+        assert_eq!(live.descriptor().name, "codex");
+        assert!(DriverRegistry::shared().require("kiro").is_err());
+
+        // Kiro's identity normalizer must leave these Codex records opaque;
+        // parsing with the live driver would incorrectly recover this text.
+        let content = codex_rollout_with("live policy must not normalize this");
+        assert!(!assistant_texts(&parse_transcript_with_driver(Some(live.as_ref()), &content)).is_empty());
+        assert!(assistant_texts(&parse_execution_transcript(&db, &execution.id, &content)).is_empty());
+        let canonical = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"retained text"}]}}"#;
+        assert_eq!(
+            assistant_texts(&parse_execution_transcript(&db, &execution.id, canonical)),
+            vec!["retained text".to_owned()],
         );
     }
 

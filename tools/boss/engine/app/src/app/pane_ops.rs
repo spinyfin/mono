@@ -627,7 +627,13 @@ impl ServerState {
     /// what is actually a resolution failure points them at a permanent
     /// capability gap when the real, fixable problem is the lookup.
     pub(crate) fn interrupt_plan_lookup(&self, run_id: &str) -> InterruptPlanLookup {
-        let Some(driver) = boss_engine_completion::driver_transcript::driver_for_execution(&self.work_db, run_id)
+        // The spawned resolver permits a legacy engine-default fallback;
+        // an orphan pane with no execution must still fail visibly.
+        if self.work_db.get_execution(run_id).is_err() {
+            return InterruptPlanLookup::DriverUnresolved;
+        }
+        let Some(driver) =
+            boss_engine_completion::driver_transcript::driver_for_spawned_execution(&self.work_db, run_id)
         else {
             return InterruptPlanLookup::DriverUnresolved;
         };
@@ -672,11 +678,13 @@ impl ServerState {
         let Some(slot_id) = self.worker_registry.slot_for_run(run_id) else {
             return Err(InterruptPaneError::UnknownRun);
         };
-        let recovery_prep = boss_engine_completion::driver_transcript::driver_for_execution(&self.work_db, run_id)
-            .and_then(|driver| {
-                interrupt_recovery_prep::prepare(&self.work_db, driver.as_ref(), run_id)
-                    .map(|snapshot| (driver, snapshot))
-            });
+        let recovery_prep = boss_engine_completion::driver_transcript::driver_for_spawned_execution(
+            &self.work_db,
+            run_id,
+        )
+        .and_then(|driver| {
+            interrupt_recovery_prep::prepare(&self.work_db, driver.as_ref(), run_id).map(|snapshot| (driver, snapshot))
+        });
         boss_engine_driver::send_interrupt_gesture(
             plan,
             &mut PaneInterruptSink {

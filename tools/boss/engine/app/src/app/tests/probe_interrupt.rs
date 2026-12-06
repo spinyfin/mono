@@ -898,6 +898,29 @@ async fn a_driver_with_no_interrupt_mechanism_is_reported_not_silently_downgrade
     assert!(!runner.wrote_text());
 }
 
+#[test]
+fn interrupt_plan_uses_guard_only_launch_stamp_over_live_policy() {
+    let (state, _dir) = test_server_state();
+    let run = register_working_worker_with_driver(&state, 3, Some("kiro"));
+    let execution = state.work_db.get_execution(&run).unwrap();
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET driver = 'claude' WHERE id = ?1",
+            [&execution.work_item_id],
+        )
+        .unwrap();
+    let live = boss_engine_completion::driver_transcript::driver_for_execution(&state.work_db, &run).unwrap();
+    assert_eq!(live.descriptor().name, "claude");
+    let stamped = boss_engine_driver::DriverRegistry::shared()
+        .require_for_transcript("kiro")
+        .unwrap();
+    assert_ne!(live.interrupt_plan(), stamped.interrupt_plan());
+    assert_eq!(state.interrupt_plan_for_run(&run), stamped.interrupt_plan());
+}
+
 // ── The tty truncation regression ───────────────────────────────────────────
 
 /// Long, multi-line probe text must reach the pane **whole**.

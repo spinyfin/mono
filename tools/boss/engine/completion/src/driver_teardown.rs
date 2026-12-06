@@ -201,9 +201,9 @@ async fn resolve_and_teardown(
     };
 
     let registry = DriverRegistry::default();
-    let driver = match registry.get(&driver_slug) {
-        Some(d) => d.clone(),
-        None => {
+    let driver = match registry.require_for_transcript(&driver_slug) {
+        Ok(driver) => driver,
+        Err(_) => {
             tracing::warn!(
                 execution_id,
                 driver = %driver_slug,
@@ -282,6 +282,34 @@ mod tests {
     use super::*;
     use crate::test_support::{create_ready_chore_execution, create_test_chore, create_test_product, open_db};
     use boss_protocol::DriverRuntimeState;
+
+    #[tokio::test]
+    async fn teardown_accepts_guard_only_stamp_and_rejects_unknown_stamp() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let chore = create_test_chore(&db, &product.id, "recorded driver teardown");
+        let execution = create_ready_chore_execution(&db, &chore.id);
+        assert!(DriverRegistry::shared().require("kiro").is_err());
+        db.record_execution_launch_config(&execution.id, "kiro", "claude-sonnet-5.5", None)
+            .unwrap();
+        let (outcome, slug) = resolve_and_teardown(&db, &execution.id, None).await;
+        assert!(matches!(outcome, TeardownOutcome::Ok));
+        assert_eq!(slug.as_deref(), Some("kiro"));
+
+        // Malformed runtime state proves the registered driver's teardown
+        // actually runs, rather than treating a guard-only stamp as a no-op.
+        db.set_driver_runtime_state(&execution.id, Some(&DriverRuntimeState::new(serde_json::json!({}))))
+            .unwrap();
+        let (outcome, _) = resolve_and_teardown(&db, &execution.id, None).await;
+        assert!(matches!(outcome, TeardownOutcome::DriverError));
+
+        let execution = create_ready_chore_execution(&db, &chore.id);
+        db.record_execution_launch_config(&execution.id, "unknown-driver", "model", None)
+            .unwrap();
+        let (outcome, slug) = resolve_and_teardown(&db, &execution.id, None).await;
+        assert!(matches!(outcome, TeardownOutcome::UnknownDriver));
+        assert_eq!(slug.as_deref(), Some("unknown-driver"));
+    }
 
     #[tokio::test]
     async fn teardown_driver_workspace_succeeds_for_claude() {
