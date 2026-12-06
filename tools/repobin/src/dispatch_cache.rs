@@ -132,6 +132,7 @@ pub fn lookup_outcome_in(cache_root: &Path, repo_root: &Path, target: &str, env_
     let bazelignore = parse_bazelignore(repo_root);
     let mut sha_memo: HashMap<String, Option<String>> = HashMap::new();
     let mut glob_memo: HashMap<String, Option<Vec<String>>> = HashMap::new();
+    let mut first_missing: Option<PathBuf> = None;
 
     for entry in &manifest.entries {
         if entry.env_key != env_key || entry.witnesses.is_empty() {
@@ -168,18 +169,21 @@ pub fn lookup_outcome_in(cache_root: &Path, repo_root: &Path, target: &str, env_
 
         let bin = binary_path(cache_root, &entry.content_key);
         if !is_executable_file(&bin) {
-            return LookupOutcome::MissingCachedBinary { path: bin };
+            first_missing.get_or_insert(bin);
+            continue;
         }
         if entry.has_runfiles && !runfiles_dir_for(&bin).is_dir() {
-            return LookupOutcome::MissingCachedBinary {
-                path: runfiles_dir_for(&bin),
-            };
+            first_missing.get_or_insert_with(|| runfiles_dir_for(&bin));
+            continue;
         }
 
         return LookupOutcome::Hit(bin);
     }
 
-    LookupOutcome::Miss
+    match first_missing {
+        Some(path) => LookupOutcome::MissingCachedBinary { path },
+        None => LookupOutcome::Miss,
+    }
 }
 
 #[cfg(test)]
@@ -1646,6 +1650,56 @@ mod tests {
         assert!(
             lookup_in(&cache_root, &repo_root, target, &env_key).is_none(),
             "adding a file in a package whose .bzl macro uses native.glob must invalidate"
+        );
+    }
+
+    #[test]
+    fn lookup_skips_missing_entry_to_hit_later_valid_entry() {
+        let temp = TempDir::new().unwrap();
+        let cache_root = temp.path().join("cache");
+        let repo_root = temp.path().join("repo");
+        let target = "//tools/app:app";
+        let exe = repo_root.join("bazel-bin/tools/app/app");
+        let build = repo_root.join("tools/app/BUILD.bazel");
+        let src_a = repo_root.join("tools/app/a.rs");
+        let src_b = repo_root.join("tools/app/b.rs");
+
+        touch(&exe, "binary-v1");
+        touch(&build, "rust_binary(name = \"app\", srcs = [\"a.rs\", \"b.rs\"])\n");
+        touch(&src_a, "fn main() {}");
+        touch(&src_b, "pub fn helper() {}");
+
+        let env_key = env_key_for(&repo_root, target);
+        // Record two distinct matching entries (different witness closures -> distinct content keys):
+        // first recorded (older, later in manifest) stays valid; second recorded (newer, first in manifest)
+        // will have its cached binary removed.
+        let valid_bin = record_in(
+            &cache_root,
+            &repo_root,
+            target,
+            &env_key,
+            &exe,
+            std::slice::from_ref(&src_a),
+        )
+        .unwrap()
+        .expect("first entry must cache");
+        let missing_bin = record_in(&cache_root, &repo_root, target, &env_key, &exe, &[src_a, src_b])
+            .unwrap()
+            .expect("second entry must cache");
+        assert_ne!(valid_bin, missing_bin);
+
+        fs::remove_file(&missing_bin).unwrap();
+        assert_eq!(
+            lookup_outcome_in(&cache_root, &repo_root, target, &env_key),
+            LookupOutcome::Hit(valid_bin.clone()),
+            "a later valid matching entry must still hit when an earlier entry's binary is missing"
+        );
+
+        fs::remove_file(&valid_bin).unwrap();
+        assert_eq!(
+            lookup_outcome_in(&cache_root, &repo_root, target, &env_key),
+            LookupOutcome::MissingCachedBinary { path: missing_bin },
+            "when no later entry hits, lookup must report the first missing cached binary"
         );
     }
 }

@@ -6,7 +6,13 @@ load("//tools/checkleft/tests/fixtures/aspect_owners:query.bzl", "OWNER_QUERY")
 load("//tools/checkleft/wasm:defs.bzl", "precompiled_cwasm_dir")
 load("//tools/test-sandbox:defs.bzl", "twin_test")
 load(":opt_transition.bzl", "opt_binary")
-load(":opt_transition_test.bzl", "checkleft_opt_config_test", "checkleft_opt_materialized_test")
+load(
+    ":opt_transition_test.bzl",
+    "checkleft_opt_config_test",
+    "checkleft_opt_materialized_test",
+    "opt_binary_runfiles_symlinks_test",
+    "symlink_fixture_binary",
+)
 
 exports_files(["Cargo.toml"])
 
@@ -166,6 +172,22 @@ checkleft_opt_config_test(
 checkleft_opt_materialized_test(
     name = "checkleft_opt_materialized_test",
     target_under_test = ":checkleft_opt",
+)
+
+symlink_fixture_binary(
+    name = "opt_binary_symlink_fixture",
+    tags = ["manual"],
+)
+
+opt_binary(
+    name = "opt_binary_symlink_fixture_opt",
+    binary = ":opt_binary_symlink_fixture",
+    tags = ["manual"],
+)
+
+opt_binary_runfiles_symlinks_test(
+    name = "opt_binary_runfiles_symlinks_test",
+    target_under_test = ":opt_binary_symlink_fixture_opt",
 )
 
 # Test-only twin of `:checkleft`, linked against `:checkleft_lib_test_support`

@@ -16,7 +16,9 @@ rust_library(
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     visibility = ["//tools/repobin:__pkg__"],
-    deps = all_crate_deps(normal = True),
+    deps = [
+        "//tools/repobin/defaults",
+    ] + all_crate_deps(normal = True),
 )
 
 rust_binary(
@@ -34,6 +36,7 @@ rust_binary(
     ],
     deps = [
         ":repobin_lib",
+        "//tools/repobin/defaults",
     ] + all_crate_deps(normal = True),
 )
 
@@ -45,7 +48,9 @@ rust_test(
         proc_macro = True,
         proc_macro_dev = True,
     ),
-    deps = all_crate_deps(
+    deps = [
+        "//tools/repobin/defaults",
+    ] + all_crate_deps(
         normal = True,
         normal_dev = True,
     ),

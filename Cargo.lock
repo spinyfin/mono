@@ -677,6 +677,7 @@ dependencies = [
  "boss-engine-planner-validation",
  "boss-engine-runtime",
  "boss-engine-utils",
+ "boss-engine-worker-bin",
  "boss-execution-contracts",
  "boss-host-execution",
  "boss-log-files",
@@ -1467,6 +1468,7 @@ name = "boss-engine-worker-bin"
 version = "0.1.0"
 dependencies = [
  "boss-worker-processes",
+ "repobin-defaults",
  "serde",
  "tempfile",
  "toml",
@@ -5708,6 +5710,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "clap",
  "fs4",
+ "repobin-defaults",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -5716,6 +5719,15 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "toml",
+]
+
+[[package]]
+name = "repobin-defaults"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_yaml",
+ "tempfile",
 ]
 
 [[package]]

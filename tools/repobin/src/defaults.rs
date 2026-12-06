@@ -1,141 +1,75 @@
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use serde::{Deserialize, Serialize};
+pub use repobin_defaults::{DEFAULTS_FILE_NAME, DefaultsConfig, DefaultsTool, LoadedDefaults};
 
 use crate::app::RepobinError;
 
-pub const DEFAULTS_FILE_NAME: &str = "repobin.yaml";
-const SUPPORTED_VERSION: u32 = 1;
+static STALE_PEER_WARNING_EMITTED: AtomicBool = AtomicBool::new(false);
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DefaultsConfig {
-    pub version: u32,
-    #[serde(default)]
-    pub tools: BTreeMap<String, DefaultsTool>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DefaultsTool {
-    pub repo: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sha: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct LoadedDefaults {
-    pub path: PathBuf,
-    pub config: DefaultsConfig,
-}
-
-impl DefaultsConfig {
-    pub fn empty() -> Self {
-        Self {
-            version: SUPPORTED_VERSION,
-            tools: BTreeMap::new(),
+fn map_defaults_error(err: repobin_defaults::DefaultsError) -> RepobinError {
+    match err {
+        repobin_defaults::DefaultsError::UnsupportedVersion { version } => {
+            RepobinError::UnsupportedDefaultsVersion { version }
         }
+        repobin_defaults::DefaultsError::Invalid(message) => RepobinError::InvalidDefaults(message),
+        repobin_defaults::DefaultsError::Read { path, source } => RepobinError::ReadDefaults { path, source },
+        repobin_defaults::DefaultsError::Parse { path, source } => RepobinError::ParseDefaults { path, source },
+        repobin_defaults::DefaultsError::Serialize { path, source } => RepobinError::SerializeDefaults { path, source },
+        repobin_defaults::DefaultsError::Write { path, source } => RepobinError::WriteDefaults { path, source },
     }
-
-    pub fn validate(&self) -> Result<(), RepobinError> {
-        if self.version != SUPPORTED_VERSION {
-            return Err(RepobinError::UnsupportedDefaultsVersion { version: self.version });
-        }
-        for (name, tool) in &self.tools {
-            if tool.repo.trim().is_empty() {
-                return Err(RepobinError::InvalidDefaults(format!(
-                    "tool `{name}` must declare a non-empty repo URL"
-                )));
-            }
-            if let Some(sha) = &tool.sha {
-                let sha = sha.trim();
-                if sha.is_empty() || sha.len() > 40 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
-                    return Err(RepobinError::InvalidDefaults(format!(
-                        "tool `{name}` has an invalid sha `{sha}` — must be a hex string of 1–40 characters"
-                    )));
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-pub fn defaults_path(repobin_exe: &Path) -> PathBuf {
-    repobin_exe
-        .parent()
-        .map(|parent| parent.join(DEFAULTS_FILE_NAME))
-        .unwrap_or_else(|| PathBuf::from(DEFAULTS_FILE_NAME))
 }
 
 pub fn load_defaults_at(path: &Path) -> Result<Option<LoadedDefaults>, RepobinError> {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(value) => value,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(source) => {
-            return Err(RepobinError::ReadDefaults {
-                path: path.to_path_buf(),
-                source,
-            });
-        }
-    };
-    let config: DefaultsConfig = serde_yaml::from_str(&raw).map_err(|source| RepobinError::ParseDefaults {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    config.validate()?;
-    Ok(Some(LoadedDefaults {
-        path: path.to_path_buf(),
-        config,
-    }))
+    repobin_defaults::load_defaults_at(path).map_err(map_defaults_error)
 }
 
 /// Resolve default-mode configuration from `<repobin_exe_dir>/repobin.yaml`,
-/// falling back to any installed repobin bin directory on `PATH` (or standard
-/// user install locations `~/bin` and `~/.local/bin` when `PATH` comes from
-/// macOS GUI `launchd`) that contains both a `repobin` entry and a
+/// falling back to the first installed repobin bin directory on `PATH` (or
+/// standard user install locations `~/bin` and `~/.local/bin` when `PATH`
+/// comes from macOS GUI `launchd`) that contains both a `repobin` entry and a
 /// `repobin.yaml` peer.
+///
+/// Emits a one-time stderr warning per process when default-mode config is
+/// loaded from a peer directory whose `repobin` binary is stale.
 pub fn load_defaults_for_exe_or_env(
     repobin_exe: &Path,
     path_var: Option<&std::ffi::OsStr>,
     home_dir: Option<&Path>,
+    tool_name: &str,
 ) -> Result<Option<LoadedDefaults>, RepobinError> {
-    let candidate = defaults_path(repobin_exe);
-    if let Some(loaded) = load_defaults_at(&candidate)? {
-        return Ok(Some(loaded));
+    let loaded =
+        repobin_defaults::load_defaults_for_exe_or_env(repobin_exe, path_var, home_dir).map_err(map_defaults_error)?;
+    if let Some(loaded) = &loaded
+        && let Some(peer_dir) = &loaded.peer_dir
+        && let Some(warning) =
+            take_stale_peer_warning_once(&STALE_PEER_WARNING_EMITTED, repobin_exe, peer_dir, tool_name)
+    {
+        eprintln!("{warning}");
     }
+    Ok(loaded)
+}
 
-    let exe_parent = repobin_exe.parent();
-    let mut candidate_dirs: Vec<PathBuf> = path_var
-        .map(|raw| std::env::split_paths(raw).collect())
-        .unwrap_or_default();
-    if let Some(home) = home_dir {
-        candidate_dirs.push(home.join("bin"));
-        candidate_dirs.push(home.join(".local/bin"));
+fn take_stale_peer_warning_once(
+    emitted: &AtomicBool,
+    running_exe: &Path,
+    peer_dir: &Path,
+    tool_name: &str,
+) -> Option<String> {
+    let warning = stale_peer_repobin_warning(running_exe, peer_dir, tool_name)?;
+    if emitted.swap(true, Ordering::Relaxed) {
+        return None;
     }
-
-    for dir in candidate_dirs {
-        if dir.as_os_str().is_empty() || Some(dir.as_path()) == exe_parent {
-            continue;
-        }
-        if std::fs::symlink_metadata(dir.join("repobin")).is_err() {
-            continue;
-        }
-        let path_candidate = dir.join(DEFAULTS_FILE_NAME);
-        if let Some(loaded) = load_defaults_at(&path_candidate)? {
-            if let Some(warning) = stale_peer_repobin_warning(repobin_exe, &dir) {
-                eprintln!("{warning}");
-            }
-            return Ok(Some(loaded));
-        }
-    }
-    Ok(None)
+    Some(warning)
 }
 
 /// When default-mode yaml is loaded from a peer install directory whose
 /// `repobin` binary is a different or older build than the running
-/// executable, return a stderr warning that names the stale path and the
-/// copy that repairs it. Same-file installs (canonical path match) and
-/// peer binaries that are newer with the same size are left quiet.
-pub(crate) fn stale_peer_repobin_warning(running_exe: &Path, peer_dir: &Path) -> Option<String> {
+/// executable, return a stderr warning that names the stale path and an
+/// atomic copy-then-rename command that safely replaces regular files and
+/// symlinks alike. Same-file installs (canonical path match) and peer
+/// binaries that are newer with the same size are left quiet.
+pub(crate) fn stale_peer_repobin_warning(running_exe: &Path, peer_dir: &Path, tool_name: &str) -> Option<String> {
     let peer = peer_dir.join("repobin");
     let running_canon = std::fs::canonicalize(running_exe).ok()?;
     let peer_canon = std::fs::canonicalize(&peer).ok()?;
@@ -151,10 +85,12 @@ pub(crate) fn stale_peer_repobin_warning(running_exe: &Path, peer_dir: &Path) ->
     if peer_meta.len() == running_meta.len() && !peer_is_older {
         return None;
     }
+    let peer_tmp = format!("{}.tmp", peer.display());
     Some(format!(
         "repobin: `{}` is a different or older build than this binary (`{}`). \
-         Default-mode config is loaded from `{}`, but shells that resolve `checkleft` \
-         from PATH still execute the stale peer. Replace it with: cp \"{}\" \"{}\"",
+         Default-mode config is loaded from `{}`, but shells that resolve `{tool_name}` \
+         from PATH still execute the stale peer. Replace it with: \
+         cp \"{}\" \"{peer_tmp}\" && mv -f \"{peer_tmp}\" \"{}\"",
         peer.display(),
         running_exe.display(),
         peer_dir.join(DEFAULTS_FILE_NAME).display(),
@@ -164,26 +100,22 @@ pub(crate) fn stale_peer_repobin_warning(running_exe: &Path, peer_dir: &Path) ->
 }
 
 pub fn write_defaults(path: &Path, config: &DefaultsConfig) -> Result<(), RepobinError> {
-    config.validate()?;
-    let serialized = serde_yaml::to_string(config).map_err(|source| RepobinError::SerializeDefaults {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    std::fs::write(path, serialized).map_err(|source| RepobinError::WriteDefaults {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    Ok(())
+    repobin_defaults::write_defaults(path, config).map_err(map_defaults_error)
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
     use std::fs;
+    use std::sync::atomic::AtomicBool;
 
+    use repobin_defaults::defaults_path;
     use tempfile::TempDir;
 
-    use super::{DEFAULTS_FILE_NAME, DefaultsConfig, DefaultsTool, defaults_path, load_defaults_at, write_defaults};
+    use super::{
+        DEFAULTS_FILE_NAME, DefaultsConfig, DefaultsTool, load_defaults_at, take_stale_peer_warning_once,
+        write_defaults,
+    };
 
     #[test]
     fn defaults_path_sits_next_to_binary() {
@@ -323,7 +255,7 @@ mod tests {
         .unwrap();
 
         let path_var = std::env::join_paths([&bundle_dir, &unrelated_dir, &user_bin]).unwrap();
-        let loaded = super::load_defaults_for_exe_or_env(&bundled_exe, Some(&path_var), None)
+        let loaded = super::load_defaults_for_exe_or_env(&bundled_exe, Some(&path_var), None, "checkleft")
             .unwrap()
             .expect("must discover repobin.yaml from installed bin dir on PATH");
         assert_eq!(loaded.path, user_bin.join(DEFAULTS_FILE_NAME));
@@ -334,10 +266,14 @@ mod tests {
 
         // Also discovers ~/bin/repobin.yaml when GUI launchd PATH omits ~/bin.
         let launchd_path = std::env::join_paths([&bundle_dir]).unwrap();
-        let via_home =
-            super::load_defaults_for_exe_or_env(&bundled_exe, Some(&launchd_path), Some(&temp.path().join("home")))
-                .unwrap()
-                .expect("must discover ~/bin/repobin.yaml via home_dir when PATH is minimal");
+        let via_home = super::load_defaults_for_exe_or_env(
+            &bundled_exe,
+            Some(&launchd_path),
+            Some(&temp.path().join("home")),
+            "checkleft",
+        )
+        .unwrap()
+        .expect("must discover ~/bin/repobin.yaml via home_dir when PATH is minimal");
         assert_eq!(via_home.path, user_bin.join(DEFAULTS_FILE_NAME));
     }
 
@@ -353,18 +289,42 @@ mod tests {
         fs::write(&running, b"bundled-repobin-newer-build").unwrap();
         fs::write(&stale, b"old").unwrap();
 
-        let warning = super::stale_peer_repobin_warning(&running, &peer).expect("must warn");
+        let warning = super::stale_peer_repobin_warning(&running, &peer, "cube").expect("must warn");
         assert!(
             warning.contains(&stale.display().to_string()),
             "warning must name the stale path: {warning}"
         );
         assert!(
-            warning.contains(&format!("cp \"{}\" \"{}\"", running.display(), stale.display())),
-            "warning must name the repair copy: {warning}"
+            warning.contains("shells that resolve `cube` from PATH"),
+            "warning must interpolate the dispatched tool name: {warning}"
         );
         assert!(
-            super::stale_peer_repobin_warning(&running, bundle.as_path()).is_none(),
+            !warning.contains("checkleft"),
+            "warning must not hardcode checkleft when dispatching another tool: {warning}"
+        );
+        assert!(
+            warning.contains(&format!(
+                "cp \"{}\" \"{}.tmp\" && mv -f \"{}.tmp\" \"{}\"",
+                running.display(),
+                stale.display(),
+                stale.display(),
+                stale.display(),
+            )),
+            "warning must suggest atomic copy-then-rename rather than overwriting through symlinks: {warning}"
+        );
+        assert!(
+            super::stale_peer_repobin_warning(&running, bundle.as_path(), "cube").is_none(),
             "same-directory install must stay quiet"
+        );
+
+        let emitted = AtomicBool::new(false);
+        assert!(
+            take_stale_peer_warning_once(&emitted, &running, &peer, "cube").is_some(),
+            "first call must emit the warning"
+        );
+        assert!(
+            take_stale_peer_warning_once(&emitted, &running, &peer, "cube").is_none(),
+            "subsequent calls in the same process (e.g. ExecTool NotFound retry) must not repeat the warning"
         );
     }
 }

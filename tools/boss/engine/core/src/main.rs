@@ -268,6 +268,8 @@ async fn run_engine() -> Result<()> {
 
     tracing::info!(log_path = %log_path.display(), "boss-engine logging initialized");
 
+    refresh_stale_host_repobin_from_bundle(&isolation);
+
     if let Some(audit_path) = engine_audit_log_path(&isolation) {
         audit::set_audit_path(audit_path);
     }
@@ -285,6 +287,46 @@ async fn run_engine() -> Result<()> {
     audit::record_shutdown(reason);
 
     result
+}
+
+/// When running as the production bundled engine (`BOSS_BIN_DIR` set and not a
+/// test fixture), refresh a stale regular-file host `repobin` (e.g.
+/// `~/bin/repobin` beside `~/bin/repobin.yaml`) from the bundled binary so
+/// non-Boss shells also pick up repobin fixes after a Boss update.
+fn refresh_stale_host_repobin_from_bundle(isolation: &IsolationPaths) {
+    if isolation.is_test_fixture {
+        return;
+    }
+    let Some(boss_bin_dir) = std::env::var_os("BOSS_BIN_DIR").filter(|v| !v.is_empty()) else {
+        return;
+    };
+    let bundled_repobin = PathBuf::from(boss_bin_dir).join("repobin");
+    if !bundled_repobin.is_file() {
+        return;
+    }
+    let path_var = std::env::var_os("PATH");
+    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+    match boss_engine_worker_bin::environment::refresh_stale_host_repobin(
+        &bundled_repobin,
+        path_var.as_deref(),
+        home_dir.as_deref(),
+    ) {
+        Ok(Some(refreshed)) => {
+            tracing::info!(
+                peer = %refreshed.display(),
+                bundled = %bundled_repobin.display(),
+                "refreshed stale host repobin binary from Boss bundle"
+            );
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(
+                ?err,
+                bundled = %bundled_repobin.display(),
+                "failed to refresh stale host repobin binary from Boss bundle; continuing"
+            );
+        }
+    }
 }
 
 /// Copy the constants Bazel stamped into `boss_build_provenance` into

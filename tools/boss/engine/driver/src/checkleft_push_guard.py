@@ -269,10 +269,22 @@ def resolve_checkleft_command(root):
        blocked as a checkleft internal error) rather than silently running
        some other checkleft.
     3. The bundle repobin at `$BOSS_BIN_DIR/repobin`, or otherwise
-       `<root>/bin/repobin` (never PATH), running `repobin exec checkleft`
-       only after `probe_repobin_checkleft` confirms it can dispatch. A repobin whose
-       bazel dispatch is broken falls through instead of taking the whole
-       push gate down with it.
+       `<root>/bin/repobin` (never PATH), probed via `probe_repobin_checkleft`:
+       - `"ready"` (exit 0): use `[repobin, "exec", "checkleft"]` immediately.
+       - `"not_configured"` (exit 3: `ConfigNotFound` / `ToolNotConfigured` /
+         `ToolNotConfiguredAnywhere`): checkleft is not configured via repobin
+         for this workspace, so fall through to step 4 (still refusing to fall
+         back to a stale repobin multiplexer on PATH).
+       - `"failed"` (any other non-zero exit, timeout, or exec error): still
+         allow `<root>/bin/checkleft` or a standalone (non-repobin) `checkleft`
+         on PATH (unless `REPOBIN.toml` declares checkleft, which forbids PATH
+         fallback). When `REPOBIN.toml` declares checkleft and
+         `<root>/bin/checkleft` is missing, or the PATH candidate is a
+         repobin multiplexer, or no fallback exists, keep
+         `[repobin, "exec", "checkleft"]` so the gate runs it and blocks
+         loudly with the underlying build or materialization error instead of
+         a generic "bin/checkleft missing" message, a stale peer, or failing
+         open.
     4. `<root>/bin/checkleft`, then a `checkleft` on PATH. The PATH lookup is
        last because it can resolve an unrelated, stale build that fails the
        gate closed with "unknown implementation" errors. A workspace that
@@ -297,7 +309,7 @@ def resolve_checkleft_command(root):
     if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
         return [candidate]
     if repobin_declares_checkleft(root):
-        return None
+        return [repobin, "exec", "checkleft"] if repobin and probe == "failed" else None
     which = shutil.which("checkleft")
     if which:
         if repobin and is_repobin_multiplexer(which):

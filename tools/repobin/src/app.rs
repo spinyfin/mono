@@ -546,7 +546,8 @@ fn prepare_default_plan_with_options<B: crate::bazel::BazelAdapter>(
     forwarded_args: &[OsString],
     options: DispatchOptions,
 ) -> Result<Option<DispatchPlan>, RepobinError> {
-    let Some(loaded) = load_defaults_for_exe_or_env(current_executable, lookup_env.path_var, lookup_env.home_dir)?
+    let Some(loaded) =
+        load_defaults_for_exe_or_env(current_executable, lookup_env.path_var, lookup_env.home_dir, tool_name)?
     else {
         return Ok(None);
     };

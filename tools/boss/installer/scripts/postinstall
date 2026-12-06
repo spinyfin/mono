@@ -48,4 +48,9 @@ Manual uninstall (if the CLI is unavailable):
   # Optional: rm -rf ~/Library/Application\ Support/Boss
 EOF
 
+# Host `repobin` refresh lives in the engine (`refresh_stale_host_repobin`):
+# the same selection and freshness rules as worker-bin. This script must not
+# write outside the bundle; the engine starts after install/update and
+# refreshes the PATH-selected peer then.
+
 exit 0
