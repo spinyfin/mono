@@ -2423,7 +2423,7 @@ mod tests {
     #[test]
     fn the_seed_fixture_applies_and_covers_every_driver_and_coverage_state() {
         use boss_protocol::{RunCoverage, UsageDimension};
-        use boss_usage_report::{UsageRowsQuery, build_usage_rows_report, cause, caveat};
+        use boss_usage_report::{UsageRowsQuery, build_usage_rows_report, caveat};
 
         let (_dir, db) = open_db();
         db.connect()
@@ -2443,7 +2443,9 @@ mod tests {
                 .retention_max_age_secs(14 * 86_400)
                 .build()
         };
-        let priced = |model: &str, _tokens: boss_usage_report::PricedTokens| model.contains("claude").then_some(1.0);
+        let priced = |model: &str, _tokens: boss_usage_report::PricedTokens| {
+            (model.contains("claude") || model.contains("grok-4.6") || model.contains("gemini-4-neon")).then_some(1.0)
+        };
         let report = build_usage_rows_report(&query(0), &records, Some(&priced));
 
         let experiment = report
@@ -2593,8 +2595,8 @@ mod tests {
         assert!(report.spans_capture_boundary);
         assert!(report.overall.runs_unmeasured == 4 && report.overall.runs_zero == 1);
 
-        // Grok and Antigravity: incomplete cache usage blocks pricing even
-        // when the model is in the API table; missing usage is never zero.
+        // Grok and Antigravity: cache writes stay NULL in stored tokens and
+        // still price as an API-equivalent subscription estimate.
         let all_runs: Vec<_> = report
             .tasks
             .iter()
@@ -2609,7 +2611,14 @@ mod tests {
                 .unwrap_or_else(|| panic!("a partial {driver} run"));
             assert_eq!(run.tokens.as_ref().unwrap().cache_creation, None);
             assert_eq!(run.agent_active_ms, None);
-            assert_eq!(run.unpriceable_cause.as_deref(), Some(cause::TOKENS_INCOMPLETE));
+            assert_eq!(run.unpriceable_cause, None);
+            assert_eq!(run.estimated_usd, Some(1.0));
+            assert!(
+                run.caveats
+                    .iter()
+                    .any(|c| c.detail.as_deref() == Some("API-equivalent estimate (subscription driver)")),
+                "{driver} missing subscription_estimate"
+            );
         }
 
         // The context shape: Claude and Codex record all four figures, Grok

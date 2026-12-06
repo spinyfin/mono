@@ -219,6 +219,11 @@ pub struct CostMeasurement {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]
     pub pricing_notes: Vec<String>,
+    /// Portion of `estimated_usd` that came from API-equivalent estimates for
+    /// subscription drivers (Grok, Antigravity). Absent when no such run was
+    /// priced. Does not imply billing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_estimated_usd: Option<f64>,
 }
 
 /// One labelled slice of a [`WindowCostReport`] breakdown (by
@@ -355,8 +360,8 @@ pub struct CostTopRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_usd: Option<f64>,
     /// `true` when `estimated_usd` priced non-zero cache-write tokens at the
-    /// single 5-minute `cache_write` fallback rate rather than distinct 5m/1h
-    /// rates.
+    /// short-retention `cache_write` fallback rate (Claude 5m / OpenAI 30m)
+    /// rather than distinct lifetime rates.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[builder(default)]
     pub unsplit_cache_write: bool,

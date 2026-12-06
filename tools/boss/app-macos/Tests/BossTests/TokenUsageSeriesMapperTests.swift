@@ -495,12 +495,16 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
         XCTAssertTrue(mapper.hoverUsd(0).rows.first?.value.hasPrefix("est. $1.50") == true)
     }
 
-    func testSubscriptionUnpricedCellIsNotFlaggedAndShowsSubscriptionReadout() {
-        let grokOnly = measurement(measured: 2, total: 2, tokens: 800, cacheWrite: nil, partial: true, usd: nil, usdPartial: false)
+    func testSubscriptionEstimateCellIsDrawnAndNamedInHover() {
+        var grokOnly = measurement(measured: 2, total: 2, tokens: 800, cacheWrite: nil, partial: true, usd: 0.40, usdPartial: false)
+        grokOnly.subscriptionEstimatedUsd = 0.40
         let ungrouped = makeMapper(report(buckets: [(day0, [cell(measurement: grokOnly)])]))
-        XCTAssertTrue(ungrouped.usdBars().isEmpty)
+        XCTAssertEqual(ungrouped.usdBars().map(\.value), [0.40])
         XCTAssertTrue(ungrouped.usdFlags().isEmpty)
-        XCTAssertEqual(ungrouped.hoverUsd(0).rows.first?.value, "unpriced (subscription)")
+        XCTAssertEqual(
+            ungrouped.hoverUsd(0).rows.first?.value,
+            "est. $0.40 (of which $0.40 API-equivalent for subscription drivers)"
+        )
 
         let claudePriced = measurement(measured: 2, total: 2, tokens: 1_000, usd: 1.5, usdPartial: false)
         let groupedWithClaude = makeMapper(report(
@@ -508,10 +512,16 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
             groups: ["claude", "grok"],
             groupBy: .driver
         ))
-        XCTAssertEqual(groupedWithClaude.usdBars().map(\.seriesKey), ["claude"])
-        XCTAssertEqual(groupedWithClaude.usdBars().map(\.value), [1.5])
-        XCTAssertTrue(groupedWithClaude.usdFlags().isEmpty, "subscription-unpriced driver beside a priced driver is not a floor gap")
-        XCTAssertEqual(groupedWithClaude.hoverUsd(0).rows.map(\.value), ["est. $1.50", "unpriced (subscription)"])
+        XCTAssertEqual(groupedWithClaude.usdBars().map(\.seriesKey), ["claude", "grok"])
+        XCTAssertEqual(groupedWithClaude.usdBars().map(\.value), [1.5, 0.40])
+        XCTAssertTrue(groupedWithClaude.usdFlags().isEmpty)
+        XCTAssertEqual(
+            groupedWithClaude.hoverUsd(0).rows.map(\.value),
+            [
+                "est. $1.50",
+                "est. $0.40 (of which $0.40 API-equivalent for subscription drivers)",
+            ]
+        )
 
         let codexUnpriceable = measurement(measured: 1, total: 1, tokens: 500, usd: nil, usdPartial: true)
         let groupedWithCodex = makeMapper(report(
@@ -519,9 +529,15 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
             groups: ["codex", "grok"],
             groupBy: .driver
         ))
-        XCTAssertTrue(groupedWithCodex.usdBars().isEmpty)
-        XCTAssertEqual(groupedWithCodex.usdFlags().map(\.kind), [.noData])
-        XCTAssertEqual(groupedWithCodex.hoverUsd(0).rows.map(\.value), ["not priced", "unpriced (subscription)"])
+        XCTAssertEqual(groupedWithCodex.usdBars().map(\.seriesKey), ["grok"])
+        XCTAssertEqual(groupedWithCodex.usdFlags().map(\.kind), [.floor])
+        XCTAssertEqual(
+            groupedWithCodex.hoverUsd(0).rows.map(\.value),
+            [
+                "not priced",
+                "est. $0.40 (of which $0.40 API-equivalent for subscription drivers)",
+            ]
+        )
     }
 
     // MARK: - Shading

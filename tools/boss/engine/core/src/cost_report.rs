@@ -1222,16 +1222,28 @@ mod tests {
             (DRIVER_SLUG_AGY_3P, "claude-opus-5-5-high"),
         ] {
             let mut r = measured(record("run_1", "exec_1"), 1_000_000, 0, 0, 0);
+            r.cache_creation_tokens = None;
             r.driver = Some(driver.to_owned());
             r.model = Some(model.to_owned());
             let report = build_task_cost_report("task_1", None, "t", &[r], true, 0);
             assert!(report.overall.estimated_usd.is_some());
+            assert_eq!(report.overall.cache_creation_tokens, None);
+            assert!(report.overall.subscription_estimated_usd.is_some());
             assert!(
                 report
                     .overall
                     .pricing_notes
                     .iter()
                     .any(|s| s == "API-equivalent estimate (subscription driver)")
+            );
+            assert!(
+                report
+                    .overall
+                    .pricing_notes
+                    .iter()
+                    .any(|s| s.contains("cache writes were not reported")),
+                "{model}: {:?}",
+                report.overall.pricing_notes
             );
             assert!(
                 !report.overall.estimated_usd_partial,

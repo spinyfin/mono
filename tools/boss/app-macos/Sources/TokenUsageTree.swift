@@ -343,7 +343,7 @@ enum TokenUsageTree {
             agentActiveMs: task.direct.agentActiveMs,
             estimatedUsd: task.direct.estimatedUsd,
             estimatedUsdPartial: task.direct.estimatedUsdPartial,
-            unpriceableCause: aggregateUnpriceableCause(of: executionNodes),
+            unpriceableCause: nil,
             inputConvention: convention,
             containsGross: executionNodes.contains(where: \.containsGross),
             inclusiveContainsGross: containsGrossInput(children),
@@ -446,7 +446,7 @@ enum TokenUsageTree {
             agentActiveMs: execution.measurement.agentActiveMs,
             estimatedUsd: execution.measurement.estimatedUsd,
             estimatedUsdPartial: execution.measurement.estimatedUsdPartial,
-            unpriceableCause: aggregateUnpriceableCause(of: children),
+            unpriceableCause: nil,
             inputConvention: convention,
             containsGross: children.contains(where: \.containsGross),
             inclusiveContainsGross: false,
@@ -610,7 +610,7 @@ enum TokenUsageTree {
             agentActiveMs: effective.agentActiveMs,
             estimatedUsd: effective.estimatedUsd,
             estimatedUsdPartial: effective.estimatedUsdPartial,
-            unpriceableCause: aggregateUnpriceableCause(of: children),
+            unpriceableCause: nil,
             inputConvention: convention(of: children),
             containsGross: containsGrossInput(children),
             inclusiveContainsGross: false,
@@ -830,7 +830,7 @@ enum TokenUsageTree {
             agentActiveMs: measurement.agentActiveMs,
             estimatedUsd: measurement.estimatedUsd,
             estimatedUsdPartial: measurement.estimatedUsdPartial,
-            unpriceableCause: aggregateUnpriceableCause(of: childList),
+            unpriceableCause: nil,
             inputConvention: inputConvention,
             containsGross: containsGrossInput(childList),
             inclusiveContainsGross: false,
@@ -896,22 +896,6 @@ enum TokenUsageTree {
         let values = Set(nodes.compactMap(\.inputConvention))
         if values.count == 1 { return values.first }
         return nil
-    }
-
-    private static func aggregateUnpriceableCause(of nodes: [TokenUsageTableNode]) -> String? {
-        var sawRun = false
-        var allSubscriptionUnpriced = true
-        func walk(_ node: TokenUsageTableNode) {
-            if node.kind == .run {
-                sawRun = true
-                if node.unpriceableCause != "subscription_unpriced" {
-                    allSubscriptionUnpriced = false
-                }
-            }
-            node.children?.forEach(walk)
-        }
-        nodes.forEach(walk)
-        return sawRun && allSubscriptionUnpriced ? "subscription_unpriced" : nil
     }
 
     private static func dominantCaveatCode(of nodes: [TokenUsageTableNode]) -> String? {

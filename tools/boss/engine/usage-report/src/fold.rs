@@ -174,6 +174,8 @@ pub struct RunFold {
     unpriced_tokens: Option<i64>,
     pricing_notes: BTreeSet<String>,
     contains_gross: bool,
+    subscription_priced_usd: f64,
+    subscription_priced_runs: u32,
 }
 
 impl RunFold {
@@ -238,6 +240,10 @@ impl RunFold {
                 self.priced_usd += usd;
                 self.pricing_notes
                     .extend(notes.iter().map(|(_, detail)| detail.to_owned()));
+                if notes.subscription {
+                    self.subscription_priced_runs += 1;
+                    self.subscription_priced_usd += usd;
+                }
                 if unsplit_cache_write {
                     self.unsplit_cache_write_runs += 1;
                 }
@@ -287,6 +293,9 @@ impl RunFold {
             .maybe_unpriced_tokens(self.unpriced_tokens)
             .pricing_notes(self.pricing_notes.iter().cloned().collect())
             .contains_gross(self.contains_gross)
+            .maybe_subscription_estimated_usd(
+                (self.subscription_priced_runs > 0).then_some(self.subscription_priced_usd),
+            )
             .build()
     }
 }
@@ -623,6 +632,7 @@ mod tests {
         assert!(m.estimated_usd_partial);
         assert_eq!(m.unpriced_tokens, Some(4));
         assert_eq!(m.estimated_usd, Some(1.5));
+        assert_eq!(m.subscription_estimated_usd, Some(1.5));
         assert_eq!(m.unsplit_cache_write_runs, 1);
     }
 

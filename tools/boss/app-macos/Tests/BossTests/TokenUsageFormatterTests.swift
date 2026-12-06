@@ -109,7 +109,7 @@ final class TokenUsageFormatterTests: XCTestCase {
         XCTAssertEqual(input.text, "2,486")
     }
 
-    func testUsdEstimateNeverZeroOnUnpriceableAndSubscriptionIsUnpriced() {
+    func testUsdEstimateNeverZeroOnUnpriceableAndNamesSubscriptionShare() {
         let priced = TokenUsageFormatter.usd(estimated: 1.23, partial: false, unpriceableCause: nil)
         XCTAssertEqual(priced?.text, "est. $1.23")
 
@@ -120,20 +120,16 @@ final class TokenUsageFormatterTests: XCTestCase {
         XCTAssertEqual(tiny?.text, "est. <$0.01")
 
         let grok = TokenUsageFormatter.usd(
-            estimated: nil,
+            estimated: 2.40,
             partial: false,
-            unpriceableCause: "subscription_unpriced"
+            unpriceableCause: nil,
+            subscriptionEstimated: 2.40
         )
-        XCTAssertEqual(grok?.text, "—")
-        XCTAssertEqual(grok?.annotation, "unpriced (subscription)")
+        XCTAssertEqual(
+            grok?.text,
+            "est. $2.40 (of which $2.40 API-equivalent for subscription drivers)"
+        )
         XCTAssertFalse(grok!.display.contains("$0.00"))
-
-        let agy = TokenUsageFormatter.usd(
-            estimated: nil,
-            partial: false,
-            unpriceableCause: "subscription_unpriced"
-        )
-        XCTAssertEqual(agy?.annotation, "unpriced (subscription)")
 
         let hidden = TokenUsageFormatter.usd(
             estimated: nil,

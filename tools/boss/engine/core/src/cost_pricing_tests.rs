@@ -121,17 +121,17 @@ fn cache_lifetimes_are_not_conflated_across_providers() {
 
 #[test]
 fn subscription_estimates_and_build_proxy_are_labelled() {
-    for (driver, model, proxy) in [
-        ("grok", "grok-4.6-build", true),
-        ("agy", "gemini-4-neon-high", false),
-        ("agy-3p", "claude-sonnet-5-5", false),
+    for (driver, model, proxy, undercount) in [
+        ("grok", "grok-4.6-build", true, false),
+        ("agy", "gemini-4-neon-high", false, false),
+        ("agy-3p", "claude-sonnet-5-5", false, true),
     ] {
         let outcome = price_run_tokens(
             Some(driver),
             RunTokens {
                 input: Some(1_000_000),
                 output: Some(0),
-                cache_creation: Some(0),
+                cache_creation: None,
                 cache_read: Some(0),
             },
             Some(model),
@@ -149,6 +149,12 @@ fn subscription_estimates_and_build_proxy_are_labelled() {
             notes
                 .iter()
                 .any(|(_, detail)| detail == "API-equivalent estimate (subscription driver)")
+        );
+        let write_note = notes.unreported_cache_write.expect(model);
+        assert_eq!(
+            write_note.contains("may undercount"),
+            undercount,
+            "{model}: {write_note}"
         );
     }
 }

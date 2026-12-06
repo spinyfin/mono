@@ -4,6 +4,10 @@ use super::*;
 
 pub(super) fn format_measurement_usd_summary(m: &CostMeasurement) -> Option<String> {
     let usd = m.estimated_usd?;
+    let mut amount = format!("${usd:.2}");
+    if let Some(subscription) = m.subscription_estimated_usd {
+        amount = format!("{amount} (of which ${subscription:.2} API-equivalent for subscription drivers)");
+    }
     let mut notes = m.pricing_notes.clone();
     if m.estimated_usd_partial {
         notes.push("PARTIAL — see pricing gaps".to_owned());
@@ -15,9 +19,9 @@ pub(super) fn format_measurement_usd_summary(m: &CostMeasurement) -> Option<Stri
         ));
     }
     if notes.is_empty() {
-        Some(format!("${usd:.2} (ESTIMATE, not billing truth)"))
+        Some(format!("{amount} (ESTIMATE, not billing truth)"))
     } else {
-        Some(format!("${usd:.2}, {} (ESTIMATE, not billing truth)", notes.join("; ")))
+        Some(format!("{amount}, {} (ESTIMATE, not billing truth)", notes.join("; ")))
     }
 }
 
@@ -36,7 +40,7 @@ pub(super) fn with_pricing_caveats(value: String, caveats: &[boss_protocol::Usag
         .filter(|c| {
             matches!(
                 c.code.as_str(),
-                "context_price_tier" | "model_price_proxy" | "subscription_estimate"
+                "context_price_tier" | "model_price_proxy" | "subscription_estimate" | "unreported_cache_write"
             )
         })
         .filter_map(|c| c.detail.as_deref())
@@ -86,5 +90,20 @@ mod tests {
         let cell = with_pricing_caveats("$2.00".into(), &caveats);
         assert!(cell.contains("API-equivalent estimate (subscription driver)"));
         assert!(cell.contains("grok-4.6 list-price proxy"));
+
+        let mut blended = CostMeasurement::builder()
+            .estimated_usd_partial(false)
+            .runs_measured(1)
+            .runs_total(1)
+            .runs_unmeasured(0)
+            .runs_zero(0)
+            .total_tokens(1)
+            .build();
+        blended.estimated_usd = Some(23.60);
+        blended.subscription_estimated_usd = Some(10.00);
+        assert_eq!(
+            format_measurement_usd_summary(&blended).as_deref(),
+            Some("$23.60 (of which $10.00 API-equivalent for subscription drivers) (ESTIMATE, not billing truth)")
+        );
     }
 }

@@ -71,7 +71,9 @@ pub mod cause {
     /// Gross `input` already contains the cache reads, so the flat pricing
     /// formula would charge them twice.
     pub const CAPTURE_UNNORMALISED: &str = "capture_unnormalised";
-    /// At least one token class is unknown, so a complete price cannot be made.
+    /// A required token class is unknown, so a complete price cannot be made.
+    /// Grok and Antigravity never report cache writes; that class alone does
+    /// not trip this cause for those drivers.
     pub const TOKENS_INCOMPLETE: &str = "tokens_incomplete";
     /// The observed model is absent or has no complete price in the table.
     pub const UNKNOWN_MODEL: &str = "unknown_model";
@@ -119,6 +121,10 @@ pub struct PricedTokens {
     /// Recorded peak prompt (or first prompt if peak is unavailable), never
     /// cumulative input. Selecting one tier for a run is an approximation.
     pub prompt_tokens: Option<i64>,
+    /// `true` when `cache_creation` was not reported and was treated as zero
+    /// for the pricing formula only. Stored token columns stay NULL.
+    #[builder(default)]
+    pub cache_creation_unreported: bool,
 }
 
 /// Disclosures carried unchanged through run caveats and aggregate reports.
@@ -127,6 +133,7 @@ pub struct PricingNotes {
     pub context: Option<&'static str>,
     pub proxy: Option<&'static str>,
     pub subscription: bool,
+    pub unreported_cache_write: Option<&'static str>,
 }
 
 impl PricingNotes {
@@ -136,6 +143,7 @@ impl PricingNotes {
             self.proxy.map(|s| ("model_price_proxy", s)),
             self.subscription
                 .then_some(("subscription_estimate", "API-equivalent estimate (subscription driver)")),
+            self.unreported_cache_write.map(|s| ("unreported_cache_write", s)),
         ]
         .into_iter()
         .flatten()
@@ -158,9 +166,8 @@ pub trait UsdEstimator {
     fn estimate_usd(&self, model: &str, tokens: PricedTokens) -> Option<f64>;
 
     /// Detailed estimate carrying whether non-zero cache-write tokens fell
-    /// back to the single 5-minute `cache_write` rate (either because the run
-    /// recorded no 5m/1h split or because the model entry has no separate 1h
-    /// rate).
+    /// back to the short-retention `cache_write` rate (Claude 5m / OpenAI 30m)
+    /// because the run recorded no lifetime split or the model has no 1h rate.
     fn estimate_usd_detailed(&self, model: &str, tokens: PricedTokens) -> Option<UsdEstimateResult> {
         let usd = self.estimate_usd(model, tokens)?;
         let unsplit_cache_write =
@@ -524,9 +531,17 @@ pub(crate) fn known_total(rec: &UsageRunRecord, coverage: RunCoverage) -> Option
     (coverage != RunCoverage::Unmeasured).then(|| run_tokens(rec).known_total())
 }
 
+/// Native Grok and Antigravity capture never reports cache writes. Input,
+/// output and cache-read are enough to price those drivers; the missing
+/// write class is disclosed, never stored as zero.
+fn cache_writes_unreported_by_capture(driver: Option<&str>) -> bool {
+    matches!(driver, Some(DRIVER_SLUG_GROK | DRIVER_SLUG_AGY | DRIVER_SLUG_AGY_3P))
+}
+
 /// Tokens and model a rate lookup can use, or the first cause that blocks
-/// pricing. Success means every token class and the model are present — the
-/// caller can pass them directly to the estimator.
+/// pricing. Success means the estimator can be called: every required class
+/// is present, and an unreported cache-write class on Grok/Antigravity is
+/// treated as zero for the formula only.
 pub(crate) fn priceable_tokens<'a>(
     driver: Option<&str>,
     tokens: RunTokens,
@@ -549,26 +564,31 @@ pub(crate) fn priceable_tokens<'a>(
         InputConvention::Gross => return Err(cause::CAPTURE_UNNORMALISED),
         InputConvention::Net => {}
     }
-    if tokens.classes().iter().any(|(_, value)| value.is_none()) {
+    let cache_creation_unreported = tokens.cache_creation.is_none() && cache_writes_unreported_by_capture(driver);
+    let incomplete = if cache_creation_unreported {
+        tokens.input.is_none() || tokens.output.is_none() || tokens.cache_read.is_none()
+    } else {
+        tokens.classes().iter().any(|(_, value)| value.is_none())
+    };
+    if incomplete {
         return Err(cause::TOKENS_INCOMPLETE);
     }
     let Some(model) = run_model else {
         return Err(cause::UNKNOWN_MODEL);
     };
-    let (Some(input), Some(output), Some(cache_creation), Some(cache_read)) =
-        (tokens.input, tokens.output, tokens.cache_creation, tokens.cache_read)
-    else {
-        unreachable!("token classes were checked complete above");
+    let (Some(input), Some(output), Some(cache_read)) = (tokens.input, tokens.output, tokens.cache_read) else {
+        unreachable!("required token classes were checked complete above");
     };
     Ok((
         PricedTokens {
             input,
             output,
-            cache_creation,
+            cache_creation: tokens.cache_creation.unwrap_or(0),
             cache_creation_5m,
             cache_creation_1h,
             cache_read,
             prompt_tokens: None,
+            cache_creation_unreported,
         },
         model,
     ))
@@ -595,14 +615,18 @@ pub fn price_run_tokens(
     };
     priced.prompt_tokens = prompt_tokens;
     match pricer.estimate_usd_detailed(model, priced) {
-        Some(est) => UsdOutcome::Estimate {
-            usd: est.usd,
-            unsplit_cache_write: est.unsplit_cache_write,
-            notes: PricingNotes {
-                subscription: matches!(driver, Some(DRIVER_SLUG_GROK | DRIVER_SLUG_AGY | DRIVER_SLUG_AGY_3P)),
-                ..est.notes
-            },
-        },
+        Some(est) => {
+            let mut notes = est.notes;
+            notes.subscription = matches!(driver, Some(DRIVER_SLUG_GROK | DRIVER_SLUG_AGY | DRIVER_SLUG_AGY_3P));
+            if priced.cache_creation_unreported && notes.unreported_cache_write.is_none() {
+                notes.unreported_cache_write = Some("cache writes were not reported by the provider");
+            }
+            UsdOutcome::Estimate {
+                usd: est.usd,
+                unsplit_cache_write: est.unsplit_cache_write,
+                notes,
+            }
+        }
         None => UsdOutcome::Unpriceable(cause::UNKNOWN_MODEL),
     }
 }
@@ -998,6 +1022,25 @@ mod tests {
                 None
             )
             .is_ok()
+        );
+        let native = RunTokens {
+            input: Some(1),
+            output: Some(2),
+            cache_creation: None,
+            cache_read: Some(4),
+        };
+        let (priced, _) = priceable_tokens(Some(DRIVER_SLUG_GROK), native, Some("grok-4.6-build"), None, None).unwrap();
+        assert_eq!(priced.cache_creation, 0);
+        assert!(priced.cache_creation_unreported);
+        assert!(
+            priceable_tokens(Some(DRIVER_SLUG_AGY), native, Some("gemini-4-neon"), None, None)
+                .unwrap()
+                .0
+                .cache_creation_unreported
+        );
+        assert_eq!(
+            priceable_tokens(Some(DRIVER_SLUG_CLAUDE), native, Some("claude-sonnet-5-5"), None, None),
+            Err(cause::TOKENS_INCOMPLETE)
         );
     }
 

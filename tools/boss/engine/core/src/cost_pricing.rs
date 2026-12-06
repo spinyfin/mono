@@ -36,6 +36,13 @@ impl UsdEstimator for RateTableUsdEstimator {
         if entry.proxy {
             notes.proxy = Some("grok-4.6 list-price proxy for grok-4.6-build (no published Build price)");
         }
+        if tokens.cache_creation_unreported {
+            notes.unreported_cache_write = Some(if price.cache_write.is_some() {
+                "cache writes were not reported; estimate may undercount billed cache writes"
+            } else {
+                "cache writes were not reported by the provider"
+            });
+        }
         // Recorded 5m/1h splits are Anthropic lifetimes, not OpenAI 30m/12h.
         // Until those lifetimes are captured, use the 30m fallback explicitly.
         let split = if entry.openai_cache {

@@ -544,7 +544,11 @@ final class TokenUsageTreeBuilderTests: XCTestCase {
                       "host_id": "local",
                       "input_convention": "net",
                       "status": "completed",
-                      "caveats": [{"code": "tokens_partial", "detail": "cache_creation"}],
+                      "caveats": [
+                        {"code": "tokens_partial", "detail": "cache_creation"},
+                        {"code": "subscription_estimate", "detail": "API-equivalent estimate (subscription driver)"},
+                        {"code": "unreported_cache_write", "detail": "cache writes were not reported by the provider"}
+                      ],
                       "models": [{"model": "grok-4.5-build", "tokens": {
                         "input": 2486, "output": 115, "cache_creation": null,
                         "cache_creation_5m": null, "cache_creation_1h": null, "cache_read": 24576
@@ -560,7 +564,8 @@ final class TokenUsageTreeBuilderTests: XCTestCase {
                       "started_at_epoch_s": 10,
                       "total_tokens": 27177,
                       "usage_unavailable": null,
-                      "unpriceable_cause": "subscription_unpriced"
+                      "estimated_usd": 0.02,
+                      "unpriceable_cause": null
                     }
                   ],
                   "driver": "grok",
@@ -594,7 +599,9 @@ final class TokenUsageTreeBuilderTests: XCTestCase {
         XCTAssertEqual(run.coverage, .partial)
         XCTAssertNil(run.cacheCreationTokens)
         XCTAssertEqual(run.inputTokens, 2486)
-        XCTAssertEqual(run.unpriceableCause, "subscription_unpriced")
+        XCTAssertNil(run.unpriceableCause)
+        XCTAssertEqual(run.estimatedUsd, 0.02)
+        XCTAssertTrue(run.caveats.contains(where: { $0.code == "subscription_estimate" }))
         XCTAssertEqual(run.driver, "Grok")
         let drivers = report.dimensionValues.first { $0.dimension == .driver }?.values.map(\.value) ?? []
         XCTAssertTrue(drivers.contains("agy"))
@@ -632,30 +639,35 @@ final class TokenUsageTreeBuilderTests: XCTestCase {
         XCTAssertTrue(TokenUsageTree.mixesInputConventions(mixedNodes))
     }
 
-    func testSubscriptionUnpricedPropagatesAboveRunLevelAndNotWhenMixed() throws {
+    func testSubscriptionEstimateDoesNotBubbleAsUnpriceableCause() throws {
         var grokTask = sampleGrokLikeTask(id: "t_grok", driver: "grok", name: "Grok work", total: 20)
-        grokTask.executions[0].runs[0].unpriceableCause = "subscription_unpriced"
-        let grokGroup = sampleGroup(dimension: .driver, value: "grok", label: "Grok", tasks: [grokTask])
+        grokTask.executions[0].runs[0].estimatedUsd = 0.04
+        grokTask.executions[0].runs[0].caveats = [
+            UsageCaveat(code: "subscription_estimate", detail: "API-equivalent estimate (subscription driver)")
+        ]
+        grokTask.direct.estimatedUsd = 0.04
+        grokTask.direct.subscriptionEstimatedUsd = 0.04
+        var grokGroup = sampleGroup(dimension: .driver, value: "grok", label: "Grok", tasks: [grokTask])
+        grokGroup.measurement.estimatedUsd = 0.04
+        grokGroup.measurement.subscriptionEstimatedUsd = 0.04
         let grokNodes = TokenUsageTree.build(sampleReport(tasks: [], groups: [grokGroup]))
         let group = try XCTUnwrap(grokNodes.first)
         let task = try XCTUnwrap(group.children?.first)
         let execution = try XCTUnwrap(task.children?.first)
 
-        XCTAssertEqual(execution.unpriceableCause, "subscription_unpriced")
-        XCTAssertEqual(task.unpriceableCause, "subscription_unpriced")
-        XCTAssertEqual(group.unpriceableCause, "subscription_unpriced")
+        XCTAssertNil(execution.unpriceableCause)
+        XCTAssertNil(task.unpriceableCause)
+        XCTAssertNil(group.unpriceableCause)
         let formatted = TokenUsageFormatter.usd(
-            estimated: group.estimatedUsd,
+            estimated: group.measurement?.estimatedUsd ?? group.estimatedUsd,
             partial: group.estimatedUsdPartial,
-            unpriceableCause: group.unpriceableCause
+            unpriceableCause: group.unpriceableCause,
+            subscriptionEstimated: group.measurement?.subscriptionEstimatedUsd
         )
-        XCTAssertEqual(formatted?.display, "— unpriced (subscription)")
-
-        let claudeTask = sampleGrokLikeTask(id: "t_claude", driver: "claude", name: "Claude work", total: 30)
-        let mixedGroup = sampleGroup(dimension: .project, value: "proj", label: "Proj", tasks: [claudeTask, grokTask])
-        let mixedNodes = TokenUsageTree.build(sampleReport(tasks: [], groups: [mixedGroup]))
-        let mixed = try XCTUnwrap(mixedNodes.first)
-        XCTAssertNil(mixed.unpriceableCause)
+        XCTAssertEqual(
+            formatted?.display,
+            "est. $0.04 (of which $0.04 API-equivalent for subscription drivers)"
+        )
     }
 
     func testAllPreCaptureAggregateSetsDominantCaveat() throws {
@@ -806,8 +818,8 @@ final class TokenUsageTreeBuilderTests: XCTestCase {
     }
 
     func testFooterNotesPreservesPricingGapsNoteSentByEngine() {
-        // Engine tests in engine/usage-report own the guarantee that
-        // subscription_unpriced runs neither set estimated_usd_partial nor emit
+        // Engine tests in engine/usage-report own the guarantee that priced
+        // subscription estimates neither set estimated_usd_partial nor emit
         // pricing_gaps; the app footer must faithfully render whatever
         // pricing_gaps note the engine sends while dropping capture_started
         // when the capture-boundary banner is shown.
@@ -1055,14 +1067,20 @@ final class TokenUsageTreeBuilderTests: XCTestCase {
             "— no runs"
         )
 
-        // Root with own Grok run and a priced Claude revision keeps its own
-        // subscription_unpriced cause for its direct USD cell.
+        // Root with own priced Grok run and a priced Claude revision does not
+        // invent an unpriceable cause for its direct USD cell.
         var grokExec = sampleExecution(id: "exec_grok_root", driver: "grok", total: 15)
-        grokExec.runs[0].unpriceableCause = "subscription_unpriced"
+        grokExec.runs[0].estimatedUsd = 0.03
+        grokExec.runs[0].caveats = [
+            UsageCaveat(code: "subscription_estimate", detail: "API-equivalent estimate (subscription driver)")
+        ]
+        var grokDirect = measurement(measured: 1, totalTokens: 15)
+        grokDirect.estimatedUsd = 0.03
+        grokDirect.subscriptionEstimatedUsd = 0.03
         let grokRootWithClaudeRev = TaskUsageNode(
             taskId: "task_grok_root",
             chainRootId: "task_grok_root",
-            direct: measurement(measured: 1, totalTokens: 15),
+            direct: grokDirect,
             isChainRoot: true,
             kind: "chore",
             name: "Grok root with Claude revision",
@@ -1081,14 +1099,15 @@ final class TokenUsageTreeBuilderTests: XCTestCase {
             shortId: 14
         )
         let grokRootNode = try XCTUnwrap(TokenUsageTree.build(sampleReport(tasks: [grokRootWithClaudeRev])).first)
-        XCTAssertEqual(grokRootNode.unpriceableCause, "subscription_unpriced")
+        XCTAssertNil(grokRootNode.unpriceableCause)
         XCTAssertEqual(
             TokenUsageFormatter.usd(
                 estimated: grokRootNode.estimatedUsd,
                 partial: grokRootNode.estimatedUsdPartial,
-                unpriceableCause: grokRootNode.unpriceableCause
+                unpriceableCause: grokRootNode.unpriceableCause,
+                subscriptionEstimated: grokRootNode.measurement?.subscriptionEstimatedUsd
             )?.display,
-            "— unpriced (subscription)"
+            "est. $0.03 (of which $0.03 API-equivalent for subscription drivers)"
         )
     }
 

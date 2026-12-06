@@ -1067,23 +1067,34 @@ fn pricing_receives_recorded_prompt_size_never_cumulative_input() {
     }
 }
 
+fn native_subscription_tokens(mut record: UsageRunRecord, input: i64, output: i64, cache_read: i64) -> UsageRunRecord {
+    record.input_tokens = Some(input);
+    record.output_tokens = Some(output);
+    record.cache_creation_tokens = None;
+    record.cache_read_tokens = Some(cache_read);
+    record
+}
+
 #[test]
 fn usd_prices_subscription_drivers_with_explicit_disclosures() {
-    // Subscription estimates use the same pricer and disclose the billing distinction.
+    // Native Grok/Antigravity capture never reports cache writes.
     let agy = with_driver(
-        with_model(tokens(run("a", "ea", "t1", BASE_EPOCH_S), 1, 1, 1, 1), "gemini-4-neon"),
+        with_model(
+            native_subscription_tokens(run("a", "ea", "t1", BASE_EPOCH_S), 1, 1, 1),
+            "gemini-4-neon",
+        ),
         Some("agy"),
     );
     let grok = with_driver(
         with_model(
-            tokens(run("g", "eg", "t1", BASE_EPOCH_S + 1), 1, 1, 1, 1),
-            "grok-4.5-build",
+            native_subscription_tokens(run("g", "eg", "t1", BASE_EPOCH_S + 1), 1, 1, 1),
+            "grok-4.6-build",
         ),
         Some("grok"),
     );
     let agy_3p = with_driver(
         with_model(
-            tokens(run("a3p", "ea3p", "t1", BASE_EPOCH_S + 2), 1, 1, 1, 1),
+            native_subscription_tokens(run("a3p", "ea3p", "t1", BASE_EPOCH_S + 2), 1, 1, 1),
             "claude-sonnet-5-5-medium",
         ),
         Some("agy-3p"),
@@ -1102,12 +1113,20 @@ fn usd_prices_subscription_drivers_with_explicit_disclosures() {
                 .iter()
                 .any(|c| c.detail.as_deref() == Some("API-equivalent estimate (subscription driver)"))
         );
+        assert!(
+            row.caveats.iter().any(|c| c.code == "unreported_cache_write"),
+            "{} missing unreported_cache_write",
+            row.run_id
+        );
+        assert_eq!(row.tokens.as_ref().unwrap().cache_creation, None);
     }
     assert_eq!(
         report.overall.estimated_usd,
         Some(6.0),
         "all three subscription estimates contribute"
     );
+    assert_eq!(report.overall.subscription_estimated_usd, Some(6.0));
+    assert_eq!(report.overall.cache_creation_tokens, None);
     assert!(
         !report.overall.estimated_usd_partial,
         "subscription-billed drivers must not mark aggregates partial"
