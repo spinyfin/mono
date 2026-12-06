@@ -792,17 +792,17 @@ pub(crate) fn attach(
     // 4. Populate `blocked_status_summary` and `in_progress_revision_status`.
     for task in tasks.iter_mut().chain(chores.iter_mut()) {
         if task.status == TaskStatus::Blocked {
-            task.blocked_status_summary = Some(classify_blocked_task(
+            task.blocked_status_summary = Some(Box::new(classify_blocked_task(
                 task,
                 runtimes.get(task.id.as_str()).copied(),
                 gating_by_item.get(&task.id).map(Vec::as_slice),
                 &blocker_rows,
                 false,
-            ));
+            )));
         } else {
             task.blocked_status_summary = None;
         }
-        task.in_progress_revision_status = root_rev_summaries.remove(&task.id);
+        task.in_progress_revision_status = root_rev_summaries.remove(&task.id).map(Box::new);
     }
     Ok(())
 }

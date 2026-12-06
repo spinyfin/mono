@@ -191,9 +191,9 @@ impl<'a> ScopeResolver<'a> {
     }
 
     fn task_in_scope(&mut self, task_id: &str, depth: usize) -> Result<bool> {
-        // Point-read the columns the scope rule uses. Mapping a full `Task`
-        // here puts a several-kilobyte card on every recursive frame, which
-        // overflowed Linux CI once derived projections grew.
+        // Point-read only the columns the scope rule uses: `resolve` recurses
+        // through parents and origins, and mapping a full `Task` on each frame
+        // costs several kilobytes of stack.
         let Some((product_id, project_id, kind, parent_task_id, origin_task_short_id, explicitly_launched)) = self
             .conn
             .query_row(

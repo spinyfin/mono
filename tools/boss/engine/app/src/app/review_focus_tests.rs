@@ -325,28 +325,8 @@ fn held_answer_agent_fixture() -> (Arc<ServerState>, tempfile::TempDir, String, 
 
 /// A focus-held answer agent on an out-of-focus task's comment: the command
 /// `dispatch diagnose` prints, and the execution-id refusal, must start it.
-///
-/// Runs on a dedicated 16 MiB stack. `app_test`'s generated futures plus a
-/// full work-item card overflowed the default thread during this focus-scope
-/// check (Linux CI and Darwin remote both aborted with no assertion).
-#[test]
-fn held_answer_agent_diagnosed_launch_command_starts_it() {
-    std::thread::Builder::new()
-        .name("held-answer-agent".into())
-        .stack_size(16 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("runtime")
-                .block_on(held_answer_agent_diagnosed_launch_command_starts_it_body())
-        })
-        .expect("spawn held-answer-agent thread")
-        .join()
-        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-}
-
-async fn held_answer_agent_diagnosed_launch_command_starts_it_body() {
+#[tokio::test]
+async fn held_answer_agent_diagnosed_launch_command_starts_it() {
     let (state, dir, comment_id, execution_id) = held_answer_agent_fixture();
 
     let socket = dir.path().join("frontend.sock");

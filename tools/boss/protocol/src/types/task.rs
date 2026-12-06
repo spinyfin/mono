@@ -751,16 +751,20 @@ pub struct Task {
     /// chain-root task (`has_in_progress_revision == true`). Names the concrete
     /// wait/block reason (including gating dependency title, PR link, and PR
     /// state) or explicitly reports `"reason unknown"` when unrecorded. Derived
-    /// projection, not stored.
+    /// projection, not stored. Boxed to keep `Task` and async frames holding it
+    /// within the default thread stack budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub in_progress_revision_status: Option<StatusReasonSummary>,
+    #[builder(into)]
+    pub in_progress_revision_status: Option<Box<StatusReasonSummary>>,
 
     /// Engine-authored concrete explanation for a `status == "blocked"` item
     /// (naming gating dependencies with title/PR/state, known block causes, or
     /// explicitly reporting `"reason unknown"` when unrecorded). Derived
-    /// projection, not stored.
+    /// projection, not stored. Boxed to keep `Task` and async frames holding it
+    /// within the default thread stack budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blocked_status_summary: Option<StatusReasonSummary>,
+    #[builder(into)]
+    pub blocked_status_summary: Option<Box<StatusReasonSummary>>,
 
     /// `true` when at least one non-blocked (`todo` or `active`) descendant
     /// revision in the chain has structured CI-fix intent (an engine-triggered
@@ -1639,8 +1643,10 @@ pub struct TaskRuntime {
     pub queued_display: Option<QueuedDisplay>,
 
     /// Currently gating work item, resolved by the engine's dispatch rules.
+    /// Boxed to keep `TaskRuntime` and `Task` compact on async frames.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dispatch_wait_blocker: Option<DispatchWaitBlocker>,
+    #[builder(into)]
+    pub dispatch_wait_blocker: Option<Box<DispatchWaitBlocker>>,
 
     /// Failed attempts that produced the current failure-backoff wait.
     /// Empty unless `dispatch_wait_reason` is `failure_backoff`. Newest last.
