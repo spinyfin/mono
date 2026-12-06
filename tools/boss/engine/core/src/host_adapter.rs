@@ -1122,9 +1122,6 @@ impl HostAdapter for SshHostAdapter {
             // an exit criterion. Wire feature flags into the remote path
             // alongside the cross-host config work (PR3/PR4).
             //
-            // Review-batch fan-out and its live-batch fail-closed guard on
-            // spawn are unconditional and unaffected.
-            //
             // `run_done_proposals_seam` is the one seam where this hardcode
             // is not merely a lost optimisation. The others degrade to "the
             // legacy marker still works, and gets counted"; that one gates

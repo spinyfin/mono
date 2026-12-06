@@ -1556,7 +1556,7 @@ mod tests {
             spec: ExperimentSpec {
                 key: "delta",
                 lane: Some(ExperimentLane::PreMergeReview),
-                requires: &["review_batch_fanout"],
+                requires: &["prereq_flag"],
                 splits: true,
                 focus: ExperimentFocus {
                     guardrail: None,
@@ -1568,10 +1568,10 @@ mod tests {
             },
             state,
         };
-        let waiting = experiment_list_entry(listing(ExperimentListState::WaitingOn(vec!["review_batch_fanout"])));
+        let waiting = experiment_list_entry(listing(ExperimentListState::WaitingOn(vec!["prereq_flag"])));
         assert_eq!(waiting.state, "waiting");
-        assert_eq!(waiting.waiting_on, ["review_batch_fanout"]);
-        assert_eq!(waiting.requires, ["review_batch_fanout"]);
+        assert_eq!(waiting.waiting_on, ["prereq_flag"]);
+        assert_eq!(waiting.requires, ["prereq_flag"]);
         assert_eq!(waiting.lane.as_deref(), Some("pre_merge_review"));
         assert_eq!(waiting.applicable_drivers, ["claude"]);
         let held = experiment_list_entry(listing(ExperimentListState::Held { holder: "alpha" }));

@@ -72,8 +72,8 @@ fn experiment_report(experiment: Option<&str>, master: bool) -> boss_protocol::E
             entry("batched_search", "split").lane("worker_prompt").build(),
             entry("delta_rereview", "waiting")
                 .lane("pre_merge_review")
-                .requires(vec!["review_batch_fanout".into()])
-                .waiting_on(vec!["review_batch_fanout".into()])
+                .requires(vec!["prereq_flag".into()])
+                .waiting_on(vec!["prereq_flag".into()])
                 .build(),
             entry("slim_worker_brief", "held")
                 .lane("worker_prompt")
@@ -125,7 +125,7 @@ fn the_experiment_listing_names_each_state_and_what_it_waits_on() {
         lines.contains("batched_search") && lines.contains("split  (lane worker_prompt, splits)"),
         "{lines}"
     );
-    assert!(lines.contains("waiting on review_batch_fanout"), "{lines}");
+    assert!(lines.contains("waiting on prereq_flag"), "{lines}");
     assert!(lines.contains("held by batched_search"), "{lines}");
     assert!(
         lines.contains("min_review_changed_lines  off  (no lane, splits)"),

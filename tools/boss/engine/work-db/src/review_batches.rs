@@ -47,8 +47,8 @@ pub struct ReviewBatchCreateInput {
     ///   settles that head can release it (see
     ///   [`record_awaited_review_head_in_tx`]); and
     /// - let the already-reviewed check also see a legacy single-reviewer
-    ///   verdict keyed directly by the task (written when
-    ///   `review_batch_fanout` was off, or before this task's chain had a
+    ///   verdict keyed directly by the task (from historical rows written
+    ///   before batch admission existed, or before this task's chain had a
     ///   batch of its own).
     pub legacy_task_id: Option<String>,
     /// Dispatch a single Light-tier `ClaudeReviewer` with no supervisor.
