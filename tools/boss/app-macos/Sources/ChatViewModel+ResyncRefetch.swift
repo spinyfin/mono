@@ -187,6 +187,9 @@ extension ChatViewModel {
             engine.sendGetDriverQuotaUsage(refresh: false)
         }
         resyncQuotaReadOwed = false
+        if shouldRefreshGatekeeperDigestOnResync && gatekeeperDigestPendingRequestID == nil {
+            refreshGatekeeperDigest()
+        }
         var docRefs: [DesignDocRef] = []
         for ref in [selectedDesignDocRef, pendingAsyncViewerRef].compactMap({ $0 }) where !docRefs.contains(ref) {
             docRefs.append(ref)

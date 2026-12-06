@@ -49,7 +49,7 @@ enum EngineEvent {
     case coordinatorChatResult(outcome: CoordinatorChatOutcome, requestId: String?)
     /// Reply to `FrontendRequest::RevealWorkItem` (`work_item_revealed`).
     case workItemRevealed(id: String, requestId: String?)
-    case workInvalidated(topic: String, productId: String?, itemIds: [String], invalidationClass: InvalidationClass = .structural)
+    case workInvalidated(topic: String, productId: String?, itemIds: [String], invalidationClass: InvalidationClass = .structural, reason: String? = nil)
     /// Reply to `get_work_runtime_patch`: the named cards, and the rest of
     /// each one's revision chain, re-read without a board assembly. `absent`
     /// lists requested ids that are no longer live cards of the product.
@@ -462,4 +462,12 @@ enum EngineEvent {
     /// `ReviseDocOutcome`'s definition in `wire.rs`), so the bridge correlates
     /// it to the call that issued it by send order.
     case commentsReviseDocResult(outcome: ReviseDocOutcome)
+    // MARK: Background coordinator gatekeeper digest
+    /// Reply to `get_gatekeeper_digest`: recent gatekeeper events with their
+    /// recorded actions plus the rolling background-coordinator notes.
+    case gatekeeperDigest(digest: GatekeeperDigest, requestId: String? = nil)
+    /// Reply to `get_gatekeeper_event`: one event with its recorded actions.
+    case gatekeeperEvent(detail: GatekeeperEventDetail, requestId: String? = nil)
+    /// Typed refusal for a gatekeeper request (`gatekeeper_rejected`).
+    case gatekeeperRejected(eventId: String?, reason: String, message: String, requestId: String? = nil)
 }
