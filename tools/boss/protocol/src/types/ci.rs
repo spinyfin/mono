@@ -55,8 +55,8 @@ pub struct CiFailureClassification {
     pub host: Option<String>,
     /// `"infra"`, `"deterministic"`, or `"indeterminate"`.
     pub verdict: String,
-    /// `"retried"`, `"retried_and_refunded"`, `"fallback_retry_limit"`,
-    /// `"fallback_retry_failed"`, or `"dispatch_fix"`.
+    /// `"pending_retry"`, `"retried"`, `"retried_and_refunded"`,
+    /// `"fallback_retry_limit"`, `"fallback_retry_failed"`, or `"dispatch_fix"`.
     pub decision: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_signature: Option<String>,
@@ -85,7 +85,10 @@ impl CiFailureClassification {
     /// Whether this decision represents an automatic infrastructure retry that
     /// avoided spending a CI-fix attempt.
     pub fn is_auto_retry(&self) -> bool {
-        matches!(self.decision.as_str(), "retried" | "retried_and_refunded")
+        matches!(
+            self.decision.as_str(),
+            "pending_retry" | "retried" | "retried_and_refunded"
+        )
     }
 
     /// Canonical one-line human description of this classification decision.
@@ -113,6 +116,9 @@ impl CiFailureClassification {
             .filter(|s| !s.is_empty())
             .unwrap_or(self.verdict.as_str());
         match self.decision.as_str() {
+            "pending_retry" => {
+                format!("Infrastructure failure{host_part} ({label}): retry requested, no attempt used")
+            }
             "retried" => format!("Infrastructure failure{host_part} ({label}): retried, no attempt used"),
             "retried_and_refunded" => {
                 format!("Infrastructure failure{host_part} ({label}): retried, prior attempt refunded")

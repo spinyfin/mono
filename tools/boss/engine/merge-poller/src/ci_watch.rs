@@ -661,7 +661,7 @@ pub async fn on_ci_failure_detected(
     // CI-fix attempt (and refund the preceding CI-fix attempt if this build
     // followed one). When the feature flag is off, this is a no-op and
     // behaviour is unchanged.
-    if crate::ci_infra_triage::triage_infra_failures_before_dispatch(
+    let infra_outcome = crate::ci_infra_triage::triage_infra_failures_before_dispatch(
         work_db,
         publisher,
         candidate,
@@ -669,9 +669,21 @@ pub async fn on_ci_failure_detected(
         failures,
         resolve_ci_log_reader_factory(),
     )
-    .await
-        == crate::ci_infra_triage::InfraTriageOutcome::HandledByInfraRetry
-    {
+    .await;
+    if matches!(
+        infra_outcome,
+        crate::ci_infra_triage::InfraTriageOutcome::HandledByInfraRetry
+    ) {
+        return false;
+    }
+    let excluded_checks = infra_outcome.excluded_check_names();
+    let failures: Vec<RequiredCheckFailure> = failures
+        .iter()
+        .filter(|f| !excluded_checks.iter().any(|name| name == &f.name))
+        .cloned()
+        .collect();
+    let failures = failures.as_slice();
+    if failures.is_empty() {
         return false;
     }
 
@@ -1187,7 +1199,7 @@ async fn maybe_spawn_ci_revision(
 /// detection/revision fixtures never spawn real `bk`/`gh` (or hit the
 /// macOS keychain); tests that cover excerpt storage install a custom
 /// factory via [`ci_log_reader_hooks`].
-fn resolve_ci_log_reader_factory() -> crate::ci_log_reader::CiLogReaderFactory {
+pub(crate) fn resolve_ci_log_reader_factory() -> crate::ci_log_reader::CiLogReaderFactory {
     #[cfg(test)]
     {
         ci_log_reader_hooks::resolve()

@@ -39,6 +39,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             prior_host          TEXT,
             same_host_retry     INTEGER NOT NULL DEFAULT 0,
             refunded_attempt_id TEXT,
+            provider_url        TEXT,
             created_at          TEXT NOT NULL,
             UNIQUE (work_item_id, head_sha, job_id)
         );
@@ -72,6 +73,21 @@ pub struct CiFailureClassificationInsertInput {
     pub prior_host: Option<String>,
     #[builder(default)]
     pub same_host_retry: bool,
+    pub refunded_attempt_id: Option<String>,
+    /// Buildkite (or other provider) job/build URL used to re-read the retry
+    /// job's assigned host during later in-progress or green polls.
+    pub provider_url: Option<String>,
+}
+
+/// Patch for reconciling a reserved or completed automatic retry.
+#[derive(Debug, Clone, Default, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CiFailureClassificationPatch {
+    pub decision: Option<String>,
+    pub retry_job_id: Option<String>,
+    pub host: Option<String>,
+    pub prior_host: Option<String>,
+    pub same_host_retry: Option<bool>,
     pub refunded_attempt_id: Option<String>,
 }
 
@@ -183,8 +199,8 @@ impl WorkDb {
                 (id, product_id, work_item_id, pr_url, head_sha, check_name,
                  build_id, job_id, host, verdict, decision, matched_signature,
                  signal_label, log_excerpt, retry_job_id, retry_source_job_id,
-                 prior_host, same_host_retry, refunded_attempt_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                 prior_host, same_host_retry, refunded_attempt_id, provider_url, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
             params![
                 id,
                 input.product_id,
@@ -205,6 +221,7 @@ impl WorkDb {
                 input.prior_host,
                 i64::from(input.same_host_retry),
                 input.refunded_attempt_id,
+                input.provider_url,
                 now,
             ],
         )?;
@@ -243,19 +260,21 @@ impl WorkDb {
     }
 
     /// Find the prior automatic infrastructure retry record that `job_id` is a
-    /// retry of (matched by Buildkite `source_job_id`, stored `retry_job_id`,
-    /// or same `(work_item_id, head_sha, build_id, check_name)` with a
-    /// different job id).
+    /// retry of, matched strictly by job lineage: Buildkite `source_job_id`
+    /// equals the prior row's `job_id`, or the prior row's `retry_job_id`
+    /// equals the current job. Sibling jobs that share a build and check
+    /// name are not treated as the same retry.
     pub fn find_prior_infra_retry(
         &self,
         work_item_id: &str,
-        head_sha: &str,
+        _head_sha: &str,
         job_id: &str,
         source_job_id: Option<&str>,
-        build_id: Option<&str>,
-        check_name: &str,
+        _build_id: Option<&str>,
+        _check_name: &str,
     ) -> Result<Option<CiFailureClassification>> {
         let conn = self.connect()?;
+        const RETRY_DECISIONS: &str = "'pending_retry', 'retried', 'retried_and_refunded'";
         if let Some(source_id) = source_job_id.filter(|s| !s.is_empty())
             && let Some(row) = conn
                 .query_row(
@@ -264,7 +283,7 @@ impl WorkDb {
                            FROM ci_failure_classifications
                           WHERE work_item_id = ?1
                             AND job_id = ?2
-                            AND decision IN ('retried', 'retried_and_refunded')
+                            AND decision IN ({RETRY_DECISIONS})
                           ORDER BY created_at DESC, id DESC
                           LIMIT 1"
                     ),
@@ -275,45 +294,94 @@ impl WorkDb {
         {
             return Ok(Some(row));
         }
-        if let Some(row) = conn
+        Ok(conn
             .query_row(
                 &format!(
                     "SELECT {SELECT_COLUMNS}
                        FROM ci_failure_classifications
                       WHERE work_item_id = ?1
                         AND retry_job_id = ?2
-                        AND decision IN ('retried', 'retried_and_refunded')
+                        AND decision IN ({RETRY_DECISIONS})
                       ORDER BY created_at DESC, id DESC
                       LIMIT 1"
                 ),
                 params![work_item_id, job_id],
                 map_row,
             )
-            .optional()?
-        {
-            return Ok(Some(row));
+            .optional()?)
+    }
+
+    /// Reconcile a reserved or completed automatic-retry row in place.
+    pub fn update_ci_failure_classification(
+        &self,
+        work_item_id: &str,
+        head_sha: &str,
+        job_id: &str,
+        patch: CiFailureClassificationPatch,
+    ) -> Result<Option<CiFailureClassification>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rows = tx.execute(
+            "UPDATE ci_failure_classifications
+                SET decision = COALESCE(?4, decision),
+                    retry_job_id = COALESCE(?5, retry_job_id),
+                    host = COALESCE(?6, host),
+                    prior_host = COALESCE(?7, prior_host),
+                    same_host_retry = COALESCE(?8, same_host_retry),
+                    refunded_attempt_id = COALESCE(?9, refunded_attempt_id)
+              WHERE work_item_id = ?1 AND head_sha = ?2 AND job_id = ?3",
+            params![
+                work_item_id,
+                head_sha,
+                job_id,
+                patch.decision,
+                patch.retry_job_id,
+                patch.host,
+                patch.prior_host,
+                patch.same_host_retry.map(i64::from),
+                patch.refunded_attempt_id,
+            ],
+        )?;
+        if rows == 0 {
+            tx.commit()?;
+            return Ok(None);
         }
-        if let Some(bid) = build_id.filter(|s| !s.is_empty()) {
-            return Ok(conn
-                .query_row(
-                    &format!(
-                        "SELECT {SELECT_COLUMNS}
-                           FROM ci_failure_classifications
-                          WHERE work_item_id = ?1
-                            AND head_sha = ?2
-                            AND build_id = ?3
-                            AND check_name = ?4
-                            AND job_id != ?5
-                            AND decision IN ('retried', 'retried_and_refunded')
-                          ORDER BY created_at DESC, id DESC
-                          LIMIT 1"
-                    ),
-                    params![work_item_id, head_sha, bid, check_name, job_id],
-                    map_row,
-                )
-                .optional()?);
-        }
-        Ok(None)
+        let stored = tx.query_row(
+            &format!(
+                "SELECT {SELECT_COLUMNS}
+                   FROM ci_failure_classifications
+                  WHERE work_item_id = ?1 AND head_sha = ?2 AND job_id = ?3"
+            ),
+            params![work_item_id, head_sha, job_id],
+            map_row,
+        )?;
+        tx.commit()?;
+        Ok(Some(stored))
+    }
+
+    /// Outstanding automatic-retry rows for `(work_item_id, head_sha)`, with
+    /// the provider URL recorded at reservation time (for host reconciliation
+    /// on in-progress and green polls).
+    pub fn list_outstanding_infra_retries(
+        &self,
+        work_item_id: &str,
+        head_sha: &str,
+    ) -> Result<Vec<(CiFailureClassification, Option<String>)>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {SELECT_COLUMNS}, provider_url
+               FROM ci_failure_classifications
+              WHERE work_item_id = ?1
+                AND head_sha = ?2
+                AND decision IN ('pending_retry', 'retried', 'retried_and_refunded')
+              ORDER BY created_at DESC, id DESC"
+        ))?;
+        let rows = stmt.query_map(params![work_item_id, head_sha], |row| {
+            let item = map_row(row)?;
+            let url: Option<String> = row.get(19)?;
+            Ok((item, url))
+        })?;
+        collect_rows(rows)
     }
 
     /// List recorded CI failure classifications for `work_item_id`, freshest first.
@@ -391,7 +459,119 @@ impl WorkDb {
                 AND deleted_at IS NULL",
             params![work_item_id],
         )?;
+        if let Some(attempt) = query_ci_remediation(&tx, &attempt_id)? {
+            ci_repair_outcomes::mark_exclusion_in_tx(&tx, &attempt_id, CiRepairExclusion::InfraRefund, &attempt)?;
+        }
         tx.commit()?;
         Ok(Some(attempt_id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::*;
+
+    fn seed_row(
+        db: &WorkDb,
+        work_item_id: &str,
+        product_id: &str,
+        job_id: &str,
+        decision: &str,
+        retry_job_id: Option<&str>,
+    ) {
+        db.record_ci_failure_classification(
+            CiFailureClassificationInsertInput::builder()
+                .product_id(product_id)
+                .work_item_id(work_item_id)
+                .pr_url("https://github.com/spinyfin/mono/pull/1")
+                .head_sha("sha")
+                .check_name("buildkite/mono/bazel-build-test")
+                .build_id("99")
+                .job_id(job_id)
+                .verdict("infra")
+                .decision(decision)
+                .maybe_retry_job_id(retry_job_id.map(str::to_owned))
+                .build(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn prior_infra_retry_matches_job_lineage_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let product = create_test_product_with_repo(&db, "mono", Some("git@github.com:spinyfin/mono.git"));
+        let chore = create_test_chore_manual(&db, product.id.clone(), "PR chore");
+        seed_row(&db, &chore.id, &product.id, "job-a", "retried", Some("job-a-retry"));
+        seed_row(&db, &chore.id, &product.id, "job-b", "retried", Some("job-b-retry"));
+
+        let via_source = db
+            .find_prior_infra_retry(
+                &chore.id,
+                "sha",
+                "job-a-retry",
+                Some("job-a"),
+                Some("99"),
+                "buildkite/mono/bazel-build-test",
+            )
+            .unwrap()
+            .expect("source_job_id lineage");
+        assert_eq!(via_source.job_id, "job-a");
+
+        let via_retry_id = db
+            .find_prior_infra_retry(
+                &chore.id,
+                "sha",
+                "job-b-retry",
+                None,
+                Some("99"),
+                "buildkite/mono/bazel-build-test",
+            )
+            .unwrap()
+            .expect("retry_job_id lineage");
+        assert_eq!(via_retry_id.job_id, "job-b");
+
+        let sibling = db
+            .find_prior_infra_retry(
+                &chore.id,
+                "sha",
+                "job-c",
+                None,
+                Some("99"),
+                "buildkite/mono/bazel-build-test",
+            )
+            .unwrap();
+        assert!(
+            sibling.is_none(),
+            "sharing a build and check name must not count as a prior retry"
+        );
+    }
+
+    #[test]
+    fn update_classification_reconciles_same_host_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let product = create_test_product_with_repo(&db, "mono", Some("git@github.com:spinyfin/mono.git"));
+        let chore = create_test_chore_manual(&db, product.id.clone(), "PR chore");
+        seed_row(&db, &chore.id, &product.id, "job-1", "retried", Some("job-2"));
+        let updated = db
+            .update_ci_failure_classification(
+                &chore.id,
+                "sha",
+                "job-1",
+                CiFailureClassificationPatch {
+                    same_host_retry: Some(true),
+                    host: Some("rascal".into()),
+                    ..CiFailureClassificationPatch::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(updated.same_host_retry);
+        assert_eq!(updated.host.as_deref(), Some("rascal"));
+        let outstanding = db.list_outstanding_infra_retries(&chore.id, "sha").unwrap();
+        assert_eq!(outstanding.len(), 1);
+        assert!(outstanding[0].0.same_host_retry);
     }
 }

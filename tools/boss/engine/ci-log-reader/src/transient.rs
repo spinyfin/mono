@@ -77,8 +77,10 @@ pub enum TransientSignal {
     UpstreamUnavailable,
     /// Host disk filled up (`No space left on device` / `ENOSPC`).
     DiskFull,
-    /// Bazel environmental failure (`Exit 34` / exit status 34).
+    /// Bazel remote execution error (`Exit 34` / `REMOTE_ERROR`).
     BazelExit34,
+    /// Bazel local environmental error (`Exit 36` / `LOCAL_ENVIRONMENTAL_ERROR`).
+    BazelExit36,
     /// `java.io.IOException` originating in Bazel's disk, remote, or repository cache.
     CacheIoError,
     /// Bazel external repository / bzlmod extension or toolchain resolution corruption
@@ -96,6 +98,7 @@ impl TransientSignal {
             Self::UpstreamUnavailable => "upstream_unavailable",
             Self::DiskFull => "disk_full",
             Self::BazelExit34 => "bazel_exit_34",
+            Self::BazelExit36 => "bazel_exit_36",
             Self::CacheIoError => "cache_io_error",
             Self::BazelExternalRepoCorrupt => "bazel_external_repo_corrupt",
             Self::RemoteExecutionUnavailable => "remote_execution_unavailable",
@@ -109,6 +112,7 @@ impl TransientSignal {
             "upstream_unavailable" => Some(Self::UpstreamUnavailable),
             "disk_full" => Some(Self::DiskFull),
             "bazel_exit_34" => Some(Self::BazelExit34),
+            "bazel_exit_36" => Some(Self::BazelExit36),
             "cache_io_error" => Some(Self::CacheIoError),
             "bazel_external_repo_corrupt" => Some(Self::BazelExternalRepoCorrupt),
             "remote_execution_unavailable" => Some(Self::RemoteExecutionUnavailable),
@@ -172,9 +176,15 @@ const AGENT_SIGNAL_REASONS: &[(&str, &str)] = &[
     ("expired", "job expired"),
 ];
 
+/// Bazel exit code for `REMOTE_ERROR` (remote cache / remote execution
+/// transport failure). Distinct from `LOCAL_ENVIRONMENTAL_ERROR` (36).
+const BAZEL_REMOTE_ERROR_EXIT: i64 = 34;
+
 /// Bazel exit code for `LOCAL_ENVIRONMENTAL_ERROR` (e.g. disk full, I/O error
-/// on local cache or action output).
-const BAZEL_LOCAL_ENVIRONMENTAL_EXIT: i64 = 34;
+/// on local cache or action output). Included in the structured infra table
+/// after the change-defect veto, so a local environmental abort is retried
+/// only when the log does not already prove a test or compile failure.
+const BAZEL_LOCAL_ENVIRONMENTAL_EXIT: i64 = 36;
 
 /// Exit code checkleft uses for "could not gather inputs" (its
 /// `EXIT_CHANGESET_UNDETERMINED`).
@@ -389,7 +399,24 @@ pub fn classify_job(evidence: &JobEvidence) -> Verdict {
             evidence: "buildkite job failed with exit_status=-1 (no exit status: agent lost)".to_owned(),
         };
     }
-    if evidence.state == "failed" && evidence.exit_status == Some(BAZEL_LOCAL_ENVIRONMENTAL_EXIT) {
+    // 2. Concrete change-defect markers veto every log-based and structured
+    //    exit-code infra shortcut. A job that exits 34/36 while its log shows
+    //    a real test or compile failure is a change defect, not host infra.
+    if let Some(log) = evidence.log_tail.as_deref()
+        && let Some((line, summary)) = first_concrete_change_defect(log)
+    {
+        return Verdict::Deterministic {
+            summary: summary.to_owned(),
+            evidence: line,
+        };
+    }
+
+    if evidence.state == "failed"
+        && matches!(
+            evidence.exit_status,
+            Some(BAZEL_REMOTE_ERROR_EXIT | BAZEL_LOCAL_ENVIRONMENTAL_EXIT)
+        )
+    {
         let line_evidence = evidence.log_tail.as_deref().and_then(first_host_infra_signature);
         if let Some((signal, summary, line)) = line_evidence {
             return Verdict::Transient {
@@ -398,10 +425,18 @@ pub fn classify_job(evidence: &JobEvidence) -> Verdict {
                 evidence: line,
             };
         }
+        let exit = evidence.exit_status.unwrap_or(0);
+        if exit == BAZEL_REMOTE_ERROR_EXIT {
+            return Verdict::Transient {
+                signal: TransientSignal::BazelExit34,
+                summary: "Bazel exit 34".to_owned(),
+                evidence: "buildkite job failed with exit_status=34 (Bazel remote error)".to_owned(),
+            };
+        }
         return Verdict::Transient {
-            signal: TransientSignal::BazelExit34,
-            summary: "Bazel exit 34".to_owned(),
-            evidence: "buildkite job failed with exit_status=34 (Bazel local environmental error)".to_owned(),
+            signal: TransientSignal::BazelExit36,
+            summary: "Bazel exit 36".to_owned(),
+            evidence: "buildkite job failed with exit_status=36 (Bazel local environmental error)".to_owned(),
         };
     }
 
@@ -414,14 +449,6 @@ pub fn classify_job(evidence: &JobEvidence) -> Verdict {
             ),
         };
     };
-
-    // 2. Concrete change-defect markers veto every infra signature.
-    if let Some((line, summary)) = first_concrete_change_defect(log) {
-        return Verdict::Deterministic {
-            summary: summary.to_owned(),
-            evidence: line,
-        };
-    }
 
     // 3. Hard host/infrastructure signatures in step output. These naturally
     //    produce generic Bazel build-aborted footers (`FAILED: Build did NOT
@@ -1139,6 +1166,7 @@ ERROR: Build did NOT complete successfully\n";
             TransientSignal::UpstreamUnavailable,
             TransientSignal::DiskFull,
             TransientSignal::BazelExit34,
+            TransientSignal::BazelExit36,
             TransientSignal::CacheIoError,
             TransientSignal::BazelExternalRepoCorrupt,
             TransientSignal::RemoteExecutionUnavailable,
@@ -1250,6 +1278,30 @@ ERROR: Build did NOT complete successfully
                 expected_kind: "transient",
                 expected_signal: Some(TransientSignal::BazelExit34),
                 expected_summary: Some("Bazel exit 34"),
+            },
+            Case {
+                name: "exit 34 with a concrete test failure is a change defect",
+                evidence: JobEvidence {
+                    state: "failed".into(),
+                    exit_status: Some(34),
+                    signal_reason: None,
+                    log_tail: Some("FAIL: //tools/boss/engine/core:engine_lib_test (Exit 101)\n".into()),
+                },
+                expected_kind: "deterministic",
+                expected_signal: None,
+                expected_summary: Some("test target failed"),
+            },
+            Case {
+                name: "structured Bazel exit_status 36 without log is local environmental",
+                evidence: JobEvidence {
+                    state: "failed".into(),
+                    exit_status: Some(36),
+                    signal_reason: None,
+                    log_tail: None,
+                },
+                expected_kind: "transient",
+                expected_signal: Some(TransientSignal::BazelExit36),
+                expected_summary: Some("Bazel exit 36"),
             },
             Case {
                 name: "ENOSPC error without disk_cache path",

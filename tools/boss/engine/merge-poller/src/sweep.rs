@@ -1626,6 +1626,19 @@ pub(crate) async fn dispatch_ci_axis(
     ci: &OpenPrCiStatus,
     outcome: &mut SweepOutcome,
 ) {
+    if !matches!(ci, OpenPrCiStatus::Failing { .. })
+        && let Some(head_sha) = probe_result.head_ref_oid.as_deref()
+    {
+        crate::ci_infra_triage::reconcile_outstanding_infra_retries(
+            work_db,
+            publisher,
+            candidate,
+            head_sha,
+            &[],
+            ci_watch::resolve_ci_log_reader_factory(),
+        )
+        .await;
+    }
     if let OpenPrCiStatus::Failing { failures } = ci
         && ci_watch::on_ci_failure_detected(
             work_db,

@@ -1007,36 +1007,17 @@ struct WorkCiFailureClassification: Hashable, Identifiable {
     var displaySummary: String?
 
     var isAutoRetry: Bool {
-        decision == "retried" || decision == "retried_and_refunded"
+        decision == "pending_retry" || decision == "retried" || decision == "retried_and_refunded"
     }
 
     var summaryLine: String {
         if let displaySummary, !displaySummary.isEmpty {
             return displaySummary
         }
+        // Older engines omit `display_summary`; keep a short fallback rather
+        // than mirroring the Rust formatter.
         let hostPart = host.flatMap { $0.isEmpty ? nil : " on \($0)" } ?? ""
-        let label = [signalLabel, matchedSignature]
-            .compactMap { $0 }
-            .first(where: { !$0.isEmpty }) ?? verdict
-        switch decision {
-        case "retried":
-            return "Infrastructure failure\(hostPart) (\(label)): retried, no attempt used"
-        case "retried_and_refunded":
-            return "Infrastructure failure\(hostPart) (\(label)): retried, prior attempt refunded"
-        case "fallback_retry_limit":
-            if sameHostRetry {
-                return verdict == "infra"
-                    ? "Infrastructure failure\(hostPart) (\(label)): retry landed on same host; falling back to CI repair"
-                    : "Retry on same host\(hostPart) failed (\(label)); falling back to CI repair"
-            }
-            return verdict == "infra"
-                ? "Infrastructure failure\(hostPart) (\(label)): retry limit reached; falling back to CI repair"
-                : "Retry\(hostPart) failed (\(label)); falling back to CI repair"
-        case "fallback_retry_failed":
-            return "Infrastructure failure\(hostPart) (\(label)): retry API call failed; falling back to CI repair"
-        default:
-            return "Failure\(hostPart) (\(label)): dispatching CI repair"
-        }
+        return "Failure\(hostPart) (\(verdict)/\(decision))"
     }
 
     static func parseList(_ payload: Any?) -> [WorkCiFailureClassification] {
