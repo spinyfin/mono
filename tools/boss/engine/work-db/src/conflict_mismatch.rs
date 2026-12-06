@@ -34,8 +34,6 @@ pub(super) const MIGRATION_ID: &str = "20261102_1500_conflict_architectural_mism
 /// applied on databases this binary upgrades.
 pub(super) const OPERATOR_FORCED_ADMISSION_MIGRATION_ID: &str = "20261103_1800_operator_forced_admission";
 
-const TERMINAL_EXECUTION_STATUSES: &str = "'completed', 'failed', 'cancelled', 'orphaned', 'abandoned'";
-
 /// Archive mechanism recorded on the conflict revision a *Rewrite* answer
 /// replaces with a port revision.
 pub const ARCHIVE_MECHANISM_CONFLICT_REWRITE_ANSWER: &str = "conflict_rewrite_answer";
@@ -74,7 +72,7 @@ pub(super) fn migrate_operator_forced_admission(conn: &Connection) -> Result<()>
             "ALTER TABLE work_executions ADD COLUMN operator_forced_admission INTEGER NOT NULL DEFAULT 0",
         )?;
     }
-    conn.execute_batch(
+    conn.execute_batch(&format!(
         "CREATE INDEX IF NOT EXISTS work_executions_operator_forced_idx
            ON work_executions(work_item_id) WHERE operator_forced_admission = 1;
          CREATE TRIGGER IF NOT EXISTS work_executions_copy_operator_forced_admission
@@ -86,17 +84,19 @@ pub(super) fn migrate_operator_forced_admission(conn: &Connection) -> Result<()>
                WHERE prev.work_item_id = NEW.work_item_id
                  AND prev.id != NEW.id
                  AND prev.operator_forced_admission = 1
-                 AND prev.status NOT IN ('completed', 'failed', 'cancelled', 'orphaned', 'abandoned')
+                 AND prev.status NOT IN ({})
              );
          END;
          CREATE TRIGGER IF NOT EXISTS work_executions_clear_operator_forced_on_terminal
          AFTER UPDATE OF status ON work_executions
          WHEN NEW.operator_forced_admission = 1
-          AND NEW.status IN ('completed', 'failed', 'cancelled', 'orphaned', 'abandoned')
+          AND NEW.status IN ({})
          BEGIN
            UPDATE work_executions SET operator_forced_admission = 0 WHERE id = NEW.id;
          END;",
-    )?;
+        crate::TERMINAL_EXECUTION_STATUSES_SQL,
+        crate::TERMINAL_EXECUTION_STATUSES_SQL,
+    ))?;
     Ok(())
 }
 
@@ -264,8 +264,9 @@ pub(crate) fn mark_operator_forced_admission_in_tx(tx: &Transaction<'_>, work_it
             &format!(
                 "SELECT id FROM work_executions
                  WHERE work_item_id = ?1
-                   AND status NOT IN ({TERMINAL_EXECUTION_STATUSES})
-                 ORDER BY created_at DESC, id DESC LIMIT 1"
+                   AND status NOT IN ({})
+                 ORDER BY created_at DESC, id DESC LIMIT 1",
+                crate::TERMINAL_EXECUTION_STATUSES_SQL
             ),
             [work_item_id],
             |row| row.get(0),
