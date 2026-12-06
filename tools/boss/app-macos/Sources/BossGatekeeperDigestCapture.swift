@@ -68,6 +68,7 @@ enum BossGatekeeperDigestCapture {
                     GatekeeperDigestWindow(
                         initialWindow: .hours24,
                         initialExpandedEventIDs: ["gk_forwarded_1"],
+                        initialNotesExpanded: true,
                         now: now,
                         skipLifecycleFetch: true
                     )
@@ -271,6 +272,16 @@ enum BossGatekeeperDigestCapture {
                     createdAt: String(epoch - 840),
                     detailJSON: """
                     {"disposition":"forwarded","summary":"Rewrote into a plain-language cache rollout decision for the repo owner.","resolution":{"outcome":"forward","text":"Turn on compressed remote cache uploads for CI builds?","explanation":"Context:\\nCI builds are spending extra time uploading uncompressed Swift build artifacts to the shared remote cache.\\nYes:\\nEnable compressed uploads in .ci.bazelrc so CI builds upload smaller cache entries.\\nNo:\\nKeep uploads uncompressed until the remote cache server is upgraded.\\nRecommendation:\\nI recommend Yes because the cache server already supports compressed uploads."}}
+                    """,
+                    targetID: "task_rewritten"
+                ),
+                GatekeeperAction(
+                    id: "gka_1_notes",
+                    gatekeeperEventID: "gk_forwarded_1",
+                    actionKind: .writeNotes,
+                    createdAt: String(epoch - 838),
+                    detailJSON: """
+                    {"body":"# Cache rollout\\n\\n## Pattern\\n\\n- Prefer compressed uploads via `.ci.bazelrc`\\n- Point workers at `ToolbarCountBadge` when the badge is the real miss"}
                     """,
                     targetID: "task_rewritten"
                 ),
@@ -484,7 +495,14 @@ enum BossGatekeeperDigestCapture {
 
         model.gatekeeperDigest = GatekeeperDigest(
             events: events,
-            notes: "Recent pattern: workers on macOS toolbar tasks repeatedly missed `ToolbarCountBadge` in `ContentViewChrome.swift`; pointing them at it resolves without escalating."
+            notes: """
+            # Recurring patterns
+
+            ## Toolbar
+
+            - Workers on macOS toolbar tasks repeatedly missed `ToolbarCountBadge` in `ContentViewChrome.swift`
+            - Pointing them at that type resolves the miss without escalating
+            """
         )
         return model
     }

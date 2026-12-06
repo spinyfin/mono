@@ -1,4 +1,5 @@
 import SwiftUI
+import Textual
 
 /// Singleton `Window("Gatekeeper Digest", id: "gatekeeper-digest")` content.
 /// Reachable from the toolbar popover's `"Open full digest…"` link and the
@@ -22,6 +23,7 @@ struct GatekeeperDigestWindow: View {
         initialProductID: String? = nil,
         initialFilter: GatekeeperDigestFilter = .all,
         initialExpandedEventIDs: Set<String> = [],
+        initialNotesExpanded: Bool = false,
         now: Date? = nil,
         skipLifecycleFetch: Bool = false
     ) {
@@ -29,6 +31,7 @@ struct GatekeeperDigestWindow: View {
         _selectedProductID = State(initialValue: initialProductID)
         _selectedFilter = State(initialValue: initialFilter)
         _expandedEventIDs = State(initialValue: initialExpandedEventIDs)
+        _notesExpanded = State(initialValue: initialNotesExpanded)
         self.now = now
         self.skipLifecycleFetch = skipLifecycleFetch
     }
@@ -253,11 +256,7 @@ struct GatekeeperDigestWindow: View {
 
     private var notesCard: some View {
         DisclosureGroup(isExpanded: $notesExpanded) {
-            Text(digest.notes)
-                .font(.callout)
-                .foregroundStyle(.primary)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            GatekeeperCoordinatorNotesMarkdown(markdown: digest.notes)
                 .padding(.top, 6)
         } label: {
             Label("Background coordinator notes", systemImage: "note.text")
@@ -553,11 +552,15 @@ struct GatekeeperBeforeAfterInspector: View {
                                     .fixedSize(horizontal: false, vertical: true)
                             } else if let summaryText = parsed.summaryText,
                                       summaryText != detail.event.decisionSummary {
-                                Text(summaryText)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .textSelection(.enabled)
-                                    .fixedSize(horizontal: false, vertical: true)
+                                if action.actionKind == .writeNotes {
+                                    GatekeeperCoordinatorNotesMarkdown(markdown: summaryText)
+                                } else {
+                                    Text(summaryText)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
                             }
                         }
                         .padding(8)
@@ -576,5 +579,19 @@ struct GatekeeperBeforeAfterInspector: View {
                     .fill(Color.primary.opacity(0.03))
             )
         }
+    }
+}
+
+/// Background-coordinator notes through the shared `StructuredText` +
+/// `bossMarkdown()` renderer used by the transcript, comments, and release notes.
+struct GatekeeperCoordinatorNotesMarkdown: View {
+    let markdown: String
+
+    var body: some View {
+        StructuredText(markdown: markdown)
+            .bossMarkdown()
+            .textual.textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }

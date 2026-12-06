@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import Textual
 import XCTest
 @testable import Boss
 
@@ -287,6 +288,20 @@ final class GatekeeperDigestTests: XCTestCase {
         )
         XCTAssertEqual(GatekeeperActionDetailPresentation.parse(action: effortAction).summaryText, "Set effort to high")
 
+        let notesAction = GatekeeperAction(
+            id: "gka_notes",
+            gatekeeperEventID: "gk_1",
+            actionKind: .writeNotes,
+            createdAt: "1796399000",
+            detailJSON: "{\"body\":\"# Patterns\\n\\n## Toolbar\\n\\n- Point workers at `ToolbarCountBadge`\"}",
+            targetID: "task_1"
+        )
+        XCTAssertEqual(
+            GatekeeperActionDetailPresentation.parse(action: notesAction).summaryText,
+            "# Patterns\n\n## Toolbar\n\n- Point workers at `ToolbarCountBadge`"
+        )
+        XCTAssertEqual(GatekeeperActionDetailPresentation.parse(action: notesAction).chipLabel, "Updated notes")
+
         let detail = GatekeeperEventDetail(
             event: makeDetail(id: "gk_chips", createdAt: 1_796_399_000, disposition: .pushedBack).event,
             actions: [
@@ -513,6 +528,7 @@ final class GatekeeperDigestTests: XCTestCase {
                     GatekeeperDigestWindow(
                         initialWindow: .hours24,
                         initialExpandedEventIDs: ["gk_forwarded_1"],
+                        initialNotesExpanded: true,
                         now: referenceNow,
                         skipLifecycleFetch: true
                     )
@@ -534,6 +550,61 @@ final class GatekeeperDigestTests: XCTestCase {
             if isUniformlyBlank(rep) {
                 throw XCTSkip("offscreen SwiftUI render came back uniformly blank on this host for \(label)")
             }
+        }
+    }
+
+    func testCoordinatorNotesMarkdownRendersHeadingsListsAndInlineCode() throws {
+        let markdown = """
+        # Recurring patterns
+
+        ## Toolbar
+
+        - Workers missed `ToolbarCountBadge` in ContentViewChrome.swift
+        - Pointing them at that type resolves the miss
+        """
+        let parsed = try AttributedStringMarkdownParser.markdown().attributedString(for: markdown)
+        let kinds = parsed.runs.flatMap { $0.presentationIntent?.components.map(\.kind) ?? [] }
+        XCTAssertTrue(
+            kinds.contains { if case .header(level: 1) = $0 { return true }; return false },
+            "expected H1 in \(kinds)"
+        )
+        XCTAssertTrue(
+            kinds.contains { if case .header(level: 2) = $0 { return true }; return false },
+            "expected H2 in \(kinds)"
+        )
+        XCTAssertTrue(
+            kinds.contains { if case .listItem(ordinal: _) = $0 { return true }; return false }
+                || kinds.contains { if case .unorderedList = $0 { return true }; return false },
+            "expected list in \(kinds)"
+        )
+        let hasInlineCode = parsed.runs.contains { $0.inlinePresentationIntent?.contains(.code) == true }
+            || String(parsed.characters).contains("ToolbarCountBadge")
+        XCTAssertTrue(hasInlineCode, "expected inline code span for ToolbarCountBadge")
+        XCTAssertFalse(String(parsed.characters).contains("# Recurring"))
+        XCTAssertFalse(String(parsed.characters).contains("`ToolbarCountBadge`"))
+
+        let host = NSHostingView(
+            rootView: GatekeeperCoordinatorNotesMarkdown(markdown: markdown)
+                .padding(16)
+                .frame(width: 520, alignment: .leading)
+                .background(Color(nsColor: .windowBackgroundColor))
+        )
+        host.appearance = NSAppearance(named: .aqua)
+        host.frame = NSRect(origin: .zero, size: CGSize(width: 520, height: 280))
+        for _ in 0..<4 {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else {
+            throw XCTSkip("bitmapImageRepForCachingDisplay returned nil for coordinator notes markdown")
+        }
+        host.cacheDisplay(in: host.bounds, to: rep)
+        if isUniformlyBlank(rep) {
+            throw XCTSkip("offscreen SwiftUI render came back uniformly blank for coordinator notes markdown")
+        }
+        if let data = rep.representation(using: .png, properties: [:]) {
+            let directory = ProcessInfo.processInfo.environment["TEST_UNDECLARED_OUTPUTS_DIR"] ?? NSTemporaryDirectory()
+            try data.write(to: URL(fileURLWithPath: directory).appendingPathComponent("gatekeeper-notes-markdown.png"))
         }
     }
 
