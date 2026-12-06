@@ -1,0 +1,75 @@
+# Full verification fallback when no exact-SHA queue pass can be confirmed.
+# Keep verification steps identical to pipeline.yml except keys and conditions.
+steps:
+  - label: ":bazel: bazel-build-test"
+    key: "bazel-build-test-post-merge"
+    command: ".buildkite/steps/bazel-build-test.sh"
+    # Retry infrastructure interruptions once; build/test exits 1 and 2 stay failed.
+    retry:
+      automatic:
+        - exit_status: -1 # agent lost
+          limit: 1
+        - exit_status: 143 # job killed / SIGTERM
+          limit: 1
+        - signal_reason: agent_stop
+          limit: 1
+    timeout_in_minutes: 60
+    artifact_paths:
+      - "bazel-execlogs/**/*"
+    agents:
+      queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"
+    notify:
+      - github_commit_status:
+          context: "buildkite/mono/bazel-build-test"
+
+  - label: ":apple: mac-app-build"
+    key: "mac-app-build-post-merge"
+    command: ".buildkite/steps/mac-app-build.sh"
+    # Retry infrastructure interruptions once; build/test exits 1 and 2 stay failed.
+    retry:
+      automatic:
+        - exit_status: -1 # agent lost
+          limit: 1
+        - exit_status: 143 # job killed / SIGTERM
+          limit: 1
+        - signal_reason: agent_stop
+          limit: 1
+    timeout_in_minutes: 60
+    artifact_paths:
+      - "bazel-execlogs/**/*"
+    agents:
+      queue: "${BUILDKITE_MACOS_QUEUE:-macos-arm64}"
+    notify:
+      - github_commit_status:
+          context: "buildkite/mono/mac-app-build"
+
+  - label: ":white_check_mark: checks"
+    key: "checks-post-merge"
+    command: ".buildkite/steps/checks.sh"
+    # Retry infrastructure interruptions once; build/test exits 1 and 2 stay failed.
+    retry:
+      automatic:
+        - exit_status: -1 # agent lost
+          limit: 1
+        - exit_status: 143 # job killed / SIGTERM
+          limit: 1
+        - signal_reason: agent_stop
+          limit: 1
+    timeout_in_minutes: 30
+    artifact_paths:
+      - "bazel-execlogs/**/*"
+    agents:
+      queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"
+    notify:
+      - github_commit_status:
+          context: "buildkite/mono/checks"
+
+  - label: ":white_check_mark: post-merge verified"
+    key: "post-merge-verified"
+    command: "echo Full post-merge verification passed"
+    depends_on:
+      - "bazel-build-test-post-merge"
+      - "mac-app-build-post-merge"
+      - "checks-post-merge"
+    agents:
+      queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"

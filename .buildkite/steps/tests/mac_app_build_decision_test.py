@@ -629,9 +629,10 @@ class PipelineTest(unittest.TestCase):
     """The pipeline files and the script agree, and exactly one step reports the check."""
 
     ORDINARY = (
-        'build.branch != "main" || (build.source != "schedule" && '
+        'build.branch != "main" || (build.source != "webhook" && build.source != "schedule" && '
         'build.source != "ui" && build.source != "api") || '
-        'build.env("BOSS_SIGNING_PREFLIGHT") == "1"'
+        'build.env("BOSS_SIGNING_PREFLIGHT") == "1" || (build.source == "webhook" && '
+        '(build.tag != null || build.env("BOSS_VERIFY_TAG_CACHE") == "1"))'
     )
     RELEASE = (
         'build.branch == "main" && (build.source == "schedule" || '
@@ -641,7 +642,7 @@ class PipelineTest(unittest.TestCase):
 
     def test_release_upload_and_verification_gates(self):
         bootstrap = steps('pipeline.yml')
-        self.assertEqual(len(bootstrap), 8)
+        self.assertEqual(len(bootstrap), 9)
         self.assertTrue(
             any(':grafana: select NativeLink publication' in line for line in bootstrap[0]),
             bootstrap[0][:3],
@@ -652,7 +653,7 @@ class PipelineTest(unittest.TestCase):
                           for key in [line.split('"')[1]]],
                          ['boss-signing-preflight', 'bazel-build-test',
                           'mac-app-build', 'mac-app-build-decide', 'checks',
-                          'boss-release-decide'])
+                          'boss-release-decide', 'post-merge-decide'])
         decide = step('pipeline.yml', 'boss-release-decide')
         decide_text = '\n'.join(decide)
         self.assertIn('pipeline upload .buildkite/pipeline-verify.yml',
@@ -693,7 +694,10 @@ class PipelineTest(unittest.TestCase):
         decide = condition(step('pipeline.yml', 'mac-app-build-decide'))
         for branch, tag, always in self.BUILDS:
             with self.subTest(branch=branch, tag=tag):
-                self.assertEqual(evaluate(static, branch, tag, source='webhook'), always)
+                self.assertEqual(evaluate(static, branch, tag, source='webhook'),
+                                 always and (branch != 'main' or tag is not None))
+                self.assertEqual(evaluate(condition(step('pipeline.yml', 'post-merge-decide')),
+                                          branch, tag), branch == 'main' and tag is None)
                 self.assertEqual(evaluate(decide, branch, tag, source='webhook'), not always)
                 # The script holds the same rule, for a build that reaches it anyway.
                 self.assertEqual(decision.always_run_build(branch, tag or '', 'main') is not None, always)

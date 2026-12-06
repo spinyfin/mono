@@ -33,6 +33,7 @@ exports_files(
         "mac-app-build-decide.sh",
         "mac-app-build.sh",
         "mac_app_build_decision.py",
+        "post_merge_decide.py",
         "release-release.sh",
         "remote-execution.sh",
         "repobin-release.sh",
