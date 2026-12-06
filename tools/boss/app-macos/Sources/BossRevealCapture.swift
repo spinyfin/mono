@@ -115,6 +115,10 @@ enum BossRevealCapture {
             BossCardStatusCapture.startMergePopover(path: path)
             return
         }
+        if state == "wait-reasons" {
+            BossCardStatusCapture.startWaitReasons(path: path)
+            return
+        }
         if state == "badge-width" {
             BossBadgeWidthCapture.start(path: path)
             return

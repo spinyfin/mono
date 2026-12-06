@@ -6,22 +6,142 @@ struct DispatchWaitBlocker: Hashable {
     let shortID: Int?
     /// "task" or "project"; selects the `T<n>` / `P<n>` short-id prefix.
     let kind: String
+    let title: String?
+    let prURL: String?
+    let prLabel: String?
+    let stateLabel: String?
 
-    init(workItemID: String, productID: String, shortID: Int?, kind: String = "task") {
+    init(
+        workItemID: String,
+        productID: String,
+        shortID: Int?,
+        kind: String = "task",
+        title: String? = nil,
+        prURL: String? = nil,
+        prLabel: String? = nil,
+        stateLabel: String? = nil
+    ) {
         self.workItemID = workItemID
         self.productID = productID
         self.shortID = shortID
         self.kind = kind
+        self.title = title
+        self.prURL = prURL
+        self.prLabel = prLabel
+        self.stateLabel = stateLabel
     }
 
     init?(payload: [String: Any]) {
         guard let id = payload["work_item_id"] as? String,
               let product = payload["product_id"] as? String else { return nil }
-        self.init(workItemID: id, productID: product, shortID: payload["short_id"] as? Int,
-                  kind: payload["kind"] as? String ?? "task")
+        self.init(
+            workItemID: id,
+            productID: product,
+            shortID: (payload["short_id"] as? NSNumber)?.intValue,
+            kind: payload["kind"] as? String ?? "task",
+            title: payload["title"] as? String,
+            prURL: payload["pr_url"] as? String,
+            prLabel: payload["pr_label"] as? String,
+            stateLabel: payload["state_label"] as? String
+        )
     }
 
     var label: String { shortID.map { "\(kind == "project" ? "P" : "T")\($0)" } ?? "a dependency" }
+}
+
+/// A concrete work item or pull request being waited on by a blocked or waiting
+/// item. Mirrors `boss_protocol::WaitBlockerRef`.
+struct WaitBlockerRef: Hashable {
+    let workItemID: String
+    let productID: String
+    let shortID: Int?
+    let kind: String
+    let title: String
+    let status: String
+    let prURL: String?
+    let prLabel: String?
+    let stateLabel: String?
+
+    init(
+        workItemID: String,
+        productID: String,
+        shortID: Int? = nil,
+        kind: String = "task",
+        title: String,
+        status: String,
+        prURL: String? = nil,
+        prLabel: String? = nil,
+        stateLabel: String? = nil
+    ) {
+        self.workItemID = workItemID
+        self.productID = productID
+        self.shortID = shortID
+        self.kind = kind
+        self.title = title
+        self.status = status
+        self.prURL = prURL
+        self.prLabel = prLabel
+        self.stateLabel = stateLabel
+    }
+
+    init?(payload: [String: Any]) {
+        guard let workItemID = payload["work_item_id"] as? String,
+              let productID = payload["product_id"] as? String,
+              let title = payload["title"] as? String,
+              let status = payload["status"] as? String
+        else { return nil }
+        self.init(
+            workItemID: workItemID,
+            productID: productID,
+            shortID: (payload["short_id"] as? NSNumber)?.intValue,
+            kind: payload["kind"] as? String ?? "task",
+            title: title,
+            status: status,
+            prURL: payload["pr_url"] as? String,
+            prLabel: payload["pr_label"] as? String,
+            stateLabel: payload["state_label"] as? String
+        )
+    }
+}
+
+/// Engine-owned structured reason summary for a blocked or waiting card or
+/// revision surface. Mirrors `boss_protocol::StatusReasonSummary`.
+struct StatusReasonSummary: Hashable {
+    let tone: String
+    let summary: String
+    let detail: String?
+    let blockers: [WaitBlockerRef]
+    let reasonUnknown: Bool
+
+    init(
+        tone: String,
+        summary: String,
+        detail: String? = nil,
+        blockers: [WaitBlockerRef] = [],
+        reasonUnknown: Bool = false
+    ) {
+        self.tone = tone
+        self.summary = summary
+        self.detail = detail
+        self.blockers = blockers
+        self.reasonUnknown = reasonUnknown
+    }
+
+    static func parse(_ raw: Any?) -> Self? {
+        guard let payload = raw as? [String: Any],
+              let tone = payload["tone"] as? String,
+              let summary = payload["summary"] as? String
+        else { return nil }
+        let blockers = (payload["blockers"] as? [[String: Any]] ?? [])
+            .compactMap(WaitBlockerRef.init(payload:))
+        return Self(
+            tone: tone,
+            summary: summary,
+            detail: payload["detail"] as? String,
+            blockers: blockers,
+            reasonUnknown: (payload["reason_unknown"] as? Bool) ?? false
+        )
+    }
 }
 
 /// One recorded failure that fed a `failure_backoff` wait.

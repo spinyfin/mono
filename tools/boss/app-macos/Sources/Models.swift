@@ -169,6 +169,12 @@ struct WorkTask: Identifiable, Hashable {
     /// revision is `blocked` (none is running). Lets the card render the badge
     /// as blocked. Mirrors `in_revision_blocked_only` on the wire.
     var inRevisionBlockedOnly: Bool = false
+    /// Engine-authored status/reason summary for open descendant revisions on
+    /// a chain-root task. Mirrors `in_progress_revision_status` on the wire.
+    var inProgressRevisionStatus: StatusReasonSummary? = nil
+    /// Engine-authored concrete explanation for a `status == "blocked"` item.
+    /// Mirrors `blocked_status_summary` on the wire.
+    var blockedStatusSummary: StatusReasonSummary? = nil
     /// `true` when at least one non-blocked descendant revision targets CI
     /// (`ci-fix:*` or human-filed). Unrelated review or conflict revisions
     /// leave this `false`. Mirrors `has_in_progress_ci_fix_revision` on the wire.
@@ -437,6 +443,12 @@ enum WorkBlockedBadge {
         guard task.status == "blocked" else { return nil }
         if let detail = task.blockedDetail, !detail.isEmpty {
             return detail
+        }
+        if let summary = task.blockedStatusSummary {
+            if let detail = summary.detail, !detail.isEmpty {
+                return "\(summary.summary)\n\(detail)"
+            }
+            return summary.summary
         }
         return task.blockedReason
     }

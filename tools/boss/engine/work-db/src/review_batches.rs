@@ -866,6 +866,9 @@ pub(super) fn pre_merge_dispatch_hold_on(
     Ok(None)
 }
 
+/// Shared capacity marker used by the attention filer and board classifier.
+pub(crate) const REVIEW_POOL_SLOT_ATTENTION_TITLE: &str = "Automated reviewer: waiting for a review-pool slot";
+
 /// Title and body of the review-admission-deferred attention item. The one
 /// copy of this text: every filer goes through
 /// [`file_admission_deferred_attention_in_tx`] or
@@ -891,7 +894,7 @@ fn admission_deferred_attention_text(
             "an all-spawns dispatch pause is holding this PR. Resume dispatch to allow automatic review".to_owned(),
         ),
         None => (
-            "Automated reviewer: waiting for a review-pool slot",
+            REVIEW_POOL_SLOT_ATTENTION_TITLE,
             "the review-pool reservation capacity is full. Automatic review waits for a free reservation".to_owned(),
         ),
     };

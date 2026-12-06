@@ -26,7 +26,7 @@ pub(crate) fn block_unrecoverable(db: &WorkDb, execution: &WorkExecution, err: &
             &execution.work_item_id,
             boss_protocol::WorkItemPatch::builder()
                 .status("blocked")
-                .blocked_reason("execution_recovery_failed")
+                .blocked_reason(boss_protocol::BLOCKED_REASON_EXECUTION_RECOVERY_FAILED)
                 .blocked_detail(format!("{err:#}"))
                 .autostart(false)
                 .build(),

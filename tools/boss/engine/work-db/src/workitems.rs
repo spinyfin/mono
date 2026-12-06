@@ -1402,6 +1402,8 @@ impl WorkDb {
         // Derived per-card fields (revision projections, review/CI flags,
         // badges, doc links). Shared with the runtime patch so a patched
         // card is the card this tree would have produced.
+        let runtime_index: HashMap<&str, &TaskRuntime> =
+            task_runtimes.iter().map(|r| (r.work_item_id.as_str(), r)).collect();
         let mut tasks = super::board_patch::attach_board_derivations(
             conn,
             tasks,
@@ -1411,10 +1413,10 @@ impl WorkDb {
             "get_work_tree",
             trace,
             review_cache,
+            &runtime_index,
         );
         // The Navigator projection reads every derivation above and each
         // card's runtime, so it is the last one attached.
-        let runtime_index = task_runtimes.iter().map(|r| (r.work_item_id.as_str(), r)).collect();
         trace.enter_stage(segment::DB_NAVIGATOR);
         let t = Instant::now();
         let (result, queries) = super::db_diagnostics::count_statements(conn, || {

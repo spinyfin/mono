@@ -95,20 +95,9 @@ struct WorkCardPopoverView: View {
                     "Status",
                     value: task.status.replacingOccurrences(of: "_", with: " ").capitalized
                 )
-                if task.status == "blocked", let reason = task.blockedReason {
-                    metadataRow(
-                        "Blocked reason",
-                        value: reason.replacingOccurrences(of: "_", with: " ").capitalized
-                    )
-                    // Verbatim — no title-casing, no truncation — unlike the
-                    // pill's `.help()` tooltip, this row is plain readable
-                    // text: it's reachable by keyboard focus and read by
-                    // VoiceOver without depending on a hover gesture, which
-                    // `.help()` alone does not guarantee (see PR discussion).
-                    if let detail = task.blockedDetail, !detail.isEmpty {
-                        metadataRow("Blocked detail", value: detail)
-                    }
-                }
+                blockedMetadataRows
+                waitingMetadataRows
+                revisionMetadataRows
                 priorityRow
                 repoRow
                 if let ordinal = task.ordinal, !task.isChore {
@@ -289,6 +278,94 @@ struct WorkCardPopoverView: View {
         VStack(alignment: .leading, spacing: 12) {
             WorkItemCostSection(model: model, workItemId: task.id)
             WorkExecutionsList(model: model, taskIDs: [task.id], transcriptTaskID: task.id)
+        }
+    }
+
+    @ViewBuilder
+    private var blockedMetadataRows: some View {
+        if task.status == "blocked" {
+            if let summary = task.blockedStatusSummary {
+                metadataRow("Blocked reason", value: summary.summary)
+                if let detail = summary.detail, !detail.isEmpty, detail != summary.summary {
+                    metadataRow("Blocked detail", value: detail)
+                }
+                ForEach(summary.blockers, id: \.workItemID) { blocker in
+                    if let prURL = blocker.prURL, !prURL.isEmpty {
+                        metadataBlockerPRRow(blocker: blocker, prURL: prURL)
+                    }
+                }
+            } else if let reason = task.blockedReason, !reason.isEmpty {
+                metadataRow(
+                    "Blocked reason",
+                    value: reason.replacingOccurrences(of: "_", with: " ").capitalized
+                )
+                // Verbatim — no title-casing, no truncation — unlike the
+                // pill's `.help()` tooltip, this row is plain readable
+                // text: it's reachable by keyboard focus and read by
+                // VoiceOver without depending on a hover gesture, which
+                // `.help()` alone does not guarantee (see PR discussion).
+                if let detail = task.blockedDetail, !detail.isEmpty {
+                    metadataRow("Blocked detail", value: detail)
+                }
+            } else {
+                metadataRow("Blocked reason", value: "Reason unknown")
+                if let detail = task.blockedDetail, !detail.isEmpty {
+                    metadataRow("Blocked detail", value: detail)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var waitingMetadataRows: some View {
+        if task.status != "blocked",
+           let runtime = model.taskRuntime(for: task.id),
+           let waitLabel = runtime.dispatchWaitLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !waitLabel.isEmpty {
+            let value = runtime.dispatchWaitReason == "unclassified"
+                ? "Reason unknown — \(waitLabel)"
+                : waitLabel
+            metadataRow("Waiting", value: value)
+            if let blocker = runtime.dispatchWaitBlocker {
+                if let titleLine = WorkCardWaitingMetadata.blockerTitleLine(blocker) {
+                    metadataRow("Waiting on", value: titleLine)
+                }
+                if let prURL = blocker.prURL, !prURL.isEmpty {
+                    VStack(alignment: .leading, spacing: 2) {
+                        let suffix = blocker.stateLabel.map { " (\($0))" } ?? ""
+                        Text("Waiting on PR\(suffix)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        PRURLLink(urlString: prURL, font: .body)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var revisionMetadataRows: some View {
+        if task.hasInProgressRevision, let revStatus = task.inProgressRevisionStatus {
+            metadataRow("Revision", value: revStatus.summary)
+            if let detail = revStatus.detail, !detail.isEmpty, detail != revStatus.summary {
+                metadataRow("Revision detail", value: detail)
+            }
+            ForEach(revStatus.blockers, id: \.workItemID) { blocker in
+                if let prURL = blocker.prURL, !prURL.isEmpty {
+                    metadataBlockerPRRow(blocker: blocker, prURL: prURL)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func metadataBlockerPRRow(blocker: WaitBlockerRef, prURL: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            let suffix = blocker.stateLabel.map { " (\($0))" } ?? ""
+            Text("Waiting on PR\(suffix)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            PRURLLink(urlString: prURL, font: .body)
         }
     }
 
@@ -644,6 +721,17 @@ struct WorkDependenciesSection: View {
                 }
             }
         }
+    }
+}
+
+enum WorkCardWaitingMetadata {
+    static func blockerTitleLine(_ blocker: DispatchWaitBlocker) -> String? {
+        let title = blocker.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !title.isEmpty else { return nil }
+        if let state = blocker.stateLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !state.isEmpty {
+            return "\(title) (\(state))"
+        }
+        return title
     }
 }
 

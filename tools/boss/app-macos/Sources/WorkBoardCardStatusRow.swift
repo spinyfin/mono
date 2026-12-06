@@ -116,6 +116,9 @@ struct WorkCardStatusPopoverContent: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             WorkCardStatusDetail(status: status, detailsExpanded: detailsExpanded)
+            ForEach(status.blockerLinks, id: \.url) { blocker in
+                Link(blocker.name, destination: blocker.url)
+            }
             ForEach(status.builds, id: \.url) { build in
                 Link(build.name, destination: build.url)
             }
