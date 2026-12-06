@@ -70,20 +70,27 @@ pub(crate) enum CiBudgetExhaustionSource {
     MergeQueue,
 }
 
-fn current_queue_or_task_head_sha(conn: &Connection, work_item_id: &str) -> Result<Option<String>> {
-    if crate::schema_init::table_has_column(conn, "tasks", "github_dequeue_head_sha")? {
-        Ok(conn
-            .query_row(
-                "SELECT COALESCE(NULLIF(TRIM(github_dequeue_head_sha), ''), NULLIF(TRIM(pr_head_sha), ''))
+/// Resolve the head that owns a queue failure, including legacy task schemas.
+pub(crate) fn queue_failure_head(
+    conn: &Connection,
+    work_item_id: &str,
+    intent: &MergeIntent,
+) -> Result<Option<String>> {
+    let task_head = if crate::schema_init::table_has_column(conn, "tasks", "github_dequeue_head_sha")? {
+        conn.query_row(
+            "SELECT COALESCE(NULLIF(TRIM(github_dequeue_head_sha), ''), NULLIF(TRIM(pr_head_sha), ''))
                  FROM tasks WHERE id = ?1",
-                [work_item_id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .flatten())
+            [work_item_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten()
     } else {
-        current_task_pr_head_sha(conn, work_item_id)
-    }
+        current_task_pr_head_sha(conn, work_item_id)?
+    };
+    Ok(task_head
+        .or_else(|| intent.decided_head_sha.clone())
+        .or_else(|| intent.approved_head_sha.clone()))
 }
 
 /// Pause the merge request on `id` because PR or merge-queue checks failed
@@ -106,15 +113,13 @@ pub(crate) fn pause_for_ci_budget_exhausted(
         CiBudgetExhaustionSource::MergeQueue => (
             boss_protocol::MERGE_INTENT_REASON_QUEUE_CI_BUDGET_EXHAUSTED,
             boss_protocol::MERGE_INTENT_DETAIL_QUEUE_CI_BUDGET_EXHAUSTED,
-            current_queue_or_task_head_sha(conn, id)?,
+            None,
         ),
     };
     if let Some(active) = crate::merge_intent::query_intent(conn, "work_item_id = ?1 AND status = 'active'", [id])? {
         let decided_head_sha = match source {
             CiBudgetExhaustionSource::BranchCi => task_head,
-            CiBudgetExhaustionSource::MergeQueue => task_head
-                .or_else(|| active.decided_head_sha.clone())
-                .or_else(|| active.approved_head_sha.clone()),
+            CiBudgetExhaustionSource::MergeQueue => queue_failure_head(conn, id, &active)?,
         };
         crate::merge_intent::end_by_id(
             conn,
@@ -140,9 +145,7 @@ pub(crate) fn pause_for_ci_budget_exhausted(
         };
         let decided_head_sha = match source {
             CiBudgetExhaustionSource::BranchCi => task_head,
-            CiBudgetExhaustionSource::MergeQueue => task_head
-                .or_else(|| ended.decided_head_sha.clone())
-                .or_else(|| ended.approved_head_sha.clone()),
+            CiBudgetExhaustionSource::MergeQueue => queue_failure_head(conn, id, &ended)?,
         };
         conn.execute(
             "UPDATE merge_intents

@@ -655,27 +655,7 @@ fn end_owed_ci_fix(conn: &Connection, work_item_id: &str, pr_url: &str, why: Mer
     if !stamped || own_fix_minted {
         return Ok(false);
     }
-    let task_head: Option<String> = if crate::schema_init::table_has_column(conn, "tasks", "github_dequeue_head_sha")? {
-        conn.query_row(
-            "SELECT COALESCE(NULLIF(TRIM(github_dequeue_head_sha), ''), NULLIF(TRIM(pr_head_sha), ''))
-             FROM tasks WHERE id = ?1",
-            [work_item_id],
-            |row| row.get(0),
-        )
-        .optional()?
-        .flatten()
-    } else {
-        conn.query_row(
-            "SELECT NULLIF(TRIM(pr_head_sha), '') FROM tasks WHERE id = ?1",
-            [work_item_id],
-            |row| row.get(0),
-        )
-        .optional()?
-        .flatten()
-    };
-    let head = task_head
-        .or_else(|| intent.decided_head_sha.clone())
-        .or_else(|| intent.approved_head_sha.clone());
+    let head = crate::merge_intent_continuation::queue_failure_head(conn, work_item_id, &intent)?;
     end_by_id(conn, &intent.id, &why.end(head))
 }
 
