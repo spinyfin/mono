@@ -103,10 +103,17 @@ def _materialized_impl(ctx):
     env = analysistest.begin(ctx)
     target = analysistest.target_under_test(env)
     executable = target[DefaultInfo].files_to_run.executable
+    runfiles = target[DefaultInfo].default_runfiles.files.to_list()
     producers = [action for action in analysistest.target_actions(env) if executable in action.outputs.to_list()]
     asserts.equals(env, 1, len(producers))
     if producers:
         asserts.equals(env, "CopyOptExecutable", producers[0].mnemonic, "the downloaded executable must contain bytes, not a symlink to an intermediate output")
+        for intermediate in producers[0].inputs.to_list():
+            asserts.false(
+                env,
+                intermediate in runfiles,
+                "checkleft_opt runfiles must not reference intermediate transitioned input %s" % intermediate.short_path,
+            )
     return analysistest.end(env)
 
 checkleft_opt_materialized_test = analysistest.make(_materialized_impl)

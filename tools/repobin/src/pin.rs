@@ -6,7 +6,7 @@ use crate::app::{RepobinError, args_request_json};
 use crate::bazel::BazelAdapter;
 use crate::cache::{RepoCache, resolve_tag};
 use crate::config::{PinConfig, load_repo_config};
-use crate::dispatch::{DispatchPlan, plan_from_target};
+use crate::dispatch::{DispatchPlan, plan_from_target_with_options};
 use crate::lock::{load_lock, update_lock};
 
 /// Build and plan a tool pinned to an upstream version tag.
@@ -22,6 +22,7 @@ use crate::lock::{load_lock, update_lock};
 ///
 /// `cache_root` is the repobin cache root (used for both the repo clone and the
 /// dispatch cache). `lock_path` is the consuming repo's `REPOBIN.lock`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_pinned_plan<B: BazelAdapter>(
     bazel: &B,
@@ -32,6 +33,31 @@ pub fn prepare_pinned_plan<B: BazelAdapter>(
     cwd: &Path,
     forwarded_args: &[OsString],
     verbose: bool,
+) -> Result<DispatchPlan, RepobinError> {
+    prepare_pinned_plan_with_options(
+        bazel,
+        cache_root,
+        lock_path,
+        tool_name,
+        pin,
+        cwd,
+        forwarded_args,
+        verbose,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_pinned_plan_with_options<B: BazelAdapter>(
+    bazel: &B,
+    cache_root: &Path,
+    lock_path: &Path,
+    tool_name: &str,
+    pin: &PinConfig,
+    cwd: &Path,
+    forwarded_args: &[OsString],
+    verbose: bool,
+    force_rebuild: bool,
 ) -> Result<DispatchPlan, RepobinError> {
     let sha = resolve_pinned_sha(lock_path, tool_name, pin)?;
 
@@ -65,7 +91,7 @@ pub fn prepare_pinned_plan<B: BazelAdapter>(
             config_path: upstream.config_path.clone(),
         })?;
 
-    plan_from_target(
+    plan_from_target_with_options(
         bazel,
         Some(cache_root),
         &checkout,
@@ -73,6 +99,7 @@ pub fn prepare_pinned_plan<B: BazelAdapter>(
         &tool.target,
         cwd,
         forwarded_args,
+        force_rebuild,
     )
 }
 

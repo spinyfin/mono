@@ -73,6 +73,58 @@ pub fn sync_checkleft_launcher(dir: &Path, workspace: &Path, repobin: Option<&Pa
     }
 }
 
+/// For a workspace whose `REPOBIN.toml` does NOT declare `checkleft`, write a
+/// default-mode `checkleft` launcher into `<dir>.defaults` when the engine has
+/// a bundled `repobin` and the host user environment resolves `checkleft` to a
+/// `repobin` default-mode shim (e.g. `~/bin/checkleft -> repobin` beside
+/// `~/bin/repobin.yaml`).
+///
+/// Keeping this out of `dir` (`$BOSS_WORKER_BIN_DIR`) preserves the invariant
+/// that `$BOSS_WORKER_BIN_DIR/checkleft` and `CHECKLEFT_BIN` exist iff
+/// `REPOBIN.toml` declares `checkleft`, while ensuring bare `checkleft` in
+/// other repositories dispatches through the engine-bundled `repobin` instead
+/// of a stale `~/bin/repobin` binary.
+pub fn sync_default_checkleft_launcher(
+    dir: &Path,
+    workspace: &Path,
+    repobin: Option<&Path>,
+    path_var: Option<&std::ffi::OsStr>,
+    home_dir: Option<&Path>,
+) -> io::Result<()> {
+    let defaults_dir = defaults_bin_dir(dir);
+    if !workspace_declares_repo_tool(workspace, "checkleft")
+        && let Some(repobin_bin) = repobin
+        && host_has_repobin_default_shim("checkleft", path_var, home_dir)
+    {
+        write_repo_tool_launcher(&defaults_dir, "checkleft", Some(repobin_bin)).map(|_| ())
+    } else {
+        remove_repo_tool_launcher(&defaults_dir, "checkleft")?;
+        let _ = std::fs::remove_dir(&defaults_dir);
+        Ok(())
+    }
+}
+
+fn host_has_repobin_default_shim(name: &str, path_var: Option<&std::ffi::OsStr>, home_dir: Option<&Path>) -> bool {
+    let mut dirs: Vec<PathBuf> = path_var
+        .map(|raw| std::env::split_paths(raw).collect())
+        .unwrap_or_default();
+    if let Some(home) = home_dir {
+        dirs.push(home.join("bin"));
+        dirs.push(home.join(".local/bin"));
+    }
+    for candidate_dir in dirs {
+        if candidate_dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = candidate_dir.join(name);
+        if !candidate.is_file() {
+            continue;
+        }
+        return crate::is_build_from_source_shim(&candidate) && candidate_dir.join("repobin.yaml").is_file();
+    }
+    false
+}
+
 /// True when `<workspace>/REPOBIN.toml` declares `name` under `[tools]` or
 /// `[pins]`. The search is the workspace root only: cube leases a checkout
 /// root, and walking ancestors would pick up an unrelated config from a
@@ -139,17 +191,34 @@ pub fn write_shell_environment(bin_dir: &Path) -> io::Result<PathBuf> {
 /// Existing driver auth/environment directives must be applied before this seal.
 pub fn shell_environment_clause(bin_dir: &Path) -> String {
     let dir = environment_dir(bin_dir);
-    format!(
-        "export BOSS_WORKER_TOOL_PATH={}\"${{BOSS_BIN_DIR:+:$BOSS_BIN_DIR}}\"; export BASH_ENV={}; export ZDOTDIR={}; ",
-        sh_quote(&bin_dir.to_string_lossy()),
-        sh_quote(&dir.join("bash-env").to_string_lossy()),
-        sh_quote(&dir.to_string_lossy()),
-    )
+    let defaults = defaults_bin_dir(bin_dir);
+    if defaults.join("checkleft").is_file() {
+        format!(
+            "export BOSS_WORKER_TOOL_PATH={}\"${{BOSS_BIN_DIR:+:$BOSS_BIN_DIR}}\":{}; export PATH=\"$BOSS_WORKER_TOOL_PATH:$PATH\"; export BASH_ENV={}; export ZDOTDIR={}; ",
+            sh_quote(&bin_dir.to_string_lossy()),
+            sh_quote(&defaults.to_string_lossy()),
+            sh_quote(&dir.join("bash-env").to_string_lossy()),
+            sh_quote(&dir.to_string_lossy()),
+        )
+    } else {
+        format!(
+            "export BOSS_WORKER_TOOL_PATH={}\"${{BOSS_BIN_DIR:+:$BOSS_BIN_DIR}}\"; export BASH_ENV={}; export ZDOTDIR={}; ",
+            sh_quote(&bin_dir.to_string_lossy()),
+            sh_quote(&dir.join("bash-env").to_string_lossy()),
+            sh_quote(&dir.to_string_lossy()),
+        )
+    }
 }
 
 fn environment_dir(bin_dir: &Path) -> PathBuf {
     let mut name = bin_dir.as_os_str().to_os_string();
     name.push(".environment");
+    PathBuf::from(name)
+}
+
+fn defaults_bin_dir(bin_dir: &Path) -> PathBuf {
+    let mut name = bin_dir.as_os_str().to_os_string();
+    name.push(".defaults");
     PathBuf::from(name)
 }
 

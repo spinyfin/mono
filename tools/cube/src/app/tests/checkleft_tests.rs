@@ -4,8 +4,9 @@ use tempfile::TempDir;
 
 use super::support::ENV_MUTEX;
 use crate::app::checkleft_gate::{
-    SKIP_CHECKLEFT_GATE_ENV, SKIP_CHECKLEFT_GATE_VALUE, resolve_checkleft_bin, resolve_checkleft_bin_with_env,
-    run_checkleft_gate, run_checkleft_gate_impl, run_checkleft_gate_with_mode, should_skip_checkleft_gate_from_env,
+    SKIP_CHECKLEFT_GATE_ENV, SKIP_CHECKLEFT_GATE_VALUE, resolve_checkleft_bin, resolve_checkleft_bin_with_boss_dir,
+    resolve_checkleft_bin_with_env, run_checkleft_gate, run_checkleft_gate_impl, run_checkleft_gate_with_mode,
+    should_skip_checkleft_gate_from_env,
 };
 use crate::app::errors::CubeError;
 
@@ -544,5 +545,63 @@ fn checkleft_gate_reads_process_env_var_fail_closed() {
     assert!(
         treated_res.is_ok(),
         "exact treatment env var must skip gate: {treated_res:?}",
+    );
+}
+
+#[test]
+fn checkleft_gate_prefers_bundled_boss_repobin_and_never_falls_back_to_stale_path_repobin_shim() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = TempDir::new().unwrap();
+    let bundle_dir = TempDir::new().unwrap();
+    let stale_home_bin = TempDir::new().unwrap();
+    let bundled_argv = workspace.path().join("bundled-argv.txt");
+    let stale_marker = workspace.path().join("stale-ran.txt");
+
+    write_fake_repobin_recording_argv(bundle_dir.path(), &bundled_argv);
+    write_fake_repobin_recording_argv(stale_home_bin.path(), &stale_marker);
+    symlink("repobin", stale_home_bin.path().join("checkleft")).unwrap();
+
+    // Even when `stale_home_bin` comes FIRST on PATH, `BOSS_BIN_DIR` wins.
+    let resolved = resolve_checkleft_bin_with_boss_dir(
+        workspace.path(),
+        None,
+        Some(bundle_dir.path()),
+        Some(stale_home_bin.path().as_os_str().to_owned()),
+    );
+    assert_eq!(
+        resolved,
+        Some(vec![
+            bundle_dir.path().join("repobin"),
+            "exec".into(),
+            "checkleft".into()
+        ]),
+        "BOSS_BIN_DIR/repobin must win over ~/bin/repobin on PATH"
+    );
+    assert!(!stale_marker.exists(), "stale ~/bin/repobin must never be probed");
+
+    // When bundled repobin fails its build/materialization probe (exit 1), the
+    // gate must NOT fall back to `~/bin/checkleft -> repobin`; it must keep the
+    // bundled repobin so `run` surfaces the real failure instead of running an
+    // outdated `~/bin/repobin`.
+    write_fake_repobin_failing(bundle_dir.path());
+    let resolved_on_failure = resolve_checkleft_bin_with_boss_dir(
+        workspace.path(),
+        None,
+        Some(bundle_dir.path()),
+        Some(stale_home_bin.path().as_os_str().to_owned()),
+    );
+    assert_eq!(
+        resolved_on_failure,
+        Some(vec![
+            bundle_dir.path().join("repobin"),
+            "exec".into(),
+            "checkleft".into()
+        ]),
+        "must keep authoritative repobin on build failure instead of falling back to ~/bin/checkleft -> repobin"
+    );
+    assert!(
+        !stale_marker.exists(),
+        "stale ~/bin/checkleft -> repobin must never run"
     );
 }

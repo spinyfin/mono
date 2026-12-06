@@ -88,9 +88,43 @@ pub fn load_defaults_at(path: &Path) -> Result<Option<LoadedDefaults>, RepobinEr
     }))
 }
 
-pub fn load_defaults_for_exe(repobin_exe: &Path) -> Result<Option<LoadedDefaults>, RepobinError> {
+/// Resolve default-mode configuration from `<repobin_exe_dir>/repobin.yaml`,
+/// falling back to any installed repobin bin directory on `PATH` (or standard
+/// user install locations `~/bin` and `~/.local/bin` when `PATH` comes from
+/// macOS GUI `launchd`) that contains both a `repobin` entry and a
+/// `repobin.yaml` peer.
+pub fn load_defaults_for_exe_or_env(
+    repobin_exe: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+    home_dir: Option<&Path>,
+) -> Result<Option<LoadedDefaults>, RepobinError> {
     let candidate = defaults_path(repobin_exe);
-    load_defaults_at(&candidate)
+    if let Some(loaded) = load_defaults_at(&candidate)? {
+        return Ok(Some(loaded));
+    }
+
+    let exe_parent = repobin_exe.parent();
+    let mut candidate_dirs: Vec<PathBuf> = path_var
+        .map(|raw| std::env::split_paths(raw).collect())
+        .unwrap_or_default();
+    if let Some(home) = home_dir {
+        candidate_dirs.push(home.join("bin"));
+        candidate_dirs.push(home.join(".local/bin"));
+    }
+
+    for dir in candidate_dirs {
+        if dir.as_os_str().is_empty() || Some(dir.as_path()) == exe_parent {
+            continue;
+        }
+        if std::fs::symlink_metadata(dir.join("repobin")).is_err() {
+            continue;
+        }
+        let path_candidate = dir.join(DEFAULTS_FILE_NAME);
+        if let Some(loaded) = load_defaults_at(&path_candidate)? {
+            return Ok(Some(loaded));
+        }
+    }
+    Ok(None)
 }
 
 pub fn write_defaults(path: &Path, config: &DefaultsConfig) -> Result<(), RepobinError> {
@@ -224,5 +258,50 @@ mod tests {
         fs::write(&path, "version: 99\ntools: {}\n").unwrap();
         let err = load_defaults_at(&path).unwrap_err();
         assert!(err.to_string().contains("unsupported"), "got error: {err}");
+    }
+
+    #[test]
+    fn bundled_repobin_discovers_defaults_from_installed_dir_on_path() {
+        let temp = TempDir::new().unwrap();
+        let bundle_dir = temp.path().join("Boss.app/Contents/Resources/bin");
+        let user_bin = temp.path().join("home/bin");
+        let unrelated_dir = temp.path().join("unrelated");
+        fs::create_dir_all(&bundle_dir).unwrap();
+        fs::create_dir_all(&user_bin).unwrap();
+        fs::create_dir_all(&unrelated_dir).unwrap();
+
+        let bundled_exe = bundle_dir.join("repobin");
+        fs::write(&bundled_exe, b"").unwrap();
+        // Unrelated directory with a stray repobin.yaml but no repobin binary must be ignored.
+        fs::write(
+            unrelated_dir.join(DEFAULTS_FILE_NAME),
+            "version: 1\ntools:\n  checkleft:\n    repo: https://wrong.invalid/repo.git\n",
+        )
+        .unwrap();
+        // Installed user bin directory has both repobin and repobin.yaml.
+        fs::write(user_bin.join("repobin"), b"").unwrap();
+        fs::write(
+            user_bin.join(DEFAULTS_FILE_NAME),
+            "version: 1\ntools:\n  checkleft:\n    repo: git@github.com:spinyfin/mono.git\n",
+        )
+        .unwrap();
+
+        let path_var = std::env::join_paths([&bundle_dir, &unrelated_dir, &user_bin]).unwrap();
+        let loaded = super::load_defaults_for_exe_or_env(&bundled_exe, Some(&path_var), None)
+            .unwrap()
+            .expect("must discover repobin.yaml from installed bin dir on PATH");
+        assert_eq!(loaded.path, user_bin.join(DEFAULTS_FILE_NAME));
+        assert_eq!(
+            loaded.config.tools["checkleft"].repo,
+            "git@github.com:spinyfin/mono.git"
+        );
+
+        // Also discovers ~/bin/repobin.yaml when GUI launchd PATH omits ~/bin.
+        let launchd_path = std::env::join_paths([&bundle_dir]).unwrap();
+        let via_home =
+            super::load_defaults_for_exe_or_env(&bundled_exe, Some(&launchd_path), Some(&temp.path().join("home")))
+                .unwrap()
+                .expect("must discover ~/bin/repobin.yaml via home_dir when PATH is minimal");
+        assert_eq!(via_home.path, user_bin.join(DEFAULTS_FILE_NAME));
     }
 }

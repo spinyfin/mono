@@ -999,3 +999,33 @@ fn push_guard_trusts_worker_bin_launcher_over_toml_fallback() {
     );
     assert!(!decoy_marker.exists(), "PATH decoy ran despite a pinned launcher");
 }
+
+#[test]
+fn push_guard_never_falls_back_from_failing_bundled_repobin_to_stale_path_repobin_shim() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new().unwrap();
+    let bundle = TempDir::new().unwrap();
+    let stale_home_bin = TempDir::new().unwrap();
+    let bundled_argv = dir.path().join("bundled-argv.txt");
+    let stale_argv = dir.path().join("stale-argv.txt");
+
+    write_fake_repobin_failing(bundle.path(), &bundled_argv);
+    write_fake_repobin_recording_argv(stale_home_bin.path(), &stale_argv);
+    symlink("repobin", stale_home_bin.path().join("checkleft")).unwrap();
+
+    let decision = run_push_guard_resolving_with_env(
+        "jj git push -b boss/foo --allow-new",
+        dir.path(),
+        &[stale_home_bin.path()],
+        &[("BOSS_BIN_DIR", bundle.path())],
+    );
+    assert_eq!(
+        decision["decision"], "block",
+        "failing bundled repobin must block rather than running stale ~/bin/checkleft -> repobin: {decision}"
+    );
+    assert!(
+        !stale_argv.exists(),
+        "stale ~/bin/checkleft -> repobin must never be executed"
+    );
+}

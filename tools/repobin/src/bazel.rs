@@ -452,7 +452,7 @@ impl BazelAdapter for RealBazel {
 }
 
 /// Follow symlinks and reject incomplete downloads before caching or dispatching.
-fn validate_executable(path: PathBuf, target: &str) -> Result<PathBuf, RepobinError> {
+pub(crate) fn validate_executable(path: PathBuf, target: &str) -> Result<PathBuf, RepobinError> {
     use std::os::unix::fs::PermissionsExt;
 
     let validate = || -> io::Result<()> {
@@ -474,9 +474,11 @@ fn validate_executable(path: PathBuf, target: &str) -> Result<PathBuf, RepobinEr
 }
 
 /// Argv (after startup flags) for the repobin `bazel build`. Build flags go
-/// last so `REPOBIN_BAZEL_BUILD_FLAGS` can override the `--compilation_mode=opt`
-/// default (CI passes the step's mode so the dispatch build matches the main
-/// build).
+/// after `--compilation_mode=opt` so `REPOBIN_BAZEL_BUILD_FLAGS` can override
+/// the mode default (CI passes the step's mode so the dispatch build matches
+/// the main build), while `--remote_download_outputs=toplevel` goes last so no
+/// caller flag or `--config` can revert it to `minimal` and leave the built
+/// binary absent on local disk.
 fn build_args(target: &str, isolated_output_base: bool, extra_flags: &[String], build_flags: &[String]) -> Vec<String> {
     let mut args: Vec<String> = [
         "build",
@@ -493,14 +495,14 @@ fn build_args(target: &str, isolated_output_base: bool, extra_flags: &[String], 
         // when building inside repobin's dedicated output base.
         args.push("--experimental_convenience_symlinks=ignore".to_string());
     }
-    // Ensure the top-level binary is materialized on local disk so it can be
-    // copied into the shared binary cache even if a user rc sets
-    // --remote_download_minimal, while keeping intermediate artifacts remote.
-    args.push("--remote_download_outputs=toplevel".to_string());
     // Build repo tools optimized so local runs match release perf.
     args.push("--compilation_mode=opt".to_string());
     args.extend(extra_flags.iter().cloned());
     args.extend(build_flags.iter().cloned());
+    // Ensure the top-level binary is materialized on local disk even if a
+    // workspace `.bazelrc`, user rc, or `REPOBIN_BAZEL_*` flag sets
+    // `--remote_download_minimal` / `--remote_download_outputs=minimal`.
+    args.push("--remote_download_outputs=toplevel".to_string());
     args.push(target.to_string());
     args
 }
@@ -698,6 +700,25 @@ mod tests {
             "{query:?}"
         );
         assert!(query.contains(&"--config=ci-linux".to_string()));
+    }
+
+    #[test]
+    fn toplevel_download_flag_overrides_minimal_in_caller_flags() {
+        let extra = ["--remote_download_minimal".to_string()];
+        let build_flags = ["--remote_download_outputs=minimal".to_string()];
+        let argv = build_args("//tools/checkleft:checkleft_opt", true, &extra, &build_flags);
+        let minimal_pos = argv
+            .iter()
+            .rposition(|a| a == "--remote_download_minimal" || a == "--remote_download_outputs=minimal")
+            .unwrap();
+        let toplevel_pos = argv
+            .iter()
+            .rposition(|a| a == "--remote_download_outputs=toplevel")
+            .unwrap();
+        assert!(
+            minimal_pos < toplevel_pos,
+            "--remote_download_outputs=toplevel must come after caller minimal flags: {argv:?}"
+        );
     }
 
     #[test]

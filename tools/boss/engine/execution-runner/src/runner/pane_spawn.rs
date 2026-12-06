@@ -1418,23 +1418,30 @@ pub(crate) fn ensure_worker_bin_dir_for_engine(
             return None;
         }
     }
-    let repobin = if boss_engine_worker_bin::environment::workspace_declares_repo_tool(workspace_path, "checkleft") {
-        boss_engine_worker_bin::resolve_engine_binary(
-            "repobin",
-            "tools/repobin/repobin",
-            boss_engine_worker_bin::ResolvePaths {
-                engine_path,
-                workspace_dir: workspace_dir.as_deref(),
-                env_override: None,
-                boss_bin_dir: boss_bin_dir.as_deref(),
-                stable_bin_dir: None,
-            },
-            false,
-        )
-    } else {
-        None
-    };
+    let repobin = boss_engine_worker_bin::resolve_engine_binary(
+        "repobin",
+        "tools/repobin/repobin",
+        boss_engine_worker_bin::ResolvePaths {
+            engine_path,
+            workspace_dir: workspace_dir.as_deref(),
+            env_override: None,
+            boss_bin_dir: boss_bin_dir.as_deref(),
+            stable_bin_dir: None,
+        },
+        false,
+    );
+    let host_path = std::env::var_os("PATH");
+    let host_home = std::env::var_os("HOME").map(PathBuf::from);
     match boss_engine_worker_bin::environment::sync_checkleft_launcher(&dir, workspace_path, repobin.as_deref())
+        .and_then(|_| {
+            boss_engine_worker_bin::environment::sync_default_checkleft_launcher(
+                &dir,
+                workspace_path,
+                repobin.as_deref(),
+                host_path.as_deref(),
+                host_home.as_deref(),
+            )
+        })
         .and_then(|_| boss_engine_worker_bin::environment::write_shell_environment(&dir))
     {
         Ok(_) => {

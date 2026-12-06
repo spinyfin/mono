@@ -25,12 +25,24 @@ pub struct DispatchPlan {
     pub forwarded_args: Vec<OsString>,
 }
 
+#[cfg(test)]
 pub fn prepare_dispatch_from_repo_config<B: BazelAdapter>(
     bazel: &B,
     repo_config: RepoConfig,
     cwd: &Path,
     tool_name: &str,
     forwarded_args: &[OsString],
+) -> Result<DispatchPlan, RepobinError> {
+    prepare_dispatch_from_repo_config_with_options(bazel, repo_config, cwd, tool_name, forwarded_args, false)
+}
+
+pub fn prepare_dispatch_from_repo_config_with_options<B: BazelAdapter>(
+    bazel: &B,
+    repo_config: RepoConfig,
+    cwd: &Path,
+    tool_name: &str,
+    forwarded_args: &[OsString],
+    force_rebuild: bool,
 ) -> Result<DispatchPlan, RepobinError> {
     let tool = repo_config
         .config
@@ -42,7 +54,7 @@ pub fn prepare_dispatch_from_repo_config<B: BazelAdapter>(
         })?;
 
     let cache_root = effective_cache_root();
-    plan_from_target(
+    plan_from_target_with_options(
         bazel,
         cache_root.as_deref(),
         &repo_config.repo_root,
@@ -50,9 +62,11 @@ pub fn prepare_dispatch_from_repo_config<B: BazelAdapter>(
         &tool.target,
         cwd,
         forwarded_args,
+        force_rebuild,
     )
 }
 
+#[cfg(test)]
 pub(crate) fn plan_from_target<B: BazelAdapter>(
     bazel: &B,
     cache_root: Option<&Path>,
@@ -62,13 +76,55 @@ pub(crate) fn plan_from_target<B: BazelAdapter>(
     cwd: &Path,
     forwarded_args: &[OsString],
 ) -> Result<DispatchPlan, RepobinError> {
+    plan_from_target_with_options(
+        bazel,
+        cache_root,
+        repo_root,
+        tool_name,
+        target,
+        cwd,
+        forwarded_args,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_from_target_with_options<B: BazelAdapter>(
+    bazel: &B,
+    cache_root: Option<&Path>,
+    repo_root: &Path,
+    tool_name: &str,
+    target: &str,
+    cwd: &Path,
+    forwarded_args: &[OsString],
+    force_rebuild: bool,
+) -> Result<DispatchPlan, RepobinError> {
     let build_flags = bazel.build_flags();
     let startup_flags = bazel.startup_flags();
     let compute_key =
         || cache_root.and_then(|_| compute_env_key(CACHE_VERSION, repo_root, target, &build_flags, &startup_flags));
-    let hit = |key: Option<&str>, stage: &str| -> Option<DispatchPlan> {
+    let mut reported_missing = false;
+    let mut hit = |key: Option<&str>, stage: &str| -> Option<DispatchPlan> {
+        if force_rebuild {
+            return None;
+        }
         let (root, key) = (cache_root?, key?);
-        let executable_path = dispatch_cache::lookup_in(root, repo_root, target, key)?;
+        let executable_path = match dispatch_cache::lookup_outcome_in(root, repo_root, target, key) {
+            dispatch_cache::LookupOutcome::Hit(path) => path,
+            dispatch_cache::LookupOutcome::MissingCachedBinary { path } => {
+                if !reported_missing && !crate::app::args_request_json(forwarded_args) {
+                    reported_missing = true;
+                    let mut stderr = std::io::stderr().lock();
+                    let _ = writeln!(
+                        stderr,
+                        "repobin: cached executable for `{target}` at `{}` is missing or not executable; rebuilding with Bazel...",
+                        path.display()
+                    );
+                }
+                return None;
+            }
+            dispatch_cache::LookupOutcome::Miss => return None,
+        };
         trace(format_args!(
             "dispatch-cache {stage} target={target} repo_root={}",
             repo_root.display()
