@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use super::queued_wait::ReviewNaming;
+use super::queued_wait::{ReviewNaming, RootWalk};
 use super::*;
 use boss_engine_storage_values::dispatch_wait::{
     DISPATCH_WAIT_REASON_AWAITING_DISPATCH, DISPATCH_WAIT_REASON_FAILURE_BACKOFF, DISPATCH_WAIT_REASON_NOT_BEFORE,
@@ -262,6 +262,11 @@ impl WorkDb {
                 .map(|(product_id, id, epoch, _)| (product_id, id, epoch))
                 .collect::<Vec<_>>()
         };
+        // Board compute walks each waiting_dependency card to its root
+        // blocker. Doing that again here, even batched, blows the heartbeat
+        // VM-step pin once extra `blocks` edges exist. Skip the walk; a
+        // changed display only publishes an invalidation, and the board
+        // refetch applies the walk.
         let mut displays = HashMap::new();
         for (product_id, id, epoch) in items {
             if let Some(prev) = previous.get(&id)
@@ -272,7 +277,15 @@ impl WorkDb {
                 displays.insert(id, prev.clone());
                 continue;
             }
-            let computed = dispatch_helpers::compute_task_runtime(&tx, &id, &mut 0, now, ReviewNaming::Inline)?;
+            let computed = dispatch_helpers::compute_task_runtime_with_walk(
+                &tx,
+                &id,
+                &mut 0,
+                now,
+                ReviewNaming::Inline,
+                RootWalk::Skip,
+                None,
+            )?;
             if let Some(display) = computed.runtime.queued_display {
                 displays.insert(
                     id,

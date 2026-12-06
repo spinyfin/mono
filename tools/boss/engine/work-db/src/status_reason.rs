@@ -1353,7 +1353,11 @@ mod tests {
         assert_eq!(blocked.blockers.len(), 1);
         assert_eq!(
             blocked.blockers[0].state_label.as_deref(),
-            Some("blocked: awaiting gatekeeper decision")
+            Some("awaiting gatekeeper decision")
+        );
+        assert_eq!(
+            blocked.summary,
+            "Waiting on 'Needs a decision': awaiting gatekeeper decision (your move)"
         );
         assert!(!blocked.blockers[0].state_label.as_deref().unwrap().contains("unknown"));
     }

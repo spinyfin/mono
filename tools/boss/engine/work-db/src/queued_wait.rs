@@ -137,8 +137,10 @@ pub(crate) enum RootWalk {
     /// Overlay the walked caption, chain, and next actor.
     Apply,
     /// Classify the wait code only. The unexplained-wait heartbeat does not
-    /// need the caption, and walking each pending run would grow with the
-    /// board.
+    /// need the caption. Heartbeat `queued_displays` also skips: walking
+    /// each pending run, even batched, grows with extra `blocks` edges and
+    /// blows the VM-step pin. Board compute applies the walk; a heartbeat
+    /// invalidation refetches through that path.
     Skip,
 }
 

@@ -586,6 +586,30 @@ pub(crate) fn compute_task_runtime(
     now: i64,
     review: ReviewNaming,
 ) -> Result<ComputedRuntime> {
+    compute_task_runtime_with_walk(
+        conn,
+        work_item_id,
+        queries,
+        now,
+        review,
+        super::queued_wait::RootWalk::Apply,
+        None,
+    )
+}
+
+/// [`compute_task_runtime`] with an explicit root-blocker walk. Heartbeat
+/// `queued_displays` skips the walk (the VM-step pin forbids even a batched
+/// one); board compute applies it. `precomputed` overlays a caller-batched
+/// [`super::wait_root::WaitRoot`] when the caller already walked.
+pub(crate) fn compute_task_runtime_with_walk(
+    conn: &Connection,
+    work_item_id: &str,
+    queries: &mut u64,
+    now: i64,
+    review: ReviewNaming,
+    walk: super::queued_wait::RootWalk,
+    precomputed: Option<&super::wait_root::WaitRoot>,
+) -> Result<ComputedRuntime> {
     let latest = query_latest_execution_for_work_item(conn, work_item_id)?;
     *queries += 1;
     // `current_execution_id` (the operator-facing label for
@@ -624,13 +648,10 @@ pub(crate) fn compute_task_runtime(
             None => latest,
         }
     };
-    let wait = super::queued_wait::for_execution_naming(
-        conn,
-        execution.as_ref(),
-        now,
-        review,
-        super::queued_wait::RootWalk::Apply,
-    )?;
+    let mut wait = super::queued_wait::for_execution_naming(conn, execution.as_ref(), now, review, walk)?;
+    if let Some(root) = precomputed {
+        wait.apply_root(root);
+    }
     let mut display_expires_at = None;
     let queued_display =
         super::queued_display::for_execution(conn, execution.as_ref(), &wait, now, &mut display_expires_at)?;

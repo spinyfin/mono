@@ -346,6 +346,19 @@ impl WalkCache {
         succ
     }
 
+    fn is_present(&self, id: &str) -> bool {
+        self.nodes.get(id).is_some_and(|node| !node.deleted)
+    }
+
+    /// Successors that still have a live task or project row. A dangling
+    /// `blocks` edge still gates dispatch, but it is not a named root.
+    fn walkable_successors(&self, id: &str) -> Vec<String> {
+        self.successors(id)
+            .into_iter()
+            .filter(|succ| self.is_present(succ))
+            .collect()
+    }
+
     fn findings_unfinished(&self, id: &str) -> bool {
         self.nodes
             .get(id)
@@ -359,6 +372,7 @@ impl WalkCache {
                 ..WaitRoot::default()
             },
             WalkOutcome::Roots(root_ids) => {
+                let root_ids: Vec<String> = root_ids.into_iter().filter(|id| self.is_present(id)).collect();
                 if root_ids.is_empty() {
                     return WaitRoot::default();
                 }
@@ -387,9 +401,12 @@ impl WalkCache {
         if depth >= MAX_DEPTH {
             return WalkOutcome::Roots(vec![id.to_owned()]);
         }
+        if depth > 0 && !self.is_present(id) {
+            return WalkOutcome::Roots(Vec::new());
+        }
 
         self.visiting.push(id.to_owned());
-        let successors = self.successors(id);
+        let successors = self.walkable_successors(id);
         let outcome = if depth > 0 && self.is_root(id, &successors) {
             WalkOutcome::Roots(vec![id.to_owned()])
         } else if successors.is_empty() {
@@ -461,7 +478,7 @@ impl WalkCache {
         let mut guard = 0;
         while guard < MAX_DEPTH {
             guard += 1;
-            let succ = self.successors(&cur);
+            let succ = self.walkable_successors(&cur);
             if succ.is_empty() {
                 break;
             }

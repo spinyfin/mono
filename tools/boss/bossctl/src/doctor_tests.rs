@@ -1210,7 +1210,7 @@ fn diagnose_wait_line_reports_the_engines_reason() {
     assert_eq!(
         line(&gated.id),
         format!(
-            "waiting: waiting_dependency — waiting for \"prerequisite\" (queued, dependency) (execution {}, waiting_dependency); behind task {}",
+            "waiting: waiting_dependency — Waiting on 'prerequisite': queued (Boss) (execution {}, waiting_dependency); behind task {}",
             gated_execution.id, prerequisite.id
         )
     );
