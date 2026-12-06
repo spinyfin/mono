@@ -1240,6 +1240,11 @@ pub(crate) fn parse_probe_json(url: &str, body: &str, combined_state: Option<&st
     // were in scope. (The partition above only ever moves per-org review
     // signal checks, never Trunk's.)
     let trunk_queue_check_failure = trunk_queue_check_failure(&ci_leaves);
+    let (trunk_queue_check_branch, trunk_queue_details_url) = base_ref_name
+        .as_deref()
+        .and_then(|branch| trunk_queue_details_for_branch(&ci_leaves, branch))
+        .map(|(branch, url)| (Some(branch), Some(url)))
+        .unwrap_or((None, None));
     let state = classify_state(raw_state, merged_at, mergeable, ci);
     let review_signal = classify_review_signal(&review_signal_leaves);
     let review_decision = root.get("reviewDecision").and_then(|v| v.as_str()).unwrap_or("");
@@ -1321,6 +1326,8 @@ pub(crate) fn parse_probe_json(url: &str, body: &str, combined_state: Option<&st
         auto_merge_enabled,
         auto_merge_enabled_at,
         trunk_queue_check_failure,
+        trunk_queue_details_url,
+        trunk_queue_check_branch,
         merge_commit_oid,
         updated_at,
         outstanding_required_checks,

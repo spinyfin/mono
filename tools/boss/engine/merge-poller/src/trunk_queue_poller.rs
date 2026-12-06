@@ -1077,15 +1077,43 @@ async fn write_live_entry(
     // `get_task_merge_queue_detail`'s doc comment for why re-deriving it
     // from `position` here would fight the renumbering pass on every
     // cycle once the two disagree.
-    let previous_section_order = ctx
+    let previous_detail = ctx
         .work_db
         .get_task_merge_queue_detail(&member.intent.work_item_id)
         .ok()
         .flatten()
         .as_deref()
-        .and_then(|json| parse_stored_trunk_queue_detail(Some(json)))
-        .and_then(|detail| detail.section_order);
-    let detail = live_entry_detail_json(member, &state, position, queue_state, previous_section_order);
+        .and_then(|json| parse_stored_trunk_queue_detail(Some(json)));
+    let previous_section_order = previous_detail.as_ref().and_then(|detail| detail.section_order);
+    let previous_queue_url = previous_detail.as_ref().and_then(|detail| detail.queue_url.as_deref());
+    let previous_identity_matches = previous_detail.as_ref().is_some_and(|detail| {
+        detail
+            .repo
+            .as_deref()
+            .is_none_or(|repo| repo.eq_ignore_ascii_case(&member.intent.repo))
+            && detail
+                .target_branch
+                .as_deref()
+                .is_none_or(|branch| branch == member.intent.target_branch)
+    });
+    let cached_queue_url = ctx
+        .work_db
+        .get_trunk_queue_url(&member.intent.repo, &member.intent.target_branch)
+        .ok()
+        .flatten()
+        .filter(|url| crate::trunk_merge::is_specific_trunk_queue_url(url));
+    let previous_specific = previous_queue_url
+        .filter(|url| crate::trunk_merge::is_specific_trunk_queue_url(url))
+        .filter(|_| previous_identity_matches);
+    let resolved_queue_url = cached_queue_url.as_deref().or(previous_specific);
+    let detail = live_entry_detail_json(
+        member,
+        &state,
+        position,
+        queue_state,
+        previous_section_order,
+        resolved_queue_url,
+    );
     match ctx.work_db.set_task_merge_queue_state(
         &member.intent.work_item_id,
         Some(MERGE_QUEUE_STATE_QUEUED),
@@ -1136,6 +1164,7 @@ fn live_entry_detail_json(
     position: i64,
     queue_state: &TrunkQueueState,
     previous_section_order: Option<i64>,
+    queue_url: Option<&str>,
 ) -> Option<String> {
     serde_json::to_string(&serde_json::json!({
         "source": "trunk",
@@ -1144,6 +1173,7 @@ fn live_entry_detail_json(
         "enqueued_at": enqueued_at(member),
         "queue_state": String::from(queue_state.clone()),
         "section_order": previous_section_order.unwrap_or(position),
+        "queue_url": queue_url,
         // Additive, ignored by the macOS app's `MergeQueueDetail.parse`
         // (same forward-compat contract as `source`/`queue_state` above).
         // Carried so `renumber_trunk_merge_queue` can group members by the
@@ -1172,6 +1202,7 @@ struct StoredTrunkQueueDetail {
     enqueued_at: Option<String>,
     queue_state: Option<String>,
     section_order: Option<i64>,
+    queue_url: Option<String>,
     repo: Option<String>,
     target_branch: Option<String>,
 }
@@ -1191,6 +1222,7 @@ fn parse_stored_trunk_queue_detail(json: Option<&str>) -> Option<StoredTrunkQueu
         enqueued_at: parsed.get("enqueued_at").and_then(|v| v.as_str()).map(str::to_owned),
         queue_state: parsed.get("queue_state").and_then(|v| v.as_str()).map(str::to_owned),
         section_order: parsed.get("section_order").and_then(|v| v.as_i64()),
+        queue_url: parsed.get("queue_url").and_then(|v| v.as_str()).map(str::to_owned),
         repo: parsed.get("repo").and_then(|v| v.as_str()).map(str::to_owned),
         target_branch: parsed.get("target_branch").and_then(|v| v.as_str()).map(str::to_owned),
     })
@@ -1263,6 +1295,7 @@ async fn renumber_trunk_merge_queue(ctx: &TrunkSweepContext<'_>, product_id: &st
                 "enqueued_at": detail.enqueued_at,
                 "queue_state": detail.queue_state,
                 "section_order": section_order,
+                "queue_url": detail.queue_url,
                 "repo": detail.repo,
                 "target_branch": detail.target_branch,
             }))
@@ -1345,7 +1378,7 @@ async fn resolve_missing_entry(
 /// sentinel (so the live-tracking arm in [`TrunkQueueProbe::probe_queue`]
 /// picks the entry back up once the next `getQueue` reports it), and
 /// optimistically moves the card back into the Merging lane ahead of that
-/// probe, via the same [`crate::trunk_merge::optimistic_pending_detail_json`]
+/// probe, via the same [`crate::trunk_merge::optimistic_pending_detail_json_for_task`]
 /// shape `app::review::handle_merge_when_ready`'s initial-submit optimistic
 /// write uses. On failure, the sentinel is left in place so the next
 /// due cycle retries; Trunk's documented lack of rate limits is what makes
@@ -1375,7 +1408,12 @@ async fn resubmit_intent(
                     "trunk queue poller: resubmit succeeded but failed to record submit_count",
                 );
             }
-            let detail = crate::trunk_merge::optimistic_pending_detail_json();
+            let detail = crate::trunk_merge::optimistic_pending_detail_json_for_task(
+                ctx.work_db,
+                &member.intent.work_item_id,
+                Some(&member.intent.repo),
+                Some(&member.intent.target_branch),
+            );
             match ctx.work_db.set_task_merge_queue_state(
                 &member.intent.work_item_id,
                 Some(MERGE_QUEUE_STATE_QUEUED),

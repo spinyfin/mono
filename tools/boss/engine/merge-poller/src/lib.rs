@@ -125,8 +125,8 @@ pub mod trunk_queue_poller;
 
 pub use boss_observation_contracts::MergeQueueDequeueEvent;
 pub use classify::*;
-pub use merge_queue::QUEUED_NO_POSITION_SECTION_ORDER;
 pub(crate) use merge_queue::*;
+pub use merge_queue::{QUEUED_NO_POSITION_SECTION_ORDER, github_merge_queue_url};
 pub use pass::*;
 pub use pass_trace::*;
 pub use poll_metrics::*;

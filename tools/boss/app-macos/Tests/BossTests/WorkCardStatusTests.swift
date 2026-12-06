@@ -624,12 +624,113 @@ final class WorkCardStatusTests: XCTestCase {
         }
     }
 
+    func testMergeQueueLinkShownWhenQueuedOrPendingForGitHubAndTrunk() {
+        var githubQueued = task()
+        githubQueued.mergeQueueState = "queued"
+        githubQueued.mergeQueueDetail = #"{"source":"github","position":3,"state":"QUEUED","queue_url":"https://github.com/spinyfin/mono/queue/main"}"#
+        let ghStatus = status(githubQueued, .merge)
+        XCTAssertEqual(ghStatus.secondaryLinkTitle, "Open merge queue")
+        XCTAssertEqual(ghStatus.secondaryLink?.absoluteString, "https://github.com/spinyfin/mono/queue/main")
+
+        var githubPending = task()
+        githubPending.mergeQueueState = "auto_merge_enabled"
+        githubPending.mergeQueueDetail = #"{"source":"github","queue_url":"https://github.com/spinyfin/mono/queue/release/v2"}"#
+        let pendingStatus = status(githubPending, .merge)
+        XCTAssertEqual(pendingStatus.secondaryLinkTitle, "Open merge queue")
+        XCTAssertEqual(pendingStatus.secondaryLink?.absoluteString, "https://github.com/spinyfin/mono/queue/release/v2")
+
+        var trunkQueued = task()
+        trunkQueued.mergeQueueState = "queued"
+        trunkQueued.mergeQueueDetail = #"{"source":"trunk","position":1,"state":"testing","queue_url":"https://app.trunk.io/flunge/merge-queue/c1478ade-ef63-4ba9-86de-b45801e5fb5e"}"#
+        let trunkStatus = status(trunkQueued, .merge)
+        XCTAssertEqual(trunkStatus.secondaryLinkTitle, "Open merge queue")
+        XCTAssertEqual(
+            trunkStatus.secondaryLink?.absoluteString,
+            "https://app.trunk.io/flunge/merge-queue/c1478ade-ef63-4ba9-86de-b45801e5fb5e"
+        )
+
+        var trunkTerminal = task()
+        trunkTerminal.mergeQueueState = "queued"
+        trunkTerminal.mergeQueueDetail = #"{"source":"trunk","state":"failed","queue_url":"https://app.trunk.io/flunge/merge-queue/c1478ade-ef63-4ba9-86de-b45801e5fb5e"}"#
+        XCTAssertNil(status(trunkTerminal, .merge).secondaryLink)
+
+        var merged = task()
+        merged.mergeQueueDetail = #"{"source":"github","state":"merged","queue_url":"https://github.com/spinyfin/mono/queue/main"}"#
+        XCTAssertNil(status(merged, .merge).secondaryLink)
+    }
+
+    func testMergeQueueLinkShownForEnginePendingWaitingOptimisticAndTrunkWithoutCheckRun() {
+        // 1. Locally-waiting GitHub merge intent: mergeQueueState is nil, mergeIntent is active,
+        //    engine emits pending_github_detail JSON (`{"source":"github","queue_url":"..."}`).
+        var waitingForChecks = task()
+        waitingForChecks.mergeQueueState = nil
+        waitingForChecks.mergeIntent = WorkMergeIntent(status: "active", approvedHeadSha: "sha-waiting")
+        waitingForChecks.mergeQueueDetail = #"{"source":"github","queue_url":"https://github.com/spinyfin/mono/queue/main"}"#
+        let waitingStatus = status(waitingForChecks, .merge)
+        XCTAssertEqual(waitingStatus.secondaryLinkTitle, "Open merge queue")
+        XCTAssertEqual(waitingStatus.secondaryLink?.absoluteString, "https://github.com/spinyfin/mono/queue/main")
+
+        // 2. Optimistic GitHub merge request (`queued_no_position_detail_with_url`).
+        var optimisticGithub = task()
+        optimisticGithub.mergeQueueState = "queued"
+        optimisticGithub.mergeQueueDetail = #"{"source":"github","position":null,"state":null,"enqueued_at":null,"section_order":500000,"queue_url":"https://github.com/spinyfin/mono/queue/main"}"#
+        let optimisticStatus = status(optimisticGithub, .merge)
+        XCTAssertEqual(optimisticStatus.secondaryLinkTitle, "Open merge queue")
+        XCTAssertEqual(optimisticStatus.secondaryLink?.absoluteString, "https://github.com/spinyfin/mono/queue/main")
+
+        // 3. Trunk-queued PR before any Trunk check run has appeared: the
+        //    engine omits `queue_url` rather than linking to app.trunk.io.
+        var trunkNoCheckRun = task()
+        trunkNoCheckRun.mergeQueueState = "queued"
+        trunkNoCheckRun.mergeQueueDetail = #"{"source":"trunk","state":"pending"}"#
+        let trunkNoUrlStatus = status(trunkNoCheckRun, .merge)
+        XCTAssertNil(trunkNoUrlStatus.secondaryLink)
+        XCTAssertNil(trunkNoUrlStatus.secondaryLinkTitle)
+    }
+
+    func testFormatPopoverTimestampUsesLocalTimeAndRelative() {
+        let tz = TimeZone(identifier: "America/Chicago")!
+        let locale = Locale(identifier: "en_US")
+        let now = AutomationTime.parse("2026-12-06T04:52:41Z")!
+
+        let sameDay = WorkCardStatus.formatPopoverTimestamp(
+            "2026-12-06T04:40:41Z",
+            prefix: "Queued",
+            now: now,
+            timeZone: tz,
+            locale: locale
+        )
+        XCTAssertTrue(sameDay.hasPrefix("Queued 10:40"), "Expected local 10:40 PM, got: \(sameDay)")
+        XCTAssertTrue(sameDay.contains("12 min"), "Expected 12 min ago, got: \(sameDay)")
+        XCTAssertFalse(sameDay.contains("2026-12-06T04:40:41Z"))
+
+        let earlierDay = WorkCardStatus.formatPopoverTimestamp(
+            "2026-12-04T04:40:41Z",
+            prefix: "Queued",
+            now: now,
+            timeZone: tz,
+            locale: locale
+        )
+        XCTAssertTrue(earlierDay.contains("Dec 3, 2026"), "Expected date for earlier day, got: \(earlierDay)")
+        XCTAssertTrue(earlierDay.contains("10:40"), "Expected local time for earlier day, got: \(earlierDay)")
+
+        let invalid = WorkCardStatus.formatPopoverTimestamp(
+            "not-a-timestamp",
+            prefix: "Queued",
+            now: now,
+            timeZone: tz,
+            locale: locale
+        )
+        XCTAssertEqual(invalid, "Queued at not-a-timestamp")
+    }
+
     func testHistoryAndHumanReview() {
         var task = task()
         task.mergeQueueState = "queued"
         task.mergeQueueDetail = #"{"enqueued_at":"2026-12-03T10:00:00Z","state":"QUEUED"}"#
         let context = WorkCardSnapshotContext(column: .doing, showsConflictClearedBadge: true, showsCIAutoFixedBadge: true)
-        XCTAssertTrue(status(task, .merge, context: context).detail.contains("Queued at 2026-12-03T10:00:00Z"))
+        XCTAssertTrue(status(task, .merge, context: context).detail.contains("Queued "))
+        XCTAssertFalse(status(task, .merge, context: context).detail.contains("2026-12-03T10:00:00Z"))
         XCTAssertTrue(status(task, .merge, context: context).detail.contains("Conflict cleared"))
         XCTAssertTrue(status(task, .ci, context: context).detail.contains("automatically fixed"))
         task.reviewRequiredState = "changes_requested"
@@ -939,7 +1040,8 @@ final class WorkCardStatusTests: XCTestCase {
         mergedTask.reviewRequiredState = "approved"
         let merged = status(mergedTask, .merge, context: .init(column: .review, showsConflictClearedBadge: true))
         XCTAssertEqual(merged.summary, "Merge: merged")
-        XCTAssertEqual(merged.detail, "Queued at 2026-12-03T10:00:00Z\nConflict cleared automatically.\nApproved")
+        let expectedQueued = WorkCardStatus.formatPopoverTimestamp("2026-12-03T10:00:00Z", prefix: "Queued")
+        XCTAssertEqual(merged.detail, "\(expectedQueued)\nConflict cleared automatically.\nApproved")
         XCTAssertFalse(merged.detail.lowercased().contains("merged"))
         assertNoBodyLineRepeatsTitle(merged)
 

@@ -2652,3 +2652,104 @@ async fn the_reconciliation_backstop_follows_next_cursor_into_a_second_page() {
         "the second page is requested with the prior response's next_cursor"
     );
 }
+
+#[test]
+fn live_entry_detail_json_emits_queue_url_when_supplied() {
+    let (_tmp, db) = crate::test_support::open_db();
+    let (_, task_id) = seed_intent(&db, "live-url", 978);
+    let members = db.list_active_trunk_merge_intents().unwrap();
+    let member = members.iter().find(|m| m.intent.work_item_id == task_id).unwrap();
+    let queue_url = "https://app.trunk.io/flunge/merge-queue/c1478ade-ef63-4ba9-86de-b45801e5fb5e";
+
+    let raw = live_entry_detail_json(member, "testing", 1, &TrunkQueueState::Running, None, Some(queue_url))
+        .expect("live_entry_detail_json returns Some");
+    let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed["source"], serde_json::json!("trunk"));
+    assert_eq!(parsed["queue_url"], serde_json::json!(queue_url));
+    assert_eq!(parsed["position"], serde_json::json!(1));
+}
+
+#[tokio::test]
+async fn trunk_poller_populates_queue_url_without_check_run_and_renumber_preserves_it() {
+    let (_tmp, db) = crate::test_support::open_db();
+    let (product_id, task1) = seed_intent(&db, "trunk-q1", 981);
+    let task2 = {
+        let task = crate::test_support::create_test_chore_manual(&db, product_id.clone(), "trunk-q2");
+        db.insert_trunk_merge_intent(
+            crate::work::TrunkMergeIntentInsertInput::builder()
+                .work_item_id(task.id.clone())
+                .pr_url("https://github.com/brianduff/flunge/pull/982")
+                .pr_number(982)
+                .repo("brianduff/flunge")
+                .target_branch("main")
+                .build(),
+        )
+        .unwrap()
+        .unwrap();
+        task.id
+    };
+
+    // Pre-seed cached Trunk queue URL for (repo, main) as if an earlier PR observed the check run.
+    let cached_url = "https://app.trunk.io/flunge/merge-queue/c1478ade-ef63-4ba9-86de-b45801e5fb5e";
+    db.record_trunk_queue_url("brianduff/flunge", "main", cached_url)
+        .unwrap();
+
+    // Neither task has a merge_queue_detail yet; the Trunk poller runs without any check run on these PRs.
+    let api = StubTrunkApi::with_queue(vec![Ok(queue_of(
+        TrunkQueueState::Running,
+        vec![
+            entry_of(982, TrunkPrState::Testing),
+            entry_of(981, TrunkPrState::Pending),
+        ],
+    ))]);
+    let publisher = RecordingPublisher::default();
+    let mut probe = probe();
+    let ctx = TrunkSweepContext {
+        contract_fetcher: &crate::queue_ci_contract::tests::FakeFetcher(None),
+        work_db: &db,
+        publisher: &publisher,
+        api: &api,
+    };
+
+    probe.run_pass(&ctx, Instant::now()).await;
+
+    let d1: serde_json::Value =
+        serde_json::from_str(&db.get_task_merge_queue_detail(&task1).unwrap().unwrap()).unwrap();
+    let d2: serde_json::Value =
+        serde_json::from_str(&db.get_task_merge_queue_detail(&task2).unwrap().unwrap()).unwrap();
+    assert_eq!(d1["source"], serde_json::json!("trunk"));
+    assert_eq!(d1["queue_url"], serde_json::json!(cached_url));
+    assert_eq!(d1["section_order"], serde_json::json!(2));
+    assert_eq!(d2["source"], serde_json::json!("trunk"));
+    assert_eq!(d2["queue_url"], serde_json::json!(cached_url));
+    assert_eq!(d2["section_order"], serde_json::json!(1));
+
+    // Force a renumber rewrite (swap positions) and verify renumber_trunk_merge_queue preserves source + queue_url.
+    let mut renumber_outcome = TrunkSweepOutcome::default();
+    db.set_task_merge_queue_state(
+        &task1,
+        Some(MERGE_QUEUE_STATE_QUEUED),
+        Some(
+            &serde_json::json!({
+                "source": "trunk",
+                "state": "testing",
+                "position": 1,
+                "enqueued_at": "2026-12-05T10:00:00Z",
+                "queue_state": "running",
+                "section_order": 9,
+                "queue_url": cached_url,
+                "repo": "brianduff/flunge",
+                "target_branch": "main",
+            })
+            .to_string(),
+        ),
+    )
+    .unwrap();
+    renumber_trunk_merge_queue(&ctx, &product_id, &mut renumber_outcome).await;
+    assert!(renumber_outcome.state_writes >= 1);
+    let after_renumber: serde_json::Value =
+        serde_json::from_str(&db.get_task_merge_queue_detail(&task1).unwrap().unwrap()).unwrap();
+    assert_eq!(after_renumber["source"], serde_json::json!("trunk"));
+    assert_eq!(after_renumber["queue_url"], serde_json::json!(cached_url));
+    assert_eq!(after_renumber["section_order"], serde_json::json!(1));
+}

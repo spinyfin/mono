@@ -465,13 +465,18 @@ async fn settle(
                 trunk.last_trunk_state.as_deref() == Some(crate::work::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
                     && trunk.pr_url == candidate.pr_url
             });
-        if parked_trunk.is_some() {
+        if let Some(trunk) = parked_trunk.as_ref() {
             boss_engine_merge_poller::trunk_merge::mark_trunk_intent_awaiting_resubmit(
                 db,
                 &candidate.work_item_id,
                 &[boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT],
             );
-            let detail = boss_engine_merge_poller::trunk_merge::optimistic_pending_detail_json();
+            let detail = boss_engine_merge_poller::trunk_merge::optimistic_pending_detail_json_for_task(
+                db,
+                &candidate.work_item_id,
+                Some(&trunk.repo),
+                Some(&trunk.target_branch),
+            );
             if let Err(err) = db.set_task_merge_queue_state(&candidate.work_item_id, Some("queued"), Some(&detail)) {
                 tracing::warn!(
                     work_item_id = %candidate.work_item_id,
@@ -580,12 +585,17 @@ async fn settle(
                 return Ok(Some(Settled::ReviewProgress));
             }
             if !facts.can_remerge {
-                if parked_trunk.is_some() {
+                if let Some(trunk) = parked_trunk.as_ref() {
                     db.mark_active_trunk_intent_awaiting_resubmit(
                         &candidate.work_item_id,
                         &[crate::work::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT],
                     )?;
-                    let detail = boss_engine_merge_poller::trunk_merge::optimistic_pending_detail_json();
+                    let detail = boss_engine_merge_poller::trunk_merge::optimistic_pending_detail_json_for_task(
+                        db,
+                        &candidate.work_item_id,
+                        Some(&trunk.repo),
+                        Some(&trunk.target_branch),
+                    );
                     db.set_task_merge_queue_state(&candidate.work_item_id, Some("queued"), Some(&detail))?;
                     return Ok(Some(Settled::RecoveredParkedResubmit));
                 }

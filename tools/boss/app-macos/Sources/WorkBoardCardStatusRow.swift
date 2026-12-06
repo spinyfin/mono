@@ -134,8 +134,15 @@ struct WorkCardStatusPopoverContent: View {
             ForEach(status.builds, id: \.url) { build in
                 Link(build.name, destination: build.url)
             }
-            if let url = status.link {
-                Link(status.linkTitle, destination: url)
+            if status.link != nil || status.secondaryLink != nil {
+                HStack(spacing: 12) {
+                    if let url = status.link {
+                        Link(status.linkTitle, destination: url)
+                    }
+                    if let secondaryURL = status.secondaryLink, let secondaryTitle = status.secondaryLinkTitle {
+                        Link(secondaryTitle, destination: secondaryURL)
+                    }
+                }
             }
             if status.id == .worker, status.attachedWorkers.isEmpty, status.tone != .neutral,
                let onFocusAgent, let runId = status.workerRunID {

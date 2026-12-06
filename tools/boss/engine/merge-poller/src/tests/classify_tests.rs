@@ -644,6 +644,106 @@ fn trunk_queue_check_failure_takes_the_latest_leaf_for_the_name() {
 }
 
 #[test]
+fn trunk_queue_details_url_extracts_target_url_from_trunk_leaf_ignoring_non_trunk_leaves() {
+    let leaves = [
+        serde_json::json!({
+            "name": "buildkite/flunge-ci",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "detailsUrl": "https://buildkite.com/flunge/flunge-ci/builds/1",
+        }),
+        serde_json::json!({
+            "__typename": "StatusContext",
+            "context": "Trunk Merge Queue (main)",
+            "state": "PENDING",
+            "targetUrl": "https://app.trunk.io/flunge/merge-queue/c1478ade-ef63-4ba9-86de-b45801e5fb5e/1156",
+        }),
+        serde_json::json!({
+            "name": "other/check",
+            "status": "IN_PROGRESS",
+            "detailsUrl": "https://example.com/other",
+        }),
+    ];
+    assert_eq!(
+        super::trunk_queue_details_for_branch(&leaves, "main"),
+        Some((
+            "main".to_owned(),
+            "https://app.trunk.io/flunge/merge-queue/c1478ade-ef63-4ba9-86de-b45801e5fb5e/1156".to_owned()
+        )),
+    );
+
+    let without_trunk = [serde_json::json!({
+        "name": "buildkite/flunge-ci",
+        "detailsUrl": "https://buildkite.com/flunge/flunge-ci/builds/1",
+    })];
+    assert_eq!(super::trunk_queue_details_for_branch(&without_trunk, "main"), None);
+}
+
+#[test]
+fn trunk_queue_details_for_branch_ignores_a_stale_other_branch_leaf() {
+    let leaves = [serde_json::json!({
+        "name": "Trunk Merge Queue (main)",
+        "status": "COMPLETED",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://app.trunk.io/flunge/merge-queue/main-uuid/1",
+    })];
+    assert_eq!(
+        super::trunk_queue_details_for_branch(&leaves, "release/v2"),
+        None,
+        "a Trunk Merge Queue (main) leaf must not supply a URL for release/v2"
+    );
+    assert_eq!(
+        super::trunk_queue_details_for_branch(&leaves, "main"),
+        Some((
+            "main".to_owned(),
+            "https://app.trunk.io/flunge/merge-queue/main-uuid/1".to_owned()
+        ))
+    );
+}
+
+#[test]
+fn trunk_queue_details_for_branch_picks_the_matching_leaf_when_several_exist() {
+    let leaves = [
+        serde_json::json!({
+            "name": "Trunk Merge Queue (main)",
+            "detailsUrl": "https://app.trunk.io/flunge/merge-queue/main-uuid/1",
+        }),
+        serde_json::json!({
+            "name": "Trunk Merge Queue (release/v2)",
+            "detailsUrl": "https://app.trunk.io/flunge/merge-queue/release-uuid/2",
+        }),
+        serde_json::json!({
+            "context": "Trunk Merge Queue (main)",
+            "targetUrl": "https://app.trunk.io/flunge/merge-queue/main-uuid/3",
+        }),
+    ];
+    assert_eq!(
+        super::trunk_queue_details_for_branch(&leaves, "release/v2"),
+        Some((
+            "release/v2".to_owned(),
+            "https://app.trunk.io/flunge/merge-queue/release-uuid/2".to_owned()
+        ))
+    );
+    assert_eq!(
+        super::trunk_queue_details_for_branch(&leaves, "main"),
+        Some((
+            "main".to_owned(),
+            "https://app.trunk.io/flunge/merge-queue/main-uuid/3".to_owned()
+        )),
+        "last-leaf-wins among leaves for the requested branch"
+    );
+    assert_eq!(
+        super::trunk_queue_check_branch("Trunk Merge Queue (main)"),
+        Some("main")
+    );
+    assert_eq!(
+        super::trunk_queue_check_branch("Trunk Merge Queue (release/v2)"),
+        Some("release/v2")
+    );
+    assert_eq!(super::trunk_queue_check_branch("Trunk Merge Queue"), None);
+}
+
+#[test]
 fn leaf_matches_check_name_empty_names_is_false() {
     // Empty `names` short-circuits to false without inspecting the leaf —
     // even a leaf that would otherwise match.

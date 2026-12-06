@@ -577,6 +577,34 @@ pub use boss_engine_storage_values::merge_queue_section::QUEUED_NO_POSITION_SECT
 /// Merging section.
 pub(crate) const MERGE_WHEN_READY_UNKNOWN_ENABLED_AT_SECTION_ORDER: i64 = i64::MAX;
 
+/// Build the GitHub merge-queue web URL for a PR (`https://github.com/<owner>/<repo>/queue/<base-branch>`).
+/// Returns `None` when `pr_url` is not a canonical GitHub PR URL or `base_branch` is missing/empty.
+pub fn github_merge_queue_url(pr_url: &str, base_branch: Option<&str>) -> Option<String> {
+    let base = base_branch.map(str::trim).filter(|s| !s.is_empty())?;
+    let (owner, repo, _) = boss_github::pr_url::parse_pr_url_parts(pr_url)?;
+    Some(format!("https://github.com/{owner}/{repo}/queue/{base}"))
+}
+
+/// Derive the Trunk merge-queue page URL from a `"Trunk Merge Queue (<branch>)"`
+/// check run's `detailsUrl` (`https://app.trunk.io/<org>/merge-queue/<queue-uuid>/<pr-number>`),
+/// stripping the trailing PR number segment when present.
+pub(crate) fn trunk_merge_queue_url_from_details_url(details_url: &str) -> Option<String> {
+    let trimmed = details_url.trim().trim_end_matches('/');
+    if !trimmed.starts_with("https://app.trunk.io/") && !trimmed.starts_with("http://app.trunk.io/") {
+        return None;
+    }
+    if !trimmed.contains("/merge-queue/") {
+        return None;
+    }
+    if let Some((prefix, last)) = trimmed.rsplit_once('/')
+        && !last.is_empty()
+        && last.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some(prefix.to_owned());
+    }
+    Some(trimmed.to_owned())
+}
+
 /// Build the `merge_queue_detail` JSON blob (`{"position", "state",
 /// "enqueued_at", "section_order"}`) from a probe's merge-queue and
 /// auto-merge sub-state. Returns `None` when the probe is in neither state
@@ -603,11 +631,14 @@ pub(crate) fn merge_queue_detail_json(probe: &PrLifecycleProbe) -> Option<String
     } else {
         return None;
     };
+    let queue_url = github_merge_queue_url(&probe.url, probe.base_ref_name.as_deref());
     serde_json::to_string(&serde_json::json!({
+        "source": "github",
         "position": probe.merge_queue_position,
         "state": probe.merge_queue_entry_state,
         "enqueued_at": probe.merge_queue_enqueued_at,
         "section_order": section_order,
+        "queue_url": queue_url,
     }))
     .ok()
 }
@@ -644,14 +675,21 @@ pub(crate) fn is_trunk_queue_product(work_db: &WorkDb, product_id: &str) -> bool
 /// by [`renumber_merge_queue`] to re-sort and rebuild the blob for every
 /// currently queued member of a product.
 pub(crate) struct StoredMergeQueueDetail {
+    source: Option<String>,
     state: Option<String>,
     enqueued_at: Option<String>,
     position: Option<i64>,
+    queue_url: Option<String>,
 }
 
 pub(crate) fn parse_stored_merge_queue_detail(json: Option<&str>) -> StoredMergeQueueDetail {
     let parsed: Option<serde_json::Value> = json.and_then(|s| serde_json::from_str(s).ok());
     StoredMergeQueueDetail {
+        source: parsed
+            .as_ref()
+            .and_then(|v| v.get("source"))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
         state: parsed
             .as_ref()
             .and_then(|v| v.get("state"))
@@ -663,6 +701,11 @@ pub(crate) fn parse_stored_merge_queue_detail(json: Option<&str>) -> StoredMerge
             .and_then(|v| v.as_str())
             .map(str::to_owned),
         position: parsed.as_ref().and_then(|v| v.get("position")).and_then(|v| v.as_i64()),
+        queue_url: parsed
+            .as_ref()
+            .and_then(|v| v.get("queue_url"))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
     }
 }
 
@@ -741,10 +784,12 @@ pub(crate) async fn renumber_merge_queue(work_db: &WorkDb, publisher: &dyn Execu
         |detail, position| detail.position == Some(position),
         |detail, position| {
             serde_json::to_string(&serde_json::json!({
+                "source": detail.source.as_deref().unwrap_or("github"),
                 "position": position,
                 "state": detail.state,
                 "enqueued_at": detail.enqueued_at,
                 "section_order": position,
+                "queue_url": detail.queue_url,
             }))
             .ok()
         },
@@ -754,4 +799,188 @@ pub(crate) async fn renumber_merge_queue(work_db: &WorkDb, publisher: &dyn Execu
 
 pub(crate) fn has_dequeue_events(events: &HashMap<String, Vec<MergeQueueDequeueEvent>>, url: &str) -> bool {
     events.get(url).is_some_and(|events| !events.is_empty())
+}
+
+pub(crate) async fn attach_github_queue_url(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    product_id: &str,
+    work_item_id: &str,
+    queue_url: &str,
+) {
+    let Ok(Some(raw)) = work_db.get_task_merge_queue_detail(work_item_id) else {
+        return;
+    };
+    let Ok(mut obj) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw) else {
+        return;
+    };
+    // Only backfill GitHub (or legacy untagged) blobs — never overwrite
+    // conflict_resolution, ci_merge_rebase, or trunk blobs.
+    match obj.get("source").and_then(|v| v.as_str()) {
+        None | Some("github") => {}
+        Some(_) => return,
+    }
+    if obj.get("queue_url").and_then(|v| v.as_str()) == Some(queue_url)
+        && obj.get("source").and_then(|v| v.as_str()) == Some("github")
+    {
+        return;
+    }
+    obj.insert("source".to_owned(), serde_json::Value::String("github".to_owned()));
+    obj.insert("queue_url".to_owned(), serde_json::Value::String(queue_url.to_owned()));
+    let Ok(updated) = serde_json::to_string(&obj) else {
+        return;
+    };
+    if matches!(
+        work_db.update_task_pending_merge_queue_detail(work_item_id, &updated),
+        Ok(true)
+    ) {
+        publisher
+            .publish_work_item_runtime_changed(product_id, work_item_id, "github_queue_url_updated")
+            .await;
+    }
+}
+
+fn insert_trunk_queue_identity(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    repo: Option<&str>,
+    target_branch: Option<&str>,
+) {
+    if let Some(repo) = repo.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("repo".to_owned(), serde_json::Value::String(repo.to_owned()));
+    }
+    if let Some(branch) = target_branch.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("target_branch".to_owned(), serde_json::Value::String(branch.to_owned()));
+    }
+}
+
+pub(crate) async fn attach_trunk_queue_url(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    product_id: &str,
+    work_item_id: &str,
+    pr_url: &str,
+    queue_url: &str,
+    queue_identity: (Option<&str>, Option<&str>),
+) {
+    let (repo, target_branch) = queue_identity;
+    if !crate::trunk_merge::is_specific_trunk_queue_url(queue_url) {
+        return;
+    }
+    match work_db.get_task_merge_queue_detail(work_item_id) {
+        Ok(Some(raw)) => {
+            let Ok(mut obj) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw) else {
+                return;
+            };
+            if obj.get("source").and_then(|v| v.as_str()) != Some("trunk") {
+                return;
+            }
+            let existing = obj.get("queue_url").and_then(|v| v.as_str());
+            if existing == Some(queue_url) {
+                return;
+            }
+            obj.insert("queue_url".to_owned(), serde_json::Value::String(queue_url.to_owned()));
+            insert_trunk_queue_identity(&mut obj, repo, target_branch);
+            let Ok(updated) = serde_json::to_string(&obj) else {
+                return;
+            };
+            if matches!(
+                work_db.update_task_pending_merge_queue_detail(work_item_id, &updated),
+                Ok(true)
+            ) {
+                publisher
+                    .publish_work_item_runtime_changed(product_id, work_item_id, "trunk_queue_url_updated")
+                    .await;
+            }
+        }
+        Ok(None) => {
+            // When no `merge_queue_detail` blob exists yet, only attach one if
+            // the PR actually has an active merge request (local or Trunk).
+            let has_active_request = matches!(work_db.get_active_trunk_merge_intent(work_item_id), Ok(Some(_)))
+                || matches!(work_db.active_merge_intent(work_item_id, pr_url), Ok(Some(_)));
+            if !has_active_request {
+                return;
+            }
+            let mut obj = serde_json::Map::new();
+            obj.insert("source".to_owned(), serde_json::Value::String("trunk".to_owned()));
+            obj.insert("queue_url".to_owned(), serde_json::Value::String(queue_url.to_owned()));
+            insert_trunk_queue_identity(&mut obj, repo, target_branch);
+            let Ok(updated) = serde_json::to_string(&obj) else {
+                return;
+            };
+            if matches!(
+                work_db.update_task_pending_merge_queue_detail(work_item_id, &updated),
+                Ok(true)
+            ) {
+                publisher
+                    .publish_work_item_runtime_changed(product_id, work_item_id, "trunk_queue_url_updated")
+                    .await;
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+/// Remove a stored Trunk `queue_url` that is not verified for the current
+/// `(repo, target_branch)` identity — a retarget with a cache miss must not
+/// keep opening the previous branch's queue.
+pub(crate) async fn drop_unverified_trunk_queue_url(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    product_id: &str,
+    work_item_id: &str,
+    repo: Option<&str>,
+    target_branch: Option<&str>,
+) {
+    let Ok(Some(raw)) = work_db.get_task_merge_queue_detail(work_item_id) else {
+        return;
+    };
+    let Ok(mut obj) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw) else {
+        return;
+    };
+    if obj.get("source").and_then(|v| v.as_str()) != Some("trunk") {
+        return;
+    }
+    let Some(existing) = obj
+        .get("queue_url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    if !crate::trunk_merge::is_specific_trunk_queue_url(existing) {
+        return;
+    }
+    let blob_repo = obj.get("repo").and_then(|v| v.as_str());
+    let blob_branch = obj.get("target_branch").and_then(|v| v.as_str());
+    let identity_matches = match (
+        repo.map(str::trim).filter(|s| !s.is_empty()),
+        target_branch.map(str::trim).filter(|s| !s.is_empty()),
+        blob_repo,
+        blob_branch,
+    ) {
+        (Some(want_repo), Some(want_branch), Some(have_repo), Some(have_branch)) => {
+            want_repo.eq_ignore_ascii_case(have_repo) && want_branch == have_branch
+        }
+        _ => false,
+    };
+    if identity_matches {
+        return;
+    }
+    obj.remove("queue_url");
+    insert_trunk_queue_identity(&mut obj, repo, target_branch);
+    let Ok(updated) = serde_json::to_string(&obj) else {
+        return;
+    };
+    match work_db.update_task_pending_merge_queue_detail(work_item_id, &updated) {
+        Ok(true) => {
+            publisher
+                .publish_work_item_runtime_changed(product_id, work_item_id, "trunk_queue_url_cleared")
+                .await;
+        }
+        Ok(false) => {}
+        Err(err) => {
+            tracing::warn!(work_item_id, ?err, "merge poller: failed to drop stale trunk queue_url");
+        }
+    }
 }

@@ -164,16 +164,104 @@ pub fn mark_trunk_intent_superseded_by_conflict(work_db: &WorkDb, work_item_id: 
     }
 }
 
+/// Whether `url` is a specific Trunk merge-queue page URL
+/// (`https://app.trunk.io/<org>/merge-queue/<uuid>`).
+///
+/// Trunk's `getQueue` API does not return the org slug or queue UUID, so a
+/// cold engine cannot construct this URL from repo/branch identity alone.
+/// Callers must omit `queue_url` until a `"Trunk Merge Queue (<branch>)"`
+/// check run (on any PR in that repo/branch) has been observed and cached.
+pub fn is_specific_trunk_queue_url(url: &str) -> bool {
+    url.contains("/merge-queue/")
+}
+
+/// Resolve the best-known Trunk merge-queue URL for a task:
+/// 1. A specific queue URL cached in `work_db` for `(repo, target_branch)`
+///    (populated whenever any PR in that GitHub repo/branch observes a Trunk
+///    check run). A miss does not borrow another repo or branch's URL.
+/// 2. If `repo` or `target_branch` is unknown, a specific URL already stored
+///    on `work_item_id`'s own `merge_queue_detail`, provided any embedded
+///    `repo`/`target_branch` identity matches the request.
+///
+/// Returns `None` when no repo/branch-addressable queue page is known.
+/// Never substitutes `https://app.trunk.io`.
+pub fn resolve_trunk_queue_url(
+    work_db: &WorkDb,
+    work_item_id: &str,
+    repo: Option<&str>,
+    target_branch: Option<&str>,
+) -> Option<String> {
+    let repo = repo.map(str::trim).filter(|s| !s.is_empty());
+    let branch = target_branch.map(str::trim).filter(|s| !s.is_empty());
+    if let (Some(repo), Some(branch)) = (repo, branch)
+        && let Ok(Some(url)) = work_db.get_trunk_queue_url(repo, branch)
+        && is_specific_trunk_queue_url(&url)
+    {
+        return Some(url);
+    }
+    if repo.is_some() && branch.is_some() {
+        // Known queue identity with a cache miss: do not reuse a stale
+        // per-task URL that may belong to a previous target branch or repo.
+        return None;
+    }
+    if let Ok(Some(raw)) = work_db.get_task_merge_queue_detail(work_item_id)
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw)
+        && parsed.get("source").and_then(|v| v.as_str()) == Some("trunk")
+        && let Some(url) = parsed.get("queue_url").and_then(|v| v.as_str())
+        && is_specific_trunk_queue_url(url)
+    {
+        let blob_repo = parsed.get("repo").and_then(|v| v.as_str());
+        let blob_branch = parsed.get("target_branch").and_then(|v| v.as_str());
+        if let (Some(want), Some(have)) = (repo, blob_repo)
+            && !want.eq_ignore_ascii_case(have)
+        {
+            return None;
+        }
+        if let (Some(want), Some(have)) = (branch, blob_branch)
+            && want != have
+        {
+            return None;
+        }
+        return Some(url.to_owned());
+    }
+    None
+}
+
 /// The `merge_queue_detail` JSON written for an optimistic "just submitted,
 /// haven't heard back from `getQueue` yet" card placement — used both by
 /// `app::review::handle_merge_when_ready`'s initial submit and by
 /// `trunk_queue_poller::resubmit_intent`'s auto-resubmit, so the
-/// `{source, state}` shape can only drift in one place if it ever gains a
-/// field. Deliberately minimal: `TrunkQueueProbe::write_live_entry`
-/// overwrites this with the full shape (`position`, `enqueued_at`, …) on
-/// the next successful `getQueue` sweep.
-pub fn optimistic_pending_detail_json() -> String {
-    serde_json::json!({"source": "trunk", "state": "pending"}).to_string()
+/// `{source, state, queue_url}` shape can only drift in one place.
+///
+/// `queue_url` is omitted when no specific Trunk queue page is known.
+pub fn optimistic_pending_detail_json_with_url(queue_url: Option<&str>) -> String {
+    let url = queue_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && is_specific_trunk_queue_url(s));
+    match url {
+        Some(url) => serde_json::json!({
+            "source": "trunk",
+            "state": "pending",
+            "queue_url": url,
+        }),
+        None => serde_json::json!({
+            "source": "trunk",
+            "state": "pending",
+        }),
+    }
+    .to_string()
+}
+
+/// Like [`optimistic_pending_detail_json_with_url`], resolving the best-known
+/// Trunk queue URL for `(work_item_id, repo, target_branch)` from `work_db`.
+pub fn optimistic_pending_detail_json_for_task(
+    work_db: &WorkDb,
+    work_item_id: &str,
+    repo: Option<&str>,
+    target_branch: Option<&str>,
+) -> String {
+    let url = resolve_trunk_queue_url(work_db, work_item_id, repo, target_branch);
+    optimistic_pending_detail_json_with_url(url.as_deref())
 }
 
 /// Repo/PR coordinates Trunk's queue API addresses, parsed from a task's

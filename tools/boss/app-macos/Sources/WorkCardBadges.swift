@@ -340,6 +340,15 @@ struct MergeQueueDetail: Equatable {
     var disarmError: String? = nil
     /// Engine-authored progress text; presentation does not infer merge state.
     var statusLabel: String? = nil
+    /// Web URL of the merge queue holding (or about to hold) this PR,
+    /// populated by the engine (`https://github.com/<owner>/<repo>/queue/<base>`
+    /// for GitHub, `https://app.trunk.io/<org>/merge-queue/<uuid>` for Trunk).
+    var queueURL: String? = nil
+
+    var parsedQueueURL: URL? {
+        guard let queueURL, !queueURL.isEmpty else { return nil }
+        return URL(string: queueURL)
+    }
 
     /// Parse the engine's JSON blob. Returns `nil` for `nil`/empty/
     /// unparseable input so the caller can fall back to a sane default
@@ -355,7 +364,8 @@ struct MergeQueueDetail: Equatable {
             source: obj["source"] as? String,
             queueState: obj["queue_state"] as? String,
             disarmError: obj["disarm_error"] as? String,
-            statusLabel: obj["status_label"] as? String
+            statusLabel: obj["status_label"] as? String,
+            queueURL: obj["queue_url"] as? String
         )
     }
 

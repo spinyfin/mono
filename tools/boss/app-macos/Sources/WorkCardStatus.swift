@@ -149,6 +149,8 @@ struct WorkCardStatus: Equatable, Identifiable {
     /// Concrete blocking PR links (e.g. a dependency PR a revision waits on).
     var blockerLinks: [BuildLink] = []
     var linkTitle: String = "Open pull request"
+    var secondaryLink: URL? = nil
+    var secondaryLinkTitle: String? = nil
     var workerPersona: String? = nil
 
     private struct ResolvedReview {
@@ -572,7 +574,7 @@ struct WorkCardStatus: Equatable, Identifiable {
             intentDetail,
         ].compactMap { $0 }.filter { !$0.isEmpty })
         if let enqueuedAt = queue?.enqueuedAt {
-            detailLines.append("Queued at \(enqueuedAt)")
+            detailLines.append(Self.formatPopoverTimestamp(enqueuedAt, prefix: "Queued"))
         }
         if WorkBlockedBadge.conflictClearedVisible(forTask: task, cleared: context.showsConflictClearedBadge,
                                                    isResolvingConflicts: resolving) {
@@ -596,6 +598,15 @@ struct WorkCardStatus: Equatable, Identifiable {
         }
         result.detail = detailLines.uniquedLines().joined(separator: "\n")
         result.link = pr
+        let isQueuedOrPending = (task.mergeQueueState == "queued"
+            || task.mergeQueueState == "auto_merge_enabled"
+            || task.mergeIntent?.isActive == true)
+            && queue?.isTrunkTerminal != true
+            && queue?.state != "merged"
+        if isQueuedOrPending, let queueURL = queue?.parsedQueueURL {
+            result.secondaryLink = queueURL
+            result.secondaryLinkTitle = "Open merge queue"
+        }
         return result
     }
 
@@ -645,6 +656,33 @@ struct WorkCardStatus: Equatable, Identifiable {
             return (headPrefix + "previous merge check", presentation.details)
         }
         return (presentation.headline, presentation.details)
+    }
+
+    static func formatPopoverTimestamp(
+        _ raw: String,
+        prefix: String,
+        now: Date = Date(),
+        timeZone: TimeZone = .current,
+        locale: Locale = .current,
+        calendar: Calendar? = nil
+    ) -> String {
+        guard let date = AutomationTime.parse(raw) else {
+            return "\(prefix) at \(raw)"
+        }
+        var cal = calendar ?? Calendar(identifier: .gregorian)
+        cal.timeZone = timeZone
+        cal.locale = locale
+        let absFormatter = DateFormatter()
+        absFormatter.timeZone = timeZone
+        absFormatter.locale = locale
+        absFormatter.dateStyle = cal.isDate(date, inSameDayAs: now) ? .none : .medium
+        absFormatter.timeStyle = .short
+        let absolute = absFormatter.string(from: date)
+        let relFormatter = RelativeDateTimeFormatter()
+        relFormatter.locale = locale
+        relFormatter.unitsStyle = .short
+        let relative = relFormatter.localizedString(for: date, relativeTo: now)
+        return "\(prefix) \(absolute) (\(relative))"
     }
 
     private static func worker(_ task: WorkTask, _ context: WorkCardSnapshotContext) -> Self {

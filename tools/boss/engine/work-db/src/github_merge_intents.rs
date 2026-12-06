@@ -244,18 +244,37 @@ impl WorkDb {
     }
 
     /// Restore `'queued'` when a live GitHub-native intent's card was
-    /// already cleared. No-op when the lane is already set, so a richer
-    /// stored detail blob is left alone.
+    /// already cleared. No-op when the lane is already set. Replaces a
+    /// stored GitHub blob that has no `section_order` (the locally-pending
+    /// shape) so the card sorts with other queued members instead of last.
     pub fn reassert_github_merge_queue_if_cleared(&self, work_item_id: &str, merge_queue_detail: &str) -> Result<bool> {
         let conn = self.connect()?;
+        let stored: Option<Option<String>> = conn
+            .query_row(
+                "SELECT merge_queue_detail FROM tasks
+                 WHERE id = ?1 AND deleted_at IS NULL AND merge_queue_state IS NULL",
+                params![work_item_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(stored_detail) = stored else {
+            return Ok(false);
+        };
+        let detail = match stored_detail.as_deref() {
+            None => merge_queue_detail,
+            Some(raw) if boss_engine_storage_values::merge_queue_section::github_detail_lacks_section_order(raw) => {
+                merge_queue_detail
+            }
+            Some(raw) => raw,
+        };
         let rows = conn.execute(
             "UPDATE tasks
              SET merge_queue_state = 'queued',
-                 merge_queue_detail = COALESCE(merge_queue_detail, ?2)
+                 merge_queue_detail = ?2
              WHERE id = ?1
                AND deleted_at IS NULL
                AND merge_queue_state IS NULL",
-            params![work_item_id, merge_queue_detail],
+            params![work_item_id, detail],
         )?;
         Ok(rows > 0)
     }
@@ -471,5 +490,49 @@ mod tests {
             .unwrap();
         assert_eq!(state.as_deref(), Some("queued"));
         assert_eq!(detail.as_deref(), Some(r#"{"section_order":500000}"#));
+    }
+
+    #[test]
+    fn reassert_queued_replaces_a_pending_github_blob_that_lacks_section_order() {
+        let db = test_db();
+        let task = seed_task(&db);
+        db.record_github_merge_intent(
+            GithubMergeIntentInsertInput::builder()
+                .work_item_id(task.clone())
+                .pr_url("https://github.com/acme/widgets/pull/1")
+                .head_sha("head-1")
+                .build(),
+            r#"{"source":"github","queue_url":"https://github.com/acme/widgets/queue/main"}"#,
+        )
+        .unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET merge_queue_state = NULL,
+                 merge_queue_detail = '{\"source\":\"github\",\"queue_url\":\"https://github.com/acme/widgets/queue/main\"}'
+             WHERE id = ?1",
+            params![task],
+        )
+        .unwrap();
+        drop(conn);
+
+        let queued = boss_engine_storage_values::merge_queue_section::queued_no_position_detail_with_url(Some(
+            "https://github.com/acme/widgets/queue/main",
+        ));
+        assert!(db.reassert_github_merge_queue_if_cleared(&task, &queued).unwrap());
+        let conn = db.connect().unwrap();
+        let (state, detail): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT merge_queue_state, merge_queue_detail FROM tasks WHERE id = ?1",
+                params![task],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state.as_deref(), Some("queued"));
+        let parsed: serde_json::Value = serde_json::from_str(detail.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed["section_order"], serde_json::json!(500_000));
+        assert_eq!(
+            parsed["queue_url"],
+            serde_json::json!("https://github.com/acme/widgets/queue/main")
+        );
     }
 }

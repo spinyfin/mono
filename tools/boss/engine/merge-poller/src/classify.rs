@@ -457,6 +457,61 @@ pub(crate) fn is_trunk_eviction_conclusion(conclusion: &str) -> bool {
     )
 }
 
+/// Return the latest `"Trunk Merge Queue (<branch>)"` check leaf in a PR's
+/// status rollup, matching `classify_ci`'s last-leaf-wins collapsing rule.
+fn latest_trunk_queue_leaf(leaves: &[serde_json::Value]) -> Option<&serde_json::Value> {
+    leaves
+        .iter()
+        .rev()
+        .find(|leaf| leaf_check_name(leaf).is_some_and(|name| name.starts_with(TRUNK_QUEUE_CHECK_NAME_PREFIX)))
+}
+
+/// Branch named in `"Trunk Merge Queue (<branch>)"`, or `None` when the
+/// check name is not that shape.
+pub(crate) fn trunk_queue_check_branch(name: &str) -> Option<&str> {
+    name.strip_prefix("Trunk Merge Queue (")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .map(str::trim)
+        .filter(|branch| !branch.is_empty())
+}
+
+fn latest_trunk_queue_leaf_for_branch<'a>(
+    leaves: &'a [serde_json::Value],
+    branch: &str,
+) -> Option<&'a serde_json::Value> {
+    leaves.iter().rev().find(|leaf| {
+        leaf_check_name(leaf)
+            .and_then(trunk_queue_check_branch)
+            .is_some_and(|parsed| parsed == branch)
+    })
+}
+
+/// Extract a non-empty `detailsUrl` (falling back to `targetUrl`) from a check leaf.
+fn leaf_details_url(leaf: &serde_json::Value) -> Option<String> {
+    leaf.get("detailsUrl")
+        .and_then(|v| v.as_str())
+        .or_else(|| leaf.get("targetUrl").and_then(|v| v.as_str()))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Latest `"Trunk Merge Queue (<branch>)"` leaf whose parsed branch equals
+/// `expected_branch`, plus its details URL. Used so a stale check for a
+/// previous base (e.g. `Trunk Merge Queue (main)` after a retarget to
+/// `release/v2`) is not cached under the new branch.
+pub(crate) fn trunk_queue_details_for_branch(
+    leaves: &[serde_json::Value],
+    expected_branch: &str,
+) -> Option<(String, String)> {
+    let branch = expected_branch.trim();
+    if branch.is_empty() {
+        return None;
+    }
+    let leaf = latest_trunk_queue_leaf_for_branch(leaves, branch)?;
+    let url = leaf_details_url(leaf)?;
+    Some((branch.to_owned(), url))
+}
+
 /// Pull the terminally-failed Trunk merge-queue check off a PR's rollup, if
 /// there is one — the GitHub-side record that *some* Trunk queue episode for
 /// this PR was evicted, whether or not Boss was the one that started it.
@@ -489,10 +544,7 @@ pub(crate) fn trunk_queue_check_failure(leaves: &[serde_json::Value]) -> Option<
     // Identity resolves through the same `name`-or-`context` helper
     // `classify_ci` uses, so the excluder and the capturer can never
     // disagree about which leaf is Trunk's.
-    let leaf = leaves
-        .iter()
-        .rev()
-        .find(|leaf| leaf_check_name(leaf).is_some_and(|name| name.starts_with(TRUNK_QUEUE_CHECK_NAME_PREFIX)))?;
+    let leaf = latest_trunk_queue_leaf(leaves)?;
     let LeafVerdict::Fail { conclusion } = normalize_leaf(leaf) else {
         return None;
     };
@@ -502,12 +554,7 @@ pub(crate) fn trunk_queue_check_failure(leaves: &[serde_json::Value]) -> Option<
     Some(TrunkQueueCheckFailure {
         name: leaf_check_name(leaf).unwrap_or_default().to_owned(),
         conclusion,
-        details_url: leaf
-            .get("detailsUrl")
-            .and_then(|v| v.as_str())
-            .or_else(|| leaf.get("targetUrl").and_then(|v| v.as_str()))
-            .unwrap_or_default()
-            .to_owned(),
+        details_url: leaf_details_url(leaf).unwrap_or_default(),
         completed_at: leaf
             .get("completedAt")
             .and_then(|v| v.as_str())
