@@ -761,7 +761,7 @@ pub fn build_top_cost_report(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use boss_protocol::{DRIVER_SLUG_AGY, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_GROK, InputConvention};
+    use boss_protocol::{DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_GROK, InputConvention};
 
     fn record(run_id: &str, execution_id: &str) -> CostRunRecord {
         CostRunRecord::builder()
@@ -1100,6 +1100,8 @@ mod tests {
             (DRIVER_SLUG_AGY, "gemini-4-hydrogen-low"),
             (DRIVER_SLUG_AGY, "gemini-4-neon-xhigh"),
             (DRIVER_SLUG_AGY, "gemini-4-carbon-high"),
+            (DRIVER_SLUG_AGY_3P, "claude-sonnet-5-5-medium"),
+            (DRIVER_SLUG_AGY_3P, "claude-opus-5-5-high"),
         ] {
             let mut r = measured(record("run_1", "exec_1"), 1_000_000, 0, 0, 0);
             r.driver = Some(driver.to_owned());

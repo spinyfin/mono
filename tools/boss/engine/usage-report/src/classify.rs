@@ -8,8 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use boss_protocol::{
-    DRIVER_SLUG_AGY, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, DriverSource, ExecutionKind,
-    InputConvention, RunCoverage, RunToolCalls, SpendClass, TokenClasses, UsageCaveat, UsageDimension,
+    DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, DriverSource,
+    ExecutionKind, InputConvention, RunCoverage, RunToolCalls, SpendClass, TokenClasses, UsageCaveat, UsageDimension,
     coordinator_usage_kind_label, is_coordinator_usage_kind,
 };
 
@@ -58,8 +58,9 @@ pub mod caveat {
 pub mod cause {
     /// No token class was reported, so there is nothing to price.
     pub const UNMEASURED: &str = "unmeasured";
-    /// A subscription-billed driver (Grok, Antigravity): API list prices do
-    /// not apply even where a model name matches the rate table.
+    /// A subscription-billed driver (Grok, Antigravity `agy` and `agy-3p`):
+    /// API list prices do not apply even where a model name matches the rate
+    /// table.
     pub const SUBSCRIPTION_UNPRICED: &str = "subscription_unpriced";
     /// No driver recorded, so the input convention is unknown.
     pub const DRIVER_UNKNOWN: &str = "driver_unknown";
@@ -368,7 +369,9 @@ pub fn spend_class(kind: &str) -> SpendClass {
 /// wire enum so older peers can decode it. See `tools/boss/docs/run-token-usage.md`.
 pub fn input_convention(driver: Option<&str>) -> InputConvention {
     match driver {
-        Some(DRIVER_SLUG_CLAUDE | DRIVER_SLUG_GROK | DRIVER_SLUG_AGY | DRIVER_SLUG_CODEX) => InputConvention::Net,
+        Some(DRIVER_SLUG_CLAUDE | DRIVER_SLUG_GROK | DRIVER_SLUG_AGY | DRIVER_SLUG_AGY_3P | DRIVER_SLUG_CODEX) => {
+            InputConvention::Net
+        }
         _ => InputConvention::Unknown,
     }
 }
@@ -471,9 +474,9 @@ pub(crate) fn priceable_tokens<'a>(
     if tokens.coverage() == RunCoverage::Unmeasured {
         return Err(cause::UNMEASURED);
     }
-    // By driver, not by model name: an Antigravity run can name a model the
-    // API table prices, but it is subscription-billed.
-    if matches!(driver, Some(DRIVER_SLUG_GROK | DRIVER_SLUG_AGY)) {
+    // By driver, not by model name: an Antigravity run (including `agy-3p`)
+    // can name a model the API table prices, but it is subscription-billed.
+    if matches!(driver, Some(DRIVER_SLUG_GROK | DRIVER_SLUG_AGY | DRIVER_SLUG_AGY_3P)) {
         return Err(cause::SUBSCRIPTION_UNPRICED);
     }
     match input_convention(driver) {
@@ -894,6 +897,16 @@ mod tests {
         assert_eq!(
             priceable_tokens(None, tokens, Some("claude-sonnet-5"), None, None),
             Err(cause::DRIVER_UNKNOWN)
+        );
+        assert_eq!(
+            priceable_tokens(
+                Some(DRIVER_SLUG_AGY_3P),
+                tokens,
+                Some("claude-sonnet-5-5-medium"),
+                None,
+                None
+            ),
+            Err(cause::SUBSCRIPTION_UNPRICED)
         );
     }
 

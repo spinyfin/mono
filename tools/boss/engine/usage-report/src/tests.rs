@@ -769,6 +769,7 @@ fn input_convention_is_net_for_every_known_driver_once_codex_is_normalised() {
         "Grok input is fresh input (inputTokens minus cached reads)"
     );
     assert_eq!(input_convention(Some("agy")), InputConvention::Net);
+    assert_eq!(input_convention(Some("agy-3p")), InputConvention::Net);
     assert_eq!(
         input_convention(Some("codex")),
         InputConvention::Net,
@@ -958,7 +959,7 @@ fn caveat_codes_follow_each_case() {
 #[test]
 fn grok_and_antigravity_measured_runs_are_partial_with_only_the_tokens_partial_caveat() {
     // Grok and Antigravity report every class except cache creation, so a measured run is partial.
-    for driver in ["grok", "agy"] {
+    for driver in ["grok", "agy", "agy-3p"] {
         let mut record = with_driver(run("r", "e", "t1", BASE_EPOCH_S), Some(driver));
         record.input_tokens = Some(10);
         record.output_tokens = Some(2);
@@ -1049,9 +1050,16 @@ fn usd_is_excluded_by_driver_for_subscription_drivers_even_when_the_model_name_i
         ),
         Some("grok"),
     );
+    let agy_3p = with_driver(
+        with_model(
+            tokens(run("a3p", "ea3p", "t1", BASE_EPOCH_S + 2), 1, 1, 1, 1),
+            "claude-sonnet-5-5-medium",
+        ),
+        Some("agy-3p"),
+    );
     let report = build_usage_rows_report(
         &window(),
-        &records(vec![agy, grok], vec![task("t1", "t1", 2)]),
+        &records(vec![agy, grok, agy_3p], vec![task("t1", "t1", 3)]),
         Some(&flat_pricer),
     );
     for execution in &report.tasks[0].executions {

@@ -2098,7 +2098,7 @@ mod tests {
                 assert!(!drivers.is_empty(), "{} has no applicable drivers", spec.key);
                 for driver in drivers {
                     assert!(
-                        ["agy", "claude", "codex", "grok"].contains(driver),
+                        ["agy", "agy-3p", "claude", "codex", "grok"].contains(driver),
                         "{} names unknown driver {driver}",
                         spec.key
                     );
@@ -2121,7 +2121,7 @@ mod tests {
         assert_eq!(store.experiment_state(old), ExperimentState::Off);
         assert_ne!(old, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT);
         store.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
-        for driver in ["codex", "grok", "agy"] {
+        for driver in ["codex", "grok", "agy", "agy-3p"] {
             let arms = store.resolve_experiment_arms_for_driver(driver, |_| panic!("inapplicable driver drew an arm"));
             assert_eq!(
                 arms.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
@@ -2191,6 +2191,38 @@ mod tests {
             claude_control.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
             Some(ExperimentArm::Control)
         );
+    }
+
+    #[test]
+    fn agy_3p_is_its_own_experiment_population_across_scopes() {
+        let (_tmp, store) = store();
+        store.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
+        store.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
+        store.set(SUPERVISOR_STANDARD_TIER_EXPERIMENT, true).unwrap();
+
+        let agy_3p_arms = store.resolve_experiment_arms_for_driver("agy-3p", |key| {
+            assert_ne!(key, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT);
+            assert_ne!(key, BLOCKING_WAITS_EXPERIMENT);
+            0
+        });
+        assert_eq!(
+            agy_3p_arms.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
+            Some(ExperimentArm::NotApplicable)
+        );
+        assert_eq!(
+            agy_3p_arms.get(BLOCKING_WAITS_EXPERIMENT),
+            Some(ExperimentArm::NotApplicable)
+        );
+        assert_eq!(
+            agy_3p_arms.get(SUPERVISOR_STANDARD_TIER_EXPERIMENT),
+            Some(ExperimentArm::Treatment),
+            "unscoped experiments enrol agy-3p"
+        );
+        assert!(!ApplicableDrivers::Only(&["agy"]).includes("agy-3p"));
+        assert!(!ApplicableDrivers::Only(&["claude"]).includes("agy-3p"));
+        assert!(!ApplicableDrivers::Only(&["claude", "codex"]).includes("agy-3p"));
+        assert!(ApplicableDrivers::Only(&["agy-3p"]).includes("agy-3p"));
+        assert!(ApplicableDrivers::All.includes("agy-3p"));
     }
 
     #[test]

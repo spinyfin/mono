@@ -816,4 +816,61 @@ mod tests {
             Some(ExperimentArm::Treatment)
         );
     }
+
+    #[test]
+    fn agy_3p_family_is_not_applicable_to_claude_scope_and_enrols_in_unscoped() {
+        use crate::feature_flags::{
+            BLOCKING_WAITS_AB_SPLIT_FLAG, BLOCKING_WAITS_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG,
+            CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, SUPERVISOR_STANDARD_TIER_EXPERIMENT,
+        };
+        let (_db_dir, db) = open_db();
+        let (_flags_dir, flags) = flags();
+        flags.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
+        flags.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
+        flags.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
+        flags.set(BLOCKING_WAITS_AB_SPLIT_FLAG, false).unwrap();
+        flags.set(SUPERVISOR_STANDARD_TIER_EXPERIMENT, true).unwrap();
+
+        let product = create_product(&db);
+        let root = create_test_chore(&db, product, "agy-3p family");
+        let first = create_ready_chore_execution(&db, &root.id);
+
+        // First launch on agy-3p: claude- and (claude, codex)-scoped experiments
+        // mark the family not_applicable; unscoped experiments enrol it.
+        let first_arms = resolve_launch_experiment_arms(&flags, &db, &first, "agy-3p");
+        assert_eq!(
+            first_arms.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
+            Some(ExperimentArm::NotApplicable)
+        );
+        assert_eq!(
+            first_arms.get(BLOCKING_WAITS_EXPERIMENT),
+            Some(ExperimentArm::NotApplicable)
+        );
+        assert!(matches!(
+            first_arms.get(SUPERVISOR_STANDARD_TIER_EXPERIMENT),
+            Some(ExperimentArm::Treatment | ExperimentArm::Control)
+        ));
+        launch_on(&db, &first, "agy-3p", &first_arms);
+
+        // A later Claude execution in the same agy-3p-first family inherits
+        // the family's first driver ("agy-3p") and keeps not_applicable.
+        let later = db
+            .create_execution(
+                boss_protocol::CreateExecutionInput::builder()
+                    .work_item_id(&root.id)
+                    .kind(boss_protocol::ExecutionKind::PrReview)
+                    .repo_remote_url("git@github.com:o/r.git")
+                    .build(),
+            )
+            .unwrap();
+        let later_arms = resolve_launch_experiment_arms(&flags, &db, &later, "claude");
+        assert_eq!(
+            later_arms.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
+            Some(ExperimentArm::NotApplicable)
+        );
+        assert_eq!(
+            later_arms.get(SUPERVISOR_STANDARD_TIER_EXPERIMENT),
+            first_arms.get(SUPERVISOR_STANDARD_TIER_EXPERIMENT)
+        );
+    }
 }
