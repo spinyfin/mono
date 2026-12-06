@@ -78,23 +78,25 @@ pub async fn grant_ci_fix_attempt(
     let same_head = latest.is_some_and(|row| row.head_sha_at_trigger == current_head);
 
     let mut failures = current_failing_checks(task.ci_required_detail.as_deref());
-    if failures.is_empty() && same_head {
-        if let Some(row) = latest {
-            failures = decode_failed_checks(&row.failed_checks);
-        }
+    if failures.is_empty()
+        && same_head
+        && let Some(row) = latest
+    {
+        failures = decode_failed_checks(&row.failed_checks);
     }
     if failures_need_log_identity(&failures)
         && let Some(owner_repo) = boss_github::pr_url::repo_from_pr_url(&pr_url)
     {
-        let fetched = boss_github::fetch_failing_checks_for_commit(&owner_repo, &current_head).await;
+        let fetched = boss_github::fetch_failing_checks_for_commit(owner_repo, &current_head).await;
         if !fetched.is_empty() {
             failures = fetched;
         }
     }
-    if failures.is_empty() && same_head {
-        if let Some(row) = latest {
-            failures = decode_failed_checks(&row.failed_checks);
-        }
+    if failures.is_empty()
+        && same_head
+        && let Some(row) = latest
+    {
+        failures = decode_failed_checks(&row.failed_checks);
     }
     if failures.is_empty() && latest.is_none() {
         bail!("no CI failure is recorded for this pull request");

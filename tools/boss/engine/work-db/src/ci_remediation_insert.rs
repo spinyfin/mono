@@ -9,15 +9,16 @@ pub(crate) enum CiRemediationInsertKind<'a> {
 }
 
 fn automatic_failure_check(failure_kind: &str, attempt_kind: &str, failed_checks: &str) -> String {
-    if failure_kind == "pr_branch_ci" && attempt_kind == "fix" {
-        if let Ok(serde_json::Value::Array(entries)) = serde_json::from_str(failed_checks) {
-            return entries
-                .first()
-                .and_then(|entry| entry.get("name"))
-                .and_then(|name| name.as_str())
-                .unwrap_or("")
-                .to_owned();
-        }
+    if failure_kind == "pr_branch_ci"
+        && attempt_kind == "fix"
+        && let Ok(serde_json::Value::Array(entries)) = serde_json::from_str(failed_checks)
+    {
+        return entries
+            .first()
+            .and_then(|entry| entry.get("name"))
+            .and_then(|name| name.as_str())
+            .unwrap_or("")
+            .to_owned();
     }
     String::new()
 }
