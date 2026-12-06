@@ -18,6 +18,8 @@ mod waiting;
 /// Shown when a merge request could not be recorded, including when a
 /// conflict handoff could not start.
 pub(super) const MERGE_REQUEST_SAVE_FAILED: &str = "This PR’s merge request could not be saved; try merging again.";
+pub(super) const AUTO_PR_MAINTENANCE_DISABLED_FOR_CONFLICT: &str =
+    "Automatic PR repairs are turned off for this product; resolve the PR conflicts on GitHub before merging.";
 
 /// Keep diagnostic context in the engine log, never in a Merge banner.
 pub(super) fn merge_error(
@@ -392,7 +394,6 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
                     .always_publish(false)
                     .release_deferred_conflict_on_refusal(true)
                     .kick_reconciler_on_error(false)
-                    .merge_probe(server_state.merge_probe.clone())
                     .recv_instant(recv_instant)
                     .build();
                 // Spawn the GitHub interaction so the main loop isn't blocked.
@@ -473,10 +474,6 @@ pub(super) struct DirectMergeArmRequest {
     /// transition.
     #[builder(default)]
     pub reply_already_sent: bool,
-    /// Reads the PR's base branch when a refusal turns out to be a conflict
-    /// and no rebase recorded it, so the resolution targets the PR's real
-    /// base rather than a guess.
-    pub merge_probe: Option<Arc<dyn MergeProbe>>,
 }
 
 /// Persist confirmation, call `gh pr merge --auto --squash`, record the
@@ -502,7 +499,6 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
         after_rebase,
         recv_instant,
         reply_already_sent,
-        merge_probe,
     } = req;
     tracing::info!(
         work_item_id = %work_item_id,
@@ -742,7 +738,6 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                 error = %message,
                 "merge_when_ready: GitHub refused the merge request",
             );
-            let _ = merge_probe;
             // However the conflict was learned, a Merge gesture never asks the
             // person to resolve it: the engine starts resolution and keeps the
             // request standing, so `MergeFailure::Conflict` never reaches the card.
@@ -829,8 +824,7 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
             // repairs are turned off, say so explicitly, and if the handoff
             // cannot start for another reason, ask the person to try again.
             let error_message = if maintenance_disabled {
-                "Automatic PR repairs are turned off for this product; resolve the PR conflicts on GitHub before merging."
-                    .to_owned()
+                AUTO_PR_MAINTENANCE_DISABLED_FOR_CONFLICT.to_owned()
             } else if is_conflict {
                 MERGE_REQUEST_SAVE_FAILED.to_owned()
             } else {

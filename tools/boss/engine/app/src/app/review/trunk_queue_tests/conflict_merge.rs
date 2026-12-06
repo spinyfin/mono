@@ -822,7 +822,7 @@ async fn merge_click_on_conflicting_pr_with_old_review_block_immediately_records
     let old_intent = state.work_db.record_merge_intent(&id, pr, Some("e0049071")).unwrap();
     state
         .work_db
-        .end_merge_intent_after_review(&old_intent.id, "72498e1e", "removed two assertions")
+        .hold_merge_intent_after_review(&old_intent.id, "72498e1e", "removed two assertions")
         .unwrap();
     let tree_before = state.work_db.get_work_tree(&product.id).unwrap();
     assert_eq!(
@@ -1062,6 +1062,60 @@ async fn merge_click_with_genuine_block_surfaces_specific_reason_instead_of_conf
         chore(&state, &maint_id).merge_queue_state.as_deref(),
         Some("resolving_conflicts")
     );
+
+    // 4. Non-conflicting parked PR -> refuses naming park without arming a merge.
+    let parked_clean_pr = "https://github.com/spinyfin/mono/pull/4104";
+    let parked_clean_id = in_review_chore(&state.work_db, &product.id, "parked-clean", parked_clean_pr);
+    state
+        .work_db
+        .update_task_pr_poll_state(
+            &parked_clean_id,
+            boss_work_db::PrPollStateInput {
+                caller: "test",
+                ci_required_state: "success",
+                review_required_state: "approved",
+                pr_mergeable_state: "mergeable",
+                pr_head_sha: Some("head-4"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    state
+        .work_db
+        .park_work_item_as_actor(&parked_clean_id, true, Some("hold"), "human")
+        .unwrap();
+    match press_merge(&state, &parked_clean_id).await {
+        FrontendEvent::WorkError { message } => {
+            assert_eq!(message, "Unpark this item before merging.");
+        }
+        other => panic!("expected WorkError naming park for non-conflicting PR, got {other:?}"),
+    }
+    assert!(chore(&state, &parked_clean_id).merge_intent.is_none());
+
+    // 5. Non-conflicting PR with changes_requested -> refuses naming review changes without arming a merge.
+    let changes_clean_pr = "https://github.com/spinyfin/mono/pull/4105";
+    let changes_clean_id = in_review_chore(&state.work_db, &product.id, "changes-clean", changes_clean_pr);
+    state
+        .work_db
+        .update_task_pr_poll_state(
+            &changes_clean_id,
+            boss_work_db::PrPollStateInput {
+                caller: "test",
+                ci_required_state: "success",
+                review_required_state: "changes_requested",
+                pr_mergeable_state: "mergeable",
+                pr_head_sha: Some("head-5"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    match press_merge(&state, &changes_clean_id).await {
+        FrontendEvent::WorkError { message } => {
+            assert_eq!(message, "Address the requested review changes before merging.");
+        }
+        other => panic!("expected WorkError naming requested changes for non-conflicting PR, got {other:?}"),
+    }
+    assert!(chore(&state, &changes_clean_id).merge_intent.is_none());
 }
 
 mod continuation;

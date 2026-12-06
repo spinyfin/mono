@@ -416,7 +416,20 @@ fn stays_on_card(status: &str) -> bool {
 /// through here, addressed by id.
 #[track_caller]
 pub(crate) fn end_by_id(conn: &Connection, intent_id: &str, end: &MergeIntentEnd) -> Result<bool> {
-    end_by_id_at(conn, intent_id, end, std::panic::Location::caller())
+    end_by_id_at(conn, intent_id, end, std::panic::Location::caller(), true)
+}
+
+/// End one intent without running the generic decision-chore retirement sweep.
+/// Used by the owner-decision answer/dismissal path so the answered chore is
+/// archived once with its answer/dismissal attribution instead of being
+/// pre-archived as an engine retirement.
+#[track_caller]
+pub(crate) fn end_by_id_without_decision_retirement(
+    conn: &Connection,
+    intent_id: &str,
+    end: &MergeIntentEnd,
+) -> Result<bool> {
+    end_by_id_at(conn, intent_id, end, std::panic::Location::caller(), false)
 }
 
 fn end_by_id_at(
@@ -424,6 +437,7 @@ fn end_by_id_at(
     intent_id: &str,
     end: &MergeIntentEnd,
     caller: &std::panic::Location<'_>,
+    retire_decisions: bool,
 ) -> Result<bool> {
     let identity: Option<(String, String)> = conn
         .query_row(
@@ -456,13 +470,15 @@ fn end_by_id_at(
     if ended && let Some((work_item_id, pr_url)) = identity {
         crate::merge_blocking::clear_github_queue_departure(conn, &work_item_id, &pr_url)?;
         crate::merge_conflict_merging::forget_confirmed_for_intent(conn, intent_id)?;
-        let _ = crate::merge_intent_decision::retire_decisions_for_item_in_tx(
-            conn,
-            None,
-            &work_item_id,
-            None,
-            "standing merge request ended",
-        )?;
+        if retire_decisions {
+            let _ = crate::merge_intent_decision::retire_decisions_for_item_in_tx(
+                conn,
+                None,
+                &work_item_id,
+                None,
+                "standing merge request ended",
+            )?;
+        }
     }
     Ok(ended)
 }
@@ -1336,7 +1352,7 @@ impl WorkDb {
             let mut conn = self.connect()?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let intent = query_intent(&tx, "id = ?1", [intent_id])?;
-            let ended = end_by_id_at(&tx, intent_id, end, caller)?;
+            let ended = end_by_id_at(&tx, intent_id, end, caller, true)?;
             if ended && let Some(intent) = intent {
                 let resolving: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND pr_url = ?2

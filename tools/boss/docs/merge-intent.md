@@ -30,23 +30,24 @@ A request refused for a reason other than pending checks or a deferred conflict 
 
 ## What ends an intent
 
-| Event                                                                                                                  | Status         | Reason                      | Stays on the card |
-| ---------------------------------------------------------------------------------------------------------------------- | -------------- | --------------------------- | ----------------- |
-| The merge poller observes the PR merged                                                                                | `merged`       | `merged`                    | no                |
-| The item finishes any other way (PR closed unmerged, marked done, archived)                                            | `closed`       | `task_finished`             | no                |
-| The item is deleted                                                                                                    | `closed`       | `task_deleted`              | no                |
-| The card is moved out of review                                                                                        | `withdrawn`    | `moved_out_of_review`       | no                |
-| The item is bound to a different PR                                                                                    | `withdrawn`    | `pr_rebound`                | no                |
-| A merge is requested again                                                                                             | `superseded`   | `new_request`               | no                |
-| The item is parked, directly or through its project                                                                    | `invalidated`  | `parked`                    | yes               |
-| A reviewer requests changes                                                                                            | `invalidated`  | `changes_requested`         | yes               |
-| A revision is created that is not a CI fix or conflict resolution                                                      | `invalidated`  | `non_remediation_revision`  | yes               |
-| The item becomes blocked for a reason other than a merge conflict or CI failure                                        | `invalidated`  | `blocked`                   | yes               |
-| The PR leaves GitHub's merge queue for a reason other than failed checks or a merge conflict                           | `lapsed`       | `removed_from_merge_queue`  | yes               |
-| Failed checks, and a CI fix will not be minted because the CI-fix budget is spent (PR-head checks)                     | `needs_review` | `ci_failure_exhausted`      | yes               |
-| Failed checks, and a merge-queue CI fix will not be minted because the budget is spent                                 | `needs_review` | `queue_ci_budget_exhausted` | yes               |
+| Event                                                                                                                                        | Status         | Reason                      | Stays on the card |
+| -------------------------------------------------------------------------------------------------------------------------------------------- | -------------- | --------------------------- | ----------------- |
+| The merge poller observes the PR merged                                                                                                      | `merged`       | `merged`                    | no                |
+| The item finishes any other way (PR closed unmerged, marked done, archived)                                                                  | `closed`       | `task_finished`             | no                |
+| The item is deleted                                                                                                                          | `closed`       | `task_deleted`              | no                |
+| The card is moved out of review                                                                                                              | `withdrawn`    | `moved_out_of_review`       | no                |
+| The item is bound to a different PR                                                                                                          | `withdrawn`    | `pr_rebound`                | no                |
+| A merge is requested again                                                                                                                   | `superseded`   | `new_request`               | no                |
+| The item is parked, directly or through its project                                                                                          | `invalidated`  | `parked`                    | yes               |
+| A reviewer requests changes                                                                                                                  | `invalidated`  | `changes_requested`         | yes               |
+| A revision is created that is not a CI fix or conflict resolution                                                                            | `invalidated`  | `non_remediation_revision`  | yes               |
+| The item becomes blocked for a reason other than a merge conflict or CI failure                                                              | `invalidated`  | `blocked`                   | yes               |
+| The PR leaves GitHub's merge queue for a reason other than failed checks or a merge conflict                                                 | `lapsed`       | `removed_from_merge_queue`  | yes               |
+| Failed checks, and a CI fix will not be minted because the CI-fix budget is spent (PR-head checks)                                           | `needs_review` | `ci_failure_exhausted`      | yes               |
+| Failed checks, and a merge-queue CI fix will not be minted because the budget is spent                                                       | `needs_review` | `queue_ci_budget_exhausted` | yes               |
 | Failed checks, and a CI fix will not be minted (maintenance off, budget spent or zero, suppressed, or the same-head episode already handled) | `needs_review` | `ci_fix_declined`           | yes (head-scoped) |
-| The repo owner declines or dismisses a merge-review confirmation decision                                              | `needs_review` | `owner_declined`            | yes (head-scoped) |
+| The repo owner declines or dismisses a merge-review confirmation decision                                                                    | `needs_review` | `owner_declined`            | yes (head-scoped) |
+| Conflict resolution is stopped manually                                                                                                      | `needs_review` | `resolution_stopped`        | yes (head-scoped) |
 
 Notes on the rows that are easy to get wrong:
 

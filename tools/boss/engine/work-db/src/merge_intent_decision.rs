@@ -184,6 +184,43 @@ fn live_decision_chore_id(conn: &Connection, created_via: &str) -> Result<Option
     .map_err(Into::into)
 }
 
+fn retire_decision_chore_in_tx(
+    conn: &Connection,
+    pending: Option<&mut PendingEvents>,
+    chore_id: &str,
+    now: &str,
+    archived_by: &str,
+    reason: &str,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE operator_questions
+         SET status = 'withdrawn', withdrawn_reason = ?2
+         WHERE work_item_id = ?1 AND status = 'open'",
+        params![chore_id, reason],
+    )?;
+    crate::task_status_audit::execute(
+        conn,
+        archived_by,
+        boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+        "UPDATE tasks
+         SET status = 'archived', blocked_reason = NULL, blocked_detail = NULL,
+             archived_at = COALESCE(archived_at, ?2), archived_by = ?3,
+             archived_reason = ?4, autostart = 0, last_status_actor = ?5, updated_at = ?2
+         WHERE id = ?1 AND deleted_at IS NULL AND status NOT IN ('done', 'archived')",
+        params![
+            chore_id,
+            now,
+            archived_by,
+            reason,
+            boss_protocol::LAST_STATUS_ACTOR_ENGINE
+        ],
+    )?;
+    if let Some(pending) = pending {
+        stage_task_board_change(pending, conn, chore_id)?;
+    }
+    Ok(())
+}
+
 /// Withdraw any open merge-intent decision questions and archive their child
 /// chores for `work_item_id`, optionally keeping `keep_created_via` intact.
 pub(crate) fn retire_decisions_for_item_in_tx(
@@ -209,26 +246,14 @@ pub(crate) fn retire_decisions_for_item_in_tx(
         if keep_created_via == Some(created_via.as_str()) {
             continue;
         }
-        conn.execute(
-            "UPDATE operator_questions
-             SET status = 'withdrawn', withdrawn_reason = ?2
-             WHERE work_item_id = ?1 AND status = 'open'",
-            params![chore_id, reason],
-        )?;
-        crate::task_status_audit::execute(
+        retire_decision_chore_in_tx(
             conn,
+            pending.as_deref_mut(),
+            &chore_id,
+            &now,
             "merge_intent_decision_retired",
-            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
-            "UPDATE tasks
-             SET status = 'archived', blocked_reason = NULL, blocked_detail = NULL,
-                 archived_at = COALESCE(archived_at, ?2), archived_by = 'merge_intent_decision_retired',
-                 archived_reason = ?3, autostart = 0, last_status_actor = ?4, updated_at = ?2
-             WHERE id = ?1 AND deleted_at IS NULL AND status NOT IN ('done', 'archived')",
-            params![chore_id, now, reason, boss_protocol::LAST_STATUS_ACTOR_ENGINE],
+            reason,
         )?;
-        if let Some(pending) = pending.as_deref_mut() {
-            stage_task_board_change(pending, conn, &chore_id)?;
-        }
         retired.push(chore_id);
     }
     Ok(retired)
@@ -301,26 +326,14 @@ pub(crate) fn reconcile_head_move_in_tx(
             } else {
                 "standing merge request ended"
             };
-            conn.execute(
-                "UPDATE operator_questions
-                 SET status = 'withdrawn', withdrawn_reason = ?2
-                 WHERE work_item_id = ?1 AND status = 'open'",
-                params![chore_id, why],
-            )?;
-            crate::task_status_audit::execute(
+            retire_decision_chore_in_tx(
                 conn,
+                pending.as_deref_mut(),
+                &chore_id,
+                &now,
                 "merge_intent_decision_superseded",
-                boss_protocol::LAST_STATUS_ACTOR_ENGINE,
-                "UPDATE tasks
-                 SET status = 'archived', blocked_reason = NULL, blocked_detail = NULL,
-                     archived_at = COALESCE(archived_at, ?2), archived_by = 'merge_intent_decision_superseded',
-                     archived_reason = ?3, autostart = 0, last_status_actor = ?4, updated_at = ?2
-                 WHERE id = ?1 AND deleted_at IS NULL AND status NOT IN ('done', 'archived')",
-                params![chore_id, now, why, boss_protocol::LAST_STATUS_ACTOR_ENGINE],
+                why,
             )?;
-            if let Some(pending) = pending.as_deref_mut() {
-                stage_task_board_change(pending, conn, &chore_id)?;
-            }
             progressed = true;
         }
     }
@@ -340,16 +353,9 @@ fn try_resubmit_trunk_on_owner_approval(conn: &Connection, parent: &Task, pr_url
         )
         .optional()?
         .flatten();
-    let Some(raw) = mechanism.as_deref().map(str::trim).filter(|m| !m.is_empty()) else {
-        return Ok(false);
-    };
-    let Some(target_branch) = (if raw == "trunk_queue" {
-        Some("main")
-    } else {
-        raw.strip_prefix("trunk_queue:")
-            .map(str::trim)
-            .filter(|b| !b.is_empty())
-    }) else {
+    let Ok(boss_engine_storage_values::merge_mechanism::MergeMechanism::TrunkQueue { target_branch }) =
+        boss_engine_storage_values::merge_mechanism::MergeMechanism::parse(mechanism.as_deref())
+    else {
         return Ok(false);
     };
     let Some((owner, repo, number)) = boss_github::pr_url::parse_pr_url_parts(pr_url) else {
@@ -367,21 +373,15 @@ fn try_resubmit_trunk_on_owner_approval(conn: &Connection, parent: &Task, pr_url
         ],
     )?;
     if updated == 0 {
-        conn.execute(
-            "INSERT OR IGNORE INTO trunk_merge_intents
-             (id, work_item_id, pr_url, pr_number, repo, target_branch, status, last_trunk_state, last_trunk_state_at, submit_count, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?8, 0, ?8)",
-            params![
-                next_id("tmi"),
-                parent.id,
-                pr_url,
-                i64::try_from(number).unwrap_or(0),
-                format!("{owner}/{repo}"),
-                target_branch,
-                crate::trunk_merge_intents::TRUNK_INTENT_AWAITING_RESUBMIT,
-                now,
-            ],
-        )?;
+        let input = crate::trunk_merge_intents::TrunkMergeIntentInsertInput::builder()
+            .work_item_id(&parent.id)
+            .pr_url(pr_url)
+            .pr_number(i64::try_from(number).unwrap_or(0))
+            .repo(format!("{owner}/{repo}"))
+            .target_branch(target_branch)
+            .initial_trunk_state(crate::trunk_merge_intents::TRUNK_INTENT_AWAITING_RESUBMIT)
+            .build();
+        let _ = crate::trunk_merge_intents::insert_trunk_merge_intent_in_tx(conn, &input, 0)?;
     }
     Ok(true)
 }
@@ -670,7 +670,7 @@ impl WorkDb {
                 touched.push(work_item_id.to_owned());
             }
             _ => {
-                let ended = crate::merge_intent::end_by_id(
+                let ended = crate::merge_intent::end_by_id_without_decision_retirement(
                     tx,
                     intent_id,
                     &MergeIntentEnd {

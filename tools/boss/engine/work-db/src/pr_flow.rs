@@ -2247,19 +2247,12 @@ impl WorkDb {
                 input.pr_updated_at,
             ],
         )?;
-        let intent_changed = crate::merge_intent_continuation::reconcile_ci_budget_on_pr_poll(
-            &tx,
-            work_item_id,
-            input.pr_head_sha,
-            input.ci_required_state,
-        )?;
+        use crate::merge_intent_continuation::reconcile_ci_budget_on_pr_poll;
+        use crate::merge_intent_decision::reconcile_head_move_in_tx;
+        let intent_changed =
+            reconcile_ci_budget_on_pr_poll(&tx, work_item_id, input.pr_head_sha, input.ci_required_state)?;
         let mut pending = PendingEvents::new();
-        let _ = crate::merge_intent_decision::reconcile_head_move_in_tx(
-            &tx,
-            Some(&mut pending),
-            work_item_id,
-            input.pr_head_sha,
-        )?;
+        let _ = reconcile_head_move_in_tx(&tx, Some(&mut pending), work_item_id, input.pr_head_sha)?;
         commit_and_publish(tx, pending, self.event_bus())?;
         if changed > 0
             && (prior_ci_state.as_deref() != Some(input.ci_required_state)

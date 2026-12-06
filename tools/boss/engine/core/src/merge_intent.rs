@@ -587,6 +587,9 @@ async fn settle(
         };
         intent = refreshed;
     }
+    if db.is_merge_intent_awaiting_owner_decision(&intent.id, current_head.as_deref())? {
+        return Ok(None);
+    }
     if db.merge_intent_repair_pending(&intent)? {
         return Ok(None);
     }

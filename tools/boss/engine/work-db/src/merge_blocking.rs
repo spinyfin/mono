@@ -890,13 +890,21 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
     if let Some(intent) = task.merge_intent.as_ref() {
         let current_head_raw = signals.and_then(|s| s.pr_head_sha.as_deref());
         let current_head = current_head_raw.map(str::trim).filter(|s| !s.is_empty());
+        let decision_head = intent
+            .decided_head_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                intent
+                    .approved_head_sha
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
         let head_moved_past_decision = matches!(
-            (
-                intent.decided_head_sha.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-                current_head,
-            ),
-            (Some(decided), Some(current))
-                if !same_head_sha(decided, current) && Some(current) != intent.approved_head_sha.as_deref()
+            (decision_head, current_head),
+            (Some(decided), Some(current)) if !same_head_sha(decided, current)
         );
         let awaiting_owner_on_current_head = intent.is_active()
             && intent.reason.as_deref() == Some(boss_protocol::MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
@@ -919,22 +927,29 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
                 popover_title: None,
             });
         }
+        let head_scoped_needs_review = intent.status == MERGE_INTENT_NEEDS_REVIEW
+            && matches!(
+                intent.reason.as_deref(),
+                Some(
+                    boss_protocol::MERGE_INTENT_REASON_CI_FIX_DECLINED
+                        | boss_protocol::MERGE_INTENT_REASON_OWNER_DECLINED
+                        | boss_protocol::MERGE_INTENT_REASON_RESOLUTION_STOPPED
+                )
+            );
         if matches!(
             intent.status.as_str(),
             MERGE_INTENT_NEEDS_REVIEW | MERGE_INTENT_LAPSED | MERGE_INTENT_INVALIDATED
-        ) && ended_intent_applies_to_current_state(task, intent, current_head_raw)
+        ) && (!head_scoped_needs_review || !head_moved_past_decision)
+            && ended_intent_applies_to_current_state(task, intent, current_head_raw)
         {
             let decided_head = intent
                 .decided_head_sha
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let suppress_stale_intent =
-                current_head.is_some() && ended_intent_suppressed(task, intent, current_head);
+            let suppress_stale_intent = current_head.is_some() && ended_intent_suppressed(task, intent, current_head);
             let older_head = match (decided_head, current_head) {
-                (Some(decided), Some(current))
-                    if !same_head_sha(decided, current) && !suppress_stale_intent =>
-                {
+                (Some(decided), Some(current)) if !same_head_sha(decided, current) && !suppress_stale_intent => {
                     Some((decided, current))
                 }
                 _ => None,
@@ -946,8 +961,7 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
                     signals.map(|s| s.active_revisions.as_slice()).unwrap_or_default(),
                 );
                 if let Some((decided, current)) = older_head {
-                    state.status_line =
-                        annotate_older_head_detail(&state.status_line, decided, current);
+                    state.status_line = annotate_older_head_detail(&state.status_line, decided, current);
                     state.tooltip = match state.next_step.as_deref() {
                         Some(next_step) => format!("{}\n{next_step}", state.status_line),
                         None => state.status_line.clone(),

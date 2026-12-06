@@ -333,7 +333,7 @@ impl WorkDb {
     }
     /// Persist a repair-review concern, keep the standing merge request held
     /// for `head`, and raise a plain-language decision chore atomically.
-    pub fn end_merge_intent_after_review(&self, intent_id: &str, head: &str, detail: &str) -> Result<()> {
+    pub fn hold_merge_intent_after_review(&self, intent_id: &str, head: &str, detail: &str) -> Result<()> {
         let _ = self.hold_merge_intent_for_owner_decision(intent_id, Some(head), detail, true)?;
         Ok(())
     }

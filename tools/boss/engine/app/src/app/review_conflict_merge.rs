@@ -302,8 +302,7 @@ pub(super) async fn handle_known_conflict_merge(
             sink,
             request_id,
             &work_item_id,
-            "Automatic PR repairs are turned off for this product; resolve the PR conflicts on GitHub before merging."
-                .to_owned(),
+            super::review::AUTO_PR_MAINTENANCE_DISABLED_FOR_CONFLICT.to_owned(),
         );
         return;
     }

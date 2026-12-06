@@ -51,6 +51,8 @@ pub const MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE: &str = "removed_from_mer
 pub const MERGE_INTENT_REASON_AWAITING_OWNER_DECISION: &str = "awaiting_owner_decision";
 /// The repo owner declined or dismissed a merge-review decision and left the PR in review.
 pub const MERGE_INTENT_REASON_OWNER_DECLINED: &str = "owner_declined";
+/// Conflict resolution was stopped manually while a standing merge request was active.
+pub const MERGE_INTENT_REASON_RESOLUTION_STOPPED: &str = "resolution_stopped";
 /// A merge-queue failed-checks departure will not run an automatic CI fix
 /// (maintenance disabled, budget spent, suppressed, or episode already handled).
 pub const MERGE_INTENT_REASON_CI_FIX_DECLINED: &str = "ci_fix_declined";

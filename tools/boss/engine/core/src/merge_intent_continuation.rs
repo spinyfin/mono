@@ -49,7 +49,7 @@ pub(super) async fn assess(
             return Ok(Assessment::Progress);
         }
         Ok(Decision::NeedsReview(detail)) => {
-            db.end_merge_intent_after_review(&intent.id, head, &detail)?;
+            db.hold_merge_intent_after_review(&intent.id, head, &detail)?;
             return Ok(Assessment::Progress);
         }
         Err(err) => {
