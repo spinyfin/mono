@@ -33,10 +33,9 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     })?;
     for row in rows {
         let (id, finding_id, description) = row?;
-        if let Some(finding) = boss_pr_review::parse_revision_findings(&description)
-            .iter()
-            .find(|finding| finding.id == finding_id)
-        {
+        let findings = boss_pr_review::parse_revision_findings(&description);
+        let mut matches = findings.iter().filter(|finding| finding.id == finding_id);
+        if let Some(finding) = matches.next().filter(|_| matches.next().is_none()) {
             conn.execute(
                 "UPDATE pr_review_finding_dispositions SET finding_snapshot = ?2 WHERE id = ?1",
                 params![id, snapshot(finding)?],
@@ -96,14 +95,16 @@ pub(crate) fn prior_decision(
     pr_url: Option<&str>,
     finding_id: &str,
     snapshot: &str,
+    work_item_id: &str,
 ) -> Result<Option<String>> {
     Ok(conn
         .query_row(
             "SELECT id FROM pr_review_finding_dispositions
-         WHERE pr_url = ?1 AND finding_id = ?2 AND finding_snapshot = ?3
+         WHERE pr_url IS ?1 AND finding_id = ?2 AND finding_snapshot = ?3
+           AND (?1 IS NOT NULL OR work_item_id = ?4)
            AND (owner_answer IS NOT NULL OR confirmation_question_id IS NOT NULL)
          ORDER BY owner_answered_at DESC, created_at DESC, id DESC LIMIT 1",
-            params![pr_url, finding_id, snapshot],
+            params![pr_url, finding_id, snapshot, work_item_id],
             |row| row.get(0),
         )
         .optional()?)

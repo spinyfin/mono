@@ -1844,7 +1844,7 @@ impl WorkDb {
         }
         let conn = self.connect()?;
         conn.execute(
-            "UPDATE work_executions SET revision_stop_contributed_head = ?2, pr_head_after = ?2 WHERE id = ?1",
+            "UPDATE work_executions SET revision_stop_contributed_head = ?2 WHERE id = ?1",
             params![execution_id, sha],
         )?;
         Ok(())

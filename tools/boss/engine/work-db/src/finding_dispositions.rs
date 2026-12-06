@@ -197,12 +197,13 @@ pub(super) fn apply_finding_disposition(
         });
     let review_round = root_task.as_ref().map(|t| t.review_cycle).unwrap_or(task.review_cycle);
     let finding_snapshot = super::finding_identity::snapshot(matched)?;
-    let prior = super::finding_identity::prior_decision(tx, pr_url.as_deref(), &matched.id, &finding_snapshot)?;
+    let prior =
+        super::finding_identity::prior_decision(tx, pr_url.as_deref(), &matched.id, &finding_snapshot, &task.id)?;
     if let Some(prior_id) = prior.as_deref() {
-        let answer: Option<String> = tx.query_row(
-            "SELECT owner_answer FROM pr_review_finding_dispositions WHERE id = ?1",
+        let (answer, disposition): (Option<String>, String) = tx.query_row(
+            "SELECT owner_answer, disposition FROM pr_review_finding_dispositions WHERE id = ?1",
             [prior_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         if answer.as_deref() == Some(super::finding_confirmation::ANSWER_OVERTURNED) {
             return Ok(ApplyDecision::Rejected(format!(
@@ -210,6 +211,15 @@ pub(super) fn apply_finding_disposition(
                 payload.finding_id
             )));
         }
+        if disposition != payload.disposition.as_str() {
+            return Ok(ApplyDecision::Rejected(format!(
+                "finding `{}` already has an owner decision or pending question for `{disposition}`; a different disposition `{}` cannot reuse that decision",
+                payload.finding_id,
+                payload.disposition.as_str()
+            )));
+        }
+        tracing::info!(finding_id = %payload.finding_id, prior_id,
+            "reusing the earlier finding disposition, evidence and owner decision");
     }
 
     let id = next_id("fdp");

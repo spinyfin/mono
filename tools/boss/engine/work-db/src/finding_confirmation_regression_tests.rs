@@ -407,3 +407,93 @@ fn one_bad_recovery_does_not_stop_cleanup_or_other_families() {
     db.reconcile_stale_attention_signals().unwrap();
     assert_eq!(db.list_operator_questions("good_revision").unwrap().len(), 1);
 }
+
+#[test]
+fn owner_decisions_refuse_overturned_and_different_dispositions_on_retry() {
+    for missing_pr in [false, true] {
+        for overturn in [false, true] {
+            let (db, task, execution, _) = fixture_for_review("decision-refusal", &medium_findings(1));
+            if missing_pr {
+                db.connect()
+                    .unwrap()
+                    .execute("UPDATE tasks SET pr_url = NULL", [])
+                    .unwrap();
+            }
+            dispose(&db, &task, &execution, "f_1", FindingDisposition::AlreadyHandled).unwrap();
+            let conn = db.connect().unwrap();
+            let (owed, titles) = owed_rejections(&conn, &task).unwrap();
+            let question = build_decision_question(&owed, &titles);
+            drop(conn);
+            run_done(&db, &task, &execution, RunDoneOutcome::Blocked, Some(question.clone())).unwrap();
+            db.record_worker_awaiting_operator_answer(&execution, "needs owner", &question)
+                .unwrap();
+            let question_id = db.list_operator_questions(&task).unwrap()[0].question.id.clone();
+            db.answer_operator_question(
+                &question_id,
+                OperatorAnswer::MultipleChoice {
+                    value: if overturn {
+                        OVERTURN_REJECTIONS
+                    } else {
+                        CONFIRM_REJECTIONS
+                    }
+                    .into(),
+                },
+            )
+            .unwrap();
+            let resumed = resume_execution(&db, &task);
+            let proposed = if overturn {
+                FindingDisposition::AlreadyHandled
+            } else {
+                FindingDisposition::NotReproducible
+            };
+            let err = dispose(&db, &task, &resumed, "f_1", proposed).unwrap_err();
+            let expected = if overturn {
+                "overturned the disposition"
+            } else {
+                "different disposition `not_reproducible`"
+            };
+            assert!(err.contains(expected), "{err}");
+            assert_eq!(db.list_finding_dispositions_for_work_item(&task).unwrap().len(), 1);
+            assert!(owed_rejections(&db.connect().unwrap(), &task).unwrap().0.is_empty());
+            if !missing_pr {
+                db.connect().unwrap().execute("INSERT INTO tasks (id, product_id, kind, name, description, status, parent_task_id, created_at, updated_at)
+                    SELECT 'later_revision', product_id, kind, name, description, 'active', id, created_at, updated_at FROM tasks WHERE id = ?1", [&task]).unwrap();
+                let later = resume_execution(&db, "later_revision");
+                let err = dispose(&db, "later_revision", &later, "f_1", proposed).unwrap_err();
+                assert!(err.contains(expected), "{err}");
+                assert!(
+                    db.list_finding_dispositions_for_work_item("later_revision")
+                        .unwrap()
+                        .is_empty()
+                );
+                assert!(
+                    owed_rejections(&db.connect().unwrap(), "later_revision")
+                        .unwrap()
+                        .0
+                        .is_empty()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn upgrade_does_not_bind_an_ambiguous_legacy_finding() {
+    let (db, task, execution, _) = fixture_for_review("ambiguous-upgrade", &medium_findings(1));
+    dispose(&db, &task, &execution, "f_1", FindingDisposition::AlreadyHandled).unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE tasks SET description = description || char(10) || description WHERE id = ?1",
+        [&task],
+    )
+    .unwrap();
+    conn.execute("UPDATE pr_review_finding_dispositions SET finding_snapshot = NULL", [])
+        .unwrap();
+    crate::finding_identity::migrate(&conn).unwrap();
+    let snapshot: Option<String> = conn
+        .query_row("SELECT finding_snapshot FROM pr_review_finding_dispositions", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(snapshot, None, "ambiguous content cannot identify the owner's finding");
+}

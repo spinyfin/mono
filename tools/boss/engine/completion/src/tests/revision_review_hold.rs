@@ -23,8 +23,8 @@ const PUSHED: &str = "pushed-head";
 const LATER: &str = "later-head";
 
 #[tokio::test]
-async fn recorded_publication_survives_a_failed_head_read_on_delivery_retry() {
-    for (read, expected) in [(Err("GitHub unavailable"), PUSHED), (Ok(LATER), LATER)] {
+async fn delivery_retry_requires_a_current_head_after_another_push() {
+    for read in [Err("GitHub unavailable"), Ok(LATER)] {
         let workspace = tempdir().unwrap();
         let scene = scene(workspace.path());
         scene
@@ -35,10 +35,24 @@ async fn recorded_publication_survives_a_failed_head_read_on_delivery_retry() {
         let outcome = handler
             .finalize_declared_run_done(&scene.execution_id, boss_protocol::RunDoneOutcome::Delivered)
             .await;
-        assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
-        assert_eq!(scene.run().status, ExecutionStatus::Completed);
-        assert_eq!(scene.run().pr_head_after.as_deref(), Some(expected));
-        assert_eq!(scene.awaited_head().as_deref(), Some(expected));
+        if read.is_err() {
+            assert!(
+                matches!(outcome, StopOutcome::RunDoneDeclaredWithoutDelivery { ref detail }
+                if detail.contains("head commit could not be read")),
+                "{outcome:?}"
+            );
+            assert_eq!(scene.run().status, ExecutionStatus::Failed);
+            assert_eq!(
+                scene.awaited_head(),
+                None,
+                "a prior gate's head cannot own the hold after another push"
+            );
+        } else {
+            assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
+            assert_eq!(scene.run().status, ExecutionStatus::Completed);
+            assert_eq!(scene.run().pr_head_after.as_deref(), Some(LATER));
+            assert_eq!(scene.awaited_head().as_deref(), Some(LATER));
+        }
     }
 }
 
@@ -747,6 +761,12 @@ async fn a_stop_completion_proceeds_on_the_head_the_stop_boundary_stamped() {
         .db
         .set_revision_stop_contributed_head(&scene.execution_id, PUSHED)
         .unwrap();
+    assert_eq!(scene.run().status, ExecutionStatus::Running);
+    assert_eq!(
+        scene.run().pr_head_after,
+        None,
+        "a live Stop stamp is not completion evidence"
+    );
     let handler = scene.handler(Err("gh api: 502 Bad Gateway"), HeadProbe(None), AdmitAtHead::at(PUSHED));
 
     let outcome = handler

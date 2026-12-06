@@ -100,15 +100,9 @@ impl WorkerCompletionHandler {
                 None
             }
         };
-        // A prior attempt may have recorded publication before a later gate
-        // refused it. Preserve that evidence if today's read fails, while
-        // preferring a fresh read when the worker has since pushed again.
-        fresh.or_else(|| {
-            self.work_db
-                .get_execution(&execution.id)
-                .ok()
-                .and_then(|current| nonempty_commit(current.pr_head_after))
-        })
+        // A stored publication head may precede another push by this worker.
+        // Only this delivery's observations can identify its review hold.
+        fresh
     }
 
     /// Fail a revision's delivery whose pull-request head cannot be read,
