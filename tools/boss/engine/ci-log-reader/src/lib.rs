@@ -1014,6 +1014,8 @@ pub struct BuildkiteJob {
     pub step_key: Option<String>,
     /// Buildkite agent name (host) that ran this job, when assigned.
     pub agent_name: Option<String>,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
     pub outcome: JobOutcome,
     pub retry: JobRetry,
 }
@@ -1135,6 +1137,8 @@ fn parse_validated_buildkite_build(output: &str, url: &str) -> Result<ValidatedB
                     name: job["name"].as_str().map(str::to_owned),
                     step_key: job["step_key"].as_str().map(str::to_owned),
                     agent_name: job["agent"]["name"].as_str().map(str::to_owned),
+                    started_at: job["started_at"].as_str().map(str::to_owned),
+                    finished_at: job["finished_at"].as_str().map(str::to_owned),
                     outcome: JobOutcome {
                         state: job["state"].as_str().unwrap_or_default().to_owned(),
                         exit_status: job["exit_status"].as_i64(),
@@ -1156,7 +1160,10 @@ fn parse_validated_buildkite_build(output: &str, url: &str) -> Result<ValidatedB
             Some((
                 job["id"].as_str()?.to_owned(),
                 (
-                    job["agent"]["name"].as_str().map(str::to_owned),
+                    job["agent"]["hostname"]
+                        .as_str()
+                        .or_else(|| job["agent"]["name"].as_str())
+                        .map(str::to_owned),
                     job["agent"]["meta_data"]
                         .as_array()
                         .and_then(|tags| {

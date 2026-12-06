@@ -1070,9 +1070,7 @@ async fn maybe_spawn_ci_revision(
     let detailed = publisher.experiment_treated("ci_fix_detailed_brief", &root);
     let mut stored_log_excerpt = false;
     if detailed {
-        let detail = if attempt.failure_kind.as_deref().unwrap_or("pr_branch_ci") == "pr_branch_ci"
-            && attempt.attempt_kind == "fix"
-        {
+        let detail = if attempt.attempt_kind == "fix" {
             let first_log = std::sync::Mutex::new(None);
             let detail = match tokio::time::timeout(
                 std::time::Duration::from_secs(45),

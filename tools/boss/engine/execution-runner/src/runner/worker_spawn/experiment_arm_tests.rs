@@ -1502,6 +1502,7 @@ async fn ci_fix_detailed_brief_records_applied_and_specific_exclusions() {
                 error: Some("assertion failed".into()),
             }],
             log_tail: None,
+            context: Default::default(),
         }],
         recent_same_target: vec![],
         target_history: Some(crate::ci_log_reader::TargetHistoryStatus::Found),
@@ -1599,12 +1600,12 @@ async fn ci_fix_detailed_brief_records_applied_and_specific_exclusions() {
         Some(&TreatmentApplication::not_applied("failure_detail_unavailable"))
     );
 
-    // 3. Treated CI-fix revision on the queue-CI verification path -> queue_ci_verification.
+    // 3. Queue-CI revisions include the same captured failure evidence.
     let queue_path = compose_for_attempt("merge_queue_rebounce", Some(&detail_json), ExperimentArm::Treatment).await;
-    assert!(!queue_path.prompt_text.contains("### Detailed failure"));
+    assert!(queue_path.prompt_text.contains("### Detailed failure"));
     assert_eq!(
         queue_path.applications.get(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
-        Some(&TreatmentApplication::not_applied("queue_ci_verification"))
+        Some(&TreatmentApplication::applied(Some("prompt")))
     );
 
     // 4. Control / stopped CI-fix revision -> preserves assignment reason.

@@ -307,6 +307,9 @@ fn is_in_repo_build_file_error(line: &str) -> bool {
     if rest.starts_with("An error occurred during the fetch of repository")
         || rest.contains(DOWNLOAD_FAILURE_NEEDLE)
         || first_host_infra_signature(line).is_some()
+        // An action header names the BUILD declaration, not a defect in it.
+        // Its actual error (including host failures) follows on later lines.
+        || (rest.contains(" failed") && rest.contains("(Exit "))
     {
         return false;
     }

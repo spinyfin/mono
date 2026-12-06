@@ -67,6 +67,19 @@ pub struct JobDetail {
     /// associated diagnostic block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_tail: Option<String>,
+    #[serde(default)]
+    #[builder(default)]
+    pub context: JobContext,
+}
+
+/// Build coordinates and explicit collection failures, retained with the snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobContext {
+    pub build_number: Option<String>,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub infrastructure: Option<String>,
+    pub fetch_error: Option<String>,
 }
 
 /// One failing Bazel (or similar) target parsed from a job log.
@@ -125,9 +138,9 @@ pub struct CollectedFailureDetail {
 }
 
 /// Fetch up to [`MAX_JOBS`] failing-job logs. Log fetch failures, missing job
-/// ids, or exceeding [`MAX_JOBS`] record a fallback instead of replacing the
-/// control brief; per-job metadata misses, non-Bazel jobs, and unassociated
-/// diagnostics degrade gracefully within the job.
+/// ids, or exceeding [`MAX_JOBS`] record an explicit incomplete-collection notice.
+/// Per-job metadata misses, non-Bazel jobs, and unassociated diagnostics degrade
+/// gracefully within the job.
 pub async fn collect_failure_detail(
     failures: &[RequiredCheckFailure],
     make_reader: CiLogReaderFactory,
@@ -152,6 +165,9 @@ async fn collect_failure_detail_with_sink(
     for failure in failures.iter().take(MAX_JOBS) {
         let Some(job_id) = failure.provider_job_id.as_deref().filter(|id| !id.is_empty()) else {
             reason = Some("no_job_id");
+            let mut job = parse_job(failure, "");
+            job.context.fetch_error = Some("failing check has no provider job id".into());
+            jobs.push(job);
             continue;
         };
         let is_first_with_job = !first_with_job_seen;
@@ -174,9 +190,26 @@ async fn collect_failure_detail_with_sink(
                     job.agent = agent.or(job.agent);
                     job.os = os.or(job.os);
                 }
+                if let Ok(Some(build)) = reader.read_build_record().await
+                    && let Some(record) = build.job(job_id)
+                {
+                    job.name = record.name.clone().unwrap_or(job.name);
+                    job.agent = job.agent.or_else(|| record.agent_name.clone());
+                    job.context.started_at = record.started_at.clone();
+                    job.context.finished_at = record.finished_at.clone();
+                    job.context.infrastructure = infrastructure(log.as_str(), Some(&record.outcome));
+                }
                 jobs.push(job);
             }
-            _ => reason = Some("partial_fetch_failed"),
+            result => {
+                reason = Some("partial_fetch_failed");
+                let mut job = parse_job(failure, "");
+                job.context.fetch_error = Some(match result {
+                    Err(err) => clip(&format!("{err:#}"), MAX_ERROR_CHARS),
+                    Ok(_) => "provider returned an empty log".into(),
+                });
+                jobs.push(job);
+            }
         }
     }
     if failures.is_empty() {
@@ -314,7 +347,7 @@ pub fn parse_job(failure: &RequiredCheckFailure, log: &str) -> JobDetail {
     let (agent, os) = parse_agent_os(log);
     let targets = parse_targets(log);
     let log_tail = if targets.is_empty() || targets.iter().any(|target| target.error.is_none()) {
-        capped_tail(log)
+        first_error_excerpt(log).or_else(|| capped_tail(log))
     } else {
         None
     };
@@ -328,7 +361,37 @@ pub fn parse_job(failure: &RequiredCheckFailure, log: &str) -> JobDetail {
         os,
         targets,
         log_tail,
+        context: JobContext {
+            build_number: super::parse_buildkite_build_id(&failure.target_url),
+            infrastructure: infrastructure(log, None),
+            ..Default::default()
+        },
     }
+}
+
+fn infrastructure(log: &str, outcome: Option<&super::JobOutcome>) -> Option<String> {
+    let evidence = super::transient::JobEvidence {
+        state: outcome.map_or("failed", |o| o.state.as_str()).to_owned(),
+        exit_status: outcome.and_then(|o| o.exit_status),
+        signal_reason: outcome.and_then(|o| o.signal_reason.clone()),
+        log_tail: Some(log.to_owned()),
+    };
+    match super::transient::classify_job(&evidence) {
+        super::transient::Verdict::Transient {
+            signal,
+            summary,
+            evidence,
+        } => Some(format!("{}: {summary} ({evidence})", signal.as_str())),
+        _ => None,
+    }
+}
+
+fn first_error_excerpt(log: &str) -> Option<String> {
+    let lines: Vec<_> = log.lines().collect();
+    let start = lines
+        .iter()
+        .position(|line| line.starts_with("ERROR:") || decisive(line) || line.contains("rustc-LLVM ERROR:"))?;
+    excerpt_around(&lines, start.saturating_sub(2))
 }
 
 fn capped_tail(log: &str) -> Option<String> {
@@ -434,7 +497,14 @@ fn parse_targets(log: &str) -> Vec<TargetDetail> {
                 .filter(|(_, (_, owner))| owner == &label)
                 .find_map(|(block, (start, _))| {
                     let end = blocks.get(block + 1).map_or(lines.len(), |(n, _)| *n);
-                    diagnostic_excerpt(&lines, *start, end)
+                    if lines[*start].contains("Test output for ") {
+                        let end = (*start + 1..end)
+                            .find(|&n| lines[n].starts_with("===================="))
+                            .unwrap_or(end);
+                        test_log_excerpt(&lines, *start, end)
+                    } else {
+                        diagnostic_excerpt(&lines, *start, end)
+                    }
                 })
                 .or_else(|| {
                     (single_target && blocks.is_empty())
@@ -446,8 +516,24 @@ fn parse_targets(log: &str) -> Vec<TargetDetail> {
         .collect()
 }
 
+fn test_log_excerpt(lines: &[&str], start: usize, end: usize) -> Option<String> {
+    let first = diagnostic_excerpt(lines, start, end);
+    if end - start <= MAX_ERROR_LINES {
+        return first.or_else(|| excerpt_around(&lines[..end], start));
+    }
+    // Preserve the test.log failure summary as well as the first assertion.
+    let tail = lines[end.saturating_sub(8).max(start)..end].join("\n");
+    Some(format!(
+        "{}\n… test output tail …\n{}",
+        clip(first.as_deref().unwrap_or(lines[start]), 900),
+        clip(&tail, 500)
+    ))
+}
+
 fn diagnostic_excerpt(lines: &[&str], start: usize, end: usize) -> Option<String> {
-    let diagnostic = (start..end).find(|&n| decisive(lines[n]))?;
+    let diagnostic = (start..end)
+        .find(|&n| decisive(lines[n]))
+        .or_else(|| (start..end).find(|&n| lines[n].starts_with("ERROR:")))?;
     excerpt_around(&lines[..end], diagnostic.saturating_sub(2).max(start))
 }
 
@@ -582,21 +668,26 @@ fn append_indented_block(section: &mut String, text: &str) {
 /// Render complete bounded evidence sections, reserving guardrails and the omission notice.
 pub fn format_detailed_brief(json: &str) -> Option<String> {
     let detail = FailureDetail::from_json(json)?;
-    if !detail.ok {
-        return None;
-    }
     let mut out = String::from(
         "### Detailed failure\n\n#### Guardrails\n\n\
+        - Reproduce only the failing targets named below, using the narrowest set. Do not run full Bazel or Clippy sweeps. \
+        If no target is identified, obtain the missing job evidence before attempting a local reproduction.\n\
         - Fix the root cause of the failing check. Do not raise budgets, thresholds or timeouts; \
         do not add retries; do not skip or tag out tests; do not bypass caches.\n\
         - If the failure looks pre-existing on main or flaky rather than caused by this PR, \
         stop and report the evidence. Do not change unrelated code.\n\n",
     );
+    if !detail.ok {
+        out.push_str(&format!(
+            "CI log collection incomplete: {}.\n\n",
+            clip(detail.reason.as_deref().unwrap_or("unknown collection failure"), 300)
+        ));
+    }
     out.push_str(&format_target_history(&detail));
     let total: usize = detail.jobs.iter().map(|j| j.targets.len().max(1)).sum();
     let mut shown = 0;
     for job in &detail.jobs {
-        let header = format!(
+        let mut header = format!(
             "- `{}` — {} ({}): {} (job `{}`)\n  host/agent: `{}`; OS: `{}`\n",
             clip(&job.name, 160),
             clip(&job.conclusion, 40),
@@ -606,6 +697,20 @@ pub fn format_detailed_brief(json: &str) -> Option<String> {
             clip(job.agent.as_deref().unwrap_or("unknown"), 100),
             clip(job.os.as_deref().unwrap_or("unknown"), 100),
         );
+        header.push_str(&format!(
+            "  build: `{}`; started: `{}`; finished: `{}`\n",
+            clip(job.context.build_number.as_deref().unwrap_or("unknown"), 40),
+            clip(job.context.started_at.as_deref().unwrap_or("unavailable"), 60),
+            clip(job.context.finished_at.as_deref().unwrap_or("unavailable"), 60),
+        ));
+        if let Some(classification) = &job.context.infrastructure {
+            header.push_str("  Infrastructure classification (do not reproduce locally):\n");
+            append_indented_block(&mut header, classification);
+        }
+        if let Some(reason) = &job.context.fetch_error {
+            header.push_str("  CI job log could not be fetched:\n");
+            append_indented_block(&mut header, reason);
+        }
         if job.targets.is_empty() {
             let mut section = header;
             if let Some(tail) = &job.log_tail {
@@ -728,8 +833,9 @@ ERROR: //foo:lib: building failed
     }
 
     #[test]
-    fn format_detailed_brief_none_on_fallback() {
-        assert!(format_detailed_brief(&FailureDetail::fallback("log_fetch_failed").to_json()).is_none());
+    fn format_detailed_brief_reports_fallback() {
+        let brief = format_detailed_brief(&FailureDetail::fallback("log_fetch_failed").to_json()).unwrap();
+        assert!(brief.contains("CI log collection incomplete: log_fetch_failed"));
         assert!(format_detailed_brief("not json").is_none());
     }
 
@@ -752,6 +858,7 @@ ERROR: //foo:lib: building failed
                     error: Some("assertion failed".into()),
                 }],
                 log_tail: None,
+                context: JobContext::default(),
             }],
             recent_same_target: vec![RecentTargetFailure {
                 label: "//foo:bar".into(),
@@ -950,7 +1057,7 @@ TIMEOUT: //pkg:slow_test (Timeout)
         let script = dir.path().join("provider");
         std::fs::write(&script, r#"#!/bin/sh
 case "$2" in
-/pipelines/pipe/builds/7) mkdir "$(dirname "$0")/fetched" || exit 1; echo '{"web_url":"https://buildkite.com/org/pipe/builds/7","jobs":[{"id":"j","agent":{"name":"structured-agent","meta_data":["queue=ci","os=macos"]}}]}' ;;
+/pipelines/pipe/builds/7) mkdir "$(dirname "$0")/fetched" || exit 1; echo '{"web_url":"https://buildkite.com/org/pipe/builds/7","number":7,"jobs":[{"type":"script","id":"j","name":"Bazel tests","started_at":"2026-12-06T10:00:00Z","finished_at":"2026-12-06T10:01:00Z","agent":{"name":"structured-agent","hostname":"ci-host","meta_data":["queue=ci","os=macos"]}}]}' ;;
 repos/org/repo/actions/jobs/j) echo '{"runner_name":"structured-runner","labels":["self-hosted","Linux"]}' ;;
 *) exit 1 ;;
 esac
@@ -964,10 +1071,15 @@ esac
         );
         assert_eq!(
             bk.read_host("j").await.unwrap(),
-            (Some("structured-agent".into()), Some("macos".into()))
+            (Some("ci-host".into()), Some("macos".into()))
         );
         // A second provider fetch would fail: both lookups must share the build.
-        assert_eq!(bk.read_host("j").await.unwrap().0.as_deref(), Some("structured-agent"));
+        assert_eq!(bk.read_host("j").await.unwrap().0.as_deref(), Some("ci-host"));
+        let record = bk.read_build_record().await.unwrap().unwrap();
+        assert_eq!(record.number, 7);
+        let job = record.job("j").unwrap();
+        assert_eq!(job.started_at.as_deref(), Some("2026-12-06T10:00:00Z"));
+        assert_eq!(job.finished_at.as_deref(), Some("2026-12-06T10:01:00Z"));
         assert!(
             crate::parse_validated_buildkite_build(
                 r#"{"web_url":"https://buildkite.com/other/pipe/builds/7","jobs":[]}"#,
@@ -1168,3 +1280,7 @@ esac
         assert!(brief.contains("not evidence the target is stable"));
     }
 }
+
+#[cfg(test)]
+#[path = "failure_detail_evidence_tests.rs"]
+mod evidence_tests;

@@ -1056,6 +1056,7 @@ mod tests {
                 signal_reason: None,
             },
             retry: JobRetry::default(),
+            ..Default::default()
         }
     }
 

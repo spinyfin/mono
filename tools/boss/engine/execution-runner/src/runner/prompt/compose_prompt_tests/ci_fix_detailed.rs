@@ -37,6 +37,7 @@ fn ok_detail_json() -> String {
                 ),
             }],
             log_tail: None,
+            context: Default::default(),
         }],
         recent_same_target: vec![crate::ci_log_reader::RecentTargetFailure {
             label: "//tools/boss/engine/core:memory_budget_test".into(),
@@ -88,7 +89,19 @@ fn treated_ci_fix_brief_renders_jobs_targets_and_guardrails() {
 }
 
 #[test]
-fn treated_ci_fix_brief_falls_back_to_control_when_detail_is_not_ok() {
+fn treated_queue_ci_reproduces_named_targets_without_whole_job_sweeps() {
+    let mut attempt = sample_ci_attempt();
+    attempt.failure_kind = Some("merge_queue_rebounce".into());
+    attempt.failure_detail = Some(ok_detail_json());
+    let prompt = treated_prompt(&attempt);
+    assert!(prompt.contains("### Detailed failure"));
+    assert!(prompt.contains("reproduce only the failing targets named in Detailed failure"));
+    assert!(!prompt.contains("A fast whole-job failure requires"));
+    assert!(!prompt.contains("a fast whole-job failure requires"));
+}
+
+#[test]
+fn treated_ci_fix_brief_reports_collection_failure() {
     for reason in [
         "log_fetch_failed",
         "host_fetch_failed",
@@ -103,12 +116,12 @@ fn treated_ci_fix_brief_falls_back_to_control_when_detail_is_not_ok() {
             "fallback must keep today's check list:\n{prompt}",
         );
         assert!(
-            prompt.contains("ERROR: test failed at line 42"),
-            "fallback must keep today's log tail:\n{prompt}",
+            prompt.contains(reason),
+            "collection failure reason must be visible:\n{prompt}",
         );
         assert!(
-            !prompt.contains("### Detailed failure"),
-            "fallback must not render a detailed section:\n{prompt}",
+            prompt.contains("CI log collection incomplete"),
+            "collection failure must be explicit:\n{prompt}",
         );
     }
 }

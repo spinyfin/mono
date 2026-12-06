@@ -1992,7 +1992,7 @@ fn compose_merge_order_preservation_fragment(merged_siblings: &[String]) -> Stri
     out
 }
 
-fn compose_queue_ci_fragment(attempt: &CiRemediation, bazel_workspace: Option<bool>) -> String {
+fn compose_queue_ci_fragment(attempt: &CiRemediation, bazel_workspace: Option<bool>, detailed: bool) -> String {
     let mut out = format!(
         "\n## Merge-queue CI verification\n\nFailure source: the failing merge-queue build, its jobs and logs below. The PR head's checks are not evidence.\n\nPR: {}\nBranch: `{}`\nAttempt: `{}`\nQueue commit: `{}`\n\n### Failing required checks\n\n",
         attempt.pr_url,
@@ -2032,6 +2032,11 @@ fn compose_queue_ci_fragment(attempt: &CiRemediation, bazel_workspace: Option<bo
             "<the command the engine accepts for this job>",
             "<command result summary with the real exit code>",
         ),
+    };
+    let step3 = if detailed {
+        "3. On that main-rebased tree, reproduce only the failing targets named in Detailed failure, using the narrowest set. Use `bazel test` for failed test targets and `bazel build` (with Clippy when applicable) for failed build targets. Do not run full Bazel or Clippy sweeps. If targets or job evidence are missing, obtain that evidence first; if it is unavailable, use the evidence-unavailable escalation below instead of a broad local sweep. Include all shards of the named targets and preserve caches. Record each command, output and real exit code. A passing rerun on the old PR branch does not count."
+    } else {
+        step3
     };
     out.push_str(crate::work::queue_ci_evidence::EVIDENCE_UNAVAILABLE);
     out.push_str(&format!(
@@ -2410,14 +2415,21 @@ fn compose_ci_remediation_fragment_with_evidence(
     applications: &mut crate::work::TreatmentApplications,
 ) -> String {
     if crate::work::queue_ci_evidence::queue_ci_verification_required(attempt) {
+        let detail = detailed
+            .then(|| ci_fix_detailed::try_render_detailed_failure(attempt))
+            .flatten();
         super::worker_spawn::application::decision(
             applications,
             crate::feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT,
-            false,
-            None,
-            "queue_ci_verification",
+            detail.is_some(),
+            Some("prompt"),
+            "failure_detail_unavailable",
         );
-        return compose_queue_ci_fragment(attempt, bazel_workspace);
+        let mut fragment = compose_queue_ci_fragment(attempt, bazel_workspace, detail.is_some());
+        if let Some(detail) = detail {
+            fragment.push_str(&detail);
+        }
+        return fragment;
     }
     let is_trunk_eviction = attempt.failure_kind.as_deref() == Some("trunk_queue_eviction");
     let detailed_section = if detailed {
@@ -2742,7 +2754,7 @@ fn compose_ci_remediation_prompt(
     prompt.push_str(project_terms_directive().trim_start());
 
     if crate::work::queue_ci_evidence::queue_ci_verification_required(attempt) {
-        prompt.push_str(&compose_queue_ci_fragment(attempt, bazel_workspace));
+        prompt.push_str(&compose_queue_ci_fragment(attempt, bazel_workspace, false));
         prompt.push_str(check_bypass_prohibition(slim_worker_brief));
         return prompt;
     }
