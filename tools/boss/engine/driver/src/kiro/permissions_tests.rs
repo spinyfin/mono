@@ -1244,10 +1244,14 @@ async fn adapter_reported_failure_writes_sanitized_sidecar_forwards_minimal_even
         .unwrap();
     let adapter = runtime.control_dir.join(PERMISSION_ADAPTER_FILENAME);
     let policy_path = policy_path_for_control(&runtime.control_dir);
-    let policy = fs::read_to_string(&policy_path).unwrap();
     let event_log = fx._temp.path().join("relay-failure-events.jsonl");
-    let script = format!(
-        r#"
+    let script_path = fx._temp.path().join("relay-failure.py");
+    // Linux caps a single argv string at 128 KiB (MAX_ARG_STRLEN). The generated
+    // policy is larger than that, so the script must read it from disk.
+    fs::write(
+        &script_path,
+        format!(
+            r#"
 import importlib.util, json
 spec = importlib.util.spec_from_file_location("adapter", {adapter:?})
 mod = importlib.util.module_from_spec(spec)
@@ -1259,14 +1263,15 @@ payload = {{
     "permission": {{"capability": "fs_read"}},
     "tool_input": {{"path": "/tmp/secret-file.txt", "content": "SENSITIVE_FILE_BODY"}},
 }}
-policy = json.loads({policy:?})
+policy = json.loads(open({policy_path:?}).read())
 long_exc = "forced adapter crash token=super_secret_token_value Bearer secret_jwt_123 " + ("x" * 400)
 mod.report_relay_failure(long_exc, payload, policy)
 "#
-    );
+        ),
+    )
+    .unwrap();
     let out = Command::new("python3")
-        .arg("-c")
-        .arg(script)
+        .arg(&script_path)
         .env("BOSS_TEST_EVENT_LOG", &event_log)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1371,8 +1376,11 @@ async fn sanitize_relay_detail_redacts_quoted_and_compound_credentials_and_main_
     let adapter = runtime.control_dir.join(PERMISSION_ADAPTER_FILENAME);
     let policy_path = policy_path_for_control(&runtime.control_dir);
     let event_log = fx._temp.path().join("relay-redact-events.jsonl");
-    let script = format!(
-        r#"
+    let script_path = fx._temp.path().join("relay-redact.py");
+    fs::write(
+        &script_path,
+        format!(
+            r#"
 import importlib.util, io, json, sys
 spec = importlib.util.spec_from_file_location("adapter", {adapter:?})
 mod = importlib.util.module_from_spec(spec)
@@ -1406,10 +1414,11 @@ sys.stdin = io.StringIO(json.dumps({{
 }}))
 mod.main()
 "#
-    );
+        ),
+    )
+    .unwrap();
     let out = Command::new("python3")
-        .arg("-c")
-        .arg(script)
+        .arg(&script_path)
         .env("BOSS_KIRO_POLICY", &policy_path)
         .env("BOSS_RUN_ID", run_id)
         .env("BOSS_TEST_EVENT_LOG", &event_log)
