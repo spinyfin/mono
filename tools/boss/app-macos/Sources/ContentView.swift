@@ -792,9 +792,12 @@ struct ContentView: View {
             // window chrome so the kanban, sidebar, and toolbar stay put.
             // Same trigger while collapsed: the 88pt strip shows a compact
             // glyph; expanding restores the copy and Reset control.
-            if model.isConnected, let installedVersion = model.coordinatorUpdateAvailable {
+            if model.isConnected, model.hasCoordinatorUpdateAvailable {
                 CoordinatorUpdateBanner(
-                    installedVersion: installedVersion,
+                    installedClaudeVersion: model.coordinatorUpdateAvailable,
+                    installedAdapterVersion: model.coordinatorAdapterUpdateAvailable,
+                    willAutoUpgradeWhenIdle: model.attachedCoordinatorBackend == .chat
+                        && model.isCoordinatorAutoUpgradeEnabled,
                     onReset: {
                         model.logCoordinatorReset("gesture", source: "update_banner")
                         showCoordinatorResetConfirmFromBanner = true

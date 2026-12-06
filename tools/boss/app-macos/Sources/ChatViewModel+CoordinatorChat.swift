@@ -32,6 +32,10 @@ extension ChatViewModel {
         coordinatorChat.switchToTerminalCoordinator = { [weak self] in
             self?.switchCoordinatorToTerminalBackend()
         }
+        coordinatorChat.reportDraftState = { [weak self] hasDraft in
+            guard let self, self.isAppSessionRegistered else { return }
+            self.engine.sendReportCoordinatorDraftState(hasDraft: hasDraft)
+        }
     }
 
     /// Turn off `coordinator_native_chat` and replace any attached chat

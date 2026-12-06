@@ -295,4 +295,61 @@ final class CoordinatorBackendAttachTests: XCTestCase {
         }
         XCTAssertEqual(outboundRequestIds, ["r-unknown", "r-empty", "r-null", "r-number"])
     }
+
+    @MainActor
+    func testEngineClientDecodesAdapterUpdateVersionAndViewModelTracksSetting() async throws {
+        let client = EngineClient(socketPath: "/tmp/unused-coordinator-adapter-update-test.sock")
+        var received: [EngineCoordinatorAttachRequest] = []
+        let expectation = XCTestExpectation(description: "decoded attach_coordinator_pane with adapter version")
+        client.onEvent = { event in
+            if case let .engineRequest(_, .attachCoordinatorPane(req)) = event {
+                received.append(req)
+                expectation.fulfill()
+            }
+        }
+
+        let line = """
+        {"request_id":null,"payload":{"type":"engine_request","request_id":"r-upg","request":{"kind":"attach_coordinator_pane","session_name":"boss-coordinator","spawn_token":"tok-upg","model":"opus","tmux_program":"/opt/homebrew/bin/tmux","tmux_socket_path":"/tmp/t.sock","coordinator_update_available_version":"2.1.337","coordinator_adapter_update_available_version":"0.110.0-boss.3","backend":"chat"}}}
+        """
+        client.consumeLineForTesting(line)
+        await fulfillment(of: [expectation], timeout: 2.0)
+
+        let req = try XCTUnwrap(received.first)
+        XCTAssertEqual(req.newerInstalledClaudeVersion, "2.1.337")
+        XCTAssertEqual(req.newerInstalledAdapterVersion, "0.110.0-boss.3")
+        XCTAssertEqual(req.backend, .chat)
+
+        let vm = ChatViewModel(socketPath: "/tmp/unused-coordinator-adapter-vm-test.sock")
+        XCTAssertFalse(vm.hasCoordinatorUpdateAvailable)
+        XCTAssertTrue(vm.isCoordinatorAutoUpgradeEnabled, "matches engine default before settings arrive")
+
+        vm.coordinatorPaneAttached(req)
+        XCTAssertEqual(vm.coordinatorUpdateAvailable, "2.1.337")
+        XCTAssertEqual(vm.coordinatorAdapterUpdateAvailable, "0.110.0-boss.3")
+        XCTAssertTrue(vm.hasCoordinatorUpdateAvailable)
+
+        vm.engineSettings = [
+            EngineSetting(
+                key: "coordinator.auto_upgrade_when_idle",
+                description: "Automatically upgrade the coordinator chat session while idle.",
+                defaultEnabled: true,
+                enabled: false
+            ),
+        ]
+        XCTAssertFalse(vm.isCoordinatorAutoUpgradeEnabled)
+
+        vm.coordinatorPaneAttached(EngineCoordinatorAttachRequest(
+            sessionName: "boss-coordinator",
+            spawnToken: "tok-upg-2",
+            model: "opus",
+            tmuxProgram: "/opt/homebrew/bin/tmux",
+            tmuxSocketPath: "/tmp/t.sock",
+            newerInstalledClaudeVersion: nil,
+            newerInstalledAdapterVersion: "0.110.0-boss.4",
+            backend: .chat
+        ))
+        XCTAssertNil(vm.coordinatorUpdateAvailable)
+        XCTAssertEqual(vm.coordinatorAdapterUpdateAvailable, "0.110.0-boss.4")
+        XCTAssertTrue(vm.hasCoordinatorUpdateAvailable)
+    }
 }

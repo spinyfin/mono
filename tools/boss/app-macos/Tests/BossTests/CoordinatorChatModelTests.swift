@@ -973,4 +973,74 @@ final class CoordinatorChatModelTests: XCTestCase {
         XCTAssertEqual(model.transcriptItems.map(\.id), ["msg-1", "tool-1", "msg-2"])
         XCTAssertEqual(model.connectionState.usage, usage2)
     }
+
+    @MainActor
+    func testDraftStateReportsOnRegistrationAttachTransitionsAndReconnect() {
+        let vm = ChatViewModel(socketPath: "/tmp/unused-draft-report-test.sock")
+        vm.engine.simulateConnectedForTesting = true
+        var draftPayloads: [Bool] = []
+        vm.engine.outboundRecorder = { payload in
+            if payload["type"] as? String == "report_coordinator_draft_state",
+               let hasDraft = payload["has_draft"] as? Bool {
+                draftPayloads.append(hasDraft)
+            }
+        }
+
+        // Before registration, editing the composer must not send reports.
+        vm.coordinatorChat.draft = "unsent before connect"
+        XCTAssertTrue(draftPayloads.isEmpty)
+
+        // Registration reports the current draft state immediately.
+        vm.isAppSessionRegistered = true
+        vm.coordinatorChat.appSessionRegistered()
+        XCTAssertEqual(draftPayloads, [true])
+
+        // Additional typing while draft remains non-blank does not spam reports.
+        vm.coordinatorChat.draft = "unsent before connect — more text"
+        XCTAssertEqual(draftPayloads, [true])
+
+        // Clearing to whitespace-only transitions has_draft -> false.
+        vm.coordinatorChat.draft = "   \n  "
+        XCTAssertEqual(draftPayloads, [true, false])
+
+        // Further whitespace edits stay false without duplicate reports.
+        vm.coordinatorChat.draft = ""
+        XCTAssertEqual(draftPayloads, [true, false])
+
+        // Staged image attachments alone also count as an unsent draft.
+        let attachment = CoordinatorChatDraftAttachment(
+            id: "att-1",
+            fileURL: URL(fileURLWithPath: "/tmp/nonexistent-draft-test.png"),
+            filename: "shot.png",
+            isStaged: false
+        )
+        vm.coordinatorChat.addDraftAttachments([attachment])
+        XCTAssertEqual(draftPayloads, [true, false, true])
+
+        vm.coordinatorChat.removeDraftAttachment(id: "att-1")
+        XCTAssertEqual(draftPayloads, [true, false, true, false])
+
+        // Attaching the chat backend re-reports current state for the new session.
+        vm.coordinatorPaneAttached(EngineCoordinatorAttachRequest(
+            sessionName: "boss-coordinator",
+            spawnToken: "tok-chat-1",
+            model: "opus",
+            tmuxProgram: "/opt/homebrew/bin/tmux",
+            tmuxSocketPath: "/tmp/t.sock",
+            newerInstalledClaudeVersion: nil,
+            backend: .chat
+        ))
+        XCTAssertEqual(draftPayloads, [true, false, true, false, false])
+
+        // Disconnect clears cached state; edits while disconnected do not send;
+        // re-registration reports the current draft state again.
+        vm.isAppSessionRegistered = false
+        vm.coordinatorChat.connectionLost()
+        vm.coordinatorChat.draft = "typed while offline"
+        XCTAssertEqual(draftPayloads, [true, false, true, false, false])
+
+        vm.isAppSessionRegistered = true
+        vm.coordinatorChat.appSessionRegistered()
+        XCTAssertEqual(draftPayloads, [true, false, true, false, false, true])
+    }
 }

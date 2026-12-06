@@ -638,9 +638,13 @@ final class CoordinatorChatModel: ObservableObject {
 
     /// The composer's text. Held here rather than in the view so it survives
     /// the panel being unmounted while collapsed and app-side reconnects.
-    @Published var draft: String = ""
+    @Published var draft: String = "" {
+        didSet { reportDraftStateIfChanged() }
+    }
     /// Images staged in the composer (paste, drop, or a Stop/Edit restore).
-    @Published var draftAttachments: [CoordinatorChatDraftAttachment] = []
+    @Published var draftAttachments: [CoordinatorChatDraftAttachment] = [] {
+        didSet { reportDraftStateIfChanged() }
+    }
     /// Messages sent from this app that the conversation has not yet echoed:
     /// pending, queued, or failed. Delivered messages leave this list and
     /// appear as ordinary operator items.
@@ -680,6 +684,15 @@ final class CoordinatorChatModel: ObservableObject {
     var answerPermissionRequest: (String, String) -> String? = { _, _ in nil }
     /// Produces the idempotency key for a send.
     var makeClientMessageId: () -> String = { UUID().uuidString }
+    /// Reports composer draft presence to the engine for idle auto-upgrade gating.
+    var reportDraftState: (Bool) -> Void = { _ in }
+
+    /// True when the composer currently holds non-blank text or staged
+    /// attachments. Reported to the engine so automatic idle upgrades never
+    /// interrupt an unsent message.
+    var hasUnsentDraft: Bool {
+        !Self.isBlank(draft) || !draftAttachments.isEmpty
+    }
 
     /// True when `workBossPanel` should mount `CoordinatorChatPanel` instead of
     /// the terminal pane — either because the chat backend is live or because
@@ -692,6 +705,7 @@ final class CoordinatorChatModel: ObservableObject {
     private let publishInterval: Duration
     private var isAppRegistered = false
     private var isSubscribed = false
+    private var lastReportedDraftState: Bool?
 
     /// Authoritative, gap-free watermark from the latest completed `Fetch`
     /// snapshot for the current generation. Resync and gap recovery always
@@ -765,6 +779,7 @@ final class CoordinatorChatModel: ObservableObject {
     func appSessionRegistered() {
         isConnected = true
         isAppRegistered = true
+        reportDraftStateIfChanged(force: true)
         ensureSubscribed()
         // Fetch once after registration so a startup failure recorded before
         // Subscribe arrived (or an already-running chat generation) is observed
@@ -783,6 +798,7 @@ final class CoordinatorChatModel: ObservableObject {
             let wasActive = isBackendActive
             isBackendActive = true
             failureReason = nil
+            reportDraftStateIfChanged(force: true)
             ensureSubscribed()
             if !wasActive || !hasCompletedInitialFetch || generation == nil || items.isEmpty {
                 requestFetch(afterSeq: 0)
@@ -816,6 +832,7 @@ final class CoordinatorChatModel: ObservableObject {
         isConnected = false
         isAppRegistered = false
         isSubscribed = false
+        lastReportedDraftState = nil
         isSwitchingToTerminal = false
         pendingSwitchRequestId = nil
         attachedBackend = nil
@@ -1583,6 +1600,16 @@ final class CoordinatorChatModel: ObservableObject {
     }
 
     // MARK: - Internal Helpers
+
+    private func reportDraftStateIfChanged(force: Bool = false) {
+        guard isAppRegistered else { return }
+        let current = hasUnsentDraft
+        if !force, lastReportedDraftState == current {
+            return
+        }
+        lastReportedDraftState = current
+        reportDraftState(current)
+    }
 
     private func supersedePendingFetch() {
         if let pending = pendingFetchRequestId {

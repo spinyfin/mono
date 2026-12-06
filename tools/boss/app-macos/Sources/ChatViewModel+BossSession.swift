@@ -26,6 +26,7 @@ extension ChatViewModel {
         attachedCoordinatorSpawnToken = request.spawnToken
         attachedCoordinatorBackend = request.backend
         coordinatorUpdateAvailable = request.newerInstalledClaudeVersion
+        coordinatorAdapterUpdateAvailable = request.newerInstalledAdapterVersion
         refreshCoordinatorModelRecreateConfirmation()
         coordinatorChat.coordinatorAttached(backend: request.backend)
     }

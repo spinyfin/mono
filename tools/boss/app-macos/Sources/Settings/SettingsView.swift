@@ -427,7 +427,10 @@ private struct WorkerSettingsPane: View {
     }
 
     private var coordinatorSettings: [EngineSetting] {
-        chatModel.engineSettings.filter { $0.key == "coordinator.direct_developer_mode" }
+        chatModel.engineSettings.filter {
+            $0.key == "coordinator.direct_developer_mode"
+                || $0.key == "coordinator.auto_upgrade_when_idle"
+        }
     }
 
     var body: some View {
@@ -547,6 +550,8 @@ private struct SettingToggleRow: View {
             return "Default new PRs to draft mode"
         case "coordinator.direct_developer_mode":
             return "Direct Boss developer mode"
+        case "coordinator.auto_upgrade_when_idle":
+            return "Automatically upgrade coordinator when idle"
         default:
             return key
         }

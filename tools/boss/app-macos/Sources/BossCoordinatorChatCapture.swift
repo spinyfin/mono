@@ -79,7 +79,80 @@ enum BossCoordinatorChatCapture {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
         let model = CoordinatorChatModel()
         let captureAgents = CommandLine.arguments.contains("--capture-background-agents")
-        if CommandLine.arguments.contains("--capture-agent-messages") {
+        let captureAutoUpgradeNotice = CommandLine.arguments.contains("--capture-auto-upgrade-notice")
+        if captureAutoUpgradeNotice {
+            model.loadFixture(
+                items: [
+                    CoordinatorChatItem(
+                        id: "notice-1",
+                        seq: 1,
+                        updatedSeq: 1,
+                        tsMs: 1_795_000_000_001,
+                        kind: .notice(CoordinatorChatNoticeItem(
+                            noticeKind: .sessionStarted,
+                            text: "Coordinator session started",
+                            postTokens: nil,
+                            preTokens: nil,
+                            trigger: nil
+                        ))
+                    ),
+                    CoordinatorChatItem(
+                        id: "intent-notice-1",
+                        seq: 2,
+                        updatedSeq: 2,
+                        tsMs: 1_795_000_000_002,
+                        kind: .notice(CoordinatorChatNoticeItem(
+                            noticeKind: .info,
+                            text: "Coordinator upgraded automatically from 2.1.300 to 2.1.337 while idle.",
+                            postTokens: nil,
+                            preTokens: nil,
+                            trigger: nil
+                        ))
+                    ),
+                    CoordinatorChatItem(
+                        id: "intent-notice-2",
+                        seq: 3,
+                        updatedSeq: 3,
+                        tsMs: 1_795_000_000_003,
+                        kind: .notice(CoordinatorChatNoticeItem(
+                            noticeKind: .info,
+                            text: "Coordinator upgraded automatically while idle (Claude Code 2.1.300 to 2.1.337, ACP adapter 0.110.0-boss.1 to 0.110.0-boss.2).",
+                            postTokens: nil,
+                            preTokens: nil,
+                            trigger: nil
+                        ))
+                    ),
+                    CoordinatorChatItem(
+                        id: "msg-4",
+                        seq: 4,
+                        updatedSeq: 4,
+                        tsMs: 1_795_000_000_004,
+                        kind: .message(CoordinatorChatMessageItem(
+                            role: .coordinator,
+                            text: "Ready on the upgraded session with your latest handoff loaded.",
+                            clientMessageId: nil,
+                            messageId: "m-4",
+                            sender: nil
+                        ))
+                    ),
+                ],
+                state: CoordinatorChatConnectionState(
+                    authState: .authenticated,
+                    cancelRequested: false,
+                    lastSeq: 4,
+                    phase: .idle,
+                    supportsAsyncTasks: true,
+                    supportsBackgroundSubagents: true,
+                    agentName: "claude-agent-acp",
+                    agentVersion: "0.110.0-boss.2",
+                    mode: "auto",
+                    model: "claude-opus-4-6",
+                    sessionId: "fixture-session-upgraded",
+                    usage: fixtureUsage()
+                ),
+                inProgress: nil
+            )
+        } else if CommandLine.arguments.contains("--capture-agent-messages") {
             model.loadFixture(items: BossCoordinatorChatSourceFixtures.items())
         } else if captureAgents || CommandLine.arguments.contains("--capture-foreground-agents") {
             BossCoordinatorChatAgentFixtures.load(
@@ -253,7 +326,9 @@ enum BossCoordinatorChatCapture {
         }
 
         let size: NSSize
-        if captureAgents {
+        if captureAutoUpgradeNotice {
+            size = NSSize(width: 420, height: 520)
+        } else if captureAgents {
             size = NSSize(width: 480, height: scenario == .activity ? 1900 : 1100)
         } else {
             size = switch scenario {
@@ -272,6 +347,7 @@ enum BossCoordinatorChatCapture {
             model.apply(CoordinatorChatTopicEvent(generation: model.generation ?? "fixture", update: .state(state)))
         }
 
+        let captureUpdateBanner = CommandLine.arguments.contains("--capture-update-banner")
         let captureWindow = NSWindow(
             contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.titled],
@@ -279,11 +355,20 @@ enum BossCoordinatorChatCapture {
             defer: false
         )
         captureWindow.title = "Boss [agent capture]"
-        captureWindow.contentView = NSHostingView(
-            rootView: CoordinatorChatPanel(model: model)
+        let rootView = VStack(spacing: 0) {
+            if captureUpdateBanner {
+                CoordinatorUpdateBanner(
+                    installedClaudeVersion: "2.1.337",
+                    installedAdapterVersion: "0.110.0-boss.3",
+                    willAutoUpgradeWhenIdle: true,
+                    onReset: {}
+                )
+            }
+            CoordinatorChatPanel(model: model)
                 .environment(\.coordinatorChatDetailsStartExpanded, scenario == .activity)
-                .frame(width: size.width, height: size.height)
-        )
+        }
+        .frame(width: size.width, height: size.height)
+        captureWindow.contentView = NSHostingView(rootView: rootView)
         window = captureWindow
         captureWindow.contentView?.layoutSubtreeIfNeeded()
 
@@ -308,6 +393,19 @@ enum BossCoordinatorChatCapture {
                 kind: .notice(CoordinatorChatNoticeItem(
                     noticeKind: .sessionStarted,
                     text: "Coordinator session started",
+                    postTokens: nil,
+                    preTokens: nil,
+                    trigger: nil
+                ))
+            ),
+            CoordinatorChatItem(
+                id: "intent-notice-1",
+                seq: 1,
+                updatedSeq: 1,
+                tsMs: 1_795_000_000_001,
+                kind: .notice(CoordinatorChatNoticeItem(
+                    noticeKind: .info,
+                    text: "Coordinator upgraded automatically from 2.1.300 to 2.1.337 while idle.",
                     postTokens: nil,
                     preTokens: nil,
                     trigger: nil
