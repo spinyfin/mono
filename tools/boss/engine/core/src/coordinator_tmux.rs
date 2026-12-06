@@ -1205,25 +1205,12 @@ async fn start_new(spawn: &CoordinatorSpawn<'_>, reason: CoordinatorStartReason)
     // Product guidance is read from GitHub before the brief is composed
     // (concurrently per product, each within SESSION_START_FETCH_BUDGET), so
     // the incoming session is bound by product rules on its first turn.
-    let mut guidance_error = None;
-    let guidance = match crate::coordinator_guidance::guidance_products(work_db) {
-        Ok(products) => {
-            crate::coordinator_guidance::load_product_guidance(
-                design_docs,
-                work_db,
-                &products,
-                crate::coordinator_guidance::SESSION_START_FETCH_BUDGET,
-                boss_engine_utils::epoch_time::now_epoch_secs(),
-            )
-            .await
-        }
-        Err(error) => {
-            // Carry the collection failure to the brief and audit.
-            tracing::error!(error = %format!("{error:#}"), "coordinator guidance: could not list products");
-            guidance_error = Some(format!("{error:#}"));
-            Vec::new()
-        }
-    };
+    let (guidance, guidance_error) = crate::coordinator_guidance::load_session_start_guidance(
+        design_docs,
+        work_db,
+        boss_engine_utils::epoch_time::now_epoch_secs(),
+    )
+    .await;
     let initial_prompt = prepare_session_start_brief(
         work_db,
         working_directory,

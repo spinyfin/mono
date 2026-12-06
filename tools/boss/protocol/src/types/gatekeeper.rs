@@ -529,6 +529,54 @@ pub struct GatekeeperAction {
     pub target_id: String,
 }
 
+impl GatekeeperAction {
+    /// Human-readable summary of `detail_json` for CLI output and session-start
+    /// briefs. Returns `None` when the payload is unparseable or has no
+    /// recognized summary fields. `write_notes` reports byte length only, never
+    /// the notes body.
+    pub fn detail_summary(&self) -> Option<String> {
+        let parsed: serde_json::Value = serde_json::from_str(&self.detail_json).ok()?;
+        if self.action_kind == GatekeeperActionKind::WriteNotes {
+            let bytes = parsed.get("body").and_then(serde_json::Value::as_str).map(str::len);
+            return Some(match bytes {
+                Some(len) => format!("updated bg_coordinator.notes ({len} bytes)"),
+                None => "updated bg_coordinator.notes".to_owned(),
+            });
+        }
+        if let Some(summary) = parsed.get("summary").and_then(serde_json::Value::as_str)
+            && !summary.trim().is_empty()
+        {
+            return Some(summary.trim().to_owned());
+        }
+        if let (Some(dep), Some(prereq)) = (
+            parsed.get("dependent").and_then(serde_json::Value::as_str),
+            parsed.get("prerequisite").and_then(serde_json::Value::as_str),
+        ) {
+            return Some(format!("{dep} blocked by {prereq}"));
+        }
+        if let Some(created_by) = parsed.get("created_by").and_then(serde_json::Value::as_str) {
+            return Some(format!("created via {created_by}"));
+        }
+        None
+    }
+}
+
+impl GatekeeperEvent {
+    /// `state` or `state/disposition` used in activity headlines.
+    pub fn status_label(&self) -> String {
+        match self.disposition {
+            Some(disposition) => format!("{}/{disposition}", self.state),
+            None => self.state.to_string(),
+        }
+    }
+
+    /// Timestamp used in activity headlines: resolution time when present,
+    /// otherwise creation time.
+    pub fn activity_timestamp(&self) -> &str {
+        self.resolved_at.as_deref().unwrap_or(self.created_at.as_str())
+    }
+}
+
 /// Origin label projected onto `OperatorQuestionView::provenance` by
 /// `open_operator_questions`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -564,4 +612,98 @@ pub struct OperatorQuestionProvenance {
     pub decision_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_question: Option<OperatorQuestionOriginalSnapshot>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_event() -> GatekeeperEvent {
+        GatekeeperEvent::builder()
+            .id("gk_1")
+            .work_item_id("task_1")
+            .product_id("prod_1")
+            .execution_id("exec_1")
+            .created_at("100")
+            .original_payload_json("{}")
+            .state(GatekeeperEventState::Resolved)
+            .disposition(GatekeeperDisposition::ReBriefed)
+            .decision_summary("Repaired brief")
+            .resolved_at("200")
+            .task_description_sha256("sha")
+            .task_snapshot_updated_at("100")
+            .trigger_kind(GatekeeperTriggerKind::OperatorQuestion)
+            .build()
+    }
+
+    #[test]
+    fn action_detail_summary_covers_notes_summary_dependency_and_created_by() {
+        let notes = GatekeeperAction::builder()
+            .id("gka_1")
+            .gatekeeper_event_id("gk_1")
+            .action_kind(GatekeeperActionKind::WriteNotes)
+            .target_id("task_1")
+            .detail_json(r#"{"body":"twelve chars"}"#)
+            .created_at("1")
+            .build();
+        assert_eq!(
+            notes.detail_summary().as_deref(),
+            Some("updated bg_coordinator.notes (12 bytes)")
+        );
+
+        let summary = GatekeeperAction::builder()
+            .id("gka_2")
+            .gatekeeper_event_id("gk_1")
+            .action_kind(GatekeeperActionKind::UpdateBrief)
+            .target_id("task_1")
+            .detail_json(r#"{"summary":" Updated task brief "}"#)
+            .created_at("1")
+            .build();
+        assert_eq!(summary.detail_summary().as_deref(), Some("Updated task brief"));
+
+        let dep = GatekeeperAction::builder()
+            .id("gka_3")
+            .gatekeeper_event_id("gk_1")
+            .action_kind(GatekeeperActionKind::AddDependency)
+            .target_id("task_1")
+            .detail_json(r#"{"dependent":"task_a","prerequisite":"task_b"}"#)
+            .created_at("1")
+            .build();
+        assert_eq!(dep.detail_summary().as_deref(), Some("task_a blocked by task_b"));
+
+        let created = GatekeeperAction::builder()
+            .id("gka_4")
+            .gatekeeper_event_id("gk_1")
+            .action_kind(GatekeeperActionKind::CreateFollowup)
+            .target_id("task_2")
+            .detail_json(r#"{"created_by":"gatekeeper"}"#)
+            .created_at("1")
+            .build();
+        assert_eq!(created.detail_summary().as_deref(), Some("created via gatekeeper"));
+    }
+
+    #[test]
+    fn event_status_label_and_activity_timestamp_prefer_resolution() {
+        let event = sample_event();
+        assert_eq!(
+            event.status_label(),
+            format!("{}/{}", event.state, event.disposition.unwrap())
+        );
+        assert_eq!(event.activity_timestamp(), "200");
+
+        let open = GatekeeperEvent::builder()
+            .id("gk_2")
+            .work_item_id("task_1")
+            .product_id("prod_1")
+            .execution_id("exec_1")
+            .created_at("100")
+            .original_payload_json("{}")
+            .state(GatekeeperEventState::Evaluating)
+            .task_description_sha256("sha")
+            .task_snapshot_updated_at("100")
+            .trigger_kind(GatekeeperTriggerKind::LiveBlocked)
+            .build();
+        assert_eq!(open.status_label(), open.state.to_string());
+        assert_eq!(open.activity_timestamp(), "100");
+    }
 }

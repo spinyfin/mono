@@ -269,6 +269,7 @@ struct Fixture {
     observer: Arc<Observer>,
     preflight: Arc<Preflight>,
     flags: Arc<boss_feature_flags::FeatureFlagsStore>,
+    design_docs: Arc<boss_engine_design_docs::DesignDocsService>,
 }
 
 impl Fixture {
@@ -280,6 +281,9 @@ impl Fixture {
         ));
         flags.load().unwrap();
         flags.set("background_coordinator", true).unwrap();
+        let design_docs = Arc::new(boss_engine_design_docs::DesignDocsService::new(
+            dir.path().join("docs-cache"),
+        ));
         Self::builder()
             .tmux(Arc::new(FakeTmux::builder().db(db.clone()).paths(paths).build()))
             .directory(dir)
@@ -290,6 +294,7 @@ impl Fixture {
                 fail: AtomicBool::new(false),
             }))
             .flags(flags)
+            .design_docs(design_docs)
             .build()
     }
     fn host(&self) -> lifecycle::Host {
@@ -320,6 +325,7 @@ impl Fixture {
                     .feature_flags(self.flags.clone())
                     .build(),
             ))
+            .design_docs(self.design_docs.clone())
             .build()
     }
     fn event(&self, payload: &str) -> String {
@@ -374,6 +380,7 @@ async fn supervisor_launches_for_work_adopts_then_rotates_only_after_the_turn_fi
                 .host(f.host())
                 .feature_flags(f.flags.clone())
                 .publisher(Arc::new(crate::test_support::RecordingPublisher::default()))
+                .design_docs(f.design_docs.clone())
                 .poll_interval(Duration::from_millis(50))
                 .build(),
         )
@@ -542,6 +549,7 @@ async fn supervisor_is_lazy_and_stops_at_five_failures_with_immediate_ingress_fa
             .host(f.host())
             .feature_flags(f.flags.clone())
             .publisher(Arc::new(crate::test_support::RecordingPublisher::default()))
+            .design_docs(f.design_docs.clone())
             .build(),
     );
     for _ in 0..5 {
@@ -559,6 +567,7 @@ async fn supervisor_is_lazy_and_stops_at_five_failures_with_immediate_ingress_fa
             .host(f.host())
             .feature_flags(f.flags.clone())
             .publisher(Arc::new(crate::test_support::RecordingPublisher::default()))
+            .design_docs(f.design_docs.clone())
             .build(),
     );
     for _ in 0..30 {
@@ -837,6 +846,133 @@ async fn dispatcher_injects_start_brief_once_and_prepends_handoff_deltas_when_wr
     assert_eq!(
         dispatcher.last_delivered_handoff_write_id().as_deref(),
         Some(updated.write_id.as_str())
+    );
+    f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(req3);
+    host.retire(Some(session)).await.unwrap();
+}
+
+async fn wait_idle(session: &lifecycle::Session) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !session.service.is_idle().await.unwrap() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn adoption_of_legacy_generation_delivers_start_brief_despite_old_queued_intent() {
+    let f = Fixture::new();
+    let host = f.host();
+    let session = host.launch().await.unwrap();
+    let mut record = f.db.bg_coordinator_record().unwrap().unwrap();
+    record.start_brief_delivered = false;
+    record.last_delivered_handoff_write_id = None;
+    f.db.save_bg_coordinator_record(&record).unwrap();
+
+    let generation = boss_engine_coordinator_chat::GenerationStore::new(f.tmux.paths.generations.clone())
+        .open(&session.record.generation_id)
+        .unwrap();
+    let mut log = boss_engine_coordinator_chat::IntentLog::open(&generation.intent_path()).unwrap();
+    log.append_queued(
+        boss_engine_coordinator_chat::PromptOrigin::Engine,
+        "Boss gatekeeper event: gk_legacy\nEvaluate this event.\nOld-format prompt without session-start brief.\n",
+        None,
+        vec![],
+    )
+    .unwrap();
+    drop(log);
+
+    let event = f.event("legacy adoption");
+    let dispatcher = f.dispatcher();
+    dispatcher.drain(&session).await.unwrap();
+    let (_, prompt) = f.wait_prompt().await;
+    assert_eq!(dispatcher::prompt_event_id(&prompt), Some(event.as_str()));
+    let (before_fence, _) = prompt.split_once("<untrusted-worker-evidence").unwrap();
+    assert!(
+        before_fence.contains("Boss background coordinator session start"),
+        "{before_fence}"
+    );
+    assert!(
+        before_fence.contains(&session.record.spawn_token),
+        "notes credential must be delivered on adoption: {before_fence}"
+    );
+    assert!(
+        before_fence.contains("Product coordinator guidance"),
+        "guidance must be delivered on adoption: {before_fence}"
+    );
+    host.retire(Some(session)).await.unwrap();
+}
+
+#[tokio::test]
+async fn dispatcher_redelivers_present_handoff_after_unreadable_with_unchanged_write_id() {
+    let f = Fixture::new();
+    let initial =
+        f.db.set_coordinator_handoff("- operator fact", "interactive-1", 1_756_800_000)
+            .unwrap();
+    let raw = f.db.get_metadata(crate::work::HANDOFF_METADATA_KEY).unwrap().unwrap();
+    let host = f.host();
+    let session = host.launch().await.unwrap();
+    let dispatcher = f.dispatcher();
+
+    let first = f.event("first");
+    dispatcher.drain(&session).await.unwrap();
+    let (req1, prompt1) = f.wait_prompt().await;
+    assert!(
+        prompt1.contains("Boss background coordinator session start"),
+        "{prompt1}"
+    );
+    f.db.mark_gatekeeper_event_resolved(
+        &first,
+        boss_protocol::GatekeeperDisposition::Answered,
+        Some("Handled"),
+        None,
+    )
+    .unwrap();
+    f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(req1);
+    wait_idle(&session).await;
+
+    f.db.set_metadata(crate::work::HANDOFF_METADATA_KEY, "{not json")
+        .unwrap();
+    let second = f.event("unreadable");
+    dispatcher.drain(&session).await.unwrap();
+    eventually(|| f.prompts().len() == 2).await;
+    let (req2, prompt2) = f.prompts()[1].clone();
+    assert!(
+        prompt2.contains("could not be read")
+            || prompt2.contains("HANDOFF UNREADABLE")
+            || prompt2.contains("unreadable"),
+        "{prompt2}"
+    );
+    assert!(
+        !prompt2.contains("Boss background coordinator session start"),
+        "{prompt2}"
+    );
+    f.db.mark_gatekeeper_event_resolved(
+        &second,
+        boss_protocol::GatekeeperDisposition::Answered,
+        Some("Handled"),
+        None,
+    )
+    .unwrap();
+    f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(req2);
+    wait_idle(&session).await;
+
+    f.db.set_metadata(crate::work::HANDOFF_METADATA_KEY, &raw).unwrap();
+    let third = f.event("restored");
+    dispatcher.drain(&session).await.unwrap();
+    eventually(|| f.prompts().len() == 3).await;
+    let (req3, prompt3) = f.prompts()[2].clone();
+    assert_eq!(dispatcher::prompt_event_id(&prompt3), Some(third.as_str()));
+    assert!(
+        prompt3.contains("Updated interactive coordinator handoff"),
+        "Present after Unreadable must re-deliver even when write_id is unchanged: {prompt3}"
+    );
+    assert!(prompt3.contains("- operator fact"), "{prompt3}");
+    assert_eq!(
+        dispatcher.last_delivered_handoff_write_id().as_deref(),
+        Some(initial.write_id.as_str())
     );
     f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(req3);
     host.retire(Some(session)).await.unwrap();

@@ -1325,32 +1325,6 @@ pub(crate) fn gatekeeper_activity_from_reply(
     }
 }
 
-fn summarize_gatekeeper_action(action: &boss_protocol::GatekeeperAction) -> Option<String> {
-    let parsed: serde_json::Value = serde_json::from_str(&action.detail_json).ok()?;
-    if action.action_kind == boss_protocol::GatekeeperActionKind::WriteNotes {
-        let bytes = parsed.get("body").and_then(serde_json::Value::as_str).map(str::len);
-        return Some(match bytes {
-            Some(len) => format!("updated bg_coordinator.notes ({len} bytes)"),
-            None => "updated bg_coordinator.notes".to_owned(),
-        });
-    }
-    if let Some(summary) = parsed.get("summary").and_then(serde_json::Value::as_str)
-        && !summary.trim().is_empty()
-    {
-        return Some(summary.trim().to_owned());
-    }
-    if let (Some(dep), Some(prereq)) = (
-        parsed.get("dependent").and_then(serde_json::Value::as_str),
-        parsed.get("prerequisite").and_then(serde_json::Value::as_str),
-    ) {
-        return Some(format!("{dep} blocked by {prereq}"));
-    }
-    if let Some(created_by) = parsed.get("created_by").and_then(serde_json::Value::as_str) {
-        return Some(format!("created via {created_by}"));
-    }
-    None
-}
-
 /// Format recent `gatekeeper_actions` and `bg_coordinator.notes` with explicit
 /// background-authored provenance labels for `boss handoff show` and
 /// `boss task show`. Returns empty when there are neither events nor notes.
@@ -1367,12 +1341,7 @@ pub(crate) fn format_background_activity_lines(digest: &boss_protocol::Gatekeepe
         ));
         for detail in &digest.events {
             let event = &detail.event;
-            let status = match event.disposition {
-                Some(disposition) => format!("{}/{disposition}", event.state),
-                None => event.state.to_string(),
-            };
-            let ts_raw = event.resolved_at.as_deref().unwrap_or(event.created_at.as_str());
-            let ts = format_stored_epoch(ts_raw);
+            let ts = format_stored_epoch(event.activity_timestamp());
             let summary = event
                 .decision_summary
                 .as_deref()
@@ -1380,7 +1349,11 @@ pub(crate) fn format_background_activity_lines(digest: &boss_protocol::Gatekeepe
                 .filter(|s| !s.is_empty());
             let mut headline = format!(
                 "  {} on {} ({}, {}, {})",
-                event.id, event.work_item_id, event.trigger_kind, status, ts
+                event.id,
+                event.work_item_id,
+                event.trigger_kind,
+                event.status_label(),
+                ts
             );
             if let Some(summary) = summary {
                 headline.push_str(&format!(": {summary}"));
@@ -1388,7 +1361,7 @@ pub(crate) fn format_background_activity_lines(digest: &boss_protocol::Gatekeepe
             lines.push(headline);
             for action in &detail.actions {
                 let mut action_line = format!("    - {} on {}", action.action_kind, action.target_id);
-                if let Some(note) = summarize_gatekeeper_action(action) {
+                if let Some(note) = action.detail_summary() {
                     action_line.push_str(&format!(" — {note}"));
                 }
                 lines.push(action_line);

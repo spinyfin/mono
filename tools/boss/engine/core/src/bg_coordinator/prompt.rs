@@ -6,10 +6,10 @@
 
 use anyhow::Result;
 use boss_engine_storage_values::{CoordinatorHandoff, HandoffState};
-use boss_engine_utils::iso8601::{format_elapsed_ago, format_epoch_iso8601};
 use boss_protocol::{CoordinatorGuidanceView, GatekeeperEvent};
 use boss_work_db::MAX_GATEKEEPER_NOTES_BYTES;
 
+use crate::coordinator_handoff::when;
 use crate::work::WorkDb;
 
 pub const HEADER: &str = "Boss gatekeeper event: ";
@@ -26,13 +26,6 @@ pub fn handoff_write_marker(handoff: &CoordinatorHandoff) -> String {
         handoff.write_id.clone()
     } else {
         format!("legacy:{}:{}", handoff.written_at, handoff.body.len())
-    }
-}
-
-fn when(epoch: i64, now: i64) -> String {
-    match format_elapsed_ago(epoch, now) {
-        Some(ago) => format!("{ago} ({})", format_epoch_iso8601(epoch)),
-        None => format_epoch_iso8601(epoch),
     }
 }
 

@@ -157,18 +157,10 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
             .resolve_gatekeeper_event(&binding, &decision_summary, resolution)
             .map(|detail| FrontendEvent::GatekeeperEvent { detail }),
         FrontendRequest::WriteGatekeeperNotes { spawn_token, body, .. } => {
-            let credential_ok = !binding.spawn_token.is_empty()
-                && constant_time_eq(binding.spawn_token.as_bytes(), spawn_token.as_bytes());
-            let result = if !credential_ok {
-                Err(anyhow::Error::new(GatekeeperError {
-                    reason: GatekeeperRefusal::Scope,
-                    message: "Notes require the current session credential and at most 8 KiB.".to_owned(),
-                }))
-            } else {
-                ctx.work_db
-                    .write_gatekeeper_notes(&binding, &spawn_token, &body)
-                    .map(|()| FrontendEvent::GatekeeperNotesWritten)
-            };
+            let result = ctx
+                .work_db
+                .write_gatekeeper_notes(&binding, &spawn_token, &body)
+                .map(|()| FrontendEvent::GatekeeperNotesWritten);
             match &result {
                 Ok(_) => boss_engine_runtime::audit::record_event(
                     "bg_coordinator_notes_written",
@@ -184,7 +176,6 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
                         "event_id": binding.event_id,
                         "bytes": body.len(),
                         "pid": ctx.peer_pid,
-                        "credential_valid": credential_ok,
                         "reason": format!("{error:#}"),
                     }),
                 ),

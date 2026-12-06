@@ -132,6 +132,17 @@ fn withdraw_unbound_question(conn: &Connection, event: &boss_protocol::Gatekeepe
 /// (`metadata["bg_coordinator.notes"]`).
 pub const MAX_GATEKEEPER_NOTES_BYTES: usize = 8 * 1024;
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut acc: u8 = 0;
+    for (x, y) in a.iter().zip(b.iter()) {
+        acc |= x ^ y;
+    }
+    acc == 0
+}
+
 impl WorkDb {
     pub fn gatekeeper_event_detail(&self, event_id: &str) -> Result<GatekeeperEventDetail> {
         let mut event = self
@@ -192,14 +203,13 @@ impl WorkDb {
     }
 
     pub fn write_gatekeeper_notes(&self, binding: &GatekeeperBinding, credential: &str, body: &str) -> Result<()> {
-        if binding.spawn_token.is_empty()
-            || credential != binding.spawn_token
-            || body.len() > MAX_GATEKEEPER_NOTES_BYTES
-        {
-            return Err(refuse(
-                Refusal::Scope,
-                "Notes require the current session credential and at most 8 KiB.",
-            ));
+        let credential_ok =
+            !binding.spawn_token.is_empty() && constant_time_eq(binding.spawn_token.as_bytes(), credential.as_bytes());
+        if !credential_ok {
+            return Err(refuse(Refusal::Scope, "Notes require the current session credential."));
+        }
+        if body.len() > MAX_GATEKEEPER_NOTES_BYTES {
+            return Err(refuse(Refusal::Scope, "Notes are at most 8 KiB."));
         }
         self.gatekeeper_transaction(binding, |tx, _, event| {
             tx.execute(

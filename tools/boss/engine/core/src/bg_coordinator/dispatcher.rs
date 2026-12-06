@@ -37,7 +37,7 @@ pub struct BgCoordinatorDispatcher {
     pub observer: Arc<dyn BgCoordinatorObserver>,
     pub generations: std::path::PathBuf,
     pub sweep: Arc<crate::gatekeeper_timeout_sweep::GatekeeperTimeoutSweep>,
-    pub design_docs: Option<Arc<DesignDocsService>>,
+    pub design_docs: Arc<DesignDocsService>,
     #[builder(skip)]
     handoff_sync: Mutex<HandoffSyncState>,
 }
@@ -54,14 +54,6 @@ impl BgCoordinatorDispatcher {
             .clone()
     }
 
-    fn has_prior_intent(&self, session: &Session) -> Result<bool> {
-        let generation = boss_engine_coordinator_chat::GenerationStore::new(self.generations.clone())
-            .open(&session.record.generation_id)?;
-        Ok(read_intent_file_if_exists(&generation.intent_path())?
-            .into_iter()
-            .any(|record| matches!(record.kind, IntentRecordKind::Queued { .. })))
-    }
-
     fn sync_state_for(&self, session: &Session) -> Result<(bool, Option<String>, Option<String>)> {
         let needs_init = {
             let state = self
@@ -75,10 +67,11 @@ impl BgCoordinatorDispatcher {
                 .db
                 .bg_coordinator_record()?
                 .filter(|record| record.generation_id == session.record.generation_id);
-            let prior_intent = self.has_prior_intent(session).unwrap_or(false);
+            // Recover delivery only from the start-brief flag for *this* brief.
+            // A queued intent from before this brief existed is not evidence
+            // that guidance or the notes credential were already delivered.
             let start_brief_delivered = persisted.as_ref().is_some_and(|record| record.start_brief_delivered)
-                || session.record.start_brief_delivered
-                || prior_intent;
+                || session.record.start_brief_delivered;
             let last_write_id = persisted
                 .and_then(|record| record.last_delivered_handoff_write_id)
                 .or_else(|| session.record.last_delivered_handoff_write_id.clone());
@@ -100,35 +93,6 @@ impl BgCoordinatorDispatcher {
             state.last_delivered_handoff_write_id.clone(),
             state.last_delivered_unreadable.clone(),
         ))
-    }
-
-    async fn load_guidance(
-        &self,
-        now_epoch_secs: i64,
-    ) -> (Vec<boss_protocol::CoordinatorGuidanceView>, Option<String>) {
-        let products = match crate::coordinator_guidance::guidance_products(&self.db) {
-            Ok(products) => products,
-            Err(error) => {
-                tracing::error!(
-                    error = %format!("{error:#}"),
-                    "bg_coordinator guidance: could not list products"
-                );
-                return (Vec::new(), Some(format!("{error:#}")));
-            }
-        };
-        let design_docs = self
-            .design_docs
-            .clone()
-            .unwrap_or_else(|| Arc::new(DesignDocsService::new(self.generations.join("docs-cache"))));
-        let guidance = crate::coordinator_guidance::load_product_guidance(
-            &design_docs,
-            &self.db,
-            &products,
-            crate::coordinator_guidance::SESSION_START_FETCH_BUDGET,
-            now_epoch_secs,
-        )
-        .await;
-        (guidance, None)
     }
 
     fn intent_for(&self, session: &Session, event_id: &str) -> Result<Option<u64>> {
@@ -208,7 +172,8 @@ impl BgCoordinatorDispatcher {
         let handoff_state = self.db.coordinator_handoff_state();
 
         let (start_brief, handoff_delta, next_write_id, next_unreadable) = if !start_brief_delivered {
-            let (guidance, guidance_error) = self.load_guidance(now).await;
+            let (guidance, guidance_error) =
+                crate::coordinator_guidance::load_session_start_guidance(&self.design_docs, &self.db, now).await;
             let brief = compose_bg_start_brief(
                 BgStartBriefInputs::builder()
                     .state(&handoff_state)
@@ -231,7 +196,7 @@ impl BgCoordinatorDispatcher {
             match &handoff_state {
                 HandoffState::Present(handoff) => {
                     let marker = handoff_write_marker(handoff);
-                    if last_write_id.as_deref() != Some(marker.as_str()) {
+                    if last_unreadable.is_some() || last_write_id.as_deref() != Some(marker.as_str()) {
                         (None, compose_handoff_delta(&handoff_state, now), Some(marker), None)
                     } else {
                         (None, None, last_write_id, None)
