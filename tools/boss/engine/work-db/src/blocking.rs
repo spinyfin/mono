@@ -159,6 +159,48 @@ pub(crate) fn abandon_active_ci_remediations_for_work_item_in_tx(
     Ok(abandoned)
 }
 
+/// Documented default when neither the task nor the product sets a budget.
+pub(crate) const CI_BUDGET_DEFAULT: i64 = 3;
+/// Hard cap on the effective CI-fix budget (design §Q3).
+pub(crate) const CI_BUDGET_CAP: i64 = 10;
+
+pub(crate) fn clamp_ci_budget(raw: i64) -> i64 {
+    raw.clamp(0, CI_BUDGET_CAP)
+}
+
+/// Effective CI-fix budget for `work_item_id` on an open connection.
+/// Per-PR override, else the product default, else [`CI_BUDGET_DEFAULT`],
+/// clamped to `0..=CI_BUDGET_CAP`. Unknown tasks return the default.
+pub(crate) fn effective_ci_budget_in(conn: &Connection, work_item_id: &str) -> Result<i64> {
+    let raw: Option<(Option<i64>, i64)> = conn
+        .query_row(
+            "SELECT t.ci_attempt_budget,
+                    COALESCE(p.ci_attempt_budget, ?2) AS product_budget
+             FROM tasks t
+             JOIN products p ON p.id = t.product_id
+             WHERE t.id = ?1",
+            params![work_item_id, CI_BUDGET_DEFAULT],
+            |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()?;
+    let Some((per_pr, product_default)) = raw else {
+        return Ok(CI_BUDGET_DEFAULT);
+    };
+    Ok(clamp_ci_budget(per_pr.unwrap_or(product_default)))
+}
+
+/// `tasks.ci_attempts_used` on an open connection. Missing rows read as 0.
+pub(crate) fn ci_attempts_used_in(conn: &Connection, work_item_id: &str) -> Result<i64> {
+    let used: Option<i64> = conn
+        .query_row(
+            "SELECT ci_attempts_used FROM tasks WHERE id = ?1",
+            params![work_item_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(used.unwrap_or(0))
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Chores and project_tasks the engine previously flagged with
@@ -940,22 +982,7 @@ impl WorkDb {
     /// misconfigured product from spinning forever (design §Q3).
     pub fn effective_ci_budget(&self, work_item_id: &str) -> Result<i64> {
         let conn = self.connect()?;
-        let raw: Option<(Option<i64>, i64)> = conn
-            .query_row(
-                "SELECT t.ci_attempt_budget,
-                        COALESCE(p.ci_attempt_budget, 3) AS product_budget
-                 FROM tasks t
-                 JOIN products p ON p.id = t.product_id
-                 WHERE t.id = ?1",
-                params![work_item_id],
-                |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, i64>(1)?)),
-            )
-            .optional()?;
-        let Some((per_pr, product_default)) = raw else {
-            return Ok(3);
-        };
-        let effective = per_pr.unwrap_or(product_default);
-        Ok(effective.clamp(0, 10))
+        effective_ci_budget_in(&conn, work_item_id)
     }
 
     /// Snapshot of every active `task_blocked_signals` row for one
@@ -1086,14 +1113,7 @@ impl WorkDb {
     /// flow, so legacy in-flight rows return 0 here).
     pub fn get_ci_attempts_used(&self, work_item_id: &str) -> Result<i64> {
         let conn = self.connect()?;
-        let used: Option<i64> = conn
-            .query_row(
-                "SELECT ci_attempts_used FROM tasks WHERE id = ?1",
-                params![work_item_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?;
-        Ok(used.unwrap_or(0))
+        ci_attempts_used_in(&conn, work_item_id)
     }
 
     /// Seed budget usage in tests. Production charges atomically when
@@ -1395,21 +1415,15 @@ impl WorkDb {
             .unwrap_or(None);
         let product_default: i64 = tx
             .query_row(
-                "SELECT COALESCE(p.ci_attempt_budget, 3)
+                "SELECT COALESCE(p.ci_attempt_budget, ?2)
                    FROM tasks t
                    JOIN products p ON p.id = t.product_id
                   WHERE t.id = ?1",
-                params![work_item_id],
+                params![work_item_id, CI_BUDGET_DEFAULT],
                 |r| r.get::<_, i64>(0),
             )
-            .unwrap_or(3);
-        let used: i64 = tx
-            .query_row(
-                "SELECT ci_attempts_used FROM tasks WHERE id = ?1",
-                params![work_item_id],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(0);
+            .unwrap_or(CI_BUDGET_DEFAULT);
+        let used = ci_attempts_used_in(&tx, work_item_id)?;
         let post_blocked_reason: Option<String> = tx
             .query_row(
                 "SELECT blocked_reason FROM tasks
@@ -1427,7 +1441,7 @@ impl WorkDb {
         )
         .unwrap_or_default();
         tx.commit()?;
-        let effective = per_pr_override.unwrap_or(product_default).clamp(0, 10);
+        let effective = clamp_ci_budget(per_pr_override.unwrap_or(product_default));
         Ok(Some((
             CiBudgetSnapshot {
                 work_item_id: work_item_id.to_owned(),
@@ -1451,7 +1465,7 @@ impl WorkDb {
         let row: Option<CiBudgetRow> = conn
             .query_row(
                 "SELECT t.ci_attempt_budget,
-                        COALESCE(p.ci_attempt_budget, 3) AS product_default,
+                        COALESCE(p.ci_attempt_budget, ?2) AS product_default,
                         t.ci_attempts_used,
                         t.status,
                         t.blocked_reason
@@ -1459,7 +1473,7 @@ impl WorkDb {
                  JOIN products p ON p.id = t.product_id
                  WHERE t.id = ?1
                    AND t.deleted_at IS NULL",
-                params![work_item_id],
+                params![work_item_id, CI_BUDGET_DEFAULT],
                 |row| {
                     Ok((
                         row.get::<_, Option<i64>>(0)?,
@@ -1474,7 +1488,7 @@ impl WorkDb {
         let Some((per_pr_override, product_default, used, status, blocked_reason)) = row else {
             return Ok(None);
         };
-        let effective = per_pr_override.unwrap_or(product_default).clamp(0, 10);
+        let effective = clamp_ci_budget(per_pr_override.unwrap_or(product_default));
         let blocked_reason = match status.as_deref() {
             Some("blocked") => blocked_reason,
             _ => None,
@@ -1502,7 +1516,7 @@ impl WorkDb {
     /// reserved range. Returns the post-update [`CiBudgetSnapshot`];
     /// `Ok(None)` when the work item does not exist.
     pub fn set_ci_attempt_budget(&self, work_item_id: &str, budget: Option<i64>) -> Result<Option<CiBudgetSnapshot>> {
-        let clamped = budget.map(|b| b.clamp(0, 10));
+        let clamped = budget.map(clamp_ci_budget);
         let now = now_string();
         let rows = {
             let conn = self.connect()?;

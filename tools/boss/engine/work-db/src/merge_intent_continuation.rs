@@ -119,6 +119,12 @@ pub(crate) fn pause_for_ci_budget_exhausted(conn: &Connection, id: &str) -> Resu
 
 /// Remove a CI-budget-exhausted ended merge request from the card once CI has
 /// passed or the CI-fix budget has been refreshed.
+///
+/// Clearing on a budget raise, reset, retry, or successful remediation is
+/// intentional even while the same head still fails: the "budget is spent"
+/// sentence is no longer true. The next fail poll re-stamps a pause if the
+/// extra attempts are used up. A later green poll, or the read projection,
+/// is not required to take the sentence off first.
 pub(crate) fn clear_ci_budget_exhausted_on_card(conn: &Connection, work_item_id: &str) -> Result<bool> {
     let Some(ended) = crate::merge_intent::query_intent(
         conn,
@@ -169,25 +175,15 @@ pub(crate) fn reconcile_ci_budget_on_pr_poll(
         .filter(|s| !s.is_empty());
     match ci_required_state {
         "success" => {
-            // A queue-side failure on this exact head keeps the parent in
-            // `blocked: ci_failure_exhausted` while PR-branch checks read
-            // `success`; preserve the card explanation until the head moves
-            // or the block clears.
-            let same_head_queue_blocked = decided.is_some()
-                && decided == head
-                && conn
-                    .query_row(
-                        "SELECT status = 'blocked' AND blocked_reason = 'ci_failure_exhausted'
-                         FROM tasks WHERE id = ?1",
-                        [work_item_id],
-                        |row| row.get::<_, bool>(0),
-                    )
-                    .optional()?
-                    .unwrap_or(false);
-            let should_clear = if ended.is_branch_ci_budget_exhausted() {
-                !same_head_queue_blocked
-            } else {
+            // Queue-budget declines stay on the card while the PR is still
+            // on the dequeued head, even when branch CI is green. Branch-CI
+            // exhaustion always clears on green: the task's
+            // `blocked: ci_failure_exhausted` scalar is shared with ordinary
+            // PR-branch exhaustion and is not queue provenance.
+            let should_clear = if ended.is_queue_ci_budget_exhausted() {
                 head.is_some() && decided != head
+            } else {
+                true
             };
             if should_clear {
                 return Ok(conn.execute(
@@ -198,18 +194,9 @@ pub(crate) fn reconcile_ci_budget_on_pr_poll(
             Ok(false)
         }
         "fail" => {
-            let budget_refreshed: bool = conn
-                .query_row(
-                    "SELECT t.ci_attempts_used > 0
-                        AND t.ci_attempts_used < MIN(10, MAX(0, COALESCE(t.ci_attempt_budget, p.ci_attempt_budget, 3)))
-                     FROM tasks t
-                     JOIN products p ON p.id = t.product_id
-                     WHERE t.id = ?1",
-                    [work_item_id],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .unwrap_or(false);
+            let used = crate::blocking::ci_attempts_used_in(conn, work_item_id)?;
+            let budget = crate::blocking::effective_ci_budget_in(conn, work_item_id)?;
+            let budget_refreshed = used > 0 && used < budget;
             if budget_refreshed {
                 return Ok(conn.execute(
                     "UPDATE merge_intents SET on_card = 0 WHERE id = ?1 AND on_card = 1",

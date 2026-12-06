@@ -32,7 +32,9 @@
 //! A failed-checks dequeue that will not mint a CI fix (maintenance off,
 //! budget spent or zero, a human suppression, or an existing attempt for
 //! the same merge-queue episode) ends the intent immediately rather than
-//! leave it standing for a fix that never starts.
+//! leave it standing for a fix that never starts. Budget-spent queue
+//! declines use `queue_ci_budget_exhausted`; the other declines use
+//! `no_decision`.
 //!
 //! When the item is mergeable again the engine either requests the merge
 //! again under the same request ([`WorkDb::record_merge_intent_rearm`]) or
@@ -525,9 +527,13 @@ impl MergeIntentCiFixDecline {
     }
 
     fn end(self, decided_head_sha: Option<String>) -> MergeIntentEnd {
+        let reason = match self {
+            Self::BudgetExhausted => boss_protocol::MERGE_INTENT_REASON_QUEUE_CI_BUDGET_EXHAUSTED,
+            _ => MERGE_INTENT_REASON_NO_DECISION,
+        };
         MergeIntentEnd {
             status: MERGE_INTENT_NEEDS_REVIEW,
-            reason: MERGE_INTENT_REASON_NO_DECISION,
+            reason,
             detail: Some(self.detail().to_owned()),
             decided_head_sha,
         }
@@ -1618,7 +1624,17 @@ mod tests {
         );
         let ended = f.stored(&intent.id);
         assert_eq!(ended.status, MERGE_INTENT_NEEDS_REVIEW);
-        assert!(ended.detail.unwrap().contains("CI-fix budget is spent"));
+        assert_eq!(
+            ended.reason.as_deref(),
+            Some(boss_protocol::MERGE_INTENT_REASON_QUEUE_CI_BUDGET_EXHAUSTED)
+        );
+        assert!(ended.is_queue_ci_budget_exhausted());
+        assert!(
+            ended
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("CI-fix budget is spent"))
+        );
         assert!(f.db.active_merge_intent(&f.task, PR).unwrap().is_none());
     }
 

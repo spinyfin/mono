@@ -623,7 +623,10 @@ fn apply_github_dequeue_reason(
 /// - PR-branch CI budget blocks require `ci_required_state == "fail"` (never
 ///   `"success"` or `"in_progress"`) and, when both heads are known,
 ///   `decided_head_sha == current_head` (legacy rows without `decided_head_sha`
-///   require an explicit `"fail"` state).
+///   require an explicit `"fail"` state). Queue provenance is the intent's
+///   `queue_ci_budget_exhausted` reason (or the legacy `no_decision` + queue
+///   detail match), never the task's `blocked: ci_failure_exhausted` scalar,
+///   which ordinary branch-CI exhaustion also records.
 /// - Merge-queue CI budget declines apply only while the PR remains on the
 ///   dequeued `decided_head_sha`; once a new head is pushed, either its checks
 ///   pass/run (clearing the stale block) or its checks fail (advancing the
@@ -644,11 +647,7 @@ pub(crate) fn ended_intent_applies_to_current_state(
             return false;
         }
         if task.ci_required_state.as_deref() == Some("success") {
-            let same_head_queue_blocked = task.status == boss_protocol::TaskStatus::Blocked
-                && task.blocked_reason.as_deref() == Some("ci_failure_exhausted")
-                && decided_head.is_some()
-                && decided_head == current_head;
-            return same_head_queue_blocked;
+            return false;
         }
         if let (Some(decided), Some(head)) = (decided_head, current_head)
             && decided != head
@@ -2629,7 +2628,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn stale_ended_intent_identifies_older_head_and_clears_when_later_check_covers_new_head() {
         let db = test_db();
@@ -3026,7 +3024,6 @@ mod tests {
         assert!(needs_review.next_step.as_deref().unwrap().starts_with("Your action: "));
     }
 
-
     #[test]
     fn ci_budget_exhausted_block_stays_when_later_head_checks_fail_and_clears_when_they_pass() {
         use crate::PrPollStateInput;
@@ -3338,4 +3335,249 @@ mod tests {
         assert_eq!(on_head3_green.merge_intent, None);
     }
 
+    fn poll(db: &WorkDb, chore_id: &str, ci: &str, head: &str) {
+        db.update_task_pr_poll_state(
+            chore_id,
+            crate::PrPollStateInput {
+                caller: "test",
+                ci_required_state: ci,
+                review_required_state: "approved",
+                pr_mergeable_state: "mergeable",
+                pr_head_sha: Some(head),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    fn on_card_count(db: &WorkDb, chore_id: &str) -> i64 {
+        db.connect()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM merge_intents WHERE work_item_id = ?1 AND on_card = 1",
+                [chore_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    fn seed_branch_ci_budget_exhausted(db: &WorkDb, chore_id: &str, head: &str) {
+        poll(db, chore_id, "fail", head);
+        db.record_merge_intent(chore_id, PR, Some(head)).unwrap();
+        for _ in 0..3 {
+            db.increment_ci_attempts_used(chore_id).unwrap();
+        }
+        db.mark_chore_blocked_ci_failure_exhausted(chore_id, PR).unwrap();
+        assert_eq!(on_card_count(db, chore_id), 1);
+    }
+
+    fn assert_budget_block_cleared(db: &WorkDb, product_id: &str, chore_id: &str) {
+        assert_eq!(on_card_count(db, chore_id), 0);
+        let card = get_chore(db, product_id, chore_id);
+        assert_eq!(card.merge_blocking_state, None);
+        assert_eq!(card.merge_intent, None);
+    }
+
+    #[test]
+    fn branch_ci_budget_exhausted_clears_on_green_even_when_parent_stays_blocked() {
+        let db = test_db();
+        let (product_id, chore_id) = seed_review_chore(&db, "branch-green-still-blocked");
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE products SET auto_pr_maintenance_enabled = 0 WHERE id = ?1",
+                [&product_id],
+            )
+            .unwrap();
+        seed_branch_ci_budget_exhausted(&db, &chore_id, "head-a");
+
+        poll(&db, &chore_id, "fail", "head-b");
+        let after_b_fail = get_chore(&db, &product_id, &chore_id);
+        assert_eq!(
+            after_b_fail
+                .merge_intent
+                .as_ref()
+                .and_then(|i| i.decided_head_sha.as_deref()),
+            Some("head-b")
+        );
+        assert_eq!(after_b_fail.status, TaskStatus::Blocked);
+        assert_eq!(after_b_fail.blocked_reason.as_deref(), Some("ci_failure_exhausted"));
+
+        poll(&db, &chore_id, "success", "head-b");
+        let after_green = get_chore(&db, &product_id, &chore_id);
+        assert_eq!(
+            after_green.status,
+            TaskStatus::Blocked,
+            "maintenance-off leaves the parent blocked; only the merge-block sentence must clear"
+        );
+        assert_eq!(after_green.blocked_reason.as_deref(), Some("ci_failure_exhausted"));
+        assert_budget_block_cleared(&db, &product_id, &chore_id);
+    }
+
+    #[test]
+    fn queue_ci_budget_exhausted_is_retained_on_same_head_when_branch_ci_is_green() {
+        use crate::MergeIntentCiFixDecline;
+
+        let db = test_db();
+        let (product_id, chore_id) = seed_review_chore(&db, "queue-same-head-retain");
+        db.set_ci_attempt_budget(&chore_id, Some(0)).unwrap();
+        poll(&db, &chore_id, "success", "head-1");
+        db.record_merge_intent(&chore_id, PR, Some("head-1")).unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE merge_intents SET created_at = CAST(created_at AS INTEGER) - 5 WHERE work_item_id = ?1",
+                [&chore_id],
+            )
+            .unwrap();
+        db.note_merge_intent_left_queue_at_head(&chore_id, PR, "failed_checks", i64::MAX / 2, Some("head-1"))
+            .unwrap();
+        assert!(
+            db.decline_owed_merge_intent_ci_fix(&chore_id, PR, MergeIntentCiFixDecline::BudgetExhausted)
+                .unwrap()
+        );
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'blocked', blocked_reason = 'ci_failure_exhausted' WHERE id = ?1",
+                [&chore_id],
+            )
+            .unwrap();
+
+        poll(&db, &chore_id, "success", "head-1");
+        assert_eq!(on_card_count(&db, &chore_id), 1);
+        let card = get_chore(&db, &product_id, &chore_id);
+        let block = card
+            .merge_blocking_state
+            .as_ref()
+            .expect("genuine same-head queue-budget decline must stay on the card");
+        assert_eq!(block.kind, MERGE_BLOCKING_KIND_MERGE_BLOCKED);
+        assert!(
+            card.merge_intent
+                .as_ref()
+                .is_some_and(|i| i.is_queue_ci_budget_exhausted())
+        );
+    }
+
+    #[test]
+    fn budget_exhausted_on_card_clears_on_raise_reset_retry_validated_green_and_signal_retirement() {
+        let db = test_db();
+
+        let (product_raise, chore_raise) = seed_review_chore(&db, "clear-raise");
+        seed_branch_ci_budget_exhausted(&db, &chore_raise, "head-1");
+        db.set_ci_attempt_budget(&chore_raise, Some(6)).unwrap();
+        assert_budget_block_cleared(&db, &product_raise, &chore_raise);
+
+        let (product_reset, chore_reset) = seed_review_chore(&db, "clear-reset");
+        seed_branch_ci_budget_exhausted(&db, &chore_reset, "head-1");
+        db.reset_ci_attempts_used(&chore_reset).unwrap();
+        assert_budget_block_cleared(&db, &product_reset, &chore_reset);
+
+        let (product_retry, chore_retry) = seed_review_chore(&db, "clear-retry");
+        seed_branch_ci_budget_exhausted(&db, &chore_retry, "head-1");
+        db.retry_ci_remediation_for_work_item(&chore_retry).unwrap();
+        assert_budget_block_cleared(&db, &product_retry, &chore_retry);
+
+        let (product_green, chore_green) = seed_review_chore(&db, "clear-validated-green");
+        seed_branch_ci_budget_exhausted(&db, &chore_green, "head-1");
+        let attempt = db
+            .insert_ci_remediation(
+                crate::CiRemediationInsertInput::builder()
+                    .product_id(&product_green)
+                    .work_item_id(&chore_green)
+                    .pr_url(PR)
+                    .pr_number(2143)
+                    .head_branch("feat")
+                    .head_sha_at_trigger("head-1")
+                    .attempt_kind("fix")
+                    .consumes_budget(1)
+                    .failed_checks("[]")
+                    .failure_kind("pr_branch_ci")
+                    .build(),
+            )
+            .unwrap()
+            .unwrap();
+        db.mark_ci_remediation_validated_green(&attempt.id, Some("head-1"))
+            .unwrap();
+        assert_budget_block_cleared(&db, &product_green, &chore_green);
+
+        let (product_retire, chore_retire) = seed_review_chore(&db, "clear-retire");
+        seed_branch_ci_budget_exhausted(&db, &chore_retire, "head-1");
+        db.clear_resolved_pr_signal(&chore_retire, PR, true).unwrap();
+        assert_budget_block_cleared(&db, &product_retire, &chore_retire);
+    }
+
+    #[test]
+    fn budget_exhausted_clear_paths_leave_non_budget_needs_review_intents_alone() {
+        use crate::MergeIntentEnd;
+        use boss_protocol::MERGE_INTENT_REASON_NO_DECISION;
+
+        let db = test_db();
+        let (product_id, chore_id) = seed_review_chore(&db, "leave-semantic");
+        poll(&db, &chore_id, "fail", "head-1");
+        let intent = db.record_merge_intent(&chore_id, PR, Some("head-1")).unwrap();
+        db.end_merge_intent(
+            &intent.id,
+            &MergeIntentEnd {
+                status: MERGE_INTENT_NEEDS_REVIEW,
+                reason: MERGE_INTENT_REASON_NO_DECISION,
+                detail: Some("Review before merging: src/lib.rs changes public behavior.".into()),
+                decided_head_sha: Some("head-1".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(on_card_count(&db, &chore_id), 1);
+
+        db.set_ci_attempt_budget(&chore_id, Some(8)).unwrap();
+        db.reset_ci_attempts_used(&chore_id).unwrap();
+        db.retry_ci_remediation_for_work_item(&chore_id).unwrap();
+        db.clear_resolved_pr_signal(&chore_id, PR, true).unwrap();
+
+        assert_eq!(on_card_count(&db, &chore_id), 1);
+        let card = get_chore(&db, &product_id, &chore_id);
+        assert_eq!(
+            card.merge_blocking_state.as_ref().map(|s| s.kind.as_str()),
+            Some(MERGE_BLOCKING_KIND_MERGE_BLOCKED)
+        );
+        assert!(card.merge_intent.is_some());
+    }
+
+    #[test]
+    fn fail_poll_clears_budget_exhausted_after_product_budget_raise_and_honors_used_guard() {
+        let db = test_db();
+        let (product_id, chore_id) = seed_review_chore(&db, "product-budget-raise");
+        seed_branch_ci_budget_exhausted(&db, &chore_id, "head-1");
+        db.connect()
+            .unwrap()
+            .execute("UPDATE products SET ci_attempt_budget = 6 WHERE id = ?1", [&product_id])
+            .unwrap();
+        poll(&db, &chore_id, "fail", "head-1");
+        assert_budget_block_cleared(&db, &product_id, &chore_id);
+
+        let (product_zero, chore_zero) = seed_review_chore(&db, "used-zero-guard");
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE products SET ci_attempt_budget = 0 WHERE id = ?1",
+                [&product_zero],
+            )
+            .unwrap();
+        poll(&db, &chore_zero, "fail", "head-1");
+        db.record_merge_intent(&chore_zero, PR, Some("head-1")).unwrap();
+        db.mark_chore_blocked_ci_failure_exhausted(&chore_zero, PR).unwrap();
+        assert_eq!(on_card_count(&db, &chore_zero), 1);
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE products SET ci_attempt_budget = 6 WHERE id = ?1",
+                [&product_zero],
+            )
+            .unwrap();
+        poll(&db, &chore_zero, "fail", "head-1");
+        assert_eq!(
+            on_card_count(&db, &chore_zero),
+            1,
+            "fail-poll budget refresh requires ci_attempts_used > 0"
+        );
+    }
 }
