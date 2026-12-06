@@ -70,6 +70,16 @@ pub const SKIPPED_GATE_OUTCOMES: [&str; 3] = [
     REVIEW_GATE_OUTCOME_SKIPPED_NOOP_CLEAN,
 ];
 
+/// SQL list literal for [`SKIPPED_GATE_OUTCOMES`]. Engine-owned constants,
+/// safe to interpolate.
+pub(crate) fn skipped_gate_outcomes_sql() -> String {
+    SKIPPED_GATE_OUTCOMES
+        .iter()
+        .map(|outcome| format!("'{outcome}'"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Gate outcomes that represent a real completed judgement about a pass —
 /// the only ones the AI-review badge (`attach_ai_review_state`) will ever
 /// render as `"reviewed_with_findings"` / `"reviewed_all_clear"`.
@@ -578,6 +588,27 @@ impl WorkDb {
         Ok(latest_review_verdict_in(tx, work_item_id)?.is_some_and(|verdict| {
             is_informative_gate_outcome(&verdict.gate_outcome) && verdict.head_sha.as_deref() == Some(target_sha)
         }))
+    }
+
+    /// True when completion already recorded a skip for `target_sha` on
+    /// `work_item_id`. Automatic admission must not mint another batch for a
+    /// head the PR settled as skipped; an explicit start still may.
+    pub fn skip_recorded_at_head_in_tx(
+        tx: &rusqlite::Connection,
+        work_item_id: &str,
+        target_sha: &str,
+    ) -> Result<bool> {
+        let sql = format!(
+            "SELECT EXISTS(
+                SELECT 1 FROM pr_review_verdicts
+                WHERE work_item_id = ?1
+                  AND head_sha = ?2
+                  AND gate_outcome IN ({skips})
+            )",
+            skips = skipped_gate_outcomes_sql(),
+        );
+        tx.query_row(&sql, params![work_item_id, target_sha], |row| row.get(0))
+            .map_err(Into::into)
     }
 
     /// The review verdict recorded for a specific execution, if any. Used by

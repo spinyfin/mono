@@ -99,7 +99,7 @@ fn clean_noop_settles_capacity_wait_and_preserves_review_baseline() {
 fn capped_and_unproven_noop_skips_are_actionable_without_automatic_readmission() {
     for (outcome, label) in [
         (REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP, "AI review: cycle limit reached"),
-        (REVIEW_GATE_OUTCOME_SKIPPED_NOOP, "AI review: skipped no-op"),
+        (REVIEW_GATE_OUTCOME_SKIPPED_NOOP, "AI review: not verified clean"),
     ] {
         let (db, product, id, execution) = fixture();
         verdict(&db, &id, REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP);
@@ -115,7 +115,7 @@ fn capped_and_unproven_noop_skips_are_actionable_without_automatic_readmission()
             runtime
                 .dispatch_wait_label
                 .unwrap()
-                .contains("start a review explicitly")
+                .contains("Start a review explicitly")
         );
         assert!(db.list_tasks_awaiting_pre_merge_review_admission().unwrap().is_empty());
         assert_eq!(
@@ -175,5 +175,235 @@ fn live_review_takes_precedence_over_previous_skip_and_cycle_attention() {
     assert_eq!(
         db.get_task_runtime(&id).unwrap().dispatch_wait_reason.as_deref(),
         Some("review_batch")
+    );
+}
+
+fn skip_batch_input(root_id: &str, target_sha: &str) -> crate::ReviewBatchCreateInput {
+    crate::ReviewBatchCreateInput::builder()
+        .cycle_root_id(root_id)
+        .base_sha("base-sha")
+        .classification(
+            boss_protocol::ReviewClassification::builder()
+                .changed_files(vec!["src/lib.rs".to_owned()])
+                .complexity_flags(vec![])
+                .has_production_code(true)
+                .metadata_missing(vec![])
+                .production_languages(vec![boss_protocol::ReviewLanguageBucket::Rust])
+                .profile(boss_protocol::ReviewProfile::Light)
+                .subsystem_buckets(vec!["src".to_owned()])
+                .build(),
+        )
+        .phase(boss_protocol::ReviewBatchPhase::PreMerge)
+        .pr_number(7)
+        .pr_url("https://github.com/test/repo/pull/7")
+        .target_sha(target_sha)
+        .build()
+}
+
+fn fail_newest_batch(db: &WorkDb, root_id: &str, target_sha: &str) {
+    let (batch, executions) = match db
+        .create_pre_merge_review_batch(skip_batch_input(root_id, target_sha), "https://github.com/test/repo")
+        .unwrap()
+    {
+        crate::ReviewBatchDispatch::Created { batch, executions } => (batch, executions),
+        other => panic!("expected a new batch, got {other:?}"),
+    };
+    for execution in &executions {
+        db.mark_execution_redundant(&execution.id).unwrap();
+    }
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE pr_review_batch_members SET status = 'failed' WHERE batch_id = ?1",
+        rusqlite::params![batch.id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE pr_review_batches SET status = 'failed' WHERE id = ?1",
+        rusqlite::params![batch.id],
+    )
+    .unwrap();
+}
+
+fn complete_stale_head_batch(db: &WorkDb, root_id: &str, reviewed_sha: &str) {
+    let (batch, executions) = match db
+        .create_pre_merge_review_batch(skip_batch_input(root_id, reviewed_sha), "https://github.com/test/repo")
+        .unwrap()
+    {
+        crate::ReviewBatchDispatch::Created { batch, executions } => (batch, executions),
+        other => panic!("expected a new batch, got {other:?}"),
+    };
+    let conn = db.connect().unwrap();
+    for execution in &executions {
+        conn.execute(
+            "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+            rusqlite::params![execution.id],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "UPDATE pr_review_batches SET status = 'completed' WHERE id = ?1",
+        rusqlite::params![batch.id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO pr_review_verdicts (
+            id, execution_id, work_item_id, head_sha, findings_count,
+            revision_warranted, gate_outcome, revision_task_id, created_at, batch_id, proposal_id
+         ) VALUES (?1, ?2, ?3, ?4, 0, 0, ?5, NULL, '1', ?6, ?7)",
+        rusqlite::params![
+            format!("rvv_stale_{reviewed_sha}"),
+            executions[0].id,
+            root_id,
+            reviewed_sha,
+            crate::REVIEW_GATE_OUTCOME_STALE_HEAD,
+            batch.id,
+            format!("prop_stale_{reviewed_sha}"),
+        ],
+    )
+    .unwrap();
+}
+
+fn assert_skip_blocks_automatic_admission(db: &WorkDb, id: &str, head: &str) {
+    assert!(
+        db.list_tasks_awaiting_pre_merge_review_admission().unwrap().is_empty(),
+        "a settled current-head skip must not be an automatic admission candidate"
+    );
+    match db
+        .create_pre_merge_review_batch(skip_batch_input(id, head), "https://github.com/test/repo")
+        .unwrap()
+    {
+        crate::ReviewBatchDispatch::AlreadyReviewed => {}
+        other => panic!("automatic admission must not mint a batch after a skip, got {other:?}"),
+    }
+    match db
+        .request_pre_merge_review_batch_for_pool(
+            skip_batch_input(id, head),
+            boss_engine_storage_values::pool_policy::DEFAULT_REVIEW_POOL_SIZE,
+        )
+        .unwrap()
+    {
+        crate::ReviewBatchDispatch::Created { .. } => {}
+        other => panic!("an explicit start must still mint after a skip, got {other:?}"),
+    }
+}
+
+#[test]
+fn settled_skip_blocks_readmission_after_failed_or_stale_head_batch() {
+    for prior in ["failed", "stale_head"] {
+        for outcome in [
+            REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
+            REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
+            REVIEW_GATE_OUTCOME_SKIPPED_NOOP_CLEAN,
+        ] {
+            let (db, _, id, execution) = fixture();
+            if prior == "failed" {
+                fail_newest_batch(&db, &id, "new");
+            } else {
+                complete_stale_head_batch(&db, &id, "old");
+            }
+            assert_eq!(
+                db.list_tasks_awaiting_pre_merge_review_admission().unwrap().len(),
+                1,
+                "{prior} / {outcome} should be readmitted before the skip"
+            );
+            if outcome == REVIEW_GATE_OUTCOME_SKIPPED_NOOP_CLEAN {
+                verdict(&db, &id, REVIEW_GATE_OUTCOME_COMPLETED_CLEAN);
+                db.record_settled_review_skip(
+                    &execution,
+                    &id,
+                    Some("new"),
+                    REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
+                    Some("old"),
+                )
+                .unwrap();
+            } else {
+                db.record_settled_review_skip(&execution, &id, Some("new"), outcome, None)
+                    .unwrap();
+            }
+            assert_skip_blocks_automatic_admission(&db, &id, "new");
+        }
+    }
+}
+
+#[test]
+fn stale_capacity_marker_without_admission_is_not_a_reservation() {
+    let (db, _, id, _) = fixture();
+    db.file_admission_deferred_attention(&id, "https://github.com/test/repo/pull/7")
+        .unwrap();
+    let _live = match db
+        .create_pre_merge_review_batch(skip_batch_input(&id, "other"), "https://github.com/test/repo")
+        .unwrap()
+    {
+        crate::ReviewBatchDispatch::Created { batch, .. } => batch,
+        other => panic!("expected a live batch at another head, got {other:?}"),
+    };
+    assert!(
+        db.list_tasks_awaiting_pre_merge_review_admission().unwrap().is_empty(),
+        "a live batch at another head must not be an admission candidate"
+    );
+    let runtime = db.get_task_runtime(&id).unwrap();
+    assert_ne!(runtime.dispatch_wait_reason.as_deref(), Some("review_reservation"));
+    assert!(
+        runtime
+            .dispatch_wait_label
+            .as_deref()
+            .is_none_or(|label| !label.contains("review pool full")),
+        "{}",
+        runtime.dispatch_wait_label.unwrap_or_default()
+    );
+}
+
+#[test]
+fn cycle_bound_attention_outranks_live_review_without_a_skip() {
+    let (db, _, id, _) = fixture();
+    let review = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&id)
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET pr_head_before = 'new' WHERE id = ?1",
+            [&review.id],
+        )
+        .unwrap();
+    db.create_attention_item(
+        CreateAttentionItemInput::builder()
+            .work_item_id(&id)
+            .kind("pr_review_cycle_bound")
+            .title("cycle limit")
+            .body_markdown("Review must be started explicitly")
+            .build(),
+    )
+    .unwrap();
+    assert_eq!(
+        db.get_task_runtime(&id).unwrap().dispatch_wait_reason.as_deref(),
+        Some("human_review")
+    );
+}
+
+#[test]
+fn skipped_noop_chain_clearance_does_not_claim_verified_clean() {
+    let (db, product, id, execution) = fixture();
+    db.record_settled_review_skip(&execution, &id, Some("new"), REVIEW_GATE_OUTCOME_SKIPPED_NOOP, None)
+        .unwrap();
+    let chain = vec!["old".to_owned(), "new".to_owned()];
+    assert_eq!(
+        db.merge_intent_review_clearance(&id, Some(&chain)).unwrap(),
+        MergeIntentReviewClearance::NothingToReview
+    );
+    let task = card(&db, &product, &id);
+    assert_eq!(
+        task.ai_review_badge.as_ref().unwrap().label,
+        "AI review: not verified clean"
+    );
+    assert_eq!(
+        task.ai_review_badge.as_ref().unwrap().skip_gate_outcome.as_deref(),
+        Some(REVIEW_GATE_OUTCOME_SKIPPED_NOOP)
     );
 }

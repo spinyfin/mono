@@ -100,11 +100,12 @@ pub enum ReviewBatchDispatch {
     AdmissionDeferred,
     /// The target sha already has a durable, informative `pr_review`
     /// verdict (from a batch leaf or a legacy single reviewer) recorded
-    /// against the producing task or its cycle root. No batch and no member
-    /// executions were created — the caller must advance the task straight
-    /// to `in_review` instead of dispatching another reviewer pass, or a
-    /// settled review gets silently re-reviewed. See
-    /// `enqueue_review_batch`'s already-reviewed check.
+    /// against the producing task or its cycle root, or completion settled
+    /// that head as skipped. No batch and no member executions were created —
+    /// the caller must advance the task straight to `in_review` instead of
+    /// dispatching another reviewer pass, or a settled review or skip gets
+    /// silently re-reviewed. See `enqueue_review_batch`'s already-reviewed
+    /// check. An explicit start still mints.
     AlreadyReviewed,
 }
 
@@ -193,7 +194,9 @@ pub(crate) fn pre_merge_batch_owns_review_recovery_sql(cycle_root_expr: &str) ->
 /// Keyed on the newest batch so it switches off the moment a replacement
 /// batch exists in any status, and never re-fires once the cap is reached —
 /// the condition is self-limiting, so a candidate query may splice it with
-/// no inertia cutoff and no attention marker.
+/// no inertia cutoff and no attention marker. A skip recorded for the
+/// current PR head is authoritative: automatic readmission must not mint
+/// another batch for a head completion just settled as skipped.
 pub(crate) fn pre_merge_review_needs_readmission_sql(cycle_root_expr: &str) -> String {
     format!(
         "EXISTS (
@@ -204,6 +207,13 @@ pub(crate) fn pre_merge_review_needs_readmission_sql(cycle_root_expr: &str) -> S
                   AND latest.phase = 'pre_merge'
                 ORDER BY latest.created_at DESC, latest.generation DESC, latest.id DESC
                 LIMIT 1
+            )
+            AND NOT EXISTS (
+                SELECT 1 FROM pr_review_verdicts skip
+                JOIN tasks skip_head ON skip_head.id = {cycle_root_expr}
+                WHERE skip.work_item_id = {cycle_root_expr}
+                  AND skip.head_sha = skip_head.pr_head_sha
+                  AND skip.gate_outcome IN ({skips})
             )
             AND (
                 (
@@ -229,6 +239,7 @@ pub(crate) fn pre_merge_review_needs_readmission_sql(cycle_root_expr: &str) -> S
         )",
         cap = MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS,
         stale_head = super::review_verdicts::REVIEW_GATE_OUTCOME_STALE_HEAD,
+        skips = super::review_verdicts::skipped_gate_outcomes_sql(),
     )
 }
 
@@ -2075,8 +2086,12 @@ impl WorkDb {
         // snapshot the ExistingBatch/LegacyExecution reads above did.
         let already_reviewed = !explicit
             && (WorkDb::already_reviewed_at_head_in_tx(&tx, &input.cycle_root_id, &input.target_sha)?
+                || WorkDb::skip_recorded_at_head_in_tx(&tx, &input.cycle_root_id, &input.target_sha)?
                 || match &input.legacy_task_id {
-                    Some(task_id) => WorkDb::already_reviewed_at_head_in_tx(&tx, task_id, &input.target_sha)?,
+                    Some(task_id) => {
+                        WorkDb::already_reviewed_at_head_in_tx(&tx, task_id, &input.target_sha)?
+                            || WorkDb::skip_recorded_at_head_in_tx(&tx, task_id, &input.target_sha)?
+                    }
                     None => false,
                 });
         if already_reviewed {

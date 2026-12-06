@@ -1807,18 +1807,51 @@ final class WorkCardStatusTests: XCTestCase {
     }
 
     func testSkippedReviewSummariesUseTheEngineDecision() {
-        for (state, label, expected) in [
-            ("reviewed_all_clear", "AI review: clean (unchanged)", "AI review: clean (unchanged from reviewed head)"),
-            ("review_not_required", "AI review: cycle limit reached", "AI review: cycle limit reached"),
-            ("review_not_required", "AI review: skipped no-op", "AI review: skipped no-op"),
+        for (state, label, outcome, expected) in [
+            ("reviewed_all_clear", "AI review: clean (unchanged)", "skipped_noop_clean",
+             "AI review: clean (unchanged from reviewed head)"),
+            ("review_not_required", "AI review: cycle limit reached", "skipped_cycle_cap",
+             "AI review: cycle limit reached"),
+            ("review_not_required", "AI review: not verified clean", "skipped_noop",
+             "AI review: not verified clean"),
         ] {
             var card = task()
             card.aiReviewState = state
             card.aiReviewBadge = .init(label: label, systemImage: "minus.circle",
-                                      tooltip: "No automatic review is queued.")
+                                      tooltip: "No automatic review is queued.",
+                                      skipGateOutcome: outcome)
             let ai = status(card, .aiReview, context: .init(column: .review))
             XCTAssertEqual(ai.summary, expected)
             XCTAssertFalse(ai.summary.contains("pool full"))
+            XCTAssertFalse(ai.summary.contains("reservation"))
+        }
+    }
+
+    func testNotReviewedSkipWaitDoesNotShowPoolFullOrReservation() {
+        for (label, outcome) in [
+            ("AI review: cycle limit reached", "skipped_cycle_cap"),
+            ("AI review: not verified clean", "skipped_noop"),
+        ] {
+            var card = task()
+            card.aiReviewState = "not_reviewed"
+            card.aiReviewBadge = .init(label: label, systemImage: "minus.circle",
+                                      tooltip: "No automatic review is queued.",
+                                      skipGateOutcome: outcome)
+            let runtime = WorkTaskRuntime(
+                workItemID: card.id,
+                executionStatus: "waiting_review",
+                runStatus: nil,
+                executionID: "exec_skip",
+                dispatchRetryAt: nil,
+                dispatchWaitReason: "human_review",
+                dispatchWaitSince: nil,
+                dispatchWaitLabel: "AI review skipped: start a review explicitly"
+            )
+            let context = WorkCardSnapshotContext(column: .review, runtime: runtime)
+            let ai = status(card, .aiReview, context: context)
+            XCTAssertEqual(ai.summary, label)
+            XCTAssertFalse(ai.summary.contains("pool full"), ai.summary)
+            XCTAssertFalse(ai.summary.contains("reservation"), ai.summary)
         }
     }
 

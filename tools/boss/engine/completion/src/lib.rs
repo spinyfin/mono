@@ -621,15 +621,17 @@ pub trait BranchVerifier: Send + Sync {
 
     /// Returns a canonical, comparable signature of the file-level diff
     /// between `base` and `head` in `repo_slug`: every changed file's name,
-    /// status, and unified patch text (with each hunk's `@@ -a,b +c,d @@`
-    /// line-position range normalized away — see
-    /// `normalize_patch_hunk_headers` — so a hunk that shifted position
+    /// rename source path, status, and unified patch text (with each hunk's
+    /// `@@ -a,b +c,d @@` line-position range normalized away — see
+    /// `normalize_complete_patch` — so a hunk that shifted position
     /// because an unrelated upstream commit edited the same file above it
     /// doesn't register as a content change), sorted by filename. Two
     /// calls whose underlying content is identical return byte-identical
     /// strings regardless of the commit SHAs involved — used by the
     /// pure-rebase skip gate to tell "content unchanged, only the base
-    /// moved" from a resolution that introduced real content.
+    /// moved" from a resolution that introduced real content. Incomplete
+    /// hunks and missing rename sources are rejected so inherited clean
+    /// clearance cannot be granted from truncated evidence.
     async fn fetch_diff_signature(&self, repo_slug: &str, base: &str, head: &str) -> Result<String>;
 
     /// GitHub compare `.files[]` JSON for `base...head`, using the same jq
@@ -827,19 +829,31 @@ async fn fetch_diff_line_count_cmd(repo_slug: &str, base: &str, head: &str) -> R
 #[derive(serde::Deserialize)]
 struct DiffSignatureFile {
     filename: String,
+    #[serde(default)]
+    previous_filename: Option<String>,
     status: String,
     #[serde(default)]
     patch: Option<String>,
+    #[serde(flatten)]
+    counts: DiffSignatureLineCounts,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct DiffSignatureLineCounts {
+    #[serde(default)]
+    additions: Option<u64>,
+    #[serde(default)]
+    deletions: Option<u64>,
 }
 
 /// Shell out to `gh api repos/<repo_slug>/compare/<base>...<head>` and
-/// return a canonical `(filename, status, patch)` signature of every
-/// changed file, sorted by filename and joined with control characters that
-/// cannot appear in a filename or unified-diff patch — so two signatures
-/// are byte-comparable regardless of the order GitHub returned files in.
-/// Used by the pure-rebase skip gate: identical signatures at two different
-/// `head` values (same `base`) mean the content introduced is identical,
-/// i.e. nothing changed but the base.
+/// return a canonical `(filename, previous_filename, status, patch)`
+/// signature of every changed file, sorted by filename and joined with
+/// control characters that cannot appear in a filename or unified-diff
+/// patch — so two signatures are byte-comparable regardless of the order
+/// GitHub returned files in. Used by the pure-rebase skip gate: identical
+/// signatures at two different `head` values (same `base`) mean the
+/// content introduced is identical, i.e. nothing changed but the base.
 async fn fetch_diff_signature_cmd(repo_slug: &str, base: &str, head: &str) -> Result<String> {
     let trimmed = fetch_compare_files_json_cmd(repo_slug, base, head).await?;
     diff_signature_from_json(&trimmed)
@@ -848,54 +862,145 @@ async fn fetch_diff_signature_cmd(repo_slug: &str, base: &str, head: &str) -> Re
 fn diff_signature_from_json(trimmed: &str) -> Result<String> {
     let mut files: Vec<DiffSignatureFile> =
         serde_json::from_str(trimmed).with_context(|| format!("unexpected compare files: {trimmed:?}"))?;
-    anyhow::ensure!(
-        files.len() < 300 && files.iter().all(|f| f.patch.as_deref().is_some_and(|p| !p.is_empty())),
-        "incomplete compare cannot establish patch identity"
-    );
-    files.sort_by(|a, b| a.filename.cmp(&b.filename));
-    Ok(files
-        .iter()
-        .map(|f| {
-            let patch = f.patch.as_deref().map(normalize_patch_hunk_headers).unwrap_or_default();
-            format!("{}\u{1f}{}\u{1f}{}", f.filename, f.status, patch)
-        })
-        .collect::<Vec<_>>()
-        .join("\u{1e}"))
+    anyhow::ensure!(files.len() < 300, "incomplete compare cannot establish patch identity");
+    files.sort_by(|a, b| {
+        a.filename
+            .cmp(&b.filename)
+            .then(a.previous_filename.cmp(&b.previous_filename))
+    });
+    let mut parts = Vec::with_capacity(files.len());
+    for file in &files {
+        let previous = file.previous_filename.as_deref().unwrap_or("");
+        if file.status == "renamed" && previous.trim().is_empty() {
+            anyhow::bail!("incomplete compare cannot establish patch identity");
+        }
+        let patch = match file.patch.as_deref() {
+            None | Some("")
+                if file.status == "renamed"
+                    && file.counts.additions.unwrap_or(0) == 0
+                    && file.counts.deletions.unwrap_or(0) == 0 =>
+            {
+                String::new()
+            }
+            Some(patch) if !patch.is_empty() => {
+                normalize_complete_patch(patch, file.counts.additions, file.counts.deletions)?
+            }
+            _ => anyhow::bail!("incomplete compare cannot establish patch identity"),
+        };
+        parts.push(format!(
+            "{}\u{1f}{}\u{1f}{}\u{1f}{}",
+            file.filename, previous, file.status, patch
+        ));
+    }
+    Ok(parts.join("\u{1e}"))
 }
 
-/// GitHub compare `.files[]` JSON (`filename`, `status`, `patch`) for band-aid classification.
+/// GitHub compare `.files[]` JSON for band-aid classification and skip
+/// identity. Rename source paths and addition/deletion counts travel with
+/// the patch so inherited clearance cannot equate distinct renames.
 async fn fetch_compare_files_json_cmd(repo_slug: &str, base: &str, head: &str) -> Result<String> {
     let trimmed = gh_scope(
         callers::COMPLETION,
-        gh_compare_jq(repo_slug, base, head, "[.files[] | {filename, status, patch}]"),
+        gh_compare_jq(
+            repo_slug,
+            base,
+            head,
+            "[.files[] | {filename, previous_filename, status, patch, additions, deletions}]",
+        ),
     )
     .await?;
     Ok(trimmed)
 }
 
-/// Strip the numeric line-position range out of every unified-diff hunk
-/// header (`@@ -a,b +c,d @@ optional-context`) in `patch`, leaving the
-/// `@@ ... @@ optional-context` marker and every context/added/removed
-/// body line untouched. Two patches whose authored content is identical
-/// but whose hunks landed at different line numbers — because an upstream
-/// commit picked up by a rebase edited the same file above the hunk —
-/// produce identical normalized output; a real content change still
-/// changes the body lines and so still changes the output. Used by
-/// [`fetch_diff_signature_cmd`] so the pure-rebase skip gate's diff
-/// signature is comparable across a base movement that shifted line
-/// numbers without touching the PR's own content.
-fn normalize_patch_hunk_headers(patch: &str) -> String {
-    patch
-        .lines()
-        .map(|line| match line.strip_prefix("@@ ") {
-            Some(rest) => match rest.find(" @@") {
-                Some(end) => format!("@@ ...{}", &rest[end..]),
-                None => line.to_owned(),
-            },
-            None => line.to_owned(),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+fn invalid_patch() -> anyhow::Error {
+    anyhow!("incomplete compare cannot establish patch identity")
+}
+
+fn hunk_range(text: &str, prefix: char) -> Result<(u64, u64)> {
+    let text = text.strip_prefix(prefix).ok_or_else(invalid_patch)?;
+    let (start, count) = text.split_once(',').unwrap_or((text, "1"));
+    let number = |value: &str| -> Result<u64> {
+        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(invalid_patch());
+        }
+        value.parse::<u64>().map_err(|_| invalid_patch())
+    };
+    let start = number(start)?;
+    let count = number(count)?;
+    if start == 0 && count != 0 {
+        return Err(invalid_patch());
+    }
+    start.checked_add(count).ok_or_else(invalid_patch)?;
+    Ok((start, count))
+}
+
+/// Validate complete unified hunks and strip numeric line-position ranges,
+/// keeping content bytes including carriage returns. Same completeness
+/// contract as merge-intent-review's patch reader: a truncated hunk must
+/// not compare equal to a complete one.
+fn normalize_complete_patch(patch: &str, additions: Option<u64>, deletions: Option<u64>) -> Result<String> {
+    let mut remaining = None;
+    let mut previous_ends = None;
+    let mut added = 0u64;
+    let mut deleted = 0u64;
+    let mut can_mark_no_newline = false;
+    let mut normalized = Vec::new();
+    for line in patch.split_inclusive('\n') {
+        let line = line.strip_suffix('\n').unwrap_or(line);
+        let structural_line = line.strip_suffix('\r').unwrap_or(line);
+        if let Some(header) = structural_line.strip_prefix("@@ ") {
+            if remaining.is_some_and(|counts| counts != (0, 0)) {
+                return Err(invalid_patch());
+            }
+            let (ranges, heading) = header.split_once(" @@").ok_or_else(invalid_patch)?;
+            if !heading.is_empty() && !heading.starts_with(' ') {
+                return Err(invalid_patch());
+            }
+            let (old, new) = ranges.split_once(' ').ok_or_else(invalid_patch)?;
+            let (old_start, old_count) = hunk_range(old, '-')?;
+            let (new_start, new_count) = hunk_range(new, '+')?;
+            if old_count == 0 && new_count == 0 {
+                return Err(invalid_patch());
+            }
+            if previous_ends.is_some_and(|(old_end, new_end)| old_start < old_end || new_start < new_end) {
+                return Err(invalid_patch());
+            }
+            previous_ends = Some((old_start + old_count, new_start + new_count));
+            remaining = Some((old_count, new_count));
+            normalized.push(format!("@@{heading}"));
+            can_mark_no_newline = false;
+            continue;
+        }
+        if structural_line == r"\ No newline at end of file" && can_mark_no_newline {
+            normalized.push(line.to_owned());
+            can_mark_no_newline = false;
+            continue;
+        }
+        let (old, new) = remaining.as_mut().ok_or_else(invalid_patch)?;
+        let (consume_old, consume_new) = match line.as_bytes().first() {
+            Some(b' ') => (1, 1),
+            Some(b'-') => {
+                deleted += 1;
+                (1, 0)
+            }
+            Some(b'+') => {
+                added += 1;
+                (0, 1)
+            }
+            _ => return Err(invalid_patch()),
+        };
+        *old = old.checked_sub(consume_old).ok_or_else(invalid_patch)?;
+        *new = new.checked_sub(consume_new).ok_or_else(invalid_patch)?;
+        can_mark_no_newline = true;
+        normalized.push(line.to_owned());
+    }
+    if remaining != Some((0, 0)) {
+        return Err(invalid_patch());
+    }
+    if additions.is_some_and(|count| count != added) || deletions.is_some_and(|count| count != deleted) {
+        return Err(invalid_patch());
+    }
+    Ok(normalized.join("\n"))
 }
 
 /// Shell out to `gh pr view <pr_number> -R <repo_slug> --json title,body`

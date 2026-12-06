@@ -902,6 +902,7 @@ struct AIReviewBadgePresentation: Hashable {
     var findingsRevisionTitle: String? = nil
     var findingsRevisionStatus: String? = nil
     var severityCounts: AIReviewSeverityCounts? = nil
+    var skipGateOutcome: String? = nil
 
     static func parse(_ value: Any?) -> Self? {
         guard let value = value as? [String: Any],
@@ -914,7 +915,8 @@ struct AIReviewBadgePresentation: Hashable {
             findingCount: (value["finding_count"] as? NSNumber)?.intValue,
             findingsRevisionTitle: value["findings_revision_title"] as? String,
             findingsRevisionStatus: value["findings_revision_status"] as? String,
-            severityCounts: AIReviewSeverityCounts.parse(value["severity_counts"])
+            severityCounts: AIReviewSeverityCounts.parse(value["severity_counts"]),
+            skipGateOutcome: value["skip_gate_outcome"] as? String
         )
     }
 }

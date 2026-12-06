@@ -737,7 +737,9 @@ fn diagnose_review(f: &BlockedFacts) -> Option<Diagnosis> {
         f.ci_required_state.as_deref() == Some("success") && f.pr_mergeable_state.as_deref() == Some("mergeable");
     if let Some(v) = &r.head_verdict {
         return match v.gate_outcome.as_str() {
-            "completed_clean" if green && r.review_required_state.as_deref() == Some("required") => {
+            "completed_clean" | "skipped_noop_clean"
+                if green && r.review_required_state.as_deref() == Some("required") =>
+            {
                 Some(Diagnosis::human(
                     Category::ReviewAwaitingApproval,
                     "the automated review is clean and every check passed; a required human approval is still missing",
@@ -754,6 +756,14 @@ fn diagnose_review(f: &BlockedFacts) -> Option<Diagnosis> {
             "gave_up" => Some(Diagnosis::human(
                 Category::ReviewGaveUp,
                 "the automated review gave up on this head; start a review by hand",
+            )),
+            "skipped_cycle_cap" => Some(Diagnosis::human(
+                Category::ReviewGaveUp,
+                "automatic review stopped at the cycle limit on this head; start a review by hand",
+            )),
+            "skipped_noop" => Some(Diagnosis::human(
+                Category::ReviewGaveUp,
+                "review was skipped as a no-op without clean clearance; start a review by hand",
             )),
             _ => None,
         };
@@ -1347,6 +1357,23 @@ mod tests {
         f.review.head_verdict = verdict("gave_up", false);
         let d = diagnose(&f).unwrap();
         assert_eq!(d.category, Category::ReviewGaveUp);
+        assert_eq!(d.action, Action::NeedsHuman);
+
+        for (outcome, needle) in [("skipped_cycle_cap", "cycle limit"), ("skipped_noop", "no-op")] {
+            let mut f = review_ready();
+            f.review.head_verdict = verdict(outcome, false);
+            let d = diagnose(&f).unwrap();
+            assert_eq!(d.category, Category::ReviewGaveUp, "{outcome}");
+            assert_eq!(d.action, Action::NeedsHuman, "{outcome}");
+            assert!(d.reason.contains(needle), "{outcome}: {}", d.reason);
+            assert!(d.reason.contains("start a review by hand"), "{outcome}: {}", d.reason);
+        }
+
+        let mut f = review_ready();
+        f.review.head_verdict = verdict("skipped_noop_clean", false);
+        f.review.review_required_state = Some("required".into());
+        let d = diagnose(&f).unwrap();
+        assert_eq!(d.category, Category::ReviewAwaitingApproval);
         assert_eq!(d.action, Action::NeedsHuman);
     }
 

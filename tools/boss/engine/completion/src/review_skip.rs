@@ -85,6 +85,62 @@ mod tests {
         assert_eq!(check().await, None);
     }
 
+    #[test]
+    fn signature_keeps_rename_source_and_rejects_lossy_equality() {
+        let patch = "@@ -1,1 +1,1 @@\n-old\n+new\n";
+        let renamed = |from: &str| {
+            serde_json::json!([{
+                "filename": "dest.rs",
+                "previous_filename": from,
+                "status": "renamed",
+                "patch": patch,
+                "additions": 1,
+                "deletions": 1
+            }])
+            .to_string()
+        };
+        let from_a = crate::diff_signature_from_json(&renamed("a.rs")).unwrap();
+        let from_b = crate::diff_signature_from_json(&renamed("b.rs")).unwrap();
+        assert_ne!(from_a, from_b, "distinct rename sources must not compare equal");
+        assert_eq!(from_a, crate::diff_signature_from_json(&renamed("a.rs")).unwrap());
+    }
+
+    #[test]
+    fn signature_preserves_content_carriage_returns() {
+        let lf = serde_json::json!([{
+            "filename": "a.rs",
+            "status": "modified",
+            "patch": "@@ -1,1 +1,1 @@\n-old\n+new\n",
+            "additions": 1,
+            "deletions": 1
+        }])
+        .to_string();
+        let cr = serde_json::json!([{
+            "filename": "a.rs",
+            "status": "modified",
+            "patch": "@@ -1,1 +1,1 @@\n-old\r\n+new\n",
+            "additions": 1,
+            "deletions": 1
+        }])
+        .to_string();
+        let lf_sig = crate::diff_signature_from_json(&lf).unwrap();
+        let cr_sig = crate::diff_signature_from_json(&cr).unwrap();
+        assert_ne!(lf_sig, cr_sig, "content CR must change the signature");
+    }
+
+    #[test]
+    fn nonempty_truncated_patch_cannot_authorize_identity() {
+        let truncated = serde_json::json!([{
+            "filename": "a.rs",
+            "status": "modified",
+            "patch": "@@ -1,3 +1,3 @@\n+only one line\n",
+            "additions": 1,
+            "deletions": 0
+        }])
+        .to_string();
+        assert!(crate::diff_signature_from_json(&truncated).is_err());
+    }
+
     #[tokio::test]
     async fn only_verified_empty_changes_can_inherit_clearance() {
         let verifier = StubBranchVerifier::ok("branch");

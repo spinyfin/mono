@@ -888,6 +888,36 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
     let roots = chain_roots(conn, &ids_of(&rest))?;
     let (human, pool_full) = review_attention_holds_among(conn, &ids_of(&rest), &roots)?;
 
+    let mut owners: Vec<String> = rest.iter().map(|task| roots[&task.id].clone()).collect();
+    owners.sort_unstable();
+    owners.dedup();
+    // Cycle-bound human attention outranks a live review unless the current
+    // head has a skip: then an explicit start must be visible as the live
+    // reviewer. Skip card labels and skip wait wording stay even when
+    // `review_skip_settlement` is off, so a recorded skip still names why
+    // review was skipped. Fetch skip state only when a human hold exists so
+    // boards without one keep the previous statement cost, and reuse that
+    // map below instead of querying current heads twice.
+    let mut reviews = None;
+    if !human.is_empty() {
+        let skip_reviews = super::review_badge::fetch_current_heads(conn, &owners, ReviewKey::Owner)?;
+        rest.retain(|task| {
+            let skip = skip_reviews
+                .get(&roots[&task.id])
+                .and_then(|review| review.gate_outcome.as_deref())
+                .is_some_and(|outcome| crate::review_verdicts::SKIPPED_GATE_OUTCOMES.contains(&outcome));
+            if !skip && human.contains(&task.id) {
+                name(waits, task, HUMAN_REVIEW);
+                return false;
+            }
+            true
+        });
+        if rest.is_empty() {
+            return Ok(());
+        }
+        reviews = Some(skip_reviews);
+    }
+
     // A live family `pr_review` (queued / ready / claimed / running) of the
     // owner's current head names the wait before the current-head batch
     // check, so a focus-held or running reviewer is reported as such.
@@ -973,13 +1003,18 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
         return Ok(());
     }
 
-    // The current-head verdict of each owner, then the rows it and the
-    // fallback below read: each owner that is not the item itself, and each
-    // findings revision.
-    let mut owners: Vec<String> = rest.iter().map(|task| roots[&task.id].clone()).collect();
-    owners.sort_unstable();
-    owners.dedup();
-    let reviews = super::review_badge::fetch_current_heads(conn, &owners, ReviewKey::Owner)?;
+    // The current-head verdict of each remaining owner, then the rows it and
+    // the fallback below read: each owner that is not the item itself, and
+    // each findings revision.
+    let reviews = match reviews {
+        Some(reviews) => reviews,
+        None => {
+            let mut owners: Vec<String> = rest.iter().map(|task| roots[&task.id].clone()).collect();
+            owners.sort_unstable();
+            owners.dedup();
+            super::review_badge::fetch_current_heads(conn, &owners, ReviewKey::Owner)?
+        }
+    };
     let mut others = other_roots(&rest, &roots);
     others.extend(
         reviews
@@ -1006,10 +1041,10 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
             });
         if let Some(label) = match outcome {
             Some(crate::REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP) => {
-                Some("AI review skipped: cycle limit reached; start a review explicitly")
+                Some("AI review skipped: cycle limit reached. Start a review explicitly")
             }
             Some(crate::REVIEW_GATE_OUTCOME_SKIPPED_NOOP) => {
-                Some("AI review skipped: no-op without clean clearance; start a review explicitly")
+                Some("AI review skipped: no-op; not verified clean by AI review. Start a review explicitly")
             }
             _ => None,
         } {
@@ -1059,7 +1094,7 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
     let mut merging = Vec::new();
     for task in undecided {
         let state = task.review_required_state.as_deref();
-        if reserved.contains(&task.id) || pool_full.contains(&task.id) {
+        if reserved.contains(&task.id) {
             waits.insert(
                 task.id.clone(),
                 DispatchWait {

@@ -531,9 +531,9 @@ fn badge_presentation(
         ),
         AI_REVIEW_STATE_NOT_REVIEWED | AI_REVIEW_STATE_REVIEW_NOT_REQUIRED
             if skip == Some(REVIEW_GATE_OUTCOME_SKIPPED_NOOP) => (
-            "AI review: skipped no-op".into(),
+            "AI review: not verified clean".into(),
             "minus.circle",
-            "Review was skipped as a no-op or small change, but clean equivalence was not established. Start a review explicitly to clear this head; no automatic review is queued.".into(),
+            "Review was skipped as a no-op or small change, but clean equivalence was not established. This is not an AI-reviewed-clean verdict. Start a review explicitly for an AI verdict; no automatic review is queued. Merge intent may still treat a chain of no-op skips from the approved head as nothing to review.".into(),
         ),
         // The head is unreviewed and will stay so: the reviewers could not
         // start and the automatic generations are spent. Distinct from both
@@ -588,6 +588,9 @@ fn badge_presentation(
         findings_revision_title,
         findings_revision_status,
         severity_counts: None,
+        skip_gate_outcome: skip
+            .filter(|outcome| crate::review_verdicts::SKIPPED_GATE_OUTCOMES.contains(outcome))
+            .map(str::to_owned),
     };
     let Some(history) = history else { return badge };
     let short = |sha: &str| sha.chars().take(7).collect::<String>();
