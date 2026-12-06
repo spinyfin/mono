@@ -1243,6 +1243,10 @@ pub enum FrontendEvent {
     /// Reply for [`FrontendRequest::CoordinatorChat`].
     #[worker(passthrough)]
     CoordinatorChatResult { outcome: CoordinatorChatOutcome },
+    /// Reply for [`FrontendRequest::GetCoordinatorConversation`]: one
+    /// redacted, nonce-fenced page of recent interactive coordinator messages.
+    #[worker(passthrough)]
+    CoordinatorConversation { page: CoordinatorConversationPage },
     /// Reply for [`FrontendRequest::GetCoordinatorHandoff`]. `handoff` is
     /// `None` only when no coordinator session has ever written one; a
     /// stored-but-undecodable handoff is reported as `WorkError` instead.

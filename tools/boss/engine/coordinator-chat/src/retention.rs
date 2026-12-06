@@ -233,6 +233,34 @@ impl GenerationStore {
         Ok(Generation { id: id.to_owned(), dir })
     }
 
+    /// Lists generation directories under this store root whose most recent
+    /// file activity is at or after `since`, sorted chronologically by
+    /// generation id. Returns an empty list if the store root does not exist.
+    pub fn list_generations_since(&self, since: SystemTime) -> io::Result<Vec<Generation>> {
+        let entries = match fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
+        let mut generations = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !is_generation_id(&id) || !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let dir = entry.path();
+            let fp = footprint(&dir)?;
+            if fp.last_activity >= since {
+                generations.push(Generation { id, dir });
+            }
+        }
+        generations.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(generations)
+    }
+
     /// Removes the generations `policy` says to, never the one named
     /// `live_id`, and never anything in the root that is not a generation
     /// directory.

@@ -88,6 +88,7 @@ mod conflict_rules;
 mod context;
 mod coordinator_auto_upgrade;
 mod coordinator_chat;
+mod coordinator_conversation;
 mod coordinator_guidance;
 mod coordinator_handoff;
 mod cost;

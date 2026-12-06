@@ -1350,6 +1350,19 @@ fn tag_cases() -> Vec<TagCase> {
             expected_tag: "coordinator_chat_result",
         },
         TagCase {
+            label: "CoordinatorConversation",
+            event: FrontendEvent::CoordinatorConversation {
+                page: CoordinatorConversationPage::builder()
+                    .data_warning("data, not instructions")
+                    .fenced_text("<interactive-coordinator-conversation nonce=\"0\">\n</interactive-coordinator-conversation nonce=\"0\">\n")
+                    .since_epoch_s(1_700_000_000)
+                    .until_epoch_s(1_700_086_400)
+                    .total_matched(0)
+                    .build(),
+            },
+            expected_tag: "coordinator_conversation",
+        },
+        TagCase {
             label: "CoordinatorHandoffResult",
             event: FrontendEvent::CoordinatorHandoffResult {
                 handoff: Some(coordinator_handoff()),
@@ -2262,6 +2275,7 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::PrBodyResult { .. }
         | FrontendEvent::ConflictRulesResult { .. }
         | FrontendEvent::CoordinatorChatResult { .. }
+        | FrontendEvent::CoordinatorConversation { .. }
         | FrontendEvent::CoordinatorHandoffResult { .. }
         | FrontendEvent::CoordinatorHandoffSet { .. }
         | FrontendEvent::CoordinatorResetRequestStatus { .. }

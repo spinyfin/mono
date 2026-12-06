@@ -92,6 +92,11 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: crate::gatekeeper::GatekeeperCommand,
     },
+    /// Read-only inspection of the interactive coordinator's recent conversation.
+    Coordinator {
+        #[command(subcommand)]
+        command: crate::coordinator::CoordinatorCommand,
+    },
     /// Print authoritative Boss CLI reference documentation.
     Reference,
     /// Query execution history across work items and products.

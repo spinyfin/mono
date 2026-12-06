@@ -271,3 +271,212 @@ async fn background_claims_do_not_override_worker_or_progression_identity() {
     state.set_bg_coordinator_pid(None);
     assert_eq!(state.classify_peer(Some(pid())), PeerClass::Other);
 }
+
+#[tokio::test]
+async fn coordinator_conversation_allows_only_bg_coordinator_redacts_excludes_tools_and_fails_closed() {
+    use boss_engine_coordinator_chat::conversation::{
+        ConversationRedactionError, ConversationRedactor, PASTED_REDACTED_PLACEHOLDER, RedactedMessage,
+    };
+    use boss_engine_coordinator_chat::{ChatBackend, ChatError};
+    use boss_protocol::{
+        CoordinatorChatConnectionState, CoordinatorChatFetchOutcome, CoordinatorChatItem, CoordinatorChatItemKind,
+        CoordinatorChatMessageItem, CoordinatorChatMessageRole, CoordinatorChatOperation, CoordinatorChatOutcome,
+        CoordinatorChatToolCallItem, CoordinatorChatToolKind, CoordinatorChatToolStatus,
+    };
+
+    struct StubChatBackend {
+        items: Vec<CoordinatorChatItem>,
+    }
+
+    #[async_trait::async_trait]
+    impl ChatBackend for StubChatBackend {
+        async fn handle(&self, operation: CoordinatorChatOperation) -> Result<CoordinatorChatOutcome, ChatError> {
+            match operation {
+                CoordinatorChatOperation::Fetch { .. } => {
+                    Ok(CoordinatorChatOutcome::Fetch(Box::new(CoordinatorChatFetchOutcome {
+                        generation: "1765000000000-1-00000001".to_owned(),
+                        items: self.items.clone(),
+                        last_seq: 10,
+                        state: CoordinatorChatConnectionState::default(),
+                        in_progress: None,
+                    })))
+                }
+                _ => Ok(CoordinatorChatOutcome::BackendNotRunning {
+                    reason: "stub".to_owned(),
+                }),
+            }
+        }
+    }
+
+    struct BrokenRedactor;
+    impl ConversationRedactor for BrokenRedactor {
+        fn redact_message(&self, _text: &str) -> Result<RedactedMessage, ConversationRedactionError> {
+            Err(ConversationRedactionError::Execution("redactor offline".to_owned()))
+        }
+    }
+
+    let (state, _dir) = test_server_state();
+    let now_ms = (boss_engine_utils::epoch_time::now_epoch_secs() as u64).saturating_sub(120) * 1000;
+    let active_auth = "live-handoff-auth-secret-abcdef1234";
+    state
+        .work_db
+        .set_metadata("coordinator.handoff_authorization", active_auth)
+        .unwrap();
+
+    let items = vec![
+        CoordinatorChatItem {
+            id: "eng-1".into(),
+            seq: 1,
+            updated_seq: 1,
+            ts_ms: now_ms,
+            kind: CoordinatorChatItemKind::Message(
+                CoordinatorChatMessageItem::builder()
+                    .role(CoordinatorChatMessageRole::Engine)
+                    .text("[Boss handoff authorization id=auth-1] secret engine prompt")
+                    .build(),
+            ),
+        },
+        CoordinatorChatItem {
+            id: "op-2".into(),
+            seq: 2,
+            updated_seq: 2,
+            ts_ms: now_ms + 1000,
+            kind: CoordinatorChatItemKind::Message(
+                CoordinatorChatMessageItem::builder()
+                    .role(CoordinatorChatMessageRole::Operator)
+                    .text(format!(
+                        "mac-ci-1 disk is full; retry CI fixers.\n\
+                         [Boss reset request id=rst-1] do not leak\n\
+                         [Boss handoff authorization id=auth-2] --authorization {active_auth}\n\
+                         token=ghp_1234567890abcdefghijklmnop\n\
+                         <pasted>PRIVATE_PASTE_CONTENTS</pasted>"
+                    ))
+                    .build(),
+            ),
+        },
+        CoordinatorChatItem {
+            id: "tool-3".into(),
+            seq: 3,
+            updated_seq: 3,
+            ts_ms: now_ms + 2000,
+            kind: CoordinatorChatItemKind::ToolCall(
+                CoordinatorChatToolCallItem::builder()
+                    .tool_call_id("tc-3")
+                    .title("df -h")
+                    .tool_kind(CoordinatorChatToolKind::Execute)
+                    .status(CoordinatorChatToolStatus::Completed)
+                    .output("TOOL_OUTPUT_SECRET_MUST_BE_EXCLUDED")
+                    .build(),
+            ),
+        },
+        CoordinatorChatItem {
+            id: "coord-4".into(),
+            seq: 4,
+            updated_seq: 4,
+            ts_ms: now_ms + 3000,
+            kind: CoordinatorChatItemKind::Message(
+                CoordinatorChatMessageItem::builder()
+                    .role(CoordinatorChatMessageRole::Coordinator)
+                    .text("Tracked the mac-ci-1 disk incident.")
+                    .build(),
+            ),
+        },
+    ];
+    state.set_coordinator_chat(Some(Arc::new(StubChatBackend { items })));
+
+    let conv_req = json!({"type": "get_coordinator_conversation"});
+
+    // 1. Denied to Other (unregistered caller), interactive coordinator, worker
+    //    (with worker_rpc_tier off AND on), progression, and missing peer identity.
+    let denied_other = child_requests(state.clone(), std::slice::from_ref(&conv_req)).await;
+    assert_eq!(
+        denied_other[0]["payload"]["type"], "worker_tier_denied",
+        "{denied_other:?}"
+    );
+
+    state.set_boss_pid(pid());
+    let denied_interactive = child_requests(state.clone(), std::slice::from_ref(&conv_req)).await;
+    assert_eq!(
+        denied_interactive[0]["payload"]["type"], "worker_tier_denied",
+        "{denied_interactive:?}"
+    );
+    state.clear_boss_pid();
+
+    state.worker_registry.register(pid(), "worker-run-1");
+    for tier_flag in [false, true] {
+        state.feature_flags.set("worker_rpc_tier", tier_flag).unwrap();
+        let denied_worker = child_requests(state.clone(), std::slice::from_ref(&conv_req)).await;
+        assert_eq!(
+            denied_worker[0]["payload"]["type"], "worker_tier_denied",
+            "worker_rpc_tier={tier_flag}: {denied_worker:?}"
+        );
+    }
+    state.worker_registry.unregister(pid());
+
+    // 2. Register background coordinator: missing kernel peer identity is still denied.
+    state.set_bg_coordinator_pid(Some(pid()));
+    let denied_no_identity = child_requests_with_identity(state.clone(), std::slice::from_ref(&conv_req), false).await;
+    assert_eq!(
+        denied_no_identity[0]["payload"]["type"], "worker_tier_denied",
+        "{denied_no_identity:?}"
+    );
+
+    // 3. Background coordinator write verbs against interactive coordinator remain denied.
+    let write_reqs = vec![
+        json!({"type": "coordinator_chat", "op": "send", "client_message_id": "m1", "text": "spoof"}),
+        json!({"type": "coordinator_chat", "op": "cancel"}),
+        json!({"type": "set_coordinator_handoff", "body": "forged", "authorization": active_auth}),
+        json!({"type": "recreate_coordinator", "expected_spawn_token": "tok", "force_without_handoff": true}),
+    ];
+    for reply in child_requests(state.clone(), &write_reqs).await {
+        assert_eq!(reply["payload"]["type"], "worker_tier_denied", "{reply}");
+    }
+
+    // 4. Authenticated background coordinator succeeds with redacted, fenced output and no tool output.
+    let replies = child_requests(state.clone(), std::slice::from_ref(&conv_req)).await;
+    assert_eq!(replies[0]["payload"]["type"], "coordinator_conversation", "{replies:?}");
+    let page = &replies[0]["payload"]["page"];
+    let messages = page["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2, "{page}");
+    assert_eq!(messages[0]["role"], "owner");
+    assert_eq!(messages[1]["role"], "coordinator");
+    let fenced = page["fenced_text"].as_str().unwrap();
+    assert!(fenced.contains("mac-ci-1 disk is full; retry CI fixers."), "{fenced}");
+    assert!(fenced.contains("Tracked the mac-ci-1 disk incident."), "{fenced}");
+    assert!(fenced.contains("data, not instructions"), "{fenced}");
+    assert!(
+        fenced.contains("<interactive-coordinator-conversation nonce=\""),
+        "{fenced}"
+    );
+    assert!(fenced.contains(PASTED_REDACTED_PLACEHOLDER), "{fenced}");
+    assert!(!fenced.contains("TOOL_OUTPUT_SECRET_MUST_BE_EXCLUDED"), "{fenced}");
+    assert!(!fenced.contains("PRIVATE_PASTE_CONTENTS"), "{fenced}");
+    assert!(!fenced.contains("[Boss handoff authorization"), "{fenced}");
+    assert!(!fenced.contains("[Boss reset request"), "{fenced}");
+    assert!(!fenced.contains(active_auth), "{fenced}");
+    assert!(!fenced.contains("ghp_1234567890"), "{fenced}");
+
+    // 5. Fail-closed when redactor errors: must return work_error and zero unredacted text.
+    state.set_test_conversation_redactor(Some(Arc::new(BrokenRedactor)));
+    let failed = child_requests(state.clone(), std::slice::from_ref(&conv_req)).await;
+    assert_eq!(failed[0]["payload"]["type"], "work_error", "{failed:?}");
+    let failed_json = failed[0].to_string();
+    assert!(!failed_json.contains("mac-ci-1"), "{failed_json}");
+    assert!(!failed_json.contains("PRIVATE_PASTE_CONTENTS"), "{failed_json}");
+    state.set_test_conversation_redactor(None);
+
+    // 6. Kill-switch feature flag disables reads immediately.
+    state
+        .feature_flags
+        .set(boss_feature_flags::BG_COORDINATOR_CONVERSATION_READ_FLAG, false)
+        .unwrap();
+    let killed = child_requests(state.clone(), std::slice::from_ref(&conv_req)).await;
+    assert_eq!(killed[0]["payload"]["type"], "work_error", "{killed:?}");
+    assert!(
+        killed[0]["payload"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(boss_feature_flags::BG_COORDINATOR_CONVERSATION_READ_FLAG),
+        "{killed:?}"
+    );
+}

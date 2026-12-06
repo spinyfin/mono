@@ -92,9 +92,14 @@ pub fn redact_text(input: &str) -> String {
 
 /// Redact identifiable credentials without hiding repository paths or commit hashes.
 pub fn redact_credentials(input: &str) -> String {
+    redact_credentials_with(input, REDACTED)
+}
+
+/// Redact identifiable credentials using a caller-supplied placeholder string.
+pub fn redact_credentials_with(input: &str, placeholder: &str) -> String {
     let mut out = input.to_owned();
     for re in credential_patterns() {
-        out = re.replace_all(&out, REDACTED).into_owned();
+        out = re.replace_all(&out, placeholder).into_owned();
     }
     out
 }
@@ -130,13 +135,18 @@ fn credential_patterns() -> &'static [Regex] {
         [
             // Anthropic API keys (`sk-ant-...` and the older `sk-...`).
             r"sk-[A-Za-z0-9_\-]{20,}",
-            // GitHub personal access tokens (modern + legacy prefixes).
+            // GitHub personal access tokens (modern + legacy + fine-grained prefixes).
             r"gh[pousr]_[A-Za-z0-9]{20,}",
+            r"github_pat_[A-Za-z0-9_]{20,}",
             // AWS access key ids (well-known prefix + body shape).
             r"AKIA[0-9A-Z]{16}",
             r"ASIA[0-9A-Z]{16}",
             // Bearer tokens — anything that quacks like one.
             r"(?i)Bearer\s+[A-Za-z0-9._\-]{16,}",
+            // Compact JWTs (`header.payload.signature`).
+            r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}",
+            // Boss CLI credential flags (`--authorization <secret>`, `--spawn-token <secret>`).
+            r#"(?i)--(authorization|spawn-token)(?:\s+|=)["']?[^\s,;"']{6,}["']?"#,
             // Generic key/value pairs that say "password=foo" or
             // "token: bar" — match the value, not the label.
             r#"(?i)\b(password|passwd|pwd|api[_\-]?key|secret|token)["']?\s*[:=]\s*["']?[^\s,;"']{6,}"#,
