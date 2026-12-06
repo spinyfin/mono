@@ -28,7 +28,12 @@ use super::{
     default_structured_output_wiring,
 };
 
+mod lean;
 pub mod structured_output;
+pub use lean::{
+    CLAUDE_BASE_DISALLOWED_TOOLS, CLAUDE_LEAN_EXTRA_DISALLOWED_TOOLS, CLAUDE_LEAN_PERMISSION_ACKNOWLEDGEMENTS,
+    CLAUDE_LEAN_SETTING_SOURCES,
+};
 
 // ---------------------------------------------------------------------------
 // Claude model / effort menu (design §1.4 / §Mix-and-match)
@@ -776,44 +781,22 @@ pub const REVIEWER_STATIC_ANALYSIS_GUARD_COMMAND: &str = python_command_guard!(
 /// [`checkleft_preamble_sentence`]: crate::checkleft_preamble_sentence
 const CLAUDE_AGENT_RULES_PREAMBLE_TEMPLATE: &str = agent_rules_preamble!("via claude hooks.", "");
 
-/// Built-in tools removed from every Claude worker launch.
-pub const CLAUDE_BASE_DISALLOWED_TOOLS: &[&str] = &["AskUserQuestion"];
-
-/// Additional built-in tools removed when [`LaunchOptions::lean_environment`]
-/// is enabled (token-consumption investigation R3 step 1).
-pub const CLAUDE_LEAN_EXTRA_DISALLOWED_TOOLS: &[&str] = &[
-    "Artifact",
-    "Workflow",
-    "ScheduleWakeup",
-    "SendFeedback",
-    "ReportFindings",
-];
-
-/// Setting sources loaded under [`LaunchOptions::lean_environment`].
-/// Excludes the `user` source (the user-level `~/.claude/CLAUDE.md` and
-/// `~/.claude/settings.json`) while keeping repository `CLAUDE.md`,
-/// `.claude/CLAUDE.md` worker rules, and the `--settings` file carrying
-/// Boss's hooks, permissions, and lean permission-dialog acknowledgements.
-/// Verified against Claude Code 2.1.332.
-pub const CLAUDE_LEAN_SETTING_SOURCES: &str = "project,local";
-
-/// Top-level Claude Code `--settings` keys that skip the one-time bypass
-/// and auto-mode acknowledgement dialogs.
-///
-/// Claude persists `skipDangerousModePermissionPrompt` and
-/// `skipAutoPermissionPrompt` in the user-level `~/.claude/settings.json`.
-/// `--setting-sources project,local` drops that file, so a treated launch
-/// supplies these keys in the Boss `--settings` file; without them an
-/// interactive launch stops on "Yes, I accept" (bypass mode) or shows the
-/// auto-mode notice (auto mode). The live conformance test
-/// `installed_claude_lean_interactive_tui_skips_permission_dialog_when_present`
-/// confirms on 2.1.332 that the flag-supplied `--settings` file suppresses the
-/// bypass dialog for `--dangerously-skip-permissions` launches and the auto-mode
-/// notice for `--permission-mode auto` launches, each from a fresh `HOME`.
-pub const CLAUDE_LEAN_PERMISSION_ACKNOWLEDGEMENTS: &[(&str, bool)] = &[
-    ("skipDangerousModePermissionPrompt", true),
-    ("skipAutoPermissionPrompt", true),
-];
+/// The pane-shell environment a Claude worker launch runs under. Always
+/// unsets `ANTHROPIC_API_KEY` (so the worker authenticates via OAuth
+/// credentials, never a stray key from the user's shell profile; the engine
+/// keeps the var in its own process for pane-summary LLM calls, so the unset
+/// is scoped to the worker pane shell). A treated `ranged_reads` launch also
+/// lowers the per-read output cap as a backstop to the ranged-read gate.
+fn spawn_env(options: &LaunchOptions) -> Vec<EnvDirective> {
+    let mut env = vec![EnvDirective::Unset("ANTHROPIC_API_KEY".to_owned())];
+    if options.ranged_reads {
+        env.push(EnvDirective::Set(
+            crate::experiment_guards::READ_OUTPUT_CAP_ENV.to_owned(),
+            crate::experiment_guards::RANGED_READS_OUTPUT_TOKEN_CAP.to_string(),
+        ));
+    }
+    env
+}
 
 /// Build the argv passed to `claude` for a worker launch.
 ///
@@ -1033,14 +1016,7 @@ impl AgentDriver for ClaudeDriver {
         cmd.push('\n');
         let cmd = super::initial_prompt::launcher_command(CLAUDE_DESCRIPTOR.config_dir, &cmd);
         SpawnPlan {
-            // Claude must authenticate via OAuth credentials
-            // (~/.claude/.credentials.json), not a stray ANTHROPIC_API_KEY
-            // inherited from the user's shell profile (or `launchctl
-            // setenv`) — that produces "Auth conflict: Using
-            // ANTHROPIC_API_KEY instead of Anthropic Console key." The
-            // engine needs the var in its own process for pane-summary LLM
-            // calls, so this unset is scoped to the worker pane shell only.
-            env: vec![EnvDirective::Unset("ANTHROPIC_API_KEY".to_owned())],
+            env: spawn_env(options),
             command: cmd,
         }
     }
@@ -2725,6 +2701,47 @@ mod tests {
             "lean Claude spawn still auto-compacts; got: {}",
             treated.command
         );
+    }
+
+    #[test]
+    fn ranged_reads_lowers_the_read_output_cap_and_nothing_else() {
+        let req = SpawnRequest {
+            model: "sonnet",
+            effort: Some("high"),
+            settings_path: None,
+            non_opus_auto_mode: false,
+            permission_mode_override: None,
+            run_id: None,
+        };
+        let control = ClaudeDriver.spawn_invocation(req);
+        assert_eq!(control.env, vec![EnvDirective::Unset("ANTHROPIC_API_KEY".to_owned())]);
+
+        let treated = ClaudeDriver.spawn_invocation_with_options(
+            req,
+            &LaunchOptions {
+                ranged_reads: true,
+                ..LaunchOptions::default()
+            },
+        );
+        assert_eq!(treated.command, control.command, "the cap is an env var, not a flag");
+        assert_eq!(
+            treated.env,
+            vec![
+                EnvDirective::Unset("ANTHROPIC_API_KEY".to_owned()),
+                EnvDirective::Set("CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS".to_owned(), "10000".to_owned()),
+            ],
+        );
+
+        // The CI-watch guard is a hook, never a launch-line or env change.
+        let ci_watch = ClaudeDriver.spawn_invocation_with_options(
+            req,
+            &LaunchOptions {
+                ci_watch_guard: true,
+                ..LaunchOptions::default()
+            },
+        );
+        assert_eq!(ci_watch.command, control.command);
+        assert_eq!(ci_watch.env, control.env);
     }
 
     #[test]
