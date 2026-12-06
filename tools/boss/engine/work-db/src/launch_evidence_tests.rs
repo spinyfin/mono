@@ -38,6 +38,16 @@ fn evidence_preserves_each_launch_and_bounds_prompt_reads() {
         codex_background_terminal_timeout_ms: Some(900_000),
         skip_prepush_checkleft_gate: false,
     };
+    let instruction_payloads = vec![boss_protocol::LaunchInstructionPayload {
+        channel: "developer_instructions".to_owned(),
+        payload: "Be concise between tool calls.".to_owned(),
+    }];
+    let experiment_directives = vec![boss_protocol::LaunchExperimentDirective {
+        experiment: "terse_worker_output".to_owned(),
+        version: Some("v1".to_owned()),
+        directive: "Be concise between tool calls.".to_owned(),
+        channel: "developer_instructions".to_owned(),
+    }];
     let first = db
         .record_launch_evidence(
             &LaunchEvidenceInput::builder()
@@ -49,6 +59,8 @@ fn evidence_preserves_each_launch_and_bounds_prompt_reads() {
                 .applications(&applications)
                 .transport("local")
                 .instruction_payload("Be concise between tool calls.")
+                .instruction_payloads(&instruction_payloads)
+                .experiment_directives(&experiment_directives)
                 .launch_options(&options)
                 .build(),
         )
@@ -151,8 +163,12 @@ fn evidence_preserves_each_launch_and_bounds_prompt_reads() {
         older[0].instruction_payload.as_deref(),
         Some("Be concise between tool calls.")
     );
+    assert_eq!(older[0].instruction_payloads, instruction_payloads);
+    assert_eq!(older[0].experiment_directives, experiment_directives);
     assert_eq!(older[0].launch_options.as_ref(), Some(&options));
     assert_eq!(latest[0].instruction_payload, None);
+    assert!(latest[0].instruction_payloads.is_empty());
+    assert!(latest[0].experiment_directives.is_empty());
     assert_eq!(latest[0].launch_options, None);
     // Legacy applications JSON without a channel still parses cleanly.
     let legacy: TreatmentApplications =

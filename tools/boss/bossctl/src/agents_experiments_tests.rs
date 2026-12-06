@@ -2,7 +2,8 @@ use super::experiments::{prompt_text, short_label, status_lines};
 use super::*;
 use boss_protocol::{
     ExecutionExperiments, ExperimentApplication, ExperimentFamily, ExperimentLaunch, FamilyEnrolmentStatus,
-    FamilyExperiment, LaunchOptionsSummary, LaunchPromptState, LaunchPromptSummary,
+    FamilyExperiment, LaunchExperimentDirective, LaunchInstructionPayload, LaunchOptionsSummary, LaunchPromptState,
+    LaunchPromptSummary,
 };
 use std::collections::BTreeMap;
 
@@ -242,6 +243,8 @@ fn summary(arms_value: Option<BTreeMap<String, String>>, outcomes: &[(&str, Opti
         arms: arms_value,
         applications: launch(outcomes).applications,
         instruction_payload: None,
+        instruction_payloads: Vec::new(),
+        experiment_directives: Vec::new(),
         launch_options: None,
     }
 }
@@ -271,6 +274,16 @@ fn prompt_view_renders_recorded_channel_launch_options_and_driver_instructions()
     launch.applications.get_mut("blocking_waits").unwrap().channel = Some("launch_option".to_owned());
     launch.applications.get_mut("codex_review_sol").unwrap().channel = Some("model".to_owned());
     launch.instruction_payload = Some("Do not narrate between tool calls.".to_owned());
+    launch.instruction_payloads = vec![LaunchInstructionPayload {
+        channel: "developer_instructions".to_owned(),
+        payload: "Do not narrate between tool calls.".to_owned(),
+    }];
+    launch.experiment_directives = vec![LaunchExperimentDirective {
+        experiment: "terse_worker_output_instructions".to_owned(),
+        version: Some("v2".to_owned()),
+        directive: "Do not narrate between tool calls.".to_owned(),
+        channel: "developer_instructions".to_owned(),
+    }];
     launch.launch_options = Some(LaunchOptionsSummary {
         lean_environment: false,
         codex_background_terminal_timeout_ms: Some(900_000),
@@ -308,7 +321,15 @@ fn prompt_view_renders_recorded_channel_launch_options_and_driver_instructions()
         "{text}"
     );
     assert!(
-        text.contains("--- driver instructions ---\nDo not narrate between tool calls.\n---\n"),
+        text.contains(
+            "experiment directives:\n  terse_worker_output_instructions (v2): channel developer_instructions\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "Launch instructions (driver channel: developer_instructions):\nDo not narrate between tool calls.\n---\n"
+        ),
         "{text}"
     );
     let (header, prompt) = text.split_once("\n---\n").expect("separator");
@@ -346,7 +367,10 @@ fn prompt_view_renders_prompt_channel_and_legacy_unrecorded_channel() {
     );
     assert!(text.contains("  legacy_exp: treatment, applied\n"), "{text}");
     assert!(!text.contains("launch options:"), "{text}");
-    assert!(!text.contains("--- driver instructions ---"), "{text}");
+    assert!(
+        text.contains("Launch instructions: none (directives inlined in prompt body)\n"),
+        "{text}"
+    );
     let (_, prompt) = text.split_once("---\n").expect("separator");
     assert_eq!(prompt, body);
 }
@@ -358,6 +382,7 @@ fn prompt_view_reports_drawn_not_applied_pruned_missing_and_unknown_launch() {
         &[("delta_rereview", Some("review_role"))],
     );
     let pruned = prompt_text("exec_1", None, LaunchPromptState::Pruned, Some(&launch), None, false);
+    assert!(pruned.contains("Launch instructions: none\n"), "{pruned}");
     assert!(
         pruned.contains("treatment drawn, not applied: only applies to a specific review role; this run is not one"),
         "{pruned}"
@@ -379,6 +404,16 @@ fn prompt_json_is_the_stored_record() {
     );
     launch.applications.get_mut("terse_worker_output").unwrap().channel = Some("instructions".to_owned());
     launch.instruction_payload = Some("Keep it brief.".to_owned());
+    launch.instruction_payloads = vec![LaunchInstructionPayload {
+        channel: "--append-system-prompt".to_owned(),
+        payload: "Keep it brief.".to_owned(),
+    }];
+    launch.experiment_directives = vec![LaunchExperimentDirective {
+        experiment: "terse_worker_output".to_owned(),
+        version: Some("v1".to_owned()),
+        directive: "Keep it brief.".to_owned(),
+        channel: "--append-system-prompt".to_owned(),
+    }];
     launch.launch_options = Some(LaunchOptionsSummary {
         lean_environment: true,
         codex_background_terminal_timeout_ms: None,
@@ -402,5 +437,15 @@ fn prompt_json_is_the_stored_record() {
         "instructions"
     );
     assert_eq!(value["launch"]["instruction_payload"], "Keep it brief.");
+    assert_eq!(
+        value["launch"]["instruction_payloads"][0]["channel"],
+        "--append-system-prompt"
+    );
+    assert_eq!(value["launch"]["instruction_payloads"][0]["payload"], "Keep it brief.");
+    assert_eq!(
+        value["launch"]["experiment_directives"][0]["experiment"],
+        "terse_worker_output"
+    );
+    assert_eq!(value["launch"]["experiment_directives"][0]["version"], "v1");
     assert_eq!(value["launch"]["launch_options"]["lean_environment"], true);
 }

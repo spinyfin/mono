@@ -1646,6 +1646,27 @@ impl ExecutionRunner for PaneSpawnRunner {
             codex_background_terminal_timeout_ms: launch_options.codex_background_terminal_timeout_ms,
             skip_prepush_checkleft_gate: launch_options.skip_prepush_checkleft_gate,
         };
+        let instruction_payloads = driver.launch_instruction_payloads(&launch_options);
+        let mut experiment_directives = Vec::new();
+        if applications
+            .get(crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT)
+            .is_some_and(crate::work::TreatmentApplication::is_applied)
+        {
+            let channel = driver
+                .instruction_channel()
+                .unwrap_or(crate::effort::WORKER_OUTPUT_CHANNEL_PROMPT);
+            experiment_directives.push(boss_protocol::LaunchExperimentDirective {
+                experiment: crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT.to_owned(),
+                version: Some(format!(
+                    "v{}",
+                    crate::feature_flags::experiment_version(
+                        crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT
+                    )
+                )),
+                directive: super::prompt::TERSE_WORKER_OUTPUT_DIRECTIVE.to_owned(),
+                channel: channel.to_owned(),
+            });
+        }
         self.work_db.record_launch_evidence(
             &crate::work::LaunchEvidenceInput::builder()
                 .execution_id(&execution.id)
@@ -1655,7 +1676,9 @@ impl ExecutionRunner for PaneSpawnRunner {
                 .maybe_arms(evidence_arms.as_deref())
                 .applications(&applications)
                 .transport("local")
-                .maybe_instruction_payload(launch_options.worker_output_directive)
+                .maybe_instruction_payload(instruction_payloads.first().map(|p| p.payload.as_str()))
+                .instruction_payloads(&instruction_payloads)
+                .experiment_directives(&experiment_directives)
                 .maybe_launch_options((!recorded_launch_options.is_empty()).then_some(&recorded_launch_options))
                 .build(),
         )?;

@@ -256,6 +256,25 @@ pub fn experiment_run_predicate(key: &str) -> Option<ExperimentRunPredicate> {
     experiment_spec(key).and_then(|spec| spec.focus.run_predicate)
 }
 
+/// Version number of `key`, derived from its predecessor chain in
+/// [`RETIRED_EXPERIMENTS`] (1 for an initial experiment, 2 for its first
+/// restarted successor, and so on). Bounded by `RETIRED_EXPERIMENTS.len()`.
+pub fn experiment_version(key: &str) -> u32 {
+    let mut version = 1u32;
+    let mut current = key;
+    for _ in 0..RETIRED_EXPERIMENTS.len() {
+        let Some(prev) = RETIRED_EXPERIMENTS
+            .iter()
+            .find(|retired| retired.successor == Some(current))
+        else {
+            break;
+        };
+        version += 1;
+        current = prev.key;
+    }
+    version
+}
+
 /// All active experiments in lane-priority order.
 pub use crate::EXPERIMENT_REGISTRY as EXPERIMENTS;
 

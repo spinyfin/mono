@@ -668,6 +668,22 @@ async fn terse_worker_output_records_applied_and_persists_prompt_placement() {
         Some(TERSE_WORKER_OUTPUT_DIRECTIVE),
         "expected instruction-channel payload to be persisted with launch evidence"
     );
+    assert_eq!(
+        records[0].instruction_payloads,
+        vec![boss_protocol::LaunchInstructionPayload {
+            channel: "--append-system-prompt".to_owned(),
+            payload: TERSE_WORKER_OUTPUT_DIRECTIVE.to_owned(),
+        }]
+    );
+    assert_eq!(
+        records[0].experiment_directives,
+        vec![boss_protocol::LaunchExperimentDirective {
+            experiment: TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT.to_owned(),
+            version: Some("v2".to_owned()),
+            directive: TERSE_WORKER_OUTPUT_DIRECTIVE.to_owned(),
+            channel: "--append-system-prompt".to_owned(),
+        }]
+    );
     let LaunchPrompt::Text(persisted_prompt) = work_db
         .launch_prompt(&execution.id, records[0].launch_id, 1024 * 1024)
         .unwrap()
@@ -683,6 +699,186 @@ async fn terse_worker_output_records_applied_and_persists_prompt_placement() {
         launch_script.contains(TERSE_WORKER_OUTPUT_DIRECTIVE),
         "expected directive in claude launch script: {launch_script}"
     );
+}
+
+async fn assert_driver_instruction_channel_persistence(
+    driver: &str,
+    expected_channel: Option<&str>,
+    expected_cli_fragment: Option<&str>,
+    treated: bool,
+) {
+    use crate::driver::TERSE_WORKER_OUTPUT_DIRECTIVE;
+    use crate::feature_flags::{
+        FeatureFlagsStore, TERSE_WORKER_OUTPUT_INSTRUCTIONS_AB_SPLIT_FLAG, TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
+        TOKEN_EXPERIMENTS_FLAG,
+    };
+    use crate::work::{CreateExecutionInput, LaunchPrompt, StoredLaunchEvidence, TreatmentApplication};
+
+    let env_dir = TempDir::new().unwrap();
+    let workspace = env_dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let (spawner, weak, cfg, work_db) = spawn_test_env(&env_dir);
+    let flags = Arc::new(FeatureFlagsStore::new(env_dir.path().join("feature-flags.toml")));
+    flags.load().unwrap();
+    flags.set(TOKEN_EXPERIMENTS_FLAG, treated).unwrap();
+    flags.set(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, treated).unwrap();
+    flags
+        .set(TERSE_WORKER_OUTPUT_INSTRUCTIONS_AB_SPLIT_FLAG, false)
+        .unwrap();
+
+    let product = create_test_product(&work_db);
+    let chore = work_db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name(format!("Instruction channel {driver} treated={treated}"))
+                .driver(driver)
+                .build(),
+        )
+        .unwrap();
+    let execution = work_db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&chore.id)
+                .kind(ExecutionKind::ChoreImplementation)
+                .repo_remote_url("git@github.com:org/repo.git")
+                .cube_lease_id("lease-1")
+                .workspace_path(workspace.to_string_lossy())
+                .build(),
+        )
+        .unwrap();
+
+    let runner = PaneSpawnRunner::new(cfg, work_db.clone(), flags);
+    bind_runner(&runner, weak, &spawner);
+    runner
+        .run_execution(
+            "worker-1",
+            &execution,
+            &WorkItem::Chore(chore),
+            &workspace,
+            Some("change-1"),
+        )
+        .await
+        .unwrap();
+
+    let StoredLaunchEvidence::Recorded(records) = work_db.launch_evidence(&execution.id, None, 1).unwrap() else {
+        panic!("missing launch evidence for {driver}");
+    };
+    let LaunchPrompt::Text(persisted_prompt) = work_db
+        .launch_prompt(&execution.id, records[0].launch_id, 1024 * 1024)
+        .unwrap()
+    else {
+        panic!("missing persisted launch prompt for {driver}");
+    };
+    let launch_script = std::fs::read_to_string(workspace.join(".boss").join("initial-input.sh")).unwrap();
+
+    match (treated, expected_channel, expected_cli_fragment) {
+        (true, Some(channel), Some(cli_fragment)) => {
+            assert_eq!(
+                records[0].applications.get(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
+                Some(&TreatmentApplication::applied(Some("instructions"))),
+                "{driver}: expected Applied on instructions channel"
+            );
+            assert_eq!(
+                records[0].instruction_payloads,
+                vec![boss_protocol::LaunchInstructionPayload {
+                    channel: channel.to_owned(),
+                    payload: TERSE_WORKER_OUTPUT_DIRECTIVE.to_owned(),
+                }],
+                "{driver}: persisted instruction_payloads mismatch"
+            );
+            assert_eq!(
+                records[0].experiment_directives,
+                vec![boss_protocol::LaunchExperimentDirective {
+                    experiment: TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT.to_owned(),
+                    version: Some("v2".to_owned()),
+                    directive: TERSE_WORKER_OUTPUT_DIRECTIVE.to_owned(),
+                    channel: channel.to_owned(),
+                }],
+                "{driver}: persisted experiment_directives mismatch"
+            );
+            assert!(
+                launch_script.contains(cli_fragment),
+                "{driver}: expected cli fragment {cli_fragment:?} in launch script: {launch_script}"
+            );
+            assert!(
+                launch_script.contains(TERSE_WORKER_OUTPUT_DIRECTIVE),
+                "{driver}: expected directive in launch script: {launch_script}"
+            );
+            assert!(
+                !persisted_prompt.contains(TERSE_WORKER_OUTPUT_DIRECTIVE),
+                "{driver}: directive should not be in prompt body"
+            );
+        }
+        (true, None, None) => {
+            assert_eq!(
+                records[0].applications.get(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
+                Some(&TreatmentApplication::applied(Some("prompt"))),
+                "{driver}: expected Applied on prompt channel"
+            );
+            assert!(
+                records[0].instruction_payloads.is_empty(),
+                "{driver}: expected no instruction_payloads when inlined"
+            );
+            assert_eq!(records[0].instruction_payload, None);
+            assert_eq!(
+                records[0].experiment_directives,
+                vec![boss_protocol::LaunchExperimentDirective {
+                    experiment: TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT.to_owned(),
+                    version: Some("v2".to_owned()),
+                    directive: TERSE_WORKER_OUTPUT_DIRECTIVE.to_owned(),
+                    channel: "prompt".to_owned(),
+                }],
+                "{driver}: expected prompt-inlined experiment_directive"
+            );
+            assert!(
+                persisted_prompt.contains(TERSE_WORKER_OUTPUT_DIRECTIVE),
+                "{driver}: expected directive inlined in prompt body"
+            );
+            assert!(
+                !launch_script.contains(TERSE_WORKER_OUTPUT_DIRECTIVE),
+                "{driver}: directive should not be on launch line"
+            );
+        }
+        (false, _, _) => {
+            assert!(
+                records[0].instruction_payloads.is_empty(),
+                "{driver}: expected no instruction_payloads on untreated launch"
+            );
+            assert_eq!(records[0].instruction_payload, None);
+            assert!(
+                records[0].experiment_directives.is_empty(),
+                "{driver}: expected no experiment_directives on untreated launch"
+            );
+            assert!(
+                !persisted_prompt.contains(TERSE_WORKER_OUTPUT_DIRECTIVE),
+                "{driver}: untreated prompt must not contain directive"
+            );
+            assert!(
+                !launch_script.contains(TERSE_WORKER_OUTPUT_DIRECTIVE),
+                "{driver}: untreated launch script must not contain directive"
+            );
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[tokio::test]
+async fn instruction_channel_persistence_claude() {
+    assert_driver_instruction_channel_persistence(
+        "claude",
+        Some("--append-system-prompt"),
+        Some(" --append-system-prompt "),
+        true,
+    )
+    .await;
+    assert_driver_instruction_channel_persistence(
+        "claude",
+        Some("--append-system-prompt"),
+        Some(" --append-system-prompt "),
+        false,
+    )
+    .await;
 }
 
 /// A GitHub that serves one fixed `BOSS.md` at one fixed sha.

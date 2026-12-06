@@ -99,6 +99,35 @@ impl LaunchOptionsSummary {
     }
 }
 
+/// One payload passed through a driver's launch-time instruction channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct LaunchInstructionPayload {
+    /// The driver flag or config key used (e.g. `"--append-system-prompt"`,
+    /// `"developer_instructions"`, `"--rules"`).
+    pub channel: String,
+    /// Exact payload text passed through that channel.
+    pub payload: String,
+}
+
+/// One experiment directive included in a run's launch (either via the
+/// driver's instruction channel or inlined into the prompt body).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct LaunchExperimentDirective {
+    /// Experiment key (e.g. `"terse_worker_output_instructions"`).
+    pub experiment: String,
+    /// Experiment version (e.g. `"v2"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Directive text included for this experiment.
+    pub directive: String,
+    /// Delivery path: the driver flag/config key (e.g. `"--append-system-prompt"`,
+    /// `"developer_instructions"`, `"--rules"`) or `"prompt"` when inlined
+    /// in the prompt body.
+    pub channel: String,
+}
+
 /// One recorded worker launch, without its prompt body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
@@ -116,6 +145,14 @@ pub struct LaunchPromptSummary {
     /// Grok `--rules`), when one was passed on this launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instruction_payload: Option<String>,
+    /// Exact instruction-channel payloads passed to the driver at launch,
+    /// each paired with the flag or config key used.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instruction_payloads: Vec<LaunchInstructionPayload>,
+    /// Experiment directives included in this launch (via a driver instruction
+    /// channel or inlined in the prompt body) and their experiment versions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub experiment_directives: Vec<LaunchExperimentDirective>,
     /// Non-default driver launch options applied to this launch, when any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_options: Option<LaunchOptionsSummary>,

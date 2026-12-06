@@ -991,6 +991,10 @@ impl AgentDriver for ClaudeDriver {
         })
     }
 
+    fn instruction_channel(&self) -> Option<&'static str> {
+        Some("--append-system-prompt")
+    }
+
     fn spawn_invocation(&self, request: SpawnRequest<'_>) -> SpawnPlan {
         self.spawn_invocation_with_options(request, &LaunchOptions::default())
     }

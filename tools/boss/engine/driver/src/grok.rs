@@ -427,6 +427,10 @@ impl AgentDriver for GrokDriver {
         })
     }
 
+    fn instruction_channel(&self) -> Option<&'static str> {
+        Some("--rules")
+    }
+
     fn spawn_invocation(&self, request: SpawnRequest<'_>) -> SpawnPlan {
         self.spawn_invocation_with_options(request, &LaunchOptions::default())
     }

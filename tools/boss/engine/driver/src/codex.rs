@@ -2070,6 +2070,10 @@ impl AgentDriver for CodexDriver {
         Some(pane_monitor::spec())
     }
 
+    fn instruction_channel(&self) -> Option<&'static str> {
+        Some("developer_instructions")
+    }
+
     fn spawn_invocation(&self, request: SpawnRequest<'_>) -> SpawnPlan {
         self.spawn_invocation_with_options(request, &LaunchOptions::default())
     }
