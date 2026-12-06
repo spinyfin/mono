@@ -606,6 +606,31 @@ impl WorkerCompletionHandler {
             }
             let driver_error = if turn_end.map(|end| end.reason) == Some(boss_protocol::StopReason::Other) {
                 let recovered = on_heap(|| self.recover_fatal_driver_detail(execution_id)).await;
+                if let Some(driver) = recovered.driver_name.as_deref() {
+                    match self.work_db.record_driver_auth_failure_if_detected(
+                        driver,
+                        &recovered.raw,
+                        recovered.now_epoch_s,
+                    ) {
+                        Ok(Some(state)) => {
+                            tracing::warn!(
+                                execution_id,
+                                driver = %state.driver,
+                                reason = %state.reason,
+                                "stop event: detected driver authentication failure on progression run; marked driver unavailable",
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                execution_id,
+                                driver,
+                                ?err,
+                                "could not record driver authentication failure for a failed progression run",
+                            );
+                        }
+                    }
+                }
                 if let (Some(signal), Some(driver)) = (&recovered.signal, recovered.driver_name.as_deref())
                     && let Err(err) =
                         self.work_db
@@ -639,6 +664,30 @@ impl WorkerCompletionHandler {
         // renudging) an already-exited process while its cube lease leaked.
         if turn_end.map(|end| end.reason) == Some(boss_protocol::StopReason::Other) {
             let recovered = on_heap(|| self.recover_fatal_driver_detail(execution_id)).await;
+            if let Some(driver) = recovered.driver_name.as_deref() {
+                match self
+                    .work_db
+                    .record_driver_auth_failure_if_detected(driver, &recovered.raw, recovered.now_epoch_s)
+                {
+                    Ok(Some(state)) => {
+                        tracing::warn!(
+                            execution_id,
+                            driver = %state.driver,
+                            reason = %state.reason,
+                            "stop event: detected driver authentication failure; marked driver unavailable",
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            execution_id,
+                            driver,
+                            ?err,
+                            "stop event: could not record driver authentication failure",
+                        );
+                    }
+                }
+            }
             if recovered.signal.is_some() {
                 return on_heap(|| self.finalize_provider_limited(&execution, &recovered)).await;
             }

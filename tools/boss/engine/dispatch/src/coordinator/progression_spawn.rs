@@ -356,6 +356,30 @@ impl ExecutionCoordinator {
             }
             Err(err) => {
                 let err_detail = format!("{err:#}");
+                let auth_now = boss_engine_utils::epoch_time::now_epoch_secs();
+                match self
+                    .work_db
+                    .record_driver_auth_failure_if_detected(&streak_key.driver, &err_detail, auth_now)
+                {
+                    Ok(Some(state)) => {
+                        tracing::warn!(
+                            execution_id = %execution.id,
+                            work_item_id = %execution.work_item_id,
+                            driver = %state.driver,
+                            reason = %state.reason,
+                            "progression spawn failed due to driver authentication failure; marked driver unavailable",
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(auth_err) => {
+                        tracing::warn!(
+                            execution_id = %execution.id,
+                            driver = %streak_key.driver,
+                            ?auth_err,
+                            "could not record progression spawn driver authentication failure",
+                        );
+                    }
+                }
                 tracing::error!(
                     execution_id = %execution.id,
                     work_item_id = %execution.work_item_id,

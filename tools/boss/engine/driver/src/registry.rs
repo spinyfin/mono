@@ -70,6 +70,10 @@ impl Default for DriverRegistry {
             refuse_stdout_jsonl_ingress(slug, driver.as_ref());
             refuse_one_turn_per_process(slug, driver.as_ref());
             refuse_inconsistent_interrupt_declaration(slug, driver.as_ref());
+            refuse_empty_sign_in_instructions(slug, driver.as_ref());
+        }
+        for (slug, driver) in &guard_only_drivers {
+            refuse_empty_sign_in_instructions(slug, driver.as_ref());
         }
         Self {
             drivers,
@@ -83,6 +87,17 @@ fn refuse_empty_harness(slug: &str, driver: &dyn AgentDriver) {
         !driver.descriptor().harness.is_empty(),
         "driver '{slug}' declared an empty harness in its DriverDescriptor; every registered \
          driver must declare the CLI harness it runs on",
+    );
+}
+
+fn refuse_empty_sign_in_instructions(slug: &str, driver: &dyn AgentDriver) {
+    let instructions = driver.sign_in_instructions();
+    assert!(
+        !instructions.command.trim().is_empty()
+            && !instructions.where_to_run.trim().is_empty()
+            && !instructions.steps.is_empty(),
+        "driver '{slug}' declared incomplete sign-in instructions; every built-in driver must \
+         supply command, where_to_run, and step-by-step instructions",
     );
 }
 
@@ -241,6 +256,36 @@ impl DriverRegistry {
         self.get_for_guard(slug)
             .cloned()
             .ok_or_else(|| UnknownDriverSlug(slug.to_owned()))
+    }
+
+    /// Return the driver for `slug` for authentication metadata, error
+    /// classification, and active credential checks, including guard-only
+    /// drivers (such as `kiro`).
+    pub fn get_for_auth(&self, slug: &str) -> Option<&Arc<dyn AgentDriver>> {
+        self.drivers.get(slug).or_else(|| self.guard_only_drivers.get(slug))
+    }
+
+    /// Resolve a dispatchable or guard-only driver for authentication metadata
+    /// and checks, failing for unknown slugs.
+    pub fn require_for_auth(&self, slug: &str) -> Result<Arc<dyn AgentDriver>, UnknownDriverSlug> {
+        self.get_for_auth(slug)
+            .cloned()
+            .ok_or_else(|| UnknownDriverSlug(slug.to_owned()))
+    }
+
+    /// Every built-in driver slug queryable for authentication metadata and
+    /// credential checks (including guard-only drivers), in deterministic
+    /// sorted order.
+    pub fn all_slugs_for_auth(&self) -> Vec<&'static str> {
+        let mut slugs: Vec<&'static str> = self
+            .drivers
+            .keys()
+            .chain(self.guard_only_drivers.keys())
+            .copied()
+            .collect();
+        slugs.sort_unstable();
+        slugs.dedup();
+        slugs
     }
 
     /// Every registered slug, in unspecified order.

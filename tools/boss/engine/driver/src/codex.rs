@@ -1929,6 +1929,58 @@ impl AgentDriver for CodexDriver {
         &CODEX_DESCRIPTOR
     }
 
+    fn sign_in_instructions(&self) -> crate::DriverSignInInstructions {
+        crate::DriverSignInInstructions {
+            command: "codex login".to_owned(),
+            where_to_run: "an interactive terminal on this Mac".to_owned(),
+            steps: vec![
+                "Run `codex login` in an interactive terminal on this Mac.".to_owned(),
+                "Complete the OpenAI sign-in flow in your browser.".to_owned(),
+                "Confirm `$CODEX_HOME/auth.json` (or `~/.codex/auth.json`) is updated.".to_owned(),
+            ],
+            supports_interactive_terminal_launch: true,
+        }
+    }
+
+    fn classify_auth_failure(&self, raw_output: &str) -> Option<crate::DriverAuthFailure> {
+        const MARKERS: &[&str] = &[
+            "codex auth source not found",
+            "codex auth source path is a symlink",
+            "codex auth source is not a regular file",
+            "codex auth json",
+            "failed structural validation",
+            "snapshotting codex auth",
+            "not authenticated",
+            "unauthenticated",
+            "authentication required",
+            "authentication failed",
+            "authentication_error",
+            "not logged in",
+            "please log in",
+            "codex login",
+            "invalid_api_key",
+            "invalid api key",
+            "token expired",
+            "expired token",
+            "refresh_token_reused",
+            "unauthorized",
+        ];
+        crate::auth::match_auth_failure(self.descriptor().name, raw_output, MARKERS, true)
+    }
+
+    async fn check_authentication(&self) -> crate::DriverAuthCheckOutcome {
+        let source_auth = resolve_auth_source_path();
+        tokio::task::spawn_blocking(move || {
+            crate::auth::check_codex_auth(Path::new("codex"), &source_auth, crate::DEFAULT_AUTH_CHECK_TIMEOUT)
+        })
+        .await
+        .unwrap_or_else(|err| {
+            crate::DriverAuthCheckOutcome::Inconclusive(crate::sanitize_auth_reason(&format!(
+                "codex auth check task failed: {err}"
+            )))
+        })
+    }
+
     fn capabilities(&self) -> CapabilitySet {
         // Capability declaration for CodexDriver (v1) — design doc §Capability
         // declaration. Every omission below is deliberate; each notes its

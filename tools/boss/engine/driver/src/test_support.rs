@@ -537,6 +537,14 @@ impl AgentDriver for StubDriver {
     fn capabilities(&self) -> CapabilitySet {
         self.caps.clone()
     }
+    fn sign_in_instructions(&self) -> crate::DriverSignInInstructions {
+        crate::DriverSignInInstructions {
+            command: format!("{} login", self.descriptor.binary),
+            where_to_run: "an interactive terminal".to_owned(),
+            steps: vec![format!("Run `{} login`.", self.descriptor.binary)],
+            supports_interactive_terminal_launch: true,
+        }
+    }
     fn post_hoc_interception(&self) -> Option<PostHocInterceptionFn> {
         self.post_hoc_interception_fn
     }
@@ -657,6 +665,12 @@ impl AgentDriver for AgyHarnessAliasDriver {
     }
     fn capabilities(&self) -> CapabilitySet {
         self.inner.capabilities()
+    }
+    fn sign_in_instructions(&self) -> crate::DriverSignInInstructions {
+        self.inner.sign_in_instructions()
+    }
+    fn classify_auth_failure(&self, raw_output: &str) -> Option<crate::DriverAuthFailure> {
+        self.inner.classify_auth_failure(raw_output)
     }
     fn spawn_invocation(&self, request: SpawnRequest<'_>) -> SpawnPlan {
         self.inner.spawn_invocation(request)

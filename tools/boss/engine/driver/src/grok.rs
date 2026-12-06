@@ -44,7 +44,7 @@ mod environment;
 mod home;
 mod hooks;
 mod model_menu;
-mod oauth_refresh;
+pub(crate) mod oauth_refresh;
 mod permissions;
 mod preflight;
 mod progress;
@@ -319,6 +319,53 @@ impl AgentDriver for GrokDriver {
     }
     fn descriptor(&self) -> &DriverDescriptor {
         &GROK_DESCRIPTOR
+    }
+
+    fn sign_in_instructions(&self) -> crate::DriverSignInInstructions {
+        crate::DriverSignInInstructions {
+            command: "grok login".to_owned(),
+            where_to_run: "an interactive terminal on this Mac".to_owned(),
+            steps: vec![
+                "Run `grok login` in an interactive terminal on this Mac (with `XAI_API_KEY` unset).".to_owned(),
+                "Complete the grok.com OAuth sign-in flow.".to_owned(),
+                "Confirm `grok models` prints `You are logged in with grok.com.`.".to_owned(),
+            ],
+            supports_interactive_terminal_launch: true,
+        }
+    }
+
+    fn classify_auth_failure(&self, raw_output: &str) -> Option<crate::DriverAuthFailure> {
+        const MARKERS: &[&str] = &[
+            "grok oauth is unavailable",
+            "did not affirm a grok.com login",
+            "you are not authenticated",
+            "refusing oauth preflight until a non-empty credential is present",
+            "authentication_failed",
+            "authentication failed",
+            "invalid api key",
+            "invalid x-api-key",
+            "not logged in",
+            "login required",
+            "grok login",
+            "oauth token",
+            "token expired",
+            "expired token",
+            "unauthorized",
+        ];
+        crate::auth::match_auth_failure(self.descriptor().name, raw_output, MARKERS, true)
+    }
+
+    async fn check_authentication(&self) -> crate::DriverAuthCheckOutcome {
+        let auth_path = home::resolve_grok_auth_source();
+        tokio::task::spawn_blocking(move || {
+            crate::auth::check_grok_auth(Path::new("grok"), &auth_path, crate::DEFAULT_AUTH_CHECK_TIMEOUT)
+        })
+        .await
+        .unwrap_or_else(|err| {
+            crate::DriverAuthCheckOutcome::Inconclusive(crate::sanitize_auth_reason(&format!(
+                "grok auth check task failed: {err}"
+            )))
+        })
     }
 
     fn capabilities(&self) -> CapabilitySet {

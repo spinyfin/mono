@@ -481,6 +481,15 @@ impl AgentDriver for CodexShapedDriver {
         CapabilitySet::new([Capability::ProgressObservation, Capability::TurnBoundary])
     }
 
+    fn sign_in_instructions(&self) -> crate::driver::DriverSignInInstructions {
+        crate::driver::DriverSignInInstructions {
+            command: "codex login".to_owned(),
+            where_to_run: "an interactive terminal".to_owned(),
+            steps: vec!["Run `codex login`.".to_owned()],
+            supports_interactive_terminal_launch: true,
+        }
+    }
+
     fn spawn_invocation(&self, _: SpawnRequest<'_>) -> SpawnPlan {
         // Build from the shared spawn contract so the double and the pin tests
         // share one source of truth. A production CodexDriver must pass the

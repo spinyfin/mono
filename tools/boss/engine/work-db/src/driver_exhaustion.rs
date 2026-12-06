@@ -11,6 +11,23 @@ pub const DRIVER_REPROBE_SECS: i64 = 15 * 60;
 /// Serialize the first post-reset dispatch while it tests the entitlement.
 pub const DRIVER_PROBE_HOLD_SECS: i64 = 120;
 const KEY: &str = "driver_exhaustion";
+const AUTH_FAILURE_KEY: &str = "driver_auth_failures";
+
+/// Durable active authentication failure for one driver.
+///
+/// Unlike quota exhaustion, auth failures never auto-expire on a timer: they
+/// stay active until explicitly cleared after a passing credential check.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct DriverAuthFailureState {
+    pub driver: String,
+    /// Epoch seconds when this uninterrupted auth failure began. Preserved
+    /// across repeated auth failures until explicitly cleared.
+    pub failed_since_epoch_s: i64,
+    /// Epoch seconds of the most recent auth failure observation or check.
+    pub last_checked_epoch_s: i64,
+    /// Bounded, credential-free reason reported by the driver's detector.
+    pub reason: String,
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub enum DriverExhaustionSource {
@@ -90,6 +107,7 @@ pub struct ActiveDriverBlock {
 /// active exhaustion and probe holds. Expired diagnostic rows from
 /// [`WorkDb::list_driver_exhaustion`] are not treated as blocked.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 pub struct DriverAvailability {
     pub configured: boss_protocol::DriverTrafficSplit,
     pub effective: Option<boss_protocol::DriverTrafficSplit>,
@@ -99,6 +117,8 @@ pub struct DriverAvailability {
     pub exclusions: Vec<String>,
     #[builder(default)]
     pub blocked: Vec<ActiveDriverBlock>,
+    #[builder(default)]
+    pub auth_failures: Vec<DriverAuthFailureState>,
 }
 
 impl DriverAvailability {
@@ -243,6 +263,53 @@ fn store(conn: &Connection, entries: &BTreeMap<String, DriverExhaustion>) -> Res
         params![KEY, serde_json::to_string(entries)?],
     )?;
     Ok(())
+}
+
+pub(crate) fn load_auth_failures(conn: &Connection) -> Result<BTreeMap<String, DriverAuthFailureState>> {
+    let raw: Option<String> = conn
+        .query_row("SELECT value FROM metadata WHERE key=?1", [AUTH_FAILURE_KEY], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    raw.map(|raw| serde_json::from_str(&raw).map_err(Into::into))
+        .unwrap_or_else(|| Ok(BTreeMap::new()))
+}
+
+fn store_auth_failures(conn: &Connection, entries: &BTreeMap<String, DriverAuthFailureState>) -> Result<()> {
+    conn.execute(
+        "INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![AUTH_FAILURE_KEY, serde_json::to_string(entries)?],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn record_auth_failure_in(
+    conn: &Connection,
+    failure: &boss_engine_driver::DriverAuthFailure,
+    now: i64,
+) -> Result<DriverAuthFailureState> {
+    let mut entries = load_auth_failures(conn)?;
+    let failed_since_epoch_s = entries
+        .get(&failure.driver)
+        .map_or(now, |existing| existing.failed_since_epoch_s);
+    let state = DriverAuthFailureState {
+        driver: failure.driver.clone(),
+        failed_since_epoch_s,
+        last_checked_epoch_s: now,
+        reason: boss_engine_driver::sanitize_auth_reason(&failure.reason),
+    };
+    entries.insert(failure.driver.clone(), state.clone());
+    store_auth_failures(conn, &entries)?;
+    Ok(state)
+}
+
+fn clear_auth_failure_in(conn: &Connection, driver: &str) -> Result<bool> {
+    let mut entries = load_auth_failures(conn)?;
+    let removed = entries.remove(driver).is_some();
+    if removed {
+        store_auth_failures(conn, &entries)?;
+    }
+    Ok(removed)
 }
 pub(crate) fn record_exhaustion(
     conn: &Connection,
@@ -506,15 +573,40 @@ pub(crate) fn available_drivers<'a>(
 ) -> Result<AvailableDrivers<'a>> {
     let entries = load_and_reconcile_exhaustion(conn)?;
     let refusals = super::driver_cli_admission::refusals(conn)?;
+    let auth_failures = load_auth_failures(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let credentials = super::driver_credentials::active(conn)?;
     let (available, exhausted): (Vec<_>, Vec<_>) = drivers.iter().copied().partition(|driver| {
-        !credentials.contains_key(super::driver_credentials::credential_owner(driver))
+        !auth_failures.contains_key(*driver)
+            && !credentials.contains_key(super::driver_credentials::credential_owner(driver))
             && !refusals.contains_key(*driver)
             && driver_blocking_until(&entries, driver, probe, now).is_none()
     });
     let exhausted = exhausted.into_iter().map(str::to_owned).collect();
     if available.is_empty() && !drivers.is_empty() {
+        // Auth failures stay excluded until an explicit sign-in check. When
+        // every driver is auth-failed, use the normal reprobe cadence rather
+        // than treating the empty set as an admission-only recheck.
+        let non_auth_drivers: Vec<&str> = drivers
+            .iter()
+            .copied()
+            .filter(|driver| !auth_failures.contains_key(*driver))
+            .collect();
+        let until_epoch_s = if non_auth_drivers.is_empty() {
+            now.saturating_add(DRIVER_REPROBE_SECS)
+        } else {
+            non_auth_drivers
+                .iter()
+                .filter_map(|d| {
+                    if credentials.contains_key(super::driver_credentials::credential_owner(d)) {
+                        Some(now.saturating_add(CLI_ADMISSION_RETRY_SECS))
+                    } else {
+                        driver_blocking_until(&entries, d, probe, now)
+                    }
+                })
+                .min()
+                .unwrap_or(now.saturating_add(CLI_ADMISSION_RETRY_SECS))
+        };
         return Err(DriverAllocationWait::builder()
             .drivers(drivers.iter().map(|s| (*s).to_owned()).collect())
             .credentials(
@@ -523,26 +615,14 @@ pub(crate) fn available_drivers<'a>(
                     .any(|driver| credentials.contains_key(super::driver_credentials::credential_owner(driver))),
             )
             .maybe_admission(admission_hold(drivers, &refusals))
-            .until_epoch_s(
-                drivers
-                    .iter()
-                    .filter_map(|d| {
-                        if credentials.contains_key(super::driver_credentials::credential_owner(d)) {
-                            Some(now.saturating_add(CLI_ADMISSION_RETRY_SECS))
-                        } else {
-                            driver_blocking_until(&entries, d, probe, now)
-                        }
-                    })
-                    .min()
-                    .unwrap_or(now.saturating_add(CLI_ADMISSION_RETRY_SECS)),
-            )
+            .until_epoch_s(until_epoch_s)
             .build()
             .into());
     }
     Ok(AvailableDrivers { available, exhausted })
 }
 /// Review-pool availability uses mainline quota state unless the runtime
-/// kill switch is off. Hard driver refusals always apply.
+/// kill switch is off. Authentication failures and hard driver refusals always apply.
 pub(crate) fn available_drivers_for_review_pool<'a>(
     conn: &Connection,
     drivers: &[&'a str],
@@ -553,15 +633,40 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
     }
     let entries = load_and_reconcile_exhaustion(conn)?;
     let refusals = super::driver_cli_admission::refusals(conn)?;
+    let auth_failures = load_auth_failures(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let credentials = super::driver_credentials::active(conn)?;
     let (available, exhausted): (Vec<_>, Vec<_>) = drivers.iter().copied().partition(|driver| {
-        !credentials.contains_key(super::driver_credentials::credential_owner(driver))
+        !auth_failures.contains_key(*driver)
+            && !credentials.contains_key(super::driver_credentials::credential_owner(driver))
             && !refusals.contains_key(*driver)
             && driver_refusal_blocking_until(&entries, driver, probe, now).is_none()
     });
     let exhausted = exhausted.into_iter().map(str::to_owned).collect();
     if available.is_empty() && !drivers.is_empty() {
+        // Auth failures stay excluded until an explicit sign-in check. When
+        // every driver is auth-failed, use the normal reprobe cadence rather
+        // than treating the empty set as an admission-only recheck.
+        let non_auth_drivers: Vec<&str> = drivers
+            .iter()
+            .copied()
+            .filter(|driver| !auth_failures.contains_key(*driver))
+            .collect();
+        let until_epoch_s = if non_auth_drivers.is_empty() {
+            now.saturating_add(DRIVER_REPROBE_SECS)
+        } else {
+            non_auth_drivers
+                .iter()
+                .filter_map(|d| {
+                    if credentials.contains_key(super::driver_credentials::credential_owner(d)) {
+                        Some(now.saturating_add(CLI_ADMISSION_RETRY_SECS))
+                    } else {
+                        driver_refusal_blocking_until(&entries, d, probe, now)
+                    }
+                })
+                .min()
+                .unwrap_or(now.saturating_add(CLI_ADMISSION_RETRY_SECS))
+        };
         return Err(DriverAllocationWait::builder()
             .drivers(drivers.iter().map(|s| (*s).to_owned()).collect())
             .credentials(
@@ -570,19 +675,7 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
                     .any(|driver| credentials.contains_key(super::driver_credentials::credential_owner(driver))),
             )
             .maybe_admission(admission_hold(drivers, &refusals))
-            .until_epoch_s(
-                drivers
-                    .iter()
-                    .filter_map(|d| {
-                        if credentials.contains_key(super::driver_credentials::credential_owner(d)) {
-                            Some(now.saturating_add(CLI_ADMISSION_RETRY_SECS))
-                        } else {
-                            driver_refusal_blocking_until(&entries, d, probe, now)
-                        }
-                    })
-                    .min()
-                    .unwrap_or(now.saturating_add(CLI_ADMISSION_RETRY_SECS)),
-            )
+            .until_epoch_s(until_epoch_s)
             .build()
             .into());
     }
@@ -595,6 +688,9 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
 /// active parent refusal or in-flight parent probe via `applicable_allowances`,
 /// but do not reserve or clear probes on an inherited allowance.
 pub(crate) fn reserve_review_probe(conn: &Connection, execution_id: &str, driver: &str) -> Result<bool> {
+    if load_auth_failures(conn)?.contains_key(driver) {
+        return Ok(false);
+    }
     if super::review_quota_policy::enabled(conn)? {
         return reserve_probe(conn, execution_id, driver);
     }
@@ -666,6 +762,9 @@ fn clear_entry_refusal(entries: &mut BTreeMap<String, DriverExhaustion>, driver:
 /// parent probe via `applicable_allowances`, but do not reserve or clear
 /// probes on an inherited allowance.
 pub(crate) fn reserve_probe(conn: &Connection, execution_id: &str, driver: &str) -> Result<bool> {
+    if load_auth_failures(conn)?.contains_key(driver) {
+        return Ok(false);
+    }
     let mut entries = load_and_reconcile_exhaustion(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let Some(entry) = entries.get_mut(driver) else {
@@ -787,12 +886,17 @@ pub(crate) fn link_provider_resume(
 pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailability> {
     let configured = super::driver_allocation::load_driver_traffic_split_conn(conn)?;
     let (entries, _) = reconcile_view(conn)?;
+    let auth_map = load_auth_failures(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let refusals = super::driver_cli_admission::refusals(conn)?;
     let mut blocked = Vec::new();
     let mut exclusions = configured.zero_share_exclusions();
     let mut available = Vec::new();
     for driver in boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
+        if let Some(auth) = auth_map.get(driver) {
+            exclusions.push(format!("{driver} excluded: authentication failed ({})", auth.reason));
+            continue;
+        }
         if let Some(entry) = entries.get(driver)
             && entry.until_epoch_s > now
         {
@@ -865,6 +969,7 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
         .all_unavailable(all_unavailable)
         .exclusions(exclusions)
         .blocked(blocked)
+        .auth_failures(auth_map.into_values().collect())
         .build())
 }
 
@@ -1056,6 +1161,98 @@ impl WorkDb {
     pub fn list_driver_exhaustion(&self) -> Result<BTreeMap<String, DriverExhaustion>> {
         let conn = self.connect()?;
         load_exhaustion(&conn)
+    }
+
+    /// Active per-driver authentication failures. These never auto-expire on a
+    /// timer and remain until explicitly cleared after a passing credential check.
+    pub fn list_driver_auth_failures(&self) -> Result<BTreeMap<String, DriverAuthFailureState>> {
+        let conn = self.connect()?;
+        load_auth_failures(&conn)
+    }
+
+    /// Persist an active authentication failure for `failure.driver`.
+    /// Preserves `failed_since_epoch_s` across repeated failures while updating
+    /// `last_checked_epoch_s` and the sanitized reason.
+    pub fn record_driver_auth_failure(
+        &self,
+        failure: &boss_engine_driver::DriverAuthFailure,
+        now: i64,
+    ) -> Result<DriverAuthFailureState> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let state = record_auth_failure_in(&tx, failure, now)?;
+        let mut pending = PendingEvents::new();
+        super::review_batch_quota::reconcile_review_batches_for_quota_in_tx(&tx, self.review_pool_size, &mut pending)?;
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(state)
+    }
+
+    /// Classify `raw_output` using the single driver auth detector and, when an
+    /// auth failure is detected, persist it as an active auth failure.
+    pub fn record_driver_auth_failure_if_detected(
+        &self,
+        driver: &str,
+        raw_output: &str,
+        now: i64,
+    ) -> Result<Option<DriverAuthFailureState>> {
+        let Some(failure) = boss_engine_driver::classify_driver_auth_failure(driver, raw_output) else {
+            return Ok(None);
+        };
+        self.record_driver_auth_failure(&failure, now).map(Some)
+    }
+
+    /// Explicitly clear an active authentication failure for `driver`, ONLY
+    /// when `outcome` is [`boss_engine_driver::DriverAuthCheckOutcome::Authenticated`].
+    ///
+    /// - `Authenticated`: removes the active auth failure and refreshes waiters.
+    /// - `Unauthenticated(failure)`: records/updates the auth failure while
+    ///   preserving `failed_since_epoch_s`; returns `Ok(false)`.
+    /// - `Inconclusive(_)`: keeps any existing auth failure active (updating
+    ///   `last_checked_epoch_s`); never clears; returns `Ok(false)`.
+    pub fn clear_driver_auth_failure_after_check(
+        &self,
+        driver: &str,
+        outcome: &boss_engine_driver::DriverAuthCheckOutcome,
+        now: i64,
+    ) -> Result<bool> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut pending = PendingEvents::new();
+        let cleared = match outcome {
+            boss_engine_driver::DriverAuthCheckOutcome::Authenticated => {
+                let cleared = clear_auth_failure_in(&tx, driver)?;
+                if cleared {
+                    refresh_quota_waiters(&tx, &mut pending)?;
+                    super::review_batch_quota::reconcile_review_batches_for_quota_in_tx(
+                        &tx,
+                        self.review_pool_size,
+                        &mut pending,
+                    )?;
+                }
+                cleared
+            }
+            boss_engine_driver::DriverAuthCheckOutcome::Unauthenticated(failure) => {
+                let mut normalized = failure.clone();
+                normalized.driver = driver.to_owned();
+                record_auth_failure_in(&tx, &normalized, now)?;
+                super::review_batch_quota::reconcile_review_batches_for_quota_in_tx(
+                    &tx,
+                    self.review_pool_size,
+                    &mut pending,
+                )?;
+                false
+            }
+            boss_engine_driver::DriverAuthCheckOutcome::Inconclusive(_) => {
+                let mut entries = load_auth_failures(&tx)?;
+                if let Some(existing) = entries.get_mut(driver) {
+                    existing.last_checked_epoch_s = now;
+                    store_auth_failures(&tx, &entries)?;
+                }
+                false
+            }
+        };
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(cleared)
     }
 
     /// Active exhaustion, probe holds, and effective routing. Expired
