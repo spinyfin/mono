@@ -334,7 +334,16 @@ impl Supervisor {
             if !checked {
                 self.host.check(live).await?;
             }
-            if dispatcher.drain(live).await? {
+            // When the live session's (model, effort) differs from desired settings,
+            // only reconcile existing Evaluating events; do not claim new Queued
+            // events onto the stale generation. Once idle, retire below, launch the
+            // replacement, and claim from there.
+            let cancelled = if self.host.session_matches_desired_config(&live.record) {
+                dispatcher.drain(live).await?
+            } else {
+                dispatcher.drain_reconcile_only(live).await?
+            };
+            if cancelled {
                 cancelled_at.get_or_insert(Instant::now());
             }
             let current_events = self.host.db.active_bg_coordinator_events()?;
@@ -354,11 +363,24 @@ impl Supervisor {
                 .bg_coordinator_peak_context(&live.record.spawn_token)?
                 .max(live.service.peak_context_tokens().await?);
             if config_mismatch_idle {
+                tracing::info!(
+                    running_model = %live.record.model,
+                    running_effort = ?live.record.effort,
+                    desired_model = %self.host.desired_model(),
+                    desired_effort = %self.host.desired_effort(),
+                    "background coordinator settings changed; retiring newly idle session"
+                );
                 self.host.retire(session.take()).await?;
                 *demand = !current_events.is_empty();
                 if *demand {
                     *session = Some(self.host.launch().await?);
                     *last_active = Instant::now();
+                    if let Some(replacement) = session.as_ref()
+                        && self.host.session_matches_desired_config(&replacement.record)
+                        && dispatcher.drain(replacement).await?
+                    {
+                        cancelled_at.get_or_insert(Instant::now());
+                    }
                 }
             } else if should_rotate(
                 idle,

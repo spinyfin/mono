@@ -1980,3 +1980,82 @@ async fn adopted_survivor_with_mismatched_settings_retires_at_idle_boundary() {
     stop.send(true).unwrap();
     task.await.unwrap();
 }
+
+#[tokio::test]
+async fn settings_change_retires_stale_session_before_claiming_queued_event_after_unresolved_turn() {
+    let f = Fixture::new();
+    let settings = Arc::new(crate::settings::SettingsStore::new(
+        f.directory.path().join("settings.toml"),
+    ));
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let mut host = f.host();
+    host.settings = Some(settings.clone());
+
+    let (stop, task) = spawn_bg_coordinator_supervisor(
+        Supervisor::builder()
+            .host(host)
+            .feature_flags(f.flags.clone())
+            .publisher(Arc::new(crate::test_support::RecordingPublisher::default()))
+            .design_docs(f.design_docs.clone())
+            .wake(wake.clone())
+            .poll_interval(Duration::from_millis(25))
+            .build(),
+    );
+
+    // Event 1 launches with default settings (opus / medium).
+    let event1 = f.event("first event");
+    wake.notify_one();
+    let (req1, _) = f.wait_prompt().await;
+    assert_eq!(f.tmux.launches.load(Ordering::SeqCst), 1);
+    let running1 = f.observer.running.lock().unwrap().clone().expect("running session 1");
+    assert_eq!(running1.model, "opus");
+    assert_eq!(running1.effort.as_deref(), Some("medium"));
+
+    // Change settings AND enqueue event2 while event1 is still actively Evaluating.
+    settings
+        .set_string(crate::settings::BG_COORDINATOR_MODEL_SETTING, "sonnet")
+        .unwrap();
+    settings
+        .set_string(crate::settings::BG_COORDINATOR_EFFORT_SETTING, "high")
+        .unwrap();
+    let event2 = f.event("second event queued before event1 finishes");
+    wake.notify_one();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        f.tmux.launches.load(Ordering::SeqCst),
+        1,
+        "must not relaunch while event1 is still evaluating"
+    );
+    assert_eq!(
+        f.db.get_gatekeeper_event(&event2).unwrap().unwrap().state,
+        GatekeeperEventState::Queued,
+        "event2 must remain queued while event1 is evaluating"
+    );
+
+    // Finish event1's turn WITHOUT resolving it: drain must promote event1,
+    // NOT claim event2 onto the stale opus/medium generation, retire generation 1,
+    // launch generation 2 (sonnet / high), and deliver event2 to generation 2.
+    f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(req1);
+    wake.notify_one();
+    eventually(|| f.tmux.launches.load(Ordering::SeqCst) == 2).await;
+    let (req2, prompt2) = f.wait_prompt().await;
+    assert_eq!(dispatcher::prompt_event_id(&prompt2), Some(event2.as_str()));
+    assert_eq!(
+        f.db.get_gatekeeper_event(&event1).unwrap().unwrap().state,
+        GatekeeperEventState::Passthrough
+    );
+    let running2 = f.observer.running.lock().unwrap().clone().expect("running session 2");
+    assert_ne!(running2.spawn_token, running1.spawn_token);
+    assert_eq!(running2.model, "sonnet");
+    assert_eq!(running2.effort.as_deref(), Some("high"));
+    let ev2_row = f.db.get_gatekeeper_event(&event2).unwrap().unwrap();
+    assert_eq!(
+        ev2_row.coordinator_spawn_token.as_deref(),
+        Some(running2.spawn_token.as_str()),
+        "queued event2 must be assigned to the replacement sonnet/high generation, never the stale opus/medium generation"
+    );
+
+    f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(req2);
+    stop.send(true).unwrap();
+    task.await.unwrap();
+}
