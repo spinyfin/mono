@@ -8,6 +8,7 @@ workspace = "../../../.."
 async-trait = { workspace = true }
 boss-claude-client = { path = "../../claude_client" }
 boss-engine-structured-call = { path = "../structured-call" }
+boss-engine-unified-patch = { path = "../unified-patch" }
 boss-engine-utility-model = { path = "../utility-model" }
 boss-github = { path = "../../github" }
 serde = { workspace = true, features = ["derive"] }
