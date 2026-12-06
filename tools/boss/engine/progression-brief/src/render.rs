@@ -579,6 +579,24 @@ fn render_answer(answer: &OperatorAnswer) -> String {
         OperatorAnswer::YesNo { value: true } => "Yes".to_owned(),
         OperatorAnswer::YesNo { value: false } => "No".to_owned(),
         OperatorAnswer::MultipleChoice { value } => value.clone(),
+        OperatorAnswer::GuidedChoice {
+            value,
+            guidance,
+            prerequisite,
+        } => {
+            let mut extra = Vec::new();
+            if let Some(prereq) = prerequisite.as_deref().filter(|s| !s.trim().is_empty()) {
+                extra.push(format!("prerequisite: {prereq}"));
+            }
+            if let Some(text) = guidance.as_deref().filter(|s| !s.trim().is_empty()) {
+                extra.push(format!("guidance: {text}"));
+            }
+            if extra.is_empty() {
+                value.clone()
+            } else {
+                format!("{value} ({})", extra.join("; "))
+            }
+        }
         OperatorAnswer::PerItemChoice { choices } => choices
             .iter()
             .map(|(id, value)| format!("{id}={value}"))

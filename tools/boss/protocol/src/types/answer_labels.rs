@@ -93,7 +93,31 @@ impl OperatorAnswerType {
                 };
             }
         }
-        match (self.option_labels(), answer) {
+        let normalized = match answer {
+            OperatorAnswer::GuidedChoice {
+                value,
+                guidance,
+                prerequisite,
+            } => {
+                let guidance = guidance
+                    .map(|text| text.trim().to_owned())
+                    .filter(|text| !text.is_empty());
+                let prerequisite = prerequisite
+                    .map(|text| text.trim().to_owned())
+                    .filter(|text| !text.is_empty());
+                if guidance.is_none() && prerequisite.is_none() {
+                    OperatorAnswer::MultipleChoice { value }
+                } else {
+                    OperatorAnswer::GuidedChoice {
+                        value,
+                        guidance,
+                        prerequisite,
+                    }
+                }
+            }
+            other => other,
+        };
+        match (self.option_labels(), normalized) {
             (Some(labels), OperatorAnswer::MultipleChoice { value }) if value == labels.yes => {
                 OperatorAnswer::YesNo { value: true }
             }
@@ -112,6 +136,27 @@ impl OperatorAnswerType {
             (Some(labels), OperatorAnswer::YesNo { value: false }) => format!("{} (no)", labels.no),
             (None, OperatorAnswer::YesNo { value }) => (if *value { "Yes" } else { "No" }).to_owned(),
             (_, OperatorAnswer::MultipleChoice { value }) => value.clone(),
+            (
+                _,
+                OperatorAnswer::GuidedChoice {
+                    value,
+                    guidance,
+                    prerequisite,
+                },
+            ) => {
+                let mut parts = Vec::new();
+                if let Some(prereq) = prerequisite.as_deref().filter(|s| !s.trim().is_empty()) {
+                    parts.push(format!("prerequisite: {prereq}"));
+                }
+                if let Some(text) = guidance.as_deref().filter(|s| !s.trim().is_empty()) {
+                    parts.push(format!("guidance: {text}"));
+                }
+                if parts.is_empty() {
+                    value.clone()
+                } else {
+                    format!("{value} ({})", parts.join("; "))
+                }
+            }
             (_, OperatorAnswer::PerItemChoice { choices }) => choices
                 .iter()
                 .map(|(id, value)| format!("{id}={value}"))

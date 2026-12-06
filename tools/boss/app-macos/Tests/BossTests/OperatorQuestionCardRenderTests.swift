@@ -547,6 +547,69 @@ final class OperatorQuestionCardRenderTests: XCTestCase {
         )
     }
 
+    func testPassthroughCardDecodesSubjectDispositionsAndEncodesGuidedAnswers() throws {
+        let wire: [String: Any] = [
+            "id": "oq_passthrough",
+            "text": "Worker blocked: Resolve the dependency order between #4357 and #4373",
+            "explanation": """
+                Context:
+                Resolve the dependency order between #4357 and #4373 before implementing finding C1
+
+                Unblock with guidance:
+                Record optional guidance in the brief and restart work on this item.
+
+                Link a prerequisite:
+                Wait for another open work item or pull request to finish before resuming this item.
+
+                Park:
+                Pause this item on the board without restarting it yet.
+
+                Cancel:
+                Archive this item so no more work runs on it.
+
+                Recommendation:
+                Review the worker's blocker above, then unblock with guidance, link a prerequisite, park, or cancel.
+                """,
+            "asked_at": "1790000000",
+            "execution_id": "exec_1",
+            "answer_type": [
+                "kind": "multiple_choice",
+                "choices": ["Unblock with guidance", "Link a prerequisite", "Park", "Cancel"],
+                "options": [
+                    ["label": "Unblock with guidance", "disposition": "resume"],
+                    ["label": "Link a prerequisite", "disposition": "link_prerequisite"],
+                    ["label": "Park", "disposition": "park"],
+                    ["label": "Cancel", "disposition": "archive"],
+                ],
+                "subject": [
+                    "pr_number": 4373,
+                    "pr_url": "https://github.com/spinyfin/mono/pull/4373",
+                    "work_item_id": "task_rev",
+                    "work_item_name": "Review revision for #4373",
+                ],
+            ],
+        ]
+        let parsed = try XCTUnwrap(OperatorQuestion.parse(wire))
+        XCTAssertEqual(parsed.subject?.prNumber, 4373)
+        XCTAssertEqual(parsed.subject?.prURL, "https://github.com/spinyfin/mono/pull/4373")
+        XCTAssertEqual(parsed.choiceDispositions["Link a prerequisite"], "link_prerequisite")
+
+        let pres = OperatorQuestionPresentation(question: parsed, answerInFlight: false, errorMessage: nil)
+        XCTAssertTrue(pres.supportsGuidedResolution)
+        let rendered = try render(pres)
+        XCTAssertFalse(isUniformlyBlank(rendered))
+
+        let guided = OperatorAnswer.guidedChoice(
+            "Link a prerequisite",
+            guidance: "Wait for #4357",
+            prerequisite: "#4357"
+        ).wirePayload
+        XCTAssertEqual(guided["kind"] as? String, "guided_choice")
+        XCTAssertEqual(guided["value"] as? String, "Link a prerequisite")
+        XCTAssertEqual(guided["guidance"] as? String, "Wait for #4357")
+        XCTAssertEqual(guided["prerequisite"] as? String, "#4357")
+    }
+
     private func words(count: Int) -> String {
         (0..<count).map { "word\($0)" }.joined(separator: " ")
     }

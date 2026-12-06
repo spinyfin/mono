@@ -735,7 +735,7 @@ fn apply_effort_escalation(
         level = payload.requested_level,
         reason = payload.reason,
     );
-    let outcome = create_attention_item_row(
+    let mut outcome = create_attention_item_row(
         tx,
         execution_id,
         WORKER_ESCALATION_ATTENTION_KIND,
@@ -745,6 +745,7 @@ fn apply_effort_escalation(
     if background_coordinator_enabled {
         let ingress = crate::gatekeeper::ingress_live_signal_in_tx(
             tx,
+            &mut outcome.pending_events,
             execution_id,
             Some(proposal_id),
             boss_protocol::GatekeeperTriggerKind::EffortEscalation,
@@ -776,7 +777,7 @@ fn apply_blocked(
          nudging.",
         reason = payload.reason,
     );
-    let outcome = create_attention_item_row(
+    let mut outcome = create_attention_item_row(
         tx,
         execution_id,
         WORKER_BLOCKED_ATTENTION_KIND,
@@ -786,6 +787,7 @@ fn apply_blocked(
     if background_coordinator_enabled {
         let ingress = crate::gatekeeper::ingress_live_signal_in_tx(
             tx,
+            &mut outcome.pending_events,
             execution_id,
             Some(proposal_id),
             boss_protocol::GatekeeperTriggerKind::LiveBlocked,

@@ -25,16 +25,19 @@ extension ChatViewModel {
     static func doingSections(
         items: [WorkTask], membership: [String: DoingSection], dispatch: [String: QueuedDispatch] = [:]
     ) -> [WorkBoardSection] {
+        // Any card awaiting an operator answer (including live-blocked
+        // passthrough cards whose worker pane is still open) surfaces in
+        // Needs Attention so every user-actionable card appears in one place.
+        let decisions = items.filter(\.isAwaitingOperatorAnswer)
+        let nonDecisions = items.filter { !$0.isAwaitingOperatorAnswer }
         // The engine defines absent keys as Queued. This also keeps cards
         // visible while connecting to an older engine or moving optimistically.
-        let grouped = Dictionary(grouping: items) { membership[$0.id] ?? .queued }
-        let waiting = grouped[.queued] ?? []
-        let decisions = waiting.filter(\.isAwaitingOperatorAnswer)
+        let grouped = Dictionary(grouping: nonDecisions) { membership[$0.id] ?? .queued }
         var sections = [needsAttentionSection(items: decisions)].compactMap { $0 }
         for section in DoingSection.allCases {
             guard let rows = grouped[section], !rows.isEmpty else { continue }
             if section == .queued {
-                if let queued = queuedSection(items: rows.filter { !$0.isAwaitingOperatorAnswer }, dispatch: dispatch) {
+                if let queued = queuedSection(items: rows, dispatch: dispatch) {
                     sections.append(queued)
                 }
                 continue

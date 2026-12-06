@@ -424,7 +424,8 @@ fn has_single_resume_with_terminal_alternatives(answer_type: &OperatorAnswerType
             | ChoiceDisposition::ArchiveRevision
             | ChoiceDisposition::RetryCi
             | ChoiceDisposition::ForceMerge
-            | ChoiceDisposition::RewriteOntoBase => return false,
+            | ChoiceDisposition::RewriteOntoBase
+            | ChoiceDisposition::LinkPrerequisite => return false,
         }
     }
     resume_count == 1 && non_resume_count >= 1

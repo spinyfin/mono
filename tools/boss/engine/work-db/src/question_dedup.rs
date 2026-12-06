@@ -501,10 +501,12 @@ fn same_blocking_cause(existing: &OperatorQuestion, incoming: &OperatorQuestion)
             OperatorAnswerType::MultipleChoice {
                 choices: c_a,
                 options: o_a,
+                ..
             },
             OperatorAnswerType::MultipleChoice {
                 choices: c_b,
                 options: o_b,
+                ..
             },
         ) => {
             let norm_a: Vec<String> = c_a.iter().map(|c| normalize_text(c)).collect();
@@ -872,9 +874,47 @@ pub(super) fn apply_item_answer_in_tx(
         suppress_start,
         attribution,
     };
+    if !question.question.execution_id.is_empty() {
+        tx.execute(
+            "UPDATE work_attention_items
+             SET status = 'resolved', resolved_at = ?2
+             WHERE execution_id = ?1
+               AND status = 'open'
+               AND kind IN ('worker_blocked', 'worker_escalation')",
+            params![question.question.execution_id, ctx.now],
+        )?;
+    }
+    let stop_live_asking_execution = |tx: &rusqlite::Transaction<'_>,
+                                      pending: &mut PendingEvents,
+                                      effect: &mut ItemAnswerEffect,
+                                      reason: &str|
+     -> Result<()> {
+        if question.question.execution_id.is_empty() {
+            return Ok(());
+        }
+        if let Some(exec) = query_execution(tx, &question.question.execution_id)?
+            && !exec.status.is_terminal()
+        {
+            let _ = crate::executions_runs::cancel_execution_in_tx(
+                tx,
+                pending,
+                &exec.id,
+                CancelExecutionOpts {
+                    reason: Some(reason.to_owned()),
+                    queued_only: false,
+                    ..Default::default()
+                },
+            )?;
+            effect.stopped_execution_ids.push(exec.id);
+        }
+        Ok(())
+    };
     match (ctx.chosen, &question.question.answer_type) {
         // The engine's own question when progression ran out of attempts.
-        (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. }) if ladder_question => {
+        (
+            OperatorAnswer::MultipleChoice { value } | OperatorAnswer::GuidedChoice { value, .. },
+            OperatorAnswerType::MultipleChoice { .. },
+        ) if ladder_question => {
             let ladder_effect = crate::progression_ladder::answer_in_tx(
                 pending,
                 tx,
@@ -886,9 +926,10 @@ pub(super) fn apply_item_answer_in_tx(
             )?;
             archive_reason = ladder_effect.archive.then(|| value.clone());
         }
-        (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. })
-            if mismatch_attempt.is_some() =>
-        {
+        (
+            OperatorAnswer::MultipleChoice { value } | OperatorAnswer::GuidedChoice { value, .. },
+            OperatorAnswerType::MultipleChoice { .. },
+        ) if mismatch_attempt.is_some() => {
             let mismatch_effect = crate::conflict_mismatch::answer_in_tx(
                 pending,
                 tx,
@@ -1053,9 +1094,10 @@ pub(super) fn apply_item_answer_in_tx(
             effect.minted_execution = restart.minted;
             effect.dispatch_work_item_id = restart.dispatch_work_item_id;
         }
-        (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. })
-            if ctx.disposition == Some(ChoiceDisposition::Archive) =>
-        {
+        (
+            OperatorAnswer::MultipleChoice { value } | OperatorAnswer::GuidedChoice { value, .. },
+            OperatorAnswerType::MultipleChoice { .. },
+        ) if ctx.disposition == Some(ChoiceDisposition::Archive) => {
             if forwarded_followup_card && !proposal_id.is_empty() {
                 crate::proposals::mark_followup_proposal_decided_in_tx(
                     tx,
@@ -1065,6 +1107,12 @@ pub(super) fn apply_item_answer_in_tx(
                     boss_protocol::ProposalDecider::Human,
                 )?;
             }
+            stop_live_asking_execution(
+                tx,
+                pending,
+                &mut effect,
+                "operator archived work item from decision card",
+            )?;
             archive_reason = Some(value.clone());
         }
         (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. })
@@ -1076,6 +1124,59 @@ pub(super) fn apply_item_answer_in_tx(
                     &mut effect.dispatch_work_item_id,
                     &mut effect.touched_work_item_ids,
                 );
+        }
+        (
+            OperatorAnswer::GuidedChoice {
+                value,
+                guidance,
+                prerequisite,
+            },
+            OperatorAnswerType::MultipleChoice { .. },
+        ) if question.question.answer_type.choice_disposition(value) == Some(ChoiceDisposition::LinkPrerequisite) => {
+            let selector = prerequisite
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| boss_protocol::OperatorQuestionError::ValidationFailed {
+                    message: "specify a prerequisite task id or pull request when choosing to link a prerequisite"
+                        .into(),
+                })?;
+            let prereq = match crate::prerequisite_link::resolve_operator_prerequisite_selector(tx, task, selector)? {
+                Ok(prereq) => prereq,
+                Err(message) => {
+                    return Err(boss_protocol::OperatorQuestionError::ValidationFailed { message }.into());
+                }
+            };
+            stop_live_asking_execution(
+                tx,
+                pending,
+                &mut effect,
+                "operator linked prerequisite from passthrough card",
+            )?;
+            let linked = crate::prerequisite_question::approve_existing_in_tx_with_mode(
+                pending,
+                tx,
+                task,
+                crate::prerequisite_question::ExistingApproval {
+                    question: &question.question,
+                    existing_id: &prereq.id,
+                    answered_at: ctx.answered_at,
+                    now: ctx.now,
+                },
+                ctx.background_admission,
+                attribution,
+            )?;
+            if let Some(note) = guidance.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && let Some(updated_task) = query_task(tx, &task.id)?
+            {
+                let description = format!("{}\n\n- **Operator guidance:** {note}\n", updated_task.description);
+                crate::description_guard::validate_description_update(&updated_task.description, &description, false)?;
+                tx.execute(
+                    "UPDATE tasks SET description = ?2, updated_at = ?3 WHERE id = ?1 AND deleted_at IS NULL",
+                    params![task.id, description, ctx.now],
+                )?;
+            }
+            effect.prerequisite_work_item_id = Some(linked.id);
         }
         (OperatorAnswer::PerItemChoice { choices }, OperatorAnswerType::PerItemChoice { .. })
             if ctx.is_canonical && crate::review_scope_gate::is_scope_gate_item(task) =>
@@ -1118,14 +1219,28 @@ pub(super) fn apply_item_answer_in_tx(
             effect.dispatch_work_item_id = outcome.dispatch_work_item_id;
             effect.touched_work_item_ids.extend(outcome.touched_work_item_ids);
         }
-        (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. })
-            if ctx.disposition == Some(ChoiceDisposition::Park) =>
-        {
-            effect.touched_work_item_ids = answered.with_choice(value).park_in_tx(tx, pending)?;
+        (
+            choice_answer @ (OperatorAnswer::MultipleChoice { .. } | OperatorAnswer::GuidedChoice { .. }),
+            OperatorAnswerType::MultipleChoice { .. },
+        ) if ctx.disposition == Some(ChoiceDisposition::Park) => {
+            let (value, guidance, _) = choice_answer.choice_parts().expect("guarded multiple choice");
+            stop_live_asking_execution(tx, pending, &mut effect, "operator parked work item from decision card")?;
+            let block = crate::proposals::choice_block_with_guidance(&question.question, value, guidance, &timestamp);
+            effect.touched_work_item_ids = crate::operator_disposition::park_answer_in_tx(
+                tx,
+                pending,
+                task,
+                &question.question,
+                &block,
+                ctx.now,
+                attribution,
+            )?;
         }
-        (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. })
-            if proposal_id == crate::finding_confirmation::RECOVERED_REVIEW_PROPOSAL
-                && crate::finding_confirmation::is_confirm_answer(value) =>
+        (
+            OperatorAnswer::MultipleChoice { value } | OperatorAnswer::GuidedChoice { value, .. },
+            OperatorAnswerType::MultipleChoice { .. },
+        ) if proposal_id == crate::finding_confirmation::RECOVERED_REVIEW_PROPOSAL
+            && crate::finding_confirmation::is_confirm_answer(value) =>
         {
             let block = choice_block(&question.question, value, &timestamp);
             crate::task_status_audit::execute(
@@ -1142,8 +1257,13 @@ pub(super) fn apply_item_answer_in_tx(
             stage_task_board_change(pending, tx, &root)?;
             effect.touched_work_item_ids.push(task.id.clone());
         }
-        (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. }) => {
-            let block = choice_block(&question.question, value, &timestamp);
+        (
+            choice_answer @ (OperatorAnswer::MultipleChoice { .. } | OperatorAnswer::GuidedChoice { .. }),
+            OperatorAnswerType::MultipleChoice { .. },
+        ) => {
+            let (value, guidance, _) = choice_answer.choice_parts().expect("guarded multiple choice");
+            stop_live_asking_execution(tx, pending, &mut effect, "operator unblocked work item with guidance")?;
+            let block = crate::proposals::choice_block_with_guidance(&question.question, value, guidance, &timestamp);
             // `ctx.disposition` gates owner-only actions (`archive` / `park`);
             // resolve `resume` directly from the chosen option's structured
             // metadata so coordinator CLI answers (`actor = "boss"`) also start

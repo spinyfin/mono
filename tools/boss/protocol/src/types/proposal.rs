@@ -1628,7 +1628,9 @@ pub enum OperatorAnswerType {
         pr_url: Option<String>,
     },
     /// One of `choices` is selected; the answer is
-    /// [`OperatorAnswer::MultipleChoice`] carrying the chosen string verbatim.
+    /// [`OperatorAnswer::MultipleChoice`] (or [`OperatorAnswer::GuidedChoice`]
+    /// when carrying optional guidance or a prerequisite selector) carrying the
+    /// chosen string verbatim.
     /// The card renders one button per choice, and the engine executes the
     /// chosen option's structured [`ChoiceDisposition`] rather than matching
     /// button wording. `choices` mirrors `options` labels on the wire and lets
@@ -1637,6 +1639,10 @@ pub enum OperatorAnswerType {
         choices: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         options: Vec<OperatorChoiceOption>,
+        /// The PR and work item this card concerns, when the engine recorded
+        /// them (for example on passed-through gatekeeper cards).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subject: Option<OperatorQuestionSubject>,
     },
     /// One decision card listing multiple items that each independently select
     /// one of `choices`. The answer is [`OperatorAnswer::PerItemChoice`]
@@ -1755,6 +1761,11 @@ pub enum ChoiceDisposition {
     /// port-sized revision on the same PR. Only the engine's
     /// architectural-mismatch card carries it; workers cannot request it.
     RewriteOntoBase,
+    /// Engine-reserved: link an existing work item or PR (supplied via
+    /// [`OperatorAnswer::GuidedChoice::prerequisite`]) as a blocking
+    /// prerequisite and park the asking item behind it. Only engine-built
+    /// cards carry it; workers cannot request it.
+    LinkPrerequisite,
 }
 
 impl ChoiceDisposition {
@@ -1780,6 +1791,7 @@ impl ChoiceDisposition {
             Self::RetryCi => "retry_ci",
             Self::ForceMerge => "force_merge",
             Self::RewriteOntoBase => "rewrite_onto_base",
+            Self::LinkPrerequisite => "link_prerequisite",
         }
     }
 
@@ -1901,6 +1913,10 @@ impl OperatorChoiceOption {
     pub fn retry_ci(label: impl Into<String>) -> Self {
         Self::new(label, ChoiceDisposition::RetryCi)
     }
+
+    pub fn link_prerequisite(label: impl Into<String>) -> Self {
+        Self::new(label, ChoiceDisposition::LinkPrerequisite)
+    }
 }
 
 impl OperatorAnswerType {
@@ -1917,8 +1933,21 @@ impl OperatorAnswerType {
 
     /// Construct a validated-shape multiple-choice answer type from structured options.
     pub fn multiple_choice(options: Vec<OperatorChoiceOption>) -> Self {
+        Self::multiple_choice_with_subject(options, None)
+    }
+
+    /// Construct a validated-shape multiple-choice answer type with an optional
+    /// work item / pull request subject header.
+    pub fn multiple_choice_with_subject(
+        options: Vec<OperatorChoiceOption>,
+        subject: Option<OperatorQuestionSubject>,
+    ) -> Self {
         let choices = options.iter().map(|option| option.label.clone()).collect();
-        Self::MultipleChoice { choices, options }
+        Self::MultipleChoice {
+            choices,
+            options,
+            subject,
+        }
     }
 
     /// Look up the structured option matching `choice`, when present.
@@ -2005,7 +2034,7 @@ impl OperatorAnswerType {
     /// per-item choice question must list at least one unique item and valid choices.
     pub fn validate_for_creation(&self) -> Result<(), String> {
         match self {
-            Self::MultipleChoice { choices, options } => {
+            Self::MultipleChoice { choices, options, .. } => {
                 if options.is_empty() {
                     return Err("every multiple-choice option must declare an explicit executable disposition".into());
                 }
@@ -2115,11 +2144,48 @@ impl OperatorAnswerType {
                 OperatorAnswer::YesNo { .. },
             ) => Ok(()),
             (Self::MultipleChoice { choices, .. }, OperatorAnswer::MultipleChoice { value }) => {
-                if choices.contains(value) {
-                    Ok(())
-                } else {
-                    Err(format!("`{value}` is not one of the offered choices"))
+                if !choices.contains(value) {
+                    return Err(format!("`{value}` is not one of the offered choices"));
                 }
+                if self.choice_disposition(value) == Some(ChoiceDisposition::LinkPrerequisite) {
+                    return Err(
+                        "specify a prerequisite task id or pull request when choosing to link a prerequisite".into(),
+                    );
+                }
+                Ok(())
+            }
+            (
+                Self::MultipleChoice { choices, .. },
+                OperatorAnswer::GuidedChoice {
+                    value,
+                    guidance,
+                    prerequisite,
+                },
+            ) => {
+                if !choices.contains(value) {
+                    return Err(format!("`{value}` is not one of the offered choices"));
+                }
+                if let Some(text) = guidance.as_deref()
+                    && text.chars().count() > Self::MAX_CHOICE_ADDENDUM_CHARS
+                {
+                    return Err(format!(
+                        "guidance is longer than {} characters",
+                        Self::MAX_CHOICE_ADDENDUM_CHARS
+                    ));
+                }
+                if self.choice_disposition(value) == Some(ChoiceDisposition::LinkPrerequisite) {
+                    if prerequisite.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                        return Err(
+                            "specify a prerequisite task id or pull request when choosing to link a prerequisite"
+                                .into(),
+                        );
+                    }
+                } else if prerequisite.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+                    return Err(format!(
+                        "`{value}` does not accept a prerequisite; choose a link-prerequisite option instead"
+                    ));
+                }
+                Ok(())
             }
             (Self::PerItemChoice { items, choices, .. }, OperatorAnswer::PerItemChoice { choices: selected }) => {
                 for item in items {
@@ -2147,9 +2213,10 @@ impl OperatorAnswerType {
             (Self::MultipleChoice { .. }, OperatorAnswer::YesNo { .. }) => {
                 Err("this question is answered by choosing one of its options, not Yes/No".into())
             }
-            (Self::CreatePrerequisiteTask { .. }, OperatorAnswer::MultipleChoice { .. })
-                if self.option_labels().is_some() =>
-            {
+            (
+                Self::CreatePrerequisiteTask { .. },
+                OperatorAnswer::MultipleChoice { .. } | OperatorAnswer::GuidedChoice { .. },
+            ) if self.option_labels().is_some() => {
                 let labels = self.option_labels().expect("guarded by is_some");
                 Err(format!(
                     "this question is answered by choosing `{}` or `{}`",
@@ -2158,7 +2225,7 @@ impl OperatorAnswerType {
             }
             (
                 Self::YesNo | Self::CreatePrerequisiteTask { .. } | Self::LinkPrerequisiteTask { .. },
-                OperatorAnswer::MultipleChoice { .. },
+                OperatorAnswer::MultipleChoice { .. } | OperatorAnswer::GuidedChoice { .. },
             ) => Err("this question is answered Yes or No, not by choosing an option".into()),
         }
     }
@@ -2312,6 +2379,13 @@ impl OperatorAnswerType {
     }
 }
 
+/// Option labels for engine-synthesized cards produced when a gatekeeper event
+/// without an existing worker question passes through to the user.
+pub const PASSTHROUGH_CHOICE_UNBLOCK: &str = "Unblock with guidance";
+pub const PASSTHROUGH_CHOICE_LINK_PREREQUISITE: &str = "Link a prerequisite";
+pub const PASSTHROUGH_CHOICE_PARK: &str = "Park";
+pub const PASSTHROUGH_CHOICE_CANCEL: &str = "Cancel";
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum OperatorAnswer {
@@ -2324,11 +2398,41 @@ pub enum OperatorAnswer {
     MultipleChoice {
         value: String,
     },
+    /// A multiple-choice answer that also carries optional operator guidance
+    /// (recorded in the item's brief) and/or a prerequisite selector (task id
+    /// or PR reference) for [`ChoiceDisposition::LinkPrerequisite`].
+    GuidedChoice {
+        value: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guidance: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prerequisite: Option<String>,
+    },
     /// One chosen option per item id, verbatim from the question's
     /// [`OperatorAnswerType::PerItemChoice`] `choices`.
     PerItemChoice {
         choices: std::collections::BTreeMap<String, String>,
     },
+}
+
+impl OperatorAnswer {
+    /// Extract `(choice, guidance, prerequisite)` for either
+    /// [`Self::MultipleChoice`] or [`Self::GuidedChoice`].
+    pub fn choice_parts(&self) -> Option<(&str, Option<&str>, Option<&str>)> {
+        match self {
+            Self::MultipleChoice { value } => Some((value.as_str(), None, None)),
+            Self::GuidedChoice {
+                value,
+                guidance,
+                prerequisite,
+            } => Some((
+                value.as_str(),
+                guidance.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                prerequisite.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            )),
+            Self::YesNo { .. } | Self::PerItemChoice { .. } => None,
+        }
+    }
 }
 
 /// The open question projected onto a task for board and detail readers.
@@ -2432,6 +2536,12 @@ impl std::fmt::Display for OperatorQuestionError {
                         write!(f, ", recorded answer: {}", if *value { "yes" } else { "no" })?;
                     }
                     Some(OperatorAnswer::MultipleChoice { value }) => write!(f, ", recorded answer: {value}")?,
+                    Some(OperatorAnswer::GuidedChoice {
+                        value, prerequisite, ..
+                    }) => match prerequisite.as_deref().filter(|s| !s.trim().is_empty()) {
+                        Some(prereq) => write!(f, ", recorded answer: {value} ({prereq})")?,
+                        None => write!(f, ", recorded answer: {value}")?,
+                    },
                     Some(OperatorAnswer::PerItemChoice { choices }) => {
                         let summary = choices
                             .iter()
@@ -2707,6 +2817,58 @@ mod tests {
         // A multiple-choice type without options, or answer without a value, is not decodable.
         assert!(serde_json::from_value::<OperatorAnswerType>(serde_json::json!({"kind": "multiple_choice"})).is_err());
         assert!(serde_json::from_value::<OperatorAnswer>(serde_json::json!({"kind": "multiple_choice"})).is_err());
+
+        // Guided passthrough card with subject + LinkPrerequisite validates and enforces prerequisite.
+        let passthrough = OperatorAnswerType::multiple_choice_with_subject(
+            vec![
+                OperatorChoiceOption::resume(PASSTHROUGH_CHOICE_UNBLOCK),
+                OperatorChoiceOption::link_prerequisite(PASSTHROUGH_CHOICE_LINK_PREREQUISITE),
+                OperatorChoiceOption::archive(PASSTHROUGH_CHOICE_CANCEL),
+            ],
+            Some(OperatorQuestionSubject {
+                pr_number: Some(4373),
+                pr_url: Some("https://github.com/spinyfin/mono/pull/4373".into()),
+                work_item_id: Some("task_1".into()),
+                work_item_name: Some("Review revision".into()),
+            }),
+        );
+        assert!(passthrough.validate_for_creation().is_ok());
+        assert!(
+            passthrough
+                .check_answer(&OperatorAnswer::MultipleChoice {
+                    value: PASSTHROUGH_CHOICE_LINK_PREREQUISITE.into(),
+                })
+                .is_err(),
+            "link_prerequisite must require a prerequisite selector"
+        );
+        assert!(
+            passthrough
+                .check_answer(&OperatorAnswer::GuidedChoice {
+                    value: PASSTHROUGH_CHOICE_LINK_PREREQUISITE.into(),
+                    guidance: Some("Land #4357 first".into()),
+                    prerequisite: Some("#4357".into()),
+                })
+                .is_ok()
+        );
+        assert!(
+            passthrough
+                .check_answer(&OperatorAnswer::GuidedChoice {
+                    value: PASSTHROUGH_CHOICE_UNBLOCK.into(),
+                    guidance: Some("Proceed without waiting".into()),
+                    prerequisite: None,
+                })
+                .is_ok()
+        );
+        assert!(
+            passthrough
+                .check_answer(&OperatorAnswer::GuidedChoice {
+                    value: PASSTHROUGH_CHOICE_UNBLOCK.into(),
+                    guidance: None,
+                    prerequisite: Some("#4357".into()),
+                })
+                .is_err(),
+            "non-link choice must reject a prerequisite selector"
+        );
     }
 
     #[test]

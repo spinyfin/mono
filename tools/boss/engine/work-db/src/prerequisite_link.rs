@@ -111,6 +111,27 @@ pub(super) fn explicit_owner(
     }
 }
 
+/// Resolve an operator-supplied prerequisite selector (canonical/friendly task id,
+/// GitHub PR URL, `owner/repo#N`, or `#N` / PR number) against live rows,
+/// enforcing the same product, chain, terminal, and cycle guards as worker link
+/// questions.
+pub(crate) fn resolve_operator_prerequisite_selector(
+    conn: &Connection,
+    asking: &Task,
+    selector: &str,
+) -> Result<std::result::Result<Task, String>> {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return Ok(Err("specify a prerequisite task id or pull request".into()));
+    }
+    let outcome = if resolve_named_task(conn, trimmed)?.is_some() {
+        resolve_existing(conn, asking, Some(trimmed), None, true)?
+    } else {
+        resolve_existing(conn, asking, None, Some(trimmed), true)?
+    };
+    Ok(outcome.map_err(ExistingError::reason))
+}
+
 fn link_question(question: &OperatorQuestion, existing: &Task) -> OperatorQuestion {
     let pr_label = existing
         .pr_url

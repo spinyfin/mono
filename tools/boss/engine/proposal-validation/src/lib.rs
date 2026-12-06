@@ -1032,7 +1032,7 @@ impl<'a> PayloadReader<'a> {
                 pr_url,
             };
         } else {
-            if let boss_protocol::OperatorAnswerType::MultipleChoice { choices, options } = question.answer_type {
+            if let boss_protocol::OperatorAnswerType::MultipleChoice { choices, options, .. } = question.answer_type {
                 let mut canonical_options = Vec::with_capacity(options.len());
                 for (idx, mut option) in options.into_iter().enumerate() {
                     option.label = option.label.trim().to_owned();

@@ -67,7 +67,15 @@ pub(crate) fn operator_question_lines(record: &OperatorQuestionRecord) -> Vec<St
         lines.push(format!("    {} (--choice \"{}\" or --yes)", labels.yes, labels.yes));
         lines.push(format!("    {} (--choice \"{}\" or --no)", labels.no, labels.no));
     }
-    if let OperatorAnswerType::MultipleChoice { choices, options } = &q.answer_type {
+    if let OperatorAnswerType::MultipleChoice {
+        choices,
+        options,
+        subject,
+    } = &q.answer_type
+    {
+        if let Some(subject) = subject {
+            push_subject_lines(&mut lines, subject);
+        }
         lines.push("  Options:".into());
         if options.len() == choices.len() {
             lines.extend(
@@ -87,21 +95,7 @@ pub(crate) fn operator_question_lines(record: &OperatorQuestionRecord) -> Vec<St
     } = &q.answer_type
     {
         if let Some(subject) = subject {
-            let pr_url = subject.pr_url.as_deref().filter(|url| !url.is_empty());
-            match (subject.pr_number, pr_url) {
-                (Some(number), Some(url)) => lines.push(format!("  PR: #{number} ({url})")),
-                (Some(number), None) => lines.push(format!("  PR: #{number}")),
-                (None, Some(url)) => lines.push(format!("  PR: {url}")),
-                (None, None) => {}
-            }
-            let work_item_name = subject.work_item_name.as_deref().filter(|name| !name.is_empty());
-            let work_item_id = subject.work_item_id.as_deref().filter(|id| !id.is_empty());
-            match (work_item_name, work_item_id) {
-                (Some(name), Some(id)) => lines.push(format!("  Work item: {name} ({id})")),
-                (Some(name), None) => lines.push(format!("  Work item: {name}")),
-                (None, Some(id)) => lines.push(format!("  Work item: {id}")),
-                (None, None) => {}
-            }
+            push_subject_lines(&mut lines, subject);
         }
         lines.push("  Items:".into());
         for item in items {
@@ -161,6 +155,24 @@ pub(crate) fn operator_question_lines(record: &OperatorQuestionRecord) -> Vec<St
         lines.push(format!("  Withdrawn: {reason}"));
     }
     lines
+}
+
+fn push_subject_lines(lines: &mut Vec<String>, subject: &boss_protocol::OperatorQuestionSubject) {
+    let pr_url = subject.pr_url.as_deref().filter(|url| !url.is_empty());
+    match (subject.pr_number, pr_url) {
+        (Some(number), Some(url)) => lines.push(format!("  PR: #{number} ({url})")),
+        (Some(number), None) => lines.push(format!("  PR: #{number}")),
+        (None, Some(url)) => lines.push(format!("  PR: {url}")),
+        (None, None) => {}
+    }
+    let work_item_name = subject.work_item_name.as_deref().filter(|name| !name.is_empty());
+    let work_item_id = subject.work_item_id.as_deref().filter(|id| !id.is_empty());
+    match (work_item_name, work_item_id) {
+        (Some(name), Some(id)) => lines.push(format!("  Work item: {name} ({id})")),
+        (Some(name), None) => lines.push(format!("  Work item: {name}")),
+        (None, Some(id)) => lines.push(format!("  Work item: {id}")),
+        (None, None) => {}
+    }
 }
 
 #[cfg(test)]
@@ -240,6 +252,7 @@ mod tests {
             OperatorAnswerType::MultipleChoice {
                 choices: vec!["a".into(), "b".into()],
                 options: vec![],
+                subject: None,
             },
             Some(OperatorAnswer::MultipleChoice { value: "b".into() }),
         ))

@@ -1115,7 +1115,8 @@ pub(crate) fn answer_in_tx(
         | boss_protocol::ChoiceDisposition::RemoveDependency
         | boss_protocol::ChoiceDisposition::Restart
         | boss_protocol::ChoiceDisposition::ArchiveRevision
-        | boss_protocol::ChoiceDisposition::RetryCi => {
+        | boss_protocol::ChoiceDisposition::RetryCi
+        | boss_protocol::ChoiceDisposition::LinkPrerequisite => {
             tx.execute(
                 "UPDATE progression_ladder
                  SET reset_at = CAST(?2 AS INTEGER),

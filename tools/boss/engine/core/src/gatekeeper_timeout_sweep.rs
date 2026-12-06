@@ -88,7 +88,9 @@ impl GatekeeperTimeoutSweep {
 
     /// Boot-time crash recovery: promote overdue events (or active events
     /// whose governing feature flag is disabled / coordinator unavailable) and
-    /// return surviving `queued` / `evaluating` rows for dispatch or adoption.
+    /// backfill cards for any work item currently blocked by a previously
+    /// passed-through event that has no card, and return surviving `queued` /
+    /// `evaluating` rows for dispatch or adoption.
     pub async fn run_startup_reconciliation(&self, now_epoch: i64) -> GatekeeperStartupReconciliation {
         if !self.is_any_gatekeeper_active() {
             let promoted = match self.work_db.promote_all_active_gatekeeper_events_unavailable() {
@@ -142,6 +144,23 @@ impl GatekeeperTimeoutSweep {
                 ?err,
                 "gatekeeper startup recovery: failed to enqueue pending follow-up batches"
             );
+        }
+        match self.work_db.backfill_passthrough_cards_on_startup() {
+            Ok(backfilled) => {
+                if !backfilled.is_empty() {
+                    tracing::info!(
+                        backfilled = backfilled.len(),
+                        "gatekeeper startup backfill: materialized cards for blocked passthrough items",
+                    );
+                    reconciliation.promoted.extend(backfilled);
+                }
+            }
+            Err(err) => {
+                tracing::error!(
+                    ?err,
+                    "gatekeeper startup backfill: failed to materialize cards for blocked passthrough items"
+                );
+            }
         }
         disabled_promoted.append(&mut reconciliation.promoted);
         reconciliation.promoted = disabled_promoted;
@@ -582,6 +601,75 @@ mod tests {
             assert_eq!(&load_task(&db, &chore).product_id, &group.product_id);
             assert_eq!(db.list_attentions_for_group(&group.id).unwrap()[0].id, attention.id);
             assert_eq!(sweep.run_pass(created + 181).await, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_reconciliation_backfills_blocked_passthrough_items_regardless_of_availability() {
+        for coordinator_active in [false, true] {
+            let (dir, db) = open_db();
+            let db = Arc::new(db);
+            let flags = flags_with_gatekeeper(&dir);
+            if !coordinator_active {
+                flags.set("background_coordinator", false).unwrap();
+            }
+            let product = create_product(&db);
+            let chore = create_active_chore(&db, &product, "Stuck passed-through review revision");
+            let exec = db
+                .create_execution(
+                    CreateExecutionInput::builder()
+                        .work_item_id(chore.clone())
+                        .kind(ExecutionKind::ChoreImplementation)
+                        .status(boss_protocol::ExecutionStatus::Ready)
+                        .repo_remote_url("git@github.com:spinyfin/mono.git")
+                        .build(),
+                )
+                .unwrap();
+            let reason = "Resolve the dependency order between #4357 and #4373 before implementing finding C1";
+            {
+                let conn = db.connect().unwrap();
+                conn.execute(
+                    "UPDATE tasks
+                     SET status = 'blocked',
+                         blocked_reason = 'worker_failed',
+                         blocked_detail = ?2,
+                         pr_url = 'https://github.com/spinyfin/mono/pull/4373'
+                     WHERE id = ?1",
+                    rusqlite::params![chore, reason],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO gatekeeper_events (
+                        id, work_item_id, product_id, execution_id, trigger_kind,
+                        original_payload_json, task_snapshot_updated_at, task_description_sha256,
+                        state, disposition, created_at, resolved_at
+                     ) VALUES (
+                        'gk_stuck', ?1, ?2, ?3, 'declared_blocked', ?4, '100', 'sha',
+                        'passthrough', 'passthrough_unavailable', '100', '100'
+                     )",
+                    rusqlite::params![
+                        chore,
+                        product,
+                        exec.id,
+                        serde_json::json!({"execution_id": exec.id, "diagnostic": reason}).to_string()
+                    ],
+                )
+                .unwrap();
+            }
+            let sweep = GatekeeperTimeoutSweep::builder()
+                .work_db(db.clone())
+                .feature_flags(flags)
+                .is_available(Arc::new(move || coordinator_active))
+                .build();
+            let rec = sweep.run_startup_reconciliation(500).await;
+            assert_eq!(rec.promoted.len(), 1);
+            let after = load_task(&db, &chore);
+            assert_eq!(after.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+            let card = after.operator_question.expect("startup backfill must create card");
+            assert!(card.explanation.contains(reason), "{}", card.explanation);
+            // Second startup reconciliation is a no-op (idempotent).
+            let rec2 = sweep.run_startup_reconciliation(501).await;
+            assert!(rec2.promoted.is_empty());
         }
     }
     #[tokio::test]

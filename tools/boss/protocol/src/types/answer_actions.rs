@@ -159,7 +159,9 @@ impl AnswerAction {
     pub fn applies_to(&self, answer: &OperatorAnswer) -> bool {
         match answer {
             OperatorAnswer::YesNo { value } => self.answer.eq_ignore_ascii_case(if *value { "yes" } else { "no" }),
-            OperatorAnswer::MultipleChoice { value } => &self.answer == value,
+            OperatorAnswer::MultipleChoice { value } | OperatorAnswer::GuidedChoice { value, .. } => {
+                &self.answer == value
+            }
             // Per-item decisions are the engine's own scope gate; no bound change rides on them.
             OperatorAnswer::PerItemChoice { .. } => false,
         }
