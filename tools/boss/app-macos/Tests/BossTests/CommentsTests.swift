@@ -1083,9 +1083,9 @@ final class CommentLayerTests: XCTestCase {
             state: "approved", revisionID: "revision", revisionStatus: "active")
         layer.applyList([Self.wireComment(id: "question", exact: "quote", body: "Why?", threadEntries: [entry])])
         let before = backend.listCalls.count
-        model.handle(.workInvalidated(topic: "work.product.product", productId: "product", itemIds: ["unrelated"]))
+        model.engine.onEvent?(.workInvalidated(topic: "work.product.product", productId: "product", itemIds: ["unrelated"]))
         XCTAssertEqual(backend.listCalls.count, before)
-        model.handle(.workInvalidated(topic: "work.product.product", productId: "product", itemIds: ["revision"]))
+        model.engine.onEvent?(.workInvalidated(topic: "work.product.product", productId: "product", itemIds: ["revision"]))
         XCTAssertEqual(backend.listCalls.count, before + 1)
     }
 
