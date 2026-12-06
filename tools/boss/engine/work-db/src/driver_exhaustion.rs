@@ -24,12 +24,6 @@ pub struct DriverExhaustion {
     pub source: DriverExhaustionSource,
     pub window_label: Option<String>,
     pub probe_execution_id: Option<String>,
-    /// Driver that reserved `probe_execution_id` when it differs from this
-    /// allowance's own driver (for example an `agy-3p` execution probing an
-    /// inherited `agy` hold). `None` means the allowance's own driver owns the
-    /// probe.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub probe_driver: Option<String>,
     /// The provider reported when the quota resets, so `until_epoch_s` is a
     /// real reset time rather than a fallback re-probe time. Rows written
     /// before this field existed read as unreported.
@@ -45,21 +39,9 @@ pub struct DriverExhaustion {
     pub refusal_message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal_probe_execution_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub refusal_probe_driver: Option<String>,
 }
 
 impl DriverExhaustion {
-    fn is_inherited_probe(&self, allowance: &str) -> bool {
-        self.probe_driver.as_deref().is_some_and(|driver| driver != allowance)
-    }
-
-    fn is_inherited_refusal_probe(&self, allowance: &str) -> bool {
-        self.refusal_probe_driver
-            .as_deref()
-            .is_some_and(|driver| driver != allowance)
-    }
-
     /// Deadline of an active spawn/run-time hard refusal, or `None` when this
     /// entry came only from a weekly-plan `QuotaRead` notice.
     pub(crate) fn active_refusal_until(&self) -> Option<i64> {
@@ -266,25 +248,18 @@ fn reconcile_view(conn: &Connection) -> Result<(BTreeMap<String, DriverExhaustio
                     changed = true;
                 }
                 ProbeOwnerState::Launched => {
-                    if entry.is_inherited_refusal_probe(driver) {
-                        entry.refusal_probe_execution_id = None;
-                        entry.refusal_probe_driver = None;
-                    } else {
-                        entry.refusal_until_epoch_s = None;
-                        entry.refusal_message = None;
-                        entry.refusal_probe_execution_id = None;
-                        entry.refusal_probe_driver = None;
-                        if entry.until_epoch_s > now && entry.window_label.is_some() {
-                            entry.source = DriverExhaustionSource::QuotaRead;
-                        } else if entry.until_epoch_s <= now {
-                            clear.push(driver.clone());
-                        }
+                    entry.refusal_until_epoch_s = None;
+                    entry.refusal_message = None;
+                    entry.refusal_probe_execution_id = None;
+                    if entry.until_epoch_s > now && entry.window_label.is_some() {
+                        entry.source = DriverExhaustionSource::QuotaRead;
+                    } else if entry.until_epoch_s <= now {
+                        clear.push(driver.clone());
                     }
                     changed = true;
                 }
                 ProbeOwnerState::Abandoned => {
                     entry.refusal_probe_execution_id = None;
-                    entry.refusal_probe_driver = None;
                     changed = true;
                 }
             }
@@ -301,17 +276,11 @@ fn reconcile_view(conn: &Connection) -> Result<(BTreeMap<String, DriverExhaustio
                 changed = true;
             }
             ProbeOwnerState::Launched => {
-                if entry.is_inherited_probe(driver) {
-                    entry.probe_execution_id = None;
-                    entry.probe_driver = None;
-                } else {
-                    clear.push(driver.clone());
-                }
+                clear.push(driver.clone());
                 changed = true;
             }
             ProbeOwnerState::Abandoned => {
                 entry.probe_execution_id = None;
-                entry.probe_driver = None;
                 changed = true;
             }
         }
@@ -464,15 +433,15 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
     Ok(AvailableDrivers { available, exhausted })
 }
 
-fn reserve_review_probe_for_allowance(
-    conn: &Connection,
-    entries: &mut BTreeMap<String, DriverExhaustion>,
-    execution_id: &str,
-    driver: &str,
-    allowance: &str,
-    now: i64,
-) -> Result<bool> {
-    let Some(entry) = entries.get_mut(allowance) else {
+/// Serialize the first post-refusal review-pool probe while it tests whether
+/// the refused driver accepts work again. Only `driver`'s own allowance is
+/// probed: inheriting drivers (such as `agy-3p` inheriting `agy`) gate on an
+/// active parent refusal or in-flight parent probe via `applicable_allowances`,
+/// but do not reserve or clear probes on an inherited allowance.
+pub(crate) fn reserve_review_probe(conn: &Connection, execution_id: &str, driver: &str) -> Result<bool> {
+    let mut entries = load_and_reconcile_exhaustion(conn)?;
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let Some(entry) = entries.get_mut(driver) else {
         return Ok(false);
     };
     let Some(refusal_until) = entry.active_refusal_until() else {
@@ -482,21 +451,14 @@ fn reserve_review_probe_for_allowance(
         return Ok(false);
     }
     let owner = entry.effective_refusal_probe().map(str::to_owned);
-    let inherited_driver = (driver != allowance).then(|| driver.to_owned());
     match owner.as_deref() {
         Some(owner) if owner == execution_id => match probe_owner_state(conn, execution_id)? {
             ProbeOwnerState::Launched => {
-                if entry.is_inherited_refusal_probe(allowance) {
-                    entry.refusal_probe_execution_id = None;
-                    entry.refusal_probe_driver = None;
-                } else {
-                    clear_entry_refusal(entries, allowance, now);
-                }
+                clear_entry_refusal(&mut entries, driver, now);
             }
             _ => {
                 entry.refusal_until_epoch_s = Some(now.saturating_add(DRIVER_PROBE_HOLD_SECS));
                 entry.refusal_probe_execution_id = Some(execution_id.to_owned());
-                entry.refusal_probe_driver = inherited_driver;
             }
         },
         Some(owner) => match probe_owner_state(conn, owner)? {
@@ -504,42 +466,20 @@ fn reserve_review_probe_for_allowance(
                 entry.refusal_until_epoch_s = Some(now.saturating_add(DRIVER_PROBE_HOLD_SECS));
             }
             ProbeOwnerState::Launched => {
-                if entry.is_inherited_refusal_probe(allowance) {
-                    entry.refusal_until_epoch_s = Some(now.saturating_add(DRIVER_PROBE_HOLD_SECS));
-                    entry.refusal_probe_execution_id = Some(execution_id.to_owned());
-                    entry.refusal_probe_driver = inherited_driver;
-                } else {
-                    clear_entry_refusal(entries, allowance, now);
-                }
+                clear_entry_refusal(&mut entries, driver, now);
             }
             ProbeOwnerState::Abandoned => {
                 entry.refusal_until_epoch_s = Some(now.saturating_add(DRIVER_PROBE_HOLD_SECS));
                 entry.refusal_probe_execution_id = Some(execution_id.to_owned());
-                entry.refusal_probe_driver = inherited_driver;
             }
         },
         None => {
             entry.refusal_until_epoch_s = Some(now.saturating_add(DRIVER_PROBE_HOLD_SECS));
             entry.refusal_probe_execution_id = Some(execution_id.to_owned());
-            entry.refusal_probe_driver = inherited_driver;
         }
     }
+    store(conn, &entries)?;
     Ok(true)
-}
-
-/// Serialize the first post-refusal review-pool probe while it tests whether
-/// the refused driver accepts work again.
-pub(crate) fn reserve_review_probe(conn: &Connection, execution_id: &str, driver: &str) -> Result<bool> {
-    let mut entries = load_and_reconcile_exhaustion(conn)?;
-    let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    let mut changed = false;
-    for allowance in applicable_allowances(driver) {
-        changed |= reserve_review_probe_for_allowance(conn, &mut entries, execution_id, driver, allowance, now)?;
-    }
-    if changed {
-        store(conn, &entries)?;
-    }
-    Ok(changed)
 }
 
 fn clear_entry_refusal(entries: &mut BTreeMap<String, DriverExhaustion>, driver: &str, now: i64) -> bool {
@@ -552,7 +492,6 @@ fn clear_entry_refusal(entries: &mut BTreeMap<String, DriverExhaustion>, driver:
     entry.refusal_until_epoch_s = None;
     entry.refusal_message = None;
     entry.refusal_probe_execution_id = None;
-    entry.refusal_probe_driver = None;
     if entry.until_epoch_s > now && entry.window_label.is_some() {
         entry.source = DriverExhaustionSource::QuotaRead;
     } else {
@@ -561,34 +500,28 @@ fn clear_entry_refusal(entries: &mut BTreeMap<String, DriverExhaustion>, driver:
     true
 }
 
-fn reserve_probe_for_allowance(
-    conn: &Connection,
-    entries: &mut BTreeMap<String, DriverExhaustion>,
-    execution_id: &str,
-    driver: &str,
-    allowance: &str,
-    now: i64,
-) -> Result<bool> {
-    let Some(entry) = entries.get_mut(allowance) else {
+/// Returns whether the stored availability changed (a probe was reserved or
+/// extended), so callers can notify availability subscribers after commit.
+/// Only `driver`'s own allowance is probed: inheriting drivers (such as
+/// `agy-3p` inheriting `agy`) gate on an active parent hold or in-flight
+/// parent probe via `applicable_allowances`, but do not reserve or clear
+/// probes on an inherited allowance.
+pub(crate) fn reserve_probe(conn: &Connection, execution_id: &str, driver: &str) -> Result<bool> {
+    let mut entries = load_and_reconcile_exhaustion(conn)?;
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let Some(entry) = entries.get_mut(driver) else {
         return Ok(false);
     };
     if entry.until_epoch_s > now {
         return Ok(false);
     }
-    let inherited_driver = (driver != allowance).then(|| driver.to_owned());
     match entry.probe_execution_id.as_deref() {
         Some(owner) if owner == execution_id => match probe_owner_state(conn, execution_id)? {
             ProbeOwnerState::Launched => {
-                if entry.is_inherited_probe(allowance) {
-                    entry.probe_execution_id = None;
-                    entry.probe_driver = None;
-                } else {
-                    entries.remove(allowance);
-                }
+                entries.remove(driver);
             }
             _ => {
                 entry.until_epoch_s = now.saturating_add(DRIVER_PROBE_HOLD_SECS);
-                entry.probe_driver = inherited_driver;
             }
         },
         Some(owner) => match probe_owner_state(conn, owner)? {
@@ -596,78 +529,35 @@ fn reserve_probe_for_allowance(
                 entry.until_epoch_s = now.saturating_add(DRIVER_PROBE_HOLD_SECS);
             }
             ProbeOwnerState::Launched => {
-                if entry.is_inherited_probe(allowance) {
-                    entry.until_epoch_s = now.saturating_add(DRIVER_PROBE_HOLD_SECS);
-                    entry.probe_execution_id = Some(execution_id.to_owned());
-                    entry.probe_driver = inherited_driver;
-                } else {
-                    entries.remove(allowance);
-                }
+                entries.remove(driver);
             }
             ProbeOwnerState::Abandoned => {
                 entry.until_epoch_s = now.saturating_add(DRIVER_PROBE_HOLD_SECS);
                 entry.probe_execution_id = Some(execution_id.to_owned());
-                entry.probe_driver = inherited_driver;
             }
         },
         None => {
             entry.until_epoch_s = now.saturating_add(DRIVER_PROBE_HOLD_SECS);
             entry.probe_execution_id = Some(execution_id.to_owned());
-            entry.probe_driver = inherited_driver;
         }
     }
+    store(conn, &entries)?;
     Ok(true)
-}
-
-/// Returns whether the stored availability changed (a probe was reserved or
-/// extended), so callers can notify availability subscribers after commit.
-pub(crate) fn reserve_probe(conn: &Connection, execution_id: &str, driver: &str) -> Result<bool> {
-    let mut entries = load_and_reconcile_exhaustion(conn)?;
-    let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    let mut changed = false;
-    for allowance in applicable_allowances(driver) {
-        changed |= reserve_probe_for_allowance(conn, &mut entries, execution_id, driver, allowance, now)?;
-    }
-    if changed {
-        store(conn, &entries)?;
-    }
-    Ok(changed)
 }
 pub(crate) fn clear_own_probe(conn: &Connection, driver: &str, execution_id: &str) -> Result<()> {
     let mut entries = load_exhaustion(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    let mut changed = false;
-    for allowance in applicable_allowances(driver) {
-        if entries
-            .get(allowance)
-            .is_some_and(|e| e.probe_execution_id.as_deref() == Some(execution_id))
-        {
-            if allowance == driver {
-                entries.remove(allowance);
-            } else if let Some(entry) = entries.get_mut(allowance) {
-                // An inherited probe (e.g. `agy-3p` on `agy`) does not exercise
-                // the parent allowance's own quota group; release the temporary
-                // probe hold without clearing the underlying hold.
-                entry.probe_execution_id = None;
-                entry.probe_driver = None;
-                entry.until_epoch_s = entry.until_epoch_s.min(now);
-            }
-            changed = true;
-        } else if entries
-            .get(allowance)
-            .is_some_and(|e| e.refusal_probe_execution_id.as_deref() == Some(execution_id))
-        {
-            if allowance == driver {
-                changed |= clear_entry_refusal(&mut entries, allowance, now);
-            } else if let Some(entry) = entries.get_mut(allowance) {
-                entry.refusal_probe_execution_id = None;
-                entry.refusal_probe_driver = None;
-                entry.refusal_until_epoch_s = entry.refusal_until_epoch_s.map(|until| until.min(now));
-                changed = true;
-            }
-        }
-    }
-    if changed {
+    if entries
+        .get(driver)
+        .is_some_and(|e| e.probe_execution_id.as_deref() == Some(execution_id))
+    {
+        entries.remove(driver);
+        store(conn, &entries)?;
+    } else if entries
+        .get(driver)
+        .is_some_and(|e| e.refusal_probe_execution_id.as_deref() == Some(execution_id))
+        && clear_entry_refusal(&mut entries, driver, now)
+    {
         store(conn, &entries)?;
     }
     Ok(())
@@ -838,7 +728,6 @@ fn apply_quota_windows<'a>(
             // A fresh exhausted reading revokes the old reservation.
             // Its worker must not bypass or clear this new evidence.
             preserved.probe_execution_id = None;
-            preserved.probe_driver = None;
             if until > preserved.until_epoch_s {
                 preserved.until_epoch_s = until;
                 preserved.window_label = Some(label.clone());
