@@ -761,10 +761,11 @@ impl ServerState {
 
     /// Resolve `id` (a short-form or canonical work-item identifier) and ask
     /// the app to reveal its card. Bare short ids use chat resolution: a
-    /// globally unique match, then the conversation product, then the app's
-    /// selected product, then a single non-terminal candidate. Remaining ties
-    /// are [`RevealItemError::Ambiguous`]. Returns the canonical id on success
-    /// so `bossctl reveal` can confirm what was highlighted.
+    /// globally unique match, then the conversation product, then a single
+    /// non-terminal candidate. Remaining ties are
+    /// [`RevealItemError::Ambiguous`]. The app's currently viewed product is
+    /// not a fallback. Returns the canonical id on success so
+    /// `bossctl reveal` can confirm what was highlighted.
     pub async fn reveal_work_item(&self, id: &str) -> Result<String, RevealItemError> {
         let canonical_id = self.resolve_work_item_id_for_reveal(id).await?;
         let item = self

@@ -429,6 +429,8 @@ fn resolve_work_item_ref_product_scoped_slug_form() {
     let n = b.short_id.expect("short_id");
     let primary = db.resolve_work_item_ref(&format!("{}/{n}", boss.slug)).unwrap();
     assert_eq!(primary, b.id);
+    let prefixed = db.resolve_work_item_ref(&format!("{}/T{n}", boss.slug)).unwrap();
+    assert_eq!(prefixed, b.id);
     let _ = std::fs::remove_file(path);
 }
 
@@ -446,25 +448,24 @@ fn cand(id: &str, product_id: &str, product_name: &str, name: &str, status: &str
 }
 
 #[test]
-fn chat_short_id_selected_product_wins() {
+fn chat_short_id_does_not_prefer_a_viewed_product() {
     let candidates = vec![
-        cand("task_flunge", "prod_flunge", "Flunge", "done in Flunge", "done"),
         cand("task_boss", "prod_boss", "Boss", "done in Boss", "done"),
         cand("task_isse", "prod_isse", "isse", "live in isse", "active"),
     ];
-    match resolve_short_id_in_context("T42", candidates, None, Some("prod_boss")) {
-        ContextualShortIdResolution::Resolved(id) => assert_eq!(id, "task_boss"),
-        other => panic!("selected product must win, got {other:?}"),
+    match resolve_short_id_in_context("T42", candidates, None) {
+        ContextualShortIdResolution::Resolved(id) => assert_eq!(id, "task_isse"),
+        other => panic!("the sole live candidate must win over a done row in another product, got {other:?}"),
     }
 }
 
 #[test]
-fn chat_short_id_conversation_product_beats_selected_product() {
+fn chat_short_id_conversation_product_beats_live_tie() {
     let candidates = vec![
         cand("task_boss", "prod_boss", "Boss", "Boss row", "active"),
         cand("task_isse", "prod_isse", "isse", "isse row", "active"),
     ];
-    match resolve_short_id_in_context("T1", candidates, Some("prod_isse"), Some("prod_boss")) {
+    match resolve_short_id_in_context("T1", candidates, Some("prod_isse")) {
         ContextualShortIdResolution::Resolved(id) => assert_eq!(id, "task_isse"),
         other => panic!("conversation product must win, got {other:?}"),
     }
@@ -477,7 +478,7 @@ fn chat_short_id_single_non_terminal_wins() {
         cand("task_boss", "prod_boss", "Boss", "done in Boss", "done"),
         cand("task_isse", "prod_isse", "isse", "live in isse", "active"),
     ];
-    match resolve_short_id_in_context("T42", candidates, None, None) {
+    match resolve_short_id_in_context("T42", candidates, None) {
         ContextualShortIdResolution::Resolved(id) => assert_eq!(id, "task_isse"),
         other => panic!("single live candidate must win, got {other:?}"),
     }
@@ -489,7 +490,7 @@ fn chat_short_id_true_ambiguity_keeps_picker_candidates() {
         cand("task_boss", "prod_boss", "Boss", "Boss row", "active"),
         cand("task_isse", "prod_isse", "isse", "isse row", "todo"),
     ];
-    match resolve_short_id_in_context("T1", candidates, None, None) {
+    match resolve_short_id_in_context("T1", candidates, None) {
         ContextualShortIdResolution::Ambiguous { selector, candidates } => {
             assert_eq!(selector, "T1");
             assert_eq!(candidates.len(), 2);

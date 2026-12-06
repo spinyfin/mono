@@ -33,9 +33,24 @@ final class CoordinatorChatLinksTests: XCTestCase {
     }
 
     func testSkipsInvalidFormsAndIdentifierEmbeddedTokens() {
-        let input = "Ignore T0, P0, T01, t42, p7, 2026-12-01T16:12:29Z, my_T42, T42_var, itemT42, T42x, dir/T42, and P7/sub."
+        let input = "Ignore T0, P0, T01, t42, p7, 2026-12-01T16:12:29Z, my_T42, T42_var, itemT42, T42x, and P7/sub."
         XCTAssertEqual(CoordinatorChatLinks.detectIDs(in: input), [])
         XCTAssertEqual(CoordinatorChatLinks.linkify(input), input)
+    }
+
+    func testLinkifiesProductQualifiedShortIDs() {
+        let input = "See isse/T42 and flunge/P7, not P7/sub or isse/T0."
+        XCTAssertEqual(CoordinatorChatLinks.detectIDs(in: input), ["isse/T42", "flunge/P7"])
+        let linked = CoordinatorChatLinks.linkify(input)
+        XCTAssertEqual(
+            linked,
+            "See [isse/T42](boss-work-item://reveal/isse/T42) and [flunge/P7](boss-work-item://reveal/flunge/P7), not P7/sub or isse/T0."
+        )
+        XCTAssertEqual(CoordinatorChatLinks.linkify(linked), linked)
+
+        let pathLike = "Also dir/T42."
+        XCTAssertEqual(CoordinatorChatLinks.detectIDs(in: pathLike), ["dir/T42"])
+        XCTAssertTrue(CoordinatorChatLinks.linkify(pathLike).contains("[dir/T42](boss-work-item://reveal/dir/T42)"))
     }
 
     func testSkipsInlineCodeSpansAndFencedCodeBlocks() {
@@ -138,6 +153,10 @@ final class CoordinatorChatLinksTests: XCTestCase {
 
         let projectURL = try XCTUnwrap(CoordinatorChatLinks.url(forWorkItemID: "P7"))
         XCTAssertEqual(CoordinatorChatLinks.workItemID(from: projectURL), "P7")
+
+        let qualified = try XCTUnwrap(CoordinatorChatLinks.url(forWorkItemID: "isse/T42"))
+        XCTAssertEqual(qualified.absoluteString, "boss-work-item://reveal/isse/T42")
+        XCTAssertEqual(CoordinatorChatLinks.workItemID(from: qualified), "isse/T42")
 
         XCTAssertNil(CoordinatorChatLinks.url(forWorkItemID: "T0"))
         XCTAssertNil(CoordinatorChatLinks.url(forWorkItemID: "t42"))

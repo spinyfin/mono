@@ -3,7 +3,8 @@ import Foundation
 /// Markdown-aware work-item link detection and rewriting for completed
 /// coordinator replies.
 ///
-/// Rewrites standalone `T<n>` and `P<n>` tokens into internal
+/// Rewrites standalone `T<n>` / `P<n>` tokens and product-qualified
+/// `slug/T<n>` / `slug/P<n>` forms into internal
 /// `boss-work-item://reveal/<id>` markdown links so clicking one sends
 /// `RevealWorkItem` to the engine with the id as written, while leaving
 /// fenced code blocks, inline code spans, existing markdown links/images,
@@ -32,20 +33,42 @@ enum CoordinatorChatLinks {
         return raw
     }
 
-    /// Return every linkifiable `T<n>` / `P<n>` token found in `markdown`, in order.
+    /// Return every linkifiable `T<n>` / `P<n>` or `slug/T<n>` token found in `markdown`, in order.
     static func detectIDs(in markdown: String) -> [String] {
         var found: [String] = []
         _ = transform(markdown, collecting: &found, rewrite: false)
         return found
     }
 
-    /// Rewrite linkifiable `T<n>` / `P<n>` tokens in `markdown` into markdown links.
+    /// Rewrite linkifiable `T<n>` / `P<n>` and `slug/T<n>` tokens in `markdown` into markdown links.
     static func linkify(_ markdown: String) -> String {
         var unused: [String] = []
         return transform(markdown, collecting: &unused, rewrite: true)
     }
 
     static func isValidShortID(_ token: String) -> Bool {
+        if let slash = token.firstIndex(of: "/") {
+            let slug = token[..<slash]
+            let rest = token[token.index(after: slash)...]
+            guard isValidProductSlug(slug) else { return false }
+            return isBareShortID(rest)
+        }
+        return isBareShortID(token[token.startIndex...])
+    }
+
+    private static func isValidProductSlug<S: StringProtocol>(_ slug: S) -> Bool {
+        guard let first = slug.first, first.isASCII, first.isLetter else { return false }
+        return slug.dropFirst().allSatisfy { ch in
+            guard let ascii = ch.asciiValue else { return false }
+            return (ascii >= UInt8(ascii: "a") && ascii <= UInt8(ascii: "z"))
+                || (ascii >= UInt8(ascii: "A") && ascii <= UInt8(ascii: "Z"))
+                || (ascii >= UInt8(ascii: "0") && ascii <= UInt8(ascii: "9"))
+                || ascii == UInt8(ascii: "-")
+                || ascii == UInt8(ascii: "_")
+        }
+    }
+
+    private static func isBareShortID<S: StringProtocol>(_ token: S) -> Bool {
         let bytes = Array(token.utf8)
         guard bytes.count >= 2 else { return false }
         let prefix = bytes[0]
@@ -222,6 +245,18 @@ enum CoordinatorChatLinks {
                let urlEnd = matchBareURL(in: markdown, from: idx) {
                 emit(markdown[idx..<urlEnd])
                 idx = urlEnd
+                continue
+            }
+
+            // Product-qualified id (`isse/T42`) before a bare `T<n>` / `P<n>`.
+            if ch.isASCII, ch.isLetter,
+               let tokenEnd = matchProductQualifiedToken(in: markdown, at: idx) {
+                let token = String(markdown[idx..<tokenEnd])
+                ids.append(token)
+                if rewrite {
+                    output.append("[\(token)](\(scheme)://\(revealHost)/\(token))")
+                }
+                idx = tokenEnd
                 continue
             }
 
@@ -409,6 +444,44 @@ enum CoordinatorChatLinks {
             let prev = s[s.index(before: start)]
             if isBoundaryBlockingChar(prev) { return nil }
         }
+        return matchBareShortID(in: s, at: start)
+    }
+
+    /// `slug/T<n>` or `slug/P<n>` — the product goes on the wire so reveal
+    /// does not have to guess from the currently viewed product.
+    private static func matchProductQualifiedToken(in s: String, at start: String.Index) -> String.Index? {
+        if start > s.startIndex {
+            let prev = s[s.index(before: start)]
+            if isBoundaryBlockingChar(prev) { return nil }
+        }
+        guard start < s.endIndex else { return nil }
+        let first = s[start]
+        guard first.isASCII, first.isLetter else { return nil }
+        var i = s.index(after: start)
+        while i < s.endIndex {
+            let ch = s[i]
+            guard let ascii = ch.asciiValue else { return nil }
+            if ascii == UInt8(ascii: "/") { break }
+            let ok = (ascii >= UInt8(ascii: "a") && ascii <= UInt8(ascii: "z"))
+                || (ascii >= UInt8(ascii: "A") && ascii <= UInt8(ascii: "Z"))
+                || (ascii >= UInt8(ascii: "0") && ascii <= UInt8(ascii: "9"))
+                || ascii == UInt8(ascii: "-")
+                || ascii == UInt8(ascii: "_")
+            guard ok else { return nil }
+            i = s.index(after: i)
+        }
+        guard i < s.endIndex, s[i] == "/" else { return nil }
+        let afterSlash = s.index(after: i)
+        guard afterSlash < s.endIndex else { return nil }
+        let prefix = s[afterSlash]
+        guard prefix == "T" || prefix == "P" else { return nil }
+        return matchBareShortID(in: s, at: afterSlash)
+    }
+
+    private static func matchBareShortID(in s: String, at start: String.Index) -> String.Index? {
+        guard start < s.endIndex else { return nil }
+        let prefix = s[start]
+        guard prefix == "T" || prefix == "P" else { return nil }
         let firstDigitIdx = s.index(after: start)
         guard firstDigitIdx < s.endIndex else { return nil }
         guard let firstASCII = s[firstDigitIdx].asciiValue,

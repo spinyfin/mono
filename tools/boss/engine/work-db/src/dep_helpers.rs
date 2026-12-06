@@ -104,14 +104,15 @@ pub enum ContextualShortIdResolution {
     },
 }
 
-/// Prefer the product a conversation is about, then the app's selected
-/// product, then a single non-terminal candidate. Remaining ties stay
-/// ambiguous so the caller can offer a picker.
+/// Prefer the product a conversation is about, then a single non-terminal
+/// candidate. Remaining ties stay ambiguous so the caller can offer a
+/// picker. The app's currently viewed product is not a signal: short ids
+/// are only unique within a product, and using the chooser as a fallback
+/// opens the wrong card.
 pub fn resolve_short_id_in_context(
     selector: &str,
     candidates: Vec<ShortIdCandidate>,
     conversation_product_id: Option<&str>,
-    selected_product_id: Option<&str>,
 ) -> ContextualShortIdResolution {
     match candidates.len() {
         0 => ContextualShortIdResolution::NotFound {
@@ -120,9 +121,6 @@ pub fn resolve_short_id_in_context(
         1 => ContextualShortIdResolution::Resolved(candidates[0].id.clone()),
         _ => {
             if let Some(id) = unique_candidate_for_product(&candidates, conversation_product_id) {
-                return ContextualShortIdResolution::Resolved(id);
-            }
-            if let Some(id) = unique_candidate_for_product(&candidates, selected_product_id) {
                 return ContextualShortIdResolution::Resolved(id);
             }
             let live: Vec<&ShortIdCandidate> = candidates.iter().filter(|c| !c.is_terminal()).collect();
