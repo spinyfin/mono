@@ -137,25 +137,43 @@ fn followups_from_a_merged_origin_are_not_gated() {
 }
 
 #[test]
-fn review_findings_followup_helper_gates_only_unfinished_origins() {
+fn unfinished_origin_dependency_walks_to_chain_root_and_gates_only_unfinished() {
     let db = WorkDb::open(temp_db_path("followup-gating-origin-helper")).unwrap();
     let product = create_test_product(&db);
     let open = origin_task(&db, &product.id, "Open origin");
     let done = origin_task(&db, &product.id, "Merged origin");
-    set_state(&db, &open.id, "in_review", None);
+    set_state(
+        &db,
+        &open.id,
+        "in_review",
+        Some("https://github.com/spinyfin/mono/pull/76"),
+    );
     set_state(&db, &done.id, "done", None);
+    let revision = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(open.id.clone())
+                .description("follow-up revision on open root")
+                .build(),
+            &FakePrStateChecker::always(PrOpenState::Open),
+        )
+        .unwrap();
     let conn = db.connect().unwrap();
     assert_eq!(
-        review_findings_followup::unfinished_origin_dependency(&conn, &open.id).unwrap(),
+        dep_helpers::unfinished_origin_dependency(&conn, &open.id).unwrap(),
+        vec![open.id.clone()]
+    );
+    assert_eq!(
+        dep_helpers::unfinished_origin_dependency(&conn, &revision.id).unwrap(),
         vec![open.id.clone()]
     );
     assert!(
-        review_findings_followup::unfinished_origin_dependency(&conn, &done.id)
+        dep_helpers::unfinished_origin_dependency(&conn, &done.id)
             .unwrap()
             .is_empty()
     );
     assert!(
-        review_findings_followup::unfinished_origin_dependency(&conn, "task_missing")
+        dep_helpers::unfinished_origin_dependency(&conn, "task_missing")
             .unwrap()
             .is_empty()
     );
@@ -601,6 +619,36 @@ fn scope_gate_followup_from_merged_root_is_not_gated() {
 }
 
 #[test]
+fn scope_gate_in_scope_revision_from_in_review_root_is_not_gated() {
+    let db = WorkDb::open(temp_db_path("scope-gate-in-scope-revision")).unwrap();
+    let product = create_test_product(&db);
+    let root = origin_task(&db, &product.id, "Open PR root");
+    let pr_url = "https://github.com/spinyfin/mono/pull/86";
+    set_state(&db, &root.id, "in_review", Some(pr_url));
+    let root = task(&db, &root.id);
+
+    let proposal_id = "prop_scope_in_scope";
+    let decision = db
+        .test_raise_review_scope_gate_decision(&root, &root.id, proposal_id, 86, pr_url, &[scope_expanding_finding()])
+        .unwrap();
+    db.answer_operator_question_with(
+        &decision.id,
+        OperatorAnswer::PerItemChoice {
+            choices: std::collections::BTreeMap::from([("C1".to_owned(), CHOICE_IN_SCOPE.to_owned())]),
+        },
+        &FakePrStateChecker::always(PrOpenState::Open),
+    )
+    .unwrap();
+
+    db.reconcile_product_executions(&product.id).unwrap();
+    let revision = find_task_by_created_via(&db, &format!("{CREATED_VIA_ACCEPTED_PREFIX}{proposal_id}"));
+    assert_eq!(revision.kind, TaskKind::Revision);
+    assert!(prerequisite_ids(&db, &revision.id).is_empty());
+    assert_ne!(revision.status, TaskStatus::Blocked);
+    assert_ne!(revision.blocked_reason.as_deref(), Some("dependency"));
+}
+
+#[test]
 fn edge_before_asking_completion_keeps_a_continuation() {
     for already_done in [false, true] {
         let db = WorkDb::open(temp_db_path("edge-before-completion")).unwrap();
@@ -714,4 +762,64 @@ fn edge_answers_linked_waiter_and_preserves_other_questions() {
             ExecutionStatus::Ready
         );
     }
+}
+
+#[test]
+fn cli_add_dependency_records_human_for_link_resolve_and_engine_for_auto_block() {
+    let db = WorkDb::open(temp_db_path("cli-add-dep-actors")).unwrap();
+    let product = create_test_product(&db);
+
+    // Case 1: unfinished prerequisite — link resolution is attributed to human,
+    // while the subsequent dependency auto-block is attributed to engine.
+    let gated_asking = origin_task(&db, &product.id, "Gated asking");
+    let open_prereq = origin_task(&db, &product.id, "Open prereq");
+    ask(&db, &gated_asking, &link_question(&open_prereq));
+    add_edge(&db, &gated_asking.id, &open_prereq.id);
+
+    let parked = task(&db, &gated_asking.id);
+    assert_eq!(parked.status, TaskStatus::Blocked);
+    assert_eq!(parked.last_status_actor, "engine");
+
+    let conn = db.connect().unwrap();
+    let resolve_actor: String = conn
+        .query_row(
+            "SELECT actor FROM task_status_audit
+             WHERE work_item_id = ?1 AND property = 'status' AND basis = 'resolve_matching_link_question'",
+            [&gated_asking.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(resolve_actor, boss_protocol::LAST_STATUS_ACTOR_HUMAN);
+    let block_actor: String = conn
+        .query_row(
+            "SELECT actor FROM task_status_audit
+             WHERE work_item_id = ?1 AND property = 'status' AND basis = 'maybe_engine_block_dependent'",
+            [&gated_asking.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(block_actor, "engine");
+    drop(conn);
+
+    // Case 2: already-done prerequisite — no auto-block runs, so the restored
+    // todo task retains `human` as its `last_status_actor`.
+    let ready_asking = origin_task(&db, &product.id, "Ready asking");
+    let done_prereq = origin_task(&db, &product.id, "Done prereq");
+    ask(&db, &ready_asking, &link_question(&done_prereq));
+    set_state(&db, &done_prereq.id, "done", None);
+    add_edge(&db, &ready_asking.id, &done_prereq.id);
+
+    let resumed = task(&db, &ready_asking.id);
+    assert_eq!(resumed.status, TaskStatus::Todo);
+    assert_eq!(resumed.last_status_actor, boss_protocol::LAST_STATUS_ACTOR_HUMAN);
+    let conn = db.connect().unwrap();
+    let ready_resolve_actor: String = conn
+        .query_row(
+            "SELECT actor FROM task_status_audit
+             WHERE work_item_id = ?1 AND property = 'status' AND basis = 'resolve_matching_link_question'",
+            [&ready_asking.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ready_resolve_actor, boss_protocol::LAST_STATUS_ACTOR_HUMAN);
 }

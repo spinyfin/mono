@@ -1301,7 +1301,7 @@ impl WorkDb {
         if choice == CHOICE_FOLLOW_UP {
             // The PR under review is still open: the follow-up must wait for it
             // rather than edit the same files in parallel.
-            let depends_on = crate::review_findings_followup::unfinished_origin_dependency(ctx.tx, cycle_root_id)?;
+            let depends_on = crate::dep_helpers::unfinished_origin_dependency(ctx.tx, cycle_root_id)?;
             let followup = insert_review_findings_followup(
                 ctx.tx,
                 ReviewFindingsFollowupInsert::builder()

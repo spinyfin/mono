@@ -14,11 +14,14 @@ use boss_protocol::{OperatorAnswer, OperatorAnswerType, OperatorQuestionView};
 pub const ANSWERED_BY_DEPENDENCY_EDGE: &str = "dependency_edge";
 
 /// If `dependent_id` has an open link question naming exactly `prerequisite_id`,
-/// answer it Yes and park the dependent the way an owner's Yes would (a gated
-/// continuation execution and the answered-waiting marker). Returns the resolved
-/// question so the caller can queue after cancelling any live asking run.
-/// Other prerequisites and other question kinds are left open. Must run before the engine auto-block, which leaves an already
-/// `blocked` dependent untouched.
+/// answer it Yes and restore `todo`/`autostart` so the subsequent engine
+/// auto-block can park the dependent as `blocked`/`dependency` (or leave it
+/// dispatchable in `todo` when the prerequisite is already done). Returns the
+/// resolved question; the caller must run the engine auto-block first (which
+/// skips an already-blocked dependent and reaps any live asking run) and then
+/// queue the continuation execution and stamp the answered-waiting marker via
+/// [`queue_after_edge`] and `prerequisite_question::stamp_answered_waiting`.
+/// Other prerequisites and other question kinds are left open.
 pub(crate) fn resolve_matching_link_question(
     conn: &Connection,
     dependent_id: &str,
