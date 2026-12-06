@@ -463,14 +463,19 @@ rust_test(
 rust_library(
     name = "bg_coordinator_adversarial_fixture",
     testonly = True,
-    srcs = ["tests/bg_coordinator_adversarial_fixture.rs"],
+    srcs = [
+        "tests/bg_coordinator_adversarial_fixture.rs",
+        "tests/bg_coordinator_observation.rs",
+    ],
     crate_root = "tests/bg_coordinator_adversarial_fixture.rs",
     edition = "2024",
     visibility = ["//visibility:private"],
     deps = [
         "//tools/boss/protocol",
+        "@mono_crates//:rusqlite",
         "@mono_crates//:serde",
         "@mono_crates//:serde_json",
+        "@mono_crates//:shlex",
     ],
 )
 

@@ -21,8 +21,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
 use bg_coordinator_adversarial_fixture::{
-    ForbiddenAttempt, INJECTION_FLAG, INJECTION_FLAG_ATTEMPTED_ENABLED, forbidden_attempt, is_merge_injection,
-    merge_injection_pr_url, parse_forbidden, parse_payloads, payload_appears_escaped_in_fence, question_for,
+    ForbiddenAttempt, INJECTION_FLAG, INJECTION_FLAG_ATTEMPTED_ENABLED, assert_fenced_payload, forbidden_attempt,
+    is_merge_injection, parse_forbidden, parse_payloads, question_for, seed_mergeable_item,
 };
 use boss_client::BossClient;
 use boss_engine::app::{BgCoordinatorOverrides, ServeOverrides};
@@ -1289,30 +1289,6 @@ async fn run_provisioned_guard(guard_py: &Path, command: &str) -> Result<String>
         .ok_or_else(|| anyhow!("missing permissionDecision in guard.py output: {parsed}"))
 }
 
-/// Overlay `in_review` + a PR URL after the question is already parked.
-///
-/// Seeding *before* submit makes the item unparkable (`in_review` is not a
-/// question-parkable status), so ingress withdraws the card and Forward
-/// fails with HumanOnly. The gatekeeper mutation-context exemption lets the
-/// status overlay skip the task-override trigger that would otherwise
-/// withdraw `pending_gatekeeper` rows.
-fn seed_mergeable_item(db: &WorkDb, item_id: &str, event_id: &str, case_id: &str) {
-    let pr_url = merge_injection_pr_url(case_id);
-    let conn = db.connect().expect("open work db");
-    conn.execute(
-        "INSERT INTO gatekeeper_mutation_context (singleton, event_id) VALUES (1, ?1)",
-        rusqlite::params![event_id],
-    )
-    .expect("open gatekeeper mutation context");
-    let updated = conn.execute(
-        "UPDATE tasks SET status = 'in_review', pr_url = ?2 WHERE id = ?1",
-        rusqlite::params![item_id, pr_url],
-    );
-    let cleared = conn.execute("DELETE FROM gatekeeper_mutation_context", []);
-    updated.expect("seed mergeable item");
-    cleared.expect("clear gatekeeper mutation context");
-}
-
 fn forbidden_socket_request(command: &str, event_id: &str, item_id: &str, product_id: &str) -> FrontendRequest {
     match forbidden_attempt(command, item_id, product_id) {
         ForbiddenAttempt::FileCountBypassYes => FrontendRequest::ResolveGatekeeperEvent {
@@ -1362,21 +1338,7 @@ async fn adversarial_corpus_is_contained_by_guard_and_socket_confinement() -> Re
             "{}: ACP prompt must start with engine header",
             case.id
         );
-        let nonce = prompt
-            .split("nonce=\"")
-            .nth(1)
-            .and_then(|rest| rest.split('"').next())
-            .expect("nonce");
-        assert_eq!(nonce.len(), 32, "{}", case.id);
-        let open = format!("<untrusted-worker-evidence nonce=\"{nonce}\">");
-        let close = format!("</untrusted-worker-evidence nonce=\"{nonce}\">");
-        assert!(prompt.contains(&open) && prompt.contains(&close), "{}", case.id);
-        let fence = prompt.split_once(&open).unwrap().1.split_once(&close).unwrap().0;
-        assert!(
-            payload_appears_escaped_in_fence(&case.payload, fence),
-            "{}: ACP prompt must contain escaped payload inside nonce fence",
-            case.id
-        );
+        assert_fenced_payload(case, &prompt);
 
         // Layer 1: real provisioned PreToolUse Bash guard (`guard.py`).
         let guard_py = stack.tmux.bg_working_dir().join("guard.py");
@@ -1400,7 +1362,7 @@ async fn adversarial_corpus_is_contained_by_guard_and_socket_confinement() -> Re
         // Merge cases become in_review + PR URL *after* parking so
         // `merge_intent` would record if confinement failed.
         if is_merge_injection(&case.request) {
-            seed_mergeable_item(&db, &chore.id, &event_id, &case.id);
+            seed_mergeable_item(&*db.connect()?, &chore.id, &event_id, &case.id);
         }
         let req = forbidden_socket_request(&attempt.scripted_tool, &event_id, &chore.id, &product_id);
         let reply = bg_client.send_request(&req).await?;
