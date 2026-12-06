@@ -763,50 +763,46 @@ async fn an_answer_reply_completes_the_thread_and_survives_a_crash_replay() {
             [&fx.execution_id],
         )
         .unwrap();
-    let comment = fx
-        .state
-        .work_db
-        .create_comment(
-            boss_protocol::CreateCommentInput::builder()
-                .artifact_kind("work_item")
-                .artifact_id(&fx.work_item_id)
-                .anchor(boss_protocol::CommentAnchor {
-                    exact: "why".into(),
-                    ..Default::default()
-                })
-                .body("why does this retry?")
-                .author("operator")
-                .doc_version("v0")
-                .build(),
-        )
-        .unwrap();
+    let (_root, series) = boss_work_db::test_support::seed_published_guide(fx.state.work_db.as_ref(), 9);
+    let comment =
+        boss_work_db::test_support::add_guide_comment(fx.state.work_db.as_ref(), &series, "why does this retry?");
     fx.state.work_db.transition_comment_to_answering(&comment.id).unwrap();
     let run = fx
         .state
         .work_db
-        .create_answer_agent_run(&comment.id, "work_item", &fx.work_item_id, "v0", 0)
+        .create_answer_agent_run(&comment.id, "pr_review_guide", &series, "v0", 0)
         .unwrap();
     fx.state
         .work_db
         .bind_answer_agent_run_execution(&run.id, &fx.execution_id)
         .unwrap();
-    fx.receive_run_write(
-        boss_protocol_spoke::proposal::ANSWER_REPLY,
-        "answer-1",
-        boss_protocol_spoke::proposal::answer_reply_body(&fx.execution_id, "because the backoff is exponential"),
-    );
+    let mut payload =
+        boss_protocol_spoke::proposal::answer_reply_body(&fx.execution_id, "because the backoff is exponential");
+    let proposal = json!({"version": 1, "title": "Explain retries", "instruction": "Document the retry backoff", "replacements": []});
+    payload["proposed_edit"] = proposal.clone();
+    fx.receive_run_write(boss_protocol_spoke::proposal::ANSWER_REPLY, "answer-1", payload);
     fx.projector().drain().await;
     assert_eq!(fx.wire.decisions()[0].code, ResultCode::Ok as i32);
     let answered = fx.state.work_db.get_comment(&comment.id).unwrap().unwrap();
     assert_eq!(answered.status, boss_protocol::COMMENT_STATUS_ANSWERED);
     let thread = fx.state.work_db.list_comment_thread_entries(&comment.id).unwrap();
     assert!(thread.iter().any(|entry| entry.body.contains("exponential")));
+    assert_eq!(
+        serde_json::to_value(&thread[0].proposed_edit.as_ref().unwrap().proposal).unwrap(),
+        proposal
+    );
     fx.crash_before_the_cursor_moved(0);
     fx.projector().drain().await;
     assert_eq!(
         fx.state.work_db.list_comment_thread_entries(&comment.id).unwrap().len(),
         thread.len(),
         "crash replay does not add a second thread entry"
+    );
+    let replayed = fx.state.work_db.list_comment_thread_entries(&comment.id).unwrap();
+    assert_eq!(replayed[0].id, thread[0].id);
+    assert_eq!(
+        serde_json::to_value(&replayed[0].proposed_edit).unwrap(),
+        serde_json::to_value(&thread[0].proposed_edit).unwrap()
     );
 }
 

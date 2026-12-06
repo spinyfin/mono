@@ -171,6 +171,13 @@ pub enum FrontendRequest {
         queue_ci_evidence: Option<crate::QueueCiEvidence>,
     },
 
+    /// App/Boss only: approve once, returning the same revision on retries.
+    CommentsApproveEdit {
+        entry_id: String,
+        #[serde(default)]
+        instruction: Option<String>,
+    },
+
     /// Read-only summary of the `[Revise]` banner's state for an
     /// artifact: `{ revisable, unresolved_count, in_revision_count,
     /// doc_kind }`. A small companion read to `CommentsList` that lets a
@@ -198,6 +205,11 @@ pub enum FrontendRequest {
         actor: Option<String>,
     },
 
+    /// App/Boss only: retain the proposal history without actionable controls.
+    CommentsDismissEdit {
+        entry_id: String,
+    },
+
     /// Read-only: fetch one comment by id together with its thread entries
     /// and full answer-agent-run history. Backs `boss comment show` so the
     /// coordinator never needs raw `sqlite3` against `state.db` for a stuck
@@ -216,50 +228,24 @@ pub enum FrontendRequest {
         include_resolved: bool,
     },
 
-    /// Worker-callable: post the read-only answer agent's reply. The engine
-    /// resolves `run_id` (the caller's own `BOSS_RUN_ID`, i.e.
-    /// `work_executions.id`) to its bound comment and the comment's
-    /// `running` `answer_agent_runs` row — the caller cannot target any
-    /// other comment or run, by construction (see `boss comment reply`'s
-    /// security note). On success:
-    /// completes the run (`replied`), appends an `entry_kind = 'answer'`
-    /// `comment_thread_entries` row, and transitions the comment
-    /// `answering → answered`. Errors (unknown run, run not
-    /// `answer_agent`-kind, no `running` row for its comment, or a duplicate
-    /// call after the run already completed) surface as `WorkError` so the
-    /// agent sees it failed rather than silently no-op-ing.
+    /// Post the read-only answer agent's reply and optional structured edit.
+    /// The engine binds `run_id` to the caller's execution and comment, then
+    /// atomically completes the run and appends the answer. Only an `answering`
+    /// comment transitions to `answered`; late answers retain their thread entry.
+    /// Invalid proposals and duplicate local replies return `WorkError`.
     CommentsPostAnswer {
         run_id: String,
         body: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        proposed_edit: Option<ProposedEditInput>,
+        proposed_edit: Option<crate::ProposedEditInput>,
     },
 
-    CommentsApproveEdit {
-        entry_id: String,
-        #[serde(default)]
-        instruction: Option<String>,
-    },
-
-    CommentsDismissEdit {
-        entry_id: String,
-    },
-
-    /// Human-authored follow-up reply in a bucket-2 comment's thread.
-    /// Only valid while the comment is `answered` — replying to any other
-    /// status is a `WorkError` (in particular, a comment still `answering`
-    /// rejects a second follow-up rather than queuing it; design
-    /// §"Concurrency/idempotency" describes queuing as the eventual UX, not
-    /// yet implemented). On success: appends an `entry_kind =
-    /// 'operator_followup'` `comment_thread_entries` row, transitions the
-    /// comment `answered → awaiting_followup`, and — off the request's
-    /// critical path, mirroring `CommentsCreate`'s classifier dispatch —
-    /// reclassifies the follow-up with the accumulated thread as context.
-    /// `question` re-enters bucket 2 (`awaiting_followup → answering`,
-    /// answer agent runs again); `revision` bridges into
-    /// the bucket-1&3 path (`awaiting_followup → active`), carrying the
-    /// thread's answer-agent reply into the next `[Revise]` batch's
-    /// directive.
+    /// Human-authored follow-up on an answered question. Other statuses return
+    /// `WorkError`; replies while answering are not queued. Appends an operator
+    /// thread entry, transitions `answered → awaiting_followup`, then classifies
+    /// the accumulated conversation off the request's critical path. Questions
+    /// re-enter `answering`; revisions become `active` and carry the thread into
+    /// the next revision directive.
     CommentsPostFollowup {
         comment_id: String,
         body: String,

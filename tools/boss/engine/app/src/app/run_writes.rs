@@ -54,6 +54,7 @@ pub(super) async fn answer_reply(
     origin: WriteOrigin<'_>,
     run_id: &str,
     body: &str,
+    proposed_edit: Option<boss_protocol::ProposedEditInput>,
     application: Option<SpokeWriteApplication<'_>>,
 ) -> Result<(WorkComment, u64), SpokeWriteError> {
     if body.trim().is_empty() {
@@ -73,7 +74,7 @@ pub(super) async fn answer_reply(
     }
     let comment = state
         .work_db
-        .apply_answer_agent_reply(run_id, body, None, application)?;
+        .apply_answer_agent_reply(run_id, body, proposed_edit, application)?;
     boss_engine_completion::answer_agent_observability::record_replied(&state.metrics);
     let revision = publish_comment_invalidation(
         state,

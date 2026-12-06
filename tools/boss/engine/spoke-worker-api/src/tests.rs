@@ -1204,11 +1204,18 @@ async fn run_scoped_writes_from_real_prompts_queue_as_records_and_the_rest_stay_
         cli(
             &socket,
             "execution",
-            &["comment", "reply", "--body", "Here is the answer"],
+            &["comment", "reply", "--body", "Here is the answer", "--proposed-edit", r#"{"version":1,"title":"Explain retries","instruction":"Document the retry backoff","replacements":[]}"#],
         )
         .await,
     );
     assert_eq!(reply["value"]["receipt"]["kind"], "answer_reply");
+    let answer = proposals(&gateway)
+        .into_iter()
+        .find(|p| p.payload_contract == "answer-reply/1")
+        .unwrap();
+    let payload: Value = serde_json::from_slice(&answer.canonical_json).unwrap();
+    assert_eq!(payload["proposed_edit"]["instruction"], "Document the retry backoff");
+
     let second = cli(&socket, "execution", &["comment", "reply", "--body", "A second answer"]).await;
     assert!(!second.status.success(), "an answer agent posts one reply");
     let by_contract = |contract: &str| {

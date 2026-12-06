@@ -1040,7 +1040,9 @@ impl Gateway {
                 request_regeneration,
                 ..
             } => self.submit_guide_outcome(execution, comment_id, disposition, body, request_regeneration, stamp),
-            FrontendRequest::CommentsPostAnswer { body, .. } => self.submit_answer_reply(execution, body, stamp),
+            FrontendRequest::CommentsPostAnswer {
+                body, proposed_edit, ..
+            } => self.submit_answer_reply(execution, body, proposed_edit, stamp),
             FrontendRequest::RecordProducerSideConflict {
                 head_branch,
                 base_branch,
@@ -1371,6 +1373,7 @@ impl Gateway {
         &self,
         execution: &ExecutionRecord,
         body: String,
+        proposed_edit: Option<boss_protocol::ProposedEditInput>,
         stamp: &v1::Stamp,
     ) -> Result<FrontendEvent> {
         let mut fields = Vec::new();
@@ -1383,13 +1386,17 @@ impl Gateway {
                 format!("reply body is over the {MAX_WRITE_BODY_BYTES}-byte limit"),
             ));
         }
+        let mut canonical = boss_protocol_spoke::proposal::answer_reply_body(&execution.execution_id, &body);
+        if let Some(proposal) = proposed_edit {
+            canonical["proposed_edit"] = serde_json::to_value(proposal)?;
+        }
         self.submit_run_write(
             execution,
             RunWrite {
                 kind: RunWriteKind::AnswerReply,
                 scope: String::new(),
                 fields,
-                canonical: boss_protocol_spoke::proposal::answer_reply_body(&execution.execution_id, &body),
+                canonical,
             },
             stamp,
         )

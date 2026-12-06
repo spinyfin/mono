@@ -570,6 +570,8 @@ fn request_for_run_write(execution_id: &str, contract: &str, payload: &Value) ->
                 .unwrap_or(false),
         }),
         ANSWER_REPLY => Ok(FrontendRequest::CommentsPostAnswer {
+            proposed_edit: serde_json::from_value(payload.get("proposed_edit").cloned().unwrap_or(Value::Null))
+                .map_err(|error| format!("proposed edit is unreadable: {error}"))?,
             run_id: string_field(payload, "run_id")?,
             body: string_field(payload, "body")?,
         }),
@@ -693,11 +695,13 @@ async fn apply_run_write(
     };
     let projected = WriteOrigin::PROJECTED;
     let result: std::result::Result<(), boss_work_db::SpokeWriteError> = match request {
-        FrontendRequest::CommentsPostAnswer { run_id, body } => {
-            run_writes::answer_reply(state, projected, &run_id, &body, Some(application))
-                .await
-                .map(|_| ())
-        }
+        FrontendRequest::CommentsPostAnswer {
+            run_id,
+            body,
+            proposed_edit,
+        } => run_writes::answer_reply(state, projected, &run_id, &body, proposed_edit, Some(application))
+            .await
+            .map(|_| ()),
         FrontendRequest::RecordProducerSideConflict {
             execution_id,
             head_branch,

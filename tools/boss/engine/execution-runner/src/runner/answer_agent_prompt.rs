@@ -401,6 +401,11 @@ mod tests {
             prompt.contains("why does this retry forever?"),
             "prompt must carry the comment body:\n{prompt}",
         );
+        assert!(
+            prompt.contains("--proposed-edit -"),
+            "proposal JSON should support stdin"
+        );
+        assert!(prompt.contains(r"'\''"), "inline JSON needs apostrophe escaping");
         // No `AnswerAgentRun` was ever stamped `workspace_positioned = true`
         // for this execution (the coordinator's dispatch/goto path never ran
         // in this unit test), so the prompt must not claim the checkout is on
