@@ -15,19 +15,7 @@ impl WorkDb {
     ) -> Result<OperatorAnswerOutcome> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let order = select_open_question_by_item_order_sql();
-        let question = tx
-            .query_row(
-                &format!(
-                    "{OPERATOR_QUESTION_RECORD_SELECT}
-                WHERE (id = ?1 OR work_item_id = ?1) AND (?2 IS NULL OR id = ?2)
-                ORDER BY {order} LIMIT 1"
-                ),
-                params![id, question_id],
-                map_question,
-            )
-            .optional()?
-            .ok_or(OperatorQuestionError::NotFound)?;
+        let question = crate::question_lookup::resolve_target_operator_question(&tx, id, question_id)?;
         let mut task = query_task(&tx, &question.work_item_id)?
             .filter(|task| task.deleted_at.is_none())
             .ok_or(OperatorQuestionError::NotFound)?;
@@ -37,10 +25,10 @@ impl WorkDb {
         }
         if question.status != OperatorQuestionStatus::Open {
             return Err(OperatorQuestionError::Conflict {
-                state: if question.status == OperatorQuestionStatus::Answered {
-                    "answered"
-                } else {
-                    "withdrawn"
+                state: match question.status {
+                    OperatorQuestionStatus::PendingGatekeeper => "pending_gatekeeper",
+                    OperatorQuestionStatus::Answered => "answered",
+                    _ => "withdrawn",
                 }
                 .into(),
                 answer: question.answer,
@@ -59,8 +47,7 @@ impl WorkDb {
         if !candidate_raise
             && !origin_gap
             && !plan_escalation
-            && (task.status != TaskStatus::Blocked
-                || task.blocked_reason.as_deref() != Some("awaiting_operator_answer"))
+            && !crate::question_lookup::task_accepts_open_question_resolution(&task)
         {
             return Err(OperatorQuestionError::Conflict {
                 state: task.status.to_string(),
@@ -82,24 +69,13 @@ impl WorkDb {
             params![question.question.id, serde_json::to_string(&dismissal)?],
         )?;
         anyhow::ensure!(changed == 1, "question dismissal lost inside its transaction");
+        let basis = crate::task_status_audit::compose_basis("operator_question_dismissed", provenance);
         if candidate_raise {
             crate::candidate_review::dismiss_raise_in_tx(&tx, &question.question.id, &task.id)?;
         } else if origin_gap {
             crate::origin_gaps::dismiss_question_in_tx(&tx, &question.question.id, note, actor, &now)?;
         } else {
             crate::project_plans::dismiss_escalation_in_tx(&tx, &question.question.id, note, actor, &now)?;
-            if !matches!(task.status, TaskStatus::Done | TaskStatus::Archived) {
-                let basis = crate::task_status_audit::compose_basis("operator_question_dismissed", provenance);
-                crate::task_status_audit::execute(
-                    &tx,
-                    &basis,
-                    actor,
-                    "UPDATE tasks SET blocked_reason = 'question_dismissed', blocked_detail = ?2,
-                     autostart = 0, last_status_actor = ?3, updated_at = ?4
-                     WHERE id = ?1 AND status NOT IN ('done', 'archived')",
-                    params![task.id, note, actor, now],
-                )?;
-            }
         }
         let mut pending = PendingEvents::new();
         let mut touched_work_item_ids = crate::question_dedup::dismiss_linked_items_in_tx(
@@ -111,6 +87,29 @@ impl WorkDb {
             provenance,
             &now,
         )?;
+        if candidate_raise || origin_gap || matches!(task.status, TaskStatus::Done | TaskStatus::Archived) {
+            // Candidate Raises and origin gaps do not own the origin item's worker hold.
+        } else if crate::question_lookup::item_has_open_operator_question(&tx, &task.id)? {
+            let remaining_detail = crate::question_lookup::open_question_blocked_detail(&tx, &task.id)?;
+            crate::task_status_audit::execute(
+                &tx,
+                &basis,
+                actor,
+                "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer',
+                 blocked_detail = COALESCE(?2, blocked_detail), autostart = 0, last_status_actor = ?3,
+                 updated_at = ?4 WHERE id = ?1",
+                params![task.id, remaining_detail, actor, now],
+            )?;
+        } else {
+            crate::task_status_audit::execute(
+                &tx,
+                &basis,
+                actor,
+                "UPDATE tasks SET status = 'blocked', blocked_reason = 'question_dismissed', blocked_detail = ?2,
+                 autostart = 0, last_status_actor = ?3, updated_at = ?4 WHERE id = ?1",
+                params![task.id, note, actor, now],
+            )?;
+        }
         if crate::merge_intent_decision::is_merge_intent_decision_item(&task) {
             touched_work_item_ids.extend(self.dismiss_merge_intent_decision_in_tx(
                 &mut pending,

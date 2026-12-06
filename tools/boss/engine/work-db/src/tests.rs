@@ -789,6 +789,7 @@ mod gatekeeper_owner_pending_tests;
 mod gatekeeper_resume_question_repair_tests;
 mod gatekeeper_routing_tests;
 mod operator_disposition_tests;
+mod operator_question_lookup_tests;
 mod retired_attempt_decision_tests;
 mod stuck_snapshot_tests;
 

@@ -577,7 +577,7 @@ pub(crate) fn reconcile_work_item_execution_with_limit(
     if query_task(conn, work_item_id)?.is_some_and(|task| {
         matches!(
             task.blocked_reason.as_deref(),
-            Some("worker_failed" | "awaiting_operator_answer" | "question_dismissed")
+            Some("worker_failed" | "awaiting_operator_answer" | "question_dismissed" | boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER)
         ) || crate::declared_incomplete::holds_dispatch(&task)
     }) || positioning_hold_active(conn, work_item_id)?
     {
@@ -2145,7 +2145,8 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
             actor,
             "UPDATE tasks SET status = 'todo', blocked_reason = NULL, blocked_detail = NULL,
                  last_status_actor = ?3, updated_at = ?2
-             WHERE id = ?1 AND status = 'blocked' AND blocked_reason IN ('worker_failed', 'awaiting_operator_answer', 'question_dismissed')",
+             WHERE id = ?1 AND status = 'blocked'
+               AND blocked_reason IN ('worker_failed', 'awaiting_operator_answer', 'awaiting_gatekeeper', 'question_dismissed')",
             params![work_item_id, now, actor],
         )?;
 
