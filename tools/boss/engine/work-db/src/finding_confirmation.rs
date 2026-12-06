@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, HashMap};
 use super::*;
 use boss_pr_review::{ParsedRevisionFinding, ReviewFindingSeverity, parse_revision_findings};
 use boss_protocol::{
-    ExecutionKind, FindingDisposition, OperatorAnswerType, OperatorChoiceItem, OperatorChoiceOption, OperatorQuestion,
+    ExecutionKind, FindingDisposition, OperatorAnswer, OperatorAnswerType, OperatorChoiceItem, OperatorChoiceOption, OperatorQuestion,
     OperatorQuestionSubject, OperatorQuestionView, RunDoneOutcome,
 };
 
@@ -49,8 +49,10 @@ pub const SCOPE_BULK_FIX_ALL: &str = "Fix all";
 /// per-finding scope decisions still record answers cleanly.
 const LEGACY_CONFIRM_SCOPE: &str = "Confirm: accept the scope disposition";
 const LEGACY_REJECT_SCOPE: &str = "Reject: fix the finding in this PR";
-const CONFIRM_MIXED: &str = "Confirm: accept the scope dispositions and rejections";
-const REJECT_MIXED: &str = "Reject: fix the scoped and rejected findings";
+const CONFIRM_SCOPE: &str = "Leave it out of this PR";
+const REJECT_SCOPE: &str = "Do it in this PR now";
+const CONFIRM_MIXED: &str = "Proceed without these changes";
+const REJECT_MIXED: &str = "Make all these changes in this PR";
 // Questions already stored in the database must remain answerable.
 const LEGACY_CHOICES: [(&str, &str); 3] = [
     ("Confirm: the rejections stand", "Overturn: fix the rejected findings"),
@@ -62,6 +64,11 @@ const LEGACY_CHOICES: [(&str, &str); 3] = [
         "Confirm: accept the scope dispositions and rejections",
         "Reject: fix the scoped and rejected findings",
     ),
+];
+const CURRENT_CHOICES: [(&str, &str); 3] = [
+    (CONFIRM_REJECTIONS, OVERTURN_REJECTIONS),
+    (CONFIRM_SCOPE, REJECT_SCOPE),
+    (CONFIRM_MIXED, REJECT_MIXED),
 ];
 pub(crate) const RECOVERED_REVIEW_PROPOSAL: &str = "engine:finding_confirmation:in_review";
 
@@ -229,6 +236,7 @@ pub(crate) fn is_confirmation_decision(question: &OperatorQuestion) -> bool {
         || [
             (CONFIRM_REJECTIONS, OVERTURN_REJECTIONS),
             (SCOPE_ACCEPT, SCOPE_FIX),
+            (CONFIRM_SCOPE, REJECT_SCOPE),
             (MIXED_ACCEPT, SCOPE_FIX),
             (LEGACY_CONFIRM_SCOPE, LEGACY_REJECT_SCOPE),
             (CONFIRM_MIXED, REJECT_MIXED),
@@ -243,6 +251,107 @@ fn matches_choices(question: &OperatorQuestion, pair: (&str, &str)) -> bool {
         return false;
     };
     choices.len() == 2 && choices.iter().any(|c| c == pair.0) && choices.iter().any(|c| c == pair.1)
+}
+
+/// Owner-facing label for a stored confirmation choice. Legacy rows keep their
+/// original strings; the board and Navigator show the current action phrases.
+pub(crate) fn present_choice_label(label: &str) -> &str {
+    for i in 0..LEGACY_CHOICES.len() {
+        if label == LEGACY_CHOICES[i].0 {
+            return CURRENT_CHOICES[i].0;
+        }
+        if label == LEGACY_CHOICES[i].1 {
+            return CURRENT_CHOICES[i].1;
+        }
+    }
+    label
+}
+
+fn present_choice_labels(answer_type: &mut OperatorAnswerType, text: &mut String, explanation: &mut String) {
+    let OperatorAnswerType::MultipleChoice { choices, options } = answer_type else {
+        return;
+    };
+    // Mixed labels are prefixes of the shorter scope labels. Replace the
+    // longest stored phrase first so "scope dispositions and rejections"
+    // maps as a whole instead of becoming "Leave it out of this PRs and
+    // rejections".
+    let mut replacements: Vec<(&str, &str)> = LEGACY_CHOICES
+        .iter()
+        .enumerate()
+        .flat_map(|(i, (legacy_confirm, legacy_reject))| {
+            [
+                (*legacy_confirm, CURRENT_CHOICES[i].0),
+                (*legacy_reject, CURRENT_CHOICES[i].1),
+            ]
+        })
+        .collect();
+    replacements.sort_by_key(|(legacy, _)| std::cmp::Reverse(legacy.len()));
+    for (legacy, current) in replacements {
+        *text = text.replace(legacy, current);
+        *explanation = explanation.replace(legacy, current);
+    }
+    for choice in choices.iter_mut() {
+        *choice = present_choice_label(choice).to_owned();
+    }
+    for option in options.iter_mut() {
+        option.label = present_choice_label(&option.label).to_owned();
+    }
+}
+
+/// Map a stored confirmation onto the current button labels and recommendation
+/// wording without rewriting the durable row.
+pub(crate) fn present_operator_question(question: &mut OperatorQuestion) {
+    if !is_confirmation_decision(question) {
+        return;
+    }
+    present_choice_labels(&mut question.answer_type, &mut question.text, &mut question.explanation);
+}
+
+/// Same mapping for the board/Navigator projection.
+pub(crate) fn present_operator_question_view(view: &mut OperatorQuestionView) {
+    let probe = OperatorQuestion {
+        text: view.text.clone(),
+        answer_type: view.answer_type.clone(),
+        explanation: view.explanation.clone(),
+    };
+    if !is_confirmation_decision(&probe) {
+        return;
+    }
+    present_choice_labels(&mut view.answer_type, &mut view.text, &mut view.explanation);
+}
+
+/// Accept either a stored legacy label or the current presented label as the
+/// same confirmation answer.
+pub(crate) fn canonicalize_confirmation_answer(view: &OperatorQuestionView, answer: OperatorAnswer) -> OperatorAnswer {
+    let OperatorAnswer::MultipleChoice { value } = &answer else {
+        return answer;
+    };
+    let probe = OperatorQuestion {
+        text: view.text.clone(),
+        answer_type: view.answer_type.clone(),
+        explanation: view.explanation.clone(),
+    };
+    if !is_confirmation_decision(&probe) {
+        return answer;
+    }
+    OperatorAnswer::MultipleChoice {
+        value: present_choice_label(value).to_owned(),
+    }
+}
+
+/// POSIX single-quoting, same algorithm as `boss_shell_quote::shell_quote`.
+fn shell_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for ch in value.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
 }
 
 fn has_scope(owed: &[OwedRejection]) -> bool {
@@ -262,7 +371,8 @@ fn matches_scope_confirmation(question: &OperatorQuestion, owed: &[OwedRejection
     }
     matches_choices(question, (SCOPE_ACCEPT, SCOPE_FIX))
         || matches_choices(question, (MIXED_ACCEPT, SCOPE_FIX))
-        || matches_choices(question, (LEGACY_CONFIRM_SCOPE, LEGACY_REJECT_SCOPE))
+        || matches_choices(question, (CONFIRM_SCOPE, REJECT_SCOPE))
+        || LEGACY_CHOICES.iter().any(|pair| matches_choices(question, *pair))
         || matches_choices(question, (CONFIRM_MIXED, REJECT_MIXED))
 }
 
@@ -770,6 +880,10 @@ fn decision_explanation(owed: &[OwedRejection], titles: &HashMap<String, ParsedR
     )
 }
 
+fn pr_label(pr_number: Option<u64>) -> String {
+    pr_number.map(|n| format!("#{n}")).unwrap_or_else(|| "this PR".into())
+}
+
 /// Build the engine-owned confirm/overturn decision covering `owed`.
 fn build_decision_question(
     owed: &[OwedRejection],
@@ -799,7 +913,8 @@ fn build_decision_question(
     } else {
         work
     };
-    let text = format!("Leave the code as it is instead of making these changes: {work}?");
+    let pr = pr_label(subject.as_ref().and_then(|s| s.pr_number).and_then(|n| n.try_into().ok()));
+    let text = format!("Leave {pr} as it is instead of making these changes: {work}?");
     OperatorQuestion {
         text: "Confirm that these review findings were wrongly raised?".into(),
         answer_type: OperatorAnswerType::multiple_choice(vec![
@@ -898,9 +1013,12 @@ pub(crate) fn refuse_unconfirmed_finish(
         "{lead} — write the explanation to a file first:\n\n\
          {explanation}\n\n\
          \"$BOSS_BIN\" propose done --outcome blocked --summary \"<what you finished>\" \
-         --question \"{question_text}\" \
-         --answer-type multiple-choice --choices \"{confirm}\" \"{reject}\" \
-         --dispositions resume resume --explanation-file <that file>"
+         --question {} \
+         --answer-type multiple-choice --choices {} {} \
+         --dispositions resume resume --explanation-file <that file>",
+        shell_quote(&question_text),
+        shell_quote(confirm),
+        shell_quote(reject)
     )))
 }
 
@@ -1065,7 +1183,7 @@ pub(crate) fn raise_engine_decision_in_tx(
 pub(crate) fn is_confirm_answer(choice: &str) -> bool {
     matches!(
         choice,
-        SCOPE_ACCEPT | MIXED_ACCEPT | LEGACY_CONFIRM_SCOPE | CONFIRM_REJECTIONS | CONFIRM_MIXED
+        SCOPE_ACCEPT | MIXED_ACCEPT | LEGACY_CONFIRM_SCOPE | CONFIRM_SCOPE | CONFIRM_REJECTIONS | CONFIRM_MIXED
     )
         || LEGACY_CHOICES.iter().any(|pair| pair.0 == choice)
 }
@@ -1073,8 +1191,8 @@ pub(crate) fn is_confirm_answer(choice: &str) -> bool {
 /// Store the owner's answer on every disposition the decision covers.
 pub(crate) fn record_answer(tx: &Connection, question_id: &str, choice: &str, now: &str) -> Result<()> {
     let answer = match choice {
-        CONFIRM_REJECTIONS | SCOPE_ACCEPT | MIXED_ACCEPT | LEGACY_CONFIRM_SCOPE | CONFIRM_MIXED => ANSWER_CONFIRMED,
-        OVERTURN_REJECTIONS | SCOPE_FIX | LEGACY_REJECT_SCOPE | REJECT_MIXED => ANSWER_OVERTURNED,
+        CONFIRM_REJECTIONS | SCOPE_ACCEPT | MIXED_ACCEPT | LEGACY_CONFIRM_SCOPE | CONFIRM_SCOPE | CONFIRM_MIXED => ANSWER_CONFIRMED,
+        OVERTURN_REJECTIONS | SCOPE_FIX | LEGACY_REJECT_SCOPE | REJECT_SCOPE | REJECT_MIXED => ANSWER_OVERTURNED,
         _ if LEGACY_CHOICES.iter().any(|pair| pair.0 == choice) => ANSWER_CONFIRMED,
         _ if LEGACY_CHOICES.iter().any(|pair| pair.1 == choice) => ANSWER_OVERTURNED,
         _ => return Ok(()),
@@ -1403,7 +1521,7 @@ mod tests {
 
     /// One high `deferred_scope` finding, `C1`, optionally carrying the
     /// structured request for a recorded scope disposition.
-    fn high_deferred_scope(structured_resolution: bool) -> ReviewResult {
+    pub(super) fn high_deferred_scope(structured_resolution: bool) -> ReviewResult {
         let finding = ReviewFinding::builder()
             .id("C1")
             .sources(vec!["claude_reviewer".into()])
@@ -2371,7 +2489,7 @@ mod tests {
         assert_eq!(task.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
         assert_eq!(
             task.blocked_detail.as_deref(),
-            Some("Leave the code as it is instead of making these changes: Missing null guard?"),
+            Some("Leave #42 as it is instead of making these changes: Missing null guard?"),
             "raising the decision already parks; the worker-failure path must not fold the explanation into blocked_detail"
         );
 

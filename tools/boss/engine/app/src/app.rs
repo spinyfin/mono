@@ -107,8 +107,7 @@ mod engine_meta;
 mod events_accept;
 mod executions;
 mod external_tracker;
-#[cfg(test)]
-use server::finding_decision;
+pub(super) mod finding_decision;
 mod frontend_event_kind;
 pub(crate) mod frontend_metrics;
 mod gatekeeper;

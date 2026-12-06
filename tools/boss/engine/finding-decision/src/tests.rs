@@ -39,7 +39,7 @@ async fn missing_or_empty_parts_retry_before_success() {
     for field in ["asking", "wants", "increase", "drop", "choice", "reason"] {
         for missing in [true, false] {
             let attempts = Cell::new(0);
-            let result = validated(&question(), |feedback| {
+            let result = validated(&question(), &json!({}), |feedback| {
                 let attempt = attempts.get();
                 attempts.set(attempt + 1);
                 let mut value = output();
@@ -82,7 +82,7 @@ async fn missing_or_empty_parts_retry_before_success() {
 async fn invalid_recommendation_exhausts_retries_without_mutating_original() {
     let original = question();
     let attempts = Cell::new(0);
-    let result = validated(&original, |_| {
+    let result = validated(&original, &json!({}), |_| {
         attempts.set(attempts.get() + 1);
         let mut value = output();
         value["decisions"][0]["choice"] = json!("Decide for yourself");
@@ -104,7 +104,7 @@ fn confirmation_preserves_options_and_keeps_evidence_in_details() {
     let mut value = output();
     value["decisions"][0]["id"] = json!("confirmation");
     value["decisions"][0]["choice"] = json!("Make the requested changes in this PR");
-    let result = apply(&original, value).unwrap();
+    let result = apply(&original, value, &json!({})).unwrap();
     assert_eq!(result.answer_type, original.answer_type);
     assert!(result.explanation.ends_with(&original.explanation));
     assert!(result.explanation.contains("What happens if you drop it:"));
@@ -133,12 +133,41 @@ fn internal_review_vocabulary_is_rejected_in_every_prose_field() {
             "finding id",
             "rejected_premise",
             "scope_disposition",
-            "leaf",
-            "C1",
+            "review leaf",
+            "leaf finding",
         ] {
             let mut value = output();
             value["decisions"][0][field] = json!(jargon);
-            assert!(apply(&question(), value).is_err(), "{field}: {jargon}");
+            assert!(apply(&question(), value, &json!({})).is_err(), "{field}: {jargon}");
+        }
+    }
+}
+
+#[test]
+fn supplied_finding_ids_are_rejected_and_unrelated_codes_are_allowed() {
+    let context = json!({"dispositions":[{"finding_id":"F1"}], "findings_and_rationale":"**Finding id:** `C9`"});
+    for field in ["title", "asking"] {
+        for id in ["F1", "C9"] {
+            let mut value = output();
+            value["decisions"][0][field] = json!(format!("Keep {id} out of the prose"));
+            assert!(apply(&question(), value, &context).is_err(), "{field}: {id}");
+        }
+        let mut allowed = output();
+        allowed["decisions"][0][field] = json!("C1 is not one of the supplied findings");
+        assert!(apply(&question(), allowed, &context).is_ok(), "{field}: unrelated C1");
+    }
+}
+
+#[test]
+fn leaf_and_disposition_substrings_in_ordinary_prose_are_allowed() {
+    for field in ["asking", "reason"] {
+        for prose in [
+            "Tree leaf nodes keep their existing order.",
+            "A predisposition toward the smaller change.",
+        ] {
+            let mut value = output();
+            value["decisions"][0][field] = json!(prose);
+            assert!(apply(&question(), value, &json!({})).is_ok(), "{field}: {prose}");
         }
     }
 }

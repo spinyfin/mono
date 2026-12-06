@@ -1,5 +1,5 @@
 //! Plain-language finding decisions. The model can change prose only, never answers.
-use std::{future::Future, time::Duration};
+use std::{collections::HashSet, future::Future, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use boss_claude_client::{CallConfig, RetryPolicy, send_messages_raw};
@@ -45,7 +45,68 @@ impl Explanation {
     }
 }
 
-fn apply(original: &OperatorQuestion, output: Value) -> Result<OperatorQuestion> {
+fn finding_ids(original: &OperatorQuestion, context: &Value) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    if let OperatorAnswerType::PerItemChoice { items, .. } = &original.answer_type {
+        for item in items {
+            if item.id != "confirmation" {
+                ids.insert(item.id.clone());
+            }
+        }
+    }
+    if let Some(rows) = context.get("dispositions").and_then(|value| value.as_array()) {
+        for row in rows {
+            if let Some(id) = row
+                .get("finding_id")
+                .and_then(|value| value.as_str())
+                .filter(|id| !id.is_empty())
+            {
+                ids.insert(id.to_owned());
+            }
+        }
+    }
+    if let Some(text) = context.get("findings_and_rationale").and_then(|value| value.as_str()) {
+        for line in text.lines() {
+            if let Some(rest) = line.trim().strip_prefix("**Finding id:**") {
+                let id = rest.trim().trim_matches('`').trim();
+                if !id.is_empty() {
+                    ids.insert(id.to_owned());
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn has_internal_vocabulary(text: &str, finding_ids: &HashSet<String>) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const PHRASES: &[&str] = &[
+        "finding id",
+        "rejected_premise",
+        "scope_disposition",
+        "scope disposition",
+        "review leaf",
+        "leaf finding",
+    ];
+    if PHRASES.iter().any(|phrase| lower.contains(phrase)) {
+        return true;
+    }
+    if lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| word == "disposition")
+    {
+        return true;
+    }
+    let tokens: Vec<&str> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .collect();
+    finding_ids
+        .iter()
+        .any(|id| tokens.iter().any(|token| token.eq_ignore_ascii_case(id)))
+}
+
+fn apply(original: &OperatorQuestion, output: Value, context: &Value) -> Result<OperatorQuestion> {
     let entries: Vec<Explanation> = serde_json::from_value(output["decisions"].clone())?;
     let (ids, choices) = match &original.answer_type {
         OperatorAnswerType::PerItemChoice { items, choices, .. } => {
@@ -54,6 +115,7 @@ fn apply(original: &OperatorQuestion, output: Value) -> Result<OperatorQuestion>
         OperatorAnswerType::MultipleChoice { choices, .. } => (vec!["confirmation"], choices),
         _ => anyhow::bail!("not a finding decision"),
     };
+    let ids_in_context = finding_ids(original, context);
     ensure!(entries.len() == ids.len(), "return every decision exactly once");
     for (entry, id) in entries.iter().zip(ids) {
         ensure!(entry.id == id, "decision ids or order changed");
@@ -67,17 +129,8 @@ fn apply(original: &OperatorQuestion, output: Value) -> Result<OperatorQuestion>
             ("reason", &entry.reason),
         ] {
             ensure!(!text.trim().is_empty(), "{name} must be non-empty");
-            let lower = text.to_ascii_lowercase();
             ensure!(
-                !["disposition", "finding id", "rejected_premise", "scope_disposition"]
-                    .iter()
-                    .any(|term| lower.contains(term))
-                    && !text.split(|c: char| !c.is_alphanumeric()).any(|word| {
-                        word.eq_ignore_ascii_case("leaf")
-                            || word
-                                .strip_prefix('C')
-                                .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
-                    }),
+                !has_internal_vocabulary(text, &ids_in_context),
                 "internal review vocabulary in {name}"
             );
             ensure!(
@@ -127,14 +180,17 @@ fn schema() -> Value {
     }})
 }
 
-async fn validated<F, Fut>(original: &OperatorQuestion, mut call: F) -> Result<OperatorQuestion>
+async fn validated<F, Fut>(original: &OperatorQuestion, context: &Value, mut call: F) -> Result<OperatorQuestion>
 where
     F: FnMut(String) -> Fut,
     Fut: Future<Output = Result<Value>>,
 {
     let mut feedback = String::new();
     for attempt in 1..=ATTEMPTS {
-        match call(feedback.clone()).await.and_then(|value| apply(original, value)) {
+        match call(feedback.clone())
+            .await
+            .and_then(|value| apply(original, value, context))
+        {
             Ok(question) => return Ok(question),
             Err(err) => {
                 feedback = format!(
@@ -157,7 +213,7 @@ pub async fn explain(
     let config = CallConfig::new(Duration::from_secs(45))
         .with_endpoint(call.endpoint.clone())
         .with_retry(RetryPolicy::new(2, Duration::from_millis(250), Duration::from_secs(1)));
-    validated(original, |feedback| {
+    validated(original, context, |feedback| {
         let body = json!({
             "model":call.model, "max_tokens":8192, "system":PROMPT,
             "messages":[{"role":"user","content":json!({"context":context,"original_question":original,"validation_feedback":feedback}).to_string()}],

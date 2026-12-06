@@ -2806,6 +2806,7 @@ impl WorkDb {
         // An option named by its label ("Bypass limit") is the same answer as
         // the Yes/No it stands for, so a retry under either spelling is idempotent.
         let answer = question.question.answer_type.canonical_answer(answer);
+        let answer = crate::finding_confirmation::canonicalize_confirmation_answer(&question.question, answer);
         let task = query_task(&tx, &question.work_item_id)?
             .filter(|task| task.deleted_at.is_none())
             .ok_or(OperatorQuestionError::NotFound)?;

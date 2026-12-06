@@ -255,6 +255,10 @@ pub(crate) fn map_task(row: &Row<'_>) -> rusqlite::Result<Task> {
                     })
                 })
                 .transpose()?
+                .map(|mut view| {
+                    crate::finding_confirmation::present_operator_question_view(&mut view);
+                    view
+                })
         },
         product_id: row.get(1)?,
         project_id: row.get(2)?,
@@ -1177,8 +1181,9 @@ pub(crate) fn map_automation_run(row: &Row<'_>) -> rusqlite::Result<boss_protoco
 
 pub(super) fn map_question(row: &Row<'_>) -> rusqlite::Result<OperatorQuestionRecord> {
     let json: String = row.get("question_json")?;
-    let question: OperatorQuestion = serde_json::from_str(&json)
+    let mut question: OperatorQuestion = serde_json::from_str(&json)
         .map_err(|err| rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(err)))?;
+    crate::finding_confirmation::present_operator_question(&mut question);
     let answer: Option<String> = row.get("answer_json")?;
     let answer = answer
         .map(|json| serde_json::from_str(&json))
