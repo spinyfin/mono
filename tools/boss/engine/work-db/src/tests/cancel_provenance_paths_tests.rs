@@ -69,8 +69,8 @@ fn cancel_execution_without_provenance_leaves_columns_null() {
     assert_eq!(cancelled.status, ExecutionStatus::Cancelled);
     assert_eq!(
         stored_cancel_columns(&db, &execution.id),
-        (None, None, None),
-        "existing callers must keep writing unattributed rows"
+        (None, None, Some("explicit cancel".to_owned())),
+        "existing callers must keep writing unattributed source/actor while preserving default cancel_reason"
     );
 }
 
@@ -314,6 +314,9 @@ async fn rejected_and_terminal_cancels_leave_provenance_and_sink_untouched() {
         db.get_execution(&execution.id).unwrap().status,
         ExecutionStatus::Cancelled
     );
-    assert_eq!(stored_cancel_columns(&db, &execution.id), (None, None, None));
+    assert_eq!(
+        stored_cancel_columns(&db, &execution.id),
+        (None, None, Some("explicit cancel".to_owned()))
+    );
     assert!(sink.events().await.is_empty());
 }
