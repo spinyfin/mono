@@ -24,7 +24,6 @@ rust_library(
         "src/adapter_shell_helpers.py",
         "src/agy/adapter.py",
         "src/agy/credential_owner.py",
-        "src/agy/credential_owner_tests.py",
         "src/kiro/adapter.py",
         "src/checkleft_push_guard.py",
         "src/ci_watch_guard.py",

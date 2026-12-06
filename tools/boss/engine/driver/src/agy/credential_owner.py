@@ -1,19 +1,38 @@
 """Single keychain writer; secrets never cross this process's stdout/stderr."""
 
 import base64
+import binascii
+import datetime
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 TOKEN = Path(".gemini/antigravity-cli/antigravity-oauth-token")
 KEYCHAIN = Path("Library/Keychains/login.keychain-db")
 FILE_MODE = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
+VENDOR_TIMEOUT_S = 30
+LOCK_WAIT_S = 20
+REFRESH_MARGIN_S = 10 * 60
+# Secret-free stage codes for credentials.rs. Never put exception text on stderr.
+VENDOR = 3
+KEYCHAIN_ITEM = 4
+VALIDATE = 5
+ALIASED = 6
+OWNER_DIR = 7
+LOCK = 8
+
+
+class OwnerError(Exception):
+    def __init__(self, code):
+        self.code = code
 
 
 def private_path(path):
@@ -26,7 +45,7 @@ def private_path(path):
         except FileNotFoundError:
             continue
         if stat.S_ISLNK(info.st_mode) or (stat.S_ISREG(info.st_mode) and info.st_nlink != 1):
-            raise ValueError("aliased credential path")
+            raise OwnerError(ALIASED)
 
 
 def decode_keyring(raw):
@@ -47,6 +66,34 @@ def validate_token(raw):
     return raw
 
 
+def token_payload(raw):
+    stored = json.loads(raw)
+    token = stored.get("Token", stored.get("token", stored))
+    return token if isinstance(token, dict) else {}
+
+
+def needs_refresh(raw):
+    token = token_payload(raw)
+    expiry = token.get("expiry", token.get("Expiry"))
+    if expiry is None:
+        return True
+    if isinstance(expiry, (int, float)):
+        seconds = float(expiry)
+        if seconds > 1e12:
+            seconds /= 1000.0
+        return seconds <= time.time() + REFRESH_MARGIN_S
+    if not isinstance(expiry, str) or not expiry or expiry.startswith("0001-"):
+        return True
+    text = expiry.replace("Z", "+00:00")
+    try:
+        parsed = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return True
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+    return parsed.timestamp() <= time.time() + REFRESH_MARGIN_S
+
+
 def read_keychain(source):
     result = subprocess.run(
         ["/usr/bin/security", "find-generic-password", "-s", "gemini", "-a", "antigravity", "-w", str(source)],
@@ -54,6 +101,14 @@ def read_keychain(source):
         check=True, timeout=10,
     )
     return validate_token(decode_keyring(result.stdout))
+
+
+def try_read_keychain(source):
+    try:
+        return read_keychain(source)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError, json.JSONDecodeError,
+            UnicodeDecodeError, AttributeError, binascii.Error):
+        return None
 
 
 def atomic_seed(destination, raw):
@@ -71,55 +126,154 @@ def atomic_seed(destination, raw):
             os.unlink(staging)
 
 
+def discard_fallback(fallback):
+    private_path(fallback)
+    try:
+        fallback.unlink()
+    except FileNotFoundError:
+        return
+
+
+def lock_exclusive(lock):
+    deadline = time.monotonic() + LOCK_WAIT_S
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise OwnerError(LOCK)
+            time.sleep(0.05)
+
+
+def stop_process_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+
+
+def run_vendor(binary, env, lock_fd):
+    proc = subprocess.Popen(
+        [str(binary), "--log-file", "/dev/null", "models"], env=env,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True, pass_fds=(lock_fd,),
+    )
+    try:
+        try:
+            code = proc.wait(timeout=VENDOR_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            stop_process_group(proc)
+            raise OwnerError(VENDOR)
+        if code != 0:
+            stop_process_group(proc)
+            raise OwnerError(VENDOR)
+    except OwnerError:
+        raise
+    except Exception:
+        stop_process_group(proc)
+        raise
+
+
+def prepare_owner_home(owner, source):
+    try:
+        private_path(owner)
+        owner.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(owner, 0o700)
+    except OwnerError:
+        raise
+    except (PermissionError, OSError):
+        raise OwnerError(OWNER_DIR) from None
+    owner_home = owner / "home"
+    private_path(owner_home)
+    owner_home.mkdir(mode=0o700, exist_ok=True)
+    bridge = owner_home / KEYCHAIN
+    private_path(bridge.parent)
+    bridge.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if bridge.is_symlink():
+        if bridge.readlink() != source:
+            raise OwnerError(ALIASED)
+    elif bridge.exists():
+        raise OwnerError(ALIASED)
+    else:
+        bridge.symlink_to(source)
+    private_path(owner_home / TOKEN)
+    return owner_home
+
+
+def publish(destination, source, fallback):
+    raw = try_read_keychain(source)
+    if raw is not None:
+        if fallback.exists():
+            discard_fallback(fallback)
+        atomic_seed(destination, raw)
+        return
+    if fallback.exists():
+        private_path(fallback)
+        try:
+            raw = validate_token(fallback.read_bytes())
+        except (ValueError, json.JSONDecodeError, UnicodeDecodeError):
+            raise OwnerError(VALIDATE) from None
+        atomic_seed(destination, raw)
+        return
+    raise OwnerError(KEYCHAIN_ITEM)
+
+
 def seed(binary, owner, source, home):
     destination = home / TOKEN
     private_path(destination)
     # A resumed home owns its refreshed copy. Never replace it with an older seed.
     if destination.exists():
-        validate_token(destination.read_bytes())
+        try:
+            validate_token(destination.read_bytes())
+        except (ValueError, json.JSONDecodeError, UnicodeDecodeError):
+            raise OwnerError(VALIDATE) from None
         os.chmod(destination, 0o600)
         return
-    private_path(owner)
-    owner.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(owner, 0o700)
-    lock_path = owner / "refresh.lock"
-    private_path(lock_path)
-    with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "r+") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        private_path(owner)
+        owner.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(owner, 0o700)
+        lock_path = owner / "refresh.lock"
+        private_path(lock_path)
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    except OwnerError:
+        raise
+    except (PermissionError, OSError):
+        raise OwnerError(OWNER_DIR) from None
+    with os.fdopen(lock_fd, "r+") as lock:
+        lock_exclusive(lock)
         private_path(destination)
         if destination.exists():
-            validate_token(destination.read_bytes())
+            try:
+                validate_token(destination.read_bytes())
+            except (ValueError, json.JSONDecodeError, UnicodeDecodeError):
+                raise OwnerError(VALIDATE) from None
             os.chmod(destination, 0o600)
             return
-        owner_home = owner / "home"
-        private_path(owner_home)
-        owner_home.mkdir(mode=0o700, exist_ok=True)
-        bridge = owner_home / KEYCHAIN
-        private_path(bridge.parent)
-        bridge.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if bridge.is_symlink():
-            if bridge.readlink() != source:
-                raise ValueError("wrong owner keychain")
-        elif bridge.exists():
-            raise ValueError("unexpected owner keychain file")
-        else:
-            bridge.symlink_to(source)
-        private_path(owner_home / TOKEN)
+        fallback = owner / "home" / TOKEN
+        stored = try_read_keychain(source)
+        if stored is not None and not needs_refresh(stored):
+            if fallback.exists():
+                discard_fallback(fallback)
+            atomic_seed(destination, stored)
+            return
+        owner_home = prepare_owner_home(owner, source)
         env = dict(os.environ, HOME=str(owner_home), AGY_CLI_DISABLE_AUTO_UPDATE="true", AGY_CLI_HIDE_ACCOUNT_INFO="true")
         env.pop(FILE_MODE, None)
-        # Only this process can invoke a keychain-writing CLI, with the lock held
-        # until it exits and the seed is published. No daemon survives the lock.
-        subprocess.run(
-            [str(binary), "--log-file", "/dev/null", "models"], env=env,
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            check=True, timeout=30, pass_fds=(lock.fileno(),),
-        )
-        # A vendor save failure may leave the owner's private fallback newer
-        # than the keychain. Workers must never share that mutable file either.
-        fallback = owner_home / TOKEN
-        private_path(fallback)
-        raw = validate_token(fallback.read_bytes()) if fallback.exists() else read_keychain(source)
-        atomic_seed(destination, raw)
+        # Vendor runs in its own session so timeout/failure can kill the whole
+        # tree, including a go-keyring /usr/bin/security grandchild, before
+        # this process closes the lock.
+        run_vendor(binary, env, lock.fileno())
+        publish(destination, source, fallback)
 
 
 if __name__ == "__main__":
@@ -132,6 +286,8 @@ if __name__ == "__main__":
         identity = hashlib.sha256(os.fsencode(source)).hexdigest()
         owner = Path("/tmp") / f"boss-agy-credential-owner-{os.getuid()}-{identity}"
         seed(binary, owner, source, home)
+    except OwnerError as error:
+        sys.exit(error.code)
     except Exception:
         # Exceptions from JSON, subprocesses and decoding can contain secrets.
         # Report only the admission failure, never exception text or a traceback.

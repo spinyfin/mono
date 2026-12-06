@@ -16,20 +16,28 @@ The name is independent of run ids, engine instances and homes-root
 overrides, and remains stable when the keychain file is atomically replaced.
 The directory is mode 0700 and is not a worker-retention candidate.
 
-While holding the lock, the owner runs the pinned vendor's `agy models`
-with file-only mode unset and its own private HOME bridged to the host
-keychain. This is the only Boss-managed agy process allowed to refresh and
-save the shared item. After that process exits successfully, the owner
-reads the item with `security find-generic-password` (read only), decodes
-the vendor's go-keyring envelope and atomically publishes a private seed.
-If the vendor saved to its private fallback file, the owner copies that
-instead. An existing run keeps its own refreshed credential on reprovision.
-Worker execution and hourly refreshes do not hold the owner lock.
+While holding the lock, the owner reads the host keychain item first. When
+that item has a valid refresh token whose expiry is more than ten minutes
+away, it publishes the seed and skips the vendor. Otherwise it runs the
+pinned vendor's `agy models` with file-only mode unset and its own private
+HOME bridged to the host keychain. The vendor process is started in its own
+session; timeout or failure kills that process group, including a
+`/usr/bin/security` grandchild, before the lock is released. This is the
+only Boss-managed agy process allowed to refresh and save the shared item.
+After a vendor run exits successfully, the owner reads the item with
+`security find-generic-password` (read only), decodes the vendor's
+go-keyring envelope and atomically publishes a private seed. A leftover
+owner fallback is used only when that keychain read fails, and is removed
+when the keychain item is healthy. An existing run keeps its own refreshed
+credential on reprovision. Worker execution and hourly refreshes do not
+hold the owner lock. Lock wait is bounded separately from the vendor
+timeout.
 
 The engine never receives credential bytes. A Python subprocess holds them
 only while transferring the seed; its stdout and errors never contain
-credentials, and vendor owner output is discarded. The engine receives an
-exit status and checks file metadata. Seed files are mode 0600, temporary
+credentials, and vendor owner output is discarded. The engine invokes the
+helper by path and receives an exit status (a fixed stage code on failure)
+and checks file metadata. Seed files are mode 0600, temporary
 seed files are removed on ordinary failure, and symlinks/shared hard links
 at private credential paths are refused. No keychain ACL or password is
 changed. Unlike the previous filesystem-only bridge, provisioning now

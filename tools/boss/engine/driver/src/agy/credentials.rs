@@ -8,8 +8,8 @@
 //! The short-lived credential_owner.py helper alone reads the secret and writes
 //! a mode-0600 seed. The engine sees only paths and exit status, never token bytes.
 //! The owner keeps its fallback file if the vendor cannot save to the keychain;
-//! no worker shares that file. The ordinary host-tool keychain bridge remains
-//! available for other tools, but is not agy's authentication store anymore.
+//! no worker shares that file. The host-tool keychain bridge stays available for
+//! other tools; agy authenticates only from its private token file.
 //! External interactive agy sessions are outside this ownership protocol.
 
 use std::fs;
@@ -25,7 +25,16 @@ pub(super) const AUTHENTICATED: &str = "ChainedAuth: authenticated via";
 pub(super) const ERROR_PREFIX: &str = "agy credentials missing or invalid in worker home";
 pub(super) const FILE_TOKEN_STORAGE: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
 pub(super) const TOKEN_LEAF: &str = ".gemini/antigravity-cli/antigravity-oauth-token";
+pub(super) const OWNER_HELPER_LEAF: &str = "credential-owner.py";
 pub(super) const OWNER_SCRIPT: &str = include_str!("credential_owner.py");
+
+/// Secret-free owner stages. Values must match credential_owner.py.
+const OWNER_VENDOR: i32 = 3;
+const OWNER_KEYCHAIN_ITEM: i32 = 4;
+const OWNER_VALIDATE: i32 = 5;
+const OWNER_ALIASED: i32 = 6;
+const OWNER_DIR: i32 = 7;
+const OWNER_LOCK: i32 = 8;
 
 pub(super) fn validate_private_token(home: &Path) -> anyhow::Result<()> {
     let path = home.join(TOKEN_LEAF);
@@ -47,21 +56,37 @@ pub(super) fn seed(home: &Path, source: Option<&Path>, binary: &Path) -> anyhow:
     if super::environment::skip_binary_assert() {
         return crate::initial_prompt::write_private(&home.join(TOKEN_LEAF), br#"{"refresh_token":"fixture-only"}"#);
     }
-    let mut command = std::process::Command::new("python3");
-    command
-        .args(["-I", "-c", OWNER_SCRIPT])
-        .arg(binary)
-        .arg(source)
-        .arg(home);
-    // Includes lock waiting as well as the bounded vendor/keychain commands.
+    let mut command = owner_command(home, source, binary)?;
+    // Helper lifetime cap. Lock wait and vendor each have their own shorter
+    // bounds inside the helper; this does not wait on the vendor network for
+    // every admission when the stored token is still far from expiry.
     let output = super::environment::run_agy_bounded(&mut command, std::time::Duration::from_secs(120))?;
     if !output.status.success() {
-        bail!(
-            "{ERROR_PREFIX}: credential owner could not refresh or seed private token ({})",
-            output.status
-        );
+        bail!("{}", owner_failure(output.status));
     }
     validate_private_token(home)
+}
+
+fn owner_command(home: &Path, source: &Path, binary: &Path) -> anyhow::Result<std::process::Command> {
+    let helper = home.join(OWNER_HELPER_LEAF);
+    super::home::check_private_entry(&helper)?;
+    crate::initial_prompt::write_private(&helper, OWNER_SCRIPT.as_bytes())?;
+    let mut command = std::process::Command::new("python3");
+    command.arg("-I").arg(&helper).arg(binary).arg(source).arg(home);
+    Ok(command)
+}
+
+fn owner_failure(status: std::process::ExitStatus) -> String {
+    let detail = match status.code() {
+        Some(OWNER_VENDOR) => "vendor refresh failed or timed out",
+        Some(OWNER_KEYCHAIN_ITEM) => "host keychain item absent or unreadable",
+        Some(OWNER_VALIDATE) => "token decode or validation failed",
+        Some(OWNER_ALIASED) => "aliased credential path refused",
+        Some(OWNER_DIR) => "owner directory is not writable",
+        Some(OWNER_LOCK) => "timed out waiting for the host credential lock",
+        _ => "credential owner could not refresh or seed private token",
+    };
+    format!("{ERROR_PREFIX}: {detail} ({status})")
 }
 
 /// Inspect only the bridge, never the contents or items in the keychain.

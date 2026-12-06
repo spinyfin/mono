@@ -2,17 +2,86 @@ use super::*;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::ExitStatusExt;
 
+fn python3_available() -> bool {
+    std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+const OWNER_PYTHON_CASES: &[&str] = &[
+    "CredentialOwnerTests.test_concurrent_owners_and_worker_refreshes_preserve_shared_item",
+    "CredentialOwnerTests.test_keyring_encodings_and_invalid_tokens",
+    "CredentialOwnerTests.test_refuses_symlinks_and_hardlinks_without_changing_target",
+    "CredentialOwnerTests.test_failed_owner_does_not_publish_a_seed",
+    "CredentialOwnerTests.test_owner_fallback_is_copied_and_never_shared",
+    "CredentialOwnerTests.test_accessor_is_read_only_and_errors_do_not_echo_credentials",
+    "CredentialOwnerTests.test_timeout_kills_keychain_writing_descendant",
+    "CredentialOwnerTests.test_keychain_wins_over_stale_fallback",
+    "CredentialOwnerTests.test_skips_vendor_when_expiry_is_far",
+    "CredentialOwnerTests.test_runs_vendor_when_expiry_is_near",
+    "CredentialOwnerTests.test_exit_codes_name_stages_without_secrets",
+];
+
 #[test]
 fn credential_owner_serializes_host_refresh_and_isolates_concurrent_workers() {
+    if !python3_available() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let helper = tmp.path().join("credential_owner.py");
+    let tests = tmp.path().join("credential_owner_tests.py");
     fs::write(&helper, OWNER_SCRIPT).unwrap();
-    let mut command = std::process::Command::new("python3");
-    command
-        .args(["-c", include_str!("credential_owner_tests.py")])
-        .arg(helper);
-    let output = super::super::environment::run_agy_bounded(&mut command, std::time::Duration::from_secs(60)).unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    fs::write(&tests, include_str!("credential_owner_tests.py")).unwrap();
+    let mut failures = Vec::new();
+    for case in OWNER_PYTHON_CASES {
+        let mut command = std::process::Command::new("python3");
+        command.arg("-I").arg(&tests).arg(&helper).arg(case);
+        let output =
+            super::super::environment::run_agy_bounded(&mut command, std::time::Duration::from_secs(60)).unwrap();
+        if !output.status.success() {
+            failures.push(format!(
+                "{case}: {}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn owner_invocation_is_a_short_path_command() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let command = owner_command(&home, &tmp.path().join("keychain"), &tmp.path().join("agy")).unwrap();
+    let rendered = crate::bounded_command::render_command(&command);
+    assert!(rendered.starts_with("python3 -I "), "{rendered}");
+    assert!(rendered.contains("credential-owner.py"), "{rendered}");
+    assert!(!rendered.contains("def seed"), "{rendered}");
+    assert!(!rendered.contains("KEYCHAIN"), "{rendered}");
+    assert!(!rendered.contains(OWNER_SCRIPT.trim()), "{rendered}");
+}
+
+#[test]
+fn owner_exit_codes_name_the_failure_stage_without_secrets() {
+    for (code, needle) in [
+        (3, "vendor refresh failed or timed out"),
+        (4, "host keychain item absent or unreadable"),
+        (5, "token decode or validation failed"),
+        (6, "aliased credential path refused"),
+        (7, "owner directory is not writable"),
+        (8, "timed out waiting for the host credential lock"),
+        (1, "credential owner could not refresh or seed private token"),
+    ] {
+        let error = owner_failure(std::process::ExitStatus::from_raw(code << 8));
+        assert!(error.starts_with(ERROR_PREFIX), "{error}");
+        assert!(error.contains(needle), "{error}");
+        assert!(!error.contains("secret sentinel"), "{error}");
+        assert!(!error.contains("refresh_token"), "{error}");
+    }
 }
 
 #[test]
