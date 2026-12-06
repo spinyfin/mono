@@ -669,9 +669,9 @@ mod tests {
         );
     }
 
-    /// Crash-before-launch-stamp: a review-pool worker id would live-resolve
-    /// as Claude, but the batch member's requested driver is the recorded
-    /// identity `TailRunTranscript` must keep.
+    /// Crash-before-launch-stamp: a review-batch member's persisted
+    /// `requested_driver` beats the `review-N` pool's Claude default across
+    /// both live resolution and `TailRunTranscript`.
     #[test]
     fn unstamped_review_batch_identity_keeps_the_requested_driver() {
         let (_dir, db) = open_db();
@@ -714,7 +714,7 @@ mod tests {
         assert!(db.launched_driver_slug(&execution.id).unwrap().is_none());
 
         let live = driver_for_execution(&db, &execution.id).expect("live resolution");
-        assert_eq!(live.descriptor().name, "claude");
+        assert_eq!(live.descriptor().name, "codex");
         assert_eq!(
             driver_for_spawned_execution(&db, &execution.id)
                 .expect("unstamped batch identity")
