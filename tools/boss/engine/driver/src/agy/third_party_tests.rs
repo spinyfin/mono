@@ -25,7 +25,7 @@ fn rows(text: &str) -> impl Iterator<Item = Value> + '_ {
 }
 
 #[test]
-fn third_party_descriptor_is_inert_and_shares_the_harness() {
+fn third_party_descriptor_is_registered_at_zero_share_and_shares_the_harness() {
     let driver = driver();
     let descriptor = driver.descriptor();
     assert_eq!(descriptor.name, DRIVER_SLUG_AGY_3P);

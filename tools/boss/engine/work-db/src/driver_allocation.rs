@@ -809,12 +809,10 @@ pub(crate) fn record_execution_driver_decision(
             let now = boss_engine_utils::epoch_time::now_epoch_secs();
             let entries = super::driver_exhaustion::load_exhaustion(conn)?;
             for driver in exhausted_drivers {
-                if let Some(entry) = entries.get(driver)
-                    && entry.until_epoch_s > now
-                {
+                if let Some(until) = super::driver_exhaustion::driver_blocking_until(&entries, driver, None, now) {
                     exclusions.push(format!(
                         "{driver}: quota exhausted until {}",
-                        boss_engine_utils::iso8601::format_epoch_iso8601(entry.until_epoch_s)
+                        boss_engine_utils::iso8601::format_epoch_iso8601(until)
                     ));
                 }
             }

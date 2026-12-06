@@ -1603,14 +1603,14 @@ async fn dispatch(cli: Cli) -> Result<()> {
             traffic_split::run(
                 &cli.socket_path,
                 cli.json,
-                traffic_split::TrafficSplitArgs {
-                    set,
-                    grok,
-                    claude,
-                    codex,
-                    agy,
-                    agy_3p,
-                },
+                traffic_split::TrafficSplitArgs::builder()
+                    .maybe_set(set)
+                    .maybe_grok(grok)
+                    .maybe_claude(claude)
+                    .maybe_codex(codex)
+                    .maybe_agy(agy)
+                    .maybe_agy_3p(agy_3p)
+                    .build(),
             )
             .await
         }

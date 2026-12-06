@@ -309,6 +309,33 @@ pub(crate) struct AvailableDrivers<'a> {
     pub exhausted: Vec<String>,
 }
 
+/// Interim conservative quota gate for `agy-3p`: until quiet-account bracketed
+/// verification rules out auxiliary Gemini consumption (and quota fan-out lands),
+/// an active `agy` exhaustion or probe hold also withholds `agy-3p`.
+pub(crate) fn driver_blocking_until(
+    entries: &BTreeMap<String, DriverExhaustion>,
+    driver: &str,
+    probe: Option<&str>,
+    now: i64,
+) -> Option<i64> {
+    let mut until: Option<i64> = None;
+    let mut check_entry = |entry: &DriverExhaustion| {
+        let allowed_by_probe = probe.is_some_and(|id| entry.probe_execution_id.as_deref() == Some(id));
+        if !allowed_by_probe && entry.until_epoch_s > now {
+            until = Some(until.map_or(entry.until_epoch_s, |prev| prev.max(entry.until_epoch_s)));
+        }
+    };
+    if let Some(entry) = entries.get(driver) {
+        check_entry(entry);
+    }
+    if driver == boss_protocol::DRIVER_SLUG_AGY_3P
+        && let Some(agy_entry) = entries.get(boss_protocol::DRIVER_SLUG_AGY)
+    {
+        check_entry(agy_entry);
+    }
+    until
+}
+
 pub(crate) fn available_drivers<'a>(
     conn: &Connection,
     drivers: &[&'a str],
@@ -316,11 +343,10 @@ pub(crate) fn available_drivers<'a>(
 ) -> Result<AvailableDrivers<'a>> {
     let entries = load_and_reconcile_exhaustion(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    let (available, exhausted): (Vec<_>, Vec<_>) = drivers.iter().copied().partition(|driver| {
-        entries.get(*driver).is_none_or(|entry| {
-            probe.is_some_and(|id| entry.probe_execution_id.as_deref() == Some(id)) || entry.until_epoch_s <= now
-        })
-    });
+    let (available, exhausted): (Vec<_>, Vec<_>) = drivers
+        .iter()
+        .copied()
+        .partition(|driver| driver_blocking_until(&entries, driver, probe, now).is_none());
     let exhausted = exhausted.into_iter().map(str::to_owned).collect();
     if available.is_empty() && !drivers.is_empty() {
         return Err(DriverAllocationWait {
@@ -328,7 +354,7 @@ pub(crate) fn available_drivers<'a>(
             split: None,
             until_epoch_s: drivers
                 .iter()
-                .filter_map(|d| entries.get(*d).map(|e| e.until_epoch_s))
+                .filter_map(|d| driver_blocking_until(&entries, d, probe, now))
                 .min()
                 .unwrap_or(now),
         }
@@ -586,9 +612,35 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
             format!("{driver} excluded: quota exhausted until {until}")
         });
     }
+    if let Some(agy_block) = blocked
+        .iter()
+        .find(|block| block.driver == boss_protocol::DRIVER_SLUG_AGY)
+        && blocked
+            .iter()
+            .all(|block| block.driver != boss_protocol::DRIVER_SLUG_AGY_3P)
+    {
+        let until = boss_engine_utils::iso8601::format_epoch_iso8601(agy_block.until_epoch_s);
+        exclusions.push(if agy_block.probing {
+            format!(
+                "{} excluded: gated by agy quota probe until {until}",
+                boss_protocol::DRIVER_SLUG_AGY_3P
+            )
+        } else {
+            format!(
+                "{} excluded: gated by agy quota hold until {until}",
+                boss_protocol::DRIVER_SLUG_AGY_3P
+            )
+        });
+    }
+    let agy_blocked = blocked
+        .iter()
+        .any(|block| block.driver == boss_protocol::DRIVER_SLUG_AGY);
     let available: Vec<&str> = boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER
         .into_iter()
-        .filter(|driver| blocked.iter().all(|block| block.driver != *driver))
+        .filter(|driver| {
+            blocked.iter().all(|block| block.driver != *driver)
+                && !(*driver == boss_protocol::DRIVER_SLUG_AGY_3P && agy_blocked)
+        })
         .collect();
     let (effective, all_unavailable) = match configured.renormalised_over(&available) {
         Ok(split) => (Some(split), false),
@@ -616,6 +668,71 @@ pub(crate) fn park_allocation(conn: &Connection, id: &str, wait: &DriverAllocati
     )?;
     Ok(())
 }
+fn apply_quota_windows<'a>(
+    entries: &mut BTreeMap<String, DriverExhaustion>,
+    driver: &str,
+    observed_at_epoch_s: i64,
+    now: i64,
+    windows: impl Iterator<Item = &'a boss_protocol::DriverQuotaLimit> + Clone,
+) {
+    let binding = windows
+        .clone()
+        .filter(|w| w.exhausted_at(now))
+        .map(|w| {
+            (
+                w,
+                w.resets_at_epoch_s
+                    .unwrap_or(observed_at_epoch_s.saturating_add(DRIVER_REPROBE_SECS)),
+            )
+        })
+        .filter(|(_, until)| *until > now)
+        .max_by_key(|(_, until)| *until);
+    let old = entries.get(driver);
+    if let Some((window, until)) = binding {
+        let label = window
+            .model_group
+            .as_ref()
+            .map_or_else(|| window.label.clone(), |group| format!("{group}: {}", window.label));
+        let message = format!("{label} quota exhausted ({}% used)", window.used_percent);
+        if let Some(old) = old.filter(|old| {
+            (matches!(old.source, DriverExhaustionSource::FailedRun { .. }) && old.until_epoch_s > now)
+                || old.probe_execution_id.is_some()
+        }) {
+            let mut preserved = old.clone();
+            // A fresh exhausted reading revokes the old reservation.
+            // Its worker must not bypass or clear this new evidence.
+            preserved.probe_execution_id = None;
+            if until > preserved.until_epoch_s {
+                preserved.until_epoch_s = until;
+                preserved.window_label = Some(label.clone());
+                preserved.provider_message = message.clone();
+                preserved.reset_reported = window.resets_at_epoch_s.is_some();
+            }
+            entries.insert(driver.to_owned(), preserved);
+            return;
+        }
+        entries.insert(
+            driver.to_owned(),
+            DriverExhaustion::builder()
+                .provider_message(message)
+                .until_epoch_s(until)
+                .source(DriverExhaustionSource::QuotaRead)
+                .window_label(label)
+                .reset_reported(window.resets_at_epoch_s.is_some())
+                .build(),
+        );
+    } else if windows.clone().next().is_some()
+        && windows
+            .clone()
+            .all(|w| w.used_percent.is_finite() && w.used_percent < 100.0)
+        && old.is_some_and(|old| {
+            matches!(old.source, DriverExhaustionSource::QuotaRead) && old.probe_execution_id.is_none()
+        })
+    {
+        entries.remove(driver);
+    }
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Apply each fresh, completed provider sample once. A cached response is
@@ -654,64 +771,25 @@ impl WorkDb {
             if reading.windows.is_empty() {
                 continue;
             }
-            let binding = reading
-                .windows
-                .iter()
-                .filter(|w| w.applies_to_dispatch && w.exhausted_at(now))
-                .map(|w| {
-                    (
-                        w,
-                        w.resets_at_epoch_s
-                            .unwrap_or(entry.observed_at_epoch_s.saturating_add(DRIVER_REPROBE_SECS)),
-                    )
-                })
-                .filter(|(_, until)| *until > now)
-                .max_by_key(|(_, until)| *until);
-            let old = entries.get(&entry.driver);
-            if let Some((window, until)) = binding {
-                let label = window
-                    .model_group
-                    .as_ref()
-                    .map_or_else(|| window.label.clone(), |group| format!("{group}: {}", window.label));
-                let message = format!("{label} quota exhausted ({}% used)", window.used_percent);
-                if let Some(old) = old.filter(|old| {
-                    (matches!(old.source, DriverExhaustionSource::FailedRun { .. }) && old.until_epoch_s > now)
-                        || old.probe_execution_id.is_some()
-                }) {
-                    let mut preserved = old.clone();
-                    // A fresh exhausted reading revokes the old reservation.
-                    // Its worker must not bypass or clear this new evidence.
-                    preserved.probe_execution_id = None;
-                    if until > preserved.until_epoch_s {
-                        preserved.until_epoch_s = until;
-                        preserved.window_label = Some(label.clone());
-                        preserved.provider_message = message.clone();
-                        preserved.reset_reported = window.resets_at_epoch_s.is_some();
-                    }
-                    entries.insert(entry.driver.clone(), preserved);
-                    continue;
-                }
-                entries.insert(
-                    entry.driver.clone(),
-                    DriverExhaustion::builder()
-                        .provider_message(message)
-                        .until_epoch_s(until)
-                        .source(DriverExhaustionSource::QuotaRead)
-                        .window_label(label)
-                        .reset_reported(window.resets_at_epoch_s.is_some())
-                        .build(),
+            apply_quota_windows(
+                &mut entries,
+                &entry.driver,
+                entry.observed_at_epoch_s,
+                now,
+                reading.windows.iter().filter(|w| w.applies_to_dispatch),
+            );
+            // Interim conservative gate: also mirror `3p-*` windows from the
+            // Antigravity `/usage` reading into an `agy-3p` quota hold so
+            // exhausted third-party windows proactively withhold `agy-3p`
+            // without blocking `agy`.
+            if entry.driver == boss_protocol::DRIVER_SLUG_AGY {
+                apply_quota_windows(
+                    &mut entries,
+                    boss_protocol::DRIVER_SLUG_AGY_3P,
+                    entry.observed_at_epoch_s,
+                    now,
+                    reading.windows.iter().filter(|w| w.id.starts_with("3p-")),
                 );
-            } else if reading.windows.iter().any(|w| w.applies_to_dispatch)
-                && reading
-                    .windows
-                    .iter()
-                    .filter(|w| w.applies_to_dispatch)
-                    .all(|w| w.used_percent.is_finite() && w.used_percent < 100.0)
-                && old.is_some_and(|old| {
-                    matches!(old.source, DriverExhaustionSource::QuotaRead) && old.probe_execution_id.is_none()
-                })
-            {
-                entries.remove(&entry.driver);
             }
         }
         let changed = before != entries;

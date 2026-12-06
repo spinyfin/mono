@@ -307,16 +307,16 @@ mod tests {
             panic!("unexpected command");
         };
         assert_eq!(
-            TrafficSplitArgs {
-                set,
-                grok,
-                claude,
-                codex,
-                agy,
-                agy_3p,
-            }
-            .into_target_split()
-            .unwrap(),
+            TrafficSplitArgs::builder()
+                .maybe_set(set)
+                .maybe_grok(grok)
+                .maybe_claude(claude)
+                .maybe_codex(codex)
+                .maybe_agy(agy)
+                .maybe_agy_3p(agy_3p)
+                .build()
+                .into_target_split()
+                .unwrap(),
             Some(DriverTrafficSplit::new(10, 60, 30, 0))
         );
 
@@ -345,16 +345,16 @@ mod tests {
             panic!("unexpected command");
         };
         assert_eq!(
-            TrafficSplitArgs {
-                set,
-                grok,
-                claude,
-                codex,
-                agy,
-                agy_3p,
-            }
-            .into_target_split()
-            .unwrap(),
+            TrafficSplitArgs::builder()
+                .maybe_set(set)
+                .maybe_grok(grok)
+                .maybe_claude(claude)
+                .maybe_codex(codex)
+                .maybe_agy(agy)
+                .maybe_agy_3p(agy_3p)
+                .build()
+                .into_target_split()
+                .unwrap(),
             Some(DriverTrafficSplit::new(0, 30, 70, 0))
         );
 
@@ -374,25 +374,24 @@ mod tests {
             panic!("unexpected command");
         };
         assert_eq!(
-            TrafficSplitArgs {
-                set,
-                grok,
-                claude,
-                codex,
-                agy,
-                agy_3p,
-            }
-            .into_target_split()
-            .unwrap(),
+            TrafficSplitArgs::builder()
+                .maybe_set(set)
+                .maybe_grok(grok)
+                .maybe_claude(claude)
+                .maybe_codex(codex)
+                .maybe_agy(agy)
+                .maybe_agy_3p(agy_3p)
+                .build()
+                .into_target_split()
+                .unwrap(),
             Some(DriverTrafficSplit::with_agy_3p(0, 0, 0, 0, 100))
         );
         assert_eq!(
-            TrafficSplitArgs {
-                set: Some("grok=10,claude=20,codex=30,agy=35,agy-3p=5".to_owned()),
-                ..Default::default()
-            }
-            .into_target_split()
-            .unwrap(),
+            TrafficSplitArgs::builder()
+                .set("grok=10,claude=20,codex=30,agy=35,agy-3p=5")
+                .build()
+                .into_target_split()
+                .unwrap(),
             Some(DriverTrafficSplit::with_agy_3p(10, 20, 30, 35, 5))
         );
 
@@ -419,24 +418,22 @@ mod tests {
             "claude=abc",
             "grok=50,claude=40",
         ] {
-            let err = TrafficSplitArgs {
-                set: Some(bad.to_owned()),
-                ..Default::default()
-            }
-            .into_target_split()
-            .unwrap_err();
+            let err = TrafficSplitArgs::builder()
+                .set(bad)
+                .build()
+                .into_target_split()
+                .unwrap_err();
             assert!(!err.to_string().is_empty(), "{bad}");
         }
-        let err = TrafficSplitArgs {
-            grok: Some(50),
-            claude: Some(50),
-            codex: Some(50),
-            agy: Some(0),
-            agy_3p: Some(0),
-            set: None,
-        }
-        .into_target_split()
-        .unwrap_err();
+        let err = TrafficSplitArgs::builder()
+            .grok(50)
+            .claude(50)
+            .codex(50)
+            .agy(0)
+            .agy_3p(0)
+            .build()
+            .into_target_split()
+            .unwrap_err();
         assert!(err.to_string().contains("got 150"), "{err}");
     }
 
@@ -470,10 +467,9 @@ mod tests {
         run(
             &sock_str,
             true,
-            TrafficSplitArgs {
-                set: Some("grok=10,claude=60,codex=30,agy=0".to_owned()),
-                ..Default::default()
-            },
+            TrafficSplitArgs::builder()
+                .set("grok=10,claude=60,codex=30,agy=0")
+                .build(),
         )
         .await
         .unwrap();
@@ -484,10 +480,9 @@ mod tests {
         let err = run(
             &missing_socket,
             false,
-            TrafficSplitArgs {
-                set: Some("grok=10,claude=20,codex=30,agy=0".to_owned()),
-                ..Default::default()
-            },
+            TrafficSplitArgs::builder()
+                .set("grok=10,claude=20,codex=30,agy=0")
+                .build(),
         )
         .await
         .unwrap_err();
