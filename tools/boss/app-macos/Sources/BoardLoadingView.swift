@@ -87,6 +87,7 @@ struct BoardRefreshBanner: View {
         }
         .font(.callout)
         .padding(10)
+        .background(.regularMaterial)
         .accessibilityIdentifier("board-refreshing")
     }
 }
@@ -231,5 +232,15 @@ struct DelayedBoardRefreshBanner: View {
             since: since,
             isConnected: isConnected
         )
+    }
+}
+
+/// Refresh status floats above the loaded board without changing its proposal.
+struct BoardRefreshOverlay<Content: View, Banner: View>: View {
+    @ViewBuilder let content: () -> Content
+    @ViewBuilder let banner: () -> Banner
+
+    var body: some View {
+        content().overlay(alignment: .top) { banner() }
     }
 }
