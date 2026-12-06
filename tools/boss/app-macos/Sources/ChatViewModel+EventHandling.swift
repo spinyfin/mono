@@ -71,7 +71,6 @@ extension ChatViewModel {
         case .resyncRequired:
             handleResyncRequired() // socket never went down; see ChatViewModel+ResyncRefetch.swift
         case .appSessionRegistered:
-            commentBridge.handleProposalRevisionInvalidation(itemIDs: itemIDs)
             executionLabelsInvalidatedHandler?()
             isAppSessionRegistered = true
             engine.sendRegisterCapabilities(capabilityIds: CapabilityRegistry.shared.all)
@@ -159,6 +158,7 @@ extension ChatViewModel {
             noteExecutionsDisconnected()
             scheduleConnectionLostBannerCheck()
         case .workInvalidated(let topic, let productId, let itemIDs, let invalidationClass, let reason):
+            commentBridge.handleProposalRevisionInvalidation(itemIDs: itemIDs)
             executionLabelsInvalidatedHandler?()
             if CommentEngineBridge.isCommentTopic(topic) {
                 // A comment row on an open viewer's artifact changed elsewhere;

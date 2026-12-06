@@ -1069,6 +1069,26 @@ final class CommentLayerTests: XCTestCase {
         XCTAssertNil(payloads[1]["instruction"])
     }
 
+    @MainActor
+    func testWorkInvalidationRefreshesOnlyReferencedProposalRevisions() {
+        let model = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        let layer = CommentLayer()
+        let backend = FakeCommentBackend()
+        layer.configure(source: "quote", baseURL: nil,
+                        artifact: .reviewGuide(seriesID: "series", versionID: "version"), backend: backend)
+        model.commentBridge.registerCommentLayer(layer, artifactKind: layer.artifactKind, artifactId: layer.artifactId)
+        var entry = Self.wireThreadEntry(id: "answer", entryKind: "answer")
+        entry.proposedEdit = AnswerProposedEdit(
+            proposal: ProposedEditInput(version: 1, title: "Edit", instruction: "Update the explanation", replacements: []),
+            state: "approved", revisionID: "revision", revisionStatus: "active")
+        layer.applyList([Self.wireComment(id: "question", exact: "quote", body: "Why?", threadEntries: [entry])])
+        let before = backend.listCalls.count
+        model.handle(.workInvalidated(topic: "work.product.product", productId: "product", itemIds: ["unrelated"]))
+        XCTAssertEqual(backend.listCalls.count, before)
+        model.handle(.workInvalidated(topic: "work.product.product", productId: "product", itemIds: ["revision"]))
+        XCTAssertEqual(backend.listCalls.count, before + 1)
+    }
+
     // MARK: - Engine-backed path
 
     func testConfigureRegistersAndListsWhenArtifactPresent() {
