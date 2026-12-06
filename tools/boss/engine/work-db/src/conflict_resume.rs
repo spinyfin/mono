@@ -3,8 +3,7 @@
 
 use boss_protocol::{
     CREATED_VIA_MERGE_CONFLICT_PREFIX, ChoiceDisposition, DispatchAdmissionEntryPoint, ExecutionKind, ExecutionStatus,
-    LAST_STATUS_ACTOR_HUMAN, OperatorAnswerType, OperatorQuestionView, ProgressionQuestionCriterion,
-    RequestExecutionInput, TaskKind, TaskStatus,
+    LAST_STATUS_ACTOR_HUMAN, OperatorQuestionView, RequestExecutionInput, TaskKind, TaskStatus,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -147,79 +146,6 @@ pub(crate) fn record_human_conflict_churn_reset_on(
         "conflict_resume: human resume reset conflict churn guard watermark",
     );
     Ok(Some((root_id, watermark)))
-}
-
-/// Whether `answer_type` is a multiple-choice card with exactly one
-/// `ChoiceDisposition::Resume` option and at least one item-local terminal/park
-/// alternative (`Park` or `Archive`), with no other dispositions.
-///
-/// Multi-`Resume` cards (where two or more options resume the item with
-/// different strategies) stay on the restore-to-progression path instead of
-/// directly starting a worker.
-fn has_single_resume_with_terminal_alternatives(answer_type: &OperatorAnswerType) -> bool {
-    let OperatorAnswerType::MultipleChoice { options, .. } = answer_type else {
-        return false;
-    };
-    let mut resume_count = 0usize;
-    let mut non_resume_count = 0usize;
-    for opt in options {
-        match opt.disposition {
-            ChoiceDisposition::Resume => resume_count += 1,
-            ChoiceDisposition::Archive | ChoiceDisposition::Park => non_resume_count += 1,
-            ChoiceDisposition::ForceMerge | ChoiceDisposition::RewriteOntoBase => return false,
-        }
-    }
-    resume_count == 1 && non_resume_count >= 1
-}
-
-/// Whether choosing a `ChoiceDisposition::Resume` option on `question`
-/// authorizes directly resuming and re-dispatching the item rather than
-/// restoring the pre-question state.
-///
-/// Returns `true` only for Criterion 1 (`HumanOnlyAction`) or Criterion 2
-/// (`VerbsExhausted`) cards with exactly one `Resume` option plus at least one
-/// terminal `Park`/`Archive` alternative and no bound `--on-answer` actions
-/// (multi-`Resume` cards, cards with `--on-answer` actions, and Criterion-3
-/// policy cards stay on the restore-to-progression path).
-fn resume_disposition_starts_item(
-    conn: &Connection,
-    proposal_id: &str,
-    question: &OperatorQuestionView,
-    disposition: Option<ChoiceDisposition>,
-) -> Result<bool> {
-    if disposition != Some(ChoiceDisposition::Resume) {
-        return Ok(false);
-    }
-    if !has_single_resume_with_terminal_alternatives(&question.answer_type) {
-        return Ok(false);
-    }
-    if proposal_id.is_empty() {
-        return Ok(true);
-    }
-    let payload: Option<String> = conn
-        .query_row(
-            "SELECT payload_json FROM worker_proposals WHERE id = ?1 AND kind = 'run_done'",
-            [proposal_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(payload) = payload else {
-        return Ok(true);
-    };
-    let Ok(actions) = boss_protocol::run_done_answer_actions(&payload) else {
-        return Ok(false);
-    };
-    if !actions.is_empty() {
-        // When the question carried `--on-answer` actions, only the choice
-        // bound to an executable action mutates board state (already applied by
-        // `answer_actions`); an unbound alternative (such as "Keep waiting")
-        // carries the decision without forcing a worker start.
-        return Ok(false);
-    }
-    Ok(matches!(
-        boss_protocol::run_done_question_criterion(&payload),
-        Some(ProgressionQuestionCriterion::HumanOnlyAction | ProgressionQuestionCriterion::VerbsExhausted)
-    ))
 }
 
 fn inherit_prior_workspace(
@@ -396,12 +322,18 @@ pub(crate) fn apply_post_answer_resume_in_tx(
     input: PostAnswerResumeInput<'_>,
     effect: &mut crate::question_dedup::ItemAnswerEffect,
 ) -> Result<()> {
+    // Recording an answer without admission must not revive attempts, clear
+    // park attention, or make the revision eligible for reconciliation.
+    if input.suppress_start {
+        return Ok(());
+    }
     let ladder_question = crate::progression_ladder::is_ladder_question(tx, &input.question.id)?;
     let has_mismatch_attempt = crate::conflict_mismatch::attempt_for_question(tx, &input.question.id)?.is_some();
     if ladder_question || has_mismatch_attempt {
         return Ok(());
     }
-    if !resume_disposition_starts_item(tx, input.proposal_id, input.question, input.disposition)? {
+    if !crate::answer_actions::resume_disposition_starts_item(tx, input.proposal_id, input.question, input.disposition)?
+    {
         return Ok(());
     }
 
@@ -423,6 +355,9 @@ pub(crate) fn apply_post_answer_resume_in_tx(
 
         let is_conflict_item = is_conflict_work_item(&task)
             || (task.kind != TaskKind::Revision && has_open_conflict_remediation_stopped_attention(tx, &task.id)?);
+        // Reset here even when a dependency or existing continuation prevents an
+        // explicit start. Dispatch also resets for standalone CLI/board starts;
+        // its idempotent write covers those paths independently of answers.
         if input.actor == LAST_STATUS_ACTOR_HUMAN
             && is_conflict_item
             && let Some((root_id, _)) = record_human_conflict_churn_reset_on(pending, tx, &task.id)?
@@ -734,6 +669,51 @@ mod tests {
     }
 
     #[test]
+    fn no_autostart_answer_preserves_parked_conflict_revision() {
+        let db = WorkDb::open(":memory:".into()).unwrap();
+        let pr_url = "https://github.com/foo/bar/pull/268";
+        let (product_id, root_id, stopped, rev) = seed_churn_stopped_pr(&db, pr_url, 268);
+        fail_revision_worker(&db, &rev.id);
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'blocked', blocked_reason = 'worker_failed', autostart = 0 WHERE id = ?1",
+                [&rev.id],
+            )
+            .unwrap();
+        ask_progression_resume_or_park(&db, &rev.id, "Resume pushing");
+        let outcome = db
+            .answer_operator_question_from(
+                &rev.id,
+                OperatorAnswer::MultipleChoice {
+                    value: "Resume pushing".into(),
+                },
+                &FakePrStateChecker::always(PrOpenState::Open),
+                LAST_STATUS_ACTOR_HUMAN,
+                None,
+                true,
+            )
+            .unwrap();
+        assert!(!outcome.minted_execution);
+        let conn = db.connect().unwrap();
+        let updated = query_task(&conn, &rev.id).unwrap().unwrap();
+        assert_eq!(updated.status, TaskStatus::Blocked);
+        assert_eq!(updated.blocked_reason.as_deref(), Some("worker_failed"));
+        assert!(!updated.autostart);
+        assert!(non_terminal_revision_execution(&conn, &rev.id).unwrap().is_none());
+        drop(conn);
+        assert_churn_stop_intact(
+            &db,
+            &product_id,
+            &root_id,
+            pr_url,
+            268,
+            &stopped.id,
+            "base-after-answer",
+        );
+    }
+
+    #[test]
     fn progression_resume_redispatches_failed_conflict_revision_and_keeps_it_live() {
         let db = WorkDb::open(":memory:".into()).unwrap();
         let pr_url = "https://github.com/foo/bar/pull/255";
@@ -1037,6 +1017,34 @@ mod tests {
             );
         }
 
+        let checker = FakePrStateChecker::always(PrOpenState::Open);
+        let unrelated = db
+            .create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(&chore_id)
+                    .description("Address review findings")
+                    .force_duplicate(true)
+                    .build(),
+                &checker,
+            )
+            .unwrap();
+        let parent = match db.get_work_item(&chore_id).unwrap() {
+            WorkItem::Chore(t) | WorkItem::Task(t) => t,
+            other => panic!("expected chore, got {other:?}"),
+        };
+        assert!(
+            parent
+                .merge_blocking_state
+                .unwrap()
+                .badge_label
+                .contains("needs a human")
+        );
+        db.close_moot_revision_task(
+            &unrelated.id,
+            ArchiveProvenance::new(ARCHIVE_MECHANISM_CONFLICT_WATCH_SUPERSESSION, "superseded"),
+        )
+        .unwrap();
+
         // Filing a manual replacement revision and starting its worker (`status = 'active', autostart = 0`)
         // must flip the card back from "needs a human" to "Resolving conflict" while the worker runs.
         let checker = FakePrStateChecker::always(PrOpenState::Open);
@@ -1045,12 +1053,21 @@ mod tests {
                 CreateRevisionInput::builder()
                     .parent_task_id(&chore_id)
                     .description("Manually resolve conflict")
+                    .created_via(format!("{CREATED_VIA_MERGE_CONFLICT_PREFIX}{}", stopped.id))
                     .force_duplicate(true)
                     .build(),
                 &checker,
             )
             .unwrap();
-        let manual_exec = db.list_executions(Some(&manual_rev.id)).unwrap().pop().unwrap();
+        let manual_exec = db
+            .request_execution(
+                RequestExecutionInput::builder()
+                    .work_item_id(&manual_rev.id)
+                    .explicit_start(true)
+                    .audit_actor(LAST_STATUS_ACTOR_HUMAN)
+                    .build(),
+            )
+            .unwrap();
         db.start_execution_run(
             &manual_exec.id,
             "worker-manual",

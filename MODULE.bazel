@@ -3,12 +3,6 @@ module(
 )
 
 bazel_dep(name = "bazel_skylib", version = "1.9.0")
-
-# Pin bazel_lib in the root graph: `.bazelrc` Clippy flags load
-# `@rules_rust//rust/settings`, which loads `@bazel_lib//:bzl_library.bzl`
-# during main repo mapping. A transitive-only fetch left `@@bazel_lib+`
-# without a root package.
-bazel_dep(name = "bazel_lib", version = "3.2.2")
 bazel_dep(name = "platforms", version = "1.0.0")
 bazel_dep(name = "rules_cc", version = "0.2.17")
 bazel_dep(name = "buildifier_prebuilt", version = "7.3.1")
@@ -41,7 +35,6 @@ rules_rust.patch(
     patches = [
         "//third_party/patches:rules_rs-rules_rust-test-wrapper.patch",
         "//third_party/patches:rules_rs-rules_rust-build-script-host-ar.patch",
-        "//third_party/patches:rules_rs-rules_rust-skylib-bzl-library.patch",
     ],
     strip = 1,
 )
@@ -69,13 +62,6 @@ single_version_override(
     patch_strip = 1,
     patches = ["//third_party/patches:rules_apple-4.5.1-no-test-env-heredoc.patch"],
     version = "4.5.1",
-)
-
-single_version_override(
-    module_name = "bazel_lib",
-    patch_strip = 1,
-    patches = ["//third_party/patches:bazel_lib-3.2.2-root-package.patch"],
-    version = "3.2.2",
 )
 
 test_runtime_repository = use_repo_rule(
