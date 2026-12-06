@@ -467,17 +467,36 @@ final class MergeGateFindingNSTextView: NSTextView {
         return view
     }
 
+    /// Target pasteboard for `copy(_:)`. Overridden in tests with a unique
+    /// pasteboard so unit tests never mutate the user's general clipboard.
+    var copyPasteboard: NSPasteboard = .general
+
     override var writablePasteboardTypes: [NSPasteboard.PasteboardType] {
         [.string]
+    }
+
+    override func copy(_ sender: Any?) {
+        _ = writeSelection(to: copyPasteboard, types: writablePasteboardTypes)
     }
 
     override func writeSelection(
         to pboard: NSPasteboard,
         types: [NSPasteboard.PasteboardType]
     ) -> Bool {
+        guard types.contains(.string) else { return false }
         let cleaned = selectedPlainTextForCopy()
         guard !cleaned.isEmpty else { return false }
         pboard.clearContents()
+        return writeSelection(to: pboard, type: .string)
+    }
+
+    override func writeSelection(
+        to pboard: NSPasteboard,
+        type: NSPasteboard.PasteboardType
+    ) -> Bool {
+        guard type == .string else { return false }
+        let cleaned = selectedPlainTextForCopy()
+        guard !cleaned.isEmpty else { return false }
         return pboard.setString(cleaned, forType: .string)
     }
 

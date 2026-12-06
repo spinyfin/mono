@@ -1566,11 +1566,21 @@ final class WorkCardStatusTests: XCTestCase {
 
         let pasteboard = NSPasteboard.withUniqueName()
         defer { pasteboard.releaseGlobally() }
-        XCTAssertTrue(textView.writeSelection(to: pasteboard, types: [.string]))
+        textView.copyPasteboard = pasteboard
+
+        // Exercise the Cmd-C / context-menu Copy responder action directly.
+        textView.copy(nil)
         XCTAssertEqual(pasteboard.string(forType: .string), identifier)
         XCTAssertFalse(pasteboard.string(forType: .string)?.contains("\u{200B}") == true)
 
-        // Select the entire line and copy.
+        // Exercise the singular writeSelection(to:type:) entry point directly.
+        pasteboard.clearContents()
+        XCTAssertFalse(textView.writeSelection(to: pasteboard, type: .rtf))
+        XCTAssertTrue(textView.writeSelection(to: pasteboard, type: .string))
+        XCTAssertEqual(pasteboard.string(forType: .string), identifier)
+        XCTAssertFalse(pasteboard.string(forType: .string)?.contains("\u{200B}") == true)
+
+        // Select the entire line and exercise writeSelection(to:types:).
         textView.setSelectedRange(NSRange(location: 0, length: (textView.string as NSString).length))
         XCTAssertTrue(textView.writeSelection(to: pasteboard, types: [.string]))
         XCTAssertEqual(pasteboard.string(forType: .string), "Removed tests: \(identifier) in \(path).")
