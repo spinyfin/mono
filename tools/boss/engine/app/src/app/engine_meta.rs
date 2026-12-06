@@ -287,6 +287,7 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
         server_state,
         sink,
         request_id,
+        peer_pid,
         ..
     } = ctx;
     let FrontendRequest::SetFeatureFlag { name, enabled, source } = req else {
@@ -310,10 +311,23 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                      is absent from this build — the flag will have no effect",
                 );
             }
+            let caller_class = server_state.flag_change_caller_class(peer_pid, &source);
+            boss_engine_runtime::audit::record_event(
+                "feature_flag_changed",
+                &serde_json::json!({
+                    "action": "set",
+                    "caller_class": caller_class,
+                    "source": source,
+                    "key": name,
+                    "old_value": before,
+                    "new_value": enabled,
+                }),
+            );
             tracing::info!(
                 flag = %name,
                 enabled,
                 previous = ?before,
+                caller_class,
                 source = %source,
                 "feature-flags: flag set",
             );
@@ -346,6 +360,7 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
         server_state,
         sink,
         request_id,
+        peer_pid,
         ..
     } = ctx;
     let FrontendRequest::UnsetFeatureFlag { name, source } = req else {
@@ -356,11 +371,25 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
     match server_state.feature_flags.unset(&name) {
         Ok(was_overridden) => {
             let enabled = server_state.feature_flags.get(&name).unwrap_or(false);
+            let caller_class = server_state.flag_change_caller_class(peer_pid, &source);
+            boss_engine_runtime::audit::record_event(
+                "feature_flag_changed",
+                &serde_json::json!({
+                    "action": "unset",
+                    "caller_class": caller_class,
+                    "source": source,
+                    "key": name,
+                    "old_value": before,
+                    "new_value": enabled,
+                    "was_overridden": was_overridden,
+                }),
+            );
             tracing::info!(
                 flag = %name,
                 enabled,
                 previous = ?before,
                 was_overridden,
+                caller_class,
                 source = %source,
                 "feature-flags: flag override cleared",
             );

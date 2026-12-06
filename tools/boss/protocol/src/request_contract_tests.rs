@@ -450,3 +450,41 @@ fn execution_launch_prompt_is_a_runtime_only_bulk_read() {
         (WorkerAccess::Runtime, ProgressionAccess::Deny)
     );
 }
+
+#[test]
+fn coordinator_access_classifies_flag_and_allocation_rpcs() {
+    use crate::CoordinatorAccess;
+
+    assert_eq!(
+        request_contract(&FrontendRequest::SetFeatureFlag {
+            name: "delta_rereview".into(),
+            enabled: true,
+            source: None,
+        })
+        .coordinator,
+        CoordinatorAccess::TokenExperimentFlagOnly
+    );
+    assert_eq!(
+        request_contract(&FrontendRequest::UnsetFeatureFlag {
+            name: "delta_rereview".into(),
+            source: None,
+        })
+        .coordinator,
+        CoordinatorAccess::TokenExperimentFlagOnly
+    );
+    assert_eq!(
+        request_contract(&FrontendRequest::SetDriverTrafficSplit {
+            split: crate::DriverTrafficSplit::default(),
+        })
+        .coordinator,
+        CoordinatorAccess::HumanOnly
+    );
+    assert_eq!(
+        request_contract(&FrontendRequest::SetCodexSolPercentage { percentage: 50 }).coordinator,
+        CoordinatorAccess::HumanOnly
+    );
+    assert_eq!(
+        request_contract(&FrontendRequest::ListFeatureFlags).coordinator,
+        CoordinatorAccess::Allow
+    );
+}

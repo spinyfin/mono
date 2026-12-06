@@ -162,3 +162,93 @@ async fn setting_or_unsetting_an_unknown_flag_is_refused_without_changing_anythi
     }
     assert_eq!(list(&state, &sink, "after").await, flags_before);
 }
+
+#[tokio::test]
+async fn flag_changes_record_audit_entries_with_caller_class_key_values_and_time() {
+    let audit_path = boss_engine_runtime::audit::default_audit_log_path().unwrap();
+    let initial_lines = std::fs::read_to_string(&audit_path)
+        .map(|s| s.lines().count())
+        .unwrap_or(0);
+
+    let (state, _dir) = test_server_state();
+    let sink = make_session_sink();
+    let self_pid = std::process::id() as libc::pid_t;
+
+    let dispatch_with_pid = |id: &str| {
+        Dispatch::builder()
+            .server_state(state.clone())
+            .work_db(state.work_db.clone())
+            .sink(sink.clone())
+            .session_id("caller")
+            .request_id(id)
+            .peer_pid(self_pid)
+            .recv_instant(std::time::Instant::now())
+            .decode_ms(0.0)
+            .build()
+    };
+
+    // 1. Human app caller
+    state.set_app_pid(self_pid);
+    crate::app::engine_meta::handle_set_feature_flag(
+        dispatch_with_pid("app-set"),
+        FrontendRequest::SetFeatureFlag {
+            name: "delta_rereview".to_owned(),
+            enabled: true,
+            source: None,
+        },
+    )
+    .await;
+    let _ = next_event(&sink, "app-set").await;
+
+    // 2. Interactive coordinator caller
+    state.set_boss_pid(self_pid);
+    crate::app::engine_meta::handle_set_feature_flag(
+        dispatch_with_pid("coord-set"),
+        FrontendRequest::SetFeatureFlag {
+            name: "delta_rereview_ab_split".to_owned(),
+            enabled: false,
+            source: Some("bossctl".to_owned()),
+        },
+    )
+    .await;
+    let _ = next_event(&sink, "coord-set").await;
+
+    // 3. Terminal caller (not app, not coordinator)
+    state.clear_boss_pid();
+    state.set_app_pid(i32::MAX);
+    crate::app::engine_meta::handle_unset_feature_flag(
+        dispatch_with_pid("term-unset"),
+        FrontendRequest::UnsetFeatureFlag {
+            name: "delta_rereview".to_owned(),
+            source: Some("bossctl".to_owned()),
+        },
+    )
+    .await;
+    let _ = next_event(&sink, "term-unset").await;
+
+    let content = std::fs::read_to_string(&audit_path).unwrap();
+    let records: Vec<serde_json::Value> = content
+        .lines()
+        .skip(initial_lines)
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .filter(|val: &serde_json::Value| val["event"] == "feature_flag_changed")
+        .collect();
+    assert_eq!(records.len(), 3, "{records:?}");
+
+    assert_eq!(records[0]["caller_class"], "human_app");
+    assert_eq!(records[0]["key"], "delta_rereview");
+    assert_eq!(records[0]["old_value"], false);
+    assert_eq!(records[0]["new_value"], true);
+    assert!(records[0]["ts"].is_string() && records[0]["ts_epoch_s"].is_number());
+
+    assert_eq!(records[1]["caller_class"], "coordinator");
+    assert_eq!(records[1]["key"], "delta_rereview_ab_split");
+    assert_eq!(records[1]["old_value"], true);
+    assert_eq!(records[1]["new_value"], false);
+
+    assert_eq!(records[2]["caller_class"], "terminal");
+    assert_eq!(records[2]["action"], "unset");
+    assert_eq!(records[2]["key"], "delta_rereview");
+    assert_eq!(records[2]["old_value"], true);
+    assert_eq!(records[2]["new_value"], false);
+}

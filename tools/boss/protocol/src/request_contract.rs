@@ -182,6 +182,22 @@ pub enum ProgressionAccess {
     Deny,
 }
 
+/// Whether a coordinator-descendant session may execute a request.
+/// Independent of worker/progression access and of background-coordinator
+/// event-mutation confinement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoordinatorAccess {
+    /// Allowed for interactive coordinator callers (background coordinator
+    /// still enforces its own read/event-mutation confinement).
+    Allow,
+    /// Allowed for interactive coordinator callers only when the named feature
+    /// flag is a token-experiment flag and the coordinator permission flag is
+    /// enabled; background coordinator is denied.
+    TokenExperimentFlagOnly,
+    /// Human-only: interactive and background coordinator callers are denied.
+    HumanOnly,
+}
+
 /// Everything the client and the engine need to know about a request before
 /// they handle it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,6 +206,7 @@ pub struct RequestContract {
     pub admission: AdmissionLane,
     pub worker: WorkerAccess,
     pub progression: ProgressionAccess,
+    pub coordinator: CoordinatorAccess,
 }
 
 impl RequestContract {
@@ -204,7 +221,13 @@ impl RequestContract {
             admission,
             worker,
             progression,
+            coordinator: CoordinatorAccess::Allow,
         }
+    }
+
+    const fn with_coordinator(mut self, coordinator: CoordinatorAccess) -> Self {
+        self.coordinator = coordinator;
+        self
     }
 }
 
@@ -548,19 +571,23 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
 
         // Runtime setters control dispatch, panes, hosts and engine config;
         // read access to model rows grants no authority over their execution.
+        R::SetCodexSolPercentage { .. } | R::SetDriverTrafficSplit { .. } => {
+            ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
+                .with_coordinator(CoordinatorAccess::HumanOnly)
+        }
+        R::SetFeatureFlag { .. } | R::UnsetFeatureFlag { .. } => {
+            ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
+                .with_coordinator(CoordinatorAccess::TokenExperimentFlagOnly)
+        }
         R::RetirePane { .. }
         | R::RevealWorkItem { .. }
-        | R::SetCodexSolPercentage { .. }
         | R::SetDispatchConcurrency { .. }
         | R::SetDispatchPaused { .. }
-        | R::SetDriverTrafficSplit { .. }
-        | R::SetFeatureFlag { .. }
         | R::SetHostEnabled { .. }
         | R::SetLiveStatusEnabled { .. }
         | R::SetOffsiteBackup { .. }
         | R::SetSetting { .. }
         | R::StopRun { .. }
-        | R::UnsetFeatureFlag { .. }
         | R::UpdateDispatchFocus { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 
         // Structural taxonomy changes have no direct worker route. This also

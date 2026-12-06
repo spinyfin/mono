@@ -271,3 +271,82 @@ async fn background_claims_do_not_override_worker_or_progression_identity() {
     state.set_bg_coordinator_pid(None);
     assert_eq!(state.classify_peer(Some(pid())), PeerClass::Other);
 }
+
+#[tokio::test]
+async fn interactive_coordinator_may_change_experiment_flags_behind_kill_switch() {
+    let (state, _dir) = test_server_state();
+    state.set_boss_pid(pid());
+
+    // Allowed: experiment key and its `_ab_split` companion (set + unset).
+    let allowed = vec![
+        json!({"type": "set_feature_flag", "name": "delta_rereview", "enabled": true, "source": "bossctl"}),
+        json!({"type": "set_feature_flag", "name": "delta_rereview_ab_split", "enabled": false, "source": "bossctl"}),
+        json!({"type": "unset_feature_flag", "name": "delta_rereview_ab_split", "source": "bossctl"}),
+        json!({"type": "unset_feature_flag", "name": "delta_rereview", "source": "bossctl"}),
+    ];
+    for reply in child_requests(state.clone(), &allowed).await {
+        assert_eq!(reply["payload"]["type"], "feature_flag_set", "{reply}");
+    }
+
+    // Refused: non-experiment flags (including master switch and the kill switch itself),
+    // naming that it is not an experiment flag.
+    for key in [
+        "background_coordinator",
+        "token_experiments",
+        boss_feature_flags::COORDINATOR_EXPERIMENT_FLAGS_FLAG,
+    ] {
+        let reqs = vec![
+            json!({"type": "set_feature_flag", "name": key, "enabled": false, "source": "bossctl"}),
+            json!({"type": "unset_feature_flag", "name": key, "source": "bossctl"}),
+        ];
+        for reply in child_requests(state.clone(), &reqs).await {
+            assert_eq!(reply["payload"]["type"], "worker_tier_denied", "{key}: {reply}");
+            assert_eq!(reply["payload"]["denial"]["reason"], "human_only", "{key}: {reply}");
+            let msg = reply["payload"]["denial"]["message"].as_str().unwrap();
+            assert!(msg.contains("not an experiment flag"), "{key}: {msg}");
+        }
+    }
+
+    // Refused: driver traffic split and Codex Sol percentage remain human-only.
+    let allocation_reqs = vec![
+        json!({"type": "set_driver_traffic_split", "split": {"claude": 0, "codex": 100, "grok": 0, "agy": 0}}),
+        json!({"type": "set_codex_sol_percentage", "percentage": 100}),
+    ];
+    for reply in child_requests(state.clone(), &allocation_reqs).await {
+        assert_eq!(reply["payload"]["denial"]["reason"], "human_only", "{reply}");
+    }
+
+    // Refused when kill switch is off, naming that the permission is switched off.
+    state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_EXPERIMENT_FLAGS_FLAG, false)
+        .unwrap();
+    for reply in child_requests(state.clone(), &allowed).await {
+        assert_eq!(reply["payload"]["type"], "worker_tier_denied", "{reply}");
+        assert_eq!(reply["payload"]["denial"]["reason"], "human_only", "{reply}");
+        let msg = reply["payload"]["denial"]["message"].as_str().unwrap();
+        assert!(msg.contains("switched off"), "{msg}");
+    }
+    state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_EXPERIMENT_FLAGS_FLAG, true)
+        .unwrap();
+
+    // Background coordinator remains denied even on experiment flags.
+    state.set_bg_coordinator_pid(Some(pid()));
+    for reply in child_requests(state.clone(), &allowed).await {
+        assert_eq!(reply["payload"]["type"], "worker_tier_denied", "{reply}");
+        assert_eq!(reply["payload"]["denial"]["reason"], "human_only", "{reply}");
+    }
+    state.set_bg_coordinator_pid(None);
+    state.clear_boss_pid();
+
+    // Workers remain denied even on experiment flags.
+    state.feature_flags.set("worker_rpc_tier", true).unwrap();
+    state.worker_registry.register(pid(), "registered-worker");
+    for reply in child_requests(state.clone(), &allowed).await {
+        assert_eq!(reply["payload"]["type"], "worker_tier_denied", "{reply}");
+        assert_eq!(reply["payload"]["denial"]["reason"], "runtime_isolation", "{reply}");
+    }
+    state.worker_registry.unregister(pid());
+}
