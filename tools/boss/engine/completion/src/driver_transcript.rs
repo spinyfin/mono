@@ -1,4 +1,8 @@
-//! Driver-aware transcript reads.
+//! Driver-aware transcript reads and existing-run driver resolution.
+//!
+//! Resolution includes guard-only drivers for interrupt, pane monitoring,
+//! delivery, teardown and recovery of recorded launches; dispatch still uses
+//! the dispatch-only registry lookup.
 //!
 //! Every post-hoc read of a finished worker's transcript — the Stop-boundary
 //! marker scans (`[blocked]`, `[effort-escalation]`, `[deferred-scope]`),
@@ -101,7 +105,7 @@ pub fn driver_for_execution(work_db: &WorkDb, execution_id: &str) -> Option<Arc<
 /// silently relabel the run as a different driver.
 pub fn driver_for_spawned_execution(work_db: &WorkDb, execution_id: &str) -> Option<Arc<dyn AgentDriver>> {
     match work_db.launched_driver_slug(execution_id) {
-        Ok(Some(slug)) if !slug.trim().is_empty() => match DriverRegistry::shared().require(&slug) {
+        Ok(Some(slug)) if !slug.trim().is_empty() => match DriverRegistry::shared().require_for_transcript(&slug) {
             Ok(driver) => return Some(driver),
             Err(err) => {
                 tracing::warn!(
@@ -140,13 +144,27 @@ pub fn driver_for_spawned_execution(work_db: &WorkDb, execution_id: &str) -> Opt
     }
     driver_for_execution(work_db, execution_id).or_else(|| {
         DriverRegistry::shared()
-            .require(crate::effort::ENGINE_DEFAULT_DRIVER)
+            .require_for_transcript(crate::effort::ENGINE_DEFAULT_DRIVER)
             .ok()
     })
 }
 
+/// Driver slug for `TailRunTranscript`.
+///
+/// `run_id` may be a `run_*` id or an `exec_*` id. Uses
+/// [`driver_for_spawned_execution`] so launch identity, review-batch requested
+/// driver, review-guide attempt, live policy, and the engine default stay in
+/// one place. An unregistered nonblank launch stamp yields `None`.
+pub fn driver_slug_for_transcript_run(work_db: &WorkDb, run_id: &str) -> Option<String> {
+    let execution_id = work_db
+        .get_run(run_id)
+        .map(|run| run.execution_id)
+        .unwrap_or_else(|_| run_id.to_owned());
+    driver_for_spawned_execution(work_db, &execution_id).map(|driver| driver.descriptor().name.to_owned())
+}
+
 fn require_driver_slug(execution_id: &str, slug: &str) -> Option<Arc<dyn AgentDriver>> {
-    match DriverRegistry::shared().require(slug) {
+    match DriverRegistry::shared().require_for_transcript(slug) {
         Ok(driver) => Some(driver),
         Err(err) => {
             tracing::warn!(
@@ -166,7 +184,7 @@ fn require_driver_slug(execution_id: &str, slug: &str) -> Option<Arc<dyn AgentDr
 static CLAUDE_FALLBACK: crate::driver::ClaudeDriver = crate::driver::ClaudeDriver;
 
 /// Defaults an already-resolved `Option<&dyn AgentDriver>` — the shape every
-/// Stop-boundary fallback site holds after calling [`driver_for_execution`] or
+/// Stop-boundary fallback site holds after calling [`driver_for_spawned_execution`] or
 /// the `read_final_triage_message_with_driver` helper those sites share — to
 /// [`crate::driver::ClaudeDriver`]. The single documented home for the
 /// `driver.as_deref().unwrap_or(&ClaudeDriver)` idiom, instead of that idiom
@@ -229,7 +247,7 @@ fn pool_override_driver_slug(work_db: &WorkDb, execution_id: &str) -> Option<Str
 /// entry through that driver first.
 ///
 /// `driver` is `None` only when the run's driver could not be resolved (see
-/// [`driver_for_execution`]); the entries are then parsed as written, which is
+/// [`driver_for_spawned_execution`]); the entries are then parsed as written, which is
 /// what this call site did for every driver before normalization existed here.
 /// For the Claude driver the normalization is the identity, so its events are
 /// byte-for-byte what they always were.
@@ -275,10 +293,10 @@ pub fn normalized_transcript_values<'a>(
     })
 }
 
-/// Resolve `execution_id`'s driver and parse `content` through it — the
+/// Resolve `execution_id`'s recorded launch driver and parse `content` through it — the
 /// one-call form every post-hoc transcript read should use.
 pub fn parse_execution_transcript(work_db: &WorkDb, execution_id: &str, content: &str) -> Vec<TranscriptEvent> {
-    let driver = driver_for_execution(work_db, execution_id);
+    let driver = driver_for_spawned_execution(work_db, execution_id);
     parse_transcript_with_driver(driver.as_deref(), content)
 }
 
@@ -599,6 +617,142 @@ mod tests {
                 .descriptor()
                 .name,
             crate::effort::ENGINE_DEFAULT_DRIVER,
+        );
+    }
+
+    /// Crash-before-launch-stamp: a review-pool worker id would live-resolve
+    /// as Claude, but the batch member's requested driver is the recorded
+    /// identity `TailRunTranscript` must keep.
+    #[test]
+    fn unstamped_review_batch_identity_keeps_the_requested_driver() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let chore = create_test_chore(&db, &product.id, "review chore");
+        let execution = create_ready_chore_execution(&db, &chore.id);
+        let classification = boss_protocol::ReviewClassification::builder()
+            .changed_files(vec!["src/lib.rs".to_owned()])
+            .complexity_flags(vec![])
+            .has_production_code(true)
+            .metadata_missing(vec![])
+            .production_languages(vec![boss_protocol::ReviewLanguageBucket::Rust])
+            .profile(boss_protocol::ReviewProfile::Light)
+            .subsystem_buckets(vec!["src".to_owned()])
+            .build();
+        db.create_review_batch(
+            crate::work::ReviewBatchCreateInput::builder()
+                .cycle_root_id(&chore.id)
+                .base_sha("base")
+                .classification(classification)
+                .phase(boss_protocol::ReviewBatchPhase::PreMerge)
+                .pr_number(42)
+                .pr_url("https://github.com/example/repo/pull/42")
+                .target_sha("head")
+                .build(),
+            &[crate::work::ReviewBatchMemberCreateInput::builder()
+                .attempt(1)
+                .provider_effort("medium")
+                .requested_driver("codex")
+                .resolved_model("gpt-5.5-codex")
+                .role(boss_protocol::ReviewBatchMemberRole::CodexReviewer)
+                .status(boss_protocol::ReviewBatchMemberStatus::Pending)
+                .execution_id(execution.id.clone())
+                .build()],
+        )
+        .unwrap();
+        let (_, run) = db
+            .start_execution_run(&execution.id, "review-1", "mono", "lease-1", "ws-1", "/tmp/ws-1")
+            .unwrap();
+        assert!(db.launched_driver_slug(&execution.id).unwrap().is_none());
+
+        let live = driver_for_execution(&db, &execution.id).expect("live resolution");
+        assert_eq!(live.descriptor().name, "claude");
+        assert_eq!(
+            driver_for_spawned_execution(&db, &execution.id)
+                .expect("unstamped batch identity")
+                .descriptor()
+                .name,
+            "codex",
+        );
+        assert_eq!(
+            driver_slug_for_transcript_run(&db, &execution.id).as_deref(),
+            Some("codex"),
+        );
+        assert_eq!(driver_slug_for_transcript_run(&db, &run.id).as_deref(), Some("codex"));
+    }
+
+    #[test]
+    fn transcript_run_slug_refuses_an_unregistered_launch_stamp() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let chore = create_test_chore(&db, &product.id, "codex chore");
+        let execution = create_ready_chore_execution(&db, &chore.id);
+        let (_, run) = db
+            .start_execution_run(&execution.id, "review-1", "mono", "lease-1", "ws-1", "/tmp/ws-1")
+            .unwrap();
+        db.record_execution_launch_config(&execution.id, "not-a-registered-driver", "gpt-5.5-codex", None)
+            .unwrap();
+
+        assert_eq!(
+            driver_for_execution(&db, &execution.id)
+                .expect("live resolution")
+                .descriptor()
+                .name,
+            "claude",
+        );
+        assert!(driver_for_spawned_execution(&db, &execution.id).is_none());
+        assert_eq!(driver_slug_for_transcript_run(&db, &execution.id), None);
+        assert_eq!(driver_slug_for_transcript_run(&db, &run.id), None);
+    }
+
+    #[test]
+    fn spawned_driver_resolves_a_guard_only_launch_stamp() {
+        assert!(DriverRegistry::shared().require("kiro").is_err());
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let chore = create_test_chore(&db, &product.id, "kiro chore");
+        let execution = create_ready_chore_execution(&db, &chore.id);
+        db.start_execution_run(&execution.id, "worker-1", "mono", "lease-1", "ws-1", "/tmp/ws-1")
+            .unwrap();
+        db.record_execution_launch_config(&execution.id, "kiro", "claude-sonnet-5.5", None)
+            .unwrap();
+
+        let spawned = driver_for_spawned_execution(&db, &execution.id).expect("guard-only launch stamp");
+        assert_eq!(spawned.descriptor().name, "kiro");
+        assert_eq!(
+            driver_slug_for_transcript_run(&db, &execution.id).as_deref(),
+            Some("kiro"),
+        );
+    }
+
+    #[test]
+    fn retained_parse_uses_guard_only_stamp_instead_of_live_codex_policy() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let chore = create_test_chore(&db, &product.id, "retained transcript");
+        db.update_work_item(
+            &chore.id,
+            WorkItemPatch {
+                driver: Some("codex".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let execution = create_ready_chore_execution(&db, &chore.id);
+        db.record_execution_launch_config(&execution.id, "kiro", "claude-sonnet-5.5", None)
+            .unwrap();
+        let live = driver_for_execution(&db, &execution.id).unwrap();
+        assert_eq!(live.descriptor().name, "codex");
+        assert!(DriverRegistry::shared().require("kiro").is_err());
+
+        // Kiro's identity normalizer must leave these Codex records opaque;
+        // parsing with the live driver would incorrectly recover this text.
+        let content = codex_rollout_with("live policy must not normalize this");
+        assert!(!assistant_texts(&parse_transcript_with_driver(Some(live.as_ref()), &content)).is_empty());
+        assert!(assistant_texts(&parse_execution_transcript(&db, &execution.id, &content)).is_empty());
+        let canonical = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"retained text"}]}}"#;
+        assert_eq!(
+            assistant_texts(&parse_execution_transcript(&db, &execution.id, canonical)),
+            vec!["retained text".to_owned()],
         );
     }
 

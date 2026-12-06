@@ -228,6 +228,19 @@ impl DriverRegistry {
             .ok_or_else(|| UnknownDriverSlug(slug.to_owned()))
     }
 
+    /// Resolve a driver for transcript parsing and existing-run pane operations,
+    /// including known-but-undispatchable (guard-only) drivers.
+    ///
+    /// Retained-transcript parsing, `TailRunTranscript`, and existing-run
+    /// interrupt, pane-monitor, delivery, teardown, and recovery use this so a
+    /// recorded launch keeps its driver. [`Self::require`] stays dispatch-only
+    /// so a guard-only slug cannot be spawned.
+    pub fn require_for_transcript(&self, slug: &str) -> Result<Arc<dyn AgentDriver>, UnknownDriverSlug> {
+        self.get_for_guard(slug)
+            .cloned()
+            .ok_or_else(|| UnknownDriverSlug(slug.to_owned()))
+    }
+
     /// Every registered slug, in unspecified order.
     ///
     /// Exists so a behaviour that must hold for *all* drivers can be asserted
@@ -1006,6 +1019,11 @@ mod tests {
             .require_for_guard("kiro")
             .expect("kiro should be resolvable for guard/integrity checks");
         assert_eq!(guard_driver.descriptor().name, "kiro");
+        let transcript_driver = registry
+            .require_for_transcript("kiro")
+            .expect("kiro should be resolvable for read-only transcript parsing");
+        assert_eq!(transcript_driver.descriptor().name, "kiro");
+        assert!(Arc::ptr_eq(&transcript_driver, guard_driver));
         let dispatchable = registry.require_for_guard("claude").unwrap();
         assert!(Arc::ptr_eq(dispatchable, registry.get("claude").unwrap()));
         assert_eq!(

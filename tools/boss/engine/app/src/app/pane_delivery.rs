@@ -798,9 +798,7 @@ impl ServerState {
         // verbatim here. The settle is the driver's own: a composer that
         // reads a Return landing right behind typed text as part of a paste
         // would keep the text and never submit it.
-        let submit_settle = boss_engine_completion::driver_transcript::driver_for_execution(&self.work_db, run_id)
-            .map(|driver| driver.pane_submit_settle())
-            .unwrap_or_default();
+        let submit_settle = driver.pane_submit_settle();
         if let Some(control) = driver.boundary_control(run_id) {
             control.authorize_input(text).map_err(PaneSendFailure::Tmux)?;
         }

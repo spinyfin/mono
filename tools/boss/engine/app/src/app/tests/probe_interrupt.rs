@@ -898,6 +898,29 @@ async fn a_driver_with_no_interrupt_mechanism_is_reported_not_silently_downgrade
     assert!(!runner.wrote_text());
 }
 
+#[test]
+fn interrupt_plan_uses_guard_only_launch_stamp_over_live_policy() {
+    let (state, _dir) = test_server_state();
+    let run = register_working_worker_with_driver(&state, 3, Some("kiro"));
+    let execution = state.work_db.get_execution(&run).unwrap();
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET driver = 'claude' WHERE id = ?1",
+            [&execution.work_item_id],
+        )
+        .unwrap();
+    let live = boss_engine_completion::driver_transcript::driver_for_execution(&state.work_db, &run).unwrap();
+    assert_eq!(live.descriptor().name, "claude");
+    let stamped = boss_engine_driver::DriverRegistry::shared()
+        .require_for_transcript("kiro")
+        .unwrap();
+    assert_ne!(live.interrupt_plan(), stamped.interrupt_plan());
+    assert_eq!(state.interrupt_plan_for_run(&run), stamped.interrupt_plan());
+}
+
 // ── The tty truncation regression ───────────────────────────────────────────
 
 /// Long, multi-line probe text must reach the pane **whole**.
@@ -1346,6 +1369,28 @@ async fn pane_text_does_not_confirm_a_turn_end_on_a_grok_busy_marker() {
     let (server_state, _dir) = test_server_state();
     let run_id = register_working_worker_with_driver(&server_state, 18, Some("grok"));
     pane_showing(&server_state, &run_id, 18, "│ ❯ type your message\n[stop]\n");
+    assert!(!server_state.pane_text_shows_turn_ended(&run_id).await);
+}
+
+#[tokio::test]
+async fn pane_text_uses_recorded_launch_stamp_over_live_policy() {
+    let (server_state, _dir) = test_server_state();
+    let run_id = register_working_worker_with_driver(&server_state, 18, Some("grok"));
+    let execution = server_state.work_db.get_execution(&run_id).unwrap();
+    server_state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET driver = 'claude' WHERE id = ?1",
+            [&execution.work_item_id],
+        )
+        .unwrap();
+    let live = boss_engine_completion::driver_transcript::driver_for_execution(&server_state.work_db, &run_id).unwrap();
+    assert_eq!(live.descriptor().name, "claude");
+    // Under live `claude` policy, `❯ ` with `[stop]` would confirm turn end;
+    // under the recorded `grok` stamp, `[stop]` is a busy marker so it stays false.
+    pane_showing(&server_state, &run_id, 18, "❯ \n[stop]\n");
     assert!(!server_state.pane_text_shows_turn_ended(&run_id).await);
 }
 

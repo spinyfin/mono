@@ -2014,14 +2014,14 @@ impl WorkerCompletionHandler {
     /// text and the driver (the `pr_review` and PR-URL-prose fallbacks, which
     /// both feed the text into that same driver's `structured_output_fallback`)
     /// should call this instead of `read_final_triage_message` followed by a
-    /// second, separate [`crate::driver_transcript::driver_for_execution`] —
+    /// second, separate [`crate::driver_transcript::driver_for_spawned_execution`] —
     /// the driver lookup is a DB round trip, and this function already pays
     /// it once.
     pub(super) async fn read_final_triage_message_with_driver(
         &self,
         execution_id: &str,
     ) -> (Option<std::sync::Arc<dyn crate::driver::AgentDriver>>, TriageTranscript) {
-        let driver = crate::driver_transcript::driver_for_execution(&self.work_db, execution_id);
+        let driver = crate::driver_transcript::driver_for_spawned_execution(&self.work_db, execution_id);
         let transcript = self
             .read_final_triage_message_inner(execution_id, driver.as_deref())
             .await;
@@ -2152,13 +2152,13 @@ impl WorkerCompletionHandler {
         )
     }
 
-    /// Transcript view for fatal-boundary recovery: the run's driver (the
-    /// spawn-time driver when recorded, else the execution's), the normalised
-    /// transcript rows, and the assistant prose turns, from one pass of the
-    /// flush-race retry loop shared with the triage reader.
+    /// Transcript view for fatal-boundary recovery: the run's recorded launch
+    /// driver (via [`crate::driver_transcript::driver_for_spawned_execution`],
+    /// preserving unregistered-stamp refusal), the normalised transcript rows,
+    /// and the assistant prose turns, from one pass of the flush-race retry
+    /// loop shared with the triage reader.
     pub(super) async fn read_transcript_for_fatal_recovery(&self, execution_id: &str) -> FatalTranscriptView {
-        let driver = crate::driver_transcript::driver_for_spawned_execution(&self.work_db, execution_id)
-            .or_else(|| crate::driver_transcript::driver_for_execution(&self.work_db, execution_id));
+        let driver = crate::driver_transcript::driver_for_spawned_execution(&self.work_db, execution_id);
         let (read, content) = self
             .read_assistant_text_turns_inner(execution_id, driver.as_deref())
             .await;
