@@ -57,7 +57,8 @@ use super::*;
 use crate::deferred_scope::{marker_line as deferred_scope_marker_line, record_deferred_scope_in_tx};
 use crate::event_publish::PendingEvents;
 use boss_engine_storage_values::attention_kinds::{
-    RUN_UNDECLARED_ATTENTION_KIND, WORKER_BLOCKED_ATTENTION_KIND, WORKER_ESCALATION_ATTENTION_KIND,
+    EFFORT_ESCALATION_MAX_NOTICE_ATTENTION_KIND, RUN_UNDECLARED_ATTENTION_KIND,
+    WORKER_BLOCKED_ATTENTION_KIND, WORKER_ESCALATION_ATTENTION_KIND,
 };
 use boss_protocol::{
     Attention, AttentionGroup, AttentionProposalPayload, AutomationOutcomeProposalPayload, BlockedProposalPayload,
@@ -132,14 +133,23 @@ pub fn apply_policy(kind: ProposalKind) -> ProposalApplyPolicy {
     }
 }
 
+/// `effort_matched_rule` value stamped when the engine auto-applies a
+/// worker's `effort_escalation` proposal.
+pub const WORKER_ESCALATION_MATCHED_RULE: &str = "worker escalation";
+
 /// What a successful (accepted) [`apply_in_transaction`] call produced.
-#[derive(Debug)]
+#[derive(Debug, Default, bon::Builder)]
+#[builder(on(String, into))]
 pub struct ApplyOutcome {
     /// Id of the row the apply produced — stamped onto the proposal's
     /// `applied_ref` column in the same transaction. `None` for an outcome
     /// that legitimately produces no row (`automation_outcome`'s `skip`
     /// arm: there is nothing to point `applied_ref` at).
     pub applied_ref: Option<String>,
+    /// Optional human-readable message stamped onto `worker_proposals.decision_reason`
+    /// for an `applied` proposal (e.g. telling the worker that an escalated
+    /// effort level applies on next dispatch).
+    pub decision_reason: Option<String>,
     /// `deferred_scope` only: the durable audit line to append to the work
     /// item's description once the transaction has committed (see the
     /// module doc for why this can't happen inside the transaction itself).
@@ -156,7 +166,11 @@ pub struct ApplyOutcome {
     pub review_batch_quorum_outcome: Option<super::ReviewBatchQuorumOutcome>,
     /// Board events staged while applying, typically a quorum-failure
     /// cascade. The submission transaction publishes them with its commit.
+    #[builder(default)]
     pub pending_events: PendingEvents,
+    /// Present only when `effort_escalation` auto-applied synchronously
+    /// (`auto_apply_effort_escalation` enabled).
+    pub effort_escalation_applied: Option<super::proposals::AppliedEffortEscalation>,
 }
 
 /// What [`apply_in_transaction`] decided for an `AutoApply` kind: either it
@@ -178,19 +192,16 @@ pub enum ApplyDecision {
 }
 
 /// Call-site extras for [`apply_in_transaction`] that would otherwise
-/// overflow clippy's argument cap. `pr_created_proposals_seam_enabled` is
-/// read only by [`apply_pr_created`] — every other kind ignores it. It is
-/// the caller's composed `worker_proposals && pr_created_proposals_seam`
-/// value, not a raw flag lookup: [`apply_in_transaction`] has no
-/// `FeatureFlagsStore` of its own to query.
+/// overflow clippy's argument cap. `flags` carries the caller's composed
+/// feature flags because [`apply_in_transaction`] has no `FeatureFlagsStore`
+/// of its own to query.
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
 pub(crate) struct ApplyTransactionContext<'a> {
     pub verified_ci: Option<&'a super::queue_ci_success::VerifiedQueueCi>,
     pub prepared_guide: Option<&'a Result<super::review_guide_submission::PreparedGuide>>,
     pub question_worker: Option<&'a super::stuck_report::QuestionWorkerObservation>,
-    pub pr_created_proposals_seam_enabled: bool,
-    pub background_coordinator_enabled: bool,
+    pub flags: super::proposals::ProposalApplyFlags,
     pub preserved_attentions: &'a mut Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>,
 }
 
@@ -220,21 +231,21 @@ pub(super) fn apply_in_transaction(
             execution_id,
             payload_json,
             proposal_id,
-            ctx.background_coordinator_enabled,
-        )
-        .map(ApplyDecision::Applied),
+            ctx.flags.background_coordinator,
+            ctx.flags.auto_apply_effort_escalation,
+        ),
         ProposalKind::Blocked => apply_blocked(
             tx,
             execution_id,
             payload_json,
             proposal_id,
-            ctx.background_coordinator_enabled,
+            ctx.flags.background_coordinator,
         )
         .map(ApplyDecision::Applied),
         ProposalKind::DeferredScope => apply_deferred_scope(tx, execution_id, payload_json).map(ApplyDecision::Applied),
         ProposalKind::AutomationOutcome => apply_automation_outcome(tx, execution_id, payload_json, proposal_id),
         ProposalKind::PrCreated => {
-            apply_pr_created(tx, execution_id, payload_json, ctx.pr_created_proposals_seam_enabled)
+            apply_pr_created(tx, execution_id, payload_json, ctx.flags.pr_created_proposals_seam)
         }
         ProposalKind::ReviewGuide => super::review_guide_submission::accept(
             tx,
@@ -367,9 +378,9 @@ fn apply_review_report(
     let quorum_outcome = advance_review_batch_quorum_best_effort(tx, &mut pending, execution_id, &payload.batch_id);
     Ok(ApplyDecision::Applied(ApplyOutcome {
         applied_ref: Some(member_id),
-        post_commit_audit_line: None,
         review_batch_quorum_outcome: quorum_outcome,
         pending_events: pending,
+        ..ApplyOutcome::default()
     }))
 }
 
@@ -530,10 +541,9 @@ fn apply_review_verdict(
     let quorum_outcome = advance_review_batch_quorum_best_effort(tx, &mut pending, execution_id, &payload.batch_id);
     supersede_other_undecided_review_verdicts(tx, &payload.batch_id, proposal_id, &now)?;
     Ok(ApplyDecision::Staged(ApplyOutcome {
-        applied_ref: None,
-        post_commit_audit_line: None,
         review_batch_quorum_outcome: quorum_outcome,
         pending_events: pending,
+        ..ApplyOutcome::default()
     }))
 }
 
@@ -693,9 +703,7 @@ fn create_attention_item_row(
     let item = crate::workitems::insert_attention_item_row(tx, &input)?;
     Ok(ApplyOutcome {
         applied_ref: Some(item.id),
-        post_commit_audit_line: None,
-        review_batch_quorum_outcome: None,
-        pending_events: PendingEvents::new(),
+        ..ApplyOutcome::default()
     })
 }
 
@@ -710,49 +718,192 @@ fn apply_attention(tx: &Transaction<'_>, execution_id: &str, payload_json: &str)
     create_attention_item_row(tx, execution_id, &kind, &payload.title, payload.body_markdown)
 }
 
-/// `effort_escalation` proposals auto-apply by filing a
-/// `worker_escalation`-kind attention item. Filing that (unresolved) row
-/// is the entire "auto-nudge pause" mechanism —
-/// `boss_engine::completion::WorkerCompletionHandler::unresolved_worker_signal_reason`
-/// re-derives the pause reactively from `work_attention_items`, so there is
-/// no separate pause flag to set here.
+/// `effort_escalation` proposal applier.
+///
+/// When `auto_apply_effort_escalation_enabled` is `true` (default ON), the
+/// engine applies the escalation synchronously in this transaction:
+/// 1. Updates the work item's `effort_level` with provenance
+///    (`effort_matched_rule = "worker escalation"`, `effort_reasons` set to
+///    the worker's reason verbatim).
+/// 2. Appends an `effort_escalations` audit row (recording original level,
+///    new level, matched heuristic markers, and prior matched rule) and
+///    stages an `effort_escalation_applied` engine-audit record.
+/// 3. For `requested_level == max` (human-reserved for planning), honours the
+///    escalation and files a prominent `effort_escalation_max_notice`
+///    attention item (distinct from `worker_escalation`, so it surfaces
+///    prominently without pausing auto-nudge or holding a worker slot).
+/// 4. Populates `decision_reason` telling the worker that the new effort
+///    level applies on next dispatch and that this run is being released.
+///
+/// When `auto_apply_effort_escalation_enabled` is `false` (runtime kill
+/// switch), preserves the prior behaviour: files an open `worker_escalation`
+/// attention item that pauses the auto-nudge loop until acknowledged.
 fn apply_effort_escalation(
     tx: &Transaction<'_>,
     execution_id: &str,
     payload_json: &str,
     proposal_id: &str,
     background_coordinator_enabled: bool,
-) -> Result<ApplyOutcome> {
+    auto_apply_effort_escalation_enabled: bool,
+) -> Result<ApplyDecision> {
     let payload: EffortEscalationProposalPayload =
         serde_json::from_str(payload_json).context("effort_escalation proposal payload_json did not deserialize")?;
-    let body = format!(
-        "Worker proposed an effort escalation to `{level}`.\n\n\
-         - execution: `{execution_id}`\n\n\
-         Reason:\n\n{reason}\n\n\
-         The auto-nudge \"produce a PR\" loop is paused for this execution while this item is \
-         unresolved. Acking the worker (e.g. `bossctl probe`) resolves it and resumes normal \
-         nudging.",
-        level = payload.requested_level,
-        reason = payload.reason,
-    );
-    let outcome = create_attention_item_row(
-        tx,
-        execution_id,
-        WORKER_ESCALATION_ATTENTION_KIND,
-        "Worker requested an effort escalation",
-        body,
-    )?;
-    if background_coordinator_enabled {
-        let ingress = crate::gatekeeper::ingress_live_signal_in_tx(
+    if !auto_apply_effort_escalation_enabled {
+        let body = format!(
+            "Worker proposed an effort escalation to `{level}`.\n\n\
+             - execution: `{execution_id}`\n\n\
+             Reason:\n\n{reason}\n\n\
+             The auto-nudge \"produce a PR\" loop is paused for this execution while this item is \
+             unresolved. Acking the worker (e.g. `bossctl probe`) resolves it and resumes normal \
+             nudging.",
+            level = payload.requested_level,
+            reason = payload.reason,
+        );
+        let outcome = create_attention_item_row(
             tx,
             execution_id,
-            Some(proposal_id),
-            boss_protocol::GatekeeperTriggerKind::EffortEscalation,
-            payload_json,
+            WORKER_ESCALATION_ATTENTION_KIND,
+            "Worker requested an effort escalation",
+            body,
         )?;
-        tracing::debug!(?ingress, execution_id, "gatekeeper ingress decision");
+        if background_coordinator_enabled {
+            let ingress = crate::gatekeeper::ingress_live_signal_in_tx(
+                tx,
+                execution_id,
+                Some(proposal_id),
+                boss_protocol::GatekeeperTriggerKind::EffortEscalation,
+                payload_json,
+            )?;
+            tracing::debug!(?ingress, execution_id, "gatekeeper ingress decision");
+        }
+        return Ok(ApplyDecision::Applied(outcome));
     }
-    Ok(outcome)
+
+    let execution = query_execution(tx, execution_id).require("execution", execution_id)?;
+    let Some(task) = query_task(tx, &execution.work_item_id)? else {
+        return Ok(ApplyDecision::Rejected(format!(
+            "effort escalation applies only to task/chore work items; `{}` is not a task row",
+            execution.work_item_id
+        )));
+    };
+    if task.deleted_at.is_some() {
+        return Ok(ApplyDecision::Rejected(format!(
+            "cannot escalate effort on deleted work item `{}`",
+            task.id
+        )));
+    }
+
+    let original_level = task.effort_level.unwrap_or(boss_protocol::EffortLevel::Small);
+    let original_rule = task.effort_matched_rule.clone();
+    let new_level = payload.requested_level;
+    let now = now_string();
+
+    tx.execute(
+        "UPDATE tasks
+         SET effort_level = ?2,
+             effort_matched_rule = ?3,
+             effort_reasons = ?4,
+             updated_at = ?5
+         WHERE id = ?1",
+        params![
+            task.id,
+            new_level.as_str(),
+            WORKER_ESCALATION_MATCHED_RULE,
+            payload.reason,
+            now,
+        ],
+    )?;
+
+    let haystack = format!("{} {}", task.name, task.description);
+    let markers: Vec<String> = boss_engine_effort::all_markers()
+        .filter(|marker| boss_engine_effort::marker_matches_text(marker, &haystack))
+        .map(str::to_owned)
+        .collect();
+    let markers_json = serde_json::to_string(&markers).context("serialise effort escalation markers")?;
+    let escalation_id = next_id("esc");
+    tx.execute(
+        "INSERT INTO effort_escalations
+             (id, product_id, work_item_id, original_level, new_level, markers, rule_id, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            escalation_id,
+            task.product_id,
+            task.id,
+            original_level.as_str(),
+            new_level.as_str(),
+            markers_json,
+            original_rule.as_deref(),
+            now,
+        ],
+    )?;
+
+    let max_notice = if new_level == boss_protocol::EffortLevel::Max {
+        let label = boss_protocol::short_id_label(task.short_id).unwrap_or_else(|| task.id.clone());
+        let body = format!(
+            "Worker escalated `{label}` ({name}) from `{original_level}` to `max`.\n\n\
+             - work item: `{work_item_id}`\n\
+             - execution: `{execution_id}`\n\
+             - escalation audit id: `{escalation_id}`\n\n\
+             Reason (verbatim):\n\n{reason}\n\n\
+             `max` is normally human-reserved for planning. The escalation was honoured and \
+             applied synchronously so the next dispatch runs at `max`; this notice is surfaced \
+             prominently for coordinator and human visibility.",
+            name = task.name,
+            work_item_id = task.id,
+            reason = payload.reason,
+        );
+        let input = CreateAttentionItemInput::builder()
+            .execution_id(execution_id.to_owned())
+            .kind(EFFORT_ESCALATION_MAX_NOTICE_ATTENTION_KIND.to_owned())
+            .title(format!("Worker escalated {label} to max (human-reserved for planning)"))
+            .body_markdown(body)
+            .build();
+        Some(crate::workitems::insert_attention_item_row(tx, &input)?)
+    } else {
+        None
+    };
+
+    let mut decision_reason = format!(
+        "Effort level updated to `{new_level}` (was `{original_level}`). The new level applies on \
+         next dispatch; this run is being released so the work item can re-dispatch at `{new_level}`."
+    );
+    if new_level == boss_protocol::EffortLevel::Max {
+        decision_reason
+            .push_str(" Escalation to `max` was honoured and surfaced prominently for coordinator/human visibility.");
+    }
+
+    let mut pending_events = PendingEvents::new();
+    pending_events.push_audit(
+        "effort_escalation_applied",
+        serde_json::json!({
+            "escalation_id": escalation_id,
+            "proposal_id": proposal_id,
+            "execution_id": execution_id,
+            "work_item_id": task.id,
+            "product_id": task.product_id,
+            "original_level": original_level.as_str(),
+            "new_level": new_level.as_str(),
+            "matched_rule": WORKER_ESCALATION_MATCHED_RULE,
+            "reason": payload.reason,
+            "max_notice_id": max_notice.as_ref().map(|item| item.id.as_str()),
+        }),
+    );
+
+    Ok(ApplyDecision::Applied(ApplyOutcome {
+        applied_ref: Some(escalation_id.clone()),
+        decision_reason: Some(decision_reason),
+        pending_events,
+        effort_escalation_applied: Some(super::proposals::AppliedEffortEscalation {
+            escalation_id,
+            product_id: task.product_id,
+            work_item_id: task.id,
+            original_level,
+            new_level,
+            reason: payload.reason,
+            max_notice_id: max_notice.map(|item| item.id),
+        }),
+        ..ApplyOutcome::default()
+    }))
 }
 
 /// `blocked` proposals auto-apply by filing a `worker_blocked`-kind
@@ -813,12 +964,7 @@ fn apply_wait(tx: &Transaction<'_>, execution_id: &str, payload_json: &str, prop
             .granted_secs(payload.duration_secs)
             .build(),
     )?;
-    Ok(ApplyOutcome {
-        applied_ref: None,
-        post_commit_audit_line: None,
-        review_batch_quorum_outcome: None,
-        pending_events: PendingEvents::new(),
-    })
+    Ok(ApplyOutcome::default())
 }
 
 /// `deferred_scope` proposals auto-apply two effects: a `deferred_scope`-kind
@@ -957,12 +1103,7 @@ fn apply_automation_outcome(
         serde_json::from_str(payload_json).context("automation_outcome proposal payload_json did not deserialize")?;
 
     let decision = match payload {
-        AutomationOutcomeProposalPayload::Skip { .. } => ApplyDecision::Applied(ApplyOutcome {
-            applied_ref: None,
-            post_commit_audit_line: None,
-            review_batch_quorum_outcome: None,
-            pending_events: PendingEvents::new(),
-        }),
+        AutomationOutcomeProposalPayload::Skip { .. } => ApplyDecision::Applied(ApplyOutcome::default()),
         AutomationOutcomeProposalPayload::ProducedTask { task_id } => {
             let execution = query_execution(tx, execution_id).require("execution", execution_id)?;
             let automation_id = execution.work_item_id;
@@ -999,9 +1140,7 @@ fn apply_automation_outcome(
             match task_source_automation_id {
                 Some(Some(actual)) if actual == automation_id => ApplyDecision::Applied(ApplyOutcome {
                     applied_ref: Some(resolved_task_id),
-                    post_commit_audit_line: None,
-                    review_batch_quorum_outcome: None,
-                    pending_events: PendingEvents::new(),
+                    ..ApplyOutcome::default()
                 }),
                 Some(_) => ApplyDecision::Rejected(format!(
                     "task {task_id} exists but its source_automation_id does not match automation \
@@ -1200,9 +1339,7 @@ fn apply_pr_created(
 
     Ok(ApplyDecision::Applied(ApplyOutcome {
         applied_ref: Some(task.id),
-        post_commit_audit_line: None,
-        review_batch_quorum_outcome: None,
-        pending_events: PendingEvents::new(),
+        ..ApplyOutcome::default()
     }))
 }
 
@@ -1245,11 +1382,12 @@ fn apply_run_done(
 ) -> Result<ApplyDecision> {
     let ApplyTransactionContext {
         question_worker,
-        background_coordinator_enabled,
+        flags,
         preserved_attentions,
         verified_ci,
         ..
     } = ctx;
+    let background_coordinator_enabled = flags.background_coordinator;
     let payload: RunDoneProposalPayload =
         serde_json::from_str(payload_json).context("run_done proposal payload_json did not deserialize")?;
 
@@ -1470,9 +1608,8 @@ fn apply_run_done(
         // The execution row is what the apply produced, and it is the row
         // the completion gate reads — so it is the honest `applied_ref`.
         applied_ref: Some(execution_id.to_owned()),
-        post_commit_audit_line: None,
-        review_batch_quorum_outcome: None,
         pending_events,
+        ..ApplyOutcome::default()
     }))
 }
 
@@ -2181,8 +2318,7 @@ mod tests {
                 verified_ci: None,
                 prepared_guide: None,
                 question_worker: None,
-                pr_created_proposals_seam_enabled: false,
-                background_coordinator_enabled: false,
+                flags: super::proposals::ProposalApplyFlags::default(),
                 preserved_attentions: &mut preserved_attentions,
             },
         )

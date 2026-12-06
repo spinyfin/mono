@@ -560,6 +560,7 @@ struct AfterAck {
     finalize_guide: bool,
     finalize_reporting_member: bool,
     finalize_run_done_declaration: bool,
+    finalize_effort_escalation: bool,
     apply_proposal_id: Option<String>,
 }
 
@@ -762,6 +763,7 @@ pub(super) async fn submit_for_caller(
     let bg_coordinator_followup_triage_enabled = server_state
         .feature_flags
         .is_enabled(boss_feature_flags::BG_COORDINATOR_FOLLOWUP_TRIAGE_FLAG);
+    let auto_apply_effort_escalation_enabled = server_state.feature_flags.is_enabled("auto_apply_effort_escalation");
     // A progression verb mutates the taxonomy, so it never takes the generic
     // auto-apply route: it is scope-checked and applied in its own transaction,
     // and only a live progression run may submit one (a worker's identical
@@ -776,6 +778,7 @@ pub(super) async fn submit_for_caller(
                 pr_created_proposals_seam: pr_created_proposals_seam_enabled,
                 background_coordinator: background_coordinator_enabled,
                 bg_coordinator_followup_triage: bg_coordinator_followup_triage_enabled,
+                auto_apply_effort_escalation: auto_apply_effort_escalation_enabled,
             },
             verified_ci.as_ref(),
             ci_probe_error.as_deref(),
@@ -790,6 +793,7 @@ pub(super) async fn submit_for_caller(
             review_batch_quorum_outcome,
             signal_retirement,
             preserved_attentions,
+            effort_escalation_applied,
         })) => {
             record_proposal_submitted(&server_state.metrics, kind);
             if kind.is_progression_verb() && !already_submitted {
@@ -1003,11 +1007,61 @@ pub(super) async fn submit_for_caller(
                     }
                 }
             }
+            if !already_submitted && let Some(applied) = effort_escalation_applied {
+                boss_engine_runtime::audit::record_event(
+                    "effort_escalation_applied",
+                    &serde_json::json!({
+                        "escalation_id": applied.escalation_id,
+                        "proposal_id": proposal.id,
+                        "execution_id": caller.execution_id,
+                        "work_item_id": applied.work_item_id,
+                        "product_id": applied.product_id,
+                        "original_level": applied.original_level.as_str(),
+                        "new_level": applied.new_level.as_str(),
+                        "matched_rule": "worker escalation",
+                        "reason": applied.reason,
+                        "max_notice_id": applied.max_notice_id,
+                    }),
+                );
+                if let Some(notice_id) = applied.max_notice_id.as_deref() {
+                    tracing::warn!(
+                        execution_id = %caller.execution_id,
+                        work_item_id = %applied.work_item_id,
+                        escalation_id = %applied.escalation_id,
+                        notice_id,
+                        reason = %applied.reason,
+                        "worker escalated effort to `max` (human-reserved for planning); honoured, applied, and surfaced prominently",
+                    );
+                    match work_db.get_attention_item(notice_id) {
+                        Ok(notice) => {
+                            server_state
+                                .publisher
+                                .publish_frontend_event_on_product(
+                                    &applied.product_id,
+                                    FrontendEvent::AttentionItemCreated { item: notice },
+                                )
+                                .await;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                notice_id,
+                                ?err,
+                                "submit_proposal: failed to read max-escalation notice to publish AttentionItemCreated (non-fatal)",
+                            );
+                        }
+                    }
+                }
+                server_state
+                    .publisher
+                    .publish_work_item_changed(&applied.product_id, &applied.work_item_id, "effort_escalation_applied")
+                    .await;
+            }
             let apply_after_submit = !already_submitted
                 && kind == ProposalKind::ReviewVerdict
                 && proposal.state == boss_protocol::ProposalState::Proposed;
             let apply_proposal_id = apply_after_submit.then(|| proposal.id.clone());
             let finalize_guide = guide_accepted(kind, proposal.state);
+            let finalize_effort_escalation = effort_escalation_auto_applied(server_state, kind, proposal.state);
             Ok(Submission::Accepted(Accepted {
                 proposal,
                 already_submitted,
@@ -1019,6 +1073,7 @@ pub(super) async fn submit_for_caller(
                     .finalize_guide(finalize_guide)
                     .finalize_reporting_member(finalize_reporting_member)
                     .finalize_run_done_declaration(finalize_run_done_declaration)
+                    .finalize_effort_escalation(finalize_effort_escalation)
                     .maybe_apply_proposal_id(apply_proposal_id)
                     .build(),
             }))
@@ -1081,11 +1136,22 @@ fn guide_accepted(kind: ProposalKind, state: boss_protocol::ProposalState) -> bo
     kind == ProposalKind::ReviewGuide && state == boss_protocol::ProposalState::Applied
 }
 
+fn effort_escalation_auto_applied(
+    server_state: &ServerState,
+    kind: ProposalKind,
+    state: boss_protocol::ProposalState,
+) -> bool {
+    kind == ProposalKind::EffortEscalation
+        && state == boss_protocol::ProposalState::Applied
+        && server_state.feature_flags.is_enabled("auto_apply_effort_escalation")
+}
+
 impl Accepted {
     /// Whether finalization waits for the submitter's acknowledgement to be
     /// delivered: a reporting member is torn down only after its ack, and when
     /// the ack is never delivered a sweep raises an attention item instead.
-    /// Guide and run-done finalization are idempotent and run either way.
+    /// Guide, run-done, and effort-escalation finalization are idempotent and
+    /// run either way.
     pub(super) fn needs_delivered_ack(&self) -> bool {
         !self.after.finalize_guide && self.after.finalize_reporting_member
     }
@@ -1102,7 +1168,9 @@ impl Accepted {
         let finalize_guide = guide_accepted(proposal.kind, proposal.state);
         let finalize_reporting_member = reporting_member_accepted(proposal.kind, proposal.state);
         let finalize_run_done_declaration = run_done_declaration_accepted(server_state, proposal.kind, proposal.state);
-        if !(finalize_guide || finalize_reporting_member || finalize_run_done_declaration) {
+        let finalize_effort_escalation = effort_escalation_auto_applied(server_state, proposal.kind, proposal.state);
+        if !(finalize_guide || finalize_reporting_member || finalize_run_done_declaration || finalize_effort_escalation)
+        {
             return None;
         }
         Some(Self {
@@ -1114,6 +1182,7 @@ impl Accepted {
                 .finalize_guide(finalize_guide)
                 .finalize_reporting_member(finalize_reporting_member)
                 .finalize_run_done_declaration(finalize_run_done_declaration)
+                .finalize_effort_escalation(finalize_effort_escalation)
                 .build(),
             already_submitted: true,
             proposal,
@@ -1135,6 +1204,7 @@ impl Accepted {
             finalize_guide,
             finalize_reporting_member,
             finalize_run_done_declaration,
+            finalize_effort_escalation,
             apply_proposal_id,
         } = self.after;
         let canonical_json = canonical_json.as_str();
@@ -1285,6 +1355,35 @@ impl Accepted {
                      at submission",
                 ),
             }
+        } else if finalize_effort_escalation {
+            let delivery_outcome = tokio::time::timeout(std::time::Duration::from_secs(10), response_delivery).await;
+            if !matches!(delivery_outcome, Ok(Ok(true))) {
+                tracing::warn!(
+                    execution_id = %execution_id,
+                    "accepted effort_escalation proposal response was not delivered; releasing run anyway — \
+                     the effort update is already durable and release is idempotent",
+                );
+            }
+            let detail = serde_json::from_str::<boss_protocol::EffortEscalationProposalPayload>(canonical_json)
+                .map(|payload| {
+                    format!(
+                        "Effort escalated to `{}` by worker proposal: {}",
+                        payload.requested_level, payload.reason
+                    )
+                })
+                .unwrap_or_else(|_| "Effort escalated by worker proposal".to_owned());
+            let outcome = Box::pin(
+                server_state
+                    .completion_handler
+                    .finalize_effort_escalation(&execution_id, &detail),
+            )
+            .await;
+            tracing::info!(
+                execution_id = %execution_id,
+                delivered = matches!(delivery_outcome, Ok(Ok(true))),
+                ?outcome,
+                "auto-applied effort_escalation proposal finalized",
+            );
         }
         // Apply after the worker has the `proposed` ack so GitHub probes
         // and remediation creation cannot stall the submission socket.

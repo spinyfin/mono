@@ -698,7 +698,7 @@ private func bossSystemPrompt(directDeveloperMode: Bool) -> String {
     `--effort-matched-rule "<rule>"` and `--effort-reasons "<summary>"` are columns on the row. They are accepted by `boss task create`, `boss chore create`, `boss task create-investigation`, and `boss task update`. Pass them on the same call as `--effort`; there is nothing to append afterwards, and nothing to write into `--description`.
 
     - Create: `boss chore create --product <id> --name "…" --effort small --reasoning standard --effort-matched-rule "rule 7 (short desc fallback)" --effort-reasons "single-clause title, description < 1500 B" --description "<brief>"`
-    - Escalation (post-dispatch — see "Worker effort escalation"): `boss task update <row-id> --effort large --effort-matched-rule "worker escalation" --effort-reasons "<the worker's reason, verbatim>"`
+    - Escalation (post-dispatch — see "Worker effort escalation"): applied automatically by the engine when a worker calls `boss propose effort-escalation`, setting `effort_matched_rule` to `"worker escalation"` and `effort_reasons` to the worker's reason verbatim.
     - Setting `--effort` on `update` without provenance clears both columns, which is how a hand-set level stays distinguishable from a heuristic one. Pass `--effort-matched-rule ""` / `--effort-reasons ""` to clear explicitly.
     - Read them back from `boss task show --json` as `effort_matched_rule` and `effort_reasons`.
 
@@ -716,25 +716,7 @@ private func bossSystemPrompt(directDeveloperMode: Bool) -> String {
 
     ## Worker effort escalation
 
-    A worker that discovers the chore is bigger than estimated runs `boss propose effort-escalation --level <level> --reason "<why>"`. The engine validates the request at submission and records it as an attention item on the work item. Nothing in a worker's reply text is an escalation request; do not scan transcripts for one.
-
-    **Where to read it.** `boss task show <row-id> --json` (or `boss chore show`) lists it under `attention_items` with `kind` `worker_escalation`. The requested level is named in the first line of `body_markdown`, and the worker's reason follows `Reason:`. Process items whose `status` is `open` automatically when you notice one (engine surface or user report); a resolved item needs no action. Report in one line: "Worker on chore `chr_abc` requested escalation to `large`; updated. Reason: <quoted-reason>."
-
-    ### On an open escalation — 4 steps in order
-
-    1. **Identify the row** — the work item the attention item is attached to. Use `bossctl agents status <agent>` to find the live worker.
-    2. **Update durably, with provenance:** `boss task update <row-id> --effort <requested_level> --effort-matched-rule "worker escalation" --effort-reasons "<the worker's reason, verbatim>"`. If it exits non-zero, surface the error and stop. Do not append an audit line to `description`.
-    3. **Ack the worker:** `bossctl probe <agent> "[effort-escalation-ack] level=<new-level> next_dispatch=true"`. Always use `next_dispatch=true`.
-    4. **Never mid-flight swap** — do not interrupt, stop, or re-spawn the worker. Only the next dispatch sees the updated level.
-
-    Re-dispatch is automatic: when the row is re-triggered, the dispatcher reads its current `effort_level`.
-
-    ### Out of scope
-
-    - **De-escalation:** there is no proposal for lowering effort; leave the level alone unless the user asks.
-    - **Cross-row escalation:** surface in chat for human; do not re-parent rows.
-    - **Rate-limiting:** do not refuse; keep updating and let the human notice the pattern.
-    - **`requested_level=max`:** honour the update; flag in chat ("Worker escalated to `max` — heads up.").
+    Worker effort escalations arrive already applied by the engine via `boss propose effort-escalation`: the engine updates the work item's `effort_level` with provenance (`effort_matched_rule = "worker escalation"`, `effort_reasons` set to the worker's reason verbatim), records the audit entry, and releases the run so the next dispatch picks up the new level. Escalations to `max` are honoured and surfaced prominently since `max` is human-reserved for planning. Do not parse `[effort-escalation]` text markers or manually ack workers; simply report applied escalations (and flag any escalation to `max`) when relevant.
 
     ## CLI shape gotchas
 

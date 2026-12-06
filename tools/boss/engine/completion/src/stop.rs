@@ -1004,6 +1004,11 @@ impl WorkerCompletionHandler {
             }
         }
 
+        // A retired `[effort-escalation]` text marker on the final message
+        // gets a corrective reply, sent below once the turn-loop gate passes.
+        let legacy_effort_escalation_marker =
+            on_heap(|| self.detect_legacy_effort_escalation_marker(&execution)).await;
+
         // proposal_channel_error: a `boss propose` submission failed during
         // this execution's Stop-boundary window. File an attention and
         // count it — design §"Failure semantics": "the completion path
@@ -1077,6 +1082,24 @@ impl WorkerCompletionHandler {
                 "stop event: no staged URL and this execution does not own a live worker turn loop — skipping fallback",
             );
             return StopOutcome::RunningNoStagedPr;
+        }
+
+        // Retired legacy `[effort-escalation]` text marker: never parse or
+        // apply it; reply on this nudge telling the worker the marker is not
+        // supported and to call `boss propose effort-escalation`. Routed
+        // through `nudge_or_park` so unresolved blocker holds and the nudge
+        // circuit breaker still govern it uniformly.
+        if legacy_effort_escalation_marker {
+            return on_heap(|| {
+                self.nudge_or_park(
+                    &execution,
+                    PROBE_LEGACY_EFFORT_ESCALATION_MARKER,
+                    LEGACY_EFFORT_ESCALATION_MARKER_FINGERPRINT,
+                    None,
+                    StopOutcome::AwaitingInput,
+                )
+            })
+            .await;
         }
 
         // Neither the artifact nor the hook stream carried a URL, and the

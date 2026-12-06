@@ -652,6 +652,7 @@ impl WorkDb {
                 review_batch_quorum_outcome: None,
                 signal_retirement: None,
                 preserved_attentions: Vec::new(),
+                effort_escalation_applied: None,
             }));
         }
         let mut counts = crate::proposals::count_proposals_in_tx(&tx, input.execution_id, input.kind)?;
@@ -759,6 +760,7 @@ impl WorkDb {
             review_batch_quorum_outcome: None,
             signal_retirement: applied.signal_retirement,
             preserved_attentions: Vec::new(),
+            effort_escalation_applied: None,
         }))
     }
 }

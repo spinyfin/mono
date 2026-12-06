@@ -238,6 +238,7 @@ The repo owner recorded this answer. It is explicit, human-granted approval for 
 mod answer_latency;
 mod chore_questions;
 mod dismissal;
+mod effort_escalation;
 mod force_launched_resume;
 mod multiple_choice;
 mod pr_created_seam;
@@ -700,6 +701,23 @@ impl WorkerFixture {
         Self::with_state(test_server_state_with_pr_state_checker(Arc::new(
             boss_work_db::FakePrStateChecker::always(boss_work_db::PrOpenState::Open),
         )))
+    }
+
+    fn new_running() -> Self {
+        let fx = Self::new();
+        fx.server_state
+            .work_db
+            .start_execution_run(
+                &fx.execution_id,
+                "worker-1",
+                "mono",
+                "lease-1",
+                "workspace-1",
+                fx._dir.path().to_str().unwrap(),
+            )
+            .unwrap();
+        prepare_workspace_teardown(&fx.server_state, &fx.execution_id);
+        fx
     }
 
     fn with_state((server_state, dir): (Arc<ServerState>, tempfile::TempDir)) -> Self {
@@ -2872,8 +2890,8 @@ async fn a_declared_wait_is_overlaid_on_the_live_worker_state_until_it_expires()
 /// but cannot store would be a dead verb the CLI still advertises.
 #[tokio::test]
 async fn every_kind_can_be_submitted() {
-    let fx = WorkerFixture::new();
     for &kind in ProposalKind::ALL {
+        let fx = WorkerFixture::new();
         let payload = match kind {
             ProposalKind::Attention => json!({"title": "T", "body_markdown": "B"}),
             ProposalKind::EffortEscalation => json!({"requested_level": "large", "reason": "R"}),

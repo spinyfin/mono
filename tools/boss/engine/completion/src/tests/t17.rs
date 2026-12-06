@@ -683,7 +683,6 @@ async fn background_coordinator_routes_bare_declared_blocked_and_stop_signals_in
                 idempotency_key: "bare-blocked-1",
             },
             crate::work::ProposalApplyFlags {
-                pr_created_proposals_seam: false,
                 background_coordinator: true,
                 ..Default::default()
             },
@@ -762,7 +761,6 @@ async fn question_completion_preserves_flag_off_cap_and_timeout_paths() {
                     idempotency_key: "question",
                 },
                 crate::work::ProposalApplyFlags {
-                    pr_created_proposals_seam: false,
                     background_coordinator: enabled,
                     ..Default::default()
                 },

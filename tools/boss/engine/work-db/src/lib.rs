@@ -1314,7 +1314,7 @@ pub use execution_retention::{
     DEFAULT_RETENTION_KEEP_PER_WORK_ITEM, DEFAULT_RETENTION_MAX_AGE_SECS, ExecutionPruneOutcome,
     ExecutionRetentionPolicy,
 };
-pub use executions_runs::{CancelExecutionOpts, ProviderLimitRequeue};
+pub use executions_runs::{CancelExecutionOpts, EffortEscalationRelease, ProviderLimitRequeue};
 pub use github_api_usage_db::{GithubApiCallRow, GithubApiUsageBucket};
 pub use github_merge_intents::{GithubMergeIntent, GithubMergeIntentInsertInput, GithubMergeIntentRecordOutcome};
 pub use mappers::CiInFlightObservation;
@@ -1462,6 +1462,7 @@ pub use pr_state::StaticPrStateChecker;
 pub use pr_state::bounded_base_verdict;
 pub use pr_state::classify_pr_merge_state;
 pub use preserved_cleanup::{CLOSED_CHAIN_RETENTION_SECS, PreservedCleanup, PreservedCleanupReason};
+pub use proposals::AppliedEffortEscalation;
 pub use proposals::ProposalApplyFlags;
 pub use proposals::SubmitWorkerProposalInput;
 pub use proposals::SubmitWorkerProposalOutcome;

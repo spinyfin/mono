@@ -5,7 +5,6 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 use super::proposal_apply::{ApplyDecision, ApplyOutcome};
 use super::*;
-use crate::event_publish::PendingEvents;
 use boss_protocol::{FindingDisposition, FindingDispositionProposalPayload};
 
 pub(crate) const MIGRATION_ID: &str = "20261130_1510_pr_review_finding_dispositions";
@@ -268,9 +267,7 @@ pub(super) fn apply_finding_disposition(
 
     Ok(ApplyDecision::Applied(ApplyOutcome {
         applied_ref: Some(id),
-        post_commit_audit_line: None,
-        review_batch_quorum_outcome: None,
-        pending_events: PendingEvents::new(),
+        ..ApplyOutcome::default()
     }))
 }
 
