@@ -8,7 +8,10 @@
 //! naming what was missing, so the guide run fails visibly instead of
 //! producing a guide with no orientation.
 
-use boss_review_guide::{GuideContext, RelatedWork, Relation, Revision, RevisionOrigin, RootTask};
+use boss_review_guide::{
+    GuideContext, OriginMergedPr, PostMergeReviewFinding, PostMergeReviewFollowup, PostMergeReviewReport, RelatedWork,
+    Relation, Revision, RevisionOrigin, RootTask,
+};
 
 use super::*;
 
@@ -104,12 +107,14 @@ impl WorkDb {
             Some(project_id) => Some(self.project_context(&conn, project_id, root_task_id)?),
             None => None,
         };
-        // Resolving the design document connects again; release this
-        // connection first or the pool deadlocks against itself.
+        // Resolving the design document and post-merge follow-up context
+        // connect again; release this connection first or the pool deadlocks
+        // against itself.
         drop(conn);
         if let (Some(project), Some(project_id)) = (project.as_mut(), root.project_id.as_deref()) {
             project.design_doc = self.design_doc_reference(project_id)?;
         }
+        let post_merge_review_followup = self.post_merge_followup_context(&root)?;
 
         Ok(GuideContext::builder()
             .root(
@@ -120,6 +125,7 @@ impl WorkDb {
             )
             .revisions(revisions.into_iter().map(|(_, revision)| revision).collect())
             .maybe_project(project)
+            .maybe_post_merge_review_followup(post_merge_review_followup)
             .build())
     }
 
@@ -219,6 +225,194 @@ impl WorkDb {
             )),
         })
     }
+
+    fn post_merge_followup_context(&self, root: &Task) -> Result<Option<PostMergeReviewFollowup>> {
+        let proposal_id = if let Some(id) = root.created_via.strip_prefix(CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX) {
+            Some(id.to_owned())
+        } else if let Some(id) = root.created_via.strip_prefix(CREATED_VIA_PR_REVIEW_PREFIX) {
+            let conn = self.connect()?;
+            let is_post_merge: bool = conn.query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM worker_proposals p
+                    JOIN pr_review_batch_members m ON m.execution_id = p.execution_id
+                    JOIN pr_review_batches b ON b.id = m.batch_id
+                    WHERE p.id = ?1 AND b.phase = 'post_merge'
+                )",
+                [id],
+                |row| row.get(0),
+            )?;
+            is_post_merge.then(|| id.to_owned())
+        } else {
+            None
+        };
+        let Some(proposal_id) = proposal_id else {
+            return Ok(None);
+        };
+
+        let proposal = self.worker_proposal(&proposal_id)?;
+        let payload = proposal
+            .as_ref()
+            .and_then(|p| serde_json::from_str::<boss_protocol::ReviewVerdictProposalPayload>(&p.payload_json).ok());
+        let verdict = payload
+            .as_ref()
+            .and_then(|p| serde_json::from_value::<boss_pr_review::SupervisorVerdict>(p.verdict.clone()).ok());
+        let batch = match payload.as_ref() {
+            Some(p) => self.review_batch(&p.batch_id)?,
+            None => None,
+        };
+
+        let conn = self.connect()?;
+        let origin_task = if let Some(batch) = &batch {
+            query_task(&conn, &batch.cycle_root_id)?
+        } else if let Some(short_id) = root.origin_task_short_id {
+            let id: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM tasks WHERE product_id = ?1 AND short_id = ?2 AND deleted_at IS NULL LIMIT 1",
+                    params![root.product_id, short_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match id {
+                Some(id) => query_task(&conn, &id)?,
+                None => None,
+            }
+        } else {
+            None
+        };
+
+        let origin_pr = origin_task.map(|origin| {
+            let pr_number = batch
+                .as_ref()
+                .map(|b| b.pr_number)
+                .or(root.origin_pr_number)
+                .or_else(|| origin.pr_url.as_deref().and_then(stored_pr_number));
+            let pr_url = batch.as_ref().map(|b| b.pr_url.clone()).or(origin.pr_url.clone());
+            let summary = combine_origin_summary(origin.completion_summary.as_deref(), &origin.description);
+            let merged_date = origin.completed_at.as_deref().and_then(format_merged_date);
+            OriginMergedPr::builder()
+                .maybe_pr_number(pr_number)
+                .maybe_pr_url(pr_url)
+                .title(origin.name)
+                .maybe_summary(summary)
+                .maybe_merged_date(merged_date)
+                .build()
+        });
+
+        let review = match verdict {
+            None => None,
+            Some(verdict) => {
+                let findings = build_post_merge_findings(&conn, batch.as_ref(), &proposal_id, &verdict)?;
+                let verdict_summary = (!verdict.summary.trim().is_empty()).then_some(verdict.summary);
+                Some(
+                    PostMergeReviewReport::builder()
+                        .maybe_verdict_summary(verdict_summary)
+                        .findings(findings)
+                        .build(),
+                )
+            }
+        };
+
+        Ok(Some(
+            PostMergeReviewFollowup::builder()
+                .maybe_origin_pr(origin_pr)
+                .maybe_review(review)
+                .build(),
+        ))
+    }
+}
+
+fn build_post_merge_findings(
+    conn: &Connection,
+    batch: Option<&boss_protocol::ReviewBatch>,
+    proposal_id: &str,
+    verdict: &boss_pr_review::SupervisorVerdict,
+) -> Result<Vec<PostMergeReviewFinding>> {
+    let (suppressed_keys, previously_rejected) = match batch {
+        Some(batch) => {
+            let suppressed_keys =
+                crate::review_scope_gate::suppressed_keys_for_cycle(conn, &batch.cycle_root_id, Some(proposal_id))?;
+            let standing_rejections =
+                crate::review_scope_gate::standing_rejections_for_cycle(conn, &batch.cycle_root_id)?;
+            let partitioned = crate::review_scope_gate::partition_findings(&verdict.findings, &suppressed_keys);
+            let (_ordinary, previously_rejected) =
+                crate::review_scope_gate::hold_back_standing_rejections(&partitioned.ordinary, &standing_rejections);
+            (suppressed_keys, previously_rejected)
+        }
+        None => (HashSet::new(), Vec::new()),
+    };
+
+    Ok(verdict
+        .findings
+        .iter()
+        .map(|finding| {
+            let key = crate::review_scope_gate::finding_identity_key(&finding.file, &finding.title);
+            let (included, exclusion_reason) = if finding.scope_expanding {
+                if suppressed_keys.contains(&key) {
+                    (
+                        false,
+                        Some(
+                            "excluded by an existing scope decision (dropped, routed to separate work, or awaiting decision)"
+                                .to_owned(),
+                        ),
+                    )
+                } else {
+                    let reason = match finding.scope_reason.as_deref() {
+                        Some(r) => format!("held for scope-gate decision (scope-expanding: {r})"),
+                        None => "held for scope-gate decision (scope-expanding)".to_owned(),
+                    };
+                    (false, Some(reason))
+                }
+            } else if previously_rejected.iter().any(|held| {
+                held.silenced
+                    && ((finding.id.is_some() && held.finding_id == finding.id)
+                        || crate::review_scope_gate::finding_identity_key(&held.prior.file, &held.prior.title) == key)
+            }) {
+                (
+                    false,
+                    Some("excluded due to a prior standing scope rejection on this PR".to_owned()),
+                )
+            } else {
+                (true, None)
+            };
+
+            PostMergeReviewFinding::builder()
+                .maybe_id(finding.id.clone())
+                .severity(finding.severity.as_str())
+                .category(finding.category.as_str())
+                .title(finding.title.clone())
+                .file(finding.file.clone())
+                .maybe_location(finding.location.clone())
+                .detail(finding.detail.clone())
+                .included_in_followup(included)
+                .maybe_exclusion_reason(exclusion_reason)
+                .build()
+        })
+        .collect())
+}
+
+fn combine_origin_summary(completion_summary: Option<&str>, description: &str) -> Option<String> {
+    let cs = completion_summary.map(str::trim).filter(|s| !s.is_empty());
+    let desc = (!description.trim().is_empty()).then(|| description.trim());
+    match (cs, desc) {
+        (Some(c), Some(d)) if c != d => Some(format!("{c}\n\n{d}")),
+        (Some(c), _) => Some(c.to_owned()),
+        (None, Some(d)) => Some(d.to_owned()),
+        (None, None) => None,
+    }
+}
+
+fn format_merged_date(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<i64>() {
+        return chrono::DateTime::from_timestamp(secs, 0).map(|dt| dt.format("%Y-%m-%d").to_string());
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&chrono::Utc).format("%Y-%m-%d").to_string());
+    }
+    None
 }
 
 #[cfg(test)]
@@ -272,5 +466,194 @@ mod tests {
                 assert!(!lower.contains(label), "{label} leaked into {rendered}");
             }
         }
+    }
+
+    #[test]
+    fn post_merge_followup_context_includes_origin_pr_summary_and_findings() {
+        let (_dir, db) = open_db();
+        let product_id = create_product(&db);
+        let origin = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(product_id.clone())
+                    .name("Preserve background coordinator context")
+                    .description("Keep coordinator state alive across background reloads.")
+                    .build(),
+            )
+            .unwrap();
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE tasks
+                 SET status = 'done',
+                     pr_url = 'https://github.com/acme/widget/pull/3910',
+                     completed_at = '1796169600',
+                     completion_summary = 'Preserved coordinator context and unified notes protection.'
+                 WHERE id = ?1",
+                [&origin.id],
+            )
+            .unwrap();
+        }
+        let post_input = ReviewBatchCreateInput::builder()
+            .cycle_root_id(&origin.id)
+            .base_sha("base123")
+            .target_sha("merge456")
+            .merge_sha("merge456")
+            .phase(boss_protocol::ReviewBatchPhase::PostMerge)
+            .pr_url("https://github.com/acme/widget/pull/3910")
+            .pr_number(3910)
+            .classification(
+                boss_protocol::ReviewClassification::builder()
+                    .changed_files(vec!["src/coordinator.rs".to_owned()])
+                    .complexity_flags(vec![])
+                    .has_production_code(true)
+                    .metadata_missing(vec![])
+                    .production_languages(vec![boss_protocol::ReviewLanguageBucket::Rust])
+                    .profile(boss_protocol::ReviewProfile::Deep)
+                    .subsystem_buckets(vec!["src".to_owned()])
+                    .additions(10)
+                    .deletions(2)
+                    .build(),
+            )
+            .build();
+        let ReviewBatchDispatch::Created { batch, .. } = db
+            .create_post_merge_review_batch(post_input, "https://github.com/acme/widget")
+            .unwrap()
+        else {
+            panic!("expected post-merge batch");
+        };
+        let member = &db.review_batch_members(&batch.id).unwrap()[0];
+        let exec_id = member.execution_id.as_deref().unwrap();
+
+        let verdict = boss_pr_review::SupervisorVerdict::builder()
+            .batch_id(&batch.id)
+            .pr_url("https://github.com/acme/widget/pull/3910")
+            .target_sha("merge456")
+            .phase(boss_protocol::ReviewBatchPhase::PostMerge)
+            .summary("Two issues found after merge.")
+            .revision_warranted(true)
+            .contradictions(vec![])
+            .findings(vec![
+                boss_pr_review::ConsolidatedFinding::builder()
+                    .id("f-1")
+                    .severity(boss_pr_review::ReviewFindingSeverity::High)
+                    .category(boss_pr_review::ReviewFindingCategory::Correctness)
+                    .confidence(boss_pr_review::ReviewFindingConfidence::High)
+                    .file("src/coordinator.rs")
+                    .location("line 88")
+                    .title("Missing lock release on error")
+                    .detail("Release the guard before returning early.")
+                    .sources(vec!["claude".to_owned()])
+                    .build(),
+                boss_pr_review::ConsolidatedFinding::builder()
+                    .id("f-2")
+                    .severity(boss_pr_review::ReviewFindingSeverity::Medium)
+                    .category(boss_pr_review::ReviewFindingCategory::Architecture)
+                    .confidence(boss_pr_review::ReviewFindingConfidence::Medium)
+                    .file("src/notes.rs")
+                    .title("Backfill legacy note headers")
+                    .detail("Migrate older stored note files.")
+                    .sources(vec!["claude".to_owned()])
+                    .scope_expanding(true)
+                    .scope_reason("A")
+                    .build(),
+            ])
+            .build();
+        let payload = boss_protocol::ReviewVerdictProposalPayload {
+            batch_id: batch.id.clone(),
+            verdict: serde_json::to_value(&verdict).unwrap(),
+        };
+        let proposal_id = "prop_post_merge_1";
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "INSERT INTO worker_proposals (id, execution_id, kind, state, payload_json, idempotency_key, created_at)
+                 VALUES (?1, ?2, 'review_verdict', 'applied', ?3, ?1, '1796169700')",
+                params![proposal_id, exec_id, serde_json::to_string(&payload).unwrap()],
+            )
+            .unwrap();
+        }
+
+        let followup = db
+            .create_review_findings_followup(
+                ReviewFindingsFollowupInsert::builder()
+                    .product_id(product_id)
+                    .name("Fix post-merge review findings from PR #3910")
+                    .created_via(format!("{CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX}{proposal_id}"))
+                    .description("Address ALL findings before closing this follow-up.")
+                    .chain_root_id(&origin.id)
+                    .build(),
+            )
+            .unwrap();
+
+        let context = db
+            .review_guide_task_context(&followup.id, "https://github.com/acme/widget/pull/3920", "head789")
+            .unwrap();
+        let pm = context
+            .post_merge_review_followup
+            .as_ref()
+            .expect("post_merge_review_followup must be populated");
+        let origin_pr = pm.origin_pr.as_ref().expect("origin_pr must be populated");
+        assert_eq!(origin_pr.pr_number, Some(3910));
+        assert_eq!(origin_pr.title, "Preserve background coordinator context");
+        assert!(
+            origin_pr
+                .summary
+                .as_deref()
+                .unwrap()
+                .contains("Preserved coordinator context and unified notes protection.")
+        );
+        assert_eq!(origin_pr.merged_date.as_deref(), Some("2026-12-02"));
+
+        let review = pm.review.as_ref().expect("review must be populated");
+        assert_eq!(review.findings.len(), 2);
+        assert_eq!(review.findings[0].title, "Missing lock release on error");
+        assert!(review.findings[0].included_in_followup);
+        assert_eq!(review.findings[1].title, "Backfill legacy note headers");
+        assert!(!review.findings[1].included_in_followup);
+        assert!(
+            review.findings[1]
+                .exclusion_reason
+                .as_deref()
+                .unwrap()
+                .contains("scope-expanding: A")
+        );
+
+        let rendered = boss_review_guide::render_guide_context(&context);
+        assert!(rendered.contains("#### Post-merge review follow-up origin"));
+        assert!(rendered.contains("- Merged original PR: #3910 (https://github.com/acme/widget/pull/3910)"));
+        assert!(rendered.contains("- Merged date: 2026-12-02"));
+        assert!(rendered.contains("Missing lock release on error"));
+        assert!(rendered.contains("Backfill legacy note headers"));
+    }
+
+    #[test]
+    fn post_merge_followup_context_handles_missing_proposal_without_failing() {
+        let (_dir, db) = open_db();
+        let product_id = create_product(&db);
+        let followup = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(product_id)
+                    .name("Fix post-merge review findings")
+                    .created_via(format!("{CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX}prop_missing"))
+                    .description("Fix the reported issue.")
+                    .build(),
+            )
+            .unwrap();
+
+        let context = db
+            .review_guide_task_context(&followup.id, "https://github.com/acme/widget/pull/3921", "head000")
+            .unwrap();
+        let pm = context
+            .post_merge_review_followup
+            .as_ref()
+            .expect("post_merge_review_followup must be populated even when records are missing");
+        assert!(pm.origin_pr.is_none());
+        assert!(pm.review.is_none());
+
+        let rendered = boss_review_guide::render_guide_context(&context);
+        assert!(rendered.contains("Merged original PR: missing from engine records."));
+        assert!(rendered.contains("Post-merge review findings: missing from engine records."));
     }
 }
