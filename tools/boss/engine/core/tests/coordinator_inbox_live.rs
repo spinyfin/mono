@@ -30,6 +30,43 @@ fn model_fixture() -> Result<anthropic_loopback::AnthropicSseLoopback> {
     anthropic_loopback::AnthropicSseLoopback::spawn().context("bind loopback Anthropic fixture")
 }
 
+fn registration_snapshot(bytes: &[u8]) -> serde_json::Result<Option<Value>> {
+    match serde_json::from_slice(bytes) {
+        Ok(value) => Ok(Some(value)),
+        // Claude can truncate or partially write the file while we read it.
+        // Retry through the normal polling loop so its deadline still applies.
+        Err(error) if error.is_eof() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[test]
+fn registration_snapshot_waits_for_every_incomplete_prefix() -> Result<()> {
+    let complete = br#"{"messagingSocketPath":"/tmp/inbox.sock","status":"idle","sessionId":"fixture"}"#;
+    for end in 0..complete.len() {
+        assert_eq!(registration_snapshot(&complete[..end])?, None, "prefix {end}");
+    }
+    assert_eq!(
+        registration_snapshot(complete)?,
+        Some(serde_json::from_slice::<Value>(complete)?)
+    );
+    Ok(())
+}
+
+#[test]
+fn registration_snapshot_preserves_malformed_json_errors() {
+    for malformed in [
+        br#"{"status":idle}"#.as_slice(),
+        br#"{"status":"idle",}"#.as_slice(),
+        br#"{"status":"idle"} trailing"#.as_slice(),
+    ] {
+        let expected = serde_json::from_slice::<Value>(malformed).unwrap_err();
+        let actual = registration_snapshot(malformed).unwrap_err();
+        assert!(!actual.is_eof());
+        assert_eq!(actual.to_string(), expected.to_string());
+    }
+}
+
 #[tokio::test]
 async fn installed_claude_acknowledges_a_separate_inbox_message() -> Result<()> {
     let _ = tracing_subscriber::fmt().with_test_writer().try_init();
@@ -76,14 +113,13 @@ async fn installed_claude_acknowledges_a_separate_inbox_message() -> Result<()> 
     let registration_path = config.join("sessions").join(format!("{pid}.json"));
     let started = Instant::now();
     let registration: Value = loop {
-        if let Ok(bytes) = std::fs::read(&registration_path) {
-            let value: Value = serde_json::from_slice(&bytes)?;
-            if value["messagingSocketPath"].is_string()
-                && value["status"] == "idle"
-                && std::fs::read_to_string(&output)?.contains("\"type\":\"result\"")
-            {
-                break value;
-            }
+        if let Ok(bytes) = std::fs::read(&registration_path)
+            && let Some(value) = registration_snapshot(&bytes)?
+            && value["messagingSocketPath"].is_string()
+            && value["status"] == "idle"
+            && std::fs::read_to_string(&output)?.contains("\"type\":\"result\"")
+        {
+            break value;
         }
         if let Some(status) = child.try_wait()? {
             bail!(
