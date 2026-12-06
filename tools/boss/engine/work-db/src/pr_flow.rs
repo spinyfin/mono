@@ -2936,7 +2936,7 @@ impl WorkDb {
                 .actor(actor)
                 .maybe_provenance(provenance)
                 .now(&now)
-                .suppress_start(suppress_start)
+                .suppress_start(ctx.suppress_start || ctx.background_admission)
                 .build(),
             &mut effect,
         )?;

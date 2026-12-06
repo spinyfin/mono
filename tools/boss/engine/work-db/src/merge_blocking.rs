@@ -315,6 +315,7 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
                     SELECT 1 FROM tasks rt
                      WHERE rt.parent_task_id = cr.work_item_id
                        AND rt.kind = 'revision'
+                       AND rt.created_via LIKE 'merge-conflict:%'
                        AND rt.deleted_at IS NULL
                        AND rt.archived_at IS NULL
                        AND rt.status IN ('todo', 'active')
@@ -531,6 +532,12 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
         }
     }
 
+    // An unrelated revision can invalidate the merge intent, but it does not
+    // resolve the stopped conflict. Keep the required human action visible.
+    if (is_pr_conflicting || is_conflict_blocked) && stopped_conflict_reason.is_some() {
+        return Some(stopped_conflict(task));
+    }
+
     // 4. Ended standing merge request that needs attention on this card.
     // A lapsed hand removal is informational: the PR is mergeable again and
     // the person can merge when ready. It must not demote Ready.
@@ -569,9 +576,6 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
     //    stay independent (`classify_review_section`).
     let merge_requested = task.merge_intent.as_ref().is_some_and(|i| i.is_active()) || has_active_trunk_intent;
     if is_pr_conflicting || is_conflict_blocked {
-        if stopped_conflict_reason.is_some() {
-            return Some(stopped_conflict(task));
-        }
         if is_pr_conflicting && task.conflict_resolution_deferred && !merge_requested && !is_conflict_blocked {
             return Some(deferred_conflict());
         }
