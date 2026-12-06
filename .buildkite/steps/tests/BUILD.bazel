@@ -1,6 +1,17 @@
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 sh_test(
+    name = "boss_release_output_test",
+    size = "small",
+    srcs = ["boss_release_output_test.sh"],
+    data = [
+        "boss_release_output_test.py",
+        "//.buildkite/steps:bep_test_events.py",
+        "//.buildkite/steps:boss-release-output.py",
+    ],
+)
+
+sh_test(
     name = "clippy_gate_test",
     size = "small",
     srcs = ["clippy_gate_test.sh"],
@@ -84,7 +95,14 @@ sh_test(
         "//:REPOBIN.toml",
         "//.buildkite/steps:bazel-build-test.sh",
         "//.buildkite/steps:bazel-step-flags.sh",
+        "//.buildkite/steps:bep_test_events.py",
         "//.buildkite/steps:boss-release.sh",
+        "//.buildkite/steps:boss-release-build.sh",
+        "//.buildkite/steps:boss-release-decide.sh",
+        "//.buildkite/steps:boss-release-mode.sh",
+        "//.buildkite/steps:boss-release-output.py",
+        "//.buildkite/steps:boss-release-skip.sh",
+        "//.buildkite/steps:boss-release-warm.sh",
         "//.buildkite/steps:changelog-release.sh",
         "//.buildkite/steps:checkleft-release.sh",
         "//.buildkite/steps:checks.sh",
@@ -121,7 +139,7 @@ sh_test(
 # change to the app, to the engine it bundles, or to Bazel or CI configuration
 # runs; a change to docs or to an unrelated tool skips; and a decision that
 # cannot be made (failed query, failed git) runs. It also checks that
-# pipeline.yml, the two fragments the decision uploads, mac-app-build.sh and
+# pipeline-verify.yml, the two fragments the decision uploads, mac-app-build.sh and
 # the rule still describe the same step.
 sh_test(
     name = "mac_app_build_decision_test",
@@ -130,6 +148,7 @@ sh_test(
     data = [
         "mac_app_build_decision_test.py",
         "//.buildkite:pipeline_ymls",
+        "//.buildkite/steps:boss-release-mode.sh",
         "//.buildkite/steps:clippy-manual-targets.sh",
         "//.buildkite/steps:integrity-bazel.sh",
         "//.buildkite/steps:mac-app-build.sh",
@@ -179,8 +198,16 @@ sh_test(
     size = "small",
     srcs = ["boss_head_release_tag_test.sh"],
     data = [
+        "//.buildkite/steps:bazel-step-flags.sh",
+        "//.buildkite/steps:bep_test_events.py",
         "//.buildkite/steps:boss-head-release-tag.sh",
         "//.buildkite/steps:boss-release.sh",
+        "//.buildkite/steps:boss-release-build.sh",
+        "//.buildkite/steps:boss-release-decide.sh",
+        "//.buildkite/steps:boss-release-mode.sh",
+        "//.buildkite/steps:boss-release-output.py",
+        "//.buildkite/steps:boss-release-skip.sh",
+        "//.buildkite/steps:boss-release-warm.sh",
         "//.buildkite/steps:boss-signing-env.sh",
         "//.buildkite/steps:fetch-boss-tags.sh",
         "//tools:boss/release.toml",
@@ -202,8 +229,16 @@ sh_test(
     size = "small",
     srcs = ["boss_release_signing_flow_test.sh"],
     data = [
+        "//.buildkite/steps:bazel-step-flags.sh",
+        "//.buildkite/steps:bep_test_events.py",
         "//.buildkite/steps:boss-head-release-tag.sh",
         "//.buildkite/steps:boss-release.sh",
+        "//.buildkite/steps:boss-release-build.sh",
+        "//.buildkite/steps:boss-release-decide.sh",
+        "//.buildkite/steps:boss-release-mode.sh",
+        "//.buildkite/steps:boss-release-output.py",
+        "//.buildkite/steps:boss-release-skip.sh",
+        "//.buildkite/steps:boss-release-warm.sh",
         "//.buildkite/steps:boss-signing-env.sh",
         "//.buildkite/steps:boss-signing-preflight.sh",
         "//.buildkite/steps:fetch-boss-tags.sh",

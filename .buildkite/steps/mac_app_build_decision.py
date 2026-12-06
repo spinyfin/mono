@@ -50,7 +50,7 @@ import tempfile
 # with that script.
 ROOT_PATTERNS = ('//tools/boss/app-macos/...', '//tools/boss/installer/...')
 
-# Branches whose builds always run the step. pipeline.yml states the same rule
+# Branches whose builds always run the step. pipeline-verify.yml states the same rule
 # as the `if` of the static mac-app-build step, so on these branches this
 # script does not run at all; a test evaluates both against the same builds.
 ALWAYS_RUN_BRANCHES = (
