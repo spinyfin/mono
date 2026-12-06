@@ -55,6 +55,7 @@ const EVENT_NAME_MAP: &[(&str, &str)] = &[
     ("post_tool_use_failure", "PostToolUseFailure"),
     ("permission_denied", "PermissionDenied"),
     ("stop_failure", "StopFailure"),
+    ("stop_cancelled", "StopCancelled"),
     ("subagent_start", "SubagentStart"),
     ("subagent_stop", "SubagentStop"),
     ("pre_compact", "PreCompact"),
@@ -187,6 +188,23 @@ fn normalize_grok_hook_event(raw: &Value) -> Result<WorkerEvent, NormalizeError>
         && let Some(object) = canonical.as_object_mut()
     {
         object.insert("message".to_owned(), Value::String(APPROVAL_PROMPT_MESSAGE.to_owned()));
+    }
+    // API-error turns (`StopFailure`) and interrupted/cut-off turns
+    // (`StopCancelled`) fire instead of `Stop` in Grok 1.0+. Surfacing them as
+    // non-gating `Notification` events lets hook ingress persist
+    // `transcriptPath` and fold any model calls recorded for the turn.
+    if let Some(kind @ ("StopFailure" | "StopCancelled")) = canonical.get("hook_event_name").and_then(Value::as_str) {
+        let kind = kind.to_owned();
+        let detail = canonical
+            .get("error")
+            .or_else(|| canonical.get("reason"))
+            .and_then(Value::as_str)
+            .unwrap_or("unspecified")
+            .to_owned();
+        if let Some(object) = canonical.as_object_mut() {
+            object.insert("hook_event_name".to_owned(), Value::String("Notification".to_owned()));
+            object.insert("message".to_owned(), Value::String(format!("grok {kind}: {detail}")));
+        }
     }
     normalize_hook_event(&canonical).inspect_err(|err| {
         if let NormalizeError::UnknownEvent(name) = err {
@@ -658,14 +676,40 @@ mod tests {
     }
 
     #[test]
+    fn stop_failure_and_stop_cancelled_map_to_notifications_for_cost_capture() {
+        let failure = json!({
+            "hookEventName": "stop_failure",
+            "sessionId": "s-1",
+            "error": "rate_limit",
+            "transcriptPath": "/tmp/updates.jsonl",
+        });
+        assert_eq!(
+            session().normalize_progress_event(&failure).unwrap(),
+            WorkerEvent::Notification {
+                session_id: "s-1".into(),
+                message: "grok StopFailure: rate_limit".into(),
+            }
+        );
+        let cancelled = json!({
+            "hookEventName": "stop_cancelled",
+            "sessionId": "s-1",
+            "reason": "user_interrupt",
+            "transcriptPath": "/tmp/updates.jsonl",
+        });
+        assert_eq!(
+            session().normalize_progress_event(&cancelled).unwrap(),
+            WorkerEvent::Notification {
+                session_id: "s-1".into(),
+                message: "grok StopCancelled: user_interrupt".into(),
+            }
+        );
+    }
+
+    #[test]
     fn documented_but_unimplemented_events_are_ignored_with_logging_not_rejected() {
-        // Seven of the fourteen documented events have no WorkerEvent
-        // variant: they must come back as UnknownEvent (logged upstream),
-        // never a panic and never a silently-dropped Ok(_) with no signal.
         for wire_name in [
             "post_tool_use_failure",
             "permission_denied",
-            "stop_failure",
             "subagent_start",
             "subagent_stop",
             "pre_compact",

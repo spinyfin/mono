@@ -16,7 +16,7 @@ use boss_engine_storage_values::provider_credits::{
 use serde_json::{Map, Value};
 
 use super::context_shape::CallContext;
-use super::{RunCostSnapshot, nonnegative_i64};
+use super::{RunCostSnapshot, SYNTHETIC_MODEL, nonnegative_i64};
 
 #[derive(Debug, Default)]
 pub(super) struct NativeUsage {
@@ -32,11 +32,17 @@ impl NativeUsage {
             let Some(index) = planner_step_index(value) else {
                 return;
             };
+            let input_tokens = count(value, "input_tokens");
+            let output_tokens = count(value, "output_tokens");
+            let cache_read_tokens = count(value, "cache_read_tokens");
+            if is_aborted_unmeasured_planner_step(value, input_tokens, output_tokens, cache_read_tokens) {
+                return;
+            }
             let snapshot = RunCostSnapshot {
-                model: value.get("model").and_then(Value::as_str).map(str::to_owned),
-                input_tokens: count(value, "input_tokens"),
-                output_tokens: count(value, "output_tokens"),
-                cache_read_tokens: count(value, "cache_read_tokens"),
+                model: clean_model_name(value.get("model").and_then(Value::as_str)),
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
                 rounds: Some(1),
                 ..Default::default()
             };
@@ -45,7 +51,49 @@ impl NativeUsage {
             grok(value)
         };
         if let Some((id, snapshot)) = parsed {
-            self.records.insert((path.to_owned(), id), snapshot);
+            let scope = grok_turn_scope(path, &id);
+            self.records.insert((scope, id), snapshot);
+        }
+    }
+
+    /// Ingest a Grok `usage.json` (`SessionUsageFile`) sidecar sitting beside
+    /// `updates_path`. Turn entries share the `(updates_path, "grok:<turnId>")`
+    /// key with `updates.jsonl` `turn_completed` records so polling both never
+    /// double-counts a completed turn while still recovering turns whose
+    /// `updates.jsonl` lacked `turn_completed` (e.g. mid-turn kill or crash).
+    pub(super) fn ingest_grok_usage_file(&mut self, updates_path: &Path, value: &Value) {
+        let scope = grok_turn_scope(updates_path, "grok:");
+        if let Some(turns) = value.get("turns").and_then(Value::as_array)
+            && !turns.is_empty()
+        {
+            for (idx, turn) in turns.iter().enumerate() {
+                let id = turn
+                    .get("turnId")
+                    .or_else(|| turn.get("prompt_id"))
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        turn.get("turnNumber")
+                            .and_then(nonnegative_i64)
+                            .map(|n| format!("turn-{n}"))
+                    })
+                    .unwrap_or_else(|| format!("idx-{idx}"));
+                let key = (scope.clone(), format!("grok:{id}"));
+                if self.records.contains_key(&key) {
+                    continue;
+                }
+                if let Some(snapshot) = decode_grok_usage_object(turn, value.get("primaryModelId")) {
+                    self.records.insert(key, snapshot);
+                }
+            }
+            return;
+        }
+        // Fallback when `turns` is empty/absent but cumulative summary has modelCalls > 0
+        // and nothing from `updates.jsonl` was recorded yet for this session.
+        let has_session_records = self.records.keys().any(|(record_scope, _)| record_scope == &scope);
+        if !has_session_records && let Some(snapshot) = decode_grok_usage_object(value, value.get("primaryModelId")) {
+            self.records.insert((scope, "grok:summary".to_owned()), snapshot);
         }
     }
 
@@ -87,12 +135,19 @@ impl NativeUsage {
         let input_tokens = sum(|row| row.input_tokens);
         let output_tokens = sum(|row| row.output_tokens);
         let cache_read_tokens = sum(|row| row.cache_read_tokens);
+        let cache_creation_tokens = self
+            .records
+            .values()
+            .any(|row| row.cache_creation_tokens.is_some())
+            .then(|| sum(|row| row.cache_creation_tokens))
+            .flatten();
         Some(RunCostSnapshot {
             full_replacement: true,
             model_mixed,
             model,
             input_tokens,
             output_tokens,
+            cache_creation_tokens,
             cache_read_tokens,
             rounds: sum(|row| row.rounds),
             agent_active_ms: sum(|row| row.agent_active_ms),
@@ -639,6 +694,41 @@ fn extract_credit_amounts_from_object(body: &Map<String, Value>) -> Vec<(Provide
     Vec::new()
 }
 
+fn grok_turn_scope(path: &Path, id: &str) -> PathBuf {
+    if id.starts_with("grok:") && path.file_name().and_then(|name| name.to_str()) == Some("usage.json") {
+        path.with_file_name("updates.jsonl")
+    } else {
+        path.to_owned()
+    }
+}
+
+fn clean_model_name(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|model| !model.is_empty() && *model != SYNTHETIC_MODEL)
+        .map(str::to_owned)
+}
+
+/// An Antigravity `PLANNER_RESPONSE` with an explicit non-`"DONE"` status
+/// (`"CANCELED"`, `"CANCELLED"`, `"ERROR"`, `"PENDING"`) and zero usage fields
+/// is an aborted/failed generation attempt, not a completed model response
+/// with missing telemetry. Rows with status `"DONE"` (or no `status` field at
+/// all) that omit token fields still mark the category unknown.
+fn is_aborted_unmeasured_planner_step(
+    value: &Value,
+    input_tokens: Option<i64>,
+    output_tokens: Option<i64>,
+    cache_read_tokens: Option<i64>,
+) -> bool {
+    let Some(status) = value.get("status").and_then(Value::as_str).map(str::trim) else {
+        return false;
+    };
+    !status.is_empty()
+        && !status.eq_ignore_ascii_case("DONE")
+        && input_tokens.is_none()
+        && output_tokens.is_none()
+        && cache_read_tokens.is_none()
+}
+
 fn count(value: &Value, key: &str) -> Option<i64> {
     value.get(key).and_then(nonnegative_i64)
 }
@@ -665,8 +755,14 @@ pub(super) fn planner_call_context(value: &Value) -> Option<(i64, CallContext)> 
         return None;
     }
     let index = planner_step_index(value)?;
-    let context_tokens = count(value, "input_tokens")
-        .zip(count(value, "cache_read_tokens"))
+    let input_tokens = count(value, "input_tokens");
+    let output_tokens = count(value, "output_tokens");
+    let cache_read_tokens = count(value, "cache_read_tokens");
+    if is_aborted_unmeasured_planner_step(value, input_tokens, output_tokens, cache_read_tokens) {
+        return None;
+    }
+    let context_tokens = input_tokens
+        .zip(cache_read_tokens)
         .map(|(input, cached)| input.saturating_add(cached));
     Some((
         index,
@@ -677,6 +773,28 @@ pub(super) fn planner_call_context(value: &Value) -> Option<(i64, CallContext)> 
     ))
 }
 
+fn grok_update_id_and_usage(value: &Value) -> Option<(&str, &Value)> {
+    if !matches!(
+        value.get("method").and_then(Value::as_str),
+        Some("session/update" | "_x.ai/session/update")
+    ) {
+        return None;
+    }
+    let update = value.pointer("/params/update")?;
+    let kind = update.get("sessionUpdate").and_then(Value::as_str)?;
+    if !matches!(kind, "turn_completed" | "turn_usage") {
+        return None;
+    }
+    let id = update
+        .get("prompt_id")
+        .or_else(|| update.get("turn_id"))
+        .or_else(|| update.get("turnId"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?;
+    let usage = update.get("usage").unwrap_or(update);
+    Some((id, usage))
+}
+
 /// The prompt of one Grok turn, keyed by prompt id.
 ///
 /// A `turn_completed` row sums every model call the turn made, so it gives one
@@ -685,61 +803,91 @@ pub(super) fn planner_call_context(value: &Value) -> Option<(i64, CallContext)> 
 /// is a call whose size is unknown rather than an average, and a turn that made
 /// none is not a call at all. Grok does not report cache writes.
 pub(super) fn grok_call_context(value: &Value) -> Option<(String, CallContext)> {
-    if !boss_engine_driver::grok::is_turn_completed(value) {
-        return None;
-    }
-    let update = value.pointer("/params/update")?;
-    let id = update.get("prompt_id")?.as_str()?;
-    let usage = &update["usage"];
+    let (id, usage) = grok_update_id_and_usage(value)?;
     let call = match count(usage, "modelCalls") {
         Some(0) => return None,
         Some(1) => CallContext {
             context_tokens: count(usage, "inputTokens"),
-            cache_write_tokens: None,
+            cache_write_tokens: count(usage, "cacheCreationTokens").filter(|&n| n > 0),
         },
         _ => CallContext::UNKNOWN,
     };
     Some((id.to_owned(), call))
 }
 
-fn grok(value: &Value) -> Option<(String, RunCostSnapshot)> {
-    if !boss_engine_driver::grok::is_turn_completed(value) {
+fn decode_grok_usage_object(usage: &Value, fallback_model: Option<&Value>) -> Option<RunCostSnapshot> {
+    let model_calls = count(usage, "modelCalls");
+    let raw_input = count(usage, "inputTokens");
+    let output_tokens = count(usage, "outputTokens");
+    let cache_read_tokens = count(usage, "cachedReadTokens").or_else(|| {
+        // `SessionUsageFile` (`usage.json`) carries per-model `cacheReadInputTokens`
+        // inside `modelUsage` when top-level `cachedReadTokens` is omitted.
+        usage.get("modelUsage").and_then(Value::as_object).and_then(|models| {
+            if models.is_empty() {
+                return None;
+            }
+            models.values().try_fold(0_i64, |acc, m| {
+                count(m, "cacheReadInputTokens")
+                    .or_else(|| count(m, "cachedReadTokens"))
+                    .map(|n| acc.saturating_add(n))
+            })
+        })
+    });
+    // A cancelled or rejected prompt that made 0 model calls and omitted spend
+    // fields is not a model call and must not wipe out earlier measured turns.
+    if model_calls == Some(0) && raw_input.is_none() && output_tokens.is_none() && cache_read_tokens.is_none() {
         return None;
     }
-    let update = value.pointer("/params/update")?;
-    let id = update.get("prompt_id")?.as_str()?;
-    let usage = &update["usage"];
-    let cache_read_tokens = count(usage, "cachedReadTokens");
+    if model_calls == Some(0) && raw_input == Some(0) && output_tokens == Some(0) {
+        return None;
+    }
+    let cache_creation_tokens = count(usage, "cacheCreationTokens").filter(|&n| n > 0);
     // ACP inputTokens includes cached reads. The headless JSON capture's
     // input_tokens excludes them; never apply that mapping to this dialect.
-    let input_tokens = count(usage, "inputTokens")
+    let input_tokens = raw_input
         .zip(cache_read_tokens)
         .and_then(|(input, cached)| input.checked_sub(cached))
         .filter(|n| *n >= 0);
-    let models = usage.get("modelUsage").and_then(Value::as_object);
-    let model_mixed = models.is_some_and(|models| models.len() > 1);
-    let model = models
-        .filter(|models| models.len() == 1)
-        .and_then(|models| models.keys().next())
-        .cloned();
-    Some((
-        format!("grok:{id}"),
-        RunCostSnapshot {
-            model,
-            model_mixed,
-            input_tokens,
-            cache_read_tokens,
-            // reasoningTokens is already included in outputTokens.
-            output_tokens: count(usage, "outputTokens"),
-            rounds: count(usage, "modelCalls"),
-            // `apiDurationMs` is model API latency, not turn wall time.
-            // Claude/Codex `agent_active_ms` includes tool execution;
-            // ACP turn_completed has no equivalent, and events.jsonl
-            // turn_started/turn_ended is a different file the cost
-            // tailer does not read. Leave unknown rather than
-            // understate activity as API-only milliseconds.
-            agent_active_ms: None,
-            ..Default::default()
-        },
-    ))
+    let cleaned_models: Vec<String> = usage
+        .get("modelUsage")
+        .and_then(Value::as_object)
+        .map(|models| {
+            models
+                .keys()
+                .filter_map(|key| clean_model_name(Some(key.as_str())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let model_mixed = cleaned_models.len() > 1;
+    let model = if cleaned_models.len() == 1 {
+        cleaned_models.into_iter().next()
+    } else if !model_mixed {
+        clean_model_name(fallback_model.and_then(Value::as_str))
+    } else {
+        None
+    };
+    Some(RunCostSnapshot {
+        model,
+        model_mixed,
+        input_tokens,
+        cache_creation_tokens,
+        cache_read_tokens,
+        // reasoningTokens is already included in outputTokens.
+        output_tokens,
+        rounds: model_calls,
+        // `apiDurationMs` is model API latency, not turn wall time.
+        // Claude/Codex `agent_active_ms` includes tool execution;
+        // ACP turn_completed has no equivalent, and events.jsonl
+        // turn_started/turn_ended is a different file the cost
+        // tailer does not read. Leave unknown rather than
+        // understate activity as API-only milliseconds.
+        agent_active_ms: None,
+        ..Default::default()
+    })
+}
+
+fn grok(value: &Value) -> Option<(String, RunCostSnapshot)> {
+    let (id, usage) = grok_update_id_and_usage(value)?;
+    let snapshot = decode_grok_usage_object(usage, None)?;
+    Some((format!("grok:{id}"), snapshot))
 }

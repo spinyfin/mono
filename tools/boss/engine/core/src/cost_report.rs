@@ -415,6 +415,40 @@ fn fold_record(fold: &mut RunFold, record: &CostRunRecord, want_usd: bool, gaps:
     });
 }
 
+/// Effective model attributed to a cost record: prefers the transcript-observed
+/// model when present and not Claude Code's `<synthetic>` placeholder, falling
+/// back to the execution's recorded launch model so runs whose transcript ended
+/// with `<synthetic>` or mixed subagent models (`work_runs.model IS NULL`)
+/// attribute tokens to the real model rather than `<synthetic>` or `(none)`.
+fn effective_record_model(record: &CostRunRecord) -> Option<&str> {
+    record
+        .model
+        .as_deref()
+        .filter(|m| !m.is_empty() && *m != crate::run_cost::SYNTHETIC_MODEL)
+        .or_else(|| {
+            record
+                .execution_model
+                .as_deref()
+                .filter(|m| !m.is_empty() && *m != crate::run_cost::SYNTHETIC_MODEL)
+        })
+        .or_else(|| record.model.as_deref().filter(|m| !m.is_empty()))
+}
+
+/// Model used for rate-table pricing: replaces Claude Code's `<synthetic>`
+/// placeholder with the execution's launch model when known, while keeping
+/// `None` (`model_mixed` or unrecorded) unpriced so mixed-model runs are never
+/// priced at one model's rate.
+fn priceable_record_model(record: &CostRunRecord) -> Option<&str> {
+    match record.model.as_deref().filter(|m| !m.is_empty()) {
+        Some(m) if m == crate::run_cost::SYNTHETIC_MODEL => record
+            .execution_model
+            .as_deref()
+            .filter(|em| !em.is_empty() && *em != crate::run_cost::SYNTHETIC_MODEL)
+            .or(Some(m)),
+        other => other,
+    }
+}
+
 fn record_usd(record: &CostRunRecord, want_usd: bool) -> UsdOutcome {
     if want_usd && is_credit_billed(record) {
         return UsdOutcome::Unpriceable(cause::CREDIT_BILLED_UNPRICED);
@@ -422,7 +456,7 @@ fn record_usd(record: &CostRunRecord, want_usd: bool) -> UsdOutcome {
     price_run_tokens(
         record_driver_slug(record),
         run_tokens(record),
-        record.model.as_deref(),
+        priceable_record_model(record),
         record.cache_creation_5m_tokens,
         record.cache_creation_1h_tokens,
         record.peak_context_tokens.or(record.first_call_context_tokens),
@@ -439,7 +473,7 @@ pub(crate) fn price_cost_run(record: &CostRunRecord) -> UsdOutcome {
 
 fn note_pricing_gap(record: &CostRunRecord, usd: UsdOutcome, gaps: &mut BTreeSet<String>) {
     if matches!(usd, UsdOutcome::Unpriceable(c) if !is_driver_unpriced_cause(c) && c != cause::UNMEASURED) {
-        gaps.insert(record.model.as_deref().unwrap_or(NO_MODEL_GAP_LABEL).to_owned());
+        gaps.insert(priceable_record_model(record).unwrap_or(NO_MODEL_GAP_LABEL).to_owned());
     }
 }
 
@@ -606,8 +640,8 @@ pub fn build_task_cost_report(
             }
         });
         fold_record(&mut entry.acc, record, want_usd, &mut gaps);
-        if let Some(model) = &record.model {
-            entry.models.insert(model.clone());
+        if let Some(model) = effective_record_model(record) {
+            entry.models.insert(model.to_owned());
         }
     }
 
@@ -680,7 +714,9 @@ pub fn build_window_cost_report(
             &mut gaps,
         );
         fold_record(
-            by_model.entry(label_or_none(record.model.as_deref())).or_default(),
+            by_model
+                .entry(label_or_none(effective_record_model(record)))
+                .or_default(),
             record,
             want_usd,
             &mut gaps,
@@ -850,7 +886,7 @@ pub fn build_top_cost_report(
                 .input_convention(input_convention(record_driver_slug(record)))
                 .maybe_estimated_usd(estimated_usd)
                 .unsplit_cache_write(unsplit_cache_write)
-                .maybe_model(record.model.clone())
+                .maybe_model(effective_record_model(record).map(str::to_owned))
                 .maybe_reasoning(record.reasoning.clone())
                 .maybe_started_at_epoch_s(record.started_at_epoch_s)
                 .build(),

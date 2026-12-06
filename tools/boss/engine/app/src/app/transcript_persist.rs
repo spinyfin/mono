@@ -28,6 +28,25 @@ pub(super) async fn persist_transcript_and_capture_cost(
     resolved_path: Option<&str>,
     from_cache: bool,
 ) {
+    let owned_fallback_path: Option<String>;
+    let (resolved_path, from_cache) = match resolved_path {
+        Some(path) => (Some(path), from_cache),
+        None if incoming.skip_cached_transcript() => (None, false),
+        None => match server_state
+            .work_db
+            .transcript_path_for_execution(run_id)
+            .ok()
+            .flatten()
+            .filter(|path| !path.trim().is_empty())
+        {
+            Some(persisted) => {
+                let _ = server_state.transcript_path_cache.record_if_unset(run_id, &persisted);
+                owned_fallback_path = Some(persisted);
+                (owned_fallback_path.as_deref(), true)
+            }
+            None => (None, false),
+        },
+    };
     if let Some(path) = resolved_path {
         // The second driver-originated signal named in the driver-start
         // contract: a resolved transcript path means the driver created
@@ -141,6 +160,24 @@ pub(super) async fn persist_transcript_and_capture_cost(
                     );
                     break;
                 }
+            }
+            // Grok's `Stop` hook executes immediately before `turn_completed` is
+            // appended to `updates.jsonl`. Schedule one bounded post-hook
+            // follow-up poll so a parked (`waiting_human`) Grok run still
+            // records `turn_completed` even when Grok flushes after `boss-event`
+            // returns.
+            if incoming.is_turn_boundary() && path.ends_with("updates.jsonl") {
+                let state = Arc::clone(server_state);
+                let exec_id = run_id.to_owned();
+                let path_buf = std::path::PathBuf::from(path);
+                let root_buf = containment_root.map(std::path::Path::to_owned);
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+                    let _ = state
+                        .run_cost_capture
+                        .capture_and_persist(&state.work_db, &exec_id, &path_buf, root_buf.as_deref())
+                        .await;
+                });
             }
         }
     }

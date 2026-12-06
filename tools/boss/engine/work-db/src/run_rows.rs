@@ -398,8 +398,9 @@ impl WorkDb {
                  END,
                  model = CASE
                      WHEN ?14 = 1 THEN NULL
-                     WHEN ?12 = 1 THEN COALESCE(?2, (SELECT model FROM work_executions WHERE id = ?15))
-                     ELSE COALESCE(?2, model)
+                     WHEN ?12 = 1 THEN COALESCE(NULLIF(?2, '<synthetic>'), (SELECT NULLIF(model, '<synthetic>') FROM work_executions WHERE id = ?15))
+                     WHEN ?4 IS NOT NULL THEN COALESCE(NULLIF(?2, '<synthetic>'), NULLIF(model, '<synthetic>'), (SELECT NULLIF(model, '<synthetic>') FROM work_executions WHERE id = ?15))
+                     ELSE COALESCE(NULLIF(?2, '<synthetic>'), NULLIF(model, '<synthetic>'))
                  END,
                  output_tokens = CASE WHEN ?12 = 1 THEN ?3 ELSE COALESCE(?3, output_tokens) END,
                  input_tokens = CASE WHEN ?12 = 1 THEN ?4 ELSE COALESCE(?4, input_tokens) END,

@@ -173,7 +173,13 @@ fn a_claude_call_with_no_usage_object_makes_first_call_or_peak_unknown() {
 #[test]
 fn only_a_synthesized_record_is_not_a_call() {
     let text = "{\"type\":\"assistant\",\"message\":{\"id\":\"s\",\"model\":\"<synthetic>\",\"usage\":{\"input_tokens\":0}}}\n";
-    assert_eq!(figures(&snapshot_of(text)), (None, None, None, None));
+    let mut accumulator = CostAccumulator::default();
+    accumulator.ingest(
+        Path::new("/transcript.jsonl"),
+        &serde_json::from_str(text.trim()).unwrap(),
+        false,
+    );
+    assert!(accumulator.snapshot().is_none());
 }
 
 #[test]
@@ -238,14 +244,17 @@ async fn replacing_the_transcript_rebuilds_the_context_shape() {
 fn a_codex_rollout_reports_the_last_call_prompt_and_counts_each_compaction_once() {
     let snapshot = snapshot_of(CODEX);
     // `last_token_usage.input_tokens` is the whole prompt, cached reads
-    // included: 13,999 on the first call, 14,656 on the last. Each compaction
-    // is recorded as a rollout item and as an event, and counts once.
-    assert_eq!(figures(&snapshot), (Some(13_999), Some(0), Some(14_656), Some(2)));
+    // included: 13,999 on the first call, 14,656 on the last. OpenAI does not
+    // report cache writes (`None`), and each compaction is recorded as a
+    // rollout item and as an event and counts once.
+    assert_eq!(figures(&snapshot), (Some(13_999), None, Some(14_656), Some(2)));
     // Five model-call `token_count` events with `info`, even with no
     // `task_complete` turn boundary, and deduplicated across replay.
     assert_eq!(snapshot.rounds, Some(5));
-    // The cumulative totals the run already reported are unchanged.
+    // The cumulative totals the run already reported are unchanged, while
+    // unreported OpenAI cache creation is `None` rather than a fake zero.
     assert_eq!(snapshot.input_tokens, Some(71_908));
+    assert_eq!(snapshot.cache_creation_tokens, None);
 }
 
 #[test]
@@ -312,7 +321,7 @@ fn a_codex_rollout_without_compaction_records_zero() {
         .collect();
     assert_eq!(
         figures(&snapshot_of(&text)),
-        (Some(13_999), Some(0), Some(14_656), Some(0))
+        (Some(13_999), None, Some(14_656), Some(0))
     );
 }
 

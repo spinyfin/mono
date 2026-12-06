@@ -984,3 +984,218 @@ async fn kiro_credit_replacement_survives_transient_db_failure_for_nonempty_and_
     assert_eq!(db.run_provider_credits(&run.id).unwrap(), None);
     assert!(db.provider_credit_rows(&run.id).unwrap().is_empty());
 }
+
+const CLAUDE_COMPLETED: &str = include_str!("testdata/claude_2_1_336_tui.jsonl");
+const CLAUDE_STOPPED: &str = include_str!("testdata/claude_2_1_336_aborted.jsonl");
+const CLAUDE_FAILED: &str = include_str!("testdata/claude_2_1_336_failed.jsonl");
+const CODEX_COMPLETED: &str = include_str!("testdata/codex_0_169_complete.jsonl");
+const CODEX_STOPPED: &str = include_str!("testdata/codex_0_169_aborted.jsonl");
+const CODEX_FAILED: &str = include_str!("testdata/codex_0_169_failed.jsonl");
+const GROK_FAILED: &str = include_str!("testdata/grok_1_0_70_failed.jsonl");
+const AGY_FAILED: &str = include_str!("testdata/agy_1_5_23_failed.jsonl");
+const AGY_STOPPED: &str = include_str!("testdata/agy_1_5_23_stopped.jsonl");
+
+#[test]
+fn completed_failed_and_stopped_fixtures_capture_usage_and_cache_nulls_for_all_drivers() {
+    // Claude: completed, failed (with trailing `<synthetic>` error placeholder),
+    // and stopped runs all record real model tokens and measured `0` cache writes.
+    let claude_done = parse(CLAUDE_COMPLETED);
+    assert_eq!(claude_done.input_tokens, Some(1));
+    assert_eq!(claude_done.output_tokens, Some(2));
+    assert_eq!(claude_done.cache_creation_tokens, Some(0));
+    assert_eq!(claude_done.cache_read_tokens, Some(0));
+    assert_eq!(claude_done.rounds, Some(1));
+
+    let claude_failed = parse(CLAUDE_FAILED);
+    assert_eq!(claude_failed.model.as_deref(), Some("claude-sonnet-4-5"));
+    assert_eq!(claude_failed.input_tokens, Some(420));
+    // `output_tokens` (95) includes `output_tokens_details.thinking_tokens` (41).
+    assert_eq!(claude_failed.output_tokens, Some(95));
+    assert_eq!(claude_failed.cache_creation_tokens, Some(0));
+    assert_eq!(claude_failed.cache_read_tokens, Some(12_800));
+    // Trailing `<synthetic>` 529 placeholder is not counted as a model call.
+    assert_eq!(claude_failed.rounds, Some(1));
+
+    let claude_stopped = parse(CLAUDE_STOPPED);
+    assert_eq!(claude_stopped.model.as_deref(), Some("claude-sonnet-4-5"));
+    assert_eq!(claude_stopped.input_tokens, Some(1));
+    assert_eq!(claude_stopped.output_tokens, Some(2));
+    assert_eq!(claude_stopped.cache_creation_tokens, Some(0));
+    assert_eq!(claude_stopped.rounds, Some(1));
+
+    // Codex: completed, failed, and stopped runs all record tokens while
+    // OpenAI's unreported cache writes stay `None` (`NULL`), never `0`.
+    let codex_done = parse(CODEX_COMPLETED);
+    assert_eq!(codex_done.input_tokens, Some(17_096));
+    assert_eq!(codex_done.cache_read_tokens, Some(13_440));
+    assert_eq!(codex_done.output_tokens, Some(8));
+    assert_eq!(codex_done.cache_creation_tokens, None);
+    assert_eq!(codex_done.rounds, Some(1));
+
+    let codex_failed = parse(CODEX_FAILED);
+    assert_eq!(codex_failed.model.as_deref(), Some("gpt-5.6-terra"));
+    assert_eq!(codex_failed.input_tokens, Some(16_400));
+    assert_eq!(codex_failed.cache_read_tokens, Some(12_288));
+    // `output_tokens` (140) includes `reasoning_output_tokens` (92).
+    assert_eq!(codex_failed.output_tokens, Some(140));
+    assert_eq!(codex_failed.cache_creation_tokens, None);
+    assert_eq!(codex_failed.rounds, Some(1));
+
+    let codex_stopped = parse(CODEX_STOPPED);
+    assert_eq!(codex_stopped.input_tokens, Some(17_105));
+    assert_eq!(codex_stopped.cache_read_tokens, Some(0));
+    assert_eq!(codex_stopped.output_tokens, Some(49));
+    assert_eq!(codex_stopped.cache_creation_tokens, None);
+    assert_eq!(codex_stopped.rounds, Some(1));
+
+    // Grok: stopped (`cancelled` line 1), completed (`end_turn` line 2), and
+    // failed (`error` + trailing 0-call rejected prompt) all preserve real usage
+    // with `cache_creation_tokens == None`.
+    let mut grok_lines = GROK.lines();
+    let grok_stopped = parse(grok_lines.next().unwrap());
+    assert_eq!(grok_stopped.model.as_deref(), Some("grok-4.5-build"));
+    assert_eq!(grok_stopped.input_tokens, Some(13_463 - 11_136));
+    assert_eq!(grok_stopped.cache_read_tokens, Some(11_136));
+    assert_eq!(grok_stopped.output_tokens, Some(82));
+    assert_eq!(grok_stopped.cache_creation_tokens, None);
+    assert_eq!(grok_stopped.rounds, Some(1));
+
+    let grok_done = parse(grok_lines.next().unwrap());
+    assert_eq!(grok_done.model.as_deref(), Some("grok-4.5-build"));
+    assert_eq!(grok_done.input_tokens, Some(13_599 - 13_440));
+    assert_eq!(grok_done.cache_read_tokens, Some(13_440));
+    assert_eq!(grok_done.output_tokens, Some(33));
+    assert_eq!(grok_done.cache_creation_tokens, None);
+    assert_eq!(grok_done.rounds, Some(1));
+
+    let grok_failed = parse(GROK_FAILED);
+    assert_eq!(grok_failed.model.as_deref(), Some("grok-4.6"));
+    assert_eq!(grok_failed.input_tokens, Some(15_200 - 12_800));
+    assert_eq!(grok_failed.cache_read_tokens, Some(12_800));
+    assert_eq!(grok_failed.output_tokens, Some(180));
+    assert_eq!(grok_failed.cache_creation_tokens, None);
+    // Second prompt failed with `modelCalls: 0` and omitted spend fields; must
+    // not erase the first turn's measured usage.
+    assert_eq!(grok_failed.rounds, Some(2));
+    assert_eq!(grok_failed.usage_unavailable, None);
+
+    // Antigravity (`agy` / `agy-3p`): completed, failed (`status: "ERROR"`),
+    // and stopped (`status: "CANCELED"`) all retain completed `PLANNER_RESPONSE`
+    // steps without letting the aborted final step wipe out earlier calls.
+    let agy_done = parse(AGY);
+    assert_eq!(agy_done.input_tokens, Some(20_570));
+    assert_eq!(agy_done.output_tokens, Some(109));
+    assert_eq!(agy_done.cache_creation_tokens, None);
+
+    let agy_failed = parse(AGY_FAILED);
+    assert_eq!(agy_failed.model.as_deref(), Some("gemini-4-neon"));
+    assert_eq!(agy_failed.input_tokens, Some(8_420));
+    assert_eq!(agy_failed.cache_read_tokens, Some(2_100));
+    assert_eq!(agy_failed.output_tokens, Some(134));
+    assert_eq!(agy_failed.cache_creation_tokens, None);
+    assert_eq!(agy_failed.rounds, Some(1));
+    assert_eq!(agy_failed.usage_unavailable, None);
+
+    let agy_stopped = parse(AGY_STOPPED);
+    assert_eq!(agy_stopped.model.as_deref(), Some("gemini-4-neon"));
+    assert_eq!(agy_stopped.input_tokens, Some(9_100));
+    assert_eq!(agy_stopped.cache_read_tokens, Some(3_200));
+    assert_eq!(agy_stopped.output_tokens, Some(88));
+    assert_eq!(agy_stopped.cache_creation_tokens, None);
+    assert_eq!(agy_stopped.rounds, Some(1));
+    assert_eq!(agy_stopped.usage_unavailable, None);
+}
+
+#[tokio::test]
+async fn agy_subagents_and_grok_usage_sidecar_fold_without_double_counting() {
+    let dir = tempfile::TempDir::new().unwrap();
+
+    // 1. Antigravity parent + sibling subagent conversation under durable `sessions/`.
+    let sessions = dir.path().join("agy-sessions");
+    let parent_file = sessions
+        .join("cid-parent")
+        .join(".system_generated/logs/transcript_full.jsonl");
+    let child_file = sessions
+        .join("cid-subagent")
+        .join(".system_generated/logs/transcript_full.jsonl");
+    std::fs::create_dir_all(parent_file.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(child_file.parent().unwrap()).unwrap();
+    std::fs::write(&parent_file, AGY_STOPPED).unwrap();
+    std::fs::write(
+        &child_file,
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "model": "gemini-4-neon",
+                "input_tokens": 1500,
+                "cache_read_tokens": 400,
+                "output_tokens": 22
+            })
+        ),
+    )
+    .unwrap();
+
+    let mut agy_tail = RunCostTail::default();
+    agy_tail
+        .poll(&parent_file, Some(&sessions), false, u64::MAX, SubagentSource::Local)
+        .await
+        .unwrap();
+    let agy_snap = agy_tail.snapshot().unwrap();
+    assert_eq!(agy_snap.input_tokens, Some(9_100 + 1_500));
+    assert_eq!(agy_snap.cache_read_tokens, Some(3_200 + 400));
+    assert_eq!(agy_snap.output_tokens, Some(88 + 22));
+    assert_eq!(agy_snap.rounds, Some(2));
+    // Parent context shape is never overwritten by the subagent's smaller prompt.
+    assert_eq!(agy_snap.first_call_context_tokens, Some(9_100 + 3_200));
+    assert_eq!(agy_snap.peak_context_tokens, Some(9_100 + 3_200));
+
+    // 2. Grok `usage.json` sidecar recovers a turn missing from `updates.jsonl`
+    // and deduplicates a turn already present in `updates.jsonl`.
+    let grok_dir = dir.path().join("grok-session");
+    std::fs::create_dir_all(&grok_dir).unwrap();
+    let updates_path = grok_dir.join("updates.jsonl");
+    std::fs::write(&updates_path, format!("{}\n", GROK.lines().next().unwrap())).unwrap();
+    std::fs::write(
+        grok_dir.join("usage.json"),
+        serde_json::to_string(&json!({
+            "primaryModelId": "grok-4.5-build",
+            "turns": [
+                {
+                    "turnNumber": 1,
+                    "turnId": "bd2b5cb3-efcb-4484-81e0-2fc185efcb76",
+                    "inputTokens": 13463,
+                    "cachedReadTokens": 11136,
+                    "outputTokens": 82,
+                    "modelCalls": 1,
+                    "modelUsage": {"grok-4.5-build": {"inputTokens": 13463, "cacheReadInputTokens": 11136, "outputTokens": 82}}
+                },
+                {
+                    "turnNumber": 2,
+                    "turnId": "turn-sidecar-only",
+                    "inputTokens": 5000,
+                    "cachedReadTokens": 4000,
+                    "outputTokens": 60,
+                    "modelCalls": 1,
+                    "modelUsage": {"grok-4.5-build": {"inputTokens": 5000, "cacheReadInputTokens": 4000, "outputTokens": 60}}
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut grok_tail = RunCostTail::default();
+    grok_tail
+        .poll(&updates_path, Some(&grok_dir), false, u64::MAX, SubagentSource::Local)
+        .await
+        .unwrap();
+    let grok_snap = grok_tail.snapshot().unwrap();
+    assert_eq!(grok_snap.input_tokens, Some((13_463 - 11_136) + (5_000 - 4_000)));
+    assert_eq!(grok_snap.cache_read_tokens, Some(11_136 + 4_000));
+    assert_eq!(grok_snap.output_tokens, Some(82 + 60));
+    assert_eq!(grok_snap.rounds, Some(2));
+}

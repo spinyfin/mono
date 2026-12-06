@@ -41,15 +41,15 @@ impl ServerState {
         let capture = async {
             let resolved = tokio::task::spawn_blocking(move || {
                 let driver = boss_engine_completion::driver_transcript::driver_for_spawned_execution(&db, &id)?;
-                if !matches!(driver.descriptor().name, "claude" | "codex") {
+                if !matches!(driver.descriptor().name, "claude" | "codex" | "agy" | "agy-3p") {
                     return None;
                 }
-                let path = cache
-                    .get(&id)
-                    .or_else(|| db.transcript_path_for_execution(&id).ok().flatten())?;
-                // Refuse a contained driver's read if its root cannot be resolved.
-                let root = driver.transcript_containment_root(&id).ok()?;
-                Some((driver, PathBuf::from(path), root))
+                if let Some(path) = cache.get(&id) {
+                    let root = driver.transcript_containment_root(&id).ok()?;
+                    return Some((driver, PathBuf::from(path), root));
+                }
+                let (path, root) = boss_engine_runtime::run_cost::discover_execution_transcript_path(&db, &id)?;
+                Some((driver, path, root))
             })
             .await?;
             let Some((driver, path, root)) = resolved else {

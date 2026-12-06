@@ -853,10 +853,14 @@ impl AgentDriver for GrokDriver {
     /// but if a worker ever ends up in that mode the interrupt will exhaust
     /// its attempts and fail loudly rather than silently typing into a
     /// running turn.
+    /// Interrupt is Ctrl+C (`C-c`) delivered into the tmux pane. In Grok 1.0+,
+    /// `Esc` no longer cancels a running turn (it only displays a reminder to
+    /// press Ctrl+C), whereas `C-c` cancels the active turn while keeping the
+    /// interactive TUI session open (`/quit` exits).
     fn interrupt_plan(&self) -> Option<InterruptPlan> {
         Some(InterruptPlan {
             gesture: InterruptGesture {
-                key: "Escape",
+                key: "C-c",
                 presses: 1,
                 press_interval: Duration::from_millis(120),
             },

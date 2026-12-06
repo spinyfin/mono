@@ -2590,3 +2590,53 @@ fn series_excludes_kiro_from_buckets_shares_and_ratios_and_reports_excluded_coun
     assert_eq!(report.coverage.excluded_credit_totals[0].delegated, None);
     assert!(report.pricing_gaps.is_empty());
 }
+
+#[test]
+fn synthetic_observed_model_attributes_to_launch_model_while_preserving_observed_caveat() {
+    let mut synthetic = with_model(
+        tokens(run("r_synth", "e_synth", "t1", BASE_EPOCH_S), 1_000, 100, 0, 0),
+        "<synthetic>",
+    );
+    synthetic.execution_model = Some("claude-opus".into());
+
+    let mut query = window();
+    query.group_by = vec![UsageDimension::Model];
+    let report = build_usage_rows_report(
+        &query,
+        &records(vec![synthetic], vec![task("t1", "t1", 1)]),
+        Some(&priced_only_claude),
+    );
+    assert_eq!(report.groups.len(), 1);
+    assert_eq!(report.groups[0].key[0].value, "claude-opus");
+    assert_eq!(report.overall.estimated_usd, Some(1.5));
+    assert!(report.pricing_gaps.is_empty());
+    let row = &report.groups[0].tasks[0].executions[0].runs[0];
+    assert_eq!(row.model_observed.as_deref(), Some("<synthetic>"));
+    assert!(row.caveats.iter().any(|c| c.code == caveat::SYNTHETIC_MODEL));
+}
+
+#[test]
+fn codex_with_unreported_cache_creation_is_partial_and_still_reaches_model_pricing() {
+    let mut codex = with_driver(run("r_codex", "e_codex", "t1", BASE_EPOCH_S), Some("codex"));
+    codex.input_tokens = Some(16_400);
+    codex.cache_read_tokens = Some(12_288);
+    codex.output_tokens = Some(140);
+    codex.cache_creation_tokens = None;
+    codex.run_model = Some("gpt-5.6-terra".into());
+
+    let report = build_usage_rows_report(
+        &window(),
+        &records(vec![codex], vec![task("t1", "t1", 1)]),
+        Some(&priced_only_claude),
+    );
+    let row = only_run(&report);
+    assert_eq!(row.coverage, RunCoverage::Partial);
+    assert_eq!(
+        row.caveats
+            .iter()
+            .find(|c| c.code == caveat::TOKENS_PARTIAL)
+            .and_then(|c| c.detail.as_deref()),
+        Some("not reported: cache_creation")
+    );
+    assert_eq!(row.unpriceable_cause.as_deref(), Some(cause::UNKNOWN_MODEL));
+}

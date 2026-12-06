@@ -587,7 +587,7 @@ impl boss_tmux::CommandRunner for ScriptedTmuxRunner {
         if argv.iter().any(|a| a == "#{pane_dead}") {
             return Ok(ok(if self.pane_dead { "1" } else { "0" }));
         }
-        if argv.iter().any(|a| a == "send-keys") && argv.last().map(String::as_str) == Some("Escape") {
+        if argv.iter().any(|a| a == "send-keys") && matches!(argv.last().map(String::as_str), Some("Escape" | "C-c")) {
             self.log.lock().unwrap().escape_at = Some(std::time::Instant::now());
             if let Some(cb) = &self.on_escape {
                 cb();
@@ -888,13 +888,13 @@ async fn grok_propose_done_mid_turn_cancels_open_turn_captures_usage_and_reaps_p
     let calls = runner.calls();
     let esc_pos = calls
         .iter()
-        .position(|args| args.iter().any(|a| a == "send-keys") && args.last().map(String::as_str) == Some("Escape"))
-        .expect("Escape must be sent to cancel open Grok turn");
+        .position(|args| args.iter().any(|a| a == "send-keys") && args.last().map(String::as_str) == Some("C-c"))
+        .expect("C-c must be sent to cancel open Grok turn");
     let kill_pos = calls
         .iter()
         .position(|args| args.iter().any(|a| a == "if-shell" || a == "kill-session"))
         .expect("kill-session must still run");
-    assert!(esc_pos < kill_pos, "Escape must precede kill-session: {calls:?}");
+    assert!(esc_pos < kill_pos, "C-c must precede kill-session: {calls:?}");
 
     assert_eq!(
         read_run_usage_fields(db, &execution_id),
@@ -1007,8 +1007,8 @@ async fn grok_missing_turn_completed_reaps_after_bound_with_specific_reason() {
     assert!(
         calls
             .iter()
-            .any(|args| args.iter().any(|a| a == "send-keys") && args.last().map(String::as_str) == Some("Escape")),
-        "Escape must have been sent: {calls:?}"
+            .any(|args| args.iter().any(|a| a == "send-keys") && args.last().map(String::as_str) == Some("C-c")),
+        "C-c must have been sent: {calls:?}"
     );
     assert!(
         calls
@@ -1656,5 +1656,53 @@ async fn grok_failed_ingest_usage_unavailable_write_does_not_hold_back_kill() {
     assert!(
         fields.input_tokens.is_none(),
         "persist-blocked capture must not write tokens: {fields:?}"
+    );
+}
+
+#[tokio::test]
+async fn agy_reap_captures_transcript_usage_before_killing_session() {
+    let (state, dir) = test_server_state();
+    let db = state.work_db.as_ref();
+    let product_id = create_product(db);
+    let work_item_id = create_active_chore(db, &product_id, "agy reap usage");
+    let execution_id = seed_tmux_run(db, &work_item_id, "boss-1-agy", "tok-agy", 4_194_303);
+    db.record_execution_launch_config(&execution_id, "agy", "gemini-4-neon", None)
+        .unwrap();
+
+    let transcript_path = dir
+        .path()
+        .join("agy-sessions/cid-1/.system_generated/logs/transcript_full.jsonl");
+    std::fs::create_dir_all(transcript_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &transcript_path,
+        concat!(
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon","input_tokens":8420,"cache_read_tokens":2100,"output_tokens":134}"#,
+            "\n",
+            r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"CANCELED","model":"gemini-4-neon"}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    db.set_run_transcript_path_if_unset(&execution_id, transcript_path.to_str().unwrap())
+        .unwrap();
+
+    let runner = ScriptedTmuxRunner::new("tok-agy", None);
+    let tmux =
+        boss_tmux::Tmux::with_runner_and_socket("/opt/homebrew/bin/tmux", runner, boss_tmux::TEST_SOCKET_PATH).unwrap();
+    state.set_tmux_override_for_test(tmux);
+
+    assert_eq!(
+        state.release_worker_pane(&execution_id).await,
+        PaneReleaseOutcome::Reaped
+    );
+    assert_eq!(
+        read_run_usage_fields(db, &execution_id),
+        RunUsageFields::builder()
+            .model("gemini-4-neon")
+            .input_tokens(8420)
+            .output_tokens(134)
+            .cache_read_tokens(2100)
+            .rounds(1)
+            .build(),
     );
 }

@@ -71,6 +71,8 @@ const GROK_HOOK_EVENTS: &[&str] = &[
     "PreToolUse",
     "PostToolUse",
     "Stop",
+    "StopFailure",
+    "StopCancelled",
     "Notification",
     "SessionEnd",
 ];

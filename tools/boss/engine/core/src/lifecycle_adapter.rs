@@ -428,6 +428,7 @@ impl LifecycleServices for CoreLifecycleServices {
         workspace_path: Option<&Path>,
         reason: TeardownReason,
     ) {
+        crate::run_cost::capture_final_run_cost_for_execution(&self.work_db, execution_id).await;
         crate::driver_teardown::teardown_driver_workspace(&self.work_db, execution_id, workspace_path, reason).await;
     }
 
