@@ -27,6 +27,8 @@ pub struct BgCoordinatorRecord {
     #[builder(default)]
     pub start_brief_delivered: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_brief_intent_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_delivered_handoff_write_id: Option<String>,
 }
 
@@ -67,6 +69,7 @@ impl WorkDb {
         &self,
         generation_id: &str,
         start_brief_delivered: bool,
+        start_brief_intent_id: Option<u64>,
         last_delivered_handoff_write_id: Option<&str>,
     ) -> Result<bool> {
         let Some(mut record) = self.bg_coordinator_record()? else {
@@ -76,6 +79,7 @@ impl WorkDb {
             return Ok(false);
         }
         record.start_brief_delivered = start_brief_delivered;
+        record.start_brief_intent_id = start_brief_intent_id;
         record.last_delivered_handoff_write_id = last_delivered_handoff_write_id.map(str::to_owned);
         self.save_bg_coordinator_record(&record)?;
         Ok(true)

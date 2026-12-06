@@ -965,7 +965,7 @@ pub mod gatekeeper_guard;
 mod gatekeeper_mutations;
 pub use gatekeeper_mutations::GatekeeperMutationResult;
 mod gatekeeper_resolution;
-pub use gatekeeper_resolution::MAX_GATEKEEPER_NOTES_BYTES;
+pub use gatekeeper_resolution::{BG_COORDINATOR_NOTES_KEY, MAX_GATEKEEPER_NOTES_BYTES};
 mod github_api_usage_db;
 mod github_merge_intents;
 pub mod merge_conflict_handoff;
