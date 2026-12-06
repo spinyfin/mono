@@ -239,6 +239,14 @@ impl DriverRegistry {
         self.drivers.keys().copied()
     }
 
+    /// Select only a native owner for an unpinned model override. Hosted
+    /// alternatives remain reachable through traffic allocation or a driver pin.
+    pub fn native_owner_for_model(&self, model: &str) -> Option<&'static str> {
+        self.slugs()
+            .filter(|slug| self.drivers[slug].natively_owns_model(model))
+            .min()
+    }
+
     /// Every registered slug whose [`crate::DriverDescriptor::harness`] equals
     /// `harness`, in deterministic sorted order.
     pub fn slugs_for_harness(&self, harness: &str) -> Vec<&'static str> {
@@ -324,6 +332,23 @@ mod tests {
     use super::*;
     use crate::test_support::{StubDriver, stub_descriptor};
     use crate::{Capability, CapabilitySet, SpawnRequest};
+
+    #[test]
+    fn hosted_models_do_not_claim_native_ownership() {
+        let registry = default_registry().with_driver(
+            "agy-3p",
+            Arc::new(crate::AgyDriver::new(crate::agy::AgyQuotaGroup::ThirdParty)),
+        );
+        let hosted = registry.require("agy-3p").unwrap();
+        for model in ["opus", "sonnet", "claude-opus-5-5-high", "claude-sonnet-5-5-low"] {
+            assert!(hosted.descriptor().model_menu.accepts_model(model));
+            assert!(!hosted.natively_owns_model(model));
+            assert_eq!(registry.native_owner_for_model(model), Some("claude"));
+        }
+        assert_eq!(registry.native_owner_for_model("gpt-6-astra"), Some("codex"));
+        assert_eq!(registry.native_owner_for_model("gemini-4-neon"), Some("agy"));
+        assert_eq!(registry.native_owner_for_model("unknown-model"), None);
+    }
 
     /// `progress_ingress_kind` must match the variant the wiring returns for
     /// a real config, since callers classify drivers with it instead of

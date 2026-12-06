@@ -1878,7 +1878,7 @@ pub(crate) struct ProductSetDefaultDriverArgs {
     pub(crate) selector: String,
 
     /// Agent driver slug to store as the product default (e.g. `claude`,
-    /// `copilot`, `codex`). Stored verbatim. Mutually exclusive with
+    /// `codex`, `grok`, `agy`). Stored verbatim. Mutually exclusive with
     /// `--unset`; one of the two is required.
     #[arg(long, value_name = "DRIVER", conflicts_with = "unset")]
     pub(crate) driver: Option<String>,
@@ -2277,10 +2277,10 @@ pub(crate) struct TaskCreateArgs {
     #[arg(long, value_enum)]
     pub(crate) reasoning: Option<ReasoningArg>,
 
-    /// Agent driver override (e.g. `claude`, `copilot`, `codex`).
-    /// Stored verbatim. When set, the slug passed to `--model` must be
-    /// valid for this driver; `--driver copilot --model claude-opus-4-7`
-    /// is rejected at parse time.
+    /// Agent driver override (e.g. `claude`, `codex`, `grok`, `agy`).
+    /// Stored verbatim. When set for a driver known to the CLI, the slug
+    /// passed to `--model` must be valid for this driver; `--driver codex
+    /// --model opus` is rejected at parse time.
     #[arg(long, value_name = "DRIVER")]
     pub(crate) driver: Option<String>,
 
@@ -2427,7 +2427,7 @@ pub(crate) struct ChoreCreateArgs {
     #[arg(long, value_enum)]
     pub(crate) reasoning: Option<ReasoningArg>,
 
-    /// Agent driver override (e.g. `claude`, `copilot`, `codex`).
+    /// Agent driver override (e.g. `claude`, `codex`, `grok`, `agy`).
     #[arg(long, value_name = "DRIVER")]
     pub(crate) driver: Option<String>,
 

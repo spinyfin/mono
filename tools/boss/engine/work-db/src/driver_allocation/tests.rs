@@ -155,6 +155,29 @@ fn eligibility_requires_the_capability_gate_and_launch_implemented() {
     }
 }
 
+#[test]
+fn unpinned_model_overrides_exclude_hosted_alternatives() {
+    use boss_engine_driver::{AgyDriver, DriverRegistry, agy::AgyQuotaGroup};
+    let registry =
+        DriverRegistry::default().with_driver("agy-3p", std::sync::Arc::new(AgyDriver::new(AgyQuotaGroup::ThirdParty)));
+    let eligible = |model| {
+        eligible_drivers_for_in(
+            &registry,
+            &["agy-3p", "claude", "codex", "agy"],
+            &TaskKind::Chore,
+            &ExecutionKind::ChoreImplementation,
+            model,
+            false,
+        )
+    };
+    assert!(eligible(None).contains(&"agy-3p"));
+    for model in ["opus", "sonnet", "claude-opus-5-5-high"] {
+        assert_eq!(eligible(Some(model)), vec!["claude"], "{model}");
+    }
+    assert!(eligible(Some("unknown-model")).is_empty());
+    assert_eq!(eligible(Some("gpt-6-astra")), vec!["codex"]);
+}
+
 /// The hard invariant, end to end and across every work-item kind: whatever
 /// driver a row is allocated to, the dispatch capability gate accepts that
 /// `(kind, driver)` pair — so allocation can never strand a row on a driver

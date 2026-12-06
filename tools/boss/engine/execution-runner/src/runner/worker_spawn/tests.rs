@@ -346,10 +346,36 @@ mod supervisor_tier_tests {
 mod model_driver_gate_tests {
     //! Targeted tests for [`check_model_driver_compatibility`] — the
     //! spawn-time gate that fails closed when the resolved model does not
-    //! belong to the resolved driver's `ModelMenu`. Exercises the same
-    //! `DriverRegistry::default()` the production spawn path builds, so a
-    //! driver's real vocabulary (not a stub) is what gets checked.
+    //! match the resolved driver's `ModelMenu`. Uses real driver menus,
+    //! including a test registration of the hosted Claude driver.
     use super::*;
+
+    #[test]
+    fn hosted_claude_models_pass_compatibility_without_native_ownership() {
+        let registry = crate::driver::DriverRegistry::default().with_driver(
+            "agy-3p",
+            std::sync::Arc::new(crate::driver::AgyDriver::new(
+                crate::driver::agy::AgyQuotaGroup::ThirdParty,
+            )),
+        );
+        let driver = registry.require("agy-3p").unwrap();
+        for model in ["opus", "sonnet", "claude-opus-5-5-high", "claude-sonnet-5-5-low"] {
+            assert!(!driver.natively_owns_model(model));
+            check_model_driver_compatibility(driver.descriptor(), model).unwrap();
+        }
+        for model in [
+            "fable",
+            "haiku",
+            "gpt-6-astra",
+            "gemini-4-neon",
+            "claude-opus-5-5-xhigh",
+        ] {
+            assert!(
+                check_model_driver_compatibility(driver.descriptor(), model).is_err(),
+                "{model}"
+            );
+        }
+    }
 
     #[test]
     fn rejects_a_claude_alias_dispatched_on_the_codex_driver() {

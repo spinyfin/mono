@@ -98,8 +98,9 @@ pub(crate) struct TaskUpdateArgs {
     #[arg(long = "effort-reasons", value_name = "REASONS", allow_hyphen_values = true)]
     pub(crate) effort_reasons: Option<String>,
 
-    /// Model slug for the resolved driver. Stored verbatim. Mutually
-    /// exclusive with `--unset-model`.
+    /// Model slug accepted by the selected driver. Without a driver pin,
+    /// a model override selects its native owner. Stored verbatim.
+    /// Mutually exclusive with `--unset-model`.
     #[arg(long, value_name = "SLUG", conflicts_with = "unset_model")]
     pub(crate) model: Option<String>,
 
@@ -119,7 +120,7 @@ pub(crate) struct TaskUpdateArgs {
     #[arg(long = "unset-reasoning")]
     pub(crate) unset_reasoning: bool,
 
-    /// Agent driver override (e.g. `claude`, `copilot`, `codex`).
+    /// Agent driver override (e.g. `claude`, `codex`, `grok`, `agy`).
     /// Mutually exclusive with `--unset-driver`.
     #[arg(long, value_name = "DRIVER", conflicts_with = "unset_driver")]
     pub(crate) driver: Option<String>,
