@@ -107,7 +107,7 @@ impl ProviderCreditTotals {
 
 /// How many runs folded into a measurement were intentionally unpriced under
 /// a named cause when a USD estimate was requested (for example
-/// `subscription_unpriced` or `credit_billed_unpriced`).
+/// `credit_billed_unpriced`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnpricedCauseCount {
     pub cause: String,
@@ -186,7 +186,7 @@ pub struct CostMeasurement {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_usd: Option<f64>,
     /// Number of priced runs folded into this measurement whose non-zero
-    /// cache-write tokens used the single 5-minute `cache_write` fallback
+    /// cache-write tokens used the short-retention `cache_write` fallback
     /// rate (either because no 5m/1h split was recorded or because the model
     /// entry has no separate 1h rate). `0` when no USD estimate was requested
     /// or every non-zero cache write was priced at its own lifetime rate.
@@ -206,11 +206,24 @@ pub struct CostMeasurement {
     #[builder(default)]
     pub provider_credits: Vec<ProviderCreditTotals>,
     /// Named causes explaining runs deliberately left unpriced when a USD
-    /// estimate was requested (e.g. `credit_billed_unpriced`,
-    /// `subscription_unpriced`). Empty when USD was not requested.
+    /// estimate was requested (e.g. `credit_billed_unpriced`). Empty when USD
+    /// was not requested.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]
     pub unpriced_causes: Vec<UnpricedCauseCount>,
+    /// Known tokens excluded from USD pricing. Unknown token counts are not
+    /// in this numerator or total_tokens; None means pricing was not requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unpriced_tokens: Option<i64>,
+    /// API-equivalent, proxy and context-tier disclosures for priced runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub pricing_notes: Vec<String>,
+    /// Portion of `estimated_usd` that came from API-equivalent estimates for
+    /// subscription drivers (Grok, Antigravity). Absent when no such run was
+    /// priced. Does not imply billing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_estimated_usd: Option<f64>,
 }
 
 /// One labelled slice of a [`WindowCostReport`] breakdown (by
@@ -347,8 +360,8 @@ pub struct CostTopRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_usd: Option<f64>,
     /// `true` when `estimated_usd` priced non-zero cache-write tokens at the
-    /// single 5-minute `cache_write` fallback rate rather than distinct 5m/1h
-    /// rates.
+    /// short-retention `cache_write` fallback rate (Claude 5m / OpenAI 30m)
+    /// rather than distinct lifetime rates.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[builder(default)]
     pub unsplit_cache_write: bool,

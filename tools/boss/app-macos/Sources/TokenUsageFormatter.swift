@@ -268,24 +268,43 @@ enum TokenUsageFormatter {
 
     // MARK: - USD
 
-    /// Grok and Antigravity are unpriced by driver (subscription), never
-    /// `$0.00` and never a pricing-gap warning. Other unpriceable causes
-    /// hide the figure. A priced run under half a cent is `<$0.01` so it
-    /// cannot read as free.
+    /// A priced run under half a cent is `<$0.01` so it cannot read as free.
+    /// Unpriceable runs hide the figure. Subscription API-equivalent dollars
+    /// are named beside the total when the engine reported them separately.
+    static func usd(node: TokenUsageTableNode) -> Figure? {
+        usd(
+            estimated: node.estimatedUsd,
+            partial: node.estimatedUsdPartial,
+            subscriptionEstimated: node.measurement?.subscriptionEstimatedUsd
+                ?? (node.caveats.contains { $0.code == "subscription_estimate" } ? node.estimatedUsd : nil)
+        )
+    }
+
+    static func usd(measurement: CostMeasurement) -> Figure? {
+        usd(
+            estimated: measurement.estimatedUsd,
+            partial: measurement.estimatedUsdPartial,
+            subscriptionEstimated: measurement.subscriptionEstimatedUsd
+        )
+    }
+
     static func usd(
         estimated: Double?,
         partial: Bool,
-        unpriceableCause: String?
+        subscriptionEstimated: Double?
     ) -> Figure? {
         if let estimated {
             var text = usdAmount(estimated)
+            if let subscriptionEstimated {
+                text += String(
+                    format: " (of which $%.2f API-equivalent for subscription drivers)",
+                    subscriptionEstimated
+                )
+            }
             if partial {
                 text += " (partial)"
             }
             return .known(text)
-        }
-        if unpriceableCause == "subscription_unpriced" {
-            return .unknown("unpriced (subscription)")
         }
         return nil
     }
@@ -487,6 +506,10 @@ enum TokenUsageFormatter {
         case "unpriced_model": return "unpriced model"
         case "estimate_only": return "estimate"
         case "unsplit_cache_write": return "unsplit cache write"
+        case "subscription_estimate": return "API-equivalent (subscription)"
+        case "context_price_tier": return detail ?? "context price tier"
+        case "model_price_proxy": return detail ?? "model price proxy"
+        case "unreported_cache_write": return detail ?? "cache writes not reported"
         case "overlapping_execution": return detail.map { "overlapped \($0)" } ?? "overlapping execution"
         default: return detail.map { "\(code): \($0)" } ?? code
         }
@@ -516,9 +539,17 @@ enum TokenUsageFormatter {
         case "unpriced_model":
             return "No complete price exists for this model in the estimate table."
         case "estimate_only":
-            return "USD is an estimate against an uncited rate table, not billing truth."
+            return "USD is an estimate against a sourced rate table, not billing truth."
         case "unsplit_cache_write":
-            return "Cache-write tokens were priced at the single 5-minute rate because no 5m/1h split or 1h rate was available."
+            return "Cache-write tokens were priced at the short-retention cache-write rate (Claude 5m / OpenAI 30m) because no 5m/1h split or 1h rate was available."
+        case "subscription_estimate":
+            return caveat.detail ?? "USD is an API-equivalent estimate for a subscription driver, not a billed invoice."
+        case "context_price_tier":
+            return caveat.detail ?? "The long-context price tier was selected from the recorded prompt size."
+        case "model_price_proxy":
+            return caveat.detail ?? "This model used a labelled list-price proxy."
+        case "unreported_cache_write":
+            return caveat.detail ?? "Cache writes were not reported by the provider."
         case "overlapping_execution":
             if let detail = caveat.detail, !detail.isEmpty {
                 return "This implementation execution overlapped another live implementation execution on the same work item (\(detail))."

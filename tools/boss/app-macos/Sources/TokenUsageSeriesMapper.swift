@@ -580,13 +580,6 @@ struct UsageSeriesMapper {
     func usdFlags() -> [UsageBucketFlag] {
         flags { cell in
             if cell.measurement.estimatedUsd == nil {
-                // Per engine fold.rs, subscription-billed drivers (Grok/Antigravity)
-                // are excluded by driver without setting `estimated_usd_partial`,
-                // so a measured cell with no estimate and no partial flag is
-                // subscription-unpriced rather than a pricing gap.
-                if cell.measurement.runsMeasured > 0 && !cell.measurement.estimatedUsdPartial {
-                    return .excluded
-                }
                 return .noData(unmeasured: cell.measurement, noun: "priced runs")
             }
             return cell.measurement.estimatedUsdPartial
@@ -679,9 +672,17 @@ struct UsageSeriesMapper {
             let label = groupLabel(cell.group)
             let value: String
             if let usd = cell.measurement.estimatedUsd {
-                value = TokenUsageFormatter.usdAmount(usd) + (cell.measurement.estimatedUsdPartial ? " (partial)" : "")
-            } else if cell.measurement.runsMeasured > 0 && !cell.measurement.estimatedUsdPartial {
-                value = "unpriced (subscription)"
+                var text = TokenUsageFormatter.usdAmount(usd)
+                if let subscription = cell.measurement.subscriptionEstimatedUsd {
+                    text += String(
+                        format: " (of which $%.2f API-equivalent for subscription drivers)",
+                        subscription
+                    )
+                }
+                if cell.measurement.estimatedUsdPartial {
+                    text += " (partial)"
+                }
+                value = text
             } else {
                 value = "not priced"
             }
@@ -701,9 +702,8 @@ struct UsageSeriesMapper {
 
     private enum CellVerdict {
         case complete
-        /// Intentionally excluded without warning (e.g. subscription-billed
-        /// drivers on the USD card). Neither counts as a drawn bar nor raises
-        /// a gap/floor flag.
+        /// Intentionally excluded without warning. Neither counts as a drawn
+        /// bar nor raises a gap/floor flag.
         case excluded
         case floor(String)
         case noData(unmeasured: CostMeasurement, noun: String = "token data")

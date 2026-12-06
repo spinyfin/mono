@@ -271,15 +271,58 @@ async fn completed_native_runs_are_durable_and_reported_by_driver() {
         assert!(bucket.measurement.tokens_partial);
         assert_eq!(bucket.measurement.estimated_usd, None);
     }
-    assert!(
-        report.pricing_gaps.is_empty(),
-        "subscription-billed grok/agy runs are excluded by driver, not a pricing gap"
-    );
+    // Fixture models are not in the rate table, so they remain unknown-model
+    // gaps. Missing cache writes alone do not make grok or agy runs tokens_incomplete.
+    assert_eq!(report.pricing_gaps, ["gemini-3.8-flash-low", "grok-4.5-build"]);
+    assert!(report.overall.estimated_usd_partial);
+    assert_eq!(report.overall.unpriced_tokens, Some(55957));
     assert_eq!(report.overall.total_tokens, 55957);
     assert_eq!(
         serde_json::to_value(&report).unwrap()["overall"]["cache_creation_tokens"],
         serde_json::Value::Null
     );
+}
+
+#[test]
+fn native_capture_shape_prices_subscription_models_with_unreported_cache_writes() {
+    for (driver, snapshot, model) in [
+        ("grok", parse(GROK), "grok-4.6-build"),
+        ("agy", parse(AGY), "gemini-4-neon-high"),
+        (
+            "agy-3p",
+            parse(include_str!(env!("AGY_CLAUDE_SONNET_CAPTURE"))),
+            "claude-sonnet-5-5-high",
+        ),
+    ] {
+        let mut record = record_from_snapshot("run_native", snapshot);
+        record.driver = Some(driver.to_owned());
+        record.model = Some(model.to_owned());
+        assert_eq!(record.cache_creation_tokens, None, "{driver}");
+        let report = cost_report::build_window_cost_report(0, i64::MAX, &[record], true, 0);
+        assert!(report.overall.estimated_usd.is_some(), "{driver} {model}");
+        assert_eq!(report.overall.cache_creation_tokens, None, "{driver}");
+        assert!(
+            report
+                .overall
+                .pricing_notes
+                .iter()
+                .any(|s| s == "API-equivalent estimate (subscription driver)"),
+            "{driver}: {:?}",
+            report.overall.pricing_notes
+        );
+        assert!(
+            report
+                .overall
+                .pricing_notes
+                .iter()
+                .any(|s| s.contains("cache writes were not reported")),
+            "{driver}: {:?}",
+            report.overall.pricing_notes
+        );
+        assert!(!report.overall.estimated_usd_partial, "{driver}");
+        assert!(report.pricing_gaps.is_empty(), "{driver}: {:?}", report.pricing_gaps);
+        assert_eq!(report.overall.subscription_estimated_usd, report.overall.estimated_usd);
+    }
 }
 
 #[tokio::test]

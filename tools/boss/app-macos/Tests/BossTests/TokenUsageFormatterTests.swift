@@ -109,36 +109,31 @@ final class TokenUsageFormatterTests: XCTestCase {
         XCTAssertEqual(input.text, "2,486")
     }
 
-    func testUsdEstimateNeverZeroOnUnpriceableAndSubscriptionIsUnpriced() {
-        let priced = TokenUsageFormatter.usd(estimated: 1.23, partial: false, unpriceableCause: nil)
+    func testUsdEstimateNeverZeroOnUnpriceableAndNamesSubscriptionShare() {
+        let priced = TokenUsageFormatter.usd(estimated: 1.23, partial: false, subscriptionEstimated: nil)
         XCTAssertEqual(priced?.text, "est. $1.23")
 
-        let partial = TokenUsageFormatter.usd(estimated: 4.0, partial: true, unpriceableCause: nil)
+        let partial = TokenUsageFormatter.usd(estimated: 4.0, partial: true, subscriptionEstimated: nil)
         XCTAssertEqual(partial?.text, "est. $4.00 (partial)")
 
-        let tiny = TokenUsageFormatter.usd(estimated: 0.001, partial: false, unpriceableCause: nil)
+        let tiny = TokenUsageFormatter.usd(estimated: 0.001, partial: false, subscriptionEstimated: nil)
         XCTAssertEqual(tiny?.text, "est. <$0.01")
 
         let grok = TokenUsageFormatter.usd(
-            estimated: nil,
+            estimated: 2.40,
             partial: false,
-            unpriceableCause: "subscription_unpriced"
+            subscriptionEstimated: 2.40
         )
-        XCTAssertEqual(grok?.text, "—")
-        XCTAssertEqual(grok?.annotation, "unpriced (subscription)")
+        XCTAssertEqual(
+            grok?.text,
+            "est. $2.40 (of which $2.40 API-equivalent for subscription drivers)"
+        )
         XCTAssertFalse(grok!.display.contains("$0.00"))
-
-        let agy = TokenUsageFormatter.usd(
-            estimated: nil,
-            partial: false,
-            unpriceableCause: "subscription_unpriced"
-        )
-        XCTAssertEqual(agy?.annotation, "unpriced (subscription)")
 
         let hidden = TokenUsageFormatter.usd(
             estimated: nil,
             partial: true,
-            unpriceableCause: "unknown_model"
+            subscriptionEstimated: nil
         )
         XCTAssertNil(hidden)
     }

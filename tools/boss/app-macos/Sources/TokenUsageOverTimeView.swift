@@ -302,7 +302,7 @@ struct TokenUsageOverTimeView: View {
         UsageChartCard(
             row: .estimate,
             title: "Estimated USD",
-            subtitle: "ESTIMATE, not billing truth. Subscription drivers and unpriceable runs are not priced."
+            subtitle: "ESTIMATE, not billing truth. Includes API-equivalent estimates for subscription drivers. Unpriceable and credit-billed runs are not priced."
         ) {
             EmptyView()
         } content: {

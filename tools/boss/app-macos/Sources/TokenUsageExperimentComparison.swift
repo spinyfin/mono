@@ -916,8 +916,8 @@ enum ExperimentComparisonBuilder {
         ]
 
         if estimateUsd {
-            let tUsd = groupUsdFigure(group: treatmentGroup, nodes: treatmentNodes)
-            let cUsd = groupUsdFigure(group: controlGroup, nodes: controlNodes)
+            let tUsd = groupUsdFigure(group: treatmentGroup)
+            let cUsd = groupUsdFigure(group: controlGroup)
             rows.append(ExperimentComparisonRow(
                 id: "usage-est-usd",
                 metric: "Estimated USD",
@@ -994,17 +994,12 @@ enum ExperimentComparisonBuilder {
     }
 
     private static func groupUsdFigure(
-        group: UsageGroup?,
-        nodes: [TokenUsageTableNode]
+        group: UsageGroup?
     ) -> TokenUsageFormatter.Figure {
         guard let group else {
             return .unknown("no runs")
         }
-        return TokenUsageFormatter.usd(
-            estimated: group.measurement.estimatedUsd,
-            partial: group.measurement.estimatedUsdPartial,
-            unpriceableCause: nodes.first?.unpriceableCause
-        ) ?? .unknown("unpriceable")
+        return TokenUsageFormatter.usd(measurement: group.measurement) ?? .unknown("unpriceable")
     }
 
     // MARK: - Affected stage per-run section

@@ -1041,22 +1041,60 @@ fn coverage_counts_each_caveat_once_per_run() {
 // ── USD ───────────────────────────────────────────────────────────────────
 
 #[test]
-fn usd_is_excluded_by_driver_for_subscription_drivers_even_when_the_model_name_is_priced() {
-    // The pricer would price anything: the exclusion must not rely on the model name.
+fn pricing_receives_recorded_prompt_size_never_cumulative_input() {
+    let mut record = with_model(
+        tokens(run("r", "e", "t1", BASE_EPOCH_S), 9_000_000, 100, 0, 0),
+        "gpt-6-astra",
+    );
+    for (first, peak, expected) in [
+        (None, None, None),
+        (Some(40_000), None, Some(40_000)),
+        (Some(40_000), Some(300_000), Some(300_000)),
+    ] {
+        record.first_call_context_tokens = first;
+        record.peak_context_tokens = peak;
+        let pricer = |_model: &str, tokens: PricedTokens| {
+            assert_eq!(tokens.prompt_tokens, expected);
+            Some(1.0)
+        };
+        let report = build_usage_rows_report(
+            &window(),
+            &records(vec![record.clone()], vec![task("t1", "t1", 1)]),
+            Some(&pricer),
+        );
+        assert_eq!(report.overall.estimated_usd, Some(1.0));
+        assert_eq!(report.overall.unpriced_tokens, Some(0));
+    }
+}
+
+fn native_subscription_tokens(mut record: UsageRunRecord, input: i64, output: i64, cache_read: i64) -> UsageRunRecord {
+    record.input_tokens = Some(input);
+    record.output_tokens = Some(output);
+    record.cache_creation_tokens = None;
+    record.cache_read_tokens = Some(cache_read);
+    record
+}
+
+#[test]
+fn usd_prices_subscription_drivers_with_explicit_disclosures() {
+    // Native Grok/Antigravity capture never reports cache writes.
     let agy = with_driver(
-        with_model(tokens(run("a", "ea", "t1", BASE_EPOCH_S), 1, 1, 1, 1), "gemini-4-neon"),
+        with_model(
+            native_subscription_tokens(run("a", "ea", "t1", BASE_EPOCH_S), 1, 1, 1),
+            "gemini-4-neon",
+        ),
         Some("agy"),
     );
     let grok = with_driver(
         with_model(
-            tokens(run("g", "eg", "t1", BASE_EPOCH_S + 1), 1, 1, 1, 1),
-            "grok-4.5-build",
+            native_subscription_tokens(run("g", "eg", "t1", BASE_EPOCH_S + 1), 1, 1, 1),
+            "grok-4.6-build",
         ),
         Some("grok"),
     );
     let agy_3p = with_driver(
         with_model(
-            tokens(run("a3p", "ea3p", "t1", BASE_EPOCH_S + 2), 1, 1, 1, 1),
+            native_subscription_tokens(run("a3p", "ea3p", "t1", BASE_EPOCH_S + 2), 1, 1, 1),
             "claude-sonnet-5-5-medium",
         ),
         Some("agy-3p"),
@@ -1068,13 +1106,27 @@ fn usd_is_excluded_by_driver_for_subscription_drivers_even_when_the_model_name_i
     );
     for execution in &report.tasks[0].executions {
         let row = &execution.runs[0];
-        assert_eq!(row.estimated_usd, None);
-        assert_eq!(row.unpriceable_cause.as_deref(), Some(cause::SUBSCRIPTION_UNPRICED));
+        assert_eq!(row.estimated_usd, Some(2.0));
+        assert_eq!(row.unpriceable_cause, None);
+        assert!(
+            row.caveats
+                .iter()
+                .any(|c| c.detail.as_deref() == Some("API-equivalent estimate (subscription driver)"))
+        );
+        assert!(
+            row.caveats.iter().any(|c| c.code == "unreported_cache_write"),
+            "{} missing unreported_cache_write",
+            row.run_id
+        );
+        assert_eq!(row.tokens.as_ref().unwrap().cache_creation, None);
     }
     assert_eq!(
-        report.overall.estimated_usd, None,
-        "nothing priced is None, never $0.00"
+        report.overall.estimated_usd,
+        Some(6.0),
+        "all three subscription estimates contribute"
     );
+    assert_eq!(report.overall.subscription_estimated_usd, Some(6.0));
+    assert_eq!(report.overall.cache_creation_tokens, None);
     assert!(
         !report.overall.estimated_usd_partial,
         "subscription-billed drivers must not mark aggregates partial"
@@ -1087,11 +1139,11 @@ fn usd_is_excluded_by_driver_for_subscription_drivers_even_when_the_model_name_i
         !report.coverage.notes.iter().any(|n| n.code == note::PRICING_GAPS),
         "subscription-billed drivers must not emit a pricing_gaps note"
     );
-    assert_eq!(report.coverage.runs_priceable, Some(0));
+    assert_eq!(report.coverage.runs_priceable, Some(3));
 }
 
 #[test]
-fn usd_mixed_priced_and_subscription_aggregate_is_not_partial_and_has_no_pricing_gap() {
+fn usd_unknown_subscription_model_is_a_pricing_gap() {
     let claude = with_driver(
         with_model(
             tokens(run("c", "ec", "t1", BASE_EPOCH_S), 1_000, 100, 0, 0),
@@ -1112,11 +1164,12 @@ fn usd_mixed_priced_and_subscription_aggregate_is_not_partial_and_has_no_pricing
         Some(&priced_only_claude),
     );
     assert_eq!(report.overall.estimated_usd, Some(1.5));
-    assert!(!report.overall.estimated_usd_partial);
+    assert!(report.overall.estimated_usd_partial);
+    assert_eq!(report.overall.unpriced_tokens, Some(4));
     assert_eq!(report.tasks[0].direct.estimated_usd, Some(1.5));
-    assert!(!report.tasks[0].direct.estimated_usd_partial);
-    assert!(report.pricing_gaps.is_empty());
-    assert!(!report.coverage.notes.iter().any(|n| n.code == note::PRICING_GAPS));
+    assert!(report.tasks[0].direct.estimated_usd_partial);
+    assert_eq!(report.pricing_gaps, ["grok-4.5-build"]);
+    assert!(report.coverage.notes.iter().any(|n| n.code == note::PRICING_GAPS));
     assert_eq!(report.coverage.runs_priceable, Some(1));
 }
 

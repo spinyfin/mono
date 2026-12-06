@@ -209,6 +209,12 @@ extension TokenUsageFormatter {
         if estimateUsd {
             if let estimated = overall.estimatedUsd {
                 var text = usdAmount(estimated)
+                if let subscription = overall.subscriptionEstimatedUsd {
+                    text += String(
+                        format: " (of which $%.2f API-equivalent for subscription drivers)",
+                        subscription
+                    )
+                }
                 if overall.estimatedUsdPartial {
                     text += " (partial)"
                 }

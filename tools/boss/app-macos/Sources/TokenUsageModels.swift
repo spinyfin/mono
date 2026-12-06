@@ -4,7 +4,7 @@ import Foundation
 ///
 /// Field names follow the engine's snake_case JSON via
 /// `JSONDecoder.keyDecodingStrategy = .convertFromSnakeCase`. Enum raw
-/// values match the wire strings (`task_kind`, `subscription_unpriced`)
+/// values match the wire strings (`task_kind`, `subscription_estimate`)
 /// because convertFromSnakeCase does not rewrite enum payloads.
 ///
 /// These types carry every figure the Token Usage window can show. The
@@ -198,6 +198,7 @@ struct CostMeasurement: Codable, Equatable, Hashable, Sendable {
     var runsZero: UInt32
     var totalTokens: Int64
     var estimatedUsd: Double?
+    var subscriptionEstimatedUsd: Double?
 
     init(
         usageUnavailable: [String],
@@ -215,7 +216,8 @@ struct CostMeasurement: Codable, Equatable, Hashable, Sendable {
         runsUnmeasured: UInt32,
         runsZero: UInt32,
         totalTokens: Int64,
-        estimatedUsd: Double?
+        estimatedUsd: Double?,
+        subscriptionEstimatedUsd: Double? = nil
     ) {
         self.usageUnavailable = usageUnavailable
         self.tokensPartial = tokensPartial
@@ -233,6 +235,7 @@ struct CostMeasurement: Codable, Equatable, Hashable, Sendable {
         self.runsZero = runsZero
         self.totalTokens = totalTokens
         self.estimatedUsd = estimatedUsd
+        self.subscriptionEstimatedUsd = subscriptionEstimatedUsd
     }
 
     init(from decoder: Decoder) throws {
@@ -253,6 +256,7 @@ struct CostMeasurement: Codable, Equatable, Hashable, Sendable {
         runsZero = try c.decode(UInt32.self, forKey: .runsZero)
         totalTokens = try c.decode(Int64.self, forKey: .totalTokens)
         estimatedUsd = try c.decodeIfPresent(Double.self, forKey: .estimatedUsd)
+        subscriptionEstimatedUsd = try c.decodeIfPresent(Double.self, forKey: .subscriptionEstimatedUsd)
     }
 
     static let empty = CostMeasurement(

@@ -601,7 +601,8 @@ fn coverage_emits_notes_for_every_boundary_and_pricing_gap() {
     let mut pre = run("r_pre", "e_pre", "t_pre", COMPLETED_AT_START - DAY);
     pre.driver = RecordedDriver::Unknown;
 
-    // Post-capture Grok run (recorded driver, subscription-unpriced, no active_ms).
+    // Post-capture Grok run (recorded driver, unreported cache writes, no active_ms).
+    // Missing cache writes do not make the run unpriceable.
     let mut grok = with_tokens(
         run("r_grok", "e_grok", "t_grok", DAY0 + 100),
         Some(500),
@@ -611,7 +612,7 @@ fn coverage_emits_notes_for_every_boundary_and_pricing_gap() {
         None,
     );
     grok.driver = RecordedDriver::LaunchTuple("grok".into());
-    grok.run_model = Some("grok-4.5-build".to_owned());
+    grok.run_model = Some("grok-4.6-build".to_owned());
 
     // Post-capture Claude run with an unpriced model -> pricing gap.
     let mut unpriced = with_tokens(
