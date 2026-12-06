@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use boss_client::wait_for_socket;
-use boss_engine::app::serve_with_merge_probe;
+use boss_engine::app::{ServeOverrides, serve_with_merge_probe, serve_with_overrides};
 use boss_engine::config::{RuntimeConfig, WorkConfig};
 use boss_engine::engine_control::ControlTokenFile;
 use boss_engine::merge_poller::MergeProbe;
@@ -53,6 +53,10 @@ pub struct TestEngineOptions {
     /// green/pending/red classification deterministically instead of
     /// shelling out to `gh`. `None` uses the real `CommandMergeProbe`.
     pub merge_probe: Option<Arc<dyn MergeProbe>>,
+    /// Full `ServeOverrides` bundle (e.g. fake tmux and background-coordinator
+    /// overrides). When `Some`, supersedes `merge_probe` unless `merge_probe`
+    /// on the bundle is `None`.
+    pub serve_overrides: Option<ServeOverrides>,
 }
 
 /// An in-process engine bound to a temp socket, torn down on drop.
@@ -90,9 +94,12 @@ impl TestEngine {
 
         let socket_for_serve = socket_path.clone();
         let token_for_serve = token_path.clone();
-        let merge_probe = opts.merge_probe;
+        let mut overrides = opts.serve_overrides.unwrap_or_default();
+        if overrides.merge_probe.is_none() {
+            overrides.merge_probe = opts.merge_probe;
+        }
         let join = tokio::spawn(async move {
-            serve_with_merge_probe(cfg, socket_for_serve, None, None, token_for_serve, None, merge_probe).await
+            serve_with_overrides(cfg, socket_for_serve, None, None, token_for_serve, None, overrides).await
         });
 
         if !wait_for_socket(socket_path.to_str().unwrap(), STARTUP_TIMEOUT).await {

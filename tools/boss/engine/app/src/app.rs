@@ -169,7 +169,9 @@ mod work_items;
 mod worker_events;
 
 // Re-export public items from server module for external callers.
-pub use server::{ServeOverrides, process_is_alive, run, serve, serve_with_merge_probe, serve_with_overrides};
+pub use server::{
+    BgCoordinatorOverrides, ServeOverrides, process_is_alive, run, serve, serve_with_merge_probe, serve_with_overrides,
+};
 
 use isolation::IsolationPaths;
 

@@ -58,8 +58,15 @@ impl crate::sweep_loop::SweepOutcome for SweepOutcome {
 }
 
 pub fn spawn_loop(sweep: impl Into<Arc<GatekeeperTimeoutSweep>>) -> tokio::task::JoinHandle<()> {
+    spawn_loop_with_interval(sweep, Duration::from_secs(GATEKEEPER_TIMEOUT_SWEEP_INTERVAL_SECS))
+}
+
+pub fn spawn_loop_with_interval(
+    sweep: impl Into<Arc<GatekeeperTimeoutSweep>>,
+    interval: Duration,
+) -> tokio::task::JoinHandle<()> {
     let sweep = sweep.into();
-    crate::sweep_loop::spawn_sweep_loop(Duration::from_secs(GATEKEEPER_TIMEOUT_SWEEP_INTERVAL_SECS), move || {
+    crate::sweep_loop::spawn_sweep_loop(interval, move || {
         let sweep = sweep.clone();
         async move {
             let now = boss_engine_utils::epoch_time::now_epoch_secs();

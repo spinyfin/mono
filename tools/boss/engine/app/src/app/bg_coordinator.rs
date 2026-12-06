@@ -63,7 +63,11 @@ impl ServerState {
         Some(Paths::under(root))
     }
 
-    pub(super) async fn start_bg_coordinator(self: &Arc<Self>, socket: &Path) -> anyhow::Result<()> {
+    pub(super) async fn start_bg_coordinator(
+        self: &Arc<Self>,
+        socket: &Path,
+        overrides: Option<BgCoordinatorOverrides>,
+    ) -> anyhow::Result<()> {
         self.work_db.set_bg_coordinator_available(false)?;
         let paths = self
             .resolve_bg_coordinator_paths(Some(socket))
@@ -72,6 +76,7 @@ impl ServerState {
             .lock()
             .expect("background slot mutex poisoned")
             .paths = Some(paths.clone());
+        let overrides = overrides.unwrap_or_default();
         let host = Host::builder()
             .db(self.work_db.clone())
             .tmux(self.resolve_tmux()?)
@@ -88,6 +93,7 @@ impl ServerState {
                     .get_string("bg_coordinator.effort")
                     .expect("registered effort setting"),
             )
+            .maybe_chat(overrides.chat)
             .build();
         if let Err(error) = host.register_survivor().await {
             tracing::warn!(?error, "background session registration needs supervisor recovery");
@@ -98,6 +104,10 @@ impl ServerState {
                 .feature_flags(self.feature_flags.clone())
                 .publisher(self.publisher.clone())
                 .design_docs(self.design_docs.clone())
+                .maybe_poll_interval(overrides.poll_interval)
+                .maybe_sweep_interval(overrides.sweep_interval)
+                .maybe_queued_deadline_secs(overrides.queued_deadline_secs)
+                .maybe_evaluation_deadline_secs(overrides.evaluation_deadline_secs)
                 .build(),
         );
         self.bg_coordinator
