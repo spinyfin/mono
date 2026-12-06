@@ -2,26 +2,30 @@
 //! blocker(s), and say who acts next.
 //!
 //! Cards must not stop at "waiting for X to finish" when X is itself blocked.
-//! The walk follows unmet `blocks` prerequisites and an unfinished findings
-//! revision until it reaches a node that is making progress, ready for a
-//! person, or waiting on CI / a merge queue. Cycles are reported as an error
-//! instead of looping.
+//! The walk follows unmet `blocks` prerequisites and outstanding family
+//! revisions (findings, CI-fix, conflict-fix) from the chain owner until it
+//! reaches a node that is making progress, ready for a person, or waiting on
+//! CI / a merge queue. Cycles are reported as an error instead of looping.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use rusqlite::Connection;
 
 use super::query_ensure::id_array;
-use super::review_badge::{ReviewKey, fetch_current_heads};
+use super::review_badge::{ReviewKey, review_family_cte};
 use super::work_dependencies as deps;
 use super::*;
+use boss_engine_storage_values::dispatch_wait::{
+    DISPATCH_WAIT_REASON_AUTOMATION_PAUSED, DISPATCH_WAIT_REASON_AUTOSTART_OFF,
+    DISPATCH_WAIT_REASON_AWAITING_REDISPATCH, DISPATCH_WAIT_REASON_DEFERRED, DISPATCH_WAIT_REASON_DELIBERATE_PARK,
+    DISPATCH_WAIT_REASON_DISPATCH_PAUSED, DISPATCH_WAIT_REASON_DRIVER_QUOTA, DISPATCH_WAIT_REASON_FOCUS_MODE,
+    DISPATCH_WAIT_REASON_HOST_LEASE_PARK, DISPATCH_WAIT_REASON_HUMAN_DRIVEN, DISPATCH_WAIT_REASON_HUMAN_REVIEW,
+    DISPATCH_WAIT_REASON_NOT_BEFORE, DISPATCH_WAIT_REASON_PARKED, DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT,
+    DISPATCH_WAIT_REASON_RECOVERY_ATTENTION, dispatch_wait_phrase,
+};
 use boss_github::pr_url::repo_pr_label;
 use boss_protocol::{DispatchWaitBlocker, NEXT_ACTOR_BOSS, NEXT_ACTOR_EXTERNAL, NEXT_ACTOR_HUMAN, WaitBlockerRef};
-
-/// Bound on walk depth. A longer chain is treated as a root at the last hop
-/// rather than looping.
-const MAX_DEPTH: usize = 16;
 
 /// One hop on a wait chain, or a root blocker.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
@@ -196,50 +200,48 @@ struct NodeRow {
     deleted: bool,
 }
 
+/// A live or pending execution used to classify a hop.
+#[derive(Debug, Clone, Default)]
+struct LiveExec {
+    status: String,
+    wait_reason: Option<String>,
+    not_before: Option<String>,
+    not_before_source: Option<String>,
+}
+
 #[derive(Default, bon::Builder)]
 struct WalkCache {
     nodes: HashMap<String, NodeRow>,
-    live: HashMap<String, String>,
+    live: HashMap<String, LiveExec>,
     gating: HashMap<String, Vec<String>>,
-    findings: HashMap<String, Option<String>>,
+    /// Outstanding todo/active/blocked revisions keyed by PR-family owner.
+    outstanding_revisions: HashMap<String, Vec<String>>,
     chain_root: HashMap<String, String>,
     visiting: Vec<String>,
+    /// Inner-node (depth > 0) root memos. Start-node results are not stored
+    /// here: a start with no successors is empty, while the same id reached
+    /// from another walk is a root.
     done_roots: HashMap<String, Vec<String>>,
     cycles: HashMap<String, Vec<String>>,
 }
 
 impl WalkCache {
     fn load(conn: &Connection, start_ids: &[&str]) -> Result<Self> {
-        let mut cache = Self {
-            nodes: HashMap::new(),
-            live: HashMap::new(),
-            gating: HashMap::new(),
-            findings: HashMap::new(),
-            chain_root: HashMap::new(),
-            visiting: Vec::new(),
-            done_roots: HashMap::new(),
-            cycles: HashMap::new(),
-        };
+        let mut cache = Self::default();
         let mut frontier: Vec<String> = start_ids.iter().map(|id| (*id).to_owned()).collect();
-        let mut seen: HashMap<String, ()> = HashMap::new();
-        for id in &frontier {
-            seen.insert(id.clone(), ());
-        }
-        for _ in 0..MAX_DEPTH {
-            if frontier.is_empty() {
-                break;
-            }
+        let mut seen: HashSet<String> = frontier.iter().cloned().collect();
+        while !frontier.is_empty() {
             cache.ensure_nodes(conn, &frontier)?;
             cache.ensure_live(conn, &frontier)?;
             cache.ensure_gating(conn, &frontier)?;
-            cache.ensure_findings(conn, &frontier)?;
-            // Findings ids are known before their task rows; load those rows
-            // so `findings_unfinished` can see todo/active/blocked.
-            cache.ensure_findings_nodes(conn)?;
+            cache.ensure_revisions(conn, &frontier)?;
+            // Revision ids are known before their task rows; load those rows
+            // so `revision_unfinished` can see todo/active/blocked.
+            cache.ensure_revision_nodes(conn)?;
             let mut next = Vec::new();
             for id in &frontier {
                 for succ in cache.successors(id) {
-                    if seen.insert(succ.clone(), ()).is_none() {
+                    if seen.insert(succ.clone()) {
                         next.push(succ);
                     }
                 }
@@ -292,7 +294,7 @@ impl WalkCache {
         Ok(())
     }
 
-    fn ensure_findings(&mut self, conn: &Connection, ids: &[String]) -> Result<()> {
+    fn ensure_revisions(&mut self, conn: &Connection, ids: &[String]) -> Result<()> {
         let unknown: Vec<&str> = ids
             .iter()
             .filter(|id| !self.chain_root.contains_key(id.as_str()))
@@ -308,25 +310,27 @@ impl WalkCache {
         let mut owners: Vec<String> = ids
             .iter()
             .filter_map(|id| self.chain_root.get(id).cloned())
-            .filter(|owner| !self.findings.contains_key(owner))
+            .filter(|owner| !self.outstanding_revisions.contains_key(owner))
             .collect();
         owners.sort();
         owners.dedup();
         if owners.is_empty() {
             return Ok(());
         }
-        let heads = fetch_current_heads(conn, &owners, ReviewKey::Owner)?;
+        let loaded = load_outstanding_revisions(conn, &owners)?;
         for owner in owners {
-            self.findings.insert(
-                owner.clone(),
-                heads.get(&owner).and_then(|h| h.findings_revision_id.clone()),
-            );
+            self.outstanding_revisions
+                .insert(owner.clone(), loaded.get(&owner).cloned().unwrap_or_default());
         }
         Ok(())
     }
 
-    fn ensure_findings_nodes(&mut self, conn: &Connection) -> Result<()> {
-        let ids: Vec<String> = self.findings.values().filter_map(|id| id.clone()).collect();
+    fn ensure_revision_nodes(&mut self, conn: &Connection) -> Result<()> {
+        let ids: Vec<String> = self
+            .outstanding_revisions
+            .values()
+            .flat_map(|revs| revs.iter().cloned())
+            .collect();
         if ids.is_empty() {
             return Ok(());
         }
@@ -335,13 +339,17 @@ impl WalkCache {
 
     fn successors(&self, id: &str) -> Vec<String> {
         let mut succ = self.gating.get(id).cloned().unwrap_or_default();
-        if let Some(owner) = self.chain_root.get(id)
-            && let Some(Some(findings)) = self.findings.get(owner)
-            && findings != id
-            && self.findings_unfinished(findings)
-            && !succ.contains(findings)
+        // Revision edges belong only on the chain owner. Adding them to every
+        // family member (an earlier revision R1 with findings F queued behind
+        // it) closes owner → F → R1 → F and reports a false wait cycle.
+        if self.chain_root.get(id).is_some_and(|owner| owner == id)
+            && let Some(revs) = self.outstanding_revisions.get(id)
         {
-            succ.push(findings.clone());
+            for rev in revs {
+                if rev != id && self.revision_unfinished(rev) && !succ.contains(rev) {
+                    succ.push(rev.clone());
+                }
+            }
         }
         succ
     }
@@ -359,7 +367,7 @@ impl WalkCache {
             .collect()
     }
 
-    fn findings_unfinished(&self, id: &str) -> bool {
+    fn revision_unfinished(&self, id: &str) -> bool {
         self.nodes
             .get(id)
             .is_some_and(|node| !node.deleted && matches!(node.hop.status.as_str(), "todo" | "active" | "blocked"))
@@ -387,19 +395,18 @@ impl WalkCache {
     }
 
     fn dfs(&mut self, id: &str, depth: usize) -> WalkOutcome {
-        if let Some(cycle) = self.cycles.get(id) {
-            return WalkOutcome::Cycle(cycle.clone());
-        }
-        if let Some(roots) = self.done_roots.get(id) {
-            return WalkOutcome::Roots(roots.clone());
+        if depth > 0 {
+            if let Some(cycle) = self.cycles.get(id) {
+                return WalkOutcome::Cycle(cycle.clone());
+            }
+            if let Some(roots) = self.done_roots.get(id) {
+                return WalkOutcome::Roots(roots.clone());
+            }
         }
         if self.visiting.iter().any(|seen| seen == id) {
             let mut cycle: Vec<String> = self.visiting.iter().skip_while(|seen| *seen != id).cloned().collect();
             cycle.push(id.to_owned());
             return WalkOutcome::Cycle(cycle);
-        }
-        if depth >= MAX_DEPTH {
-            return WalkOutcome::Roots(vec![id.to_owned()]);
         }
         if depth > 0 && !self.is_present(id) {
             return WalkOutcome::Roots(Vec::new());
@@ -439,26 +446,33 @@ impl WalkCache {
             }
         };
         self.visiting.pop();
-        match &outcome {
-            WalkOutcome::Cycle(ids) => {
-                self.cycles.insert(id.to_owned(), ids.clone());
-            }
-            WalkOutcome::Roots(ids) => {
-                self.done_roots.insert(id.to_owned(), ids.clone());
+        if depth > 0 {
+            match &outcome {
+                WalkOutcome::Cycle(ids) => {
+                    self.cycles.insert(id.to_owned(), ids.clone());
+                }
+                WalkOutcome::Roots(ids) => {
+                    self.done_roots.insert(id.to_owned(), ids.clone());
+                }
             }
         }
         outcome
     }
 
     fn is_root(&self, id: &str, successors: &[String]) -> bool {
-        if self.live.get(id).is_some_and(|status| !status.is_empty()) {
+        if self.live.get(id).is_some_and(|live| !live.status.is_empty()) {
             return true;
         }
         if let Some(node) = self.nodes.get(id)
             && node.hop.status == "blocked"
             && is_human_block(node.blocked_reason.as_deref())
         {
-            return true;
+            // A merge conflict with a conflict-fix revision still in the
+            // family is Boss work; walk to that revision instead of stopping
+            // as "your move".
+            if !(node.blocked_reason.as_deref() == Some("merge_conflict") && !successors.is_empty()) {
+                return true;
+            }
         }
         if let Some(node) = self.nodes.get(id)
             && node.hop.status == "in_review"
@@ -475,9 +489,9 @@ impl WalkCache {
         };
         let mut path = Vec::new();
         let mut cur = start.to_owned();
-        let mut guard = 0;
-        while guard < MAX_DEPTH {
-            guard += 1;
+        let mut seen = HashSet::new();
+        seen.insert(cur.clone());
+        loop {
             let succ = self.walkable_successors(&cur);
             if succ.is_empty() {
                 break;
@@ -489,6 +503,9 @@ impl WalkCache {
                 .unwrap_or_else(|| succ[0].clone());
             path.push(next.clone());
             if next == *target {
+                break;
+            }
+            if !seen.insert(next.clone()) {
                 break;
             }
             cur = next;
@@ -507,7 +524,7 @@ impl WalkCache {
 
     fn hop_for(&self, id: &str) -> WaitHop {
         match self.nodes.get(id) {
-            Some(node) => classified_hop(node, self.live.get(id).filter(|s| !s.is_empty()).map(String::as_str)),
+            Some(node) => classified_hop(node, self.live.get(id).filter(|live| !live.status.is_empty())),
             None => WaitHop {
                 id: id.to_owned(),
                 product_id: String::new(),
@@ -555,7 +572,7 @@ fn is_external_review_wait(node: &NodeRow) -> bool {
         || node.ci_required_state.as_deref() == Some("pending")
 }
 
-fn classified_hop(node: &NodeRow, live: Option<&str>) -> WaitHop {
+fn classified_hop(node: &NodeRow, live: Option<&LiveExec>) -> WaitHop {
     let (state, actor) = classify_state(node, live);
     let mut hop = node.hop.clone();
     hop.state_label = state;
@@ -563,24 +580,78 @@ fn classified_hop(node: &NodeRow, live: Option<&str>) -> WaitHop {
     hop
 }
 
-fn classify_state(node: &NodeRow, live: Option<&str>) -> (String, &'static str) {
-    if let Some(status) = live {
-        return match status {
-            "running" => ("running".to_owned(), NEXT_ACTOR_BOSS),
-            "waiting_human" => ("waiting for you".to_owned(), NEXT_ACTOR_HUMAN),
-            "claimed" => ("starting".to_owned(), NEXT_ACTOR_BOSS),
-            "ready" | "queued" => ("queued".to_owned(), NEXT_ACTOR_BOSS),
-            other => (other.replace('_', " "), NEXT_ACTOR_BOSS),
-        };
+fn classify_state(node: &NodeRow, live: Option<&LiveExec>) -> (String, &'static str) {
+    if let Some(live) = live {
+        return classify_live(live);
     }
     match node.hop.status.as_str() {
         "in_review" => in_review_state(node),
         "blocked" => blocked_state(node),
-        "active" => ("in progress".to_owned(), NEXT_ACTOR_BOSS),
+        "active" => (
+            dispatch_wait_phrase(DISPATCH_WAIT_REASON_AWAITING_REDISPATCH),
+            NEXT_ACTOR_BOSS,
+        ),
         "todo" if node.autostart => ("queued".to_owned(), NEXT_ACTOR_BOSS),
         "todo" => ("waiting for you to start".to_owned(), NEXT_ACTOR_HUMAN),
         "done" => ("done".to_owned(), NEXT_ACTOR_HUMAN),
         other => (other.replace('_', " "), NEXT_ACTOR_HUMAN),
+    }
+}
+
+fn classify_live(live: &LiveExec) -> (String, &'static str) {
+    match live.status.as_str() {
+        "running" => ("running".to_owned(), NEXT_ACTOR_BOSS),
+        "waiting_human" => ("waiting for you".to_owned(), NEXT_ACTOR_HUMAN),
+        "claimed" => ("starting".to_owned(), NEXT_ACTOR_BOSS),
+        "ready" | "queued" => classify_ready_live(live),
+        other => (other.replace('_', " "), NEXT_ACTOR_BOSS),
+    }
+}
+
+/// Ready/queued hold, matching [`super::queued_wait::for_ready`] without
+/// re-entering the wait-root walk.
+fn classify_ready_live(live: &LiveExec) -> (String, &'static str) {
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let future = live
+        .not_before
+        .as_deref()
+        .and_then(|raw| raw.parse::<i64>().ok())
+        .is_some_and(|epoch| epoch > now);
+    if future
+        && matches!(
+            live.not_before_source.as_deref(),
+            Some(DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT | DISPATCH_WAIT_REASON_DRIVER_QUOTA)
+        )
+    {
+        let source = live
+            .not_before_source
+            .as_deref()
+            .unwrap_or(DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT);
+        return (dispatch_wait_phrase(source), NEXT_ACTOR_EXTERNAL);
+    }
+    if let Some(reason) = live.wait_reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return (dispatch_wait_phrase(reason), actor_for_wait_reason(reason));
+    }
+    ("queued".to_owned(), NEXT_ACTOR_BOSS)
+}
+
+fn actor_for_wait_reason(reason: &str) -> &'static str {
+    match reason {
+        DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT
+        | DISPATCH_WAIT_REASON_DRIVER_QUOTA
+        | DISPATCH_WAIT_REASON_NOT_BEFORE
+        | DISPATCH_WAIT_REASON_HOST_LEASE_PARK => NEXT_ACTOR_EXTERNAL,
+        DISPATCH_WAIT_REASON_DISPATCH_PAUSED
+        | DISPATCH_WAIT_REASON_FOCUS_MODE
+        | DISPATCH_WAIT_REASON_AUTOSTART_OFF
+        | DISPATCH_WAIT_REASON_HUMAN_DRIVEN
+        | DISPATCH_WAIT_REASON_PARKED
+        | DISPATCH_WAIT_REASON_DEFERRED
+        | DISPATCH_WAIT_REASON_RECOVERY_ATTENTION
+        | DISPATCH_WAIT_REASON_DELIBERATE_PARK
+        | DISPATCH_WAIT_REASON_HUMAN_REVIEW
+        | DISPATCH_WAIT_REASON_AUTOMATION_PAUSED => NEXT_ACTOR_HUMAN,
+        _ => NEXT_ACTOR_BOSS,
     }
 }
 
@@ -611,8 +682,17 @@ fn in_review_state(node: &NodeRow) -> (String, &'static str) {
     if node.review_required_state.as_deref() == Some("changes_requested") {
         return ("changes requested".to_owned(), NEXT_ACTOR_HUMAN);
     }
+    if matches!(
+        node.review_required_state.as_deref(),
+        Some("required" | "review_required")
+    ) {
+        return (
+            dispatch_wait_phrase(DISPATCH_WAIT_REASON_HUMAN_REVIEW),
+            NEXT_ACTOR_HUMAN,
+        );
+    }
     let mergeable = node.pr_mergeable_state.as_deref() == Some("mergeable");
-    let ci_ok = matches!(node.ci_required_state.as_deref(), None | Some("success"));
+    let ci_ok = node.ci_required_state.as_deref() == Some("success");
     if mergeable && ci_ok {
         return ("ready to merge".to_owned(), NEXT_ACTOR_HUMAN);
     }
@@ -732,28 +812,85 @@ fn load_nodes(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, NodeRow
     Ok(rows)
 }
 
-fn load_live(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, String>> {
+fn load_live(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, LiveExec>> {
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let mut live: HashMap<String, String> = HashMap::new();
+    let mut live: HashMap<String, LiveExec> = HashMap::new();
     let mut stmt = conn.prepare(
-        "SELECT work_item_id, status FROM work_executions
+        "SELECT work_item_id, status, dispatch_wait_reason, dispatch_not_before,
+                dispatch_not_before_source
+         FROM work_executions
          WHERE work_item_id IN (SELECT value FROM json_each(?1))
            AND status IN ('queued', 'ready', 'claimed', 'running', 'waiting_human')",
     )?;
     let rows = stmt.query_map([id_array(ids)], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        Ok((
+            row.get::<_, String>(0)?,
+            LiveExec {
+                status: row.get(1)?,
+                wait_reason: row.get(2)?,
+                not_before: row.get(3)?,
+                not_before_source: row.get(4)?,
+            },
+        ))
     })?;
     for row in rows {
-        let (id, status) = row?;
-        let rank = live_rank(&status);
-        let replace = live.get(&id).is_none_or(|cur| live_rank(cur) < rank);
+        let (id, exec) = row?;
+        let rank = live_rank(&exec.status);
+        let replace = live.get(&id).is_none_or(|cur| live_rank(&cur.status) < rank);
         if replace {
-            live.insert(id, status);
+            live.insert(id, exec);
         }
     }
     Ok(live)
+}
+
+fn load_outstanding_revisions(conn: &Connection, owners: &[String]) -> Result<HashMap<String, Vec<String>>> {
+    if owners.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let owner_refs: Vec<&str> = owners.iter().map(String::as_str).collect();
+    let sql = format!(
+        "{family}
+         SELECT f.root, t.id
+         FROM family f CROSS JOIN tasks t ON t.id = f.id
+         WHERE t.deleted_at IS NULL
+           AND t.kind = 'revision'
+           AND t.status IN ('todo', 'active', 'blocked')",
+        family = review_family_cte("SELECT value FROM json_each(?1)", ReviewKey::Owner),
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([id_array(&owner_refs)], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut by_owner: HashMap<String, Vec<String>> = HashMap::new();
+    for row in rows {
+        let (owner, revision) = row?;
+        let revs = by_owner.entry(owner).or_default();
+        if !revs.contains(&revision) {
+            revs.push(revision);
+        }
+    }
+    Ok(by_owner)
+}
+
+/// Work items among `ids` whose latest pending execution is `waiting_dependency`.
+pub(super) fn waiting_dependency_ids(conn: &Connection, ids: &[&str]) -> Result<Vec<String>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT work_item_id FROM work_executions
+         WHERE work_item_id IN (SELECT value FROM json_each(?1))
+           AND status = 'waiting_dependency'",
+    )?;
+    let rows = stmt.query_map([id_array(ids)], |row| row.get::<_, String>(0))?;
+    let mut found = Vec::new();
+    for row in rows {
+        found.push(row?);
+    }
+    Ok(found)
 }
 
 fn live_rank(status: &str) -> u8 {

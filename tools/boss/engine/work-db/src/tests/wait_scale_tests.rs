@@ -1030,3 +1030,131 @@ fn parking_predicate_seeks_parent_for_each_outer_alias() {
         assert_recursive_graph_seeks(&conn, &[sql]);
     }
 }
+
+/// Board compute walks a shared multi-level `waiting_dependency` chain once
+/// via `resolve_among`, so extra waiters cost execution projection rather
+/// than a per-card walk of the chain.
+#[test]
+fn multi_level_waiting_dependency_chain_is_walked_once() {
+    fn seed(waiters: usize) -> (WorkDb, Vec<Task>, Vec<Task>) {
+        let db = WorkDb::open_in_memory().unwrap();
+        let product = db
+            .create_product(CreateProductInput {
+                name: format!("wait-scale-chain-{waiters}"),
+                repo_remote_url: Some("https://github.com/spinyfin/mono.git".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        let leaf = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(&product.id)
+                    .name("Leaf PR")
+                    .autostart(false)
+                    .build(),
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'in_review', pr_url = ?2, ci_required_state = 'success',
+                        pr_mergeable_state = 'mergeable', pr_head_sha = 'head' WHERE id = ?1",
+                rusqlite::params![leaf.id, "https://github.com/spinyfin/mono/pull/4499"],
+            )
+            .unwrap();
+        let mid = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(&product.id)
+                    .name("Mid")
+                    .autostart(false)
+                    .build(),
+            )
+            .unwrap();
+        let root = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(&product.id)
+                    .name("Root")
+                    .autostart(false)
+                    .build(),
+            )
+            .unwrap();
+        for (dependent, prerequisite) in [(&mid.id, &leaf.id), (&root.id, &mid.id)] {
+            db.add_dependency(AddDependencyInput {
+                dependent: dependent.clone(),
+                prerequisite: prerequisite.clone(),
+                relation: Some("blocks".to_owned()),
+            })
+            .unwrap();
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE tasks SET status = 'blocked', blocked_reason = 'dependency' WHERE id = ?1",
+                    [dependent],
+                )
+                .unwrap();
+        }
+        let mut wait_ids = Vec::new();
+        for i in 0..waiters {
+            let waiter = db
+                .create_chore(
+                    CreateChoreInput::builder()
+                        .product_id(&product.id)
+                        .name(format!("Waiter {i}"))
+                        .autostart(false)
+                        .build(),
+                )
+                .unwrap();
+            db.add_dependency(AddDependencyInput {
+                dependent: waiter.id.clone(),
+                prerequisite: root.id.clone(),
+                relation: Some("blocks".to_owned()),
+            })
+            .unwrap();
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE tasks SET status = 'blocked', blocked_reason = 'dependency' WHERE id = ?1",
+                    [&waiter.id],
+                )
+                .unwrap();
+            db.create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&waiter.id)
+                    .kind(ExecutionKind::ChoreImplementation)
+                    .status(ExecutionStatus::WaitingDependency)
+                    .build(),
+            )
+            .unwrap();
+            wait_ids.push(waiter.id);
+        }
+        let chores = query_tasks(&db.connect().unwrap(), &{
+            let mut ids = vec![leaf.id, mid.id, root.id];
+            ids.extend(wait_ids);
+            ids
+        })
+        .unwrap();
+        (db, Vec::new(), chores)
+    }
+
+    let measure = |waiters: usize| -> u64 {
+        let (db, tasks, chores) = seed(waiters);
+        let conn = db.connect().unwrap();
+        let counter = StatementCounter::install(&conn);
+        crate::dispatch_helpers::collect_task_runtimes(&conn, &tasks, &chores, 1_800_000_000).unwrap();
+        counter.total()
+    };
+
+    let one = measure(1);
+    let eight = measure(8);
+    let per_extra = (eight.saturating_sub(one)) / 7;
+    println!("wait-scale multi-level chain statements one={one} eight={eight} per_extra={per_extra}");
+    // One shared walk of the 3-level chain plus per-card execution projection.
+    // A per-card walk of the chain is several gating queries per waiter.
+    assert!(
+        per_extra <= 15,
+        "extra waiters must not re-walk the chain: one={one} eight={eight} per_extra={per_extra}"
+    );
+    assert!(eight <= 160, "eight waiters on a 3-level chain: {eight} statements");
+}

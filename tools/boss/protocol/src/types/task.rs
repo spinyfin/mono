@@ -1806,9 +1806,12 @@ pub struct DispatchWaitBlocker {
     pub next_actor: Option<String>,
 }
 
-/// Who must act next to unblock a waiting card. Same vocabulary as
-/// merge-blocked popovers (`boss` / `human`), plus `external` for CI,
-/// merge queues, and provider waits.
+/// Who must act next to unblock a waiting card: `"boss"`, `"human"`, or
+/// `"external"` (CI, a merge queue, or a provider wait). Merge-blocked
+/// popovers do not share these constants yet; mono#4312 is still open and
+/// introduces `MergeBlockingState.next_actor` separately. After that PR
+/// merges, cards and popovers should use one set of next-actor constants
+/// and the same decisions (a follow-up on the wait-root walk).
 pub const NEXT_ACTOR_BOSS: &str = "boss";
 /// The person using Boss: merge, answer a question, or clear a hold.
 pub const NEXT_ACTOR_HUMAN: &str = "human";

@@ -5,7 +5,7 @@ use crate::wait_root;
 use crate::{PrOpenState, PrStateChecker};
 use boss_protocol::{
     AddDependencyInput, CreateChoreInput, CreateExecutionInput, CreateProductInput, CreateRevisionInput, ExecutionKind,
-    ExecutionStatus, NEXT_ACTOR_BOSS, NEXT_ACTOR_HUMAN,
+    ExecutionStatus, NEXT_ACTOR_BOSS, NEXT_ACTOR_EXTERNAL, NEXT_ACTOR_HUMAN,
 };
 
 struct OpenPrChecker;
@@ -357,4 +357,456 @@ fn empty_resolve_among_is_a_no_op() {
     let conn = db.connect().unwrap();
     let resolved = wait_root::resolve_among(&conn, &[]).unwrap();
     assert!(resolved.is_empty());
+}
+
+fn hold_ready(db: &WorkDb, work_item_id: &str, reason: &str, source: &str, not_before: i64) {
+    let execution = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(work_item_id)
+                .kind(ExecutionKind::ChoreImplementation)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    db.set_dispatch_wait_reason(&execution.id, reason).unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET dispatch_not_before = ?2, dispatch_not_before_source = ?3 WHERE id = ?1",
+            rusqlite::params![execution.id, not_before.to_string(), source],
+        )
+        .unwrap();
+}
+
+/// An earlier unfinished revision with a findings revision queued behind it
+/// must not be reported as a wait cycle: revision edges belong on the owner.
+#[test]
+fn findings_revision_queued_behind_earlier_revision_is_not_a_cycle() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let product_id = product(&db, "Wait root no false cycle");
+    let parent = chore(&db, &product_id, "Owner");
+    set_in_review(
+        &db,
+        &parent.id,
+        "https://github.com/spinyfin/mono/pull/4401",
+        "success",
+        "mergeable",
+    );
+    let first = revision(&db, &parent.id, "First revision");
+    let dep = chore(&db, &product_id, "External parser");
+    set_in_review(
+        &db,
+        &dep.id,
+        "https://github.com/spinyfin/mono/pull/4402",
+        "success",
+        "mergeable",
+    );
+    block_on(&db, &first.id, &dep.id);
+    let findings = revision(&db, &parent.id, "Findings revision");
+    findings_verdict(&db, &parent.id, &findings.id);
+
+    let resolved = {
+        let conn = db.connect().unwrap();
+        wait_root::resolve(&conn, &parent.id).unwrap()
+    };
+    let caption = resolved.caption();
+    assert!(
+        !caption.starts_with("Wait cycle:"),
+        "serialized revisions must not look like a cycle: {caption}"
+    );
+    assert!(caption.contains("mono#4402"), "caption={caption}");
+    assert_eq!(resolved.cycle, None);
+    assert_eq!(
+        resolved.roots.first().map(|hop| hop.pr_label.as_deref()),
+        Some(Some("mono#4402"))
+    );
+
+    let from_first = {
+        let conn = db.connect().unwrap();
+        wait_root::resolve(&conn, &first.id).unwrap()
+    };
+    assert!(from_first.cycle.is_none(), "caption={}", from_first.caption());
+    assert!(
+        from_first.caption().contains("mono#4402"),
+        "caption={}",
+        from_first.caption()
+    );
+}
+
+/// With no findings pointer, an outstanding CI-fix revision is still walked.
+#[test]
+fn owner_without_findings_pointer_walks_blocked_ci_fix() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let product_id = product(&db, "Wait root ci-fix family");
+    let parent = chore(&db, &product_id, "Investigation owner");
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET kind = 'investigation' WHERE id = ?1", [&parent.id])
+        .unwrap();
+    set_in_review(
+        &db,
+        &parent.id,
+        "https://github.com/spinyfin/mono/pull/4403",
+        "fail",
+        "mergeable",
+    );
+    let ci_fix = revision(&db, &parent.id, "Fix CI");
+    let dep = chore(&db, &product_id, "Unblock CI tooling");
+    set_in_review(
+        &db,
+        &dep.id,
+        "https://github.com/spinyfin/mono/pull/4404",
+        "success",
+        "mergeable",
+    );
+    block_on(&db, &ci_fix.id, &dep.id);
+
+    let resolved = {
+        let conn = db.connect().unwrap();
+        wait_root::resolve(&conn, &parent.id).unwrap()
+    };
+    let caption = resolved.caption();
+    assert!(caption.contains("mono#4404"), "caption={caption}");
+    assert!(!caption.contains("findings revision to finish"), "caption={caption}");
+
+    let tree = db.get_work_tree(&product_id).unwrap();
+    let rt = runtime_of(&tree, &parent.id);
+    assert_eq!(rt.dispatch_wait_reason.as_deref(), Some("revision_pending"));
+    assert!(
+        rt.dispatch_wait_label
+            .as_deref()
+            .is_some_and(|label| label.contains("mono#4404")),
+        "label={:?}",
+        rt.dispatch_wait_label
+    );
+}
+
+/// An in-review prerequisite whose CI is being fixed is Boss work, not "your move".
+#[test]
+fn prerequisite_with_running_ci_fix_is_boss() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let product_id = product(&db, "Wait root running ci-fix");
+    let waiting = chore(&db, &product_id, "Needs the fix");
+    let parent = chore(&db, &product_id, "Broken PR");
+    set_in_review(
+        &db,
+        &parent.id,
+        "https://github.com/spinyfin/mono/pull/4405",
+        "fail",
+        "mergeable",
+    );
+    let ci_fix = revision(&db, &parent.id, "CI fix");
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'active' WHERE id = ?1", [&ci_fix.id])
+        .unwrap();
+    db.create_execution(
+        CreateExecutionInput::builder()
+            .work_item_id(&ci_fix.id)
+            .kind(ExecutionKind::CiRemediation)
+            .status(ExecutionStatus::Running)
+            .build(),
+    )
+    .unwrap();
+    block_on(&db, &waiting.id, &parent.id);
+
+    let resolved = {
+        let conn = db.connect().unwrap();
+        wait_root::resolve(&conn, &waiting.id).unwrap()
+    };
+    assert_eq!(
+        resolved.roots.first().map(|hop| hop.id.as_str()),
+        Some(ci_fix.id.as_str())
+    );
+    assert_eq!(
+        resolved.roots.first().and_then(|hop| hop.next_actor.as_deref()),
+        Some(NEXT_ACTOR_BOSS)
+    );
+    assert!(
+        resolved.caption().contains("running (Boss)"),
+        "caption={}",
+        resolved.caption()
+    );
+}
+
+/// A provider rate-limit hold on a ready run is external, not Boss progress.
+#[test]
+fn rate_limited_ready_run_is_external() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let product_id = product(&db, "Wait root rate limit");
+    let waiting = chore(&db, &product_id, "Waiting");
+    let worker = chore(&db, &product_id, "Held worker");
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'active' WHERE id = ?1", [&worker.id])
+        .unwrap();
+    hold_ready(
+        &db,
+        &worker.id,
+        "provider_rate_limit",
+        "provider_rate_limit",
+        9_999_999_999,
+    );
+    block_on(&db, &waiting.id, &worker.id);
+
+    let resolved = {
+        let conn = db.connect().unwrap();
+        wait_root::resolve(&conn, &waiting.id).unwrap()
+    };
+    let root = resolved.roots.first().expect("root");
+    assert_eq!(root.id, worker.id);
+    assert_eq!(root.next_actor.as_deref(), Some(NEXT_ACTOR_EXTERNAL));
+    assert!(
+        root.state_label.contains("provider rate limit"),
+        "state={}",
+        root.state_label
+    );
+}
+
+/// A paused ready run is a manual clearance, not Boss progress.
+#[test]
+fn paused_run_is_your_move() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let product_id = product(&db, "Wait root pause");
+    let waiting = chore(&db, &product_id, "Waiting");
+    let worker = chore(&db, &product_id, "Paused worker");
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'active' WHERE id = ?1", [&worker.id])
+        .unwrap();
+    hold_ready(&db, &worker.id, "dispatch_paused", "dispatch_paused", 0);
+    block_on(&db, &waiting.id, &worker.id);
+
+    let resolved = {
+        let conn = db.connect().unwrap();
+        wait_root::resolve(&conn, &waiting.id).unwrap()
+    };
+    let root = resolved.roots.first().expect("root");
+    assert_eq!(root.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
+    assert_eq!(root.state_label, "dispatch paused");
+}
+
+/// An active task with no live run is awaiting redispatch, not "in progress".
+#[test]
+fn active_task_with_no_run_is_awaiting_redispatch() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let product_id = product(&db, "Wait root idle active");
+    let waiting = chore(&db, &product_id, "Waiting");
+    let worker = chore(&db, &product_id, "Idle active");
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'active' WHERE id = ?1", [&worker.id])
+        .unwrap();
+    block_on(&db, &waiting.id, &worker.id);
+
+    let resolved = {
+        let conn = db.connect().unwrap();
+        wait_root::resolve(&conn, &waiting.id).unwrap()
+    };
+    let root = resolved.roots.first().expect("root");
+    assert_eq!(root.next_actor.as_deref(), Some(NEXT_ACTOR_BOSS));
+    assert_ne!(root.state_label, "in progress");
+    assert!(
+        root.state_label.contains("engine will start a new run"),
+        "state={}",
+        root.state_label
+    );
+}
+
+/// A required GitHub review with green CI is not "ready to merge".
+#[test]
+fn required_review_with_green_ci_is_human_review() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let product_id = product(&db, "Wait root required review");
+    let waiting = chore(&db, &product_id, "Waiting");
+    let pr = chore(&db, &product_id, "Needs review");
+    set_in_review(
+        &db,
+        &pr.id,
+        "https://github.com/spinyfin/mono/pull/4406",
+        "success",
+        "mergeable",
+    );
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET review_required_state = 'required' WHERE id = ?1",
+            [&pr.id],
+        )
+        .unwrap();
+    block_on(&db, &waiting.id, &pr.id);
+
+    let resolved = {
+        let conn = db.connect().unwrap();
+        wait_root::resolve(&conn, &waiting.id).unwrap()
+    };
+    let root = resolved.roots.first().expect("root");
+    assert_eq!(root.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
+    assert_ne!(root.state_label, "ready to merge");
+    assert!(root.state_label.contains("human review"), "state={}", root.state_label);
+}
+
+/// Unpolled CI is not treated as success, so a mergeable PR is not "ready to merge".
+#[test]
+fn unpolled_ci_is_not_ready_to_merge() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let product_id = product(&db, "Wait root unpolled ci");
+    let waiting = chore(&db, &product_id, "Waiting");
+    let pr = chore(&db, &product_id, "Unpolled");
+    set_in_review(
+        &db,
+        &pr.id,
+        "https://github.com/spinyfin/mono/pull/4407",
+        "success",
+        "mergeable",
+    );
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET ci_required_state = NULL WHERE id = ?1", [&pr.id])
+        .unwrap();
+    block_on(&db, &waiting.id, &pr.id);
+
+    let resolved = {
+        let conn = db.connect().unwrap();
+        wait_root::resolve(&conn, &waiting.id).unwrap()
+    };
+    let root = resolved.roots.first().expect("root");
+    assert_ne!(root.state_label, "ready to merge");
+    assert_eq!(root.state_label, "in review");
+}
+
+/// A chain longer than the old 16-hop cutoff still reaches the real blocker.
+#[test]
+fn chain_longer_than_sixteen_hops_reaches_the_real_root() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let product_id = product(&db, "Wait root deep chain");
+    let mut ids = Vec::new();
+    for i in 0..18 {
+        ids.push(chore(&db, &product_id, &format!("Hop {i}")).id);
+    }
+    set_in_review(
+        &db,
+        ids.last().unwrap(),
+        "https://github.com/spinyfin/mono/pull/4418",
+        "success",
+        "mergeable",
+    );
+    for i in 0..17 {
+        block_on(&db, &ids[i], &ids[i + 1]);
+    }
+
+    let resolved = {
+        let conn = db.connect().unwrap();
+        wait_root::resolve(&conn, &ids[0]).unwrap()
+    };
+    assert!(resolved.cycle.is_none(), "caption={}", resolved.caption());
+    assert!(
+        resolved.caption().contains("mono#4418"),
+        "caption={}",
+        resolved.caption()
+    );
+    assert_eq!(
+        resolved.roots.first().map(|hop| hop.id.as_str()),
+        Some(ids[17].as_str())
+    );
+}
+
+/// A cycle longer than 16 hops is still reported as a cycle.
+#[test]
+fn cycle_longer_than_sixteen_hops_is_reported() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let product_id = product(&db, "Wait root deep cycle");
+    let ids: Vec<String> = (0..18)
+        .map(|i| chore(&db, &product_id, &format!("Cycle {i}")).id)
+        .collect();
+    {
+        let conn = db.connect().unwrap();
+        for i in 0..18 {
+            let next = &ids[(i + 1) % 18];
+            conn.execute(
+                "INSERT INTO work_item_dependencies (dependent_id, prerequisite_id, relation, created_at)
+                 VALUES (?1, ?2, 'blocks', '1')",
+                rusqlite::params![ids[i], next],
+            )
+            .unwrap();
+        }
+        for id in &ids {
+            conn.execute(
+                "INSERT OR IGNORE INTO dependency_cycle_members (work_item_id) VALUES (?1)",
+                [id],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE tasks SET status = 'blocked', blocked_reason = 'dependency' WHERE id = ?1",
+                [id],
+            )
+            .unwrap();
+        }
+    }
+
+    let resolved = {
+        let conn = db.connect().unwrap();
+        wait_root::resolve(&conn, &ids[0]).unwrap()
+    };
+    assert!(resolved.cycle.is_some());
+    assert!(
+        resolved.caption().starts_with("Wait cycle:"),
+        "caption={}",
+        resolved.caption()
+    );
+}
+
+/// Start-node memos must not leak into inner visits (and the reverse).
+#[test]
+fn resolve_among_memo_does_not_depend_on_start_order() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let product_id = product(&db, "Wait root memo order");
+    let leaf = chore(&db, &product_id, "Leaf");
+    let waiting = chore(&db, &product_id, "Waiting on leaf");
+    block_on(&db, &waiting.id, &leaf.id);
+
+    let conn = db.connect().unwrap();
+    let leaf_first = wait_root::resolve_among(&conn, &[leaf.id.as_str(), waiting.id.as_str()]).unwrap();
+    let waiting_first = wait_root::resolve_among(&conn, &[waiting.id.as_str(), leaf.id.as_str()]).unwrap();
+
+    assert!(leaf_first.get(&leaf.id).expect("leaf").roots.is_empty());
+    assert!(waiting_first.get(&leaf.id).expect("leaf").roots.is_empty());
+    let from_waiting = leaf_first.get(&waiting.id).expect("waiting");
+    let from_waiting_alt = waiting_first.get(&waiting.id).expect("waiting");
+    assert_eq!(
+        from_waiting.roots.first().map(|hop| hop.id.as_str()),
+        Some(leaf.id.as_str())
+    );
+    assert_eq!(from_waiting.caption(), from_waiting_alt.caption());
+}
+
+/// A missing prerequisite still gates dispatch but is not named as a walk root.
+#[test]
+fn dangling_prerequisite_gates_but_is_not_a_named_root() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let product_id = product(&db, "Wait root dangling");
+    let waiting = chore(&db, &product_id, "Waiting on ghost");
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "INSERT INTO work_item_dependencies (dependent_id, prerequisite_id, relation, created_at)
+             VALUES (?1, 'task_missing', 'blocks', '1')",
+            [&waiting.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'blocked', blocked_reason = 'dependency' WHERE id = ?1",
+            [&waiting.id],
+        )
+        .unwrap();
+        assert_eq!(
+            crate::work_dependencies::gating_prereqs_for(&conn, &waiting.id).unwrap(),
+            vec!["task_missing".to_owned()]
+        );
+        let resolved = wait_root::resolve(&conn, &waiting.id).unwrap();
+        assert!(resolved.roots.is_empty(), "roots={:?}", resolved.roots);
+        assert!(resolved.cycle.is_none());
+        assert!(resolved.caption().is_empty());
+    }
 }

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use super::dispatch_admission::{
     primary_pr_awaits_review, revision_implementation_completed, work_item_is_deliberately_parked,
 };
@@ -493,8 +495,21 @@ pub(crate) fn collect_task_runtimes(
     let started = std::time::Instant::now();
     let mut runtimes = Vec::with_capacity(tasks.len() + chores.len());
     let mut queries = 0u64;
+    let ids: Vec<&str> = tasks.iter().chain(chores.iter()).map(|task| task.id.as_str()).collect();
+    let walked = wait_roots_for_board(conn, &ids)?;
     for task in tasks.iter().chain(chores.iter()) {
-        runtimes.push(compute_task_runtime(conn, &task.id, &mut queries, now, ReviewNaming::Deferred)?.runtime);
+        runtimes.push(
+            compute_task_runtime_with_walk(
+                conn,
+                &task.id,
+                &mut queries,
+                now,
+                ReviewNaming::Deferred,
+                super::queued_wait::RootWalk::Skip,
+                walked.get(&task.id),
+            )?
+            .runtime,
+        );
     }
     let computed = RuntimePhaseCost {
         cards: runtimes.len(),
@@ -597,10 +612,21 @@ pub(crate) fn compute_task_runtime(
     )
 }
 
+/// Walk every `waiting_dependency` card on a board once, then overlay each
+/// result in [`compute_task_runtime_with_walk`].
+pub(crate) fn wait_roots_for_board(
+    conn: &Connection,
+    ids: &[&str],
+) -> Result<HashMap<String, super::wait_root::WaitRoot>> {
+    let gated = super::wait_root::waiting_dependency_ids(conn, ids)?;
+    let gated_refs: Vec<&str> = gated.iter().map(String::as_str).collect();
+    super::wait_root::resolve_among(conn, &gated_refs)
+}
+
 /// [`compute_task_runtime`] with an explicit root-blocker walk. Heartbeat
 /// `queued_displays` skips the walk (the VM-step pin forbids even a batched
-/// one); board compute applies it. `precomputed` overlays a caller-batched
-/// [`super::wait_root::WaitRoot`] when the caller already walked.
+/// one); board compute applies a caller-batched [`super::wait_root::WaitRoot`]
+/// via `precomputed`.
 pub(crate) fn compute_task_runtime_with_walk(
     conn: &Connection,
     work_item_id: &str,
