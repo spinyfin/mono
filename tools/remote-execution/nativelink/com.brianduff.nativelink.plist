@@ -52,15 +52,13 @@
          one is left alone until there is no going back to it. -->
     <key>NL_WORKER_DATA</key>
     <string>USER_HOME/nativelink/v1.8</string>
-    <!-- Four slots reserve 24 GB of active work (6 GB/action). The 40 GB
-         store envelope is 18 GB content + 18 GB executable variants + 4 GB
-         transient writes. worker_disk_budget.py renders host-specific values. -->
+    <!-- Preserve each host's existing slots and indexed content cap.
+         APFS executable variants share blocks with content; transient writes
+         and work need separate headroom (../disk-budget.md). -->
     <key>NL_WORKER_SLOTS</key>
-    <string>4</string>
+    <string>10</string>
     <key>NL_WORKER_STORE_MAX_BYTES</key>
     <string>40000000000</string>
-    <key>NL_WORKER_CONTENT_MAX_BYTES</key>
-    <string>18000000000</string>
   </dict>
   <!-- Without this launchd treats the job as a background daemon and delays
        its timers: a 50 ms sleep inside an action took about 185 ms. Tests

@@ -26,6 +26,7 @@ sh_test(
         "nativelink/com.brianduff.nativelink.plist",
         "nativelink/worker-macos.json5",
         "nativelink/worker_disk_budget.py",
+        "nativelink/worker_disk_usage.py",
         "tests/worker_disk_budget_test.py",
     ],
 )

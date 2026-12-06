@@ -24,12 +24,9 @@
 //                              action directory, and a clone cannot cross
 //                              volumes.
 //   NL_WORKER_SLOTS            How many actions run at once.
-//   NL_WORKER_CONTENT_MAX_BYTES Eviction cap for indexed content only. Render
-//                              the plist with worker_disk_budget.py: it reserves
-//                              an equal allowance for content.exec plus 4 GB
-//                              for transient writes within the store budget.
-//                              NL_WORKER_STORE_MAX_BYTES is that total budget;
-//                              it is not passed to NativeLink as max_bytes.
+//   NL_WORKER_STORE_MAX_BYTES   Indexed content eviction cap. APFS executable
+//                              variants share blocks; reserve transient writes
+//                              and active work separately (../disk-budget.md).
 {
   stores: [
     {
@@ -58,7 +55,7 @@
           filesystem: {
             content_path: "${NL_WORKER_DATA}/store/content",
             temp_path: "${NL_WORKER_DATA}/store/tmp",
-            eviction_policy: { max_bytes: "${NL_WORKER_CONTENT_MAX_BYTES}" },
+            eviction_policy: { max_bytes: "${NL_WORKER_STORE_MAX_BYTES}" },
           },
         },
         fast_direction: "get",

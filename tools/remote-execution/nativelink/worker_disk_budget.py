@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render a worker plist with space for CAS executable variants and active work.
+"""Render a worker plist with reviewed store caps and existing concurrency.
 
 Reads an existing host plist and writes XML to stdout. Does not install files,
 restart services, or remove data. See ../README.md for the deployment budget.
@@ -12,12 +12,10 @@ import sys
 
 
 GB = 1_000_000_000
-# Store envelope includes content, its executable copies, and transient writes.
-# Keep zakalwe's smaller envelope; never turn an existing lower cap into a raise.
+# Indexed content cap; APFS variants share blocks, not a second full store.
+# Keep zakalwe's smaller cap; never turn an existing lower cap into a raise.
 STORE_GB = dict(anaplian=40, skaffen=40, arbitrary=40, determinist=40,
                 rascal=40, zakalwe=25)
-SLOTS = 4
-TRANSIENT_GB = 4
 
 
 def configure(plist):
@@ -30,19 +28,13 @@ def configure(plist):
         raise ValueError(f"no reviewed disk budget for {host}")
     current = int(env["NL_WORKER_STORE_MAX_BYTES"])
     budget = min(current, STORE_GB[host] * GB)
-    if budget <= TRANSIENT_GB * GB:
-        raise ValueError("store budget must exceed the 4 GB transient reserve")
-    # max_bytes accounts for content alone. NativeLink 1.8.6 keeps a separate
-    # .exec copy of each executable blob and removes it on content eviction.
-    content = (budget - TRANSIENT_GB * GB) // 2
-    if "NL_WORKER_CONTENT_MAX_BYTES" in env:
-        content = min(content, int(env["NL_WORKER_CONTENT_MAX_BYTES"]))
-    slots = min(int(env["NL_WORKER_SLOTS"]), SLOTS)
-    if content <= 0 or slots <= 0:
-        raise ValueError("content cap and worker slots must be positive")
+    # Migrate a candidate using the former split without raising its cap.
+    previous_content = env.pop("NL_WORKER_CONTENT_MAX_BYTES", None)
+    if previous_content is not None:
+        budget = min(budget, int(previous_content))
+    if budget <= 0 or int(env["NL_WORKER_SLOTS"]) <= 0:
+        raise ValueError("store cap and worker slots must be positive")
     env["NL_WORKER_STORE_MAX_BYTES"] = str(budget)
-    env["NL_WORKER_CONTENT_MAX_BYTES"] = str(content)
-    env["NL_WORKER_SLOTS"] = str(slots)
     return result
 
 
