@@ -116,7 +116,7 @@ async fn grok_stop_cancels_open_turn_and_waits_for_usage_before_kill() {
     let sent = fake.sent.lock().unwrap().clone();
     assert!(
         sent.iter()
-            .any(|args| args.iter().any(|arg| arg == "send-keys") && args.last().map(String::as_str) == Some("C-c")),
+            .any(|args| args.iter().any(|arg| arg == "send-keys") && args.last().map(String::as_str) == Some("Escape")),
         "Grok stop must send the interrupt gesture: {sent:?}"
     );
     assert!(
@@ -164,8 +164,9 @@ async fn grok_stop_times_out_within_bound_when_turn_completed_never_arrives() {
 
     let sent = fake.sent.lock().unwrap().clone();
     assert!(
-        sent.iter().any(|args| args.last().map(String::as_str) == Some("C-c")),
-        "C-c must still be sent: {sent:?}"
+        sent.iter()
+            .any(|args| args.last().map(String::as_str) == Some("Escape")),
+        "Escape must still be sent: {sent:?}"
     );
     assert!(
         !fake.killed.lock().unwrap().is_empty(),

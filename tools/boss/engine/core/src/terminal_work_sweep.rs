@@ -646,7 +646,12 @@ async fn reap_confirmed_candidates(
         // is also the half of the 2026-07-30 incident the sweep itself
         // owned: it killed the worker at 22:52:16 while the (pre-empted)
         // completion path did not reach its own teardown until 22:57:19.
-        crate::run_cost::capture_final_run_cost_for_execution(work_db, &candidate.run_id).await;
+        crate::run_cost::capture_final_run_cost_for_execution(
+            work_db,
+            &candidate.run_id,
+            crate::run_cost::process_run_cost_capture(),
+        )
+        .await;
         crate::driver_teardown::teardown_driver_workspace(
             work_db,
             &candidate.run_id,

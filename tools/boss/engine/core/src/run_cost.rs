@@ -8,12 +8,12 @@
 //! intentional: a run that is later orphaned still retains the spend observed
 //! up to its last hook.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -780,17 +780,39 @@ impl RunCostTail {
         subagent_source: SubagentSource,
     ) -> Result<bool, CaptureError> {
         self.parent_path = Some(transcript_path.to_owned());
-        let parent_outcome = self
-            .poll_file(transcript_path, containment_root, capture_provider_usage, limit)
-            .await?;
-        let mut full_replacement = parent_outcome.full_replacement;
-        if parent_outcome.credit_reconcile {
-            self.pending_credit_replacement = true;
+        let grok_sidecar = subagent_source == SubagentSource::Local
+            && transcript_path.file_name().and_then(|name| name.to_str()) == Some("updates.jsonl");
+        let sidecar_path = transcript_path.with_file_name("usage.json");
+        let sidecar_present = grok_sidecar && tokio::fs::try_exists(&sidecar_path).await.unwrap_or(false);
+        let primary_absent = transcript_absent(transcript_path);
+
+        let mut full_replacement = false;
+        if primary_absent && sidecar_present {
+            self.ensure_parent_accumulator(transcript_path);
+        } else {
+            match self
+                .poll_file(transcript_path, containment_root, capture_provider_usage, limit)
+                .await
+            {
+                Ok(outcome) => {
+                    full_replacement = outcome.full_replacement;
+                    if outcome.credit_reconcile {
+                        self.pending_credit_replacement = true;
+                    }
+                }
+                Err(error) if sidecar_present => {
+                    tracing::debug!(
+                        transcript_path = %transcript_path.display(),
+                        %error,
+                        "primary Grok transcript unreadable; recovering usage from usage.json sidecar"
+                    );
+                    self.ensure_parent_accumulator(transcript_path);
+                }
+                Err(error) => return Err(error),
+            }
         }
 
-        if subagent_source == SubagentSource::Local
-            && transcript_path.file_name().and_then(|name| name.to_str()) == Some("updates.jsonl")
-        {
+        if grok_sidecar {
             self.poll_grok_usage_sidecar(transcript_path, containment_root).await;
         }
 
@@ -894,6 +916,19 @@ impl RunCostTail {
         self.combined_accumulator().provider_credit_records()
     }
 
+    fn ensure_parent_accumulator(&mut self, transcript_path: &Path) {
+        self.tails
+            .entry(transcript_path.to_owned())
+            .or_insert_with(|| TranscriptCostTail {
+                tail: TranscriptTail::new(transcript_path.to_owned()),
+                containment_root: None,
+                accumulator: CostAccumulator::default(),
+                accumulator_generation: 0,
+                initial_poll_succeeded: false,
+            });
+    }
+
+
     async fn poll_grok_usage_sidecar(&mut self, updates_path: &Path, containment_root: Option<&Path>) {
         let usage_path = updates_path.with_file_name("usage.json");
         let bytes = match crate::transcript_tail::raw::read_tail(&usage_path, containment_root, 4 * 1024 * 1024).await {
@@ -903,6 +938,7 @@ impl RunCostTail {
         let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
             return;
         };
+        self.ensure_parent_accumulator(updates_path);
         if let Some(state) = self.tails.get_mut(updates_path) {
             state.accumulator.native.ingest_grok_usage_file(updates_path, &value);
         }
@@ -931,6 +967,15 @@ async fn read_kiro_session_json(transcript_path: &Path, containment_root: Option
     let bytes = tokio::fs::read(&session_json).await.ok()?;
     serde_json::from_slice(&bytes).ok()
 }
+
+fn transcript_absent(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+        Ok(meta) => !meta.is_file(),
+        Err(_) => false,
+    }
+}
+
 
 fn agy_sessions_dir_and_cid(transcript_path: &Path) -> Option<(PathBuf, std::ffi::OsString)> {
     if transcript_path.file_name().and_then(|n| n.to_str()) != Some("transcript_full.jsonl") {
@@ -1032,10 +1077,24 @@ pub(crate) async fn enumerate_subagent_transcripts(transcript_path: &Path) -> Re
     Ok(paths)
 }
 
-/// Process-lifetime incremental tails keyed by execution id.
+static PROCESS_CAPTURE: OnceLock<RunCostCapture> = OnceLock::new();
+static PROCESS_TAILS: OnceLock<StdMutex<HashMap<String, Arc<Mutex<RunCostTail>>>>> = OnceLock::new();
+
+fn process_cost_tails() -> &'static StdMutex<HashMap<String, Arc<Mutex<RunCostTail>>>> {
+    PROCESS_TAILS.get_or_init(Default::default)
+}
+
+/// Process-lifetime capture used by engine sweeps that have no `ServerState`.
+pub fn process_run_cost_capture() -> &'static RunCostCapture {
+    PROCESS_CAPTURE.get_or_init(RunCostCapture::new)
+}
+
+/// Handle onto the process-wide incremental tails keyed by execution id.
+///
+/// Every handle shares that map, so live-hook capture and teardown/sweep
+/// capture serialize on the same per-execution lock.
 #[derive(Default)]
 pub struct RunCostCapture {
-    inner: StdMutex<HashMap<String, Arc<Mutex<RunCostTail>>>>,
     #[cfg(any(test, feature = "test-support"))]
     persist_blocked: AtomicBool,
     #[cfg(any(test, feature = "test-support"))]
@@ -1117,7 +1176,7 @@ impl RunCostCapture {
         };
         let limit = custody_limit.unwrap_or(u64::MAX);
         let state = {
-            let mut guard = self.inner.lock().expect("run cost capture mutex poisoned");
+            let mut guard = process_cost_tails().lock().expect("run cost capture mutex poisoned");
             guard
                 .entry(execution_id.to_owned())
                 .or_insert_with(|| Arc::new(Mutex::new(RunCostTail::default())))
@@ -1181,7 +1240,7 @@ impl RunCostCapture {
     }
 
     pub fn forget(&self, execution_id: &str) {
-        self.inner
+        process_cost_tails()
             .lock()
             .expect("run cost capture mutex poisoned")
             .remove(execution_id);
@@ -1191,8 +1250,7 @@ impl RunCostCapture {
     /// Teardown uses this after capture to decide whether to drain a pending
     /// Claude native `turn_duration` row or interrupt a live open turn.
     pub async fn turn_settlement(&self, execution_id: &str) -> TurnSettlement {
-        let state = self
-            .inner
+        let state = process_cost_tails()
             .lock()
             .expect("run cost capture mutex poisoned")
             .get(execution_id)
@@ -1234,13 +1292,15 @@ pub fn discover_execution_transcript_path(
         return Some((PathBuf::from(recorded), containment_root));
     }
     let root = containment_root.as_ref()?;
-    let discovered = match driver.descriptor().name {
-        "grok" => discover_grok_transcript_in_root(execution_id, root),
-        "agy" | "agy-3p" => discover_agy_transcript_in_root(work_db, execution_id, root),
-        "codex" => discover_codex_transcript_in_root(root),
-        _ => None,
-    }?;
-    let _ = work_db.set_run_transcript_path_if_unset(execution_id, &discovered.to_string_lossy());
+    let (discovered, persist) = match driver.descriptor().name {
+        "grok" => discover_grok_transcript_in_root(execution_id, root).map(|path| (path, true))?,
+        "agy" | "agy-3p" => discover_agy_transcript_in_root(work_db, execution_id, root)?,
+        "codex" => discover_codex_transcript_in_root(work_db, execution_id, root)?,
+        _ => return None,
+    };
+    if persist {
+        let _ = work_db.set_run_transcript_path_if_unset(execution_id, &discovered.to_string_lossy());
+    }
     Some((discovered, containment_root))
 }
 
@@ -1265,7 +1325,11 @@ fn discover_grok_transcript_in_root(execution_id: &str, root: &Path) -> Option<P
     None
 }
 
-fn discover_agy_transcript_in_root(work_db: &crate::work::WorkDb, execution_id: &str, root: &Path) -> Option<PathBuf> {
+fn discover_agy_transcript_in_root(
+    work_db: &crate::work::WorkDb,
+    execution_id: &str,
+    root: &Path,
+) -> Option<(PathBuf, bool)> {
     if let Some(cid) = work_db
         .get_run_progress_session_identity(execution_id)
         .ok()
@@ -1278,7 +1342,7 @@ fn discover_agy_transcript_in_root(work_db: &crate::work::WorkDb, execution_id: 
             .join("logs")
             .join("transcript_full.jsonl");
         if claimed.exists() {
-            return Some(claimed);
+            return Some((claimed, true));
         }
     }
     let entries = std::fs::read_dir(root).ok()?;
@@ -1296,30 +1360,59 @@ fn discover_agy_transcript_in_root(work_db: &crate::work::WorkDb, execution_id: 
         if let Ok(meta) = std::fs::symlink_metadata(&candidate)
             && meta.is_file()
         {
-            let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            found.push((mtime, candidate));
+            let started = agy_first_record_time(&candidate)
+                .unwrap_or_else(|| meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH));
+            found.push((started, candidate));
         }
     }
-    // Parent conversation starts first; sibling subagent transcripts are folded
-    // by `enumerate_agy_subagent_transcripts`.
     found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    found.into_iter().next().map(|(_, path)| path)
+    match found.len() {
+        0 => None,
+        1 => found.into_iter().next().map(|(_, path)| (path, true)),
+        // Several conversations: the parent is the one whose first record is
+        // earliest. Do not persist the heuristic; the parent keeps appending
+        // after subagents finish, so mtime is not identity.
+        _ => found.into_iter().next().map(|(_, path)| (path, false)),
+    }
 }
 
-fn discover_codex_transcript_in_root(root: &Path) -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    collect_files_bounded(root, 5, &mut candidates);
-    let mut rollouts: Vec<(std::time::SystemTime, PathBuf)> = candidates
-        .into_iter()
-        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("jsonl"))
-        .filter_map(|path| {
-            let meta = std::fs::symlink_metadata(&path).ok()?;
-            meta.is_file()
-                .then(|| (meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH), path))
-        })
-        .collect();
-    rollouts.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    rollouts.pop().map(|(_, path)| path)
+fn agy_first_record_time(path: &Path) -> Option<std::time::SystemTime> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let line = text.lines().find(|line| !line.trim().is_empty())?;
+    let value: Value = serde_json::from_str(line).ok()?;
+    let stamp = value
+        .get("created_at")
+        .or_else(|| value.get("timestamp"))
+        .and_then(Value::as_str)?;
+    chrono::DateTime::parse_from_rfc3339(stamp)
+        .ok()
+        .map(|time| std::time::SystemTime::from(time.with_timezone(&chrono::Utc)))
+}
+
+fn discover_codex_transcript_in_root(
+    work_db: &crate::work::WorkDb,
+    execution_id: &str,
+    root: &Path,
+) -> Option<(PathBuf, bool)> {
+    let workspace = work_db
+        .get_execution(execution_id)
+        .ok()?
+        .workspace_path
+        .filter(|path| !path.trim().is_empty())?;
+    let ingress = crate::driver::AgentJsonlFileIngress {
+        directory: root.to_owned(),
+        filename_prefix: "rollout-".to_owned(),
+        filename_suffix: ".jsonl".to_owned(),
+        workspace_path: PathBuf::from(workspace),
+    };
+    let prepared = crate::driver::discovery::PreparedSource::with_baseline(ingress, HashSet::new()).ok()?;
+    let scan = crate::driver::discovery::scan_once(&prepared).ok()?;
+    match scan.matched.len() {
+        1 => scan.matched.into_iter().next().map(|candidate| (candidate.path, true)),
+        // Several validated rollouts: live ingress leaves this ambiguous rather
+        // than binding the newest mtime. Final capture does the same.
+        _ => None,
+    }
 }
 
 fn collect_files_bounded(dir: &Path, max_depth: usize, out: &mut Vec<PathBuf>) {
@@ -1354,7 +1447,11 @@ fn collect_files_bounded(dir: &Path, max_depth: usize, out: &mut Vec<PathBuf>) {
 /// Best-effort final transcript cost capture before an execution's driver state
 /// is torn down. Ensures runs that fail, crash, time out, or are orphaned
 /// without a live completion hook still persist every model call on disk.
-pub async fn capture_final_run_cost_for_execution(work_db: &crate::work::WorkDb, execution_id: &str) {
+pub async fn capture_final_run_cost_for_execution(
+    work_db: &crate::work::WorkDb,
+    execution_id: &str,
+    capture: &RunCostCapture,
+) {
     let db = work_db.clone();
     let id = execution_id.to_owned();
     let resolved = match tokio::task::spawn_blocking(move || discover_execution_transcript_path(&db, &id)).await {
@@ -1370,12 +1467,11 @@ pub async fn capture_final_run_cost_for_execution(work_db: &crate::work::WorkDb,
     if !exists {
         return;
     }
-    let capture = RunCostCapture::new();
     if let Err(error) = capture
         .capture_and_persist(work_db, execution_id, &path, containment_root.as_deref())
         .await
     {
-        tracing::debug!(
+        tracing::warn!(
             execution_id,
             transcript_path = %path.display(),
             %error,

@@ -638,7 +638,7 @@ pub fn price_run_tokens(
 /// observed transcript model unless it is empty or `<synthetic>`, falling back
 /// to the execution's launch model when known, and preserving `<synthetic>`
 /// only when no launch model was recorded.
-pub(crate) fn effective_run_model<'a>(run_model: Option<&'a str>, execution_model: Option<&'a str>) -> Option<&'a str> {
+pub fn effective_run_model<'a>(run_model: Option<&'a str>, execution_model: Option<&'a str>) -> Option<&'a str> {
     run_model
         .filter(|m| !m.is_empty() && *m != SYNTHETIC_MODEL)
         .or_else(|| execution_model.filter(|m| !m.is_empty() && *m != SYNTHETIC_MODEL))
@@ -648,7 +648,7 @@ pub(crate) fn effective_run_model<'a>(run_model: Option<&'a str>, execution_mode
 /// Model used for rate-table pricing: replaces `<synthetic>` with the
 /// execution's launch model when known, while keeping `None` (`model_mixed` or
 /// unrecorded) unpriced so mixed-model runs are never priced at one model's rate.
-pub(crate) fn priceable_run_model<'a>(run_model: Option<&'a str>, execution_model: Option<&'a str>) -> Option<&'a str> {
+pub fn priceable_run_model<'a>(run_model: Option<&'a str>, execution_model: Option<&'a str>) -> Option<&'a str> {
     match run_model.filter(|m| !m.is_empty()) {
         Some(m) if m == SYNTHETIC_MODEL => execution_model
             .filter(|em| !em.is_empty() && *em != SYNTHETIC_MODEL)

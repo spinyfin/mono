@@ -32,18 +32,19 @@ use boss_protocol::{NormalizeError, WorkerEvent, normalize_hook_event};
 use crate::ProgressSessionNormalizer;
 
 /// Grok's snake_case `hookEventName` values -> Boss's canonical PascalCase
-/// `hook_event_name`. All fourteen events documented in Grok's bundled hooks
-/// guide; the decision-vocabulary spike observed six
-/// (`session_start`, `user_prompt_submit`, `pre_tool_use`, `post_tool_use`,
-/// `stop`, `notification`) on the wire. The other eight
-/// (`session_end`, `post_tool_use_failure`, `permission_denied`,
-/// `stop_failure`, `subagent_start`, `subagent_stop`, `pre_compact`,
-/// `post_compact`) are documented but unobserved — included here so a
-/// canonicalised payload reaches [`normalize_hook_event`] under its real
-/// PascalCase name rather than an untranslated snake_case string; whether
-/// that name is one `normalize_hook_event` recognises is a separate
-/// question the shared function already answers (`SessionEnd` is; the
-/// remaining seven are not — see module tests).
+/// `hook_event_name`. The bundled hooks guide documents fourteen events; this
+/// table also maps `stop_cancelled` (observed in Grok 1.0+). The
+/// decision-vocabulary spike observed six on the wire (`session_start`,
+/// `user_prompt_submit`, `pre_tool_use`, `post_tool_use`, `stop`,
+/// `notification`). Seven of those names map onto a [`WorkerEvent`] variant
+/// directly (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`,
+/// `Stop`, `Notification`, `SessionEnd`). `StopFailure` and `StopCancelled`
+/// are remapped to `Notification` so failed/cancelled turns still reach cost
+/// capture. The remaining documented names (`post_tool_use_failure`,
+/// `permission_denied`, `subagent_start`, `subagent_stop`, `pre_compact`,
+/// `post_compact`) are included so a canonicalised payload reaches
+/// [`normalize_hook_event`] under its real PascalCase name; they come back as
+/// [`NormalizeError::UnknownEvent`] and are ignored-with-logging.
 const EVENT_NAME_MAP: &[(&str, &str)] = &[
     ("session_start", "SessionStart"),
     ("user_prompt_submit", "UserPromptSubmit"),
@@ -170,8 +171,9 @@ fn canonicalize(raw: &Value) -> Result<Value, NormalizeError> {
 /// Canonicalise one raw Grok hook payload and decode it via the shared,
 /// dialect-agnostic [`normalize_hook_event`].
 ///
-/// An unrecognised (but well-formed) `hook_event_name` — Grok documents
-/// fourteen events; only seven map onto a [`WorkerEvent`] variant — comes
+/// An unrecognised (but well-formed) `hook_event_name` — seven of the
+/// documented events map onto a [`WorkerEvent`] variant; `StopFailure` and
+/// `StopCancelled` are forwarded as `Notification`; the rest come
 /// back as [`NormalizeError::UnknownEvent`] from the shared function. That
 /// is logged and returned as-is: **ignored-with-logging, not rejected**.
 /// Never silently drop a payload that fails to parse for any other reason

@@ -1581,7 +1581,12 @@ async fn execute_auto_reap(
     }
 
     // 3. Final cost capture & driver teardown.
-    crate::run_cost::capture_final_run_cost_for_execution(work_db, execution_id).await;
+    crate::run_cost::capture_final_run_cost_for_execution(
+        work_db,
+        execution_id,
+        crate::run_cost::process_run_cost_capture(),
+    )
+    .await;
     crate::driver_teardown::teardown_driver_workspace(
         work_db,
         execution_id,
@@ -1816,7 +1821,12 @@ async fn run_cadence_fallback(
     // driver-owned state outside the workspace. `mark_execution_orphaned`
     // preserves `workspace_path`, so the pre-call `execution` snapshot
     // is still current.
-    crate::run_cost::capture_final_run_cost_for_execution(work_db, execution_id).await;
+    crate::run_cost::capture_final_run_cost_for_execution(
+        work_db,
+        execution_id,
+        crate::run_cost::process_run_cost_capture(),
+    )
+    .await;
     crate::driver_teardown::teardown_driver_workspace(
         work_db,
         execution_id,

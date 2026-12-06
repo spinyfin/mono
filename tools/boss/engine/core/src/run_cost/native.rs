@@ -18,10 +18,22 @@ use serde_json::{Map, Value};
 use super::context_shape::CallContext;
 use super::{RunCostSnapshot, SYNTHETIC_MODEL, nonnegative_i64};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeRecordOrigin {
+    Transcript,
+    Sidecar,
+}
+
+#[derive(Debug, Clone)]
+struct NativeRecord {
+    origin: NativeRecordOrigin,
+    snapshot: RunCostSnapshot,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct NativeUsage {
     // Step indices and prompt IDs are scoped to a transcript, never the process.
-    records: BTreeMap<(PathBuf, String), RunCostSnapshot>,
+    records: BTreeMap<(PathBuf, String), NativeRecord>,
     kiro: KiroCredits,
 }
 
@@ -52,7 +64,13 @@ impl NativeUsage {
         };
         if let Some((id, snapshot)) = parsed {
             let scope = grok_turn_scope(path, &id);
-            self.records.insert((scope, id), snapshot);
+            self.records.insert(
+                (scope, id),
+                NativeRecord {
+                    origin: NativeRecordOrigin::Transcript,
+                    snapshot,
+                },
+            );
         }
     }
 
@@ -61,39 +79,60 @@ impl NativeUsage {
     /// key with `updates.jsonl` `turn_completed` records so polling both never
     /// double-counts a completed turn while still recovering turns whose
     /// `updates.jsonl` lacked `turn_completed` (e.g. mid-turn kill or crash).
+    ///
+    /// Each successful read replaces prior sidecar snapshots for this session.
+    /// Per-turn records and the session `grok:summary` fallback are exclusive:
+    /// any per-turn row retires the summary so the two are never summed.
+    /// Turns without a real `turnId`/`prompt_id` are skipped rather than keyed
+    /// as `turn-{n}` / `idx-{idx}`, which cannot match `updates.jsonl` prompt ids.
     pub(super) fn ingest_grok_usage_file(&mut self, updates_path: &Path, value: &Value) {
         let scope = grok_turn_scope(updates_path, "grok:");
-        if let Some(turns) = value.get("turns").and_then(Value::as_array)
-            && !turns.is_empty()
-        {
-            for (idx, turn) in turns.iter().enumerate() {
-                let id = turn
+        self.records
+            .retain(|(record_scope, _), record| record_scope != &scope || record.origin != NativeRecordOrigin::Sidecar);
+
+        let mut inserted_turn = false;
+        if let Some(turns) = value.get("turns").and_then(Value::as_array) {
+            for turn in turns {
+                let Some(id) = turn
                     .get("turnId")
                     .or_else(|| turn.get("prompt_id"))
                     .and_then(Value::as_str)
                     .filter(|id| !id.is_empty())
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        turn.get("turnNumber")
-                            .and_then(nonnegative_i64)
-                            .map(|n| format!("turn-{n}"))
-                    })
-                    .unwrap_or_else(|| format!("idx-{idx}"));
-                let key = (scope.clone(), format!("grok:{id}"));
-                if self.records.contains_key(&key) {
+                else {
                     continue;
-                }
-                if let Some(snapshot) = decode_grok_usage_object(turn, value.get("primaryModelId")) {
-                    self.records.insert(key, snapshot);
-                }
+                };
+                let Some(snapshot) = decode_grok_usage_object(turn, value.get("primaryModelId")) else {
+                    continue;
+                };
+                let key = (scope.clone(), format!("grok:{id}"));
+                self.records.insert(
+                    key,
+                    NativeRecord {
+                        origin: NativeRecordOrigin::Sidecar,
+                        snapshot,
+                    },
+                );
+                inserted_turn = true;
             }
+        }
+
+        let has_per_turn = inserted_turn
+            || self
+                .records
+                .keys()
+                .any(|(record_scope, id)| record_scope == &scope && id != "grok:summary");
+        if has_per_turn {
+            self.records.remove(&(scope, "grok:summary".to_owned()));
             return;
         }
-        // Fallback when `turns` is empty/absent but cumulative summary has modelCalls > 0
-        // and nothing from `updates.jsonl` was recorded yet for this session.
-        let has_session_records = self.records.keys().any(|(record_scope, _)| record_scope == &scope);
-        if !has_session_records && let Some(snapshot) = decode_grok_usage_object(value, value.get("primaryModelId")) {
-            self.records.insert((scope, "grok:summary".to_owned()), snapshot);
+        if let Some(snapshot) = decode_grok_usage_object(value, value.get("primaryModelId")) {
+            self.records.insert(
+                (scope, "grok:summary".to_owned()),
+                NativeRecord {
+                    origin: NativeRecordOrigin::Sidecar,
+                    snapshot,
+                },
+            );
         }
     }
 
@@ -121,14 +160,18 @@ impl NativeUsage {
         // Missing usage on even one response makes that category incomplete.
         // Do not present the remaining responses as the complete run total.
         let sum = |field: fn(&RunCostSnapshot) -> Option<i64>| {
-            self.records
-                .values()
-                .try_fold(0_i64, |total, row| field(row).map(|n| total.saturating_add(n)))
+            self.records.values().try_fold(0_i64, |total, row| {
+                field(&row.snapshot).map(|n| total.saturating_add(n))
+            })
         };
-        let models: BTreeSet<_> = self.records.values().filter_map(|row| row.model.as_deref()).collect();
+        let models: BTreeSet<_> = self
+            .records
+            .values()
+            .filter_map(|row| row.snapshot.model.as_deref())
+            .collect();
         // A single-record multi-model turn (Grok `modelUsage` with several keys)
         // carries its own mixed flag because its names are not kept per row.
-        let model_mixed = models.len() > 1 || self.records.values().any(|row| row.model_mixed);
+        let model_mixed = models.len() > 1 || self.records.values().any(|row| row.snapshot.model_mixed);
         // Exactly one observed model is reported even when other rows omit
         // the model: the transcript did name it.
         let model = (models.len() == 1 && !model_mixed).then(|| (*models.first().unwrap()).to_owned());
@@ -138,7 +181,7 @@ impl NativeUsage {
         let cache_creation_tokens = self
             .records
             .values()
-            .any(|row| row.cache_creation_tokens.is_some())
+            .any(|row| row.snapshot.cache_creation_tokens.is_some())
             .then(|| sum(|row| row.cache_creation_tokens))
             .flatten();
         Some(RunCostSnapshot {

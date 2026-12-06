@@ -420,14 +420,15 @@ async fn model_less_agy_snapshots_keep_the_launch_model_until_observed_or_mixed(
         )
     };
 
-    // Model-less response: the transcript replacement keeps the launch model.
+    // Model-less response: the stored row stays observed-only (NULL); reports
+    // fall back to the execution's launch model at read time.
     std::fs::write(&path, step(1, None)).unwrap();
     capture
         .capture_and_persist(&db, &execution.id, &path, None)
         .await
         .unwrap();
     let (model, labels) = model_of_report(&db);
-    assert_eq!(model.as_deref(), Some("gemini-launch"));
+    assert_eq!(model, None);
     assert_eq!(labels, vec!["gemini-launch".to_owned()]);
 
     // Live-tail: an observed step appended to the same capture replaces the
@@ -985,6 +986,13 @@ async fn kiro_credit_replacement_survives_transient_db_failure_for_nonempty_and_
     assert!(db.provider_credit_rows(&run.id).unwrap().is_empty());
 }
 
+// Recorded redacted transcripts reused for completed/stopped paths:
+// `claude_2_1_336_tui.jsonl`, `claude_2_1_336_aborted.jsonl`, `codex_0_169_complete.jsonl`,
+// `codex_0_169_aborted.jsonl`, `grok_turns.jsonl`. The `*_failed.jsonl` / `*_stopped.jsonl`
+// siblings added here are synthetic (minimal dialect rows, not captured sessions) so
+// failed/cancelled shapes can be asserted without a live provider run. There is no
+// recorded `usage.json` sidecar in-tree; sidecar tests below are synthetic JSON whose
+// `turnId` matches the recorded Grok `prompt_id` in `grok_turns.jsonl`.
 const CLAUDE_COMPLETED: &str = include_str!("testdata/claude_2_1_336_tui.jsonl");
 const CLAUDE_STOPPED: &str = include_str!("testdata/claude_2_1_336_aborted.jsonl");
 const CLAUDE_FAILED: &str = include_str!("testdata/claude_2_1_336_failed.jsonl");
@@ -1198,4 +1206,244 @@ async fn agy_subagents_and_grok_usage_sidecar_fold_without_double_counting() {
     assert_eq!(grok_snap.cache_read_tokens, Some(11_136 + 4_000));
     assert_eq!(grok_snap.output_tokens, Some(82 + 60));
     assert_eq!(grok_snap.rounds, Some(2));
+}
+
+fn write_grok_usage(path: &Path, body: serde_json::Value) {
+    std::fs::write(path, serde_json::to_string(&body).unwrap()).unwrap();
+}
+
+fn grok_usage_turn(turn_id: &str, input: i64, cached: i64, output: i64, calls: i64) -> serde_json::Value {
+    json!({
+        "turnId": turn_id,
+        "inputTokens": input,
+        "cachedReadTokens": cached,
+        "outputTokens": output,
+        "modelCalls": calls,
+        "modelUsage": {"grok-4.5-build": {
+            "inputTokens": input,
+            "cacheReadInputTokens": cached,
+            "outputTokens": output
+        }}
+    })
+}
+
+#[tokio::test]
+async fn grok_sidecar_replaces_snapshots_and_drops_summary_once_turns_exist() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let grok_dir = dir.path().join("session");
+    std::fs::create_dir_all(&grok_dir).unwrap();
+    let updates = grok_dir.join("updates.jsonl");
+    let usage = grok_dir.join("usage.json");
+    // Sidecar-only: no updates.jsonl. Summary-only first observation.
+    write_grok_usage(
+        &usage,
+        json!({
+            "primaryModelId": "grok-4.5-build",
+            "inputTokens": 1000,
+            "cachedReadTokens": 400,
+            "outputTokens": 10,
+            "modelCalls": 1
+        }),
+    );
+    let mut tail = RunCostTail::default();
+    tail.poll(&updates, Some(&grok_dir), false, u64::MAX, SubagentSource::Local)
+        .await
+        .unwrap();
+    let first = tail.snapshot().unwrap();
+    assert_eq!(first.input_tokens, Some(600));
+    assert_eq!(first.output_tokens, Some(10));
+
+    // Later cumulative summary replaces the frozen first observation.
+    write_grok_usage(
+        &usage,
+        json!({
+            "primaryModelId": "grok-4.5-build",
+            "inputTokens": 2500,
+            "cachedReadTokens": 1000,
+            "outputTokens": 40,
+            "modelCalls": 2
+        }),
+    );
+    tail.poll(&updates, Some(&grok_dir), false, u64::MAX, SubagentSource::Local)
+        .await
+        .unwrap();
+    let grown = tail.snapshot().unwrap();
+    assert_eq!(grown.input_tokens, Some(1500));
+    assert_eq!(grown.output_tokens, Some(40));
+    assert_eq!(grown.rounds, Some(2));
+
+    // Per-turn rows retire the summary so they are never summed together.
+    // `turnId` matches the recorded Grok `prompt_id` dialect (`grok_turns.jsonl`).
+    write_grok_usage(
+        &usage,
+        json!({
+            "primaryModelId": "grok-4.5-build",
+            "inputTokens": 2500,
+            "cachedReadTokens": 1000,
+            "outputTokens": 40,
+            "modelCalls": 2,
+            "turns": [
+                grok_usage_turn("bd2b5cb3-efcb-4484-81e0-2fc185efcb76", 13463, 11136, 82, 1),
+                grok_usage_turn("turn-sidecar-only", 5000, 4000, 60, 1)
+            ]
+        }),
+    );
+    tail.poll(&updates, Some(&grok_dir), false, u64::MAX, SubagentSource::Local)
+        .await
+        .unwrap();
+    let per_turn = tail.snapshot().unwrap();
+    assert_eq!(per_turn.input_tokens, Some((13_463 - 11_136) + (5_000 - 4_000)));
+    assert_eq!(per_turn.output_tokens, Some(82 + 60));
+    assert_eq!(per_turn.rounds, Some(2));
+
+    // Increasing values for one sidecar turn replace the prior snapshot.
+    write_grok_usage(
+        &usage,
+        json!({
+            "primaryModelId": "grok-4.5-build",
+            "turns": [
+                grok_usage_turn("bd2b5cb3-efcb-4484-81e0-2fc185efcb76", 20000, 15000, 100, 1),
+                grok_usage_turn("turn-sidecar-only", 5000, 4000, 60, 1)
+            ]
+        }),
+    );
+    tail.poll(&updates, Some(&grok_dir), false, u64::MAX, SubagentSource::Local)
+        .await
+        .unwrap();
+    let replaced = tail.snapshot().unwrap();
+    assert_eq!(replaced.input_tokens, Some((20_000 - 15_000) + (5_000 - 4_000)));
+    assert_eq!(replaced.output_tokens, Some(100 + 60));
+
+    // Turns without turnId/prompt_id are skipped rather than keyed as turn-n/idx-n.
+    write_grok_usage(
+        &usage,
+        json!({
+            "primaryModelId": "grok-4.5-build",
+            "turns": [
+                grok_usage_turn("bd2b5cb3-efcb-4484-81e0-2fc185efcb76", 20000, 15000, 100, 1),
+                {
+                    "turnNumber": 9,
+                    "inputTokens": 9999,
+                    "cachedReadTokens": 0,
+                    "outputTokens": 9,
+                    "modelCalls": 1
+                }
+            ]
+        }),
+    );
+    tail.poll(&updates, Some(&grok_dir), false, u64::MAX, SubagentSource::Local)
+        .await
+        .unwrap();
+    let skipped = tail.snapshot().unwrap();
+    assert_eq!(skipped.input_tokens, Some(20_000 - 15_000));
+    assert_eq!(skipped.output_tokens, Some(100));
+}
+
+#[test]
+fn agy_user_input_is_an_open_turn_until_planner_response_settles() {
+    let mut timing = super::active_time::ActiveTime::default();
+    timing.ingest(&json!({"type":"USER_INPUT","step_index":1}));
+    assert!(timing.has_open_turn());
+    timing.ingest(&json!({
+        "type":"PLANNER_RESPONSE",
+        "source":"MODEL",
+        "status":"PENDING",
+        "step_index":1
+    }));
+    assert!(timing.has_open_turn());
+    timing.ingest(&json!({
+        "type":"PLANNER_RESPONSE",
+        "source":"MODEL",
+        "status":"DONE",
+        "step_index":1,
+        "input_tokens":10,
+        "output_tokens":2,
+        "cache_read_tokens":0
+    }));
+    assert!(!timing.has_open_turn());
+}
+
+#[test]
+fn agy_discovery_picks_earliest_first_record_and_does_not_persist_when_ambiguous() {
+    let (dir, db) = open_db();
+    let product = create_product(&db);
+    let task = create_test_chore(&db, &product, "agy parent");
+    let execution = create_ready_chore_execution(&db, &task.id);
+    let root = dir.path().join("agy-sessions");
+    let child = root
+        .join("cid-child")
+        .join(".system_generated/logs/transcript_full.jsonl");
+    let parent = root
+        .join("cid-parent")
+        .join(".system_generated/logs/transcript_full.jsonl");
+    std::fs::create_dir_all(child.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(parent.parent().unwrap()).unwrap();
+    // Subagent lands first (older mtime) but its first record is later.
+    std::fs::write(
+        &child,
+        r#"{"created_at":"2026-01-01T00:01:00Z","type":"USER_INPUT","step_index":1}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &parent,
+        r#"{"created_at":"2026-01-01T00:00:00Z","type":"USER_INPUT","step_index":1}"#,
+    )
+    .unwrap();
+    let (path, persist) = super::discover_agy_transcript_in_root(&db, &execution.id, &root).unwrap();
+    assert_eq!(path, parent);
+    assert!(!persist, "ambiguous conversations must not bind a heuristic pick");
+}
+
+#[test]
+fn codex_discovery_ignores_newer_unrelated_jsonl_and_refuses_ambiguous_rollouts() {
+    let (dir, db) = open_db();
+    let product = create_product(&db);
+    let task = create_test_chore(&db, &product, "codex discover");
+    let execution = create_ready_chore_execution(&db, &task.id);
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let workspace = std::fs::canonicalize(&workspace).unwrap();
+    db.start_execution_run(
+        &execution.id,
+        "worker",
+        "repo",
+        "lease",
+        "ws",
+        workspace.to_str().unwrap(),
+    )
+    .unwrap();
+    let root = dir.path().join("sessions");
+    std::fs::create_dir_all(&root).unwrap();
+    let session_meta = |id: &str| {
+        format!(
+            "{}\n",
+            json!({
+                "timestamp": "2026-09-13T21:41:42.000Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": id,
+                    "cwd": workspace.display().to_string(),
+                    "originator": "codex_cli_rs",
+                    "cli_version": "0.0.0-test"
+                }
+            })
+        )
+    };
+    let valid = root.join("rollout-2026-01-01-sess-a.jsonl");
+    std::fs::write(&valid, session_meta("sess-a")).unwrap();
+    // Newer name-shaped file that fails session-meta correlation.
+    let unrelated = root.join("rollout-zzz-notes.jsonl");
+    std::fs::write(&unrelated, "{not-session-meta}\n").unwrap();
+    let (path, persist) = super::discover_codex_transcript_in_root(&db, &execution.id, &root).unwrap();
+    assert_eq!(
+        std::fs::canonicalize(&path).unwrap(),
+        std::fs::canonicalize(&valid).unwrap()
+    );
+    assert!(persist);
+
+    std::fs::write(root.join("rollout-2026-01-02-sess-b.jsonl"), session_meta("sess-b")).unwrap();
+    assert!(
+        super::discover_codex_transcript_in_root(&db, &execution.id, &root).is_none(),
+        "several validated rollouts stay unbound"
+    );
 }

@@ -1242,6 +1242,7 @@ pub(super) async fn handle_reap_run(ctx: Dispatch, req: FrontendRequest) {
                 boss_engine_runtime::run_cost::capture_final_run_cost_for_execution(
                     &server_state.work_db,
                     &execution.id,
+                    server_state.run_cost_capture.as_ref(),
                 )
                 .await;
                 boss_engine_completion::driver_teardown::teardown_driver_workspace(
