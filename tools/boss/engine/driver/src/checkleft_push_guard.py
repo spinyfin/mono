@@ -54,6 +54,13 @@ except ImportError:
 # blocks if no runnable binary remains.
 CHECKLEFT_PROBE_TIMEOUT_SECONDS = 7200
 
+# Keep in lockstep with `repobin::app::EXIT_NOT_CONFIGURED`. Only
+# ConfigNotFound / ToolNotConfigured / ToolNotConfiguredAnywhere use this
+# code. Parse, version, pin, and lock errors stay on exit 2 and must be
+# treated as probe failure so the gate cannot skip checkleft on a broken
+# `repobin.yaml`.
+REPOBIN_NOT_CONFIGURED_EXIT = 3
+
 # Once the probe above has (if needed) warmed the dispatch cache, `checkleft
 # run` can still wait on Bazel (content-hash cache miss, lock contention,
 # a slow compile sharing the machine). Two hours is the floor so a still-
@@ -144,20 +151,26 @@ def resolve_repobin(root):
     return None
 
 
+def is_repobin_multiplexer(path):
+    if not path:
+        return False
+    if os.path.basename(path) in ("repobin", "repobin-shim.sh"):
+        return True
+    try:
+        return os.path.basename(os.path.realpath(path)) in ("repobin", "repobin-shim.sh")
+    except OSError:
+        return False
+
+
 def probe_repobin_checkleft(repobin):
     """Confirm `repobin exec checkleft` can actually dispatch before the
     gate trusts it for the real `run` invocation.
 
-    `repobin exec checkleft` builds checkleft with `bazel build` on a
-    dispatch-cache miss. If that build fails (a broken crate elsewhere in
-    the tree, a bazel toolchain problem, a missing REPOBIN.toml entry),
-    `repobin exec checkleft run` itself exits non-zero with nothing on
-    stdout -- indistinguishable, from the gate's point of view, from a
-    checkleft "internal error" -- so it would hard-block every push with no
-    BYPASS_ escape, for a failure that has nothing to do with the change
-    being pushed. `--version` is cheap (no CHECKS.yaml / VCS context
-    needed) and shares the same on-disk dispatch cache as `run`, so probing
-    with it first pays the build cost at most once and never twice.
+    Returns `"ready"` on exit 0, `"not_configured"` on
+    `REPOBIN_NOT_CONFIGURED_EXIT` (repobin's `ConfigNotFound` /
+    `ToolNotConfigured` / `ToolNotConfiguredAnywhere` code), and `"failed"`
+    on any other non-zero exit, including parse/pin/lock errors (exit 2),
+    build/materialization/exec failure, or timeout.
     """
     try:
         proc = subprocess.run(
@@ -167,9 +180,13 @@ def probe_repobin_checkleft(repobin):
             stderr=subprocess.PIPE,
             timeout=CHECKLEFT_PROBE_TIMEOUT_SECONDS,
         )
-        return proc.returncode == 0
+        if proc.returncode == 0:
+            return "ready"
+        if proc.returncode == REPOBIN_NOT_CONFIGURED_EXIT:
+            return "not_configured"
+        return "failed"
     except Exception:
-        return False
+        return "failed"
 
 
 def pinned_checkleft_required():
@@ -272,7 +289,8 @@ def resolve_checkleft_command(root):
             return [pinned]
 
     repobin = resolve_repobin(root)
-    if repobin and probe_repobin_checkleft(repobin):
+    probe = probe_repobin_checkleft(repobin) if repobin else None
+    if repobin and probe == "ready":
         return [repobin, "exec", "checkleft"]
 
     candidate = os.path.join(root, "bin", "checkleft")
@@ -281,7 +299,13 @@ def resolve_checkleft_command(root):
     if repobin_declares_checkleft(root):
         return None
     which = shutil.which("checkleft")
-    return [which] if which else None
+    if which:
+        if repobin and is_repobin_multiplexer(which):
+            return [repobin, "exec", "checkleft"] if probe == "failed" else None
+        return [which]
+    if repobin and probe == "failed":
+        return [repobin, "exec", "checkleft"]
+    return None
 
 
 def main():

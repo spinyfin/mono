@@ -489,6 +489,10 @@ pub fn resolve_boss_event_binary(
 /// reported as *not* a shim; the caller's `exists()` check already
 /// excludes it, and guessing would only add a way to reject a
 /// legitimate binary.
+/// Body-identical to `is_repobin_multiplexer` in
+/// `tools/cube/src/app/checkleft_gate.rs`. Cube cannot depend on this
+/// engine crate (it is a standalone CLI with a tighter dependency set);
+/// keep the two predicates in lockstep when the shim names change.
 pub fn is_build_from_source_shim(path: &Path) -> bool {
     if path
         .file_name()

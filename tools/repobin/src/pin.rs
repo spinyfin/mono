@@ -6,7 +6,7 @@ use crate::app::{RepobinError, args_request_json};
 use crate::bazel::BazelAdapter;
 use crate::cache::{RepoCache, resolve_tag};
 use crate::config::{PinConfig, load_repo_config};
-use crate::dispatch::{DispatchPlan, plan_from_target};
+use crate::dispatch::{DispatchOptions, DispatchPlan, PlanArgs, plan_from_target};
 use crate::lock::{load_lock, update_lock};
 
 /// Build and plan a tool pinned to an upstream version tag.
@@ -22,17 +22,16 @@ use crate::lock::{load_lock, update_lock};
 ///
 /// `cache_root` is the repobin cache root (used for both the repo clone and the
 /// dispatch cache). `lock_path` is the consuming repo's `REPOBIN.lock`.
-#[allow(clippy::too_many_arguments)]
-pub fn prepare_pinned_plan<B: BazelAdapter>(
+pub fn prepare_pinned_plan_with_options<B: BazelAdapter>(
     bazel: &B,
-    cache_root: &Path,
-    lock_path: &Path,
+    cache_and_lock: (&Path, &Path),
     tool_name: &str,
     pin: &PinConfig,
     cwd: &Path,
     forwarded_args: &[OsString],
-    verbose: bool,
+    options: DispatchOptions,
 ) -> Result<DispatchPlan, RepobinError> {
+    let (cache_root, lock_path) = cache_and_lock;
     let sha = resolve_pinned_sha(lock_path, tool_name, pin)?;
 
     let cache = RepoCache::for_url(cache_root, &pin.repo);
@@ -40,7 +39,7 @@ pub fn prepare_pinned_plan<B: BazelAdapter>(
     let outcome = lock.ensure_at_commit(&sha, tool_name, lock_path)?;
     let checkout = lock.cache().commit_checkout_dir(&sha);
 
-    if verbose && !args_request_json(forwarded_args) {
+    if options.verbose && !args_request_json(forwarded_args) {
         let head = outcome.head();
         let short = if head.len() >= 7 { &head[..7] } else { head };
         let mut stderr = std::io::stderr().lock();
@@ -67,12 +66,15 @@ pub fn prepare_pinned_plan<B: BazelAdapter>(
 
     plan_from_target(
         bazel,
-        Some(cache_root),
-        &checkout,
-        tool_name,
-        &tool.target,
-        cwd,
-        forwarded_args,
+        PlanArgs {
+            cache_root: Some(cache_root),
+            repo_root: &checkout,
+            tool_name,
+            target: &tool.target,
+            cwd,
+            forwarded_args,
+            options,
+        },
     )
 }
 
@@ -109,7 +111,8 @@ mod tests {
     use crate::config::PinConfig;
     use crate::lock::{load_lock, lock_path};
 
-    use super::prepare_pinned_plan;
+    use super::prepare_pinned_plan_with_options;
+    use crate::dispatch::DispatchOptions;
 
     #[derive(Default)]
     struct FakeBazel {
@@ -207,15 +210,14 @@ mod tests {
             tag: tag.clone(),
         };
 
-        let plan = prepare_pinned_plan(
+        let plan = prepare_pinned_plan_with_options(
             &bazel,
-            &cache_root,
-            &lock_file,
+            (&cache_root, &lock_file),
             "checkleft",
             &pin,
             temp.path(),
             &[],
-            false,
+            DispatchOptions::default(),
         )
         .expect("pinned plan");
 
@@ -256,28 +258,26 @@ mod tests {
         };
         let pin = PinConfig { repo: url, tag };
 
-        prepare_pinned_plan(
+        prepare_pinned_plan_with_options(
             &bazel,
-            &cache_root,
-            &lock_file,
+            (&cache_root, &lock_file),
             "checkleft",
             &pin,
             temp.path(),
             &[],
-            false,
+            DispatchOptions::default(),
         )
         .unwrap();
         let first = load_lock(&lock_file).unwrap().unwrap();
 
-        prepare_pinned_plan(
+        prepare_pinned_plan_with_options(
             &bazel,
-            &cache_root,
-            &lock_file,
+            (&cache_root, &lock_file),
             "checkleft",
             &pin,
             temp.path(),
             &[],
-            false,
+            DispatchOptions::default(),
         )
         .unwrap();
         let second = load_lock(&lock_file).unwrap().unwrap();
@@ -302,15 +302,14 @@ mod tests {
             repo: url,
             tag: "checkleft-v-does-not-exist".to_string(),
         };
-        let err = prepare_pinned_plan(
+        let err = prepare_pinned_plan_with_options(
             &bazel,
-            &cache_root,
-            &lock_file,
+            (&cache_root, &lock_file),
             "checkleft",
             &pin,
             temp.path(),
             &[],
-            false,
+            DispatchOptions::default(),
         )
         .expect_err("missing tag must fail");
         match err {
@@ -336,15 +335,14 @@ mod tests {
 
         let bazel = FakeBazel::default();
         let pin = PinConfig { repo: url, tag };
-        let err = prepare_pinned_plan(
+        let err = prepare_pinned_plan_with_options(
             &bazel,
-            &cache_root,
-            &lock_file,
+            (&cache_root, &lock_file),
             "checkleft",
             &pin,
             temp.path(),
             &[],
-            false,
+            DispatchOptions::default(),
         )
         .expect_err("upstream missing tool must fail");
         assert!(

@@ -190,3 +190,123 @@ fn bundled_cube_and_boss_beat_decoys_on_the_inherited_path_for_every_driver_shel
         }
     }
 }
+
+#[test]
+fn undeclared_workspace_routes_host_repobin_shim_checkleft_to_bundled_repobin() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("isse-agent-1");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let bin = root.path().join("worker-bin");
+    let bundle = root.path().join("Boss.app/Contents/Resources/bin");
+    let host_home = root.path().join("host-home");
+    let stale_bin = host_home.join("bin");
+    std::fs::create_dir_all(&stale_bin).unwrap();
+
+    let bundled_repobin = write_launcher(&bundle, "repobin", "#!/bin/sh\necho \"bundled-repobin:$*\"\n").unwrap();
+    write_launcher(
+        &stale_bin,
+        "repobin",
+        "#!/bin/sh\necho 'stale ~/bin/repobin ran' >&2\nexit 89\n",
+    )
+    .unwrap();
+    symlink("repobin", stale_bin.join("checkleft")).unwrap();
+    std::fs::write(
+        stale_bin.join("repobin.yaml"),
+        "version: 1\ntools:\n  checkleft:\n    repo: git@github.com:spinyfin/mono.git\n",
+    )
+    .unwrap();
+
+    sync_checkleft_launcher(&bin, &workspace, Some(&bundled_repobin)).unwrap();
+    // Simulate GUI launchd PATH omitting ~/bin while HOME still holds ~/bin/checkleft -> repobin.
+    sync_default_checkleft_launcher(
+        &bin,
+        &workspace,
+        Some(&bundled_repobin),
+        Some(std::ffi::OsStr::new("/usr/bin:/bin")),
+        Some(&host_home),
+    )
+    .unwrap();
+    write_shell_environment(&bin).unwrap();
+
+    assert!(
+        !bin.join("checkleft").exists(),
+        "$BOSS_WORKER_BIN_DIR/checkleft must remain absent when REPOBIN.toml does not declare checkleft"
+    );
+
+    let scoped_home = root.path().join("scoped-home");
+    std::fs::create_dir_all(&scoped_home).unwrap();
+    let snapshot = root.path().join("snapshot.sh");
+    std::fs::write(
+        &snapshot,
+        format!("export PATH={}:/usr/bin:/bin\n", sh_quote(&stale_bin.to_string_lossy())),
+    )
+    .unwrap();
+
+    #[cfg(target_os = "macos")]
+    let shells = ["/bin/bash", "/bin/zsh"];
+    #[cfg(not(target_os = "macos"))]
+    let shells = ["/bin/bash"];
+    for shell in shells {
+        let script = format!(
+            "export PATH={}:/usr/bin:/bin; {} {} -c {}",
+            sh_quote(&stale_bin.to_string_lossy()),
+            shell_environment_clause(&bin),
+            shell,
+            sh_quote(&format!(
+                "source {} && eval 'checkleft run'",
+                sh_quote(&snapshot.to_string_lossy())
+            )),
+        );
+        let output = Command::new("/bin/sh")
+            .env("HOME", &scoped_home)
+            .env("BOSS_BIN_DIR", &bundle)
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{shell}: {output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "bundled-repobin:exec checkleft run",
+            "{shell}: bare `checkleft run` in an undeclared workspace must route to bundled repobin"
+        );
+    }
+}
+
+#[test]
+fn default_checkleft_launcher_requires_a_repobin_entry_beside_yaml() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let bin = root.path().join("worker-bin");
+    let bundle = root.path().join("bundle");
+    let host_home = root.path().join("host-home");
+    let host_bin = host_home.join("bin");
+    std::fs::create_dir_all(&host_bin).unwrap();
+    let bundled_repobin = write_launcher(&bundle, "repobin", "#!/bin/sh\nexit 0\n").unwrap();
+    write_launcher(&host_bin, "repobin-shim.sh", "#!/bin/sh\nexit 0\n").unwrap();
+    symlink("repobin-shim.sh", host_bin.join("checkleft")).unwrap();
+    std::fs::write(
+        host_bin.join("repobin.yaml"),
+        "version: 1\ntools:\n  checkleft:\n    repo: git@github.com:spinyfin/mono.git\n",
+    )
+    .unwrap();
+
+    sync_default_checkleft_launcher(
+        &bin,
+        &workspace,
+        Some(&bundled_repobin),
+        Some(std::ffi::OsStr::new("/usr/bin:/bin")),
+        Some(&host_home),
+    )
+    .unwrap();
+    let mut defaults = bin.as_os_str().to_os_string();
+    defaults.push(".defaults");
+    assert!(
+        !std::path::PathBuf::from(defaults).join("checkleft").exists(),
+        "yaml without a `repobin` entry must not count as a default-mode install"
+    );
+}

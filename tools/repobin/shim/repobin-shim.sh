@@ -740,8 +740,11 @@ prune_shim_cache() {
   fi
 }
 
+repobin_target='//tools/repobin:repobin'
+
 # Attempt a lock-free warm-hit exec. If a concurrent pruner removed the target
-# between `[[ -x ]]` and `exec`, fall back cleanly to the locked build path.
+# between `[[ -x ]]` and `exec`, announce it and fall back cleanly to the
+# locked build path.
 try_warm_exec() {
   local repobin_bin="$1"
   shift
@@ -752,9 +755,11 @@ try_warm_exec() {
   local exec_rc=$?
   set -e
   shopt -u execfail
-  if [[ -x "$repobin_bin" ]]; then
+  if [[ -f "$repobin_bin" && -x "$repobin_bin" ]]; then
     exit "$exec_rc"
   fi
+  printf 'repobin-shim: cached repobin at %s is missing or not executable; rebuilding %s...\n' \
+    "$repobin_bin" "$repobin_target" >&2
 }
 
 # Compute a content key for //tools/repobin:repobin only when repobin's own
@@ -768,8 +773,11 @@ if [[ -n "$cache_root" && ${#hash_cmd[@]} -gt 0 && -f "$root/tools/repobin/BUILD
   cache_eligible=1
   shim_key="$(compute_shim_key)"
   cached_repobin="$cache_root/shim-repobin/$shim_key/repobin"
-  if [[ -x "$cached_repobin" ]]; then
+  if [[ -f "$cached_repobin" && -x "$cached_repobin" ]]; then
     try_warm_exec "$cached_repobin" "$@"
+  elif [[ -d "$cache_root/shim-repobin/$shim_key" ]]; then
+    printf 'repobin-shim: cached repobin at %s is missing or not executable; rebuilding %s...\n' \
+      "$cached_repobin" "$repobin_target" >&2
   fi
 fi
 
@@ -780,7 +788,6 @@ bazel_bin="$(command -v bazel || command -v bazelisk || true)"
 # `${arr[@]+"${arr[@]}"}` keeps `set -u` happy on bash 3.2 when the array
 # is empty.
 quiet_flags=(--color=no --curses=no --noshow_progress --ui_event_filters=-info)
-repobin_target='//tools/repobin:repobin'
 
 # Take an exclusive flock on an already-opened fd, announcing contention.
 # $1 = fd, $2 = lock path, $3 = label.
@@ -856,7 +863,7 @@ fi
 # //tools/repobin:repobin.
 if [[ -n "$shim_key_pre" ]]; then
   cached_repobin="$cache_root/shim-repobin/$shim_key_pre/repobin"
-  if [[ -x "$cached_repobin" ]]; then
+  if [[ -f "$cached_repobin" && -x "$cached_repobin" ]]; then
     touch_shim_last_used "$(dirname -- "$cached_repobin")"
     release_lock
     emit_provenance_and_exec "$cached_repobin" "$cached_repobin" "$@"
@@ -876,7 +883,7 @@ if [[ -n "$dedicated_output_base" && -n "$cache_root" && ${#hash_cmd[@]} -gt 0 ]
   if flock_fd 8 "$ob_lock_path" "shared Bazel output base"; then
     ob_lock_held=1
   fi
-  if [[ -n "$cached_repobin" && -x "$cached_repobin" ]]; then
+  if [[ -n "$cached_repobin" && -f "$cached_repobin" && -x "$cached_repobin" ]]; then
     touch_shim_last_used "$(dirname -- "$cached_repobin")"
     release_lock
     emit_provenance_and_exec "$cached_repobin" "$cached_repobin" "$@"
@@ -892,13 +899,15 @@ trap cleanup EXIT
 
 # Close fds 9 and 8 (`9>&- 8>&-`) on every bazel invocation so a daemonized Bazel server
 # never inherits the flock descriptor and holds build.lock after the shim exits.
+# `--remote_download_outputs=toplevel` goes after caller build flags so no
+# `--config` or `--remote_download_minimal` flag can leave repobin remote-only.
 if ! (
   cd -- "$root" &&
     "$bazel_bin" ${effective_startup_flags[@]+"${effective_startup_flags[@]}"} build \
       "${quiet_flags[@]}" --show_result=0 \
-      --remote_download_outputs=toplevel \
       ${extra_isolated_build_flags[@]+"${extra_isolated_build_flags[@]}"} \
-      ${build_flags[@]+"${build_flags[@]}"} -- "$repobin_target" 9>&- 8>&-
+      ${build_flags[@]+"${build_flags[@]}"} \
+      --remote_download_outputs=toplevel -- "$repobin_target" 9>&- 8>&-
 ) >"$log" 2>&1; then
   cat "$log" >&2
   die "bazel build $repobin_target failed in $root (bazel output above)" \
@@ -924,29 +933,29 @@ exe_rel="$(
 
 repobin=""
 if [[ -n "$dedicated_output_base" ]]; then
-  if [[ -x "$dedicated_output_base/execroot/_main/$exe_rel" ]]; then
+  if [[ -f "$dedicated_output_base/execroot/_main/$exe_rel" && -x "$dedicated_output_base/execroot/_main/$exe_rel" ]]; then
     repobin="$dedicated_output_base/execroot/_main/$exe_rel"
   else
     output_path="$(
       (cd -- "$root" && "$bazel_bin" ${effective_startup_flags[@]+"${effective_startup_flags[@]}"} info output_path 9>&- 8>&-) 2>>"$log" || true
     )"
-    if [[ -n "$output_path" && -x "${output_path}/${exe_rel#bazel-out/}" ]]; then
+    if [[ -n "$output_path" && -f "${output_path}/${exe_rel#bazel-out/}" && -x "${output_path}/${exe_rel#bazel-out/}" ]]; then
       repobin="${output_path}/${exe_rel#bazel-out/}"
     fi
   fi
 fi
 if [[ -z "$repobin" ]]; then
   repobin="$root/$exe_rel"
-  if [[ ! -x "$repobin" ]]; then
+  if [[ ! -f "$repobin" || ! -x "$repobin" ]]; then
     output_path="$(
       (cd -- "$root" && "$bazel_bin" ${effective_startup_flags[@]+"${effective_startup_flags[@]}"} info output_path 9>&- 8>&-) 2>>"$log" || true
     )"
     repobin="${output_path}/${exe_rel#bazel-out/}"
   fi
 fi
-[[ -x "$repobin" ]] || {
+[[ -f "$repobin" && -x "$repobin" ]] || {
   cat "$log" >&2
-  die "built repobin is not executable at $root/$exe_rel (nor under \`bazel info output_path\`)"
+  die "built repobin is unavailable or not executable at $root/$exe_rel (nor under \`bazel info output_path\`)"
 }
 
 if [[ -n "$cached_repobin" ]]; then

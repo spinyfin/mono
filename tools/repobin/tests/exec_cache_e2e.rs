@@ -367,3 +367,302 @@ fn e2e_concurrent_workspaces_share_single_build_across_processes() {
         "all {worker_count} concurrent workspace processes must share a single Bazel build"
     );
 }
+
+#[test]
+fn e2e_default_mode_checkout_advance_materializes_binary_and_rebuilds_loudly_when_evicted() {
+    let temp = TempDir::new().unwrap();
+    let repobin = repobin_bin();
+    let cache_dir = temp.path().join("repobin-cache");
+    let fake_bin = temp.path().join("fake-bin");
+    let build_log = temp.path().join("bazel-builds.log");
+
+    // Fake Bazel implementing Build-without-the-Bytes: `.bazelrc` defaults to
+    // `minimal`, and `build` only writes `checkleft_opt` to disk when the LAST
+    // `--remote_download_outputs=*` / `--remote_download_minimal` flag on the
+    // command line is `toplevel` (unless `FAKE_BAZEL_OMIT_OUTPUT=1` simulates a
+    // broken un-materialized target).
+    let bazel_script = format!(
+        "#!/bin/sh\n\
+         set -eu\n\
+         sub=''\n\
+         ob=''\n\
+         dl='minimal'\n\
+         for arg in \"$@\"; do\n\
+           case \"$arg\" in\n\
+             --output_base=*) ob=\"${{arg#--output_base=}}\" ;;\n\
+             --remote_download_minimal|--remote_download_outputs=minimal) dl='minimal' ;;\n\
+             --remote_download_outputs=toplevel|--remote_download_outputs=all) dl='toplevel' ;;\n\
+             build|cquery|query|info)\n\
+               if [ -z \"$sub\" ]; then sub=\"$arg\"; fi\n\
+               ;;\n\
+           esac\n\
+         done\n\
+         rel_exe='bazel-out/fake-opt/bin/tools/checkleft/checkleft_opt'\n\
+         if [ -n \"$ob\" ]; then\n\
+           exec_root=\"$ob/execroot/_main\"\n\
+         else\n\
+           exec_root=\"$(pwd -P)\"\n\
+         fi\n\
+         case \"$sub\" in\n\
+           build)\n\
+             printf 'build dl=%s\\n' \"$dl\" >> '{}'\n\
+             out_bin=\"$exec_root/$rel_exe\"\n\
+             rm -f \"$out_bin\"\n\
+             if [ \"$dl\" = 'toplevel' ] && [ -z \"${{FAKE_BAZEL_OMIT_OUTPUT:-}}\" ]; then\n\
+               marker=$(sed -n '1s|^// ||p' tools/checkleft/src/main.rs)\n\
+               mkdir -p \"$(dirname \"$out_bin\")\"\n\
+               printf '#!/bin/sh\\nprintf \"checkleft=%%s cwd=%%s args=%%s\\\\n\" \"%s\" \"$(pwd -P)\" \"$*\"\\n' \"$marker\" > \"$out_bin\"\n\
+               chmod 0755 \"$out_bin\"\n\
+             fi\n\
+             ;;\n\
+           cquery)\n\
+             printf '\"%s\"\\n' \"$rel_exe\"\n\
+             ;;\n\
+           query)\n\
+             printf '//tools/checkleft:BUILD.bazel\\n//tools/checkleft:Cargo.toml\\n//tools/checkleft:src/main.rs\\n'\n\
+             ;;\n\
+           info)\n\
+             printf '%s\\n' \"$exec_root\"\n\
+             ;;\n\
+           *)\n\
+             exit 2\n\
+             ;;\n\
+         esac\n",
+        build_log.display(),
+    );
+    write_executable(&fake_bin.join("bazel"), &bazel_script);
+
+    // Create a bare git remote representing `spinyfin/mono` with
+    // `build --remote_download_outputs=minimal` in `.bazelrc`.
+    let remote = temp.path().join("mono-remote.git");
+    let author_work = temp.path().join("mono-author");
+    assert!(
+        Command::new("git")
+            .args(["init", "-q", "--bare"])
+            .arg(&remote)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["symbolic-ref", "HEAD", "refs/heads/main"])
+            .current_dir(&remote)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["clone", "-q"])
+            .arg(&remote)
+            .arg(&author_work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    create_workspace(&author_work, "commit-1");
+    fs::write(
+        author_work.join("REPOBIN.toml"),
+        "version = 1\n\n[tools.checkleft]\ntarget = \"//tools/checkleft:checkleft_opt\"\n",
+    )
+    .unwrap();
+    fs::write(
+        author_work.join(".bazelrc"),
+        "build --remote_download_outputs=minimal\n",
+    )
+    .unwrap();
+    for args in [
+        &["add", "."][..],
+        &[
+            "-c",
+            "user.email=t@t.com",
+            "-c",
+            "user.name=T",
+            "commit",
+            "-q",
+            "-m",
+            "c1",
+        ],
+        &["push", "-q", "origin", "HEAD:main"],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(&author_work)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    // Model Boss.app's bundled `repobin` (no sibling `repobin.yaml`) alongside a
+    // stale `~/bin/repobin` on PATH that DOES have `~/bin/repobin.yaml`.
+    let bundle_bin = temp.path().join("Boss.app/Contents/Resources/bin");
+    fs::create_dir_all(&bundle_bin).unwrap();
+    let bundled_repobin = bundle_bin.join("repobin");
+    fs::copy(&repobin, &bundled_repobin).unwrap();
+    fs::set_permissions(&bundled_repobin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let stale_user_bin = temp.path().join("user-home/bin");
+    let stale_marker = temp.path().join("stale-repobin-ran");
+    write_executable(
+        &stale_user_bin.join("repobin"),
+        &format!("#!/bin/sh\necho stale > '{}'\nexit 88\n", stale_marker.display()),
+    );
+    fs::write(
+        stale_user_bin.join("repobin.yaml"),
+        format!(
+            "version: 1\ntools:\n  checkleft:\n    repo: file://{}\n",
+            remote.display()
+        ),
+    )
+    .unwrap();
+
+    // Unconfigured consumer workspace (the `isse` shape: no REPOBIN.toml).
+    let isse_ws = temp.path().join("isse-agent-1");
+    fs::create_dir_all(&isse_ws).unwrap();
+
+    let base_path = env::var("PATH").unwrap_or_default();
+    let composed_path = format!(
+        "{}:{}:{}:{base_path}",
+        fake_bin.display(),
+        bundle_bin.display(),
+        stale_user_bin.display()
+    );
+
+    // 1. Initial default-mode run from `isse` discovers `user-home/bin/repobin.yaml`,
+    //    clones `mono`, overrides `--remote_download_minimal`, and serves commit-1.
+    let run1 = Command::new(&bundled_repobin)
+        .args(["exec", "checkleft", "--", "run"])
+        .current_dir(&isse_ws)
+        .env("PATH", &composed_path)
+        .env("REPOBIN_CACHE_DIR", &cache_dir)
+        .env("REPOBIN_DEFAULTS_TTL_SECS", "0")
+        .env("REPOBIN_BAZEL_FLAGS", "--remote_download_minimal")
+        .env_remove("CI_BAZEL_STARTUP_FLAGS")
+        .output()
+        .unwrap();
+    assert!(
+        run1.status.success(),
+        "initial default-mode run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&run1.stdout),
+        String::from_utf8_lossy(&run1.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&run1.stdout).contains("checkleft=commit-1"),
+        "stdout={}",
+        String::from_utf8_lossy(&run1.stdout)
+    );
+    assert!(!stale_marker.exists(), "stale ~/bin/repobin must never execute");
+
+    // 2. Advance `mono` main to commit-2; repobin fetches + resets its checkout
+    //    and materializes the updated binary on disk despite minimal .bazelrc.
+    fs::write(
+        author_work.join("tools/checkleft/src/main.rs"),
+        "// commit-2\nfn main() { /* updated main */ }\n",
+    )
+    .unwrap();
+    for args in [
+        &["add", "."][..],
+        &[
+            "-c",
+            "user.email=t@t.com",
+            "-c",
+            "user.name=T",
+            "commit",
+            "-q",
+            "-m",
+            "c2",
+        ],
+        &["push", "-q", "origin", "HEAD:main"],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(&author_work)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    let run2 = Command::new(&bundled_repobin)
+        .args(["exec", "checkleft", "--", "run"])
+        .current_dir(&isse_ws)
+        .env("PATH", &composed_path)
+        .env("REPOBIN_CACHE_DIR", &cache_dir)
+        .env("REPOBIN_DEFAULTS_TTL_SECS", "0")
+        .env("REPOBIN_BAZEL_FLAGS", "--remote_download_minimal")
+        .env_remove("CI_BAZEL_STARTUP_FLAGS")
+        .output()
+        .unwrap();
+    assert!(
+        run2.status.success(),
+        "post-update default-mode run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&run2.stdout),
+        String::from_utf8_lossy(&run2.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&run2.stdout).contains("checkleft=commit-2"),
+        "post-update run must serve commit-2: stdout={}",
+        String::from_utf8_lossy(&run2.stdout)
+    );
+    assert_eq!(fs::read_to_string(&build_log).unwrap().lines().count(), 2);
+
+    // 3. Evict every cached binary under `binaries/*/bin` while leaving manifests
+    //    intact: repobin must report the missing cached binary on stderr and
+    //    rebuild + re-materialize it cleanly.
+    for entry in fs::read_dir(cache_dir.join("binaries")).unwrap().flatten() {
+        let bin_file = entry.path().join("bin");
+        if bin_file.exists() {
+            fs::remove_file(&bin_file).unwrap();
+        }
+    }
+    let run3 = Command::new(&bundled_repobin)
+        .args(["exec", "checkleft", "--", "run"])
+        .current_dir(&isse_ws)
+        .env("PATH", &composed_path)
+        .env("REPOBIN_CACHE_DIR", &cache_dir)
+        .env("REPOBIN_DEFAULTS_TTL_SECS", "300")
+        .env("REPOBIN_BAZEL_FLAGS", "--remote_download_minimal")
+        .env_remove("CI_BAZEL_STARTUP_FLAGS")
+        .output()
+        .unwrap();
+    assert!(
+        run3.status.success(),
+        "rebuild after binary eviction failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&run3.stdout),
+        String::from_utf8_lossy(&run3.stderr)
+    );
+    let stderr3 = String::from_utf8_lossy(&run3.stderr);
+    assert!(
+        stderr3.contains("cached executable for `//tools/checkleft:checkleft_opt`")
+            && stderr3.contains("rebuilding with Bazel"),
+        "expected loud missing-cache rebuild diagnostic on stderr, got: {stderr3}"
+    );
+    assert!(String::from_utf8_lossy(&run3.stdout).contains("checkleft=commit-2"));
+    assert_eq!(fs::read_to_string(&build_log).unwrap().lines().count(), 3);
+
+    // 4. If Bazel itself fails to materialize the binary on disk after a cache
+    //    miss, repobin fails loudly with `BuiltExecutableUnavailable`.
+    for entry in fs::read_dir(cache_dir.join("binaries")).unwrap().flatten() {
+        let _ = fs::remove_file(entry.path().join("bin"));
+    }
+    let run4 = Command::new(&bundled_repobin)
+        .args(["exec", "checkleft", "--", "run"])
+        .current_dir(&isse_ws)
+        .env("PATH", &composed_path)
+        .env("REPOBIN_CACHE_DIR", &cache_dir)
+        .env("FAKE_BAZEL_OMIT_OUTPUT", "1")
+        .env_remove("CI_BAZEL_STARTUP_FLAGS")
+        .output()
+        .unwrap();
+    assert!(!run4.status.success(), "unmaterialized build output must fail loudly");
+    let stderr4 = String::from_utf8_lossy(&run4.stderr);
+    assert!(
+        stderr4.contains("built executable for `//tools/checkleft:checkleft_opt`")
+            && stderr4.contains("is unavailable"),
+        "expected BuiltExecutableUnavailable diagnostic, got: {stderr4}"
+    );
+}

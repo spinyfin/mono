@@ -10,13 +10,22 @@ use crate::bazel::RealBazel;
 use crate::cache::{EnsureOutcome, RepoCache, cache_root_from_env};
 use crate::cli::{Cli, Command as CliCommand};
 use crate::config::{CONFIG_FILE_NAME, load_repo_config};
-use crate::defaults::{DEFAULTS_FILE_NAME, load_defaults_at, load_defaults_for_exe};
-use crate::dispatch::{DispatchPlan, prepare_dispatch_from_repo_config};
+use crate::defaults::{DEFAULTS_FILE_NAME, load_defaults_at, load_defaults_for_exe_or_env};
+use crate::dispatch::{DispatchOptions, DispatchPlan, prepare_dispatch_from_repo_config_with_options};
 use crate::install::{InstallReport, current_home_dir, install, resolve_bin_dir};
 use crate::lock::{load_lock, lock_path};
-use crate::pin::prepare_pinned_plan;
+use crate::pin::prepare_pinned_plan_with_options;
 
 const REPOBIN_BINARY_NAME: &str = "repobin";
+
+/// Exit status used only when a tool is genuinely not configured:
+/// [`RepobinError::ConfigNotFound`], [`RepobinError::ToolNotConfigured`],
+/// and [`RepobinError::ToolNotConfiguredAnywhere`].
+///
+/// Parse, validation, pin, and lock errors stay on exit 2. Push gates map
+/// only this code to "not configured"; treating every exit 2 that way would
+/// skip checkleft on a malformed `repobin.yaml`.
+pub const EXIT_NOT_CONFIGURED: u8 = 3;
 
 #[derive(Debug, Error)]
 pub enum RepobinError {
@@ -237,12 +246,12 @@ pub enum RepobinError {
 impl RepobinError {
     pub fn exit_code(&self) -> ExitCode {
         match self {
-            Self::ConfigNotFound { .. }
-            | Self::ParseConfig { .. }
+            Self::ConfigNotFound { .. } | Self::ToolNotConfigured { .. } | Self::ToolNotConfiguredAnywhere { .. } => {
+                ExitCode::from(EXIT_NOT_CONFIGURED)
+            }
+            Self::ParseConfig { .. }
             | Self::UnsupportedConfigVersion { .. }
             | Self::InvalidConfig(_)
-            | Self::ToolNotConfigured { .. }
-            | Self::ToolNotConfiguredAnywhere { .. }
             | Self::ParseDefaults { .. }
             | Self::UnsupportedDefaultsVersion { .. }
             | Self::InvalidDefaults(_)
@@ -402,69 +411,143 @@ fn dispatch_tool(
     forwarded_args: &[OsString],
 ) -> Result<(), RepobinError> {
     let bazel = RealBazel::new(env::var_os("REPOBIN_VERBOSE").is_some());
+    let plan = build_dispatch_plan(&bazel, cwd, current_executable, tool_name, forwarded_args, false)?;
+    match exec_dispatch(plan.clone()) {
+        Err(RepobinError::ExecTool { path, source }) if source.kind() == std::io::ErrorKind::NotFound => {
+            if !args_request_json(forwarded_args) {
+                eprintln!(
+                    "repobin: executable for `{}` at `{}` disappeared before exec ({source}); rebuilding with Bazel...",
+                    plan.target,
+                    path.display()
+                );
+            }
+            let rebuilt = build_dispatch_plan(&bazel, cwd, current_executable, tool_name, forwarded_args, true)?;
+            exec_dispatch(rebuilt)
+        }
+        other => other,
+    }
+}
 
+fn build_dispatch_plan(
+    bazel: &RealBazel,
+    cwd: &Path,
+    current_executable: &Path,
+    tool_name: &str,
+    forwarded_args: &[OsString],
+    force_rebuild: bool,
+) -> Result<DispatchPlan, RepobinError> {
     // Resolution order: a tool declared in the nearest REPOBIN.toml wins
     // (local `[tools]` target built at HEAD, or a `[pins]` entry built from
     // source at its tag); otherwise fall back to default mode (repobin.yaml
-    // next to the installed binary).
+    // next to the installed binary or in an installed repobin dir on PATH).
     match load_repo_config(cwd) {
         Ok(repo_config) => {
             if repo_config.config.tools.contains_key(tool_name) {
-                let plan = prepare_dispatch_from_repo_config(&bazel, repo_config, cwd, tool_name, forwarded_args)?;
-                return exec_dispatch(plan);
+                return prepare_dispatch_from_repo_config_with_options(
+                    bazel,
+                    repo_config,
+                    cwd,
+                    tool_name,
+                    forwarded_args,
+                    DispatchOptions {
+                        force_rebuild,
+                        verbose: false,
+                    },
+                );
             }
             if let Some(pin) = repo_config.config.pins.get(tool_name) {
                 let cache_root = cache_root_from_env()?;
                 let lock_file = lock_path(&repo_config.repo_root);
-                let plan = prepare_pinned_plan(
-                    &bazel,
-                    &cache_root,
-                    &lock_file,
+                return prepare_pinned_plan_with_options(
+                    bazel,
+                    (&cache_root, &lock_file),
                     tool_name,
                     pin,
                     cwd,
                     forwarded_args,
-                    repobin_verbose(),
-                )?;
-                return exec_dispatch(plan);
+                    DispatchOptions {
+                        force_rebuild,
+                        verbose: repobin_verbose(),
+                    },
+                );
             }
             // Configured repo, but this tool is not in it — try default mode.
             let local_err = RepobinError::ToolNotConfigured {
                 tool: tool_name.to_string(),
                 config_path: repo_config.config_path.clone(),
             };
-            dispatch_via_default_mode(&bazel, current_executable, cwd, tool_name, forwarded_args, local_err)
+            plan_via_default_mode(
+                bazel,
+                current_executable,
+                cwd,
+                tool_name,
+                forwarded_args,
+                local_err,
+                force_rebuild,
+            )
         }
-        Err(local_err @ RepobinError::ConfigNotFound { .. }) => {
-            dispatch_via_default_mode(&bazel, current_executable, cwd, tool_name, forwarded_args, local_err)
-        }
+        Err(local_err @ RepobinError::ConfigNotFound { .. }) => plan_via_default_mode(
+            bazel,
+            current_executable,
+            cwd,
+            tool_name,
+            forwarded_args,
+            local_err,
+            force_rebuild,
+        ),
         // Parse / validation errors are real misconfiguration — surface them.
         Err(other) => Err(other),
     }
 }
 
-fn dispatch_via_default_mode(
+fn plan_via_default_mode(
     bazel: &RealBazel,
     current_executable: &Path,
     cwd: &Path,
     tool_name: &str,
     forwarded_args: &[OsString],
     local_err: RepobinError,
-) -> Result<(), RepobinError> {
-    match prepare_default_plan(bazel, current_executable, cwd, tool_name, forwarded_args)? {
-        Some(plan) => exec_dispatch(plan),
+    force_rebuild: bool,
+) -> Result<DispatchPlan, RepobinError> {
+    let path_var = env::var_os("PATH");
+    let home_dir = current_home_dir();
+    match prepare_default_plan_with_options(
+        bazel,
+        current_executable,
+        DefaultLookupEnv {
+            path_var: path_var.as_deref(),
+            home_dir: home_dir.as_deref(),
+        },
+        cwd,
+        tool_name,
+        forwarded_args,
+        DispatchOptions {
+            force_rebuild,
+            verbose: false,
+        },
+    )? {
+        Some(plan) => Ok(plan),
         None => Err(local_err),
     }
 }
 
-fn prepare_default_plan<B: crate::bazel::BazelAdapter>(
+#[derive(Debug, Clone, Copy, Default)]
+struct DefaultLookupEnv<'a> {
+    path_var: Option<&'a std::ffi::OsStr>,
+    home_dir: Option<&'a Path>,
+}
+
+fn prepare_default_plan_with_options<B: crate::bazel::BazelAdapter>(
     bazel: &B,
     current_executable: &Path,
+    lookup_env: DefaultLookupEnv<'_>,
     cwd: &Path,
     tool_name: &str,
     forwarded_args: &[OsString],
+    options: DispatchOptions,
 ) -> Result<Option<DispatchPlan>, RepobinError> {
-    let Some(loaded) = load_defaults_for_exe(current_executable)? else {
+    let Some(loaded) = load_defaults_for_exe_or_env(current_executable, lookup_env.path_var, lookup_env.home_dir)?
+    else {
         return Ok(None);
     };
     let Some(tool) = loaded.config.tools.get(tool_name) else {
@@ -489,7 +572,14 @@ fn prepare_default_plan<B: crate::bazel::BazelAdapter>(
     print_default_notice(tool_name, &tool.repo, &outcome, forwarded_args);
 
     let cached_repo_config = load_repo_config(&checkout)?;
-    let plan = prepare_dispatch_from_repo_config(bazel, cached_repo_config, cwd, tool_name, forwarded_args)?;
+    let plan = prepare_dispatch_from_repo_config_with_options(
+        bazel,
+        cached_repo_config,
+        cwd,
+        tool_name,
+        forwarded_args,
+        options,
+    )?;
     Ok(Some(plan))
 }
 
@@ -559,7 +649,11 @@ mod tests {
     use crate::cache::EnsureOutcome;
     use crate::defaults::{DEFAULTS_FILE_NAME, DefaultsConfig, DefaultsTool, write_defaults};
 
-    use super::{RepobinError, args_request_json, invocation_name, prepare_default_plan, should_emit_default_notice};
+    use super::{
+        DefaultLookupEnv, RepobinError, args_request_json, invocation_name, prepare_default_plan_with_options,
+        should_emit_default_notice,
+    };
+    use crate::dispatch::DispatchOptions;
 
     struct UnreachableBazel;
 
@@ -588,7 +682,16 @@ mod tests {
     fn prepare_default_plan_returns_none_when_yaml_missing() {
         let temp = TempDir::new().unwrap();
         let exe = temp.path().join("repobin");
-        let plan = prepare_default_plan(&UnreachableBazel, &exe, temp.path(), "boss", &[]).expect("returns Ok");
+        let plan = prepare_default_plan_with_options(
+            &UnreachableBazel,
+            &exe,
+            DefaultLookupEnv::default(),
+            temp.path(),
+            "boss",
+            &[],
+            DispatchOptions::default(),
+        )
+        .expect("returns Ok");
         assert!(plan.is_none());
     }
 
@@ -669,8 +772,16 @@ mod tests {
         )
         .unwrap();
 
-        let err = prepare_default_plan(&UnreachableBazel, &exe, temp.path(), "boss", &[])
-            .expect_err("expected ToolNotConfiguredAnywhere");
+        let err = prepare_default_plan_with_options(
+            &UnreachableBazel,
+            &exe,
+            DefaultLookupEnv::default(),
+            temp.path(),
+            "boss",
+            &[],
+            DispatchOptions::default(),
+        )
+        .expect_err("expected ToolNotConfiguredAnywhere");
         match err {
             RepobinError::ToolNotConfiguredAnywhere { tool, defaults_path } => {
                 assert_eq!(tool, "boss");
@@ -678,5 +789,58 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn not_configured_errors_use_a_dedicated_exit_code() {
+        use std::process::ExitCode;
+
+        let not_configured = [
+            RepobinError::ConfigNotFound {
+                start_dir: PathBuf::from("/repo"),
+            },
+            RepobinError::ToolNotConfigured {
+                tool: "checkleft".into(),
+                config_path: PathBuf::from("/repo/REPOBIN.toml"),
+            },
+            RepobinError::ToolNotConfiguredAnywhere {
+                tool: "checkleft".into(),
+                defaults_path: PathBuf::from("/home/bin/repobin.yaml"),
+            },
+        ];
+        for err in not_configured {
+            assert_eq!(err.exit_code(), ExitCode::from(super::EXIT_NOT_CONFIGURED), "{err}");
+        }
+
+        let broken_config = [
+            RepobinError::UnsupportedConfigVersion { version: 99 },
+            RepobinError::InvalidConfig("bad".into()),
+            RepobinError::UnsupportedDefaultsVersion { version: 99 },
+            RepobinError::InvalidDefaults("bad".into()),
+            RepobinError::TagNotFound {
+                tool: "checkleft".into(),
+                repo: "https://example.invalid/mono.git".into(),
+                tag: "v1".into(),
+            },
+            RepobinError::PinnedToolNotInUpstream {
+                tool: "checkleft".into(),
+                repo: "https://example.invalid/mono.git".into(),
+                tag: "v1".into(),
+                config_path: PathBuf::from("/cache/REPOBIN.toml"),
+            },
+            RepobinError::MissingHomeDirectory,
+        ];
+        for err in broken_config {
+            assert_eq!(err.exit_code(), ExitCode::from(2), "{err}");
+        }
+
+        assert_eq!(
+            RepobinError::BazelBuildFailed {
+                target: "//tools/checkleft:checkleft".into(),
+                status: Some(1),
+            }
+            .exit_code(),
+            ExitCode::FAILURE
+        );
     }
 }

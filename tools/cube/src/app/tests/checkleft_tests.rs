@@ -4,7 +4,7 @@ use tempfile::TempDir;
 
 use super::support::ENV_MUTEX;
 use crate::app::checkleft_gate::{
-    SKIP_CHECKLEFT_GATE_ENV, SKIP_CHECKLEFT_GATE_VALUE, resolve_checkleft_bin, resolve_checkleft_bin_with_env,
+    SKIP_CHECKLEFT_GATE_ENV, SKIP_CHECKLEFT_GATE_VALUE, resolve_checkleft_bin, resolve_checkleft_bin_with_boss_dir,
     run_checkleft_gate, run_checkleft_gate_impl, run_checkleft_gate_with_mode, should_skip_checkleft_gate_from_env,
 };
 use crate::app::errors::CubeError;
@@ -90,10 +90,17 @@ fn write_fake_repobin_recording_argv(bin_dir: &std::path::Path, argv_out: &std::
 /// non-zero, modelling a broken bazel dispatch (e.g. an unrelated crate
 /// failing to build) for every subcommand, including the `--version` probe.
 fn write_fake_repobin_failing(bin_dir: &std::path::Path) {
+    write_fake_repobin_exiting(bin_dir, 1, "repobin: bazel build failed");
+}
+
+/// Write an executable fake `repobin` that prints `stderr_msg` and exits
+/// with `exit_code` for every subcommand, including the `--version` probe.
+fn write_fake_repobin_exiting(bin_dir: &std::path::Path, exit_code: i32, stderr_msg: &str) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(bin_dir).unwrap();
     let path = bin_dir.join("repobin");
-    std::fs::write(&path, "#!/bin/sh\nexit 1\n").unwrap();
+    let script = format!("#!/bin/sh\necho '{stderr_msg}' >&2\nexit {exit_code}\n");
+    std::fs::write(&path, script).unwrap();
     let mut perms = std::fs::metadata(&path).unwrap().permissions();
     perms.set_mode(0o755);
     std::fs::set_permissions(&path, perms).unwrap();
@@ -140,7 +147,7 @@ fn checkleft_gate_is_skipped_when_no_checkleft_anywhere() {
     assert!(
         run_checkleft_gate_impl(
             dir.path(),
-            resolve_checkleft_bin_with_env(dir.path(), None, Some("".into())),
+            resolve_checkleft_bin_with_boss_dir(dir.path(), None, None, Some("".into())),
             None
         )
         .is_ok(),
@@ -183,7 +190,12 @@ fn checkleft_gate_uses_path_fallback_and_blocks_on_errors() {
     let path_dir = TempDir::new().unwrap();
     write_fake_checkleft_to_dir(path_dir.path(), 1, "error[rustfmt]: file needs formatting");
 
-    let resolved = resolve_checkleft_bin_with_env(workspace.path(), None, Some(path_dir.path().as_os_str().to_owned()));
+    let resolved = resolve_checkleft_bin_with_boss_dir(
+        workspace.path(),
+        None,
+        None,
+        Some(path_dir.path().as_os_str().to_owned()),
+    );
 
     assert_eq!(
         resolved,
@@ -327,7 +339,7 @@ fn checkleft_gate_prefers_repobin_exec_when_repobin_is_installed() {
         "checks: no findings (from bin/checkleft, must not be used)",
     );
 
-    let resolved = resolve_checkleft_bin_with_env(dir.path(), None, Some("".into()));
+    let resolved = resolve_checkleft_bin_with_boss_dir(dir.path(), None, None, Some("".into()));
     assert_eq!(
         resolved,
         Some(vec![bin_dir.join("repobin"), "exec".into(), "checkleft".into()]),
@@ -359,7 +371,7 @@ fn checkleft_gate_falls_back_when_repobin_dispatch_probe_fails() {
     write_fake_repobin_failing(&bin_dir);
     write_fake_checkleft(dir.path(), 1, "error[rustfmt]: file needs formatting");
 
-    let resolved = resolve_checkleft_bin_with_env(dir.path(), None, Some("".into()));
+    let resolved = resolve_checkleft_bin_with_boss_dir(dir.path(), None, None, Some("".into()));
     assert_eq!(
         resolved,
         Some(vec![bin_dir.join("checkleft")]),
@@ -386,7 +398,12 @@ fn checkleft_gate_finds_repobin_on_path_when_no_bin_dir_exists() {
     let argv_out = workspace.path().join("argv.txt");
     write_fake_repobin_recording_argv(path_dir.path(), &argv_out);
 
-    let resolved = resolve_checkleft_bin_with_env(workspace.path(), None, Some(path_dir.path().as_os_str().to_owned()));
+    let resolved = resolve_checkleft_bin_with_boss_dir(
+        workspace.path(),
+        None,
+        None,
+        Some(path_dir.path().as_os_str().to_owned()),
+    );
 
     assert_eq!(
         resolved,
@@ -544,5 +561,151 @@ fn checkleft_gate_reads_process_env_var_fail_closed() {
     assert!(
         treated_res.is_ok(),
         "exact treatment env var must skip gate: {treated_res:?}",
+    );
+}
+
+#[test]
+fn checkleft_gate_prefers_bundled_boss_repobin_and_never_falls_back_to_stale_path_repobin_shim() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = TempDir::new().unwrap();
+    let bundle_dir = TempDir::new().unwrap();
+    let stale_home_bin = TempDir::new().unwrap();
+    let bundled_argv = workspace.path().join("bundled-argv.txt");
+    let stale_marker = workspace.path().join("stale-ran.txt");
+
+    write_fake_repobin_recording_argv(bundle_dir.path(), &bundled_argv);
+    write_fake_repobin_recording_argv(stale_home_bin.path(), &stale_marker);
+    symlink("repobin", stale_home_bin.path().join("checkleft")).unwrap();
+
+    // Even when `stale_home_bin` comes FIRST on PATH, `BOSS_BIN_DIR` wins.
+    let resolved = resolve_checkleft_bin_with_boss_dir(
+        workspace.path(),
+        None,
+        Some(bundle_dir.path()),
+        Some(stale_home_bin.path().as_os_str().to_owned()),
+    );
+    assert_eq!(
+        resolved,
+        Some(vec![
+            bundle_dir.path().join("repobin"),
+            "exec".into(),
+            "checkleft".into()
+        ]),
+        "BOSS_BIN_DIR/repobin must win over ~/bin/repobin on PATH"
+    );
+    assert!(!stale_marker.exists(), "stale ~/bin/repobin must never be probed");
+
+    // When bundled repobin fails its build/materialization probe (exit 1), the
+    // gate must NOT fall back to `~/bin/checkleft -> repobin`; it must keep the
+    // bundled repobin so `run` surfaces the real failure instead of running an
+    // outdated `~/bin/repobin`.
+    write_fake_repobin_failing(bundle_dir.path());
+    let resolved_on_failure = resolve_checkleft_bin_with_boss_dir(
+        workspace.path(),
+        None,
+        Some(bundle_dir.path()),
+        Some(stale_home_bin.path().as_os_str().to_owned()),
+    );
+    assert_eq!(
+        resolved_on_failure,
+        Some(vec![
+            bundle_dir.path().join("repobin"),
+            "exec".into(),
+            "checkleft".into()
+        ]),
+        "must keep authoritative repobin on build failure instead of falling back to ~/bin/checkleft -> repobin"
+    );
+    assert!(
+        !stale_marker.exists(),
+        "stale ~/bin/checkleft -> repobin must never run"
+    );
+}
+
+#[test]
+fn checkleft_gate_blocks_when_repobin_exits_2_on_a_config_error() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = TempDir::new().unwrap();
+    let bundle_dir = TempDir::new().unwrap();
+    let stale_home_bin = TempDir::new().unwrap();
+    write_fake_repobin_exiting(bundle_dir.path(), 2, "failed to parse defaults file: invalid yaml");
+    write_fake_repobin_recording_argv(stale_home_bin.path(), &workspace.path().join("stale-ran.txt"));
+    symlink("repobin", stale_home_bin.path().join("checkleft")).unwrap();
+
+    let resolved = resolve_checkleft_bin_with_boss_dir(
+        workspace.path(),
+        None,
+        Some(bundle_dir.path()),
+        Some(stale_home_bin.path().as_os_str().to_owned()),
+    );
+    assert_eq!(
+        resolved,
+        Some(vec![
+            bundle_dir.path().join("repobin"),
+            "exec".into(),
+            "checkleft".into()
+        ]),
+        "a parse/pin error (exit 2) must keep the authoritative repobin, not skip as not-configured"
+    );
+
+    let err = run_checkleft_gate_impl(workspace.path(), through_sh(resolved), None)
+        .expect_err("push must block on a repobin config-parse error");
+    let CubeError::InvalidArgument(msg) = err else {
+        panic!("expected InvalidArgument, got {err:?}");
+    };
+    assert!(
+        msg.contains("failed to parse defaults file"),
+        "block reason must surface the parse error, not skip the gate: {msg}"
+    );
+}
+
+#[test]
+fn checkleft_gate_skips_path_multiplexer_when_repobin_is_genuinely_unconfigured() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = TempDir::new().unwrap();
+    let bundle_dir = TempDir::new().unwrap();
+    let stale_home_bin = TempDir::new().unwrap();
+    write_fake_repobin_exiting(bundle_dir.path(), 3, "tool `checkleft` is not configured");
+    write_fake_repobin_recording_argv(stale_home_bin.path(), &workspace.path().join("stale-ran.txt"));
+    symlink("repobin", stale_home_bin.path().join("checkleft")).unwrap();
+
+    let resolved = resolve_checkleft_bin_with_boss_dir(
+        workspace.path(),
+        None,
+        Some(bundle_dir.path()),
+        Some(stale_home_bin.path().as_os_str().to_owned()),
+    );
+    assert_eq!(
+        resolved, None,
+        "exit 3 (not configured) with a PATH multiplexer must skip, not run the stale shim"
+    );
+}
+
+#[test]
+fn checkleft_gate_prefers_boss_bin_dir_repobin_over_workspace_bin_repobin() {
+    let workspace = TempDir::new().unwrap();
+    let bundle_dir = TempDir::new().unwrap();
+    let workspace_bin = workspace.path().join("bin");
+    let bundled_argv = workspace.path().join("bundled-argv.txt");
+    let workspace_argv = workspace.path().join("workspace-argv.txt");
+    write_fake_repobin_recording_argv(bundle_dir.path(), &bundled_argv);
+    write_fake_repobin_recording_argv(&workspace_bin, &workspace_argv);
+
+    let resolved =
+        resolve_checkleft_bin_with_boss_dir(workspace.path(), None, Some(bundle_dir.path()), Some("".into()));
+    assert_eq!(
+        resolved,
+        Some(vec![
+            bundle_dir.path().join("repobin"),
+            "exec".into(),
+            "checkleft".into()
+        ]),
+        "$BOSS_BIN_DIR/repobin must win over <cwd>/bin/repobin"
+    );
+    assert!(
+        !workspace_argv.exists(),
+        "<cwd>/bin/repobin must not be probed when $BOSS_BIN_DIR/repobin exists"
     );
 }

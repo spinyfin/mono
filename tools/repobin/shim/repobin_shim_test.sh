@@ -809,4 +809,21 @@ run_in "$cached_ws_a" env PATH="$decoy_dir:$nobazel_dir" REPOBIN_CACHE_DIR="$rac
 [[ ! -e "$bazel_log" ]] || fail "spared rev 1 unexpectedly invoked bazel"
 pass "prune re-stat spares a victim concurrently refreshed between timestamp collection and deletion"
 
+# 27. Deleting the cached repobin binary inside shim-repobin/<key>/ announces the
+#     missing binary on stderr and rebuilds with --remote_download_outputs=toplevel
+#     placed AFTER caller minimal flags.
+evict_cache="$tmp/evict-rebuild-cache"
+run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$evict_cache" REPOBIN_BAZEL_FLAGS="--remote_download_minimal" bin/checkleft run
+[[ $rc -eq 0 ]] || fail "evict initial build failed ($rc): $(cat "$tmp/stderr")"
+evict_entry_dir="$(find "$evict_cache/shim-repobin" -mindepth 1 -maxdepth 1 -type d)"
+rm -f "$evict_entry_dir/repobin" "$bazel_log"
+run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$evict_cache" REPOBIN_BAZEL_FLAGS="--remote_download_minimal" bin/checkleft run
+[[ $rc -eq 0 ]] || fail "missing shim binary rebuild failed ($rc): $(cat "$tmp/stderr")"
+grep -q 'cached repobin at .* is missing or not executable; rebuilding' "$tmp/stderr" \
+  || fail "expected missing-shim rebuild diagnostic on stderr: $(cat "$tmp/stderr")"
+grep -q -- '--remote_download_minimal --remote_download_outputs=toplevel' "$bazel_log" \
+  || fail "expected --remote_download_outputs=toplevel after caller minimal flag: $(cat "$bazel_log")"
+[[ -f "$evict_entry_dir/repobin" && -x "$evict_entry_dir/repobin" ]] || fail "rebuilt shim binary was not re-staged"
+pass "missing cached shim binary announces and rebuilds with toplevel download overriding minimal"
+
 echo "all repobin shim checks passed"

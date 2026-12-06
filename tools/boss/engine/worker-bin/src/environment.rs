@@ -73,6 +73,67 @@ pub fn sync_checkleft_launcher(dir: &Path, workspace: &Path, repobin: Option<&Pa
     }
 }
 
+/// For a workspace whose `REPOBIN.toml` does NOT declare `checkleft`, write a
+/// default-mode `checkleft` launcher into `<dir>.defaults` when the engine has
+/// a bundled `repobin` and the host user environment resolves `checkleft` to a
+/// `repobin` default-mode shim (e.g. `~/bin/checkleft -> repobin` beside
+/// `~/bin/repobin.yaml`).
+///
+/// Keeping this out of `dir` (`$BOSS_WORKER_BIN_DIR`) preserves the invariant
+/// that `$BOSS_WORKER_BIN_DIR/checkleft` and `CHECKLEFT_BIN` exist iff
+/// `REPOBIN.toml` declares `checkleft`, while ensuring bare `checkleft` in
+/// other repositories dispatches through the engine-bundled `repobin` instead
+/// of a stale `~/bin/repobin` binary.
+pub fn sync_default_checkleft_launcher(
+    dir: &Path,
+    workspace: &Path,
+    repobin: Option<&Path>,
+    path_var: Option<&std::ffi::OsStr>,
+    home_dir: Option<&Path>,
+) -> io::Result<()> {
+    let defaults_dir = defaults_bin_dir(dir);
+    if !workspace_declares_repo_tool(workspace, "checkleft")
+        && let Some(repobin_bin) = repobin
+        && host_has_repobin_default_shim("checkleft", path_var, home_dir)
+    {
+        write_repo_tool_launcher(&defaults_dir, "checkleft", Some(repobin_bin)).map(|_| ())
+    } else {
+        remove_repo_tool_launcher(&defaults_dir, "checkleft")?;
+        let _ = std::fs::remove_dir(&defaults_dir);
+        Ok(())
+    }
+}
+
+fn host_has_repobin_default_shim(name: &str, path_var: Option<&std::ffi::OsStr>, home_dir: Option<&Path>) -> bool {
+    let mut dirs: Vec<PathBuf> = path_var
+        .map(|raw| std::env::split_paths(raw).collect())
+        .unwrap_or_default();
+    if let Some(home) = home_dir {
+        dirs.push(home.join("bin"));
+        dirs.push(home.join(".local/bin"));
+    }
+    for candidate_dir in dirs {
+        if candidate_dir.as_os_str().is_empty() {
+            continue;
+        }
+        // Same directory criterion as `load_defaults_for_exe_or_env` in
+        // `tools/repobin/src/defaults.rs`: a `repobin` entry and a
+        // `repobin.yaml` peer. Then require `name` itself to be a
+        // multiplexer shim in that directory.
+        if std::fs::symlink_metadata(candidate_dir.join("repobin")).is_err() {
+            continue;
+        }
+        if !candidate_dir.join("repobin.yaml").is_file() {
+            continue;
+        }
+        let candidate = candidate_dir.join(name);
+        if candidate.is_file() && crate::is_build_from_source_shim(&candidate) {
+            return true;
+        }
+    }
+    false
+}
+
 /// True when `<workspace>/REPOBIN.toml` declares `name` under `[tools]` or
 /// `[pins]`. The search is the workspace root only: cube leases a checkout
 /// root, and walking ancestors would pick up an unrelated config from a
@@ -137,11 +198,32 @@ pub fn write_shell_environment(bin_dir: &Path) -> io::Result<PathBuf> {
 /// Seal only the worker launcher and optional bundle directories for every driver.
 /// Host PATH entries remain behind project toolchain prepends.
 /// Existing driver auth/environment directives must be applied before this seal.
+///
+/// Always prepends `$BOSS_WORKER_TOOL_PATH` onto `PATH` in this clause. The
+/// clause is eval'd in the launch shell before BASH_ENV / .zshenv run, so
+/// children that are not bash/zsh (and the first command of the launch
+/// script itself) see the sealed PATH without waiting for PATH_RESTORE.
+/// BASH_ENV / .zshenv still re-apply PATH_RESTORE after a later snapshot
+/// `export PATH`. The prepend does not depend on whether
+/// `<bin>.defaults/checkleft` exists; that directory is only appended onto
+/// `BOSS_WORKER_TOOL_PATH` when the default-mode launcher is present.
 pub fn shell_environment_clause(bin_dir: &Path) -> String {
     let dir = environment_dir(bin_dir);
+    let defaults = defaults_bin_dir(bin_dir);
+    let tool_path = if defaults.join("checkleft").is_file() {
+        format!(
+            "{}\"${{BOSS_BIN_DIR:+:$BOSS_BIN_DIR}}\":{}",
+            sh_quote(&bin_dir.to_string_lossy()),
+            sh_quote(&defaults.to_string_lossy()),
+        )
+    } else {
+        format!(
+            "{}\"${{BOSS_BIN_DIR:+:$BOSS_BIN_DIR}}\"",
+            sh_quote(&bin_dir.to_string_lossy()),
+        )
+    };
     format!(
-        "export BOSS_WORKER_TOOL_PATH={}\"${{BOSS_BIN_DIR:+:$BOSS_BIN_DIR}}\"; export BASH_ENV={}; export ZDOTDIR={}; ",
-        sh_quote(&bin_dir.to_string_lossy()),
+        "export BOSS_WORKER_TOOL_PATH={tool_path}; export PATH=\"$BOSS_WORKER_TOOL_PATH:$PATH\"; export BASH_ENV={}; export ZDOTDIR={}; ",
         sh_quote(&dir.join("bash-env").to_string_lossy()),
         sh_quote(&dir.to_string_lossy()),
     )
@@ -150,6 +232,12 @@ pub fn shell_environment_clause(bin_dir: &Path) -> String {
 fn environment_dir(bin_dir: &Path) -> PathBuf {
     let mut name = bin_dir.as_os_str().to_os_string();
     name.push(".environment");
+    PathBuf::from(name)
+}
+
+fn defaults_bin_dir(bin_dir: &Path) -> PathBuf {
+    let mut name = bin_dir.as_os_str().to_os_string();
+    name.push(".defaults");
     PathBuf::from(name)
 }
 
@@ -331,5 +419,33 @@ mod tests {
         .unwrap();
         sync_checkleft_launcher(workspace, workspace, None).unwrap();
         assert!(workspace.join("checkleft").is_file());
+    }
+
+    #[test]
+    fn shell_environment_clause_always_prepends_the_worker_tool_path() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("worker-bin");
+        write_shell_environment(&bin).unwrap();
+        let without_defaults = shell_environment_clause(&bin);
+        assert!(
+            without_defaults.contains("export PATH=\"$BOSS_WORKER_TOOL_PATH:$PATH\""),
+            "PATH must be prepended even when <bin>.defaults/checkleft is absent: {without_defaults}"
+        );
+
+        let defaults = {
+            let mut name = bin.as_os_str().to_os_string();
+            name.push(".defaults");
+            std::path::PathBuf::from(name)
+        };
+        write_repo_tool_launcher(&defaults, "checkleft", None).unwrap();
+        let with_defaults = shell_environment_clause(&bin);
+        assert!(
+            with_defaults.contains("export PATH=\"$BOSS_WORKER_TOOL_PATH:$PATH\""),
+            "PATH must stay prepended when the default-mode launcher exists: {with_defaults}"
+        );
+        assert!(
+            with_defaults.contains(&sh_quote(&defaults.to_string_lossy())),
+            "defaults dir must still join BOSS_WORKER_TOOL_PATH: {with_defaults}"
+        );
     }
 }

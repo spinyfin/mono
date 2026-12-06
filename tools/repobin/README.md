@@ -184,7 +184,9 @@ a real install in the other direction).
 
 When a tool is invoked from a working directory that has no matching
 `REPOBIN.toml` (or the matching file does not declare that tool), `repobin`
-falls back to a `repobin.yaml` peer to the installed binary:
+falls back to a `repobin.yaml` peer to the installed binary (or, when invoked
+from an app bundle with no sibling `repobin.yaml`, from an installed `repobin`
+bin directory on `PATH` or `~/bin` / `~/.local/bin`):
 
 ```yaml
 version: 1

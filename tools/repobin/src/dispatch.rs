@@ -25,12 +25,31 @@ pub struct DispatchPlan {
     pub forwarded_args: Vec<OsString>,
 }
 
-pub fn prepare_dispatch_from_repo_config<B: BazelAdapter>(
+/// Per-call flags for a dispatch plan. Grouped so adding a flag does not
+/// grow every `plan_from_target` / `prepare_*` signature.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DispatchOptions {
+    pub force_rebuild: bool,
+    pub verbose: bool,
+}
+
+pub(crate) struct PlanArgs<'a> {
+    pub cache_root: Option<&'a Path>,
+    pub repo_root: &'a Path,
+    pub tool_name: &'a str,
+    pub target: &'a str,
+    pub cwd: &'a Path,
+    pub forwarded_args: &'a [OsString],
+    pub options: DispatchOptions,
+}
+
+pub fn prepare_dispatch_from_repo_config_with_options<B: BazelAdapter>(
     bazel: &B,
     repo_config: RepoConfig,
     cwd: &Path,
     tool_name: &str,
     forwarded_args: &[OsString],
+    options: DispatchOptions,
 ) -> Result<DispatchPlan, RepobinError> {
     let tool = repo_config
         .config
@@ -44,31 +63,55 @@ pub fn prepare_dispatch_from_repo_config<B: BazelAdapter>(
     let cache_root = effective_cache_root();
     plan_from_target(
         bazel,
-        cache_root.as_deref(),
-        &repo_config.repo_root,
-        tool_name,
-        &tool.target,
-        cwd,
-        forwarded_args,
+        PlanArgs {
+            cache_root: cache_root.as_deref(),
+            repo_root: &repo_config.repo_root,
+            tool_name,
+            target: &tool.target,
+            cwd,
+            forwarded_args,
+            options,
+        },
     )
 }
 
-pub(crate) fn plan_from_target<B: BazelAdapter>(
-    bazel: &B,
-    cache_root: Option<&Path>,
-    repo_root: &Path,
-    tool_name: &str,
-    target: &str,
-    cwd: &Path,
-    forwarded_args: &[OsString],
-) -> Result<DispatchPlan, RepobinError> {
+pub(crate) fn plan_from_target<B: BazelAdapter>(bazel: &B, args: PlanArgs<'_>) -> Result<DispatchPlan, RepobinError> {
+    let PlanArgs {
+        cache_root,
+        repo_root,
+        tool_name,
+        target,
+        cwd,
+        forwarded_args,
+        options,
+    } = args;
+    let force_rebuild = options.force_rebuild;
     let build_flags = bazel.build_flags();
     let startup_flags = bazel.startup_flags();
     let compute_key =
         || cache_root.and_then(|_| compute_env_key(CACHE_VERSION, repo_root, target, &build_flags, &startup_flags));
-    let hit = |key: Option<&str>, stage: &str| -> Option<DispatchPlan> {
+    let mut reported_missing = false;
+    let mut hit = |key: Option<&str>, stage: &str| -> Option<DispatchPlan> {
+        if force_rebuild {
+            return None;
+        }
         let (root, key) = (cache_root?, key?);
-        let executable_path = dispatch_cache::lookup_in(root, repo_root, target, key)?;
+        let executable_path = match dispatch_cache::lookup_outcome_in(root, repo_root, target, key) {
+            dispatch_cache::LookupOutcome::Hit(path) => path,
+            dispatch_cache::LookupOutcome::MissingCachedBinary { path } => {
+                if !reported_missing && !crate::app::args_request_json(forwarded_args) {
+                    reported_missing = true;
+                    let mut stderr = std::io::stderr().lock();
+                    let _ = writeln!(
+                        stderr,
+                        "repobin: cached executable for `{target}` at `{}` is missing or not executable; rebuilding with Bazel...",
+                        path.display()
+                    );
+                }
+                return None;
+            }
+            dispatch_cache::LookupOutcome::Miss => return None,
+        };
         trace(format_args!(
             "dispatch-cache {stage} target={target} repo_root={}",
             repo_root.display()
@@ -247,7 +290,29 @@ mod tests {
     use crate::bazel::BazelAdapter;
     use crate::config::{Config, RepoConfig, ToolConfig};
 
-    use super::{plan_from_target, prepare_dispatch_from_repo_config};
+    use super::{DispatchOptions, PlanArgs, plan_from_target, prepare_dispatch_from_repo_config_with_options};
+
+    fn dispatch_plan<B: BazelAdapter>(
+        bazel: &B,
+        cache_root: Option<&Path>,
+        repo_root: &Path,
+        tool_name: &str,
+        target: &str,
+        forwarded_args: &[OsString],
+    ) -> Result<super::DispatchPlan, crate::app::RepobinError> {
+        plan_from_target(
+            bazel,
+            PlanArgs {
+                cache_root,
+                repo_root,
+                tool_name,
+                target,
+                cwd: repo_root,
+                forwarded_args,
+                options: DispatchOptions::default(),
+            },
+        )
+    }
 
     #[derive(Default)]
     struct FakeBazel {
@@ -334,12 +399,13 @@ mod tests {
             ..FakeBazel::default()
         };
 
-        let plan = prepare_dispatch_from_repo_config(
+        let plan = prepare_dispatch_from_repo_config_with_options(
             &bazel,
             sample_repo_config(),
             Path::new("/repo/subdir"),
             "boss",
             &[std::ffi::OsString::from("task"), std::ffi::OsString::from("list")],
+            DispatchOptions::default(),
         )
         .expect("dispatch plan");
 
@@ -381,36 +447,19 @@ mod tests {
             ..FakeBazel::default()
         };
 
-        let cold_plan =
-            plan_from_target(&bazel_a, Some(&cache_root), &ws_a, "checkleft", target, &ws_a, &[]).expect("cold plan");
+        let cold_plan = dispatch_plan(&bazel_a, Some(&cache_root), &ws_a, "checkleft", target, &[]).expect("cold plan");
         assert!(cold_plan.executable_path.starts_with(&cache_root));
         assert_eq!(bazel_a.builds.borrow().len(), 1);
         assert_eq!(bazel_a.queries.borrow().len(), 1);
 
         // Warm hit in ws_a with UnreachableBazel proves zero Bazel calls.
-        let warm_a = plan_from_target(
-            &UnreachableBazel,
-            Some(&cache_root),
-            &ws_a,
-            "checkleft",
-            target,
-            &ws_a,
-            &[],
-        )
-        .expect("warm hit in ws_a");
+        let warm_a = dispatch_plan(&UnreachableBazel, Some(&cache_root), &ws_a, "checkleft", target, &[])
+            .expect("warm hit in ws_a");
         assert_eq!(warm_a.executable_path, cold_plan.executable_path);
 
         // Warm hit in ws_b (different workspace path, no bazel-bin) also runs zero Bazel calls.
-        let warm_b = plan_from_target(
-            &UnreachableBazel,
-            Some(&cache_root),
-            &ws_b,
-            "checkleft",
-            target,
-            &ws_b,
-            &[],
-        )
-        .expect("warm hit in ws_b");
+        let warm_b = dispatch_plan(&UnreachableBazel, Some(&cache_root), &ws_b, "checkleft", target, &[])
+            .expect("warm hit in ws_b");
         assert_eq!(warm_b.executable_path, cold_plan.executable_path);
         assert_eq!(
             fs::read(&warm_b.executable_path).unwrap(),
@@ -442,43 +491,25 @@ mod tests {
             ..FakeBazel::default()
         };
 
-        let p1 = plan_from_target(
-            &bazel,
-            Some(&cache_root),
-            &repo_root,
-            "checkleft",
-            target,
-            &repo_root,
-            &[],
-        )
-        .expect("initial build");
+        let p1 = dispatch_plan(&bazel, Some(&cache_root), &repo_root, "checkleft", target, &[]).expect("initial build");
         assert_eq!(bazel.builds.borrow().len(), 1);
         assert_eq!(fs::read(&p1.executable_path).unwrap(), b"v1");
 
         // 1. Source change triggers rebuild and updates cached binary.
         fs::write(&src, b"fn main() { /* v2 */ }\n").unwrap();
         fs::write(&exe, b"v2").unwrap();
-        let p2 = plan_from_target(
-            &bazel,
-            Some(&cache_root),
-            &repo_root,
-            "checkleft",
-            target,
-            &repo_root,
-            &[],
-        )
-        .expect("rebuild after source edit");
+        let p2 = dispatch_plan(&bazel, Some(&cache_root), &repo_root, "checkleft", target, &[])
+            .expect("rebuild after source edit");
         assert_eq!(bazel.builds.borrow().len(), 2);
         assert_eq!(fs::read(&p2.executable_path).unwrap(), b"v2");
 
         // Warm hit right after rebuild does not invoke Bazel.
-        plan_from_target(
+        dispatch_plan(
             &UnreachableBazel,
             Some(&cache_root),
             &repo_root,
             "checkleft",
             target,
-            &repo_root,
             &[],
         )
         .expect("warm after source rebuild");
@@ -486,16 +517,8 @@ mod tests {
         // 2. Lockfile change triggers rebuild.
         fs::write(&lock, b"version = 4\n# bump\n").unwrap();
         fs::write(&exe, b"v3").unwrap();
-        let p3 = plan_from_target(
-            &bazel,
-            Some(&cache_root),
-            &repo_root,
-            "checkleft",
-            target,
-            &repo_root,
-            &[],
-        )
-        .expect("rebuild after Cargo.lock edit");
+        let p3 = dispatch_plan(&bazel, Some(&cache_root), &repo_root, "checkleft", target, &[])
+            .expect("rebuild after Cargo.lock edit");
         assert_eq!(bazel.builds.borrow().len(), 3);
         assert_eq!(fs::read(&p3.executable_path).unwrap(), b"v3");
 
@@ -507,13 +530,12 @@ mod tests {
             flags: vec!["--compilation_mode=fastbuild".to_string()],
             ..FakeBazel::default()
         };
-        let p4 = plan_from_target(
+        let p4 = dispatch_plan(
             &fastbuild_bazel,
             Some(&cache_root),
             &repo_root,
             "checkleft",
             target,
-            &repo_root,
             &[],
         )
         .expect("rebuild after flag change");
@@ -586,7 +608,7 @@ mod tests {
                 thread::spawn(move || {
                     let bazel = CountingSlowBazel { builds, queries };
                     barrier.wait();
-                    plan_from_target(&bazel, Some(&cache_root), &ws, "checkleft", target, &ws, &[])
+                    dispatch_plan(&bazel, Some(&cache_root), &ws, "checkleft", target, &[])
                         .expect("concurrent dispatch plan")
                 })
             })
@@ -690,7 +712,7 @@ mod tests {
                         builds,
                     };
                     barrier.wait();
-                    plan_from_target(&bazel, Some(&cache_root), &repo_root, "tool", target, &repo_root, &[])
+                    dispatch_plan(&bazel, Some(&cache_root), &repo_root, "tool", target, &[])
                         .expect("parallel dispatch plan")
                 })
             })
@@ -764,7 +786,7 @@ mod tests {
                 };
                 thread::spawn(move || {
                     barrier.wait();
-                    plan_from_target(&bazel, Some(&cache_root), &ws, "tool", "//t:t", &ws, &[]).unwrap()
+                    dispatch_plan(&bazel, Some(&cache_root), &ws, "tool", "//t:t", &[]).unwrap()
                 })
             })
             .collect();
@@ -842,7 +864,7 @@ mod tests {
                 thread::spawn(move || {
                     let bazel = SharedOutputBazel { output_base, exe };
                     barrier.wait();
-                    let plan = plan_from_target(&bazel, Some(&cache_root), &ws, "checkleft", target, &ws, &[]).unwrap();
+                    let plan = dispatch_plan(&bazel, Some(&cache_root), &ws, "checkleft", target, &[]).unwrap();
                     (rev, plan)
                 })
             })
@@ -878,13 +900,12 @@ mod tests {
             executable: exe,
             ..FakeBazel::default()
         };
-        let plan = plan_from_target(
+        let plan = dispatch_plan(
             &bazel,
             Some(&cache_root),
             &repo_root,
             "boss",
             target,
-            &repo_root,
             &[OsString::from("--help")],
         )
         .expect("dispatch plan");
@@ -911,7 +932,7 @@ mod tests {
         };
 
         for _ in 0..3 {
-            plan_from_target(&bazel, None, &repo_root, "boss", target, &repo_root, &[]).expect("plan");
+            dispatch_plan(&bazel, None, &repo_root, "boss", target, &[]).expect("plan");
         }
         assert_eq!(bazel.builds.borrow().len(), 3);
         assert_eq!(bazel.queries.borrow().len(), 3);
@@ -974,16 +995,7 @@ mod tests {
 
         // First call mutates `src` during build: must run the fresh binary directly
         // and NOT publish it into the shared cache under either v1 or v2.
-        let p1 = plan_from_target(
-            &bazel,
-            Some(&cache_root),
-            &repo_root,
-            "checkleft",
-            target,
-            &repo_root,
-            &[],
-        )
-        .unwrap();
+        let p1 = dispatch_plan(&bazel, Some(&cache_root), &repo_root, "checkleft", target, &[]).unwrap();
         assert_eq!(p1.executable_path, exe, "mutated build must not publish to cache");
         assert!(
             !cache_root.join("manifests").exists()
@@ -991,16 +1003,7 @@ mod tests {
         );
 
         // Second call sees stable v2, rebuilds cleanly, and caches binary-built-from-v2.
-        let p2 = plan_from_target(
-            &bazel,
-            Some(&cache_root),
-            &repo_root,
-            "checkleft",
-            target,
-            &repo_root,
-            &[],
-        )
-        .unwrap();
+        let p2 = dispatch_plan(&bazel, Some(&cache_root), &repo_root, "checkleft", target, &[]).unwrap();
         assert!(p2.executable_path.starts_with(&cache_root));
         assert_eq!(fs::read(&p2.executable_path).unwrap(), b"binary-built-from-v2");
         assert_eq!(bazel.builds.load(Ordering::SeqCst), 2);
@@ -1048,13 +1051,12 @@ mod tests {
                 source_files: vec![src_for_thread],
                 ..FakeBazel::default()
             };
-            plan_from_target(
+            dispatch_plan(
                 &bazel,
                 Some(&cache_for_thread),
                 &repo_for_thread,
                 "checkleft",
                 target,
-                &repo_for_thread,
                 &[],
             )
             .unwrap()
@@ -1095,13 +1097,12 @@ mod tests {
         assert!(plan.executable_path.starts_with(&cache_root));
 
         // The cached binary must hit for lock-v2 and MISS for lock-v1.
-        let hit_v2 = plan_from_target(
+        let hit_v2 = dispatch_plan(
             &UnreachableBazel,
             Some(&cache_root),
             &repo_root,
             "checkleft",
             target,
-            &repo_root,
             &[],
         );
         assert!(hit_v2.is_ok(), "binary built after lock must be keyed under lock-v2");
@@ -1116,7 +1117,10 @@ mod tests {
         )
         .unwrap();
         assert!(
-            crate::dispatch_cache::lookup_in(&cache_root, &repo_root, target, &key_v1).is_none(),
+            !matches!(
+                crate::dispatch_cache::lookup_outcome_in(&cache_root, &repo_root, target, &key_v1),
+                crate::dispatch_cache::LookupOutcome::Hit(_)
+            ),
             "binary built from lock-v2 must never be cached under stale pre-lock lock-v1 key"
         );
     }
@@ -1196,16 +1200,7 @@ mod tests {
             source_queries: AtomicUsize::new(0),
         };
 
-        let plan = plan_from_target(
-            &bazel,
-            Some(&cache_root),
-            &repo_root,
-            "checkleft",
-            target,
-            &repo_root,
-            &[],
-        )
-        .unwrap();
+        let plan = dispatch_plan(&bazel, Some(&cache_root), &repo_root, "checkleft", target, &[]).unwrap();
 
         assert_eq!(
             bazel.source_queries.load(Ordering::SeqCst),

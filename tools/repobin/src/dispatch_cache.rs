@@ -109,13 +109,24 @@ pub fn acquire_output_base_lock(
     Ok(BuildLock { _file: file })
 }
 
-pub fn lookup_in(cache_root: &Path, repo_root: &Path, target: &str, env_key: &str) -> Option<PathBuf> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LookupOutcome {
+    Hit(PathBuf),
+    MissingCachedBinary { path: PathBuf },
+    Miss,
+}
+
+pub fn lookup_outcome_in(cache_root: &Path, repo_root: &Path, target: &str, env_key: &str) -> LookupOutcome {
     let manifest_file_path = manifest_path(cache_root, target);
-    let raw = fs::read(&manifest_file_path).ok()?;
-    let manifest: ManifestFile = serde_json::from_slice(&raw).ok()?;
+    let Ok(raw) = fs::read(&manifest_file_path) else {
+        return LookupOutcome::Miss;
+    };
+    let Ok(manifest) = serde_json::from_slice::<ManifestFile>(&raw) else {
+        return LookupOutcome::Miss;
+    };
 
     if manifest.version != CACHE_VERSION || manifest.target != target {
-        return None;
+        return LookupOutcome::Miss;
     }
 
     let bazelignore = parse_bazelignore(repo_root);
@@ -124,14 +135,6 @@ pub fn lookup_in(cache_root: &Path, repo_root: &Path, target: &str, env_key: &st
 
     for entry in &manifest.entries {
         if entry.env_key != env_key || entry.witnesses.is_empty() {
-            continue;
-        }
-
-        let bin = binary_path(cache_root, &entry.content_key);
-        if !is_executable_file(&bin) {
-            continue;
-        }
-        if entry.has_runfiles && !runfiles_dir_for(&bin).is_dir() {
             continue;
         }
 
@@ -163,10 +166,20 @@ pub fn lookup_in(cache_root: &Path, repo_root: &Path, target: &str, env_key: &st
             continue;
         }
 
-        return Some(bin);
+        let bin = binary_path(cache_root, &entry.content_key);
+        if !is_executable_file(&bin) {
+            return LookupOutcome::MissingCachedBinary { path: bin };
+        }
+        if entry.has_runfiles && !runfiles_dir_for(&bin).is_dir() {
+            return LookupOutcome::MissingCachedBinary {
+                path: runfiles_dir_for(&bin),
+            };
+        }
+
+        return LookupOutcome::Hit(bin);
     }
 
-    None
+    LookupOutcome::Miss
 }
 
 #[cfg(test)]
@@ -268,7 +281,8 @@ fn record_snapshot_in_with_hook<F: FnOnce()>(
     write_atomic(&mpath, &serialized)?;
     prune_unreferenced_binaries(cache_root);
 
-    Ok(Some(resolved_bin))
+    let validated = crate::bazel::validate_executable(resolved_bin, target)?;
+    Ok(Some(validated))
 }
 
 fn prune_unreferenced_binaries(cache_root: &Path) {
@@ -922,14 +936,24 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), RepobinError> {
 mod tests {
     use std::collections::BTreeMap;
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime};
 
     use tempfile::TempDir;
 
     use crate::build_env::compute_env_key;
 
-    use super::{CACHE_VERSION, ManifestEntry, ManifestFile, lookup_in, manifest_path, package_dir_for, record_in};
+    use super::{
+        CACHE_VERSION, LookupOutcome, ManifestEntry, ManifestFile, lookup_outcome_in, manifest_path, package_dir_for,
+        record_in,
+    };
+
+    fn lookup_in(cache_root: &Path, repo_root: &Path, target: &str, env_key: &str) -> Option<PathBuf> {
+        match lookup_outcome_in(cache_root, repo_root, target, env_key) {
+            LookupOutcome::Hit(bin) => Some(bin),
+            LookupOutcome::MissingCachedBinary { .. } | LookupOutcome::Miss => None,
+        }
+    }
 
     fn touch(path: &Path, contents: &str) {
         if let Some(parent) = path.parent() {

@@ -29,7 +29,9 @@ def _opt_binary_impl(ctx):
 
     # Repobin downloads top-level outputs before executing them. A symlink here
     # can leave its intermediate target remote and therefore dangling locally.
-    # Copy the bytes into the declared output so that it is self-contained.
+    # Copy the bytes into the declared output so that it is self-contained, and
+    # omit `src` from runfiles so `.runfiles_manifest` never references the
+    # intermediate transitioned executable under `--remote_download_outputs=toplevel`.
     ctx.actions.run_shell(
         inputs = [src],
         outputs = [out],
@@ -37,10 +39,15 @@ def _opt_binary_impl(ctx):
         command = 'cp "$1" "$2" && chmod +x "$2"',
         mnemonic = "CopyOptExecutable",
     )
+    runfile_files = [
+        f
+        for f in binary[DefaultInfo].default_runfiles.files.to_list()
+        if f != src
+    ]
     return [
         DefaultInfo(
             executable = out,
-            runfiles = binary[DefaultInfo].default_runfiles,
+            runfiles = ctx.runfiles(files = runfile_files),
         ),
     ]
 
