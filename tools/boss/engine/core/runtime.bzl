@@ -68,7 +68,10 @@ def runtime_libraries():
                 "src/facade.rs",
             ],
         ),
-        compile_data = native.glob(["src/run_cost/testdata/*.jsonl"]) + [
+        compile_data = native.glob([
+            "src/run_cost/testdata/*.jsonl",
+            "src/bg_coordinator/testdata/*.jsonl",
+        ]) + [
             "src/bg_coordinator/guard.py",
             "//tools/boss/event-shim:src/main.rs",
             "//tools/boss/engine/driver:agy_blocked_marker_capture",

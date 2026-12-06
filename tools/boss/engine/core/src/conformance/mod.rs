@@ -64,6 +64,7 @@
 
 mod agy_goldens;
 mod anthropic_loopback;
+mod bg_coordinator_adversarial;
 mod boundary_equivalence;
 mod claude_goldens;
 mod fixtures;

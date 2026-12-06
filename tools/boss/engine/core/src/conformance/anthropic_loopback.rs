@@ -37,11 +37,17 @@ pub struct AnthropicSseLoopback {
 impl AnthropicSseLoopback {
     /// Bind `127.0.0.1:0` and serve until shutdown.
     pub fn spawn() -> std::io::Result<Self> {
+        Self::spawn_with_messages_sse(SSE_OK)
+    }
+
+    /// Bind `127.0.0.1:0` and serve `sse` as the `/messages` body.
+    pub fn spawn_with_messages_sse(sse: impl Into<String>) -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
         let captured = Arc::new(Mutex::new(Vec::new()));
         let captured_clone = Arc::clone(&captured);
-        let join = thread::spawn(move || serve(listener, captured_clone));
+        let sse = Arc::new(sse.into());
+        let join = thread::spawn(move || serve(listener, captured_clone, sse));
         Ok(Self {
             addr,
             captured,
@@ -105,7 +111,7 @@ fn configure_stream(stream: &TcpStream) {
 /// preconnected socket cannot stall later requests (parallel `count_tokens` /
 /// `messages` calls are served concurrently). The `/__shutdown` request sets a
 /// flag and pokes the listener so this loop observes it and exits.
-fn serve(listener: TcpListener, captured: Arc<Mutex<Vec<(String, String)>>>) {
+fn serve(listener: TcpListener, captured: Arc<Mutex<Vec<(String, String)>>>, sse: Arc<String>) {
     let addr = listener.local_addr().ok();
     let stop = Arc::new(AtomicBool::new(false));
     while let Ok((stream, _)) = listener.accept() {
@@ -113,10 +119,11 @@ fn serve(listener: TcpListener, captured: Arc<Mutex<Vec<(String, String)>>>) {
             break;
         }
         let captured = Arc::clone(&captured);
+        let sse = Arc::clone(&sse);
         let stop = Arc::clone(&stop);
         // Detached: an idle client's handler ends on its own read timeout.
         thread::spawn(move || {
-            if handle_connection(stream, &captured) {
+            if handle_connection(stream, &captured, sse.as_str()) {
                 stop.store(true, Ordering::SeqCst);
                 if let Some(addr) = addr {
                     let _ = TcpStream::connect(addr);
@@ -127,7 +134,7 @@ fn serve(listener: TcpListener, captured: Arc<Mutex<Vec<(String, String)>>>) {
 }
 
 /// Serve one connection; returns whether it was the `/__shutdown` request.
-fn handle_connection(stream: TcpStream, captured: &Mutex<Vec<(String, String)>>) -> bool {
+fn handle_connection(stream: TcpStream, captured: &Mutex<Vec<(String, String)>>, sse: &str) -> bool {
     configure_stream(&stream);
     let mut reader = BufReader::new(stream);
     let mut req_line = String::new();
@@ -161,7 +168,7 @@ fn handle_connection(stream: TcpStream, captured: &Mutex<Vec<(String, String)>>)
     } else if is_shutdown {
         ("text/plain", "bye".to_owned())
     } else {
-        ("text/event-stream", SSE_OK.to_owned())
+        ("text/event-stream", sse.to_owned())
     };
     let mut stream = reader.into_inner();
     let _ = write!(

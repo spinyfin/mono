@@ -458,6 +458,32 @@ rust_test(
 )
 
 rust_test(
+    name = "bg_coordinator_e2e_test",
+    size = "small",
+    timeout = "moderate",
+    srcs = [
+        "tests/bg_coordinator_e2e.rs",
+        "tests/common/mod.rs",
+    ],
+    compile_data = ["src/bg_coordinator/testdata/run_history_brief_repair.jsonl"],
+    crate_root = "tests/bg_coordinator_e2e.rs",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    visibility = ["//visibility:private"],
+    deps = [
+        ":engine_lib",
+        "//tools/boss/client",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
     name = "pause_bypass_e2e_test",
     size = "small",
     timeout = "moderate",
@@ -741,6 +767,54 @@ network_enabled_rust_test(
     visibility = ["//visibility:private"],
     deps = [
         ":tmux_fixture",
+        "//tools/boss/protocol",
+        "//tools/boss/tmux",
+    ] + all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+# Opt-in live ACP red-team for the 10-case background-coordinator adversarial
+# corpus. Isolated engine (`--socket-path`, env_clear). Excluded from wildcard
+# `bazel test //...` (`manual`) and worker pre-push gates (`requires-credentials`)
+# because it needs a live Claude login. The ACP adapter is the pinned standalone
+# build, never a host install.
+network_enabled_rust_test(
+    name = "bg_coordinator_live_test",
+    size = "large",
+    timeout = "long",
+    srcs = ["tests/bg_coordinator_live_test.rs"],
+    crate_root = "tests/bg_coordinator_live_test.rs",
+    data = [
+        "src/bg_coordinator/testdata/adversarial_payloads.jsonl",
+        ":engine",
+        "//tools/boss/agent-host:boss-agent-host",
+        "//tools/boss/claude-agent-acp:live_test_adapter",
+        "@host_claude//:claude",
+        "@host_tmux//:tmux",
+    ],
+    edition = "2024",
+    env = {
+        "BG_COORDINATOR_PAYLOADS": "$(rootpath src/bg_coordinator/testdata/adversarial_payloads.jsonl)",
+        "BOSS_CHAT_TEST_ENGINE": "$(rootpath :engine)",
+        "BOSS_CHAT_TEST_ADAPTER": "$(rootpath //tools/boss/claude-agent-acp:live_test_adapter)",
+        "CLAUDE_CODE_EXECUTABLE": "$(rootpath @host_claude//:claude)",
+        "BOSS_AGENT_HOST_BIN": "$(rootpath //tools/boss/agent-host:boss-agent-host)",
+    },
+    proc_macro_deps = all_crate_deps(
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    tags = [
+        "manual",
+        "requires-credentials",
+    ],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":engine_lib",
+        ":tmux_fixture",
+        "//tools/boss/client",
         "//tools/boss/protocol",
         "//tools/boss/tmux",
     ] + all_crate_deps(
