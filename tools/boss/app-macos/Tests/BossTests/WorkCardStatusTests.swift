@@ -254,8 +254,21 @@ final class WorkCardStatusTests: XCTestCase {
             tooltip: "Last reviewed older-head; current head newer-head"
         )
         XCTAssertEqual(status(task, .aiReview).tone, .neutral)
+        let recorded = OSAllocatedUnfairLock(initialState: [AIReviewPopoverDiagnostics.MissingFindingCountRecord]())
+        AIReviewPopoverDiagnostics.resetForTesting()
+        AIReviewPopoverDiagnostics.setObserverForTesting { record in
+            recorded.withLock { $0.append(record) }
+        }
+        defer {
+            AIReviewPopoverDiagnostics.setObserverForTesting(nil)
+            AIReviewPopoverDiagnostics.resetForTesting()
+        }
         task.aiReviewState = "reviewed_with_findings"
-        XCTAssertTrue(status(task, .aiReview).detail.contains("count is not supplied"))
+        let missingCountDetail = status(task, .aiReview).detail
+        XCTAssertTrue(missingCountDetail.contains("Findings: see review"), missingCountDetail)
+        XCTAssertFalse(missingCountDetail.localizedCaseInsensitiveContains("engine"), missingCountDetail)
+        XCTAssertFalse(missingCountDetail.localizedCaseInsensitiveContains("missing"), missingCountDetail)
+        XCTAssertEqual(recorded.withLock { $0.count }, 1)
         task.hasInProgressRevision = true
         XCTAssertEqual(status(task, .aiReview).tone, .pending)
         task.inRevisionBlockedOnly = true
@@ -896,6 +909,37 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertTrue(recorded.withLock { $0.isEmpty })
     }
 
+    func testAIReviewPopoverFindingsCountAndSeverityBreakdown() {
+        var withBreakdown = task()
+        withBreakdown.aiReviewState = "reviewed_with_findings"
+        withBreakdown.hasInProgressRevision = true
+        withBreakdown.aiReviewBadge = AIReviewBadgePresentation(
+            label: "AI review: 3 findings",
+            systemImage: "exclamationmark.circle.fill",
+            tooltip: "AI review found issues on the current PR head.",
+            findingCount: 3,
+            severityCounts: AIReviewSeverityCounts(critical: 0, high: 1, medium: 2, low: 0)
+        )
+        let breakdownStatus = status(withBreakdown, .aiReview)
+        XCTAssertEqual(breakdownStatus.summary, "AI review: findings, automatic revision flow")
+        XCTAssertTrue(breakdownStatus.detail.contains("3 findings (1 high, 2 medium); revision running"), breakdownStatus.detail)
+        XCTAssertFalse(breakdownStatus.detail.localizedCaseInsensitiveContains("engine"), breakdownStatus.detail)
+        XCTAssertFalse(breakdownStatus.detail.localizedCaseInsensitiveContains("missing"), breakdownStatus.detail)
+
+        var singular = task()
+        singular.aiReviewState = "reviewed_with_findings"
+        singular.aiReviewBadge = AIReviewBadgePresentation(
+            label: "AI review: 1 findings",
+            systemImage: "exclamationmark.circle.fill",
+            tooltip: "AI review found issues on the current PR head.",
+            findingCount: 1
+        )
+        let singularStatus = status(singular, .aiReview)
+        XCTAssertTrue(singularStatus.detail.contains("1 finding"), singularStatus.detail)
+        XCTAssertFalse(singularStatus.detail.contains("1 findings"), singularStatus.detail)
+        XCTAssertFalse(singularStatus.detail.localizedCaseInsensitiveContains("engine"), singularStatus.detail)
+    }
+
     func testMergePopoverAgreesWithAIReviewForCleanStaleAndNoReview() throws {
         let recorded = OSAllocatedUnfairLock(initialState: [MergePopoverDiagnostics.UnknownReviewRecord]())
         MergePopoverDiagnostics.resetForTesting()
@@ -1061,10 +1105,18 @@ final class WorkCardStatusTests: XCTestCase {
         assertNoBodyLineRepeatsTitle(status(reviewTask, .aiReview))
         reviewTask.aiReviewState = "reviewed_with_findings"
         reviewTask.reviewBlockedReason = "Unresolved findings remain."
-        reviewTask.aiReviewBadge = .init(label: "AI review: findings", systemImage: "exclamationmark.shield.fill",
-                                         tooltip: "Last reviewed abc1234; current head def5678")
+        reviewTask.aiReviewBadge = .init(
+            label: "AI review: 3 findings",
+            systemImage: "exclamationmark.shield.fill",
+            tooltip: "Last reviewed abc1234; current head def5678",
+            findingCount: 3,
+            severityCounts: .init(high: 1, medium: 2)
+        )
         let reviewWithFindings = status(reviewTask, .aiReview)
-        XCTAssertEqual(reviewWithFindings.detail, "Unresolved findings remain.\nLast reviewed abc1234; current head def5678\nFinding count is not supplied by the engine.")
+        XCTAssertEqual(
+            reviewWithFindings.detail,
+            "Unresolved findings remain.\nLast reviewed abc1234; current head def5678\n3 findings (1 high, 2 medium)"
+        )
         assertNoBodyLineRepeatsTitle(reviewWithFindings)
 
         for (state, category, expectedSummary) in [

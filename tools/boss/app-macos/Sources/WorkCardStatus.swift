@@ -114,6 +114,60 @@ enum RevisionPopoverDiagnostics {
     }
 }
 
+/// Logs PR cards whose AI review popover is in `reviewed_with_findings` without
+/// a numeric finding count on `aiReviewBadge`.
+enum AIReviewPopoverDiagnostics {
+    private static let log = Logger(subsystem: "dev.spinyfin.bossmacapp", category: "ai-review-popover")
+
+    struct MissingFindingCountRecord: Equatable, Sendable {
+        let taskID: String
+        let prURL: String?
+        let status: String
+        let hasBadge: Bool
+    }
+
+    private struct Key: Hashable, Sendable {
+        let taskID: String
+        let prURL: String
+    }
+
+    private static let reportedKeys = OSAllocatedUnfairLock(initialState: Set<Key>())
+    private static let observer = OSAllocatedUnfairLock<(@Sendable (MissingFindingCountRecord) -> Void)?>(initialState: nil)
+
+    static func setObserverForTesting(_ handler: (@Sendable (MissingFindingCountRecord) -> Void)?) {
+        observer.withLock { $0 = handler }
+    }
+
+    static func resetForTesting() {
+        reportedKeys.withLock { $0.removeAll() }
+    }
+
+    static func reportMissingFindingCount(task: WorkTask, pr: URL?) {
+        let key = Key(taskID: task.id, prURL: pr?.absoluteString ?? "")
+        let isFirstReport = reportedKeys.withLock { keys in
+            if keys.count >= 2048 { keys.removeAll() }
+            return keys.insert(key).inserted
+        }
+        guard isFirstReport else { return }
+        let record = MissingFindingCountRecord(
+            taskID: task.id,
+            prURL: pr?.absoluteString,
+            status: task.status,
+            hasBadge: task.aiReviewBadge != nil
+        )
+        observer.withLock { $0 }?(record)
+        log.notice(
+            """
+            AI review popover missing finding count: \
+            id=\(task.id, privacy: .public) \
+            pr=\(pr?.absoluteString ?? "nil", privacy: .public) \
+            status=\(task.status, privacy: .public) \
+            has_badge=\(task.aiReviewBadge != nil, privacy: .public)
+            """
+        )
+    }
+}
+
 /// The five positions never move. Unknown/missing evidence is neutral, not success.
 struct WorkCardStatus: Equatable, Identifiable {
     enum Kind: String, CaseIterable { case ci, aiReview, merge, worker, revision }
@@ -383,12 +437,20 @@ struct WorkCardStatus: Equatable, Identifiable {
                 }
             }
         }
-        // The wire carries prose on `aiReviewBadge`, not a numeric finding-count field;
-        // tone and freshness come strictly from `aiReviewState` and `lastReviewedSha`.
+        // Tone and freshness come strictly from `aiReviewState` and `lastReviewedSha`;
+        // structured finding counts and severity breakdowns come from `aiReviewBadge`.
         var detailLines = (waitDetailLines + [task.reviewBlockedReason, task.aiReviewBadge?.tooltip].compactMap { $0 })
             .filter { !$0.isEmpty && $0 != result.summary }
         if task.aiReviewState == "reviewed_with_findings" {
-            detailLines.append("Finding count is not supplied by the engine.")
+            let revisionSuffix = task.hasInProgressRevision ? "; revision running" : ""
+            if let count = task.aiReviewBadge?.findingCount, count > 0 {
+                let countLabel = "\(count) \(count == 1 ? "finding" : "findings")"
+                let breakdownSuffix = task.aiReviewBadge?.severityCounts?.formattedBreakdown.map { " (\($0))" } ?? ""
+                detailLines.append("\(countLabel)\(breakdownSuffix)\(revisionSuffix)")
+            } else {
+                AIReviewPopoverDiagnostics.reportMissingFindingCount(task: task, pr: pr)
+                detailLines.append("Findings: see review\(revisionSuffix)")
+            }
         }
         result.detail = detailLines.uniquedLines().joined(separator: "\n")
         result.link = pr

@@ -189,10 +189,14 @@ final class AIReviewStateBadgeTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(client.parseTask(payload)).aiReviewBadge, presentation)
         payload["ai_review_badge"] = [
             "label": presentation.label, "system_image": presentation.systemImage,
-            "tooltip": presentation.tooltip, "findings_markdown": "Persisted findings"
+            "tooltip": presentation.tooltip, "findings_markdown": "Persisted findings",
+            "finding_count": 3,
+            "severity_counts": ["high": 1, "medium": 2]
         ]
         let parsed = try XCTUnwrap(client.parseTask(payload)).aiReviewBadge
         XCTAssertEqual(parsed?.findingsMarkdown, "Persisted findings")
+        XCTAssertEqual(parsed?.findingCount, 3)
+        XCTAssertEqual(parsed?.severityCounts, AIReviewSeverityCounts(critical: 0, high: 1, medium: 2, low: 0))
         XCTAssertNotEqual(parsed, presentation)
     }
 
