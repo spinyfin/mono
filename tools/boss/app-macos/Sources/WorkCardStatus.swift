@@ -575,7 +575,8 @@ struct WorkCardStatus: Equatable, Identifiable {
         }
         // CI-caused rejection belongs to CI alone; an ended intent stays neutral.
         let dequeued = [MergeBlockingKind.queueRejected, MergeBlockingKind.queueRejectedCi, MergeBlockingKind.queueRejectedConflict].contains(blocking?.kind ?? "")
-        let blockDetail: String? = if blocking?.kind == MergeBlockingKind.mergeBlocked {
+        let blockDetail: String? = if blocking?.kind == MergeBlockingKind.mergeBlocked
+            || blocking?.kind == MergeBlockingKind.mergePaused {
             nil
         } else if let blocking, !(presentsBlockingStatusLine && blocking.tooltip == blocking.statusLine) {
             dequeued ? "Dequeued: " + blocking.tooltip : blocking.tooltip
@@ -642,7 +643,10 @@ struct WorkCardStatus: Equatable, Identifiable {
     /// reused that intent's own sentence as its status line.
     private static func blockingAlreadyPresentsIntent(_ blocking: WorkMergeBlockingState?, intentDetail: String?) -> Bool {
         guard let blocking else { return false }
-        if blocking.kind == MergeBlockingKind.mergeBlocked { return true }
+        if blocking.kind == MergeBlockingKind.mergeBlocked
+            || blocking.kind == MergeBlockingKind.mergePaused {
+            return true
+        }
         guard let detail = intentDetail, !detail.isEmpty else { return false }
         return blocking.statusLine == detail || blocking.tooltip == detail
     }
@@ -659,6 +663,7 @@ struct WorkCardStatus: Equatable, Identifiable {
         return intent.status == "needs_review"
             && blocking != nil
             && blocking?.kind != MergeBlockingKind.mergeBlocked
+            && blocking?.kind != MergeBlockingKind.mergePaused
     }
 
     /// Structured summary plus disclosure for an ended review-gate finding

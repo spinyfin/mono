@@ -1380,7 +1380,7 @@ final class WorkCardStatusTests: XCTestCase {
 
     func testStructuredMergeGateFindingKeepsVerdictHeadingsAndBullets() {
         let structuredFinding = """
-        Review before merging: The conflict-fix result dropped tests and reverted documentation that the original PR change added to `.buildkite/steps/ci_test.py`.
+        Review before merging: The conflict-fix result dropped tests and reverted docs added to `.buildkite/steps/ci_test.py`.
 
         Differences:
         - Removed tests: `test_pull_request_checks_out_verified_github_merge_ref_before_bazel`, `merge_ref_has_a_stale_base`, `merge_ref_parents_are_missing`
@@ -1413,7 +1413,7 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertEqual(merge.popoverTitle, "Merge blocked: review needed")
         XCTAssertEqual(
             merge.findingSummary,
-            "The conflict-fix result dropped tests and reverted documentation that the original PR change added to `.buildkite/steps/ci_test.py`."
+            "The conflict-fix result dropped tests and reverted docs added to `.buildkite/steps/ci_test.py`."
         )
         XCTAssertEqual(merge.findingDetails, [
             "Differences:",
@@ -1834,9 +1834,10 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertTrue(merge.findingSummary?.hasSuffix("…") == true)
         XCTAssertFalse(merge.findingDetails.isEmpty)
         XCTAssertFalse(merge.detail.contains("The AFTER patch makes two notable changes"))
+        XCTAssertEqual(merge.shaComparison, .init(approved: "e004907", decided: "72498e1"))
         XCTAssertEqual(
             merge.detail,
-            "e004907 → 72498e1\nAI review: none scheduled on current head (last reviewed 2a1fb2d)"
+            "AI review: none scheduled on current head (last reviewed 2a1fb2d)"
         )
         assertNoBodyLineRepeatsTitle(merge)
     }
@@ -1884,7 +1885,7 @@ final class WorkCardStatusTests: XCTestCase {
             "(2) `effort_escalation_parses` missing.",
         ])
         XCTAssertFalse(clearedMerge.detail.contains("The AFTER patch dropped tests"))
-        XCTAssertTrue(clearedMerge.detail.contains("e004907 → 72498e1"))
+        XCTAssertEqual(clearedMerge.shaComparison, .init(approved: "e004907", decided: "72498e1"))
     }
 
     func testQueueRejectedKeepsDistinctNeedsReviewFindingOnce() {
@@ -1915,7 +1916,7 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertTrue(merge.summary.contains(queueLine))
         XCTAssertEqual(merge.findingSummary, "The AFTER patch dropped tests that the approved head still has.")
         XCTAssertFalse(merge.detail.contains("The AFTER patch dropped tests"))
-        XCTAssertTrue(merge.detail.contains("e004907 → 72498e1"))
+        XCTAssertEqual(merge.shaComparison, .init(approved: "e004907", decided: "72498e1"))
         assertNoBodyLineRepeatsTitle(merge)
     }
 
