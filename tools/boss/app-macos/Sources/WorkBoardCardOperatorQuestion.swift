@@ -122,6 +122,13 @@ struct OperatorQuestionContent: View {
             }
             questionBody
 
+            if let scopeDeferral = question.scopeDeferral {
+                OperatorQuestionScopeDeferralView(
+                    status: scopeDeferral,
+                    onOpenWorkItem: onOpenWorkItem
+                )
+            }
+
             if question.preparing {
                 Text("Preparing a plain-language explanation and recommendation…")
                     .font(.callout)
@@ -468,5 +475,107 @@ struct OperatorQuestionFullView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
+    }
+}
+
+/// Engine-verified deferral tracking block on a scope-disposition card.
+struct OperatorQuestionScopeDeferralView: View {
+    let status: ScopeDeferralStatus
+    var onOpenWorkItem: ((String) -> Void)? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if status.requiredByOriginalBrief {
+                Label("The original brief required this.", systemImage: "exclamationmark.octagon.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("operator-question-brief-required")
+            }
+
+            if !status.givesUp.isEmpty {
+                Text(status.givesUp)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .accessibilityIdentifier("operator-question-gives-up")
+            }
+
+            if status.records.isEmpty {
+                Label(
+                    "No follow-up filed",
+                    systemImage: status.claimedTracking ? "exclamationmark.triangle.fill" : "info.circle"
+                )
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(status.claimedTracking ? Color.orange : Color.secondary)
+                .accessibilityIdentifier("operator-question-no-followup-filed")
+            } else {
+                Label(
+                    status.records.count == 1 ? "Tracked deferral" : "Tracked deferrals",
+                    systemImage: "scissors"
+                )
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Color.blue)
+                .accessibilityIdentifier("operator-question-tracked-deferral-header")
+
+                ForEach(status.records, id: \.id) { record in
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            let statusSuffix = record.status.map { " (\($0))" } ?? ""
+                            let labelText = "\(record.referenceLabel): \(record.summary)\(statusSuffix)"
+                            if let onOpenWorkItem {
+                                Button(labelText) {
+                                    onOpenWorkItem(record.workItemID)
+                                }
+                                .buttonStyle(.link)
+                                .font(.caption.weight(.medium))
+                                .multilineTextAlignment(.leading)
+                                .accessibilityIdentifier("operator-question-deferral-link-\(record.id)")
+                            } else {
+                                Text(labelText)
+                                    .font(.caption.weight(.medium))
+                                    .textSelection(.enabled)
+                                    .accessibilityIdentifier("operator-question-deferral-link-\(record.id)")
+                            }
+                            if let rawPR = record.prURL, let url = URL(string: rawPR) {
+                                Link("Open PR", destination: url)
+                                    .font(.caption)
+                            }
+                        }
+                        if let reason = record.reason, !reason.isEmpty {
+                            Text(reason)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+            }
+
+            Text(status.confirmEffect)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .accessibilityIdentifier("operator-question-confirm-effect")
+
+            if let rejectEffect = status.rejectEffect, !rejectEffect.isEmpty {
+                Text(rejectEffect)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .accessibilityIdentifier("operator-question-reject-effect")
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(Color.secondary.opacity(0.08))
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("operator-question-scope-deferral")
     }
 }

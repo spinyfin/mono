@@ -501,10 +501,12 @@ fn same_blocking_cause(existing: &OperatorQuestion, incoming: &OperatorQuestion)
             OperatorAnswerType::MultipleChoice {
                 choices: c_a,
                 options: o_a,
+                ..
             },
             OperatorAnswerType::MultipleChoice {
                 choices: c_b,
                 options: o_b,
+                ..
             },
         ) => {
             let norm_a: Vec<String> = c_a.iter().map(|c| normalize_text(c)).collect();
@@ -787,6 +789,9 @@ pub(super) struct ItemAnswerContext<'a> {
     /// (never enabled or restarted).
     #[builder(default)]
     pub background_admission: bool,
+    /// Optional decision summary recorded by the background coordinator when
+    /// resolving a gatekeeper event.
+    pub decision_note: Option<&'a str>,
 }
 
 /// Per-item asking metadata passed to [`apply_item_answer_in_tx`].
@@ -1127,6 +1132,9 @@ pub(super) fn apply_item_answer_in_tx(
             if proposal_id == crate::finding_confirmation::RECOVERED_REVIEW_PROPOSAL
                 && crate::finding_confirmation::is_confirm_answer(value) =>
         {
+            if ctx.is_canonical {
+                crate::finding_confirmation::record_answer(tx, &question.question.id, value, ctx.now)?;
+            }
             let block = choice_block(&question.question, value, &timestamp);
             crate::task_status_audit::execute(
                 tx,
@@ -1143,7 +1151,35 @@ pub(super) fn apply_item_answer_in_tx(
             effect.touched_work_item_ids.push(task.id.clone());
         }
         (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. }) => {
-            let block = choice_block(&question.question, value, &timestamp);
+            if ctx.is_canonical {
+                crate::finding_confirmation::record_answer(tx, &question.question.id, value, ctx.now)?;
+            }
+            let mut block = choice_block(&question.question, value, &timestamp);
+            if ctx.is_canonical && crate::finding_confirmation::is_scope_confirmation_view(&question.question) {
+                let archived = crate::finding_confirmation::apply_scope_decision_answer_in_tx(
+                    db,
+                    pending,
+                    tx,
+                    crate::finding_confirmation::ScopeDecisionAnswerInput {
+                        question_id: &question.question.id,
+                        work_item_id: &task.id,
+                        choice: value,
+                        attribution: crate::task_status_audit::WriteAttribution {
+                            actor: ctx.actor,
+                            provenance: ctx.provenance,
+                        },
+                        decision_note: ctx.decision_note,
+                    },
+                )?;
+                if !archived.is_empty() {
+                    let root = chain_helpers::chain_root(tx, &task.id)?;
+                    stage_task_board_change(pending, tx, &root)?;
+                    if !effect.touched_work_item_ids.contains(&root) {
+                        effect.touched_work_item_ids.push(root);
+                    }
+                    append_archived_deferral_tasks(&mut block, pending, tx, &mut effect, &archived)?;
+                }
+            }
             // `ctx.disposition` gates owner-only actions (`archive` / `park`);
             // resolve `resume` directly from the chosen option's structured
             // metadata so coordinator CLI answers (`actor = "boss"`) also start
@@ -1248,6 +1284,35 @@ pub(super) fn apply_item_answer_in_tx(
     }
     crate::progression_events::waive_grace_after_answer(tx, &task.id, &question.question.execution_id)?;
     Ok(effect)
+}
+
+fn append_archived_deferral_tasks(
+    block: &mut String,
+    pending: &mut PendingEvents,
+    tx: &rusqlite::Transaction<'_>,
+    effect: &mut ItemAnswerEffect,
+    archived: &[Task],
+) -> Result<()> {
+    if archived.is_empty() {
+        return Ok(());
+    }
+    let mut refs = Vec::with_capacity(archived.len());
+    for task in archived {
+        stage_task_board_change(pending, tx, &task.id)?;
+        if !effect.touched_work_item_ids.contains(&task.id) {
+            effect.touched_work_item_ids.push(task.id.clone());
+        }
+        let label = task
+            .short_id
+            .map(|n| format!("T{n}"))
+            .unwrap_or_else(|| task.id.clone());
+        refs.push(format!("{label} (\"{}\")", task.name));
+    }
+    block.push_str(&format!(
+        "\n\nArchived deferred-scope follow-up(s): {}",
+        refs.join(", ")
+    ));
+    Ok(())
 }
 
 /// Apply the owner's answer to every item linked to `canonical_question`,

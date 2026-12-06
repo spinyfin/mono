@@ -220,6 +220,23 @@ impl WorkDb {
 
     pub fn execution_operator_question(&self, execution_id: &str) -> Result<Option<OperatorQuestion>> {
         let conn = self.connect()?;
+        // Engine-owned or engine-resolved confirmation / mismatch questions live
+        // authoritatively on `operator_questions.question_json`.
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT question_json FROM operator_questions
+                 WHERE execution_id = ?1 AND status IN ('open', 'pending_gatekeeper')
+                   AND (conflict_resolution_id IS NOT NULL
+                        OR id IN (SELECT confirmation_question_id FROM pr_review_finding_dispositions
+                                  WHERE confirmation_question_id IS NOT NULL))
+                 ORDER BY created_at DESC, id DESC LIMIT 1",
+                [execution_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(json) = stored {
+            return Ok(Some(serde_json::from_str(&json)?));
+        }
         let payload: Option<String> = conn
             .query_row(
                 "SELECT payload_json FROM worker_proposals
@@ -229,33 +246,10 @@ impl WorkDb {
                 |row| row.get(0),
             )
             .optional()?;
-        let declared = payload
-            .map(|json| {
-                serde_json::from_str::<boss_protocol::RunDoneProposalPayload>(&json).map(|payload| payload.question)
-            })
+        payload
+            .map(|json| serde_json::from_str::<boss_protocol::RunDoneProposalPayload>(&json).map(|p| p.question))
             .transpose()
-            .map(Option::flatten)?;
-        if declared.is_some() {
-            return Ok(declared);
-        }
-        // A question the engine raised on the run's behalf (an
-        // architectural-mismatch stop or a review-finding confirmation
-        // decision) is stored with the run, not in what the worker declared.
-        let stored: Option<String> = conn
-            .query_row(
-                "SELECT question_json FROM operator_questions
-                 WHERE execution_id = ?1 AND status = 'open'
-                   AND (conflict_resolution_id IS NOT NULL
-                        OR id IN (SELECT confirmation_question_id FROM pr_review_finding_dispositions
-                                  WHERE confirmation_question_id IS NOT NULL))
-                 ORDER BY created_at DESC, id DESC LIMIT 1",
-                [execution_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        stored
-            .map(|json| serde_json::from_str(&json))
-            .transpose()
+            .map(Option::flatten)
             .map_err(Into::into)
     }
 

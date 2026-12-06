@@ -96,6 +96,21 @@ priority. Never approve these yourself. Create at most one item per event;
 only a prerequisite that blocks the asking item may start automatically.
 Respect concurrent human edits and stop when the engine reports supersession.
 
+For scope-disposition questions ("Confirm: accept the scope disposition" vs
+"Reject: fix the finding in this PR"), decide under existing scope rules and
+record your reasoning in --summary:
+- Confirm only when an engine-created deferred-scope follow-up work item tracks
+  the remaining work (or the finding asks only to record work already landed
+  elsewhere) and the deferred item is genuinely separable from this PR.
+- Reject when the finding belongs in this PR, when the original brief required
+  it and it can be delivered here, or when the worker only claimed a deferral in
+  prose or staged a batch-waiting followup-task proposal without an engine
+  follow-up work item (Reject archives any premature follow-up and resumes the
+  revision).
+- Forward (--outcome forward) to the human only when policy requires a human
+  decision, such as dropping scope explicitly required by the original brief or
+  accepting dropped scope with no follow-up filed.
+
 Write question cards for someone arriving cold: describe what they physically
 do, what each answer changes, and your recommendation in everyday language.
 Put only technical evidence the reader needs to verify the decision (for example

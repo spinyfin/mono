@@ -15,18 +15,163 @@ extension ChatViewModel {
 
     // MARK: Deferred scope (kanban review-lane affordance + first-class presentation)
 
-    /// Open `deferred_scope` attention items filed against `workItemID`,
-    /// sourced from the currently selected product's fetched set. Empty
-    /// (not an error) when the item isn't the selected product's, hasn't
-    /// been fetched yet, or genuinely has none open.
+    /// Deferred-scope follow-up work items (and any legacy `deferred_scope`
+    /// attention items) linked to `workItemID` or any revision in its chain.
     func deferredScopeAttentions(forWorkItemID workItemID: String) -> [DeferredScopeAttention] {
-        guard let productID = currentSelectedProductID else { return [] }
-        if cachedDeferredScopeAttentions == nil {
-            cachedDeferredScopeAttentions = deferredScopeAttentionsByProductID.mapValues {
-                Dictionary(grouping: $0, by: \.sourceWorkItemID)
+        guard let productID = task(withID: workItemID)?.productID ?? currentSelectedProductID else {
+            return []
+        }
+        let familyIDs = chainFamilyTaskIDs(for: workItemID, in: productID)
+
+        var results: [DeferredScopeAttention] = []
+        var seenTaskIDs = Set<String>()
+
+        let allProductTasks = allProductWorkTasks(in: productID)
+        for followup in allProductTasks {
+            guard followup.deletedAt == nil,
+                  followup.status != "archived",
+                  followup.kind != "revision",
+                  !familyIDs.contains(followup.id),
+                  let originID = deferredScopeOriginTaskID(for: followup, in: productID),
+                  familyIDs.contains(originID),
+                  seenTaskIDs.insert(followup.id).inserted
+            else { continue }
+            let displayTitle = followup.shortID.map { "T\($0): \(followup.name)" } ?? followup.name
+            let synthesized = WorkAttentionItem(
+                id: followup.id,
+                executionID: nil,
+                workItemID: originID,
+                kind: "deferred_scope",
+                status: "converted",
+                title: displayTitle,
+                bodyMarkdown: followup.description,
+                createdAt: followup.createdAt,
+                resolvedAt: followup.updatedAt,
+                convertedTaskID: followup.id
+            )
+            results.append(DeferredScopeAttention(item: synthesized, sourceWorkItemID: originID))
+        }
+
+        for entry in (deferredScopeAttentionsByProductID[productID] ?? []) where familyIDs.contains(entry.sourceWorkItemID) {
+            if let convertedID = entry.item.convertedTaskID, !seenTaskIDs.insert(convertedID).inserted {
+                continue
+            }
+            var enriched = entry
+            if let convertedID = entry.item.convertedTaskID, let followup = task(withID: convertedID) {
+                enriched.item.title = followup.shortID.map { "T\($0): \(followup.name)" } ?? followup.name
+            }
+            results.append(enriched)
+        }
+        return results
+    }
+
+    /// Originating work items that `taskID` was deferred from (`deferred-scope:` provenance).
+    func deferredScopeOrigins(for taskID: String) -> [WorkDependencyRow] {
+        guard let followup = task(withID: taskID),
+              let originID = deferredScopeOriginTaskID(for: followup, in: followup.productID)
+        else {
+            return []
+        }
+        return [deferredScopeDependencyRow(forID: originID)]
+    }
+
+    /// Engine-created deferred-scope follow-up work items linked from `taskID` (or its revision chain).
+    func deferredScopeFollowups(for taskID: String) -> [WorkDependencyRow] {
+        guard let target = task(withID: taskID) else {
+            return []
+        }
+        let familyIDs = chainFamilyTaskIDs(for: taskID, in: target.productID)
+        let allProductTasks = allProductWorkTasks(in: target.productID)
+        var seen = Set<String>()
+        var rows: [WorkDependencyRow] = []
+        for followup in allProductTasks {
+            guard followup.deletedAt == nil,
+                  followup.status != "archived",
+                  followup.kind != "revision",
+                  !familyIDs.contains(followup.id),
+                  let originID = deferredScopeOriginTaskID(for: followup, in: target.productID),
+                  familyIDs.contains(originID),
+                  seen.insert(followup.id).inserted
+            else { continue }
+            rows.append(deferredScopeDependencyRow(forID: followup.id))
+        }
+        return rows
+    }
+
+    private func chainFamilyTaskIDs(for workItemID: String, in productID: String) -> Set<String> {
+        var rootID = workItemID
+        var visited = Set<String>()
+        while visited.insert(rootID).inserted, let current = task(withID: rootID) {
+            if let navRoot = current.navigator?.rootTaskId, !navRoot.isEmpty, navRoot != rootID {
+                rootID = navRoot
+                break
+            }
+            if let parentID = current.parentTaskId, !parentID.isEmpty {
+                rootID = parentID
+            } else {
+                break
             }
         }
-        return cachedDeferredScopeAttentions?[productID]?[workItemID] ?? []
+        var family: Set<String> = [workItemID, rootID]
+        let allTasks = allProductWorkTasks(in: productID)
+        var changed = true
+        while changed {
+            changed = false
+            for candidate in allTasks where !family.contains(candidate.id) {
+                if candidate.navigator?.rootTaskId == rootID
+                    || (candidate.parentTaskId.map { family.contains($0) } == true)
+                {
+                    family.insert(candidate.id)
+                    changed = true
+                }
+            }
+        }
+        return family
+    }
+
+    private func allProductWorkTasks(in productID: String) -> [WorkTask] {
+        tasksByProjectID.values.flatMap { $0 }.filter { $0.productID == productID }
+            + (choresByProductID[productID] ?? [])
+            + (productLevelTasksByProductID[productID] ?? [])
+            + (productLevelRevisionsByProductID[productID] ?? [])
+    }
+
+    private func deferredScopeDependencyRow(forID id: String) -> WorkDependencyRow {
+        if let task = task(withID: id) {
+            return WorkDependencyRow(
+                id: task.id,
+                title: task.name,
+                status: task.status,
+                kind: task.isChore ? .chore : .task
+            )
+        }
+        return WorkDependencyRow(id: id, title: id, status: "unknown", kind: .unknown)
+    }
+
+    private func deferredScopeOriginTaskID(for followup: WorkTask, in productID: String) -> String? {
+        let prefix = "deferred-scope:"
+        if followup.createdVia.hasPrefix(prefix) {
+            let rest = followup.createdVia.dropFirst(prefix.count)
+            if let colon = rest.firstIndex(of: ":") {
+                let candidate = String(rest[..<colon])
+                if !candidate.isEmpty, task(withID: candidate) != nil {
+                    return candidate
+                }
+            }
+        }
+        let isDeferredFollowup = followup.createdVia.hasPrefix(prefix)
+            || (followup.kind == "followup" && followup.name.hasPrefix("Deferred:"))
+        guard isDeferredFollowup else { return nil }
+        if let edge = (dependenciesByProductID[productID] ?? []).first(where: { $0.dependentID == followup.id }) {
+            return edge.prerequisiteID
+        }
+        if let originShortID = followup.originTaskShortId {
+            let allTasks = allProductWorkTasks(in: productID)
+            if let origin = allTasks.first(where: { $0.shortID == originShortID }) {
+                return origin.id
+            }
+        }
+        return nil
     }
 
     /// Accept an open `deferred_scope` attention item without filing a

@@ -168,20 +168,20 @@ fn withdraw_unbound_question(conn: &Connection, event: &boss_protocol::Gatekeepe
             "A card with bound answers must retain its original decision.",
         ));
     }
-    if let Some(id) = event.proposal_id.as_deref() {
-        let payload: String =
-            conn.query_row("SELECT payload_json FROM worker_proposals WHERE id = ?1", [id], |row| {
-                row.get(0)
-            })?;
-        if !boss_protocol::run_done_answer_actions(&payload)
+    if let Some(id) = event.proposal_id.as_deref()
+        && let Some(payload) = conn
+            .query_row("SELECT payload_json FROM worker_proposals WHERE id = ?1", [id], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?
+        && !boss_protocol::run_done_answer_actions(&payload)
             .map_err(anyhow::Error::msg)?
             .is_empty()
-        {
-            return Err(refuse(
-                Refusal::HumanOnly,
-                "Bound owner actions must retain their original card.",
-            ));
-        }
+    {
+        return Err(refuse(
+            Refusal::HumanOnly,
+            "Bound owner actions must retain their original card.",
+        ));
     }
     conn.execute(
         "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'gatekeeper_replaced'
@@ -645,14 +645,51 @@ impl WorkDb {
                 (disposition, raised_question_id, Kind::ResolveEvent, event.work_item_id.clone())
             } else {
                 match resolution {
-                GatekeeperResolution::Forward { text, explanation } => {
+                GatekeeperResolution::Forward { text, mut explanation } => {
                     let record = pending_question(tx, event)?;
-                    let question = OperatorQuestion { text, explanation, answer_type: record.question.answer_type.clone() };
-                    boss_protocol::validate_gatekeeper_card(&question).map_err(|e| refuse(Refusal::InvalidResolution, e))?;
-                    // Patch only these two keys. Original payload, option keys,
-                    // dispositions, proposal id and on-answer actions stay intact.
-                    tx.execute("UPDATE operator_questions SET question_json = json_set(question_json, '$.text', ?2, '$.explanation', ?3), status = 'open' WHERE id = ?1 AND status = 'pending_gatekeeper'",
-                        params![record.question.id, question.text, question.explanation])?;
+                    let mut answer_type = record.question.answer_type.clone();
+                    let probe_q = OperatorQuestion {
+                        text: text.clone(),
+                        explanation: explanation.clone(),
+                        answer_type: answer_type.clone(),
+                    };
+                    boss_protocol::validate_gatekeeper_card(&probe_q).map_err(|e| refuse(Refusal::InvalidResolution, e))?;
+                    if crate::finding_confirmation::is_scope_confirmation_decision(&probe_q) {
+                        let resolved = crate::finding_confirmation::resolve_scope_decision_question(
+                            tx,
+                            &event.work_item_id,
+                            &probe_q,
+                        )?;
+                        if let Some(deferral) = resolved.answer_type.scope_deferral() {
+                            let user_facing = format!(
+                                "{text}\n{}",
+                                boss_protocol::explanation_user_facing_text(&explanation)
+                            );
+                            if deferral.records.is_empty()
+                                && crate::finding_confirmation::claims_deferral_tracked(&user_facing)
+                            {
+                                return Err(refuse(
+                                    Refusal::InvalidResolution,
+                                    "No engine-created follow-up work item exists for this deferred scope; state plainly that no follow-up is filed.",
+                                ));
+                            }
+                            if deferral.required_by_original_brief
+                                && !explanation.contains("The original brief required this.")
+                            {
+                                explanation = if let Some(rest) = explanation.strip_prefix("Context:\n") {
+                                    format!("Context:\nThe original brief required this. {rest}")
+                                } else {
+                                    format!("The original brief required this.\n\n{explanation}")
+                                };
+                            }
+                            answer_type = answer_type.with_scope_deferral(deferral.clone());
+                        }
+                    }
+                    let question = OperatorQuestion { text, explanation, answer_type };
+                    // Patch text, explanation, and refreshed answer_type while keeping
+                    // option keys, dispositions, proposal id, and on-answer actions intact.
+                    tx.execute("UPDATE operator_questions SET question_json = json_set(question_json, '$.text', ?2, '$.explanation', ?3, '$.answer_type', json(?4)), status = 'open' WHERE id = ?1 AND status = 'pending_gatekeeper'",
+                        params![record.question.id, question.text, question.explanation, serde_json::to_string(&question.answer_type)?])?;
                     publish_card(tx, &event.work_item_id, &question.text, &now)?;
                     (Disposition::Forwarded, Some(record.question.id), Kind::ForwardCard, event.work_item_id.clone())
                 }
@@ -718,13 +755,30 @@ impl WorkDb {
                         || matches!(answer_type, OperatorAnswerType::MultipleChoice { options, .. } if options.iter().any(|o| o.disposition != boss_protocol::ChoiceDisposition::Resume)) {
                         return Err(refuse(Refusal::HumanOnly, "Bypasses and owner dispositions require the human."));
                     }
-                    if let Some(proposal) = event.proposal_id.as_deref() {
-                        let payload: String = tx.query_row("SELECT payload_json FROM worker_proposals WHERE id = ?1", [proposal], |row| row.get(0))?;
-                        if !boss_protocol::run_done_answer_actions(&payload).map_err(anyhow::Error::msg)?.is_empty() {
-                            return Err(refuse(Refusal::HumanOnly, "Bound owner actions require the human."));
-                        }
+                    if let Some(proposal) = event.proposal_id.as_deref()
+                        && let Some(payload) = tx
+                            .query_row(
+                                "SELECT payload_json FROM worker_proposals WHERE id = ?1",
+                                [proposal],
+                                |row| row.get::<_, String>(0),
+                            )
+                            .optional()?
+                        && !boss_protocol::run_done_answer_actions(&payload).map_err(anyhow::Error::msg)?.is_empty()
+                    {
+                        return Err(refuse(Refusal::HumanOnly, "Bound owner actions require the human."));
                     }
                     answer_type.check_answer(&answer).map_err(|e| refuse(Refusal::InvalidResolution, e))?;
+                    if let boss_protocol::OperatorAnswer::MultipleChoice { ref value } = answer
+                        && crate::finding_confirmation::is_scope_confirm_answer(value)
+                        && answer_type
+                            .scope_deferral()
+                            .is_some_and(|d| d.required_by_original_brief && d.records.is_empty())
+                    {
+                        return Err(refuse(
+                            Refusal::HumanOnly,
+                            "Dropping work required by the original brief with no follow-up requires the human (reject to fix in this PR, or forward to the human).",
+                        ));
+                    }
                     let task = query_task(tx, &event.work_item_id)?.context("asking item missing")?;
                     let existing_prereq_target = match (&answer, answer_type) {
                         (
@@ -766,7 +820,7 @@ impl WorkDb {
                         params![record.question.id, serde_json::to_string(&answer)?, ACTOR, now])?;
                     let answered_at = chrono::DateTime::from_timestamp(now.parse()?, 0).context("invalid answer time")?;
                     let ctx = crate::question_dedup::ItemAnswerContext::builder().pr_checker(self.pr_state_checker.as_ref())
-                        .chosen(&answer).answered_at(answered_at).now(&now).actor(ACTOR).provenance(&event.id)
+                        .chosen(&answer).answered_at(answered_at).now(&now).actor(ACTOR).provenance(&event.id).decision_note(summary)
                         .suppress_start(true).background_admission(true).is_canonical(true).build();
                     let effect = crate::question_dedup::apply_item_answer_in_tx(self, pending, tx,
                         crate::question_dedup::ItemAnswerTarget { task: &task, question: &record, proposal_id: event.proposal_id.as_deref().unwrap_or_default() }, &ctx)?;

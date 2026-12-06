@@ -12,7 +12,11 @@ struct DeferredScopeAttentionPresentation: Equatable {
 
     let summary: String
     let reason: String
-    let isOpen: Bool
+    let status: String
+
+    var isOpen: Bool { status == "open" }
+    var isConverted: Bool { status == "converted" }
+    var isAccepted: Bool { status == "accepted" }
 
     static func forItem(_ item: WorkAttentionItem) -> DeferredScopeAttentionPresentation? {
         guard item.kind == kind else { return nil }
@@ -20,7 +24,7 @@ struct DeferredScopeAttentionPresentation: Equatable {
         return DeferredScopeAttentionPresentation(
             summary: summary ?? "(summary not parseable — see item detail)",
             reason: reason ?? "(reason not parseable — see item detail)",
-            isOpen: item.status == "open"
+            status: item.status
         )
     }
 
@@ -59,10 +63,20 @@ struct DeferredScopeCardBadge: View {
     let actionInFlightIDs: Set<String>
     let onAccept: (String) -> Void
     let onCreateTask: (String) -> Void
+    var onOpenTask: ((String) -> Void)? = nil
 
     @State private var isPopoverPresented = false
 
+    private var hasOpenItems: Bool {
+        items.contains { $0.item.status == "open" }
+    }
+
+    private var tooltipLabel: String {
+        items.count == 1 ? "1 deferred scope item" : "\(items.count) deferred scope items"
+    }
+
     var body: some View {
+        let tint: Color = hasOpenItems ? .blue : .secondary
         Button {
             isPopoverPresented.toggle()
         } label: {
@@ -71,20 +85,22 @@ struct DeferredScopeCardBadge: View {
                 Text("\(items.count)")
             }
             .font(.caption2.weight(.semibold))
-            .foregroundStyle(.blue)
+            .foregroundStyle(tint)
             .padding(.horizontal, 5)
             .padding(.vertical, 2)
-            .background(Capsule().fill(Color.blue.opacity(0.14)))
+            .background(Capsule().fill(tint.opacity(0.14)))
         }
         .buttonStyle(.plain)
-        .help(items.count == 1 ? "1 deferred scope item" : "\(items.count) deferred scope items")
-        .accessibilityLabel(items.count == 1 ? "1 deferred scope item" : "\(items.count) deferred scope items")
+        .help(tooltipLabel)
+        .accessibilityLabel(tooltipLabel)
+        .accessibilityIdentifier("deferred-scope-card-badge")
         .popover(isPresented: $isPopoverPresented, arrowEdge: .trailing) {
             DeferredScopePopover(
                 items: items,
                 actionInFlightIDs: actionInFlightIDs,
                 onAccept: onAccept,
-                onCreateTask: onCreateTask
+                onCreateTask: onCreateTask,
+                onOpenTask: onOpenTask
             )
         }
     }
@@ -99,6 +115,7 @@ struct DeferredScopePopover: View {
     let actionInFlightIDs: Set<String>
     let onAccept: (String) -> Void
     let onCreateTask: (String) -> Void
+    var onOpenTask: ((String) -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -117,7 +134,8 @@ struct DeferredScopePopover: View {
                             entry: entry,
                             isActing: actionInFlightIDs.contains(entry.item.id),
                             onAccept: onAccept,
-                            onCreateTask: onCreateTask
+                            onCreateTask: onCreateTask,
+                            onOpenTask: onOpenTask
                         )
                         if entry.id != items.last?.id {
                             Divider()
@@ -147,6 +165,8 @@ struct DeferredScopeAttentionRow: View {
     let isActing: Bool
     let onAccept: (String) -> Void
     let onCreateTask: (String) -> Void
+    var onOpenTask: ((String) -> Void)? = nil
+    var isReadOnly: Bool = false
 
     private var presentation: DeferredScopeAttentionPresentation? {
         DeferredScopeAttentionPresentation.forItem(entry.item)
@@ -156,11 +176,17 @@ struct DeferredScopeAttentionRow: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .top, spacing: Layout.iconTextSpacing) {
                 Image(systemName: "scissors")
-                    .foregroundStyle(.blue)
+                    .foregroundStyle(entry.item.status == "open" ? .blue : .secondary)
                     .frame(width: Layout.iconWidth)
-                Text(presentation?.summary ?? entry.item.title)
-                    .font(.subheadline.weight(.medium))
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(presentation?.summary ?? entry.item.title)
+                        .font(.subheadline.weight(.medium))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(entry.item.id)
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                        .textSelection(.enabled)
+                }
             }
             if let reason = presentation?.reason {
                 Text(reason)
@@ -170,22 +196,95 @@ struct DeferredScopeAttentionRow: View {
                     .padding(.leading, Layout.hangingIndent)
                     .padding(.top, 4)
             }
-            HStack(spacing: 8) {
-                Button("Create task") {
-                    onCreateTask(entry.item.id)
+            if entry.item.status == "open" {
+                HStack(spacing: 8) {
+                    Button("Create task") {
+                        onCreateTask(entry.item.id)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    Button("Accept") {
+                        onAccept(entry.item.id)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                Button("Accept") {
-                    onAccept(entry.item.id)
+                .disabled(isActing || isReadOnly)
+                .padding(.leading, Layout.hangingIndent)
+                .padding(.top, 10)
+                .padding(.bottom, 8)
+            } else if entry.item.status == "converted", let taskID = entry.item.convertedTaskID {
+                let summaryText = (entry.item.title.isEmpty || entry.item.title == "Worker deferred scope")
+                    ? taskID
+                    : entry.item.title
+                HStack(spacing: 6) {
+                    Text("Tracked in")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if let onOpenTask {
+                        Button(summaryText) {
+                            onOpenTask(taskID)
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption.weight(.medium))
+                        .accessibilityIdentifier("deferred-scope-converted-link-\(entry.item.id)")
+                    } else {
+                        Text(summaryText)
+                            .font(.caption.weight(.medium))
+                            .textSelection(.enabled)
+                            .accessibilityIdentifier("deferred-scope-converted-link-\(entry.item.id)")
+                    }
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .padding(.leading, Layout.hangingIndent)
+                .padding(.top, 8)
+                .padding(.bottom, 4)
+            } else if entry.item.status == "accepted" {
+                Text("Accepted without follow-up task")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, Layout.hangingIndent)
+                    .padding(.top, 8)
+                    .padding(.bottom, 4)
             }
-            .disabled(isActing)
-            .padding(.leading, Layout.hangingIndent)
-            .padding(.top, 10)
-            .padding(.bottom, 8)
+        }
+    }
+}
+
+/// Detail-view section displaying every deferred-scope record on a work item
+/// and its revision chain, shared by `WorkCardPopoverView` and `WorkNavigatorActivity`.
+struct WorkDeferredScopeSection: View {
+    @ObservedObject var model: ChatViewModel
+    let workItemID: String
+    var isReadOnly: Bool = false
+
+    var body: some View {
+        let items = model.deferredScopeAttentions(forWorkItemID: workItemID)
+        if !items.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Deferred scope (\(items.count))")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(items) { entry in
+                        DeferredScopeAttentionRow(
+                            entry: entry,
+                            isActing: model.deferredScopeActionInFlightIDs.contains(entry.item.id),
+                            onAccept: { model.acceptDeferredScopeAttention(id: $0) },
+                            onCreateTask: { model.createTaskFromDeferredScopeAttention(attentionID: $0) },
+                            onOpenTask: { targetID in _ = model.prepareReveal(targetID) },
+                            isReadOnly: isReadOnly
+                        )
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(Color.secondary.opacity(0.08))
+                )
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("work-detail-deferred-scope-section")
         }
     }
 }

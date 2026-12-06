@@ -1032,7 +1032,19 @@ impl<'a> PayloadReader<'a> {
                 pr_url,
             };
         } else {
-            if let boss_protocol::OperatorAnswerType::MultipleChoice { choices, options } = question.answer_type {
+            if let boss_protocol::OperatorAnswerType::MultipleChoice {
+                choices,
+                options,
+                scope_deferral,
+            } = question.answer_type
+            {
+                if scope_deferral.is_some() {
+                    self.error(
+                        "question.answer_type.scope_deferral",
+                        "`scope_deferral` is resolved by the engine and cannot be set by a worker",
+                    );
+                    return None;
+                }
                 let mut canonical_options = Vec::with_capacity(options.len());
                 for (idx, mut option) in options.into_iter().enumerate() {
                     option.label = option.label.trim().to_owned();

@@ -154,6 +154,108 @@ final class DeferredScopeInFlightTests: XCTestCase {
                  autostart: false)
     }
 
+    func testRevisionDeferredScopeIsVisibleOnParentCardAcrossLanesAndWhenConverted() {
+        let model = makeModel()
+        let product = WorkProduct(
+            id: "prod_1",
+            name: "Product",
+            slug: "product",
+            description: "",
+            repoRemoteURL: "https://github.com/org/repo",
+            status: "active",
+            createdAt: "2026-01-01T00:00:00Z",
+            updatedAt: "2026-01-01T00:00:00Z"
+        )
+        var parent = WorkTask(
+            id: "task_parent",
+            productID: "prod_1",
+            projectID: nil,
+            kind: "chore",
+            name: "Parent PR",
+            description: "",
+            status: "active",
+            priority: "medium",
+            ordinal: nil,
+            prURL: "https://github.com/org/repo/pull/274",
+            deletedAt: nil,
+            createdAt: "2026-01-01T00:00:00Z",
+            updatedAt: "2026-01-01T00:00:00Z",
+            autostart: true
+        )
+        parent.shortID = 4
+        var revision = WorkTask(
+            id: "task_rev",
+            productID: "prod_1",
+            projectID: nil,
+            kind: "revision",
+            name: "Revision 1",
+            description: "",
+            status: "blocked",
+            priority: "medium",
+            ordinal: nil,
+            prURL: nil,
+            deletedAt: nil,
+            createdAt: "2026-01-01T00:00:00Z",
+            updatedAt: "2026-01-01T00:00:00Z",
+            autostart: false
+        )
+        revision.parentTaskId = "task_parent"
+        revision.blockedReason = "awaiting_operator_answer"
+
+        var followup = WorkTask(
+            id: "task_followup",
+            productID: "prod_1",
+            projectID: nil,
+            kind: "followup",
+            name: "Deferred: Geometry group",
+            description: "Deferred scope.\n\n```\n[deferred-scope] summary=\"Geometry group\" reason=\"Split review\"\n```",
+            status: "blocked",
+            priority: "medium",
+            ordinal: nil,
+            prURL: nil,
+            deletedAt: nil,
+            createdAt: "2026-01-01T00:00:00Z",
+            updatedAt: "2026-01-01T00:00:00Z",
+            autostart: true
+        )
+        followup.shortID = 9
+        followup.blockedReason = "dependency"
+        followup.createdVia = "deferred-scope:task_parent:prop_1"
+        followup.originTaskShortId = 4
+
+        model.products = [product]
+        model.selectedWorkProductID = "prod_1"
+        model.choresByProductID["prod_1"] = [parent, followup]
+        model.productLevelRevisionsByProductID["prod_1"] = [revision]
+        model.rebuildTaskIndex()
+        model.dependenciesByProductID["prod_1"] = [
+            WorkItemDependency(dependentID: "task_followup", prerequisiteID: "task_parent", relation: "blocks")
+        ]
+
+        let resolvedForParent = model.deferredScopeAttentions(forWorkItemID: "task_parent")
+        XCTAssertEqual(resolvedForParent.map { $0.id }, ["task_followup"])
+        XCTAssertEqual(resolvedForParent[0].item.title, "T9: Deferred: Geometry group")
+
+        let resolvedForRevision = model.deferredScopeAttentions(forWorkItemID: "task_rev")
+        XCTAssertEqual(resolvedForRevision.map { $0.id }, ["task_followup"])
+
+        XCTAssertEqual(model.deferredScopeFollowups(for: "task_parent").map { $0.id }, ["task_followup"])
+        XCTAssertEqual(model.deferredScopeOrigins(for: "task_followup").map { $0.id }, ["task_parent"])
+
+        // Card snapshot in Doing/Blocked lane (not only Review) shows the deferred-scope badge.
+        let snapshot = model.workCardSnapshot(
+            for: parent,
+            column: .doing,
+            isSelected: false,
+            isFrontierHighlighted: false,
+            boardStyle: .elevated,
+            liveState: nil,
+            now: Date()
+        )
+        XCTAssertTrue(snapshot.showsDeferredScopeBadge)
+        XCTAssertEqual(snapshot.deferredScopeItems.map { $0.id }, ["task_followup"])
+    }
+
     // MARK: - Helpers
 
     private func makeModel() -> ChatViewModel {

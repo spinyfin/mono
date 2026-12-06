@@ -67,7 +67,47 @@ pub(crate) fn operator_question_lines(record: &OperatorQuestionRecord) -> Vec<St
         lines.push(format!("    {} (--choice \"{}\" or --yes)", labels.yes, labels.yes));
         lines.push(format!("    {} (--choice \"{}\" or --no)", labels.no, labels.no));
     }
-    if let OperatorAnswerType::MultipleChoice { choices, options } = &q.answer_type {
+    if let OperatorAnswerType::MultipleChoice {
+        choices,
+        options,
+        scope_deferral,
+    } = &q.answer_type
+    {
+        if let Some(deferral) = scope_deferral {
+            if deferral.required_by_original_brief {
+                lines.push("  Notice: The original brief required this.".into());
+            }
+            if !deferral.gives_up.is_empty() {
+                lines.push(format!("  Gives up: {}", deferral.gives_up));
+            }
+            if deferral.records.is_empty() {
+                lines.push("  Deferred scope tracking: no follow-up is filed (no follow-up filed)".into());
+            } else {
+                lines.push("  Deferred scope tracking:".into());
+                for rec in &deferral.records {
+                    let id_label = match rec.display_id.as_deref() {
+                        Some(disp) => format!("{disp} ({})", rec.id),
+                        None => rec.id.clone(),
+                    };
+                    let status_suffix = rec.status.as_deref().map(|s| format!(" ({s})")).unwrap_or_default();
+                    let pr_suffix = rec.pr_url.as_deref().map(|url| format!(" [{url}]")).unwrap_or_default();
+                    lines.push(format!(
+                        "    [task] {id_label}{status_suffix}: {}{pr_suffix}",
+                        rec.summary
+                    ));
+                }
+            }
+            lines.push(format!("  Confirm effect: {}", deferral.confirm_effect));
+            if let Some(reject_effect) = deferral.reject_effect.as_deref() {
+                lines.push(format!("  Reject effect: {reject_effect}"));
+            }
+            if !deferral.archived_task_ids.is_empty() {
+                lines.push(format!(
+                    "  Archived follow-up tasks: {}",
+                    deferral.archived_task_ids.join(", ")
+                ));
+            }
+        }
         lines.push("  Options:".into());
         if options.len() == choices.len() {
             lines.extend(
@@ -240,6 +280,7 @@ mod tests {
             OperatorAnswerType::MultipleChoice {
                 choices: vec!["a".into(), "b".into()],
                 options: vec![],
+                scope_deferral: None,
             },
             Some(OperatorAnswer::MultipleChoice { value: "b".into() }),
         ))
@@ -436,6 +477,75 @@ mod tests {
         assert!(
             rendered.contains("    Accept: defer or confirm rejection"),
             "{rendered}"
+        );
+    }
+
+    #[test]
+    fn scope_deferral_lines_render_linked_record_or_no_followup_filed() {
+        let linked = operator_question_lines(&record(
+            OperatorAnswerType::multiple_choice(vec![
+                boss_protocol::OperatorChoiceOption::resume("Confirm: accept the scope disposition"),
+                boss_protocol::OperatorChoiceOption::resume("Reject: fix the finding in this PR"),
+            ])
+            .with_scope_deferral(
+                boss_protocol::ScopeDeferralStatus::builder()
+                    .claimed_tracking(true)
+                    .gives_up("Confirm leaves out of this PR: C1 (high) — Geometry.")
+                    .confirm_effect("Tracked in T7 (\"Deferred: Geometry\") (autostart on, gated on this PR merging). Confirm leaves it scheduled to start automatically once this PR merges.")
+                    .reject_effect("Reject archives T7 (\"Deferred: Geometry\") with the reason recorded and resumes the revision to fix the finding in this PR.")
+                    .records(vec![
+                        boss_protocol::ScopeDeferralRecord::builder()
+                            .id("task_7")
+                            .work_item_id("task_7")
+                            .display_id("T7")
+                            .status("gated on PR merge, autostart on")
+                            .summary("Deferred: Geometry")
+                            .build(),
+                    ])
+                    .build(),
+            ),
+            None,
+        ))
+        .join("\n");
+        assert!(
+            linked.contains("[task] T7 (task_7) (gated on PR merge, autostart on): Deferred: Geometry"),
+            "{linked}"
+        );
+        assert!(
+            linked.contains("Gives up: Confirm leaves out of this PR: C1 (high) — Geometry."),
+            "{linked}"
+        );
+        assert!(linked.contains("Confirm effect: Tracked in T7"), "{linked}");
+        assert!(linked.contains("Reject effect: Reject archives T7"), "{linked}");
+
+        let unrecorded = operator_question_lines(&record(
+            OperatorAnswerType::multiple_choice(vec![
+                boss_protocol::OperatorChoiceOption::resume("Confirm: accept the scope disposition"),
+                boss_protocol::OperatorChoiceOption::resume("Reject: fix the finding in this PR"),
+            ])
+            .with_scope_deferral(
+                boss_protocol::ScopeDeferralStatus::builder()
+                    .claimed_tracking(true)
+                    .required_by_original_brief(true)
+                    .gives_up("Confirm leaves out of this PR: C1 (high) — Byte-level stall timeout.")
+                    .confirm_effect("Confirm drops this work; nothing will be filed.")
+                    .records(vec![])
+                    .build(),
+            ),
+            None,
+        ))
+        .join("\n");
+        assert!(
+            unrecorded.contains("Notice: The original brief required this."),
+            "{unrecorded}"
+        );
+        assert!(
+            unrecorded.contains("Deferred scope tracking: no follow-up is filed (no follow-up filed)"),
+            "{unrecorded}"
+        );
+        assert!(
+            unrecorded.contains("Confirm effect: Confirm drops this work; nothing will be filed."),
+            "{unrecorded}"
         );
     }
 }

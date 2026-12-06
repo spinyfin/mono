@@ -177,6 +177,26 @@ pub fn compose_turn_prompt(
         boss_protocol::WorkItem::Task(task) | boss_protocol::WorkItem::Chore(task) => task,
         _ => anyhow::bail!("gatekeeper event must reference a task"),
     };
+    let mut origin_brief: Option<String> = None;
+    let mut cursor = item.parent_task_id.clone();
+    for _ in 0..16 {
+        let Some(parent_id) = cursor else { break };
+        match db.get_work_item(&parent_id) {
+            Ok(boss_protocol::WorkItem::Task(parent) | boss_protocol::WorkItem::Chore(parent)) => {
+                if parent.parent_task_id.is_none() {
+                    origin_brief = Some(parent.description);
+                    break;
+                }
+                cursor = parent.parent_task_id;
+            }
+            _ => break,
+        }
+    }
+    let scope_deferral = db
+        .execution_operator_question(&event.execution_id)
+        .ok()
+        .flatten()
+        .and_then(|q| q.answer_type.scope_deferral().cloned());
     // Random per delivery, not derived from worker-controlled ids or text.
     let nonce = crate::engine_control::generate_token()[..32].to_owned();
     let mut out = format!("{HEADER}{}\n", event.id);
@@ -275,10 +295,12 @@ pub fn compose_turn_prompt(
         "execution_kind": execution.as_ref().map(|e| &e.kind),
         "status": execution.as_ref().map(|e| &e.status),
         "attempt_count": db.list_gatekeeper_events_for_item(&event.work_item_id)?.len(),
+        "scope_deferral": scope_deferral,
     });
     let evidence = fence_escape_serialized_json(
         serde_json::json!({
             "task_brief": item.description,
+            "origin_task_brief": origin_brief,
             "worker_payload": event.original_payload_json,
             "execution": execution,
         })

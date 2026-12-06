@@ -924,6 +924,82 @@ final class OperatorQuestionKanbanTests: XCTestCase {
         XCTAssertNil(WorkBoardCardOperatorQuestionSlice(snapshot: snapshot))
     }
 
+    func testScopeDispositionQuestionParsesLinkedDeferralAndNoFollowupFiledStates() throws {
+        let client = EngineClient(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        var linkedPayload = basePayload()
+        linkedPayload["operator_question"] = [
+            "id": "oq_scope_linked",
+            "text": "Accept leaving finding C1 (high) out of this PR?",
+            "answer_type": [
+                "kind": "multiple_choice",
+                "choices": ["Confirm: accept the scope disposition", "Reject: fix the finding in this PR"],
+                "scope_deferral": [
+                    "claimed_tracking": true,
+                    "gives_up": "Confirm leaves out of this PR: C1 (high) — Geometry.",
+                    "confirm_effect": "Tracked in T9 (\"Deferred: Geometry\") (autostart on, gated on this PR merging). Confirm leaves it scheduled to start automatically once this PR merges.",
+                    "reject_effect": "Reject archives T9 (\"Deferred: Geometry\") with the reason recorded and resumes the revision to fix the finding in this PR.",
+                    "records": [
+                        [
+                            "id": "task_9",
+                            "work_item_id": "task_9",
+                            "display_id": "T9",
+                            "status": "gated on PR merge, autostart on",
+                            "summary": "Deferred: Geometry",
+                            "reason": "Keep review focused"
+                        ]
+                    ]
+                ]
+            ],
+            "explanation": "Context:\nThe revision proposes leaving findings out of this PR.\nRecommendation:\nConfirm if justified.",
+            "asked_at": "1790000000",
+            "execution_id": "exec_9"
+        ]
+        let linkedTask = try XCTUnwrap(client.parseTask(linkedPayload))
+        let linkedQuestion = try XCTUnwrap(linkedTask.operatorQuestion)
+        let linkedDeferral = try XCTUnwrap(linkedQuestion.scopeDeferral)
+        XCTAssertEqual(linkedDeferral.records.count, 1)
+        XCTAssertEqual(linkedDeferral.records[0].id, "task_9")
+        XCTAssertEqual(linkedDeferral.records[0].referenceLabel, "T9")
+        XCTAssertEqual(linkedDeferral.records[0].workItemID, "task_9")
+        XCTAssertEqual(linkedDeferral.records[0].status, "gated on PR merge, autostart on")
+        XCTAssertTrue(linkedDeferral.givesUp.contains("Confirm leaves out of this PR"))
+        XCTAssertTrue(linkedDeferral.confirmEffect.contains("Confirm leaves it scheduled"))
+        XCTAssertEqual(linkedDeferral.rejectEffect?.contains("Reject archives T9"), true)
+
+        let linkedPresentation = OperatorQuestionPresentation(
+            question: linkedQuestion,
+            answerInFlight: false,
+            errorMessage: nil
+        )
+        XCTAssertEqual(linkedPresentation.scopeDeferral?.records.first?.id, "task_9")
+
+        var unrecordedPayload = basePayload()
+        unrecordedPayload["operator_question"] = [
+            "id": "oq_scope_unrecorded",
+            "text": "Accept leaving finding C1 (high) out of this PR?",
+            "answer_type": [
+                "kind": "multiple_choice",
+                "choices": ["Confirm: accept the scope disposition", "Reject: fix the finding in this PR"],
+                "scope_deferral": [
+                    "claimed_tracking": true,
+                    "required_by_original_brief": true,
+                    "gives_up": "Confirm leaves out of this PR: C1 (high) — Byte-level stall timeout.",
+                    "confirm_effect": "Confirm drops this work; nothing will be filed.",
+                    "records": []
+                ]
+            ],
+            "explanation": "Context:\nThe original brief required this. No follow-up is filed.\nRecommendation:\nReject unless dropping this work is intentional.",
+            "asked_at": "1790000000",
+            "execution_id": "exec_9"
+        ]
+        let unrecordedTask = try XCTUnwrap(client.parseTask(unrecordedPayload))
+        let unrecordedDeferral = try XCTUnwrap(unrecordedTask.operatorQuestion?.scopeDeferral)
+        XCTAssertTrue(unrecordedDeferral.records.isEmpty)
+        XCTAssertTrue(unrecordedDeferral.claimedTracking)
+        XCTAssertTrue(unrecordedDeferral.requiredByOriginalBrief)
+        XCTAssertEqual(unrecordedDeferral.confirmEffect, "Confirm drops this work; nothing will be filed.")
+    }
+
     // MARK: - Helpers
 
     private func basePayload() -> [String: Any] {

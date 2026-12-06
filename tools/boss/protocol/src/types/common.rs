@@ -501,6 +501,9 @@ pub const CREATED_VIA_BG_FOLLOWUP_CARD_PREFIX: &str = "bg_coordinator:followup_c
 /// stamp (`CreateProjectInput` carries no `created_via`) — that direction
 /// is recoverable from the idea's own `graduated_to_id` instead.
 pub const CREATED_VIA_IDEA_GRADUATION_PREFIX: &str = "idea-graduation:";
+/// Prefix for an engine-owned follow-up work item created immediately from a
+/// declared deferred scope (`deferred-scope:<origin_root_id>:<proposal_or_marker_id>`).
+pub const CREATED_VIA_DEFERRED_SCOPE_PREFIX: &str = "deferred-scope:";
 
 /// Documented `created_via` values. The engine canonicalises caller-
 /// supplied strings against this set; values outside it are stored
@@ -531,6 +534,7 @@ pub fn is_known_created_via(value: &str) -> bool {
         || value.starts_with(CREATED_VIA_GUIDE_COMMENT_PREFIX)
         || value.starts_with(CREATED_VIA_BOOTHBY_PREFIX)
         || value.starts_with(CREATED_VIA_IDEA_GRADUATION_PREFIX)
+        || value.starts_with(CREATED_VIA_DEFERRED_SCOPE_PREFIX)
         || value.starts_with(CREATED_VIA_PROGRESSION_PREFIX)
         || value.starts_with(CREATED_VIA_BG_FOLLOWUP_PROPOSAL_PREFIX)
         || value.starts_with(CREATED_VIA_BG_FOLLOWUP_CARD_PREFIX)

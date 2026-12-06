@@ -1864,14 +1864,16 @@ mod tests {
         assert_eq!(outcome.proposal.state, ProposalState::Applied);
         let applied_ref = outcome.proposal.applied_ref.unwrap();
 
-        let items = db.list_attention_items(&execution_id).unwrap();
-        let item = items.iter().find(|i| i.id == applied_ref).unwrap();
-        assert_eq!(
-            item.kind,
-            boss_engine_storage_values::attention_kinds::DEFERRED_SCOPE_ATTENTION_KIND
-        );
-        assert!(item.body_markdown.contains("third data source wiring"));
-        assert!(item.body_markdown.contains("needs a new ingestion pipeline"));
+        let (boss_protocol::WorkItem::Task(followup) | boss_protocol::WorkItem::Chore(followup)) =
+            db.get_work_item(&applied_ref).unwrap()
+        else {
+            panic!("expected deferred_scope proposal to create a follow-up work item");
+        };
+        assert!(followup.autostart);
+        assert_eq!(followup.status, boss_protocol::TaskStatus::Blocked);
+        assert_eq!(followup.blocked_reason.as_deref(), Some("dependency"));
+        assert!(followup.name.contains("third data source wiring"));
+        assert!(followup.description.contains("needs a new ingestion pipeline"));
 
         let work_item = db.get_work_item(&chore_id).unwrap();
         let description = match &work_item {
@@ -1891,7 +1893,7 @@ mod tests {
 
     /// The audit line is appended after the transaction commits, and a failure
     /// to append it is not a failure of the submission: the proposal row and
-    /// its attention item are already durable, so the worker's acknowledgement
+    /// its follow-up work item are already durable, so the worker's acknowledgement
     /// must stand. Here the proposal names a work item that does not exist, so
     /// the post-commit append cannot succeed.
     #[test]
@@ -1912,11 +1914,8 @@ mod tests {
         assert_eq!(outcome.proposal.state, ProposalState::Applied);
         let applied_ref = outcome.proposal.applied_ref.unwrap();
         assert!(
-            db.list_attention_items(&execution_id)
-                .unwrap()
-                .iter()
-                .any(|item| item.id == applied_ref),
-            "the attention item committed with the proposal row"
+            db.get_work_item(&applied_ref).is_ok(),
+            "the follow-up work item committed with the proposal row"
         );
         assert!(
             db.find_worker_proposal_by_idempotency_key(&execution_id, "key-1")
@@ -2007,7 +2006,11 @@ mod tests {
         .unwrap();
         let applied_ref = outcome.proposal.applied_ref.unwrap();
 
-        let (_attention, task) = db.create_task_from_deferred_scope_attention(&applied_ref).unwrap();
+        let (boss_protocol::WorkItem::Task(task) | boss_protocol::WorkItem::Chore(task)) =
+            db.get_work_item(&applied_ref).unwrap()
+        else {
+            panic!("expected applied_ref to be the created follow-up work item");
+        };
 
         assert!(
             task.description.contains("third data source wiring"),

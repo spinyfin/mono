@@ -1106,3 +1106,778 @@ fn every_confirmation_kind_names_the_work_in_plain_words() {
         }
     }
 }
+
+fn scope_review_for_pr(pr_url: &str) -> boss_pr_review::ReviewResult {
+    boss_pr_review::ReviewResult {
+        pr_url: pr_url.into(),
+        head_sha: "cafebabe".into(),
+        summary: "Remaining content groups need tracking.".into(),
+        revision_warranted: true,
+        findings: vec![
+            boss_pr_review::ReviewFinding::builder()
+                .id("C1")
+                .sources(vec!["claude_reviewer".into()])
+                .severity(ReviewFindingSeverity::High)
+                .category(boss_pr_review::ReviewFindingCategory::DeferredScope)
+                .file("packages/contracts/src/math-middle-example.ts")
+                .title("Record a follow-up for remaining geometry, data, and probability groups")
+                .detail("Track the remaining 159 procedures in a durable follow-up.")
+                .confidence(boss_pr_review::ReviewFindingConfidence::High)
+                .required_resolution(ReviewFindingResolution::ScopeDisposition)
+                .resolution_rationale("Cite mono#3780 and src/lib.rs:42.")
+                .build(),
+        ],
+        regression_check: boss_pr_review::RegressionCheck {
+            performed: true,
+            suspected_deletions: vec![],
+        },
+    }
+}
+
+fn worker_claimed_scope_question() -> OperatorQuestion {
+    OperatorQuestion {
+        text: "Accept leaving finding C1 (high) out of this PR?".into(),
+        answer_type: OperatorAnswerType::multiple_choice(vec![
+            OperatorChoiceOption::resume(CONFIRM_SCOPE),
+            OperatorChoiceOption::resume(REJECT_SCOPE),
+        ]),
+        explanation: "Context:\n\
+                      A deferred-scope record has been filed to track all three remaining groups.\n\
+                      Recommendation:\n\
+                      Confirm because the remaining work is now explicitly tracked by a deferred-scope proposal."
+            .into(),
+    }
+}
+
+#[test]
+fn disposition_question_with_recorded_deferral_links_gated_autostart_followup_and_unblocks_on_merge() {
+    let pr_url = "https://github.com/org/repo/pull/274";
+    let review = scope_review_for_pr(pr_url);
+    let (db, revision_id, execution_id, _) = fixture_for_review("recorded-deferral-confirm", &review);
+
+    let revision_task = query_task(&db.connect().unwrap(), &revision_id).unwrap().unwrap();
+    let parent_id = revision_task.parent_task_id.clone().expect("revision has parent");
+    let product_id = revision_task.product_id.clone();
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'in_review', pr_url = ?2 WHERE id = ?1",
+            params![&parent_id, pr_url],
+        )
+        .unwrap();
+    }
+
+    // Revision worker files a real `deferred_scope` proposal: immediately creates
+    // an engine-owned follow-up work item (autostart on, gated on parent merging).
+    let deferral_payload = serde_json::to_string(&boss_protocol::DeferredScopeProposalPayload {
+        summary: "Remaining 159 geometry, data, and probability procedures".into(),
+        reason: "Keep PR focused on algebra and functions".into(),
+    })
+    .unwrap();
+    let submitted = db
+        .submit_worker_proposal(SubmitWorkerProposalInput {
+            execution_id: &execution_id,
+            work_item_id: &revision_id,
+            kind: boss_protocol::ProposalKind::DeferredScope,
+            payload_json: &deferral_payload,
+            idempotency_key: "defer-remaining-groups",
+        })
+        .unwrap()
+        .expect("deferred_scope proposal must apply");
+    let followup_id = submitted
+        .proposal
+        .applied_ref
+        .expect("deferred_scope proposal produces a follow-up work item id");
+
+    let followup = query_task(&db.connect().unwrap(), &followup_id).unwrap().unwrap();
+    assert!(followup.autostart, "follow-up must have autostart enabled");
+    assert!(!followup.deferred, "follow-up must not be parked as deferred");
+    assert_eq!(followup.status, TaskStatus::Blocked);
+    assert_eq!(followup.blocked_reason.as_deref(), Some("dependency"));
+    assert_eq!(followup.kind, TaskKind::Followup);
+    assert_eq!(followup.origin_pr_number, Some(274));
+    assert_eq!(
+        followup.name,
+        "Deferred: Remaining 159 geometry, data, and probability procedures"
+    );
+    assert!(
+        followup
+            .description
+            .contains("Keep PR focused on algebra and functions")
+    );
+    assert!(followup.description.contains(pr_url));
+
+    // Linked bidirectionally on both items' dependency details.
+    let parent_deps = db
+        .list_dependencies_detailed(boss_protocol::ListDependenciesInput {
+            work_item: parent_id.clone(),
+            direction: None,
+        })
+        .unwrap();
+    assert!(
+        parent_deps
+            .dependents
+            .iter()
+            .any(|e| e.id == followup_id && e.relation == crate::work_dependencies::RELATION_BLOCKS)
+    );
+    let followup_deps = db
+        .list_dependencies_detailed(boss_protocol::ListDependenciesInput {
+            work_item: followup_id.clone(),
+            direction: None,
+        })
+        .unwrap();
+    assert!(
+        followup_deps
+            .prerequisites
+            .iter()
+            .any(|e| e.id == parent_id && e.relation == crate::work_dependencies::RELATION_BLOCKS)
+    );
+
+    // Worker disposes C1 as `scope_disposition` and raises the confirmation question.
+    dispose(
+        &db,
+        &revision_id,
+        &execution_id,
+        "C1",
+        FindingDisposition::ScopeDisposition,
+    )
+    .unwrap();
+    let question = worker_claimed_scope_question();
+    run_done(
+        &db,
+        &revision_id,
+        &execution_id,
+        RunDoneOutcome::Blocked,
+        Some(question.clone()),
+    )
+    .unwrap();
+    db.record_worker_awaiting_operator_answer(&execution_id, "awaiting scope confirmation", &question)
+        .unwrap();
+
+    // Decision card links the engine-created follow-up work item and states what Confirm gives up.
+    let stored = &db.list_operator_questions(&revision_id).unwrap()[0].question;
+    let deferral = stored
+        .answer_type
+        .scope_deferral()
+        .expect("scope decision must carry resolved scope_deferral");
+    assert_eq!(deferral.records.len(), 1);
+    assert_eq!(deferral.records[0].id, followup_id);
+    assert_eq!(deferral.records[0].work_item_id, followup_id);
+    assert!(deferral.gives_up.contains("Confirm leaves out of this PR: C1 (high)"));
+    assert!(
+        deferral
+            .confirm_effect
+            .contains("autostart on, gated on this PR merging")
+            && deferral.confirm_effect.contains("Confirm leaves it scheduled"),
+        "unexpected confirm_effect: {}",
+        deferral.confirm_effect
+    );
+    assert!(
+        deferral
+            .reject_effect
+            .as_deref()
+            .is_some_and(|r| r.contains("Reject archives")),
+        "unexpected reject_effect: {:?}",
+        deferral.reject_effect
+    );
+
+    // Confirm leaves the gated follow-up as-is without creating duplicates.
+    let chores_before = db.get_work_tree(&product_id).unwrap().chores.len();
+    db.answer_operator_question(
+        &stored.id,
+        OperatorAnswer::MultipleChoice {
+            value: CONFIRM_SCOPE.into(),
+        },
+    )
+    .unwrap();
+    let chores_after = db.get_work_tree(&product_id).unwrap().chores.len();
+    assert_eq!(chores_before, chores_after);
+
+    let still_gated = query_task(&db.connect().unwrap(), &followup_id).unwrap().unwrap();
+    assert_eq!(still_gated.status, TaskStatus::Blocked);
+    assert!(still_gated.autostart);
+
+    // Once the originating PR merges (`done`), the follow-up unblocks to `todo` automatically.
+    db.update_work_item(
+        &parent_id,
+        boss_protocol::WorkItemPatch {
+            status: Some("done".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let unblocked = query_task(&db.connect().unwrap(), &followup_id).unwrap().unwrap();
+    assert_eq!(unblocked.status, TaskStatus::Todo);
+    assert!(unblocked.autostart);
+}
+
+#[test]
+fn disposition_question_with_only_claimed_deferral_shows_no_followup_filed_and_cannot_be_satisfied_by_prose() {
+    let pr_url = "https://github.com/org/repo/pull/274";
+    let review = scope_review_for_pr(pr_url);
+    let (db, revision_id, execution_id, _) = fixture_for_review("claimed-only-deferral", &review);
+
+    let revision_task = query_task(&db.connect().unwrap(), &revision_id).unwrap().unwrap();
+    let parent_id = revision_task.parent_task_id.clone().unwrap();
+    let product_id = revision_task.product_id.clone();
+
+    // Create an unrelated task in the same product and cite it in prose + PR body:
+    // prose citations must NEVER satisfy deferred-scope tracking.
+    let unrelated = db
+        .create_chore(
+            boss_protocol::CreateChoreInput::builder()
+                .product_id(&product_id)
+                .name("Unrelated chore")
+                .description("Unrelated work")
+                .build(),
+        )
+        .unwrap();
+    db.set_execution_pr_body_before(
+        &execution_id,
+        &format!(
+            "## Summary\nDeferred remaining scope; tracked separately in {} (T{}).",
+            unrelated.id,
+            unrelated.short_id.unwrap()
+        ),
+    )
+    .unwrap();
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET description = description || '\n\n## Scope remaining\nGeometry and probability are deferred.' WHERE id = ?1",
+            [&parent_id],
+        )
+        .unwrap();
+    }
+
+    dispose(
+        &db,
+        &revision_id,
+        &execution_id,
+        "C1",
+        FindingDisposition::ScopeDisposition,
+    )
+    .unwrap();
+    let mut question = worker_claimed_scope_question();
+    question
+        .explanation
+        .push_str(&format!("\nTracked in {}.", unrelated.id));
+    run_done(
+        &db,
+        &revision_id,
+        &execution_id,
+        RunDoneOutcome::Blocked,
+        Some(question.clone()),
+    )
+    .unwrap();
+    db.record_worker_awaiting_operator_answer(&execution_id, "awaiting scope confirmation", &question)
+        .unwrap();
+
+    let stored = &db.list_operator_questions(&revision_id).unwrap()[0].question;
+    let deferral = stored
+        .answer_type
+        .scope_deferral()
+        .expect("scope decision must carry scope_deferral");
+    assert!(
+        deferral.records.is_empty(),
+        "worker prose citations must not satisfy deferred-scope tracking: {:?}",
+        deferral.records
+    );
+    assert!(deferral.claimed_tracking);
+    assert_eq!(
+        deferral.confirm_effect,
+        "Confirm drops this work; nothing will be filed."
+    );
+    assert!(deferral.gives_up.contains("Confirm leaves out of this PR: C1 (high)"));
+    assert!(
+        !stored
+            .explanation
+            .contains("A deferred-scope record has been filed to track all three remaining groups")
+            && !stored
+                .explanation
+                .contains("now explicitly tracked by a deferred-scope proposal"),
+        "card must not repeat the worker's unverified claim: {}",
+        stored.explanation
+    );
+    assert!(
+        stored
+            .explanation
+            .to_ascii_lowercase()
+            .contains("no follow-up is filed"),
+        "explanation must state plainly that no follow-up is filed: {}",
+        stored.explanation
+    );
+
+    let chores_before = db.get_work_tree(&product_id).unwrap().chores.len();
+    db.answer_operator_question(
+        &stored.id,
+        OperatorAnswer::MultipleChoice {
+            value: CONFIRM_SCOPE.into(),
+        },
+    )
+    .unwrap();
+    let chores_after = db.get_work_tree(&product_id).unwrap().chores.len();
+    assert_eq!(
+        chores_before, chores_after,
+        "Confirm must not silently invent a follow-up when none was recorded"
+    );
+}
+
+#[test]
+fn staged_followup_task_proposal_is_not_valid_deferred_scope_tracking() {
+    let pr_url = "https://github.com/org/repo/pull/274";
+    let review = scope_review_for_pr(pr_url);
+    let (db, revision_id, execution_id, _) = fixture_for_review("staged-followup-invalid", &review);
+
+    let followup_payload = serde_json::to_string(&boss_protocol::FollowupTaskProposalPayload {
+        proposed_name: "Add Middle MA geometry and probability worked examples".into(),
+        proposed_description: "Cover the remaining 159 Middle MA procedures.".into(),
+        proposed_effort: None,
+        proposed_work_kind: None,
+        rationale: "Split from PR #274.".into(),
+    })
+    .unwrap();
+    db.submit_worker_proposal(SubmitWorkerProposalInput {
+        execution_id: &execution_id,
+        work_item_id: &revision_id,
+        kind: boss_protocol::ProposalKind::FollowupTask,
+        payload_json: &followup_payload,
+        idempotency_key: "stage-followup",
+    })
+    .unwrap()
+    .unwrap()
+    .staged_followup
+    .expect("followup_task stages an attention member");
+
+    dispose(
+        &db,
+        &revision_id,
+        &execution_id,
+        "C1",
+        FindingDisposition::ScopeDisposition,
+    )
+    .unwrap();
+    let question = worker_claimed_scope_question();
+    run_done(
+        &db,
+        &revision_id,
+        &execution_id,
+        RunDoneOutcome::Blocked,
+        Some(question.clone()),
+    )
+    .unwrap();
+    db.record_worker_awaiting_operator_answer(&execution_id, "awaiting scope confirmation", &question)
+        .unwrap();
+
+    let stored = &db.list_operator_questions(&revision_id).unwrap()[0].question;
+    let deferral = stored.answer_type.scope_deferral().unwrap();
+    assert!(
+        deferral.records.is_empty(),
+        "batch-waiting followup-task proposals must not count as filed follow-ups"
+    );
+    assert!(deferral.claimed_tracking);
+    assert_eq!(
+        deferral.confirm_effect,
+        "Confirm drops this work; nothing will be filed."
+    );
+    assert!(
+        stored.explanation.contains("waits for batch acceptance"),
+        "explanation must call out that followup-task proposals do not track deferred scope: {}",
+        stored.explanation
+    );
+}
+
+#[test]
+fn rejecting_scope_disposition_archives_followup_with_reason_and_resumes_revision() {
+    let pr_url = "https://github.com/org/repo/pull/274";
+    let review = scope_review_for_pr(pr_url);
+    let (db, revision_id, execution_id, _) = fixture_for_review("reject-scope-archives", &review);
+
+    let deferral_payload = serde_json::to_string(&boss_protocol::DeferredScopeProposalPayload {
+        summary: "Remaining procedures".into(),
+        reason: "Split review".into(),
+    })
+    .unwrap();
+    let followup_id = db
+        .submit_worker_proposal(SubmitWorkerProposalInput {
+            execution_id: &execution_id,
+            work_item_id: &revision_id,
+            kind: boss_protocol::ProposalKind::DeferredScope,
+            payload_json: &deferral_payload,
+            idempotency_key: "defer-reject",
+        })
+        .unwrap()
+        .unwrap()
+        .proposal
+        .applied_ref
+        .unwrap();
+
+    dispose(
+        &db,
+        &revision_id,
+        &execution_id,
+        "C1",
+        FindingDisposition::ScopeDisposition,
+    )
+    .unwrap();
+    let question = worker_claimed_scope_question();
+    run_done(
+        &db,
+        &revision_id,
+        &execution_id,
+        RunDoneOutcome::Blocked,
+        Some(question.clone()),
+    )
+    .unwrap();
+    db.record_worker_awaiting_operator_answer(&execution_id, "awaiting scope confirmation", &question)
+        .unwrap();
+
+    let qid = db.list_operator_questions(&revision_id).unwrap()[0].question.id.clone();
+    db.answer_operator_question(
+        &qid,
+        OperatorAnswer::MultipleChoice {
+            value: REJECT_SCOPE.into(),
+        },
+    )
+    .unwrap();
+
+    let (boss_protocol::WorkItem::Chore(archived) | boss_protocol::WorkItem::Task(archived)) =
+        db.get_work_item(&followup_id).unwrap()
+    else {
+        panic!("expected follow-up work item");
+    };
+    assert_eq!(archived.status, TaskStatus::Archived);
+    assert!(
+        archived
+            .archived_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("Scope disposition rejected") && r.contains("fixed in the originating PR")),
+        "archived_reason must record why the follow-up was archived: {:?}",
+        archived.archived_reason
+    );
+
+    let rev = query_task(&db.connect().unwrap(), &revision_id).unwrap().unwrap();
+    assert_eq!(rev.status, TaskStatus::Todo, "Reject must resume the revision");
+    assert!(rev.description.contains("Archived deferred-scope follow-up(s):"));
+}
+
+#[test]
+fn scope_disposition_routes_to_gatekeeper_and_flags_required_by_original_brief() {
+    let pr_url = "https://github.com/org/repo/pull/88";
+    let review = boss_pr_review::ReviewResult {
+        pr_url: pr_url.into(),
+        head_sha: "cafebabe".into(),
+        summary: "Missing stall timeout.".into(),
+        revision_warranted: true,
+        findings: vec![
+            boss_pr_review::ReviewFinding::builder()
+                .id("C1")
+                .sources(vec!["claude_reviewer".into()])
+                .severity(ReviewFindingSeverity::High)
+                .category(boss_pr_review::ReviewFindingCategory::DeferredScope)
+                .file("src/upload.rs")
+                .title("Skip byte-level stall timeout on release stream")
+                .detail("Upload stream lacks the byte-level stall timeout.")
+                .confidence(boss_pr_review::ReviewFindingConfidence::High)
+                .required_resolution(ReviewFindingResolution::ScopeDisposition)
+                .resolution_rationale("Cite mono#3780 and src/lib.rs:42.")
+                .build(),
+        ],
+        regression_check: boss_pr_review::RegressionCheck {
+            performed: true,
+            suspected_deletions: vec![],
+        },
+    };
+    let (db, revision_id, execution_id, _) = fixture_for_review("gatekeeper-brief-required", &review);
+    let rev_before = query_task(&db.connect().unwrap(), &revision_id).unwrap().unwrap();
+    let parent_id = rev_before.parent_task_id.clone().unwrap();
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET description = 'Implement release upload with a byte-level stall timeout so hung transfers abort.' WHERE id = ?1",
+            [&parent_id],
+        )
+        .unwrap();
+    }
+
+    dispose(
+        &db,
+        &revision_id,
+        &execution_id,
+        "C1",
+        FindingDisposition::ScopeDisposition,
+    )
+    .unwrap();
+
+    let question = OperatorQuestion {
+        text: "Accept leaving finding C1 (high) out of this PR?".into(),
+        answer_type: OperatorAnswerType::multiple_choice(vec![
+            OperatorChoiceOption::resume(CONFIRM_SCOPE),
+            OperatorChoiceOption::resume(REJECT_SCOPE),
+        ]),
+        explanation: "Context:\nPropose skipping stall timeout.\nRecommendation:\nConfirm.".into(),
+    };
+    let done_payload = serde_json::to_string(&boss_protocol::RunDoneProposalPayload {
+        outcome: RunDoneOutcome::Blocked,
+        summary: "Asking to skip stall timeout.".into(),
+        question: Some(question.clone()),
+        queue_ci_evidence: None,
+        superseded_by: None,
+    })
+    .unwrap();
+    db.submit_worker_proposal_with_apply_flags(
+        SubmitWorkerProposalInput {
+            execution_id: &execution_id,
+            work_item_id: &revision_id,
+            kind: boss_protocol::ProposalKind::RunDone,
+            payload_json: &done_payload,
+            idempotency_key: "done-gk-scope",
+        },
+        crate::proposals::ProposalApplyFlags {
+            pr_created_proposals_seam: false,
+            background_coordinator: true,
+        },
+    )
+    .unwrap()
+    .unwrap();
+
+    let resolved_q = db.execution_operator_question(&execution_id).unwrap().unwrap();
+    let deferral = resolved_q.answer_type.scope_deferral().unwrap();
+    assert!(
+        deferral.required_by_original_brief,
+        "must detect deliverable required by originating brief"
+    );
+    assert!(resolved_q.explanation.contains("The original brief required this."));
+    assert_eq!(
+        deferral.confirm_effect,
+        "Confirm drops this work; nothing will be filed."
+    );
+
+    db.record_worker_awaiting_operator_answer(&execution_id, "awaiting gatekeeper", &resolved_q)
+        .unwrap();
+    let parked_rev = query_task(&db.connect().unwrap(), &revision_id).unwrap().unwrap();
+    assert_eq!(parked_rev.status, TaskStatus::Blocked);
+    assert_eq!(
+        parked_rev.blocked_reason.as_deref(),
+        Some(boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER),
+        "scope-disposition question must route to gatekeeper rather than human Needs Attention"
+    );
+    let listed_questions = db.list_operator_questions(&revision_id).unwrap();
+    assert_eq!(listed_questions.len(), 1);
+    assert_eq!(
+        listed_questions[0].status,
+        boss_protocol::OperatorQuestionStatus::PendingGatekeeper,
+        "question stays pending_gatekeeper while background coordinator evaluates"
+    );
+
+    let gk_event = db
+        .get_active_gatekeeper_event_for_item(&revision_id)
+        .unwrap()
+        .expect("active gatekeeper event must exist");
+    db.mark_gatekeeper_event_evaluating(&gk_event.id, Some("spawn-tok-scope"))
+        .unwrap();
+    let binding = crate::gatekeeper_guard::GatekeeperBinding {
+        event_id: gk_event.id.clone(),
+        spawn_token: "spawn-tok-scope".into(),
+    };
+
+    // Gatekeeper cannot autonomously Confirm dropping work required by the original brief with no follow-up.
+    let refused = db
+        .resolve_gatekeeper_event(
+            &binding,
+            "Try confirming dropped brief work",
+            boss_protocol::GatekeeperResolution::Answer {
+                answer: Some(OperatorAnswer::MultipleChoice {
+                    value: CONFIRM_SCOPE.into(),
+                }),
+            },
+        )
+        .expect_err("dropping brief-required work with no follow-up must require human escalation");
+    let gk_err = refused
+        .downcast_ref::<crate::gatekeeper_guard::GatekeeperError>()
+        .expect("must be GatekeeperError");
+    assert_eq!(gk_err.reason, boss_protocol::GatekeeperRefusal::HumanOnly);
+
+    // Gatekeeper CAN autonomously Reject so the revision implements the required deliverable, recording its reasoning.
+    let detail = db
+        .resolve_gatekeeper_event(
+            &binding,
+            "Original brief explicitly required byte-level stall timeout; fix in this PR.",
+            boss_protocol::GatekeeperResolution::Answer {
+                answer: Some(OperatorAnswer::MultipleChoice {
+                    value: REJECT_SCOPE.into(),
+                }),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        detail.event.disposition,
+        Some(boss_protocol::GatekeeperDisposition::Answered)
+    );
+    assert_eq!(
+        detail.event.decision_summary.as_deref(),
+        Some("Original brief explicitly required byte-level stall timeout; fix in this PR.")
+    );
+    let disp_row = &db.list_finding_dispositions_for_work_item(&revision_id).unwrap()[0];
+    assert_eq!(disp_row.owner_answer.as_deref(), Some(ANSWER_OVERTURNED));
+    let resumed_rev = query_task(&db.connect().unwrap(), &revision_id).unwrap().unwrap();
+    assert_eq!(resumed_rev.status, TaskStatus::Todo);
+}
+
+#[test]
+fn negated_disclosure_is_not_treated_as_tracking_claim_and_gatekeeper_forward_rejects_unverified_claim() {
+    assert!(!claims_deferral_tracked(
+        "No follow-up is filed; Confirm drops this work and nothing will be filed."
+    ));
+    assert!(!claims_deferral_tracked(
+        "Leaving finding C1 out of this PR without a follow-up task. Untracked remainder."
+    ));
+    assert!(claims_deferral_tracked(
+        "A deferred-scope record has been filed to track the remaining groups."
+    ));
+
+    let pr_url = "https://github.com/org/repo/pull/89";
+    let review = boss_pr_review::ReviewResult {
+        pr_url: pr_url.into(),
+        head_sha: "cafebabe".into(),
+        summary: "Missing stall timeout.".into(),
+        revision_warranted: true,
+        findings: vec![
+            boss_pr_review::ReviewFinding::builder()
+                .id("C1")
+                .sources(vec!["claude_reviewer".into()])
+                .severity(ReviewFindingSeverity::High)
+                .category(boss_pr_review::ReviewFindingCategory::DeferredScope)
+                .file("src/upload.rs")
+                .title("Skip byte-level stall timeout on release stream")
+                .detail("Upload stream lacks the byte-level stall timeout.")
+                .confidence(boss_pr_review::ReviewFindingConfidence::High)
+                .required_resolution(ReviewFindingResolution::ScopeDisposition)
+                .resolution_rationale("Cite mono#3780 and src/lib.rs:42.")
+                .build(),
+        ],
+        regression_check: boss_pr_review::RegressionCheck {
+            performed: true,
+            suspected_deletions: vec![],
+        },
+    };
+    let (db, revision_id, execution_id, _) = fixture_for_review("gatekeeper-forward-scope", &review);
+    let parent_id = query_task(&db.connect().unwrap(), &revision_id)
+        .unwrap()
+        .unwrap()
+        .parent_task_id
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET description = 'Implement release upload with a byte-level stall timeout.' WHERE id = ?1",
+            [&parent_id],
+        )
+        .unwrap();
+
+    dispose(
+        &db,
+        &revision_id,
+        &execution_id,
+        "C1",
+        FindingDisposition::ScopeDisposition,
+    )
+    .unwrap();
+
+    let honest_question = OperatorQuestion {
+        text: "Accept leaving finding C1 (high) out of this PR?".into(),
+        answer_type: OperatorAnswerType::multiple_choice(vec![
+            OperatorChoiceOption::resume(CONFIRM_SCOPE),
+            OperatorChoiceOption::resume(REJECT_SCOPE),
+        ]),
+        explanation: "Context:\nNo follow-up is filed; Confirm drops this work.\nRecommendation:\nReject.".into(),
+    };
+    let done_payload = serde_json::to_string(&boss_protocol::RunDoneProposalPayload {
+        outcome: RunDoneOutcome::Blocked,
+        summary: "Asking whether to drop stall timeout.".into(),
+        question: Some(honest_question),
+        queue_ci_evidence: None,
+        superseded_by: None,
+    })
+    .unwrap();
+    db.submit_worker_proposal_with_apply_flags(
+        SubmitWorkerProposalInput {
+            execution_id: &execution_id,
+            work_item_id: &revision_id,
+            kind: boss_protocol::ProposalKind::RunDone,
+            payload_json: &done_payload,
+            idempotency_key: "done-gk-forward",
+        },
+        crate::proposals::ProposalApplyFlags {
+            pr_created_proposals_seam: false,
+            background_coordinator: true,
+        },
+    )
+    .unwrap()
+    .unwrap();
+
+    let resolved_q = db.execution_operator_question(&execution_id).unwrap().unwrap();
+    assert!(
+        !resolved_q.answer_type.scope_deferral().unwrap().claimed_tracking,
+        "honest 'No follow-up is filed' disclosure must not set claimed_tracking"
+    );
+    db.record_worker_awaiting_operator_answer(&execution_id, "awaiting gatekeeper", &resolved_q)
+        .unwrap();
+
+    let gk_event = db.get_active_gatekeeper_event_for_item(&revision_id).unwrap().unwrap();
+    db.mark_gatekeeper_event_evaluating(&gk_event.id, Some("spawn-tok-fwd"))
+        .unwrap();
+    let binding = crate::gatekeeper_guard::GatekeeperBinding {
+        event_id: gk_event.id,
+        spawn_token: "spawn-tok-fwd".into(),
+    };
+
+    let bad_forward = format!(
+        "Context:\nA follow-up task has been filed separately for the stall timeout.\n\
+         {CONFIRM_SCOPE}:\nDrops it from this PR.\n\
+         {REJECT_SCOPE}:\nImplements it in this PR.\n\
+         Recommendation:\nReject."
+    );
+    let err = db
+        .resolve_gatekeeper_event(
+            &binding,
+            "Forward false claim",
+            boss_protocol::GatekeeperResolution::Forward {
+                text: "Accept leaving finding C1 (high) out of this PR?".into(),
+                explanation: bad_forward,
+            },
+        )
+        .expect_err("forwarding an unverified deferral claim with no follow-up must be refused");
+    assert!(err.to_string().contains("no follow-up is filed"), "{err}");
+
+    let clean_forward = format!(
+        "Context:\nNo follow-up is filed for the byte-level stall timeout.\n\
+         {CONFIRM_SCOPE}:\nConfirm drops this work; nothing will be filed.\n\
+         {REJECT_SCOPE}:\nResumes the revision to implement the stall timeout in this PR.\n\
+         Recommendation:\nReject so the required timeout lands in this PR."
+    );
+    db.resolve_gatekeeper_event(
+        &binding,
+        "Escalate brief-required drop decision to human",
+        boss_protocol::GatekeeperResolution::Forward {
+            text: "Accept leaving finding C1 (high) out of this PR?".into(),
+            explanation: clean_forward,
+        },
+    )
+    .unwrap();
+
+    let forwarded = &db.list_operator_questions(&revision_id).unwrap()[0];
+    assert_eq!(forwarded.status, boss_protocol::OperatorQuestionStatus::Open);
+    assert!(
+        forwarded
+            .question
+            .explanation
+            .contains("The original brief required this."),
+        "forwarded explanation must retain original-brief requirement notice: {}",
+        forwarded.question.explanation
+    );
+    assert_eq!(
+        forwarded.question.answer_type.scope_deferral().unwrap().confirm_effect,
+        "Confirm drops this work; nothing will be filed."
+    );
+}

@@ -27,8 +27,9 @@ use std::collections::{BTreeMap, HashMap};
 use super::*;
 use boss_pr_review::{ParsedRevisionFinding, ReviewFindingSeverity, parse_revision_findings};
 use boss_protocol::{
-    ExecutionKind, FindingDisposition, OperatorAnswer, OperatorAnswerType, OperatorChoiceItem, OperatorChoiceOption,
-    OperatorQuestion, OperatorQuestionSubject, OperatorQuestionView, RunDoneOutcome,
+    CREATED_VIA_DEFERRED_SCOPE_PREFIX, ExecutionKind, FindingDisposition, OperatorAnswer, OperatorAnswerType,
+    OperatorChoiceItem, OperatorChoiceOption, OperatorQuestion, OperatorQuestionSubject, OperatorQuestionView,
+    RunDoneOutcome, ScopeDeferralRecord, ScopeDeferralStatus,
 };
 
 pub(crate) const MIGRATION_ID: &str = "20261130_1900_finding_disposition_confirmation_question";
@@ -246,8 +247,52 @@ pub(crate) fn is_confirmation_decision(question: &OperatorQuestion) -> bool {
         .any(|pair| matches_choices(question, pair))
 }
 
+pub(crate) fn is_pure_scope_confirmation_decision(question: &OperatorQuestion) -> bool {
+    match &question.answer_type {
+        OperatorAnswerType::PerItemChoice { choices, .. } => choices.iter().any(|c| c == SCOPE_ACCEPT),
+        answer_type => matches_answer_choices(answer_type, (LEGACY_CONFIRM_SCOPE, LEGACY_REJECT_SCOPE))
+            || matches_answer_choices(answer_type, (CONFIRM_SCOPE, REJECT_SCOPE)),
+    }
+}
+
+pub(crate) fn is_scope_confirmation_decision(question: &OperatorQuestion) -> bool {
+    is_scope_answer_type(&question.answer_type)
+}
+
+pub(crate) fn is_scope_confirmation_view(view: &OperatorQuestionView) -> bool {
+    is_scope_answer_type(&view.answer_type)
+}
+
+fn is_scope_answer_type(answer_type: &OperatorAnswerType) -> bool {
+    is_per_item_scope_decision(answer_type)
+        || [
+            (CONFIRM_SCOPE, REJECT_SCOPE),
+            (LEGACY_CONFIRM_SCOPE, LEGACY_REJECT_SCOPE),
+            (CONFIRM_MIXED, REJECT_MIXED),
+        ]
+        .into_iter()
+        .chain(LEGACY_CHOICES.into_iter().skip(1))
+        .any(|pair| matches_answer_choices(answer_type, pair))
+}
+
+fn decision_choices(owed: &[OwedRejection]) -> (&'static str, &'static str) {
+    if has_scope(owed) {
+        if owed.iter().all(|row| is_scope_disposition(&row.disposition)) {
+            (SCOPE_ACCEPT, SCOPE_FIX)
+        } else {
+            (MIXED_ACCEPT, SCOPE_FIX)
+        }
+    } else {
+        (CONFIRM_REJECTIONS, OVERTURN_REJECTIONS)
+    }
+}
+
 fn matches_choices(question: &OperatorQuestion, pair: (&str, &str)) -> bool {
-    let OperatorAnswerType::MultipleChoice { choices, .. } = &question.answer_type else {
+    matches_answer_choices(&question.answer_type, pair)
+}
+
+fn matches_answer_choices(answer_type: &OperatorAnswerType, pair: (&str, &str)) -> bool {
+    let OperatorAnswerType::MultipleChoice { choices, .. } = answer_type else {
         return false;
     };
     choices.len() == 2 && choices.iter().any(|c| c == pair.0) && choices.iter().any(|c| c == pair.1)
@@ -969,7 +1014,7 @@ pub(crate) fn refuse_unconfirmed_finish(
         return Ok(None);
     }
     let subject = resolve_question_subject(conn, &execution.work_item_id)?;
-    let decision = build_decision_question(&owed, &titles, subject);
+    let decision = resolve_scope_decision_question(conn, &execution.work_item_id, &build_decision_question(&owed, &titles, subject))?;
     let (confirm, reject) = if has_scope(&owed) {
         if owed.iter().all(|r| is_scope_disposition(&r.disposition)) {
             (SCOPE_ACCEPT, SCOPE_FIX)
@@ -982,7 +1027,7 @@ pub(crate) fn refuse_unconfirmed_finish(
     let matches_required = if has_scope(&owed) {
         question.is_some_and(|q| matches_scope_confirmation(q, &owed))
     } else {
-        question.is_some_and(|q| matches_choices(q, (confirm, reject)))
+        question.is_some_and(|q| matches_choices(&q.answer_type, (confirm, reject)))
     };
     if outcome == RunDoneOutcome::Blocked && matches_required {
         return Ok(None);
@@ -1090,7 +1135,7 @@ pub(crate) fn raise_engine_decision_in_tx(
     let pending: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM pr_review_finding_dispositions d
          JOIN operator_questions q ON q.id = d.confirmation_question_id
-         WHERE d.work_item_id = ?1 AND d.owner_answer IS NULL AND q.status = 'open')",
+         WHERE d.work_item_id = ?1 AND d.owner_answer IS NULL AND q.status IN ('open', 'pending_gatekeeper'))",
         [&execution.work_item_id],
         |row| row.get(0),
     )?;
@@ -1110,12 +1155,28 @@ pub(crate) fn raise_engine_decision_in_tx(
         || !(recovering_scope
             || matches!(task.status, TaskStatus::Active | TaskStatus::Todo)
             || (task.status == TaskStatus::Blocked
-                && task.blocked_reason.as_deref() == Some("awaiting_operator_answer")))
+                && matches!(
+                    task.blocked_reason.as_deref(),
+                    Some("awaiting_operator_answer" | boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER)
+                )))
     {
         return Ok(None);
     }
     let subject = resolve_question_subject(tx, &execution.work_item_id)?;
-    let question = build_decision_question(&owed, &titles, subject);
+    let question =
+        resolve_scope_decision_question(tx, &execution.work_item_id, &build_decision_question(&owed, &titles, subject))?;
+    let effective_proposal_id = if recovering_scope {
+        RECOVERED_REVIEW_PROPOSAL
+    } else {
+        proposal_id
+    };
+    let bg_active: bool = !recovering_scope
+        && is_pure_scope_confirmation_decision(&question)
+        && tx.query_row(
+            "SELECT COALESCE((SELECT value FROM metadata WHERE key = ?1), 'false') = 'true'",
+            [crate::bg_coordinator::AVAILABLE],
+            |row| row.get(0),
+        )?;
     // A historical completed revision must park before insertion: the
     // ordinary question writer deliberately refuses in-review items.
     if recovering_scope {
@@ -1131,25 +1192,51 @@ pub(crate) fn raise_engine_decision_in_tx(
     // Withdraw any stale open question on this item so the one-open-per-item
     // index never blocks raising the required confirmation decision.
     super::pr_flow::withdraw_questions(tx, &execution.work_item_id, "superseded_by_finding_confirmation")?;
-    // `withdraw_questions` above already withdrew every `pending_gatekeeper` row
-    // on `execution.work_item_id`, so `insert_question_with_liveness` produces no
-    // preserved attentions here.
     let mut preserved = Vec::new();
-    let super::pr_flow::QuestionInsertOutcome::Opened(question_id) = super::pr_flow::insert_question_with_liveness(
-        tx,
-        execution_id,
-        if recovering_scope {
-            RECOVERED_REVIEW_PROPOSAL
-        } else {
-            proposal_id
-        },
-        &question,
-        question_worker,
-        None,
-        &mut preserved,
-    )?
-    else {
-        return Ok(None);
+    let (question_id, blocked_reason) = if bg_active {
+        let mut pending_events = PendingEvents::new();
+        let payload_json = serde_json::json!({
+            "outcome": "blocked",
+            "summary": "Engine raised scope-disposition decision",
+            "question": &question,
+        })
+        .to_string();
+        match crate::gatekeeper::ingress_operator_question_in_tx(
+            tx,
+            execution_id,
+            effective_proposal_id,
+            &question,
+            &payload_json,
+            question_worker,
+            &mut crate::gatekeeper::GatekeeperTxSinks {
+                pending: &mut pending_events,
+                preserved_attentions: &mut preserved,
+            },
+        )? {
+            crate::gatekeeper::GatekeeperIngressOutcome::Queued {
+                operator_question_id: Some(qid),
+                ..
+            } => (qid, boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER),
+            crate::gatekeeper::GatekeeperIngressOutcome::Passthrough {
+                operator_question_id: Some(qid),
+                ..
+            } => (qid, "awaiting_operator_answer"),
+            _ => return Ok(None),
+        }
+    } else {
+        let super::pr_flow::QuestionInsertOutcome::Opened(qid) = super::pr_flow::insert_question_with_liveness(
+            tx,
+            execution_id,
+            effective_proposal_id,
+            &question,
+            question_worker,
+            None,
+            &mut preserved,
+        )?
+        else {
+            return Ok(None);
+        };
+        (qid, "awaiting_operator_answer")
     };
     debug_assert!(
         preserved.is_empty(),
@@ -1168,10 +1255,15 @@ pub(crate) fn raise_engine_decision_in_tx(
         "finding_confirmation",
         "engine",
         "UPDATE tasks
-         SET status = 'blocked', blocked_reason = 'awaiting_operator_answer',
+         SET status = 'blocked', blocked_reason = ?4,
              blocked_detail = ?2, autostart = 0, last_status_actor = 'engine', updated_at = ?3
          WHERE id = ?1 AND deleted_at IS NULL AND status IN ('active', 'todo', 'in_review')",
-        params![execution.work_item_id, question.text.as_str(), now_string()],
+        params![
+            execution.work_item_id,
+            question.text.as_str(),
+            now_string(),
+            blocked_reason
+        ],
     )?;
     Ok(Some(question))
 }
@@ -1182,6 +1274,16 @@ pub(crate) fn is_confirm_answer(choice: &str) -> bool {
         choice,
         SCOPE_ACCEPT | MIXED_ACCEPT | LEGACY_CONFIRM_SCOPE | CONFIRM_SCOPE | CONFIRM_REJECTIONS | CONFIRM_MIXED
     ) || LEGACY_CHOICES.iter().any(|pair| pair.0 == choice)
+}
+
+/// Whether the choice confirms a scope-disposition decision.
+pub(crate) fn is_scope_confirm_answer(choice: &str) -> bool {
+    matches!(choice, LEGACY_CONFIRM_SCOPE | CONFIRM_MIXED)
+}
+
+/// Whether the choice rejects/overturns a scope-disposition decision.
+pub(crate) fn is_scope_reject_answer(choice: &str) -> bool {
+    matches!(choice, LEGACY_REJECT_SCOPE | REJECT_MIXED)
 }
 
 /// Store the owner's answer on every disposition the decision covers.
@@ -1457,6 +1559,922 @@ pub(crate) fn apply_per_item_answer_in_tx(
         dispatch_work_item_id: restart.dispatch_work_item_id,
         touched_work_item_ids: Vec::new(),
     })
+}
+
+fn chain_task_ids(conn: &Connection, work_item_id: &str) -> Result<(String, Vec<String>)> {
+    let root_id = crate::chain_helpers::chain_root(conn, work_item_id)?;
+    let mut ids = vec![root_id.clone()];
+    ids.extend(crate::chain_helpers::collect_chain_revision_ids_including_deleted(
+        conn, &root_id,
+    )?);
+    if !ids.iter().any(|existing| existing == work_item_id) {
+        ids.push(work_item_id.to_owned());
+    }
+    Ok((root_id, ids))
+}
+
+/// Whether free-form text claims that deferred/remaining scope is tracked in a
+/// deferral proposal, attention item, or follow-up task. Negated clauses (for
+/// example `"no follow-up is filed"` or `"nothing will be filed"`) do not count
+/// as tracking claims.
+pub(crate) fn claims_deferral_tracked(text: &str) -> bool {
+    text.split(['\n', '.', ';', '!', '?'])
+        .any(clause_claims_deferral_tracked)
+}
+
+fn clause_claims_deferral_tracked(clause: &str) -> bool {
+    let lower = clause.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let negated = [
+        "no follow-up",
+        "no followup",
+        "no deferred-scope",
+        "no deferred_scope",
+        "no deferred scope",
+        "no deferral",
+        "not filed",
+        "never filed",
+        "wasn't filed",
+        "was not filed",
+        "is not filed",
+        "isn't filed",
+        "not tracked",
+        "untracked",
+        "nothing will be filed",
+        "nothing was filed",
+        "nothing is filed",
+        "without a follow-up",
+        "without a followup",
+        "without filing",
+        "does not track deferred scope",
+        "doesn't track deferred scope",
+    ]
+    .iter()
+    .any(|neg| lower.contains(neg));
+    if negated {
+        return false;
+    }
+    if [
+        "deferred-scope",
+        "deferred_scope",
+        "deferred scope",
+        "followup-task",
+        "followup_task",
+        "follow-up task",
+        "followup task",
+        "follow-up proposal",
+        "followup proposal",
+        "follow-up attention",
+        "followup attention",
+        "tracked separately",
+        "tracked in a separate",
+        "tracked by a",
+        "filed separately",
+        "filed to track",
+        "recorded to track",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return true;
+    }
+    let mentions_followup = lower.contains("follow-up") || lower.contains("followup");
+    let mentions_filed = [
+        "filed",
+        "tracked",
+        "recorded",
+        "created",
+        "opened",
+        "submitted",
+        "queued",
+        "proposed",
+        "logged",
+        "captured",
+    ]
+    .iter()
+    .any(|verb| lower.contains(verb));
+    if mentions_followup && mentions_filed {
+        return true;
+    }
+    let mentions_deferral = lower.contains("deferral") || lower.contains("deferred") || lower.contains("remaining");
+    let mentions_record = ["tracked", "filed", "proposal", "attention"]
+        .iter()
+        .any(|noun| lower.contains(noun));
+    mentions_deferral && mentions_record
+}
+
+fn followup_status_label(task: &Task) -> String {
+    if task.status == TaskStatus::Blocked && task.blocked_reason.as_deref() == Some("dependency") {
+        if task.autostart {
+            "gated on PR merge, autostart on".into()
+        } else {
+            "gated on PR merge".into()
+        }
+    } else if task.status == TaskStatus::Todo && task.autostart {
+        "ready, autostart on".into()
+    } else {
+        task.status.as_str().to_owned()
+    }
+}
+
+fn push_task_record(records: &mut Vec<ScopeDeferralRecord>, seen_ids: &mut HashSet<String>, task: &Task) {
+    if task.deleted_at.is_some() || task.status == TaskStatus::Archived {
+        return;
+    }
+    if !seen_ids.insert(task.id.clone()) {
+        return;
+    }
+    let reason = crate::deferred_scope::detect_deferred_scope_items(&task.description)
+        .into_iter()
+        .next()
+        .and_then(|item| crate::deferred_scope::summary_and_reason(&item.marker_line).1);
+    records.push(
+        ScopeDeferralRecord::builder()
+            .id(&task.id)
+            .work_item_id(&task.id)
+            .summary(&task.name)
+            .maybe_display_id(task.short_id.map(|n| format!("T{n}")))
+            .status(followup_status_label(task))
+            .maybe_pr_url(task.pr_url.clone())
+            .maybe_reason(reason)
+            .build(),
+    );
+}
+
+fn parse_actioned_followup_task_ids(reference_json: Option<&str>) -> Vec<String> {
+    let Some(raw) = reference_json else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    parsed
+        .get("tasks")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("task_id").and_then(|id| id.as_str()).map(str::to_owned))
+        .collect()
+}
+
+/// Resolve engine-created follow-up work items for `work_item_id`'s PR chain,
+/// plus whether an unactioned `followup_task` batch-accept proposal exists on
+/// the chain (which does NOT count as a filed follow-up).
+fn resolve_scope_deferral_records(conn: &Connection, work_item_id: &str) -> Result<(Vec<ScopeDeferralRecord>, bool)> {
+    let (root_id, chain_ids) = chain_task_ids(conn, work_item_id)?;
+    let chain_set: HashSet<&str> = chain_ids.iter().map(String::as_str).collect();
+    let root_task = query_task(conn, &root_id)?;
+    let asking_task = if root_id == work_item_id {
+        root_task.clone()
+    } else {
+        query_task(conn, work_item_id)?
+    };
+    let Some(product_id) = root_task
+        .as_ref()
+        .map(|t| t.product_id.clone())
+        .or_else(|| asking_task.as_ref().map(|t| t.product_id.clone()))
+    else {
+        return Ok((Vec::new(), false));
+    };
+
+    let mut records = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let chain_json = serde_json::to_string(&chain_ids)?;
+    let ds_prefix = format!("{CREATED_VIA_DEFERRED_SCOPE_PREFIX}%");
+
+    // 1. Engine-owned deferred-scope follow-up work items linked via `created_via`
+    // provenance (`deferred-scope:<origin_root_id>:<provenance>`) or dependency edges.
+    let mut ds_task_stmt = conn.prepare(
+        "SELECT id FROM tasks
+         WHERE product_id = ?1
+           AND deleted_at IS NULL
+           AND status != 'archived'
+           AND created_via LIKE ?2
+         ORDER BY created_at ASC, id ASC",
+    )?;
+    let ds_candidate_ids: Vec<String> = ds_task_stmt
+        .query_map(params![&product_id, &ds_prefix], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in ds_candidate_ids {
+        if chain_set.contains(id.as_str()) {
+            continue;
+        }
+        if let Some(task) = query_task(conn, &id)?
+            && crate::deferred_scope::deferred_scope_origin_id(&task.created_via)
+                .is_some_and(|origin_id| chain_set.contains(origin_id))
+        {
+            push_task_record(&mut records, &mut seen_ids, &task);
+        }
+    }
+
+    let mut dep_stmt = conn.prepare(
+        "SELECT d.dependent_id
+         FROM work_item_dependencies d
+         JOIN tasks t ON t.id = d.dependent_id
+         WHERE d.prerequisite_id IN (SELECT value FROM json_each(?1))
+           AND t.deleted_at IS NULL
+           AND t.status != 'archived'
+           AND t.created_via LIKE ?2
+         ORDER BY d.created_at ASC, d.dependent_id ASC",
+    )?;
+    let linked_ids: Vec<String> = dep_stmt
+        .query_map(params![&chain_json, &ds_prefix], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in linked_ids {
+        if !chain_set.contains(id.as_str())
+            && let Some(task) = query_task(conn, &id)?
+        {
+            push_task_record(&mut records, &mut seen_ids, &task);
+        }
+    }
+
+    // 2. Converted `deferred_scope` rows in `work_attention_items` on the chain.
+    let mut ds_stmt = conn.prepare(
+        "SELECT ai.converted_task_id
+         FROM work_attention_items ai
+         JOIN work_executions we ON we.id = ai.execution_id
+         WHERE we.work_item_id IN (SELECT value FROM json_each(?1))
+           AND ai.kind = ?2
+           AND ai.status = 'converted'
+           AND ai.converted_task_id IS NOT NULL
+         ORDER BY ai.created_at ASC, ai.id ASC",
+    )?;
+    let converted_ids: Vec<String> = ds_stmt
+        .query_map(
+            params![
+                &chain_json,
+                boss_engine_storage_values::attention_kinds::DEFERRED_SCOPE_ATTENTION_KIND
+            ],
+            |row| row.get(0),
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in converted_ids {
+        if !chain_set.contains(id.as_str())
+            && let Some(task) = query_task(conn, &id)?
+        {
+            push_task_record(&mut records, &mut seen_ids, &task);
+        }
+    }
+
+    // 3. `followup` attention groups on the chain: already-actioned groups that
+    // materialized real tasks count; open/partially-answered batch proposals do
+    // NOT track deferred scope and instead flag an unfulfilled tracking claim.
+    let mut has_unactioned_followup_proposal = false;
+    let mut fg_stmt = conn.prepare(
+        "SELECT state, produced_artifact_kind, produced_artifact_ref
+         FROM attention_groups
+         WHERE kind = 'followup'
+           AND (association_task_id IN (SELECT value FROM json_each(?1))
+                OR source_task_id IN (SELECT value FROM json_each(?1)))
+         ORDER BY created_at ASC, id ASC",
+    )?;
+    let groups: Vec<(String, Option<String>, Option<String>)> = fg_stmt
+        .query_map([&chain_json], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (state, artifact_kind, artifact_ref) in groups {
+        if matches!(state.as_str(), "open" | "partially_answered") {
+            has_unactioned_followup_proposal = true;
+        } else if state == "actioned" && artifact_kind.as_deref() == Some("tasks") {
+            for created_id in parse_actioned_followup_task_ids(artifact_ref.as_deref()) {
+                if !chain_set.contains(created_id.as_str())
+                    && let Some(task) = query_task(conn, &created_id)?
+                {
+                    push_task_record(&mut records, &mut seen_ids, &task);
+                }
+            }
+        }
+    }
+
+    // 4. Engine-created follow-ups carrying `deferred-scope:` or `attention`
+    // provenance for this chain's short id in the same product (never prose).
+    let origin_short_ids: Vec<i64> = [
+        root_task.as_ref().and_then(|t| t.short_id),
+        asking_task.as_ref().and_then(|t| t.short_id),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !origin_short_ids.is_empty() {
+        let short_json = serde_json::to_string(&origin_short_ids)?;
+        let ds_prefix = format!("{CREATED_VIA_DEFERRED_SCOPE_PREFIX}%");
+        let mut t_stmt = conn.prepare(
+            "SELECT id FROM tasks
+             WHERE product_id = ?1
+               AND deleted_at IS NULL
+               AND status != 'archived'
+               AND origin_task_short_id IN (SELECT value FROM json_each(?2))
+               AND (created_via LIKE ?3 OR created_via = 'attention')
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        let ids: Vec<String> = t_stmt
+            .query_map(params![&product_id, short_json, ds_prefix], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for id in ids {
+            if !chain_set.contains(id.as_str())
+                && let Some(task) = query_task(conn, &id)?
+            {
+                push_task_record(&mut records, &mut seen_ids, &task);
+            }
+        }
+    }
+
+    Ok((records, has_unactioned_followup_proposal))
+}
+
+fn clean_origin_brief(raw_description: &str) -> &str {
+    let mut end = raw_description.len();
+    for marker in ["\n[deferred-scope]", "\n[engine-reconcile]", "\n## Recorded answer"] {
+        if let Some(pos) = raw_description.find(marker) {
+            end = end.min(pos);
+        }
+    }
+    raw_description[..end].trim()
+}
+
+fn explicit_brief_requirement_in_finding(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let negated = [
+        "not in the brief",
+        "not required by the brief",
+        "not required by the original brief",
+        "outside the brief",
+        "beyond the brief",
+        "brief does not",
+        "brief did not",
+        "brief doesn't",
+        "brief didn't",
+    ]
+    .iter()
+    .any(|neg| lower.contains(neg));
+    if negated {
+        return false;
+    }
+    [
+        "missing brief deliverable",
+        "brief conformance",
+        "brief-conformance",
+        "original brief required",
+        "originating brief required",
+        "chain-root brief required",
+        "work-item brief required",
+        "task brief required",
+        "the brief required",
+        "brief explicitly required",
+        "brief requires",
+        "brief explicitly requires",
+        "the work-item brief names",
+        "the brief names",
+        "brief asks for",
+        "brief asked for",
+        "brief specifies",
+        "brief specified",
+        "required by the brief",
+        "required by the original brief",
+        "required by the task brief",
+        "required by the work-item brief",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn content_tokens(text: &str, strip_framing: bool) -> Vec<String> {
+    const STOPWORDS: &[&str] = &[
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "into",
+        "that",
+        "this",
+        "when",
+        "where",
+        "while",
+        "only",
+        "also",
+        "each",
+        "some",
+        "more",
+        "than",
+        "then",
+        "does",
+        "must",
+        "should",
+        "would",
+        "could",
+        "have",
+        "been",
+        "pull",
+        "request",
+        "review",
+        "finding",
+        "findings",
+        "scope",
+        "disposition",
+        "task",
+        "chore",
+        "product",
+        "file",
+        "files",
+        "line",
+        "lines",
+    ];
+    const FRAMING: &[&str] = &[
+        "missing",
+        "omitted",
+        "omit",
+        "skip",
+        "skipped",
+        "skipping",
+        "defer",
+        "deferred",
+        "deferring",
+        "leave",
+        "leaving",
+        "left",
+        "implement",
+        "implemented",
+        "add",
+        "added",
+        "adding",
+        "support",
+        "handle",
+        "handling",
+        "without",
+        "lack",
+        "lacks",
+        "brief",
+        "deliverable",
+        "required",
+        "case",
+        "hunk",
+    ];
+    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+        .map(|tok| tok.trim_matches(|c: char| c == '-' || c == '_').to_ascii_lowercase())
+        .filter(|tok| tok.len() >= 4)
+        .filter(|tok| !STOPWORDS.contains(&tok.as_str()))
+        .filter(|tok| !strip_framing || !FRAMING.contains(&tok.as_str()))
+        .collect()
+}
+
+fn finding_matches_origin_brief(finding: &boss_pr_review::ParsedRevisionFinding, origin_brief: &str) -> bool {
+    let combined = format!(
+        "{}\n{}\n{}",
+        finding.title,
+        finding.detail,
+        finding.resolution_rationale.as_deref().unwrap_or_default()
+    );
+    if explicit_brief_requirement_in_finding(&combined) {
+        return true;
+    }
+    if origin_brief.is_empty() {
+        return false;
+    }
+    let brief_lower = origin_brief.to_ascii_lowercase();
+
+    // Backticked identifier in the finding title (not a file path) appearing in the brief.
+    let mut rest = finding.title.as_str();
+    while let Some(start) = rest.find('`') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('`') else {
+            break;
+        };
+        let symbol = after[..end].trim();
+        if symbol.len() >= 4
+            && !symbol.contains('/')
+            && !symbol.ends_with(".rs")
+            && !symbol.ends_with(".swift")
+            && brief_lower.contains(&symbol.to_ascii_lowercase())
+        {
+            return true;
+        }
+        rest = &after[end + 1..];
+    }
+
+    let brief_tokens = content_tokens(origin_brief, false);
+    if brief_tokens.len() < 2 {
+        return false;
+    }
+    let brief_set: HashSet<&str> = brief_tokens.iter().map(String::as_str).collect();
+    let deliverable_tokens = content_tokens(&finding.title, true);
+    if deliverable_tokens.len() >= 2 && deliverable_tokens.iter().all(|t| brief_set.contains(t.as_str())) {
+        return true;
+    }
+    if deliverable_tokens.len() >= 3 {
+        for window in deliverable_tokens.windows(3) {
+            if brief_tokens.windows(3).any(|bw| bw == window) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn detect_required_by_original_brief(
+    conn: &Connection,
+    work_item_id: &str,
+    owed: &[OwedRejection],
+    titles: &HashMap<String, boss_pr_review::ParsedRevisionFinding>,
+) -> Result<bool> {
+    let (root_id, _) = chain_task_ids(conn, work_item_id)?;
+    let origin_brief = query_task(conn, &root_id)?
+        .filter(|t| t.kind != boss_protocol::TaskKind::Revision)
+        .map(|t| clean_origin_brief(&t.description).to_owned())
+        .unwrap_or_default();
+
+    for row in owed
+        .iter()
+        .filter(|r| r.disposition == boss_protocol::SCOPE_DISPOSITION)
+    {
+        if explicit_brief_requirement_in_finding(&row.evidence) {
+            return Ok(true);
+        }
+        if let Some(finding) = titles.get(&row.finding_id)
+            && finding_matches_origin_brief(finding, &origin_brief)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn collect_chain_prose_claim_sources(conn: &Connection, chain_ids: &[String]) -> Result<String> {
+    let chain_json = serde_json::to_string(chain_ids)?;
+    let mut out = String::new();
+    let mut pr_stmt = conn.prepare(
+        "SELECT pr_body_before FROM work_executions
+         WHERE work_item_id IN (SELECT value FROM json_each(?1))
+           AND pr_body_before IS NOT NULL AND pr_body_before != ''",
+    )?;
+    for body in pr_stmt.query_map([&chain_json], |row| row.get::<_, String>(0))? {
+        out.push('\n');
+        out.push_str(&body?);
+    }
+    let mut prop_stmt = conn.prepare(
+        "SELECT payload_json FROM worker_proposals
+         WHERE work_item_id IN (SELECT value FROM json_each(?1))
+           AND kind = 'run_done' AND state = 'applied'",
+    )?;
+    for raw in prop_stmt.query_map([&chain_json], |row| row.get::<_, String>(0))? {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw?)
+            && let Some(summary) = val.get("summary").and_then(|s| s.as_str())
+        {
+            out.push('\n');
+            out.push_str(summary);
+        }
+    }
+    Ok(out)
+}
+
+fn build_gives_up_summary(
+    owed: &[OwedRejection],
+    titles: &HashMap<String, boss_pr_review::ParsedRevisionFinding>,
+) -> String {
+    let items: Vec<String> = owed
+        .iter()
+        .filter(|r| r.disposition == boss_protocol::SCOPE_DISPOSITION)
+        .map(|r| {
+            let title = titles
+                .get(&r.finding_id)
+                .map(|f| f.title.trim())
+                .filter(|t| !t.is_empty());
+            match title {
+                Some(t) => format!("{} ({}) — {t}", r.finding_id, r.severity),
+                None => format!("{} ({})", r.finding_id, r.severity),
+            }
+        })
+        .collect();
+    if items.is_empty() {
+        String::new()
+    } else {
+        format!("Confirm leaves out of this PR: {}.", items.join("; "))
+    }
+}
+
+fn format_record_list(records: &[ScopeDeferralRecord]) -> String {
+    records
+        .iter()
+        .map(|r| {
+            format!(
+                "{} (\"{}\")",
+                r.display_id.as_deref().unwrap_or(&r.id),
+                crate::workitems::truncate_chars(&r.summary, 80)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn build_confirm_and_reject_effects(records: &[ScopeDeferralRecord]) -> (String, Option<String>) {
+    if records.is_empty() {
+        return (
+            "Confirm drops this work; nothing will be filed.".to_owned(),
+            Some("Reject resumes the revision to fix the finding in this PR.".to_owned()),
+        );
+    }
+    let list = format_record_list(records);
+    let pronoun = if records.len() == 1 { "it" } else { "them" };
+    let confirm_effect = format!(
+        "Tracked in {list} (autostart on, gated on this PR merging). Confirm leaves {pronoun} scheduled to start automatically once this PR merges."
+    );
+    let reject_effect = format!(
+        "Reject archives {list} with the reason recorded and resumes the revision to fix the finding in this PR."
+    );
+    (confirm_effect, Some(reject_effect))
+}
+
+fn format_owed_list_annotating_unverified_claims(
+    owed: &[OwedRejection],
+    titles: &HashMap<String, boss_pr_review::ParsedRevisionFinding>,
+) -> String {
+    owed.iter()
+        .map(|r| {
+            let finding = titles.get(&r.finding_id);
+            let title = finding.map_or("", |f| f.title.as_str());
+            let detail = finding.map_or("", |f| f.detail.as_str());
+            let mut evidence = r.evidence.trim().replace('\n', " ");
+            if r.disposition == boss_protocol::SCOPE_DISPOSITION && claims_deferral_tracked(&evidence) {
+                evidence.push_str(" [no follow-up is filed]");
+            }
+            format!(
+                "- {} [{}] {title} ({}, round {})\n  Finding: {detail}\n  Evidence: {evidence}",
+                r.finding_id, r.severity, r.disposition, r.review_round
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn rewritten_scope_explanation(
+    owed: &[OwedRejection],
+    titles: &HashMap<String, boss_pr_review::ParsedRevisionFinding>,
+    gives_up: &str,
+    confirm_effect: &str,
+    reject_effect: &str,
+    required_by_original_brief: bool,
+    has_unactioned_followup_proposal: bool,
+) -> String {
+    let brief_notice = if required_by_original_brief {
+        "The original brief required this. "
+    } else {
+        ""
+    };
+    let followup_notice = if has_unactioned_followup_proposal {
+        " A staged `followup-task` batch proposal exists, which waits for batch acceptance and does not track deferred scope."
+    } else {
+        ""
+    };
+    let (confirm, reject) = decision_choices(owed);
+    if confirm == CONFIRM_MIXED {
+        let scopes: Vec<_> = owed
+            .iter()
+            .filter(|r| r.disposition == boss_protocol::SCOPE_DISPOSITION)
+            .cloned()
+            .collect();
+        let rejections: Vec<_> = owed
+            .iter()
+            .filter(|r| r.disposition != boss_protocol::SCOPE_DISPOSITION)
+            .cloned()
+            .collect();
+        return format!(
+            "Context:\n{brief_notice}{gives_up} No follow-up is filed (no follow-up is filed yet) — no engine-created follow-up work item exists for the deferred scope.{followup_notice}\n{confirm}: {confirm_effect}\n{reject}: {reject_effect}\nRecommendation:\nNo follow-up is filed. Reject unless dropping the deferred work is intentional.\nDetails:\nScope dispositions:\n{}\nRejected findings:\n{}",
+            format_owed_list_annotating_unverified_claims(&scopes, titles),
+            format_owed_list(&rejections, titles)
+        );
+    }
+    format!(
+        "Context:\n{brief_notice}{gives_up} No follow-up is filed (no follow-up is filed yet) — no engine-created follow-up work item exists for the deferred scope.{followup_notice}\n\
+         {LEGACY_CONFIRM_SCOPE}: {confirm_effect}\n\
+         {LEGACY_REJECT_SCOPE}: {reject_effect}\n\
+         Recommendation:\nNo follow-up is filed. Reject unless dropping this work is intentional.\n\
+         Details:\n{}",
+        format_owed_list_annotating_unverified_claims(owed, titles)
+    )
+}
+
+/// Resolve deferral tracking against engine-created follow-up work items for a
+/// scope-disposition decision card. Links any engine-created follow-up `Task`;
+/// replaces unverified worker/PR prose claims or batch-waiting `followup-task`
+/// proposals when no engine-created follow-up exists; states plainly what
+/// Confirm gives up (`"Confirm drops this work; nothing will be filed."` when
+/// untracked) and flags `"The original brief required this."` when applicable.
+pub(crate) fn resolve_scope_decision_question(
+    conn: &Connection,
+    work_item_id: &str,
+    question: &OperatorQuestion,
+) -> Result<OperatorQuestion> {
+    if !is_scope_confirmation_decision(question) {
+        return Ok(question.clone());
+    }
+    let (_, chain_ids) = chain_task_ids(conn, work_item_id)?;
+    let (owed, titles) = owed_rejections(conn, work_item_id)?;
+    let (records, has_unactioned_followup_proposal) = resolve_scope_deferral_records(conn, work_item_id)?;
+    let mut claim_sources = format!("{}\n{}", question.text, question.explanation);
+    for row in owed
+        .iter()
+        .filter(|r| r.disposition == boss_protocol::SCOPE_DISPOSITION)
+    {
+        claim_sources.push('\n');
+        claim_sources.push_str(&row.evidence);
+    }
+    claim_sources.push_str(&collect_chain_prose_claim_sources(conn, &chain_ids)?);
+    let claimed_tracking = has_unactioned_followup_proposal || claims_deferral_tracked(&claim_sources);
+    let required_by_original_brief = detect_required_by_original_brief(conn, work_item_id, &owed, &titles)?;
+    let gives_up = build_gives_up_summary(&owed, &titles);
+    let (confirm_effect, reject_effect) = build_confirm_and_reject_effects(&records);
+    let explanation = if records.is_empty() && claimed_tracking && !owed.is_empty() {
+        rewritten_scope_explanation(
+            &owed,
+            &titles,
+            &gives_up,
+            &confirm_effect,
+            reject_effect.as_deref().unwrap_or_default(),
+            required_by_original_brief,
+            has_unactioned_followup_proposal,
+        )
+    } else if required_by_original_brief && !question.explanation.contains("The original brief required this.") {
+        if let Some(rest) = question.explanation.strip_prefix("Context:\n") {
+            format!("Context:\nThe original brief required this. {rest}")
+        } else {
+            format!("The original brief required this.\n\n{}", question.explanation)
+        }
+    } else {
+        question.explanation.clone()
+    };
+    let status = ScopeDeferralStatus {
+        claimed_tracking,
+        required_by_original_brief,
+        gives_up,
+        confirm_effect,
+        reject_effect,
+        archived_task_ids: Vec::new(),
+        records,
+    };
+    Ok(OperatorQuestion {
+        text: question.text.clone(),
+        answer_type: question.answer_type.clone().with_scope_deferral(status),
+        explanation,
+    })
+}
+
+pub(crate) struct ScopeDecisionAnswerInput<'a> {
+    pub question_id: &'a str,
+    pub work_item_id: &'a str,
+    pub choice: &'a str,
+    pub attribution: crate::task_status_audit::WriteAttribution<'a>,
+    pub decision_note: Option<&'a str>,
+}
+
+/// Apply the follow-up lifecycle side effect of answering a scope-disposition
+/// question:
+/// - `Confirm` leaves the gated, autostarting engine-created follow-up work
+///   items as-is so they run automatically once the originating PR merges.
+/// - `Reject` archives any unshipped engine-created deferred-scope follow-up
+///   work items on the chain with the reason recorded, and stamps
+///   `archived_task_ids` onto the stored question.
+pub(crate) fn apply_scope_decision_answer_in_tx(
+    db: &WorkDb,
+    pending: &mut PendingEvents,
+    tx: &rusqlite::Transaction<'_>,
+    input: ScopeDecisionAnswerInput<'_>,
+) -> Result<Vec<Task>> {
+    let ScopeDecisionAnswerInput {
+        question_id,
+        work_item_id,
+        choice,
+        attribution,
+        decision_note,
+    } = input;
+    let actor = attribution.actor;
+    let provenance = attribution.provenance;
+    if !is_scope_reject_answer(choice) {
+        return Ok(Vec::new());
+    }
+    let (root_id, chain_ids) = chain_task_ids(tx, work_item_id)?;
+    let chain_set: HashSet<&str> = chain_ids.iter().map(String::as_str).collect();
+    let root_task = query_task(tx, &root_id)?;
+    let asking_task = if root_id == work_item_id {
+        root_task.clone()
+    } else {
+        query_task(tx, work_item_id)?
+    };
+    let Some(product_id) = root_task
+        .as_ref()
+        .map(|t| t.product_id.clone())
+        .or_else(|| asking_task.as_ref().map(|t| t.product_id.clone()))
+    else {
+        return Ok(Vec::new());
+    };
+    let origin_label = root_task
+        .as_ref()
+        .and_then(|t| t.short_id.map(|n| format!("T{n}")))
+        .unwrap_or_else(|| root_id.clone());
+    let chain_json = serde_json::to_string(&chain_ids)?;
+    let ds_prefix = format!("{CREATED_VIA_DEFERRED_SCOPE_PREFIX}%");
+
+    let mut candidate_ids = Vec::new();
+    let mut seen_candidates = HashSet::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT id, created_via
+             FROM tasks
+             WHERE product_id = ?1
+               AND deleted_at IS NULL
+               AND status NOT IN ('done', 'archived')
+               AND pr_url IS NULL
+               AND created_via LIKE ?2
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map(params![&product_id, &ds_prefix], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (id, created_via) in rows {
+            if !chain_set.contains(id.as_str())
+                && crate::deferred_scope::deferred_scope_origin_id(&created_via)
+                    .is_some_and(|origin_id| chain_set.contains(origin_id))
+                && seen_candidates.insert(id.clone())
+            {
+                candidate_ids.push(id);
+            }
+        }
+    }
+    {
+        let mut dep_stmt = tx.prepare(
+            "SELECT DISTINCT t.id
+             FROM work_item_dependencies d
+             JOIN tasks t ON t.id = d.dependent_id
+             WHERE d.prerequisite_id IN (SELECT value FROM json_each(?1))
+               AND t.deleted_at IS NULL
+               AND t.status NOT IN ('done', 'archived')
+               AND t.pr_url IS NULL
+               AND t.created_via LIKE ?2
+             ORDER BY t.created_at ASC, t.id ASC",
+        )?;
+        let dep_ids: Vec<String> = dep_stmt
+            .query_map(params![&chain_json, &ds_prefix], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for id in dep_ids {
+            if !chain_set.contains(id.as_str()) && seen_candidates.insert(id.clone()) {
+                candidate_ids.push(id);
+            }
+        }
+    }
+
+    let note_suffix = decision_note
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" — {s}"))
+        .unwrap_or_default();
+    let reason = format!(
+        "Scope disposition rejected on {origin_label} ({choice}): finding will be fixed in the originating PR{note_suffix}"
+    );
+
+    let mut archived = Vec::with_capacity(candidate_ids.len());
+    for task_id in candidate_ids {
+        db.update_task_in_tx(
+            tx,
+            pending,
+            &task_id,
+            boss_protocol::WorkItemPatch::builder()
+                .status("archived")
+                .archived_reason(reason.clone())
+                .build(),
+            crate::task_status_audit::WriteAttribution {
+                actor,
+                provenance: Some(provenance.unwrap_or("scope_disposition_rejected")),
+            },
+        )?;
+        if let Some(updated) = query_task(tx, &task_id)? {
+            archived.push(updated);
+        }
+    }
+
+    if !archived.is_empty()
+        && let Some(raw_json) = tx
+            .query_row(
+                "SELECT question_json FROM operator_questions WHERE id = ?1",
+                [question_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        && let Ok(mut stored_q) = serde_json::from_str::<OperatorQuestion>(&raw_json)
+        && let OperatorAnswerType::MultipleChoice {
+            scope_deferral: Some(status),
+            ..
+        } = &mut stored_q.answer_type
+    {
+        status.archived_task_ids = archived.iter().map(|t| t.id.clone()).collect();
+        if let Ok(updated_json) = serde_json::to_string(&stored_q) {
+            tx.execute(
+                "UPDATE operator_questions SET question_json = ?2 WHERE id = ?1",
+                params![question_id, updated_json],
+            )?;
+        }
+    }
+
+    Ok(archived)
 }
 
 #[cfg(test)]

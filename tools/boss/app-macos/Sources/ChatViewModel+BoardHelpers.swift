@@ -592,9 +592,7 @@ extension ChatViewModel {
         let terminalTooltip = (column == .review || column == .done)
             ? "Open terminal on PR branch"
             : "Open terminal in workspace"
-        let deferredScopeItems = column == .review
-            ? deferredScopeAttentions(forWorkItemID: task.id)
-            : []
+        let deferredScopeItems = deferredScopeAttentions(forWorkItemID: task.id)
 
         return WorkCardSnapshot.build(
             task: task,

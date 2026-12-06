@@ -54,7 +54,7 @@ use rusqlite::{OptionalExtension, Transaction};
 
 use super::automations::query_automation;
 use super::*;
-use crate::deferred_scope::{marker_line as deferred_scope_marker_line, record_deferred_scope_in_tx};
+use crate::deferred_scope::marker_line as deferred_scope_marker_line;
 use crate::event_publish::PendingEvents;
 use boss_engine_storage_values::attention_kinds::{
     EFFORT_ESCALATION_MAX_NOTICE_ATTENTION_KIND, RUN_UNDECLARED_ATTENTION_KIND, WORKER_BLOCKED_ATTENTION_KIND,
@@ -243,7 +243,9 @@ pub(super) fn apply_in_transaction(
             ctx.flags.background_coordinator,
         )
         .map(ApplyDecision::Applied),
-        ProposalKind::DeferredScope => apply_deferred_scope(tx, execution_id, payload_json).map(ApplyDecision::Applied),
+        ProposalKind::DeferredScope => {
+            apply_deferred_scope(tx, execution_id, proposal_id, payload_json).map(ApplyDecision::Applied)
+        }
         ProposalKind::AutomationOutcome => apply_automation_outcome(tx, execution_id, payload_json, proposal_id),
         ProposalKind::PrCreated => {
             apply_pr_created(tx, execution_id, payload_json, ctx.flags.pr_created_proposals_seam)
@@ -1024,32 +1026,35 @@ fn apply_wait(tx: &Transaction<'_>, execution_id: &str, payload_json: &str, prop
 /// `payload.summary`/`payload.reason` cannot contain `"` or a newline —
 /// `boss_engine_proposal_validation::validate_payload` rejects those for
 /// `deferred_scope` precisely because they would corrupt this quoted,
-/// single-line marker. The shared `marker_line` helper still sanitizes.
-fn apply_deferred_scope(tx: &Transaction<'_>, execution_id: &str, payload_json: &str) -> Result<ApplyOutcome> {
+/// single-line marker — so building the marker line here by direct
+/// interpolation is safe.
+fn apply_deferred_scope(
+    tx: &Transaction<'_>,
+    execution_id: &str,
+    proposal_id: &str,
+    payload_json: &str,
+) -> Result<ApplyOutcome> {
     let payload: DeferredScopeProposalPayload =
         serde_json::from_str(payload_json).context("deferred_scope proposal payload_json did not deserialize")?;
     let marker_line = deferred_scope_marker_line(&payload.summary, &payload.reason);
-    let body = format!(
-        "Worker deferred part of this task's scope.\n\n\
-         - execution: `{execution_id}`\n\n\
-         Marker (verbatim):\n\n```\n{marker_line}\n```\n\n\
-         This is NOT yet tracked work — the worker has no ability to file a task itself. Decide \
-         whether to create a followup task for the deferred item, or consciously accept the \
-         deferral (e.g. it is genuinely out of scope for this task). Either way, resolving this \
-         item records that a human made that call, rather than the remainder silently vanishing.",
-    );
-    let epoch = boss_engine_utils::epoch_time::now_epoch_secs();
-    let recorded = record_deferred_scope_in_tx(
+    let mut pending_events = PendingEvents::new();
+    let new_task = crate::deferred_scope::create_followup_in_tx(
         tx,
-        Some(execution_id),
-        "Worker deferred scope",
-        body,
-        marker_line,
-        epoch,
+        Some(&mut pending_events),
+        execution_id,
+        proposal_id,
+        &marker_line,
     )?;
+
+    let item = crate::deferred_scope::DeferredScopeItem {
+        marker_line,
+        parse_warning: None,
+    };
+    let epoch = boss_engine_utils::epoch_time::now_epoch_secs();
     Ok(ApplyOutcome::builder()
-        .maybe_applied_ref(recorded.attention_id)
-        .post_commit_audit_line(recorded.audit_line)
+        .applied_ref(new_task.id)
+        .post_commit_audit_line(crate::deferred_scope::render_audit_line(epoch, &item))
+        .pending_events(pending_events)
         .build())
 }
 
@@ -1479,7 +1484,9 @@ fn apply_run_done(
             return Ok(ApplyDecision::Rejected(reason));
         }
         match super::prerequisite_link::resolve_stored_question(tx, asking.as_ref(), &question)? {
-            super::prerequisite_link::ResolvedQuestion::Ready(question) => Some(question),
+            super::prerequisite_link::ResolvedQuestion::Ready(question) => Some(
+                super::finding_confirmation::resolve_scope_decision_question(tx, &execution.work_item_id, &question)?,
+            ),
             super::prerequisite_link::ResolvedQuestion::Rejected(reason) => {
                 return Ok(ApplyDecision::Rejected(reason));
             }
@@ -1551,8 +1558,11 @@ fn apply_run_done(
             && !crate::prerequisite_edge_resolution::answer_existing_link(tx, execution_id, proposal_id, question)?
         {
             let is_confirmation = super::finding_confirmation::is_confirmation_decision(question);
-            // Non-worker engine gates (finding confirmation, over-limit split, conflict
-            // mismatch) bypass the background coordinator unchanged.
+            let bypass_gatekeeper =
+                is_confirmation && !super::finding_confirmation::is_pure_scope_confirmation_decision(question);
+            // Non-worker engine gates (rejected-finding confirmation, over-limit split,
+            // conflict mismatch) bypass the background coordinator; pure scope-disposition
+            // questions route through the background coordinator first.
             let canonical = if background_coordinator_enabled
                 && !is_confirmation
                 && let Some(task) = query_task(tx, &execution.work_item_id)?
@@ -1581,7 +1591,7 @@ fn apply_run_done(
                     canonical_question_id = %canonical_id,
                     "deduplicated operator question onto existing canonical question",
                 );
-            } else if background_coordinator_enabled && !is_confirmation {
+            } else if background_coordinator_enabled && !bypass_gatekeeper {
                 let ingress = crate::gatekeeper::ingress_operator_question_in_tx(
                     tx,
                     execution_id,
@@ -1594,6 +1604,17 @@ fn apply_run_done(
                         preserved_attentions,
                     },
                 )?;
+                if let crate::gatekeeper::GatekeeperIngressOutcome::Queued {
+                    operator_question_id: Some(ref question_id),
+                    ..
+                }
+                | crate::gatekeeper::GatekeeperIngressOutcome::Passthrough {
+                    operator_question_id: Some(ref question_id),
+                    ..
+                } = ingress
+                {
+                    super::finding_confirmation::link_question(tx, execution_id, question_id, question)?;
+                }
                 tracing::debug!(?ingress, execution_id, "gatekeeper ingress decision");
             } else {
                 let allow_dedup = !is_confirmation;
