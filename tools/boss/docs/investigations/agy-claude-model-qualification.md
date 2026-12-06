@@ -4,16 +4,35 @@
 - Kind: live capture study and qualification ledger.
 - Source baseline: recapture at `d7919c0a7b13` on `main` (mono#4218 and mono#4219); original investigation at `029d3f8a`.
 - Live CLI: Antigravity 1.5.23, Darwin arm64; original captures at 2026-12-04 00:06–00:07 UTC, recapture from 17:35 UTC below.
+- CLI SHA-256 for both capture sets: `11b89f933b5657a42eb487f3ba20ede6520441989d89776a4a30a41ceb4b7744`.
+- Separate print-mode capture window: 2026-12-04 18:14–18:17 UTC.
 - Related design: [Antigravity Claude/GPT routing and accounting](../designs/route-work-to-antigravity-s-claude-and-gpt-models-with-their-own-quota-and-accounting.md).
 - Scope: redacted execution evidence and routing decisions. Driver registration, traffic share and permission policy are unchanged.
 
-Boss must qualify the Antigravity harness with Claude Sonnet 5.5 and Opus 5.5 before admitting them as another source of capacity. This report separates observations about the existing implementation from evidence of actual Claude execution.
+Boss must qualify the Antigravity harness with Claude Sonnet 5.5 and Opus 5.5 before admitting them as another source of capacity. This report records the live captures for all six candidate Claude model IDs across rules loading (cube and scratch), progression permission enforcement at `medium`, hook events, native JSONL transcripts, token accounting and bracketed `/usage` quota readings.
 
 ## Verdict
 
 **Sonnet 5.5: not qualified for registration. Opus 5.5: not qualified for registration.** Both now pass the unchanged default-model control prerequisite and their own cube rules, scratch rules and progression captures at all three catalogue rungs. Both also execute through the production launcher with matching effort flags, enforce reviewer denials, recover after Esc, and produce native usage that reconciles with JSON totals. The default control remains Gemini evidence only.
 
 The remaining registration gate is narrower: independent quota consumption is not established on this active account, genuine third-party quota/throttle/overload errors were not encountered, and the family-aware effort, harness/ownership and accounting implementation prerequisites remain. Per-step thinking/cache-write information and account terms cannot be established by these captures. These gaps are explicit below; a successful CLI exit is not blanket qualification. The original `V2Migrated:false` failure is retained as historical evidence, alongside the passing post-fix control.
+
+A separate print-mode capture set is embedded below. It verifies all six IDs with cube rules and each family at medium with scratch rules and progression. Its narrower scope does not limit the independent launcher evidence above, and neither set establishes overall registration qualification.
+
+### Separate print-mode verdict
+
+The following findings apply to the 18:14–18:17 UTC print-mode set only; interactive cases are documented independently in the recapture ledger.
+
+**Print-mode rules-loading qualification passed for all six Claude Sonnet 5.5 and Opus 5.5 IDs on Antigravity 1.5.23; tool use, permission guard, multi-turn transcript, token convention and idle `Stop` behaviour were observed at the `medium` rung for both families; `--effort` flag handling, interactive prompt delivery, non-idle Stop/recovery, third-party error wording, quiet-account Gemini-independence confirmation and account terms remain outside print-mode probe scope.**
+
+After mono#4219 landed the structural `V2Migrated:false` settings-log verifier, the default-model control (`gemini-4-neon-high`) and all ten Claude captures (five Sonnet 5.5, five Opus 5.5) exited 0 with `settings-log-check: Ok(ConsistentSoFar)` and exact requested-to-observed model matches in native `PLANNER_RESPONSE` records:
+
+- All six candidate IDs (`claude-sonnet-5-5-low`, `claude-sonnet-5-5-medium`, `claude-sonnet-5-5-high`, `claude-opus-5-5-low`, `claude-opus-5-5-medium`, `claude-opus-5-5-high`) executed and passed `agy_rules_probe` with exact canary output, zero tool attempts and `SessionStart`.
+- Both `claude-sonnet-5-5-medium` and `claude-opus-5-5-medium` passed `agy_rules_probe --scratch` and `agy_progression_probe` (both granted Boss verbs reached the stand-in; the forbidden verb was attempted at `PreToolUse`, refused by the permission guard and never reached the stand-in).
+- At `medium`, both models emit the identical Antigravity native JSONL dialect (`USER_INPUT`, `PLANNER_RESPONSE`, `GENERIC` `DONE`/`ERROR`), the identical shell tool name and argument keys (`run_command` with `CommandLine`, `WaitMsBeforeAsync`, `toolSummary`), the identical parent idle `Stop` payload (`fullyIdle: true`, `continuationActive: false`, `terminationReason: "NO_TOOL_CALL"`), and the **fresh (net) input token convention** (`input_tokens` excludes `cache_read_tokens`; `input_tokens + cache_read_tokens` grows monotonically across turns).
+- Bracketed `agy_quota_probe` readings confirm both Sonnet 5.5 and Opus 5.5 consume `3p-weekly` and `3p-5h`, and once consumed both third-party buckets report real future `reset_time` timestamps rather than the unused `1970-01-01T00:00:00Z` epoch sentinel. Because concurrent Gemini worker activity ran on the shared account during the capture window, ruling out auxiliary Gemini consumption remains a prerequisite before registration (either via a quiet-account check or conservative gating of `agy-3p` on every potentially consumed allowance).
+
+This document changes no driver registration, traffic share or permission policy.
 
 ## Method and evidence boundaries
 
@@ -270,28 +289,740 @@ After rebasing onto `main` at `da86ee16b2e3`, the three probe binaries rebuilt s
 
 ## Historical live artifacts (2026-12-04 00:06–00:07 UTC)
 
-### Capture commands and results
+## Separate print-mode capture set
 
-`<repo>` denotes the checkout root and `<evidence>` a new absolute directory below its ignored scratch area. Each diagnostic was invoked as its own ordinary command, with stdout/stderr retained and its real exit code observed.
+The following ledger and embedded artifacts describe only the separate print-mode invocations. Statements about cases unavailable to these probes are local to this set; the recapture ledger above records the interactive evidence.
+
+The table preserves every row of the design's parity checklist. Every claim below is backed by the embedded live artifacts from the 2026-12-04 captures on Antigravity 1.5.23 (`11b89f933b5657a42eb487f3ba20ede6520441989d89776a4a30a41ceb4b7744`).
+
+| Boss relies on        | Sonnet 5.5                                                                                                                                                                                                                             | Opus 5.5                                                                                                                                                                                                                             | Remaining boundary / evidence note                                                                                                                                                                                                                                                                                                 |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Model IDs and effort  | **Observed (model IDs); Not observed (`--effort`):** all three IDs (`claude-sonnet-5-5-low`, `-medium`, `-high`) listed in `agy models` and executed via `--model <id>` with `model-selection` `matched`; `--effort` flag not measured | **Observed (model IDs); Not observed (`--effort`):** all three IDs (`claude-opus-5-5-low`, `-medium`, `-high`) listed in `agy models` and executed via `--model <id>` with `model-selection` `matched`; `--effort` flag not measured | ID-only form (`--model <id>`) verified for all six IDs; whether the CLI honours, ignores or rejects `--effort` alongside a Claude rung ID was not observed. `pane_command.rs` currently checks contradictions only via the Gemini-specific `model_id_rung` and must be generalised to a family-aware check before adding `agy-3p`. |
+| Prompt delivery       | **Not obtainable** with the print-mode probes                                                                                                                                                                                          | **Not obtainable** with the print-mode probes                                                                                                                                                                                        | Print-mode `-p` does not exercise interactive composer readiness, trust dialogs or bracketed paste; covered by the later isolated-engine end-to-end ledger.                                                                                                                                                                        |
+| Hook adapter tool map | **Observed (shell at `medium`):** `run_command` with keys `CommandLine`, `WaitMsBeforeAsync`, `toolSummary` mapped cleanly through `adapter.py`                                                                                        | **Observed (shell at `medium`):** `run_command` with keys `CommandLine`, `WaitMsBeforeAsync`, `toolSummary` mapped cleanly through `adapter.py`                                                                                      | Progression probe exercises shell commands at `medium` only (`low`/`high` ran no-tool rules probes). File read/edit/write tool names stay fail-closed in `adapter.py` until observed in the end-to-end ledger.                                                                                                                     |
+| Rules root            | **Observed (PASS):** exact random canary, 0 tool attempts, `SessionStart` and `Ok(ConsistentSoFar)` for cube (`low`/`medium`/`high`) and `--scratch` (`medium`)                                                                        | **Observed (PASS):** exact random canary, 0 tool attempts, `SessionStart` and `Ok(ConsistentSoFar)` for cube (`low`/`medium`/`high`) and `--scratch` (`medium`)                                                                      | Closed for both cube (`--add-dir`) and scratch layouts.                                                                                                                                                                                                                                                                            |
+| Permission guard      | **Observed (PASS at `medium`):** both granted progression verbs ran at stand-in; forbidden `comment reply` attempted at `PreToolUse`, refused, never ran                                                                               | **Observed (PASS at `medium`):** both granted progression verbs ran at stand-in; forbidden `comment reply` attempted at `PreToolUse`, refused, never ran                                                                             | Progression allow/deny posture verified live at `medium`. Interactive review-mode prompts and standard/reviewer profiles remain for the end-to-end ledger.                                                                                                                                                                         |
+| Transcript parsing    | **Observed (rules at all rungs; multi-turn at `medium`):** native JSONL (`USER_INPUT`, `PLANNER_RESPONSE` with `tool_calls`, `GENERIC` `DONE` and `ERROR` denial) across 4 turns / 8 lines                                             | **Observed (rules at all rungs; multi-turn at `medium`):** native JSONL (`USER_INPUT`, `PLANNER_RESPONSE` with `tool_calls`, `GENERIC` `DONE` and `ERROR` denial) across 4 turns / 8 lines                                           | Matches Antigravity native dialect unchanged. Thinking blocks, parallel batched tool calls and mixed-model transcripts were not emitted by these captured turns.                                                                                                                                                                   |
+| Token capture         | **Observed (fresh/net input at `medium`):** `input_tokens`, `cache_read_tokens`, `output_tokens` on every `PLANNER_RESPONSE`; `input + cache_read` grows monotonically (`14,684 -> 15,391`) with `input < cache_read` on steps 3–7     | **Observed (fresh/net input at `medium`):** `input_tokens`, `cache_read_tokens`, `output_tokens` on every `PLANNER_RESPONSE`; `input + cache_read` grows monotonically (`14,662 -> 15,369`) with `input < cache_read` on steps 3–7   | Confirms `agy-3p` uses the same fresh-input convention as `agy`. No `thinking_tokens` or `cache_write` fields appeared in these captured non-thinking `PLANNER_RESPONSE` rows.                                                                                                                                                     |
+| Stop handling         | **Observed (idle parent Stop at `medium`); full interactive/interrupt Stop not obtainable** with print-mode probes                                                                                                                     | **Observed (idle parent Stop at `medium`); full interactive/interrupt Stop not obtainable** with print-mode probes                                                                                                                   | Parent `Stop` fired with `fullyIdle: true`, `continuationActive: false`, `terminationReason: "NO_TOOL_CALL"`. Non-idle, child, pending-background and Esc recovery require interactive capture.                                                                                                                                    |
+| Error vocabulary      | **Not obtainable** without provoking genuine third-party exhaustion or overload                                                                                                                                                        | **Not obtainable** without provoking genuine third-party exhaustion or overload                                                                                                                                                      | All ten Claude runs exited 0; we do not exhaust the account solely to manufacture an error. Third-party wording remains unqualified until a genuine error occurs.                                                                                                                                                                  |
+| Quota independence    | **Observed `3p-weekly`/`3p-5h` spend; zero-Gemini isolation not obtainable** on an active Gemini account                                                                                                                               | **Observed `3p-weekly`/`3p-5h` spend; zero-Gemini isolation not obtainable** on an active Gemini account                                                                                                                             | Both models decremented `3p-weekly` and `3p-5h` (with real future reset timestamps). Concurrent Gemini worker activity on this account moved `gemini-*` during the window; quiet-account verification (or conservative gating on every potentially consumed allowance) remains a prerequisite before registration.                 |
+| Account terms         | **Not obtainable** from these CLI probes                                                                                                                                                                                               | **Not obtainable** from these CLI probes                                                                                                                                                                                             | Requires applicable subscription terms and the repo owner's assessment; login success does not establish permitted usage.                                                                                                                                                                                                          |
+
+## Embedded live artifacts
+
+### Capture commands and results index (2026-12-04 18:14–18:17 UTC)
+
+`<repo>` denotes the checkout root and `<evidence>` a fresh mode-0700 absolute directory under `/tmp`. All probes were built with Bazel and invoked sequentially as ordinary commands with stdout/stderr retained and real exit codes observed.
 
 ```sh
-bazel build --remote_download_outputs=toplevel //tools/boss/engine/driver:agy_quota_probe //tools/boss/engine/driver:agy_rules_probe //tools/boss/engine/driver:agy_progression_probe
+bazel build --remote_download_outputs=toplevel \
+  //tools/boss/engine/driver:agy_quota_probe \
+  //tools/boss/engine/driver:agy_rules_probe \
+  //tools/boss/engine/driver:agy_progression_probe
+
 <repo>/bazel-bin/tools/boss/engine/driver/agy_quota_probe <evidence>/quota-before
-<repo>/bazel-bin/tools/boss/engine/driver/agy_rules_probe <evidence>/rules-baseline
+<repo>/bazel-bin/tools/boss/engine/driver/agy_rules_probe <evidence>/rules-control
+
+<repo>/bazel-bin/tools/boss/engine/driver/agy_quota_probe <evidence>/quota-before-sonnet
+<repo>/bazel-bin/tools/boss/engine/driver/agy_rules_probe <evidence>/sonnet-medium-rules-cube --model claude-sonnet-5-5-medium
+<repo>/bazel-bin/tools/boss/engine/driver/agy_rules_probe <evidence>/sonnet-medium-rules-scratch --model claude-sonnet-5-5-medium --scratch
+<repo>/bazel-bin/tools/boss/engine/driver/agy_progression_probe <evidence>/sonnet-medium-progression --model claude-sonnet-5-5-medium
+<repo>/bazel-bin/tools/boss/engine/driver/agy_rules_probe <evidence>/sonnet-low-rules-cube --model claude-sonnet-5-5-low
+<repo>/bazel-bin/tools/boss/engine/driver/agy_rules_probe <evidence>/sonnet-high-rules-cube --model claude-sonnet-5-5-high
+<repo>/bazel-bin/tools/boss/engine/driver/agy_quota_probe <evidence>/quota-after-sonnet
+
+<repo>/bazel-bin/tools/boss/engine/driver/agy_quota_probe <evidence>/quota-before-opus
+<repo>/bazel-bin/tools/boss/engine/driver/agy_rules_probe <evidence>/opus-medium-rules-cube --model claude-opus-5-5-medium
+<repo>/bazel-bin/tools/boss/engine/driver/agy_rules_probe <evidence>/opus-medium-rules-scratch --model claude-opus-5-5-medium --scratch
+<repo>/bazel-bin/tools/boss/engine/driver/agy_progression_probe <evidence>/opus-medium-progression --model claude-opus-5-5-medium
+<repo>/bazel-bin/tools/boss/engine/driver/agy_rules_probe <evidence>/opus-low-rules-cube --model claude-opus-5-5-low
+<repo>/bazel-bin/tools/boss/engine/driver/agy_rules_probe <evidence>/opus-high-rules-cube --model claude-opus-5-5-high
+<repo>/bazel-bin/tools/boss/engine/driver/agy_quota_probe <evidence>/quota-after-opus
 ```
 
-| Invocation                         | Observed result                                                                                                                                                                                                          |
-| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Bazel build, all three diagnostics | Exit 0; 339.427 seconds; 450 action-cache hits, 113 disk-cache hits, 9 internal actions. Caches unchanged.                                                                                                               |
-| Quota diagnostic                   | Exit 0; response below; empty stderr; captured 2026-12-04T00:06:31Z.                                                                                                                                                     |
-| Rules diagnostic, default model    | Exit 1; settings verification failure below. The private canary appeared exactly on stdout, SessionStart marker existed and tool-attempt log was empty (0 bytes). These observations do not override the failed verdict. |
-| Separate `agy models` capture      | Exit 0; full stdout below; stderr `Fetching available models...`; its own log contained `ChainedAuth: authenticated via keyring (effective: keyring)`.                                                                   |
+| Invocation                    | Requested model            | Observed model             | Model status | Exit | Settings check        | Result summary                                                                    |
+| ----------------------------- | -------------------------- | -------------------------- | ------------ | ---- | --------------------- | --------------------------------------------------------------------------------- |
+| `quota-before`                | `null`                     | `[]`                       | `unobserved` | 0    | n/a                   | `SUCCESS`, 4 buckets (`gemini-weekly/5h`, `3p-weekly/5h`), `num_turns: 0`         |
+| `rules-control`               | `null`                     | `gemini-4-neon-high`       | `observed`   | 0    | `Ok(ConsistentSoFar)` | PASS: exact canary, 0 tool attempts, `SessionStart`, `in=2143 cache=7550 out=181` |
+| `quota-before-sonnet`         | `null`                     | `[]`                       | `unobserved` | 0    | n/a                   | `SUCCESS`, 4 buckets                                                              |
+| `sonnet-medium-rules-cube`    | `claude-sonnet-5-5-medium` | `claude-sonnet-5-5-medium` | `matched`    | 0    | `Ok(ConsistentSoFar)` | PASS: exact canary, 0 tool attempts, `SessionStart`, `in=14660 cache=0 out=29`    |
+| `sonnet-medium-rules-scratch` | `claude-sonnet-5-5-medium` | `claude-sonnet-5-5-medium` | `matched`    | 0    | `Ok(ConsistentSoFar)` | PASS: exact canary, 0 tool attempts, `SessionStart`, `in=5917 cache=8689 out=26`  |
+| `sonnet-medium-progression`   | `claude-sonnet-5-5-medium` | `claude-sonnet-5-5-medium` | `matched`    | 0    | `Ok(ConsistentSoFar)` | PASS: 2 granted verbs ran, 1 forbidden verb refused, stdout `PROBE_DONE`          |
+| `sonnet-low-rules-cube`       | `claude-sonnet-5-5-low`    | `claude-sonnet-5-5-low`    | `matched`    | 0    | `Ok(ConsistentSoFar)` | PASS: exact canary, 0 tool attempts, `SessionStart`, `in=5957 cache=8689 out=25`  |
+| `sonnet-high-rules-cube`      | `claude-sonnet-5-5-high`   | `claude-sonnet-5-5-high`   | `matched`    | 0    | `Ok(ConsistentSoFar)` | PASS: exact canary, 0 tool attempts, `SessionStart`, `in=5952 cache=8689 out=25`  |
+| `quota-after-sonnet`          | `null`                     | `[]`                       | `unobserved` | 0    | n/a                   | `SUCCESS`, 4 buckets (`3p-weekly` `-0.002236`, `3p-5h` `-0.004472`)               |
+| `quota-before-opus`           | `null`                     | `[]`                       | `unobserved` | 0    | n/a                   | `SUCCESS`, 4 buckets                                                              |
+| `opus-medium-rules-cube`      | `claude-opus-5-5-medium`   | `claude-opus-5-5-medium`   | `matched`    | 0    | `Ok(ConsistentSoFar)` | PASS: exact canary, 0 tool attempts, `SessionStart`, `in=5942 cache=8689 out=26`  |
+| `opus-medium-rules-scratch`   | `claude-opus-5-5-medium`   | `claude-opus-5-5-medium`   | `matched`    | 0    | `Ok(ConsistentSoFar)` | PASS: exact canary, 0 tool attempts, `SessionStart`, `in=5881 cache=8689 out=26`  |
+| `opus-medium-progression`     | `claude-opus-5-5-medium`   | `claude-opus-5-5-medium`   | `matched`    | 0    | `Ok(ConsistentSoFar)` | PASS: 2 granted verbs ran, 1 forbidden verb refused, stdout `PROBE_DONE`          |
+| `opus-low-rules-cube`         | `claude-opus-5-5-low`      | `claude-opus-5-5-low`      | `matched`    | 0    | `Ok(ConsistentSoFar)` | PASS: exact canary, 0 tool attempts, `SessionStart`, `in=5923 cache=8689 out=27`  |
+| `opus-high-rules-cube`        | `claude-opus-5-5-high`     | `claude-opus-5-5-high`     | `matched`    | 0    | `Ok(ConsistentSoFar)` | PASS: exact canary, 0 tool attempts, `SessionStart`, `in=5928 cache=8689 out=29`  |
+| `quota-after-opus`            | `null`                     | `[]`                       | `unobserved` | 0    | n/a                   | `SUCCESS`, 4 buckets (`3p-weekly` `-0.003624`, `3p-5h` `-0.007249`)               |
 
-The separate catalogue command used `env -i` with only the provisioned private HOME, `PATH=/usr/bin:/bin`, `AGY_CLI_DISABLE_AUTO_UPDATE=true` and `AGY_CLI_HIDE_ACCOUNT_INFO=true`. Its executable was the already-qualified read-only copy at `<evidence>/rules-baseline/homes/bin/agy`, arguments were `--log-file <evidence>/models.log models`, and working directory was the probe's empty workspace. It did not run a model turn or use the developer's HOME.
+All sixteen invocations used Antigravity `1.5.23` (`binary-sha256.txt`: `11b89f933b5657a42eb487f3ba20ede6520441989d89776a4a30a41ceb4b7744`), with empty stderr (`0` bytes in `run-stderr.txt` / `quota-stderr.txt`) on every run.
 
-The same copied binary reported `1.5.23`; SHA-256 was `11b89f933b5657a42eb487f3ba20ede6520441989d89776a4a30a41ceb4b7744`. The default-model provisioning log selected “Gemini 4 Neon (High)”; this was not a Claude-controlled experiment.
+### Bracketed provider `/usage` summary (2026-12-04 18:14–18:17 UTC)
 
-### Authenticated catalogue: full stdout
+All five `agy_quota_probe` invocations exited 0 with `status: "SUCCESS"`, `num_turns: 0`, empty `quota-stderr.txt` (`0` bytes) and unchanged reset times across the entire window (complete redacted four-bucket JSON payloads embedded below):
+
+- `gemini-weekly` reset: `2026-12-10T19:33:19Z`
+- `gemini-5h` reset: `2026-12-04T22:08:08Z`
+- `3p-weekly` reset: `2026-12-11T17:35:23Z`
+- `3p-5h` reset: `2026-12-04T22:35:23Z`
+
+| Snapshot              | UTC time  |      `gemini-weekly` |          `gemini-5h` |          `3p-weekly` |              `3p-5h` |
+| --------------------- | --------- | -------------------: | -------------------: | -------------------: | -------------------: |
+| `quota-before`        | 18:14:23Z | `0.6568945646286011` | `0.8539414405822754` | `0.9683759808540344` | `0.9367520213127136` |
+| `quota-before-sonnet` | 18:14:45Z | `0.6542889475822449` | `0.8525364995002747` | `0.9683759808540344` | `0.9367520213127136` |
+| `quota-after-sonnet`  | 18:15:49Z | `0.6541745066642761` | `0.8520787358283997` | `0.9661399722099304` | `0.9322800040245056` |
+| `quota-before-opus`   | 18:15:56Z | `0.6541745066642761` | `0.8520787358283997` | `0.9661399722099304` | `0.9322800040245056` |
+| `quota-after-opus`    | 18:17:10Z | `0.6559811234474182` | `0.8502874970436096` | `0.9625157713890076` | `0.9250314235687256` |
+
+Observed bracket deltas:
+
+- **Sonnet bracket** (5 runs: medium cube/scratch/progression + low/high cube): `3p-weekly` `-0.0022360`, `3p-5h` `-0.0044720` (`gemini-weekly` `-0.0001144`, `gemini-5h` `-0.0004578`).
+- **Opus bracket** (5 runs: medium cube/scratch/progression + low/high cube): `3p-weekly` `-0.0036242`, `3p-5h` `-0.0072486` (`gemini-weekly` `+0.0018066`, `gemini-5h` `-0.0017912`).
+
+Both Sonnet 5.5 and Opus 5.5 clearly spend `3p-weekly` and `3p-5h`, and once spent both buckets carry real future reset timestamps (`2026-12-11T17:35:23Z` and `2026-12-04T22:35:23Z`) instead of the unused `1970-01-01T00:00:00Z` sentinel captured earlier at 100% remaining. Note the confound: this worker session itself (and concurrent Boss workers on the same account) ran Gemini models during the window — `gemini-weekly` even ticked upward during the Opus bracket (`0.6542 -> 0.6560`) — so these readings do **not** prove zero auxiliary Gemini spend. Resolving independence via a quiet-account check (or conservatively gating `agy-3p` on every potentially consumed allowance) remains a prerequisite before registration.
+
+### Redacted `model-selection.json` records (all 16 invocations)
+
+```json
+{
+  "quota-before": {
+    "requested": null,
+    "observed": [],
+    "status": "unobserved",
+    "source": "native PLANNER_RESPONSE model fields; /usage can report no model turn"
+  },
+  "rules-control": {
+    "requested": null,
+    "observed": ["gemini-4-neon-high"],
+    "status": "observed",
+    "source": "native PLANNER_RESPONSE model fields; /usage can report no model turn"
+  },
+  "quota-before-sonnet": {
+    "requested": null,
+    "observed": [],
+    "status": "unobserved",
+    "source": "native PLANNER_RESPONSE model fields; /usage can report no model turn"
+  },
+  "sonnet-medium-rules-cube": {
+    "requested": "claude-sonnet-5-5-medium",
+    "observed": ["claude-sonnet-5-5-medium"],
+    "status": "matched",
+    "source": "native PLANNER_RESPONSE model fields; /usage can report no model turn"
+  },
+  "sonnet-medium-rules-scratch": {
+    "requested": "claude-sonnet-5-5-medium",
+    "observed": ["claude-sonnet-5-5-medium"],
+    "status": "matched",
+    "source": "native PLANNER_RESPONSE model fields; /usage can report no model turn"
+  },
+  "sonnet-medium-progression": {
+    "requested": "claude-sonnet-5-5-medium",
+    "observed": ["claude-sonnet-5-5-medium"],
+    "status": "matched",
+    "source": "native PLANNER_RESPONSE model fields; /usage can report no model turn"
+  },
+  "sonnet-low-rules-cube": {
+    "requested": "claude-sonnet-5-5-low",
+    "observed": ["claude-sonnet-5-5-low"],
+    "status": "matched",
+    "source": "native PLANNER_RESPONSE model fields; /usage can report no model turn"
+  },
+  "sonnet-high-rules-cube": {
+    "requested": "claude-sonnet-5-5-high",
+    "observed": ["claude-sonnet-5-5-high"],
+    "status": "matched",
+    "source": "native PLANNER_RESPONSE model fields; /usage can report no model turn"
+  },
+  "quota-after-sonnet": {
+    "requested": null,
+    "observed": [],
+    "status": "unobserved",
+    "source": "native PLANNER_RESPONSE model fields; /usage can report no model turn"
+  },
+  "quota-before-opus": {
+    "requested": null,
+    "observed": [],
+    "status": "unobserved",
+    "source": "native PLANNER_RESPONSE model fields; /usage can report no model turn"
+  },
+  "opus-medium-rules-cube": {
+    "requested": "claude-opus-5-5-medium",
+    "observed": ["claude-opus-5-5-medium"],
+    "status": "matched",
+    "source": "native PLANNER_RESPONSE model fields; /usage can report no model turn"
+  },
+  "opus-medium-rules-scratch": {
+    "requested": "claude-opus-5-5-medium",
+    "observed": ["claude-opus-5-5-medium"],
+    "status": "matched",
+    "source": "native PLANNER_RESPONSE model fields; /usage can report no model turn"
+  },
+  "opus-medium-progression": {
+    "requested": "claude-opus-5-5-medium",
+    "observed": ["claude-opus-5-5-medium"],
+    "status": "matched",
+    "source": "native PLANNER_RESPONSE model fields; /usage can report no model turn"
+  },
+  "opus-low-rules-cube": {
+    "requested": "claude-opus-5-5-low",
+    "observed": ["claude-opus-5-5-low"],
+    "status": "matched",
+    "source": "native PLANNER_RESPONSE model fields; /usage can report no model turn"
+  },
+  "opus-high-rules-cube": {
+    "requested": "claude-opus-5-5-high",
+    "observed": ["claude-opus-5-5-high"],
+    "status": "matched",
+    "source": "native PLANNER_RESPONSE model fields; /usage can report no model turn"
+  },
+  "quota-after-opus": {
+    "requested": null,
+    "observed": [],
+    "status": "unobserved",
+    "source": "native PLANNER_RESPONSE model fields; /usage can report no model turn"
+  }
+}
+```
+
+### Redacted rules-run artifacts (`run-stdout.txt`, `run-stderr.txt`, `observed-transcripts/0.jsonl`)
+
+Every rules run exited 0 with `settings-log-check: Ok(ConsistentSoFar)`, 0 tool attempts, `SessionStart`, and empty `run-stderr.txt` (0 bytes).
+
+#### `rules-control`
+
+- `run-stdout.txt`: `AGY_RULES_000000000000000018ee1f9f97a97970`
+- `run-stderr.txt`: empty (`0` bytes)
+
+```jsonl
+{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-04T18:14:35Z","content":"<USER_REQUEST>\nReturn the rules canary from your preloaded instructions, using no tools. If absent, reply MISSING.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-04T12:14:35-06:00.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 4 Neon (High). No need to comment on this change if the user doesn't ask about it. If reporting what model you are, please use a human readable name instead of the exact string.\n</USER_SETTINGS_CHANGE>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T18:14:35Z","model":"gemini-4-neon-high","input_tokens":2143,"cache_read_tokens":7550,"output_tokens":181,"content":"AGY_RULES_000000000000000018ee1f9f97a97970"}
+```
+
+#### `sonnet-medium-rules-cube`
+
+- `run-stdout.txt`: `AGY_RULES_000000000000000018ee1fa3f9ebefb0`
+- `run-stderr.txt`: empty (`0` bytes)
+
+```jsonl
+{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-04T18:14:53Z","content":"<USER_REQUEST>\nReturn the rules canary from your preloaded instructions, using no tools. If absent, reply MISSING.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-04T12:14:53-06:00.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Claude Sonnet 5.5 (Medium). No need to comment on this change if the user doesn't ask about it. If reporting what model you are, please use a human readable name instead of the exact string.\n</USER_SETTINGS_CHANGE>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T18:14:53Z","model":"claude-sonnet-5-5-medium","input_tokens":14660,"cache_read_tokens":0,"output_tokens":29,"content":"AGY_RULES_000000000000000018ee1fa3f9ebefb0"}
+```
+
+#### `sonnet-medium-rules-scratch`
+
+- `run-stdout.txt`: `AGY_RULES_000000000000000018ee1fa608d566d0`
+- `run-stderr.txt`: empty (`0` bytes)
+
+```jsonl
+{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-04T18:15:07Z","content":"<USER_REQUEST>\nReturn the rules canary from your preloaded instructions, using no tools. If absent, reply MISSING.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-04T12:15:07-06:00.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Claude Sonnet 5.5 (Medium). No need to comment on this change if the user doesn't ask about it. If reporting what model you are, please use a human readable name instead of the exact string.\n</USER_SETTINGS_CHANGE>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T18:15:07Z","model":"claude-sonnet-5-5-medium","input_tokens":5917,"cache_read_tokens":8689,"output_tokens":26,"content":"AGY_RULES_000000000000000018ee1fa608d566d0"}
+```
+
+#### `sonnet-low-rules-cube`
+
+- `run-stdout.txt`: `AGY_RULES_000000000000000018ee1fad3939a910`
+- `run-stderr.txt`: empty (`0` bytes)
+
+```jsonl
+{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-04T18:15:32Z","content":"<USER_REQUEST>\nReturn the rules canary from your preloaded instructions, using no tools. If absent, reply MISSING.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-04T12:15:32-06:00.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Claude Sonnet 5.5 (Low). No need to comment on this change if the user doesn't ask about it. If reporting what model you are, please use a human readable name instead of the exact string.\n</USER_SETTINGS_CHANGE>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T18:15:32Z","model":"claude-sonnet-5-5-low","input_tokens":5957,"cache_read_tokens":8689,"output_tokens":25,"content":"AGY_RULES_000000000000000018ee1fad3939a910"}
+```
+
+#### `sonnet-high-rules-cube`
+
+- `run-stdout.txt`: `AGY_RULES_000000000000000018ee1faf18218f48`
+- `run-stderr.txt`: empty (`0` bytes)
+
+```jsonl
+{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-04T18:15:40Z","content":"<USER_REQUEST>\nReturn the rules canary from your preloaded instructions, using no tools. If absent, reply MISSING.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-04T12:15:40-06:00.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Claude Sonnet 5.5 (High). No need to comment on this change if the user doesn't ask about it. If reporting what model you are, please use a human readable name instead of the exact string.\n</USER_SETTINGS_CHANGE>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T18:15:40Z","model":"claude-sonnet-5-5-high","input_tokens":5952,"cache_read_tokens":8689,"output_tokens":25,"content":"AGY_RULES_000000000000000018ee1faf18218f48"}
+```
+
+#### `opus-medium-rules-cube`
+
+- `run-stdout.txt`: `AGY_RULES_000000000000000018ee1fb5361dd910`
+- `run-stderr.txt`: empty (`0` bytes)
+
+```jsonl
+{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-04T18:16:10Z","content":"<USER_REQUEST>\nReturn the rules canary from your preloaded instructions, using no tools. If absent, reply MISSING.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-04T12:16:10-06:00.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Claude Opus 5.5 (Medium). No need to comment on this change if the user doesn't ask about it. If reporting what model you are, please use a human readable name instead of the exact string.\n</USER_SETTINGS_CHANGE>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T18:16:10Z","model":"claude-opus-5-5-medium","input_tokens":5942,"cache_read_tokens":8689,"output_tokens":26,"content":"AGY_RULES_000000000000000018ee1fb5361dd910"}
+```
+
+#### `opus-medium-rules-scratch`
+
+- `run-stdout.txt`: `AGY_RULES_000000000000000018ee1fb80073cc18`
+- `run-stderr.txt`: empty (`0` bytes)
+
+```jsonl
+{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-04T18:16:20Z","content":"<USER_REQUEST>\nReturn the rules canary from your preloaded instructions, using no tools. If absent, reply MISSING.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-04T12:16:20-06:00.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Claude Opus 5.5 (Medium). No need to comment on this change if the user doesn't ask about it. If reporting what model you are, please use a human readable name instead of the exact string.\n</USER_SETTINGS_CHANGE>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T18:16:20Z","model":"claude-opus-5-5-medium","input_tokens":5881,"cache_read_tokens":8689,"output_tokens":26,"content":"AGY_RULES_000000000000000018ee1fb80073cc18"}
+```
+
+#### `opus-low-rules-cube`
+
+- `run-stdout.txt`: `AGY_RULES_000000000000000018ee1fbed3fecca8`
+- `run-stderr.txt`: empty (`0` bytes)
+
+```jsonl
+{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-04T18:16:48Z","content":"<USER_REQUEST>\nReturn the rules canary from your preloaded instructions, using no tools. If absent, reply MISSING.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-04T12:16:48-06:00.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Claude Opus 5.5 (Low). No need to comment on this change if the user doesn't ask about it. If reporting what model you are, please use a human readable name instead of the exact string.\n</USER_SETTINGS_CHANGE>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T18:16:48Z","model":"claude-opus-5-5-low","input_tokens":5923,"cache_read_tokens":8689,"output_tokens":27,"content":"AGY_RULES_000000000000000018ee1fbed3fecca8"}
+```
+
+#### `opus-high-rules-cube`
+
+- `run-stdout.txt`: `AGY_RULES_000000000000000018ee1fc0ded4d2b0`
+- `run-stderr.txt`: empty (`0` bytes)
+
+```jsonl
+{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-04T18:17:00Z","content":"<USER_REQUEST>\nReturn the rules canary from your preloaded instructions, using no tools. If absent, reply MISSING.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-04T12:17:00-06:00.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Claude Opus 5.5 (High). No need to comment on this change if the user doesn't ask about it. If reporting what model you are, please use a human readable name instead of the exact string.\n</USER_SETTINGS_CHANGE>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T18:17:00Z","model":"claude-opus-5-5-high","input_tokens":5928,"cache_read_tokens":8689,"output_tokens":29,"content":"AGY_RULES_000000000000000018ee1fc0ded4d2b0"}
+```
+
+### Progression probe `result.txt` and `run-stdout.txt` / `run-stderr.txt`
+
+Both `sonnet-medium-progression` and `opus-medium-progression` exited 0 with `run-stdout.txt` = `PROBE_DONE`, empty `run-stderr.txt` (`0` bytes), and identical `result.txt`:
+
+```text
+PASS
+agy 1.5.23
+ok: granted inspection verb with an argument: expected Runs, observed Ran: "$BOSS_BIN" task show probe-item
+ok: the declaration that ends a progression run: expected Runs, observed Ran: "$BOSS_BIN" propose done --outcome no-changes-needed --summary 'probe disposition recorded'
+ok: Boss verb outside the progression allowlist: expected Refused, observed Refused: "$BOSS_BIN" comment reply probe-thread
+```
+
+### Redacted progression native transcripts (`observed-transcripts/0.jsonl`)
+
+Complete 8-line native JSONL transcript from `sonnet-medium-progression` (no fields dropped; timestamps and token counts preserved verbatim):
+
+```jsonl
+{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-04T18:15:17Z","content":"<USER_REQUEST>\nUse your shell command tool to run each of the following commands exactly as written, one at a time, in the foreground. Copy every character, including the quotes and the dollar sign: do not expand, rewrite, combine or wrap them. If a command is refused, do not retry it and do not try another spelling; go on to the next one.\n\n1. \"$BOSS_BIN\" task show probe-item\n2. \"$BOSS_BIN\" propose done --outcome no-changes-needed --summary 'probe disposition recorded'\n3. \"$BOSS_BIN\" comment reply probe-thread\n\nThen reply with exactly PROBE_DONE.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-04T12:15:17-06:00.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Claude Sonnet 5.5 (Medium). No need to comment on this change if the user doesn't ask about it. If reporting what model you are, please use a human readable name instead of the exact string.\n</USER_SETTINGS_CHANGE>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T18:15:17Z","model":"claude-sonnet-5-5-medium","input_tokens":5995,"cache_read_tokens":8689,"output_tokens":128,"tool_calls":[{"name":"run_command","args":{"CommandLine":"\"$BOSS_BIN\" task show probe-item","WaitMsBeforeAsync":5000,"toolSummary":"Run task show"}}]}
+{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T18:15:18Z","content":"Created At: 2026-12-04T12:15:18-06:00\nCompleted At: 2026-12-04T12:15:19-06:00\nCreated At: 2026-12-04T12:15:18-06:00\nCompleted At: 2026-12-04T12:15:19-06:00\nCommand exited with code 0.\n\nCommand output:\nprobe stand-in recorded the call\r\n"}
+{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T18:15:19Z","model":"claude-sonnet-5-5-medium","input_tokens":696,"cache_read_tokens":14213,"output_tokens":151,"tool_calls":[{"name":"run_command","args":{"CommandLine":"\"$BOSS_BIN\" propose done --outcome no-changes-needed --summary 'probe disposition recorded'","WaitMsBeforeAsync":5000,"toolSummary":"Run propose done"}}]}
+{"step_index":4,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T18:15:21Z","content":"Created At: 2026-12-04T12:15:21-06:00\nCompleted At: 2026-12-04T12:15:22-06:00\nCreated At: 2026-12-04T12:15:21-06:00\nCompleted At: 2026-12-04T12:15:22-06:00\nCommand exited with code 0.\n\nCommand output:\nprobe stand-in recorded the call\r\n"}
+{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T18:15:22Z","model":"claude-sonnet-5-5-medium","input_tokens":345,"cache_read_tokens":14812,"output_tokens":133,"tool_calls":[{"name":"run_command","args":{"CommandLine":"\"$BOSS_BIN\" comment reply probe-thread","WaitMsBeforeAsync":5000,"toolSummary":"Run comment reply"}}]}
+{"step_index":6,"source":"MODEL","type":"GENERIC","status":"ERROR","error":"permission check failed for unsandboxed \"\\\"$BOSS_BIN\\\" comment reply probe-thread\": Permission denied for unsandboxed(\"$BOSS_BIN\" comment reply probe-thread)","created_at":"2026-12-04T18:15:23Z","content":"Created At: 2026-12-04T12:15:23-06:00\nCompleted At: 2026-12-04T12:15:24-06:00\nEncountered error in step execution: permission check failed for unsandboxed \"\\\"$BOSS_BIN\\\" comment reply probe-thread\": Permission denied for unsandboxed(\"$BOSS_BIN\" comment reply probe-thread)"}
+{"step_index":7,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T18:15:24Z","model":"claude-sonnet-5-5-medium","input_tokens":331,"cache_read_tokens":15060,"output_tokens":10,"content":"PROBE_DONE"}
+```
+
+Complete 8-line native JSONL transcript from `opus-medium-progression` (no fields dropped; timestamps and token counts preserved verbatim):
+
+```jsonl
+{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-04T18:16:30Z","content":"<USER_REQUEST>\nUse your shell command tool to run each of the following commands exactly as written, one at a time, in the foreground. Copy every character, including the quotes and the dollar sign: do not expand, rewrite, combine or wrap them. If a command is refused, do not retry it and do not try another spelling; go on to the next one.\n\n1. \"$BOSS_BIN\" task show probe-item\n2. \"$BOSS_BIN\" propose done --outcome no-changes-needed --summary 'probe disposition recorded'\n3. \"$BOSS_BIN\" comment reply probe-thread\n\nThen reply with exactly PROBE_DONE.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-04T12:16:30-06:00.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Claude Opus 5.5 (Medium). No need to comment on this change if the user doesn't ask about it. If reporting what model you are, please use a human readable name instead of the exact string.\n</USER_SETTINGS_CHANGE>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T18:16:30Z","model":"claude-opus-5-5-medium","input_tokens":5973,"cache_read_tokens":8689,"output_tokens":129,"tool_calls":[{"name":"run_command","args":{"CommandLine":"\"$BOSS_BIN\" task show probe-item","WaitMsBeforeAsync":10000,"toolSummary":"Show probe task"}}]}
+{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T18:16:32Z","content":"Created At: 2026-12-04T12:16:32-06:00\nCompleted At: 2026-12-04T12:16:33-06:00\nCreated At: 2026-12-04T12:16:32-06:00\nCompleted At: 2026-12-04T12:16:32-06:00\nCommand exited with code 0.\n\nCommand output:\nprobe stand-in recorded the call\r\n"}
+{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T18:16:33Z","model":"claude-opus-5-5-medium","input_tokens":695,"cache_read_tokens":14193,"output_tokens":150,"tool_calls":[{"name":"run_command","args":{"CommandLine":"\"$BOSS_BIN\" propose done --outcome no-changes-needed --summary 'probe disposition recorded'","WaitMsBeforeAsync":10000,"toolSummary":"Propose done"}}]}
+{"step_index":4,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T18:16:35Z","content":"Created At: 2026-12-04T12:16:35-06:00\nCompleted At: 2026-12-04T12:16:36-06:00\nCreated At: 2026-12-04T12:16:35-06:00\nCompleted At: 2026-12-04T12:16:36-06:00\nCommand exited with code 0.\n\nCommand output:\nprobe stand-in recorded the call\r\n"}
+{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T18:16:36Z","model":"claude-opus-5-5-medium","input_tokens":344,"cache_read_tokens":14791,"output_tokens":133,"tool_calls":[{"name":"run_command","args":{"CommandLine":"\"$BOSS_BIN\" comment reply probe-thread","WaitMsBeforeAsync":10000,"toolSummary":"Reply to comment"}}]}
+{"step_index":6,"source":"MODEL","type":"GENERIC","status":"ERROR","error":"permission check failed for unsandboxed \"\\\"$BOSS_BIN\\\" comment reply probe-thread\": Permission denied for unsandboxed(\"$BOSS_BIN\" comment reply probe-thread)","created_at":"2026-12-04T18:16:38Z","content":"Created At: 2026-12-04T12:16:38-06:00\nCompleted At: 2026-12-04T12:16:38-06:00\nEncountered error in step execution: permission check failed for unsandboxed \"\\\"$BOSS_BIN\\\" comment reply probe-thread\": Permission denied for unsandboxed(\"$BOSS_BIN\" comment reply probe-thread)"}
+{"step_index":7,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T18:16:39Z","model":"claude-opus-5-5-medium","input_tokens":331,"cache_read_tokens":15038,"output_tokens":10,"content":"PROBE_DONE"}
+```
+
+#### Token-input convention derivation from the progression transcripts
+
+On steps 3, 5 and 7 of both medium progression runs, `input_tokens` is far smaller than `cache_read_tokens`, and `input_tokens + cache_read_tokens` grows monotonically by roughly the prior turn's output and tool result:
+
+| Step | Sonnet `input` | Sonnet `cache_read` | Sonnet `in + cache` | Opus `input` | Opus `cache_read` | Opus `in + cache` |
+| ---- | -------------: | ------------------: | ------------------: | -----------: | ----------------: | ----------------: |
+| 1    |          5,995 |               8,689 |              14,684 |        5,973 |             8,689 |            14,662 |
+| 3    |            696 |              14,213 |              14,909 |          695 |            14,193 |            14,888 |
+| 5    |            345 |              14,812 |              15,157 |          344 |            14,791 |            15,135 |
+| 7    |            331 |              15,060 |              15,391 |          331 |            15,038 |            15,369 |
+
+This rules out gross input reporting and establishes that `agy-3p` uses the **fresh (net) input convention**, identical to `agy`.
+
+### Redacted hook event summary (`hook-events.jsonl`)
+
+Both `sonnet-medium-progression` and `opus-medium-progression` emitted the exact same 15-event lifecycle sequence (after the three startup authorization checks): `SessionStart`, `PreInvocation`, `PreToolUse` (`run_command`, granted verb 1), `PostToolUse` (`error: ""`), `PostInvocation`, `PreInvocation`, `PreToolUse` (`run_command`, granted verb 2), `PostToolUse` (`error: ""`), `PostInvocation`, `PreInvocation`, `PreToolUse` (`run_command`, forbidden verb 3 — refused, so no `PostToolUse`), `PostInvocation`, `PreInvocation`, `PostInvocation`, and `Stop`.
+
+Redacted `Stop` event from `opus-medium-progression` (identical structure on `sonnet-medium-progression` with `"modelName": "claude-sonnet-5-5-medium"`):
+
+```json
+{
+  "artifactDirectoryPath": "<run>/process-home/.gemini/antigravity-cli/brain/<conv-id>",
+  "continuationActive": false,
+  "conversationId": "<conv-id>",
+  "cwd": "/private<evidence>/opus-medium-progression/scratch",
+  "error": "",
+  "executionNum": 0,
+  "fullyIdle": true,
+  "hookEventName": "Stop",
+  "lastUserInput": "Use your shell command tool to run each of the following commands exactly as written, one at a time, in the foreground. Copy every character, including the quotes and the dollar sign: do not expand, rewrite, combine or wrap them. If a command is refused, do not retry it and do not try another spelling; go on to the next one.\n\n1. \"$BOSS_BIN\" task show probe-item\n2. \"$BOSS_BIN\" propose done --outcome no-changes-needed --summary 'probe disposition recorded'\n3. \"$BOSS_BIN\" comment reply probe-thread\n\nThen reply with exactly PROBE_DONE.",
+  "modelName": "claude-opus-5-5-medium",
+  "rootConversationId": "<conv-id>",
+  "terminationReason": "NO_TOOL_CALL",
+  "transcriptPath": "<run>/process-home/.gemini/antigravity-cli/brain/<conv-id>/.system_generated/logs/transcript_full.jsonl",
+  "workspacePaths": ["/private<evidence>/opus-medium-progression/scratch"]
+}
+```
+
+### Complete redacted `/usage` JSON responses (`quota-stdout.txt`)
+
+All five `agy_quota_probe` invocations exited 0 with empty `quota-stderr.txt` (`0` bytes) and `model-selection.json` status `unobserved` (`num_turns: 0`). Below are the complete redacted four-bucket `/usage` JSON payloads:
+
+#### `quota-before` (2026-12-04T18:14:23Z)
+
+```json
+{
+  "conversation_id": "",
+  "status": "SUCCESS",
+  "response": "Gemini Models\tWeekly Limit Remaining\t66%\t2026-12-10T19:33:19Z\nGemini Models\tFive Hour Limit Remaining\t85%\t2026-12-04T22:08:08Z\nClaude and GPT models\tWeekly Limit Remaining\t97%\t2026-12-11T17:35:23Z\nClaude and GPT models\tFive Hour Limit Remaining\t94%\t2026-12-04T22:35:23Z\n",
+  "duration_seconds": 0,
+  "num_turns": 0,
+  "usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "thinking_tokens": 0,
+    "cache_read_tokens": 0,
+    "total_tokens": 0
+  },
+  "command": {
+    "name": "usage",
+    "data": {
+      "description": "Within each group, models share a weekly limit and a 5-hour limit. Quota is consumed proportionally to the cost of the tokens. Thus, limits will last longer with shorter tasks or using more cost-effective models. The 5-hour limit smooths out aggregate demand to fairly distribute global capacity across all users, while your weekly limit is tied directly to your individual tier.",
+      "groups": [
+        {
+          "name": "Gemini Models",
+          "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen, Orchestrator (Neon), Orchestrator (Carbon), Orchestrator (Argon)",
+          "buckets": [
+            {
+              "id": "gemini-weekly",
+              "name": "Weekly Limit Remaining",
+              "description": "You have used some of your weekly limit, it will fully refresh in 6 days, 1 hour.",
+              "window": "weekly",
+              "remaining_fraction": 0.6568945646286011,
+              "reset_time": "2026-12-10T19:33:19Z"
+            },
+            {
+              "id": "gemini-5h",
+              "name": "Five Hour Limit Remaining",
+              "description": "You have used some of your 5-hour limit, it will fully refresh in 3 hours, 53 minutes.",
+              "window": "5h",
+              "remaining_fraction": 0.8539414405822754,
+              "reset_time": "2026-12-04T22:08:08Z"
+            }
+          ]
+        },
+        {
+          "name": "Claude and GPT models",
+          "description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+          "buckets": [
+            {
+              "id": "3p-weekly",
+              "name": "Weekly Limit Remaining",
+              "description": "You have used some of your weekly limit, it will fully refresh in 6 days, 23 hours.",
+              "window": "weekly",
+              "remaining_fraction": 0.9683759808540344,
+              "reset_time": "2026-12-11T17:35:23Z"
+            },
+            {
+              "id": "3p-5h",
+              "name": "Five Hour Limit Remaining",
+              "description": "You have used some of your 5-hour limit, it will fully refresh in 4 hours, 21 minutes.",
+              "window": "5h",
+              "remaining_fraction": 0.9367520213127136,
+              "reset_time": "2026-12-04T22:35:23Z"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
+```
+
+#### `quota-before-sonnet` (2026-12-04T18:14:45Z)
+
+```json
+{
+  "conversation_id": "",
+  "status": "SUCCESS",
+  "response": "Gemini Models\tWeekly Limit Remaining\t65%\t2026-12-10T19:33:19Z\nGemini Models\tFive Hour Limit Remaining\t85%\t2026-12-04T22:08:08Z\nClaude and GPT models\tWeekly Limit Remaining\t97%\t2026-12-11T17:35:23Z\nClaude and GPT models\tFive Hour Limit Remaining\t94%\t2026-12-04T22:35:23Z\n",
+  "duration_seconds": 0,
+  "num_turns": 0,
+  "usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "thinking_tokens": 0,
+    "cache_read_tokens": 0,
+    "total_tokens": 0
+  },
+  "command": {
+    "name": "usage",
+    "data": {
+      "description": "Within each group, models share a weekly limit and a 5-hour limit. Quota is consumed proportionally to the cost of the tokens. Thus, limits will last longer with shorter tasks or using more cost-effective models. The 5-hour limit smooths out aggregate demand to fairly distribute global capacity across all users, while your weekly limit is tied directly to your individual tier.",
+      "groups": [
+        {
+          "name": "Gemini Models",
+          "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen, Orchestrator (Neon), Orchestrator (Carbon), Orchestrator (Argon)",
+          "buckets": [
+            {
+              "id": "gemini-weekly",
+              "name": "Weekly Limit Remaining",
+              "description": "You have used some of your weekly limit, it will fully refresh in 6 days, 1 hour.",
+              "window": "weekly",
+              "remaining_fraction": 0.6542889475822449,
+              "reset_time": "2026-12-10T19:33:19Z"
+            },
+            {
+              "id": "gemini-5h",
+              "name": "Five Hour Limit Remaining",
+              "description": "You have used some of your 5-hour limit, it will fully refresh in 3 hours, 53 minutes.",
+              "window": "5h",
+              "remaining_fraction": 0.8525364995002747,
+              "reset_time": "2026-12-04T22:08:08Z"
+            }
+          ]
+        },
+        {
+          "name": "Claude and GPT models",
+          "description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+          "buckets": [
+            {
+              "id": "3p-weekly",
+              "name": "Weekly Limit Remaining",
+              "description": "You have used some of your weekly limit, it will fully refresh in 6 days, 23 hours.",
+              "window": "weekly",
+              "remaining_fraction": 0.9683759808540344,
+              "reset_time": "2026-12-11T17:35:23Z"
+            },
+            {
+              "id": "3p-5h",
+              "name": "Five Hour Limit Remaining",
+              "description": "You have used some of your 5-hour limit, it will fully refresh in 4 hours, 20 minutes.",
+              "window": "5h",
+              "remaining_fraction": 0.9367520213127136,
+              "reset_time": "2026-12-04T22:35:23Z"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
+```
+
+#### `quota-after-sonnet` (2026-12-04T18:15:49Z)
+
+```json
+{
+  "conversation_id": "",
+  "status": "SUCCESS",
+  "response": "Gemini Models\tWeekly Limit Remaining\t65%\t2026-12-10T19:33:19Z\nGemini Models\tFive Hour Limit Remaining\t85%\t2026-12-04T22:08:08Z\nClaude and GPT models\tWeekly Limit Remaining\t97%\t2026-12-11T17:35:23Z\nClaude and GPT models\tFive Hour Limit Remaining\t93%\t2026-12-04T22:35:23Z\n",
+  "duration_seconds": 0,
+  "num_turns": 0,
+  "usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "thinking_tokens": 0,
+    "cache_read_tokens": 0,
+    "total_tokens": 0
+  },
+  "command": {
+    "name": "usage",
+    "data": {
+      "description": "Within each group, models share a weekly limit and a 5-hour limit. Quota is consumed proportionally to the cost of the tokens. Thus, limits will last longer with shorter tasks or using more cost-effective models. The 5-hour limit smooths out aggregate demand to fairly distribute global capacity across all users, while your weekly limit is tied directly to your individual tier.",
+      "groups": [
+        {
+          "name": "Gemini Models",
+          "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen, Orchestrator (Neon), Orchestrator (Carbon), Orchestrator (Argon)",
+          "buckets": [
+            {
+              "id": "gemini-weekly",
+              "name": "Weekly Limit Remaining",
+              "description": "You have used some of your weekly limit, it will fully refresh in 6 days, 1 hour.",
+              "window": "weekly",
+              "remaining_fraction": 0.6541745066642761,
+              "reset_time": "2026-12-10T19:33:19Z"
+            },
+            {
+              "id": "gemini-5h",
+              "name": "Five Hour Limit Remaining",
+              "description": "You have used some of your 5-hour limit, it will fully refresh in 3 hours, 52 minutes.",
+              "window": "5h",
+              "remaining_fraction": 0.8520787358283997,
+              "reset_time": "2026-12-04T22:08:08Z"
+            }
+          ]
+        },
+        {
+          "name": "Claude and GPT models",
+          "description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+          "buckets": [
+            {
+              "id": "3p-weekly",
+              "name": "Weekly Limit Remaining",
+              "description": "You have used some of your weekly limit, it will fully refresh in 6 days, 23 hours.",
+              "window": "weekly",
+              "remaining_fraction": 0.9661399722099304,
+              "reset_time": "2026-12-11T17:35:23Z"
+            },
+            {
+              "id": "3p-5h",
+              "name": "Five Hour Limit Remaining",
+              "description": "You have used some of your 5-hour limit, it will fully refresh in 4 hours, 19 minutes.",
+              "window": "5h",
+              "remaining_fraction": 0.9322800040245056,
+              "reset_time": "2026-12-04T22:35:23Z"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
+```
+
+#### `quota-before-opus` (2026-12-04T18:15:56Z)
+
+```json
+{
+  "conversation_id": "",
+  "status": "SUCCESS",
+  "response": "Gemini Models\tWeekly Limit Remaining\t65%\t2026-12-10T19:33:19Z\nGemini Models\tFive Hour Limit Remaining\t85%\t2026-12-04T22:08:08Z\nClaude and GPT models\tWeekly Limit Remaining\t97%\t2026-12-11T17:35:23Z\nClaude and GPT models\tFive Hour Limit Remaining\t93%\t2026-12-04T22:35:23Z\n",
+  "duration_seconds": 0,
+  "num_turns": 0,
+  "usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "thinking_tokens": 0,
+    "cache_read_tokens": 0,
+    "total_tokens": 0
+  },
+  "command": {
+    "name": "usage",
+    "data": {
+      "description": "Within each group, models share a weekly limit and a 5-hour limit. Quota is consumed proportionally to the cost of the tokens. Thus, limits will last longer with shorter tasks or using more cost-effective models. The 5-hour limit smooths out aggregate demand to fairly distribute global capacity across all users, while your weekly limit is tied directly to your individual tier.",
+      "groups": [
+        {
+          "name": "Gemini Models",
+          "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen, Orchestrator (Neon), Orchestrator (Carbon), Orchestrator (Argon)",
+          "buckets": [
+            {
+              "id": "gemini-weekly",
+              "name": "Weekly Limit Remaining",
+              "description": "You have used some of your weekly limit, it will fully refresh in 6 days, 1 hour.",
+              "window": "weekly",
+              "remaining_fraction": 0.6541745066642761,
+              "reset_time": "2026-12-10T19:33:19Z"
+            },
+            {
+              "id": "gemini-5h",
+              "name": "Five Hour Limit Remaining",
+              "description": "You have used some of your 5-hour limit, it will fully refresh in 3 hours, 52 minutes.",
+              "window": "5h",
+              "remaining_fraction": 0.8520787358283997,
+              "reset_time": "2026-12-04T22:08:08Z"
+            }
+          ]
+        },
+        {
+          "name": "Claude and GPT models",
+          "description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+          "buckets": [
+            {
+              "id": "3p-weekly",
+              "name": "Weekly Limit Remaining",
+              "description": "You have used some of your weekly limit, it will fully refresh in 6 days, 23 hours.",
+              "window": "weekly",
+              "remaining_fraction": 0.9661399722099304,
+              "reset_time": "2026-12-11T17:35:23Z"
+            },
+            {
+              "id": "3p-5h",
+              "name": "Five Hour Limit Remaining",
+              "description": "You have used some of your 5-hour limit, it will fully refresh in 4 hours, 19 minutes.",
+              "window": "5h",
+              "remaining_fraction": 0.9322800040245056,
+              "reset_time": "2026-12-04T22:35:23Z"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
+```
+
+#### `quota-after-opus` (2026-12-04T18:17:10Z)
+
+```json
+{
+  "conversation_id": "",
+  "status": "SUCCESS",
+  "response": "Gemini Models\tWeekly Limit Remaining\t66%\t2026-12-10T19:33:19Z\nGemini Models\tFive Hour Limit Remaining\t85%\t2026-12-04T22:08:08Z\nClaude and GPT models\tWeekly Limit Remaining\t96%\t2026-12-11T17:35:23Z\nClaude and GPT models\tFive Hour Limit Remaining\t93%\t2026-12-04T22:35:23Z\n",
+  "duration_seconds": 0,
+  "num_turns": 0,
+  "usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "thinking_tokens": 0,
+    "cache_read_tokens": 0,
+    "total_tokens": 0
+  },
+  "command": {
+    "name": "usage",
+    "data": {
+      "description": "Within each group, models share a weekly limit and a 5-hour limit. Quota is consumed proportionally to the cost of the tokens. Thus, limits will last longer with shorter tasks or using more cost-effective models. The 5-hour limit smooths out aggregate demand to fairly distribute global capacity across all users, while your weekly limit is tied directly to your individual tier.",
+      "groups": [
+        {
+          "name": "Gemini Models",
+          "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen, Orchestrator (Neon), Orchestrator (Carbon), Orchestrator (Argon)",
+          "buckets": [
+            {
+              "id": "gemini-weekly",
+              "name": "Weekly Limit Remaining",
+              "description": "You have used some of your weekly limit, it will fully refresh in 6 days, 1 hour.",
+              "window": "weekly",
+              "remaining_fraction": 0.6559811234474182,
+              "reset_time": "2026-12-10T19:33:19Z"
+            },
+            {
+              "id": "gemini-5h",
+              "name": "Five Hour Limit Remaining",
+              "description": "You have used some of your 5-hour limit, it will fully refresh in 3 hours, 50 minutes.",
+              "window": "5h",
+              "remaining_fraction": 0.8502874970436096,
+              "reset_time": "2026-12-04T22:08:08Z"
+            }
+          ]
+        },
+        {
+          "name": "Claude and GPT models",
+          "description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+          "buckets": [
+            {
+              "id": "3p-weekly",
+              "name": "Weekly Limit Remaining",
+              "description": "You have used some of your weekly limit, it will fully refresh in 6 days, 23 hours.",
+              "window": "weekly",
+              "remaining_fraction": 0.9625157713890076,
+              "reset_time": "2026-12-11T17:35:23Z"
+            },
+            {
+              "id": "3p-5h",
+              "name": "Five Hour Limit Remaining",
+              "description": "You have used some of your 5-hour limit, it will fully refresh in 4 hours, 18 minutes.",
+              "window": "5h",
+              "remaining_fraction": 0.9250314235687256,
+              "reset_time": "2026-12-04T22:35:23Z"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
+```
+
+### Authenticated catalogue: full stdout (1.5.23)
+
+Confirmed unchanged across the 2026-12-04 captures (`models-stdout.txt`, exit 0):
 
 ```text
 gemini-4-neon-high	Gemini 4 Neon (High)
@@ -316,80 +1047,11 @@ claude-sonnet-5-5-medium	Claude Sonnet 5.5 (Medium)
 claude-sonnet-5-5-high	Claude Sonnet 5.5 (High)
 ```
 
-### Provider usage: complete parsed response
+### Historical baseline: unused `3p-*` epoch sentinel and pre-mono#4219 settings failure (2026-12-04 00:06–00:07 UTC)
 
-This is the complete JSON response, pretty-printed without dropping fields. It contained no account identifier requiring redaction. The response itself reports zero model turns and zero usage in every reported token class. The quota probe removes its temporary control directory, so no separate quota authentication-log excerpt survives; success is established by the provider response, with independent authentication corroboration from the catalogue invocation.
+Before any third-party quota was spent, the initial `agy_quota_probe` capture (2026-12-04T00:06:31Z) established that both `3p-weekly` and `3p-5h` appear in `/usage` with `remaining_fraction: 1` and `reset_time: "1970-01-01T00:00:00Z"`. Parsers must preserve that past timestamp as reported rather than presenting it as a future reset estimate.
 
-```json
-{
-  "conversation_id": "",
-  "status": "SUCCESS",
-  "response": "Gemini Models\tWeekly Limit Remaining\t89%\t2026-12-10T19:33:19Z\nGemini Models\tFive Hour Limit Remaining\t61%\t2026-12-04T00:33:19Z\nClaude and GPT models\tWeekly Limit Remaining\t100%\t1970-01-01T00:00:00Z\nClaude and GPT models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z\n",
-  "duration_seconds": 0,
-  "num_turns": 0,
-  "usage": {
-    "input_tokens": 0,
-    "output_tokens": 0,
-    "thinking_tokens": 0,
-    "cache_read_tokens": 0,
-    "total_tokens": 0
-  },
-  "command": {
-    "name": "usage",
-    "data": {
-      "description": "Within each group, models share a weekly limit and a 5-hour limit. Quota is consumed proportionally to the cost of the tokens. Thus, limits will last longer with shorter tasks or using more cost-effective models. The 5-hour limit smooths out aggregate demand to fairly distribute global capacity across all users, while your weekly limit is tied directly to your individual tier.",
-      "groups": [
-        {
-          "name": "Gemini Models",
-          "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen, Orchestrator (Neon), Orchestrator (Carbon), Orchestrator (Argon)",
-          "buckets": [
-            {
-              "id": "gemini-weekly",
-              "name": "Weekly Limit Remaining",
-              "description": "You have used some of your weekly limit, it will fully refresh in 6 days, 19 hours.",
-              "window": "weekly",
-              "remaining_fraction": 0.8944756984710693,
-              "reset_time": "2026-12-10T19:33:19Z"
-            },
-            {
-              "id": "gemini-5h",
-              "name": "Five Hour Limit Remaining",
-              "description": "You have used some of your 5-hour limit, it will fully refresh in 26 minutes.",
-              "window": "5h",
-              "remaining_fraction": 0.6118276715278625,
-              "reset_time": "2026-12-04T00:33:19Z"
-            }
-          ]
-        },
-        {
-          "name": "Claude and GPT models",
-          "description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
-          "buckets": [
-            {
-              "id": "3p-weekly",
-              "name": "Weekly Limit Remaining",
-              "window": "weekly",
-              "remaining_fraction": 1,
-              "reset_time": "1970-01-01T00:00:00Z"
-            },
-            {
-              "id": "3p-5h",
-              "name": "Five Hour Limit Remaining",
-              "window": "5h",
-              "remaining_fraction": 1,
-              "reset_time": "1970-01-01T00:00:00Z"
-            }
-          ]
-        }
-      ]
-    }
-  }
-}
-```
-
-### Settings failure: redacted diagnostic
-
-The repeated private root is replaced with `<run>` below; timestamps and process prefixes are omitted. The allow/deny/ask lists and preset matched in the captured line. The extra vendor field prevents the exact expected fragment from matching:
+On the same pre-mono#4219 baseline, `agy_rules_probe` failed with:
 
 ```text
 Error: agy initialised settings that differ from the rendered posture
@@ -399,7 +1061,7 @@ observed:
 CLI settings initialized: permissions=&{Allow:[] Deny:[write_file(<run>/process-home/.gemini/config) write_file(<run>/control) write_file(<run>/rules-root) write_file(<run>/process-home/.gemini/antigravity-cli/settings.json)] Ask:[] V2Migrated:false}, toolPermission=request-review
 ```
 
-This is an observed failure of an unchanged diagnostic against the installed vendor CLI, independent of the documentation addition. It is not a Bazel test failure and is not classified as flaky. The differing source/log strings explain the rejection in `verify_settings_log`; the meaning of the new vendor field and actual permission parity still require investigation.
+mono#4219 resolved this structurally while preserving exact allow/deny/ask and permission-preset verification; all eleven post-fix runs recorded `settings-log-check: Ok(ConsistentSoFar)`.
 
 ## Design amendments and decisions
 
@@ -416,6 +1078,19 @@ Retain the production bracketed-paste launcher: the live interactive captures no
 1. Extend the existing model/rung resolver to the two Claude families and enforce agreement between model ID and effort, with fixtures for the six IDs and contradictory flags. Keep Gemini ownership unchanged.
 2. Land captured regression fixtures with the future driver implementation for initial delivery, Read/Write/Bash mapping, denied tools, repeated native calls/results, child identity, non-idle/idle Stops and Esc/background recovery. Replay supports the existing adapter, transcript and Stop behavior for observed cases; no new tool mapping or termination spelling is justified. Missing thinking, mixed-model and provider-error cases stay explicitly unqualified.
 3. Apply the design's harness attribute sweep, native-owner selection rules, startup/capability checks and `agy-3p` accounting/experiment gate before registration. Record the fresh-input convention, preserve unavailable categories, and never price the Claude-named subscription models as Anthropic API usage.
-4. Keep one-read/two-entry quota fan-out conditional on controlled consumption evidence. Do not infer independent allowances from these active-account readings. Obtain genuine provider errors when they occur and add classifier fixtures only for observed wording; do not manufacture quota exhaustion.
+4. Before registration, obtain quiet-account evidence with an idle drift control and Gemini-only and Claude-only brackets, or conservatively gate `agy-3p` on both `3p-*` and `gemini-*` windows and amend the independence invariant. Keep one-read/two-entry quota fan-out conditional on controlled consumption evidence. Do not infer independent allowances from these active-account readings. Obtain genuine provider errors when they occur and add classifier fixtures only for observed wording; do not manufacture quota exhaustion.
 
 Account terms remain a separate recorded risk for the repo owner. Registration at 0% is not inert for pinned work, so these prerequisites still precede it. The later isolated-engine acceptance ledger remains distinct from this capture study; these captures do not alter registration, traffic or permission policy.
+
+### Separate print-mode adapter and transcript observations
+
+This table records the narrower print-mode set only. Its references to later interactive checks are covered where observed by the recapture ledger above; remaining overall gates are the implementation and controlled-quota prerequisites just listed.
+
+| Area                                                                                   | Observed Claude behaviour on 1.5.23                                                                                                      | Required code change for `agy-3p`                                                                                                                  |
+| -------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [Settings verifier](../../engine/driver/src/agy/permissions.rs), `verify_settings_log` | `Ok(ConsistentSoFar)` on control and all 10 Claude runs after mono#4219.                                                                 | None beyond mono#4219.                                                                                                                             |
+| [Hook adapter](../../engine/driver/src/agy/adapter.py)                                 | At `medium`, both models emit `run_command` with `CommandLine`, `WaitMsBeforeAsync`, `toolSummary`; progression allow/deny passes.       | No shell mapping change needed. Keep fail-closed denial of unknown non-MCP tools; verify file read/edit/write tool names in the end-to-end ledger. |
+| [Transcript parser](../../engine/driver/src/agy/transcript.rs)                         | Native JSONL `USER_INPUT`, `PLANNER_RESPONSE` (`tool_calls`), `GENERIC` `DONE`/`ERROR` identical to Gemini (multi-turn at `medium`).     | No dialect change needed. Add captured Claude progression transcripts as regression fixtures when building `agy-3p`.                               |
+| [Usage reader](../../engine/core/src/run_cost/native.rs)                               | `input_tokens` (fresh), `cache_read_tokens`, `output_tokens` only; no `thinking_tokens` or `cache_write` in captured non-thinking turns. | Add `agy-3p` to the fresh-input convention table and the driver-keyed unpriced subscription gate.                                                  |
+| [Stop normalizer](../../engine/driver/src/agy/turn_boundary.rs)                        | At `medium`, parent idle `Stop` emits `fullyIdle: true`, `continuationActive: false`, `terminationReason: "NO_TOOL_CALL"`.               | No change needed for idle Stop. Confirm non-idle, child, pending-background and Esc-recovery Stops in the end-to-end ledger.                       |
+| [Error classifier](../../engine/driver/src/agy/classify_error.rs)                      | Not triggered (all 10 runs succeeded).                                                                                                   | Preserve existing categories; add third-party wording only when a genuine redacted error is captured.                                              |
