@@ -1474,4 +1474,42 @@ mod tests {
         );
         assert!(top.truncated);
     }
+
+    #[test]
+    fn unmeasured_bg_coordinator_slice_uses_background_label_and_excludes_event_only_slices() {
+        let mut unusable = record("run_bg_unusable", "bg_coordinator:sess-bg-12345678");
+        unusable.execution_kind = boss_protocol::BG_COORDINATOR_USAGE_KIND.to_owned();
+        unusable.work_item_id.clear();
+        unusable.work_item_name = None;
+        unusable.usage_unavailable = Some("Coordinator transcript not found".to_owned());
+
+        let mut event_only = record("run_bg_event_only", "bg_coordinator:sess-bg-12345678");
+        event_only.execution_kind = boss_protocol::BG_COORDINATOR_USAGE_KIND.to_owned();
+        event_only.work_item_id.clear();
+        event_only.work_item_name = None;
+        event_only.rounds = None;
+        event_only.compactions = Some(0);
+        event_only.inbound_turns = Some(1);
+
+        let top = build_top_cost_report(0, i64::MAX, 10, &[unusable.clone(), event_only.clone()], false, 0);
+        assert!(top.rows.is_empty(), "unmeasured and event-only slices are not ranked");
+        assert_eq!(top.excluded_unmeasured_count, 1);
+        assert_eq!(top.unmeasured_coordinator.len(), 1);
+        assert!(
+            top.unmeasured_coordinator[0]
+                .label
+                .starts_with("Background coordinator session "),
+            "got label: {}",
+            top.unmeasured_coordinator[0].label
+        );
+        assert_eq!(
+            top.unmeasured_coordinator[0].reason.as_deref(),
+            Some("Coordinator transcript not found")
+        );
+
+        let window = build_window_cost_report(0, i64::MAX, &[unusable, event_only], false, 0);
+        assert_eq!(window.overall.runs_measured, 0);
+        assert_eq!(window.overall.runs_unmeasured, 1);
+        assert_eq!(window.overall.runs_total, 1);
+    }
 }

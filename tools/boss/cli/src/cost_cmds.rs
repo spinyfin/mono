@@ -1204,16 +1204,17 @@ fn usage_tree_rows(
 
 const NO_FIGURE: &str = "—";
 
-/// The three call columns of a run: its own figures, each a dash when the
-/// driver's transcript did not expose it (never `0`).
+/// Unit suffix for the coordinator's inbound-turn or resolved-question count.
 fn inbound_unit(kind: &str) -> &'static str {
     if kind == boss_protocol::BG_COORDINATOR_USAGE_KIND {
-        "questions"
+        "resolved"
     } else {
         "inbound"
     }
 }
 
+/// The three call columns of a run: its own figures, each a dash when the
+/// driver's transcript did not expose it (never `0`).
 fn run_call_cells(run: &boss_protocol::RunUsageRow, kind: &str) -> [String; 3] {
     let cell = |value: Option<i64>, format: fn(i64) -> String| value.map_or_else(|| NO_FIGURE.to_owned(), format);
     [
@@ -2449,11 +2450,11 @@ mod tests {
                 &summary(Some(40), Some(1), Some(3)),
                 boss_protocol::BG_COORDINATOR_USAGE_KIND
             ),
-            ["max 40", "1, 3 questions"]
+            ["max 40", "1, 3 resolved"]
         );
         assert_eq!(
             run_call_cells(&slice, boss_protocol::BG_COORDINATOR_USAGE_KIND)[2],
-            "2, 5 questions"
+            "2, 5 resolved"
         );
     }
 

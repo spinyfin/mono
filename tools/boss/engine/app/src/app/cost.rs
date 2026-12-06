@@ -34,10 +34,11 @@ impl ServerState {
     /// than that bound. Never fails the caller: capture errors are logged so
     /// cost reads and supervisor ticks remain resilient.
     pub(crate) async fn sync_coordinator_usage_best_effort(&self, min_interval: Option<Duration>) {
-        let Ok(working_directory) = self.resolved_coordinator_session_directory() else {
-            return;
-        };
+        let working_directory = self.resolved_coordinator_session_directory().ok();
         let bg_working_directory = self.bg_coordinator_working_directory();
+        if working_directory.is_none() && bg_working_directory.is_none() {
+            return;
+        }
         let db = self.work_db.clone();
         let live_records = boss_work_db::db_diagnostics::spawn_blocking(move || {
             let interactive = db.coordinator_tmux_record().ok().flatten();
@@ -51,17 +52,18 @@ impl ServerState {
         .await
         .ok();
         let (live_record, bg_live_record) = live_records.unwrap_or((None, None));
-        if live_record.is_none()
-            && !working_directory.is_dir()
-            && bg_live_record.is_none()
-            && bg_working_directory.as_ref().is_none_or(|path| !path.is_dir())
-        {
+        if !should_sync_coordinator_usage(
+            working_directory.as_deref(),
+            live_record.is_some(),
+            bg_working_directory.as_deref(),
+            bg_live_record.is_some(),
+        ) {
             return;
         }
         // Arms come from the live tmux record written at spawn. A transcript
         // with no matching launch stays unrecorded; live flags are not sampled.
         let context = boss_engine_runtime::coordinator_usage::CoordinatorUsageContext::builder()
-            .working_directory(working_directory)
+            .maybe_working_directory(working_directory)
             .maybe_live_record(live_record)
             .maybe_bg_working_directory(bg_working_directory)
             .maybe_bg_live_record(bg_live_record)
@@ -88,16 +90,35 @@ impl ServerState {
     }
 
     fn bg_coordinator_working_directory(&self) -> Option<std::path::PathBuf> {
-        let isolation = self
+        if let Some(paths) = self
+            .bg_coordinator
+            .lock()
+            .expect("background slot mutex poisoned")
+            .paths
+            .as_ref()
+        {
+            return Some(paths.directory.clone());
+        }
+        let socket = self
             .coordinator_fixture
             .as_ref()
-            .map(|fixture| isolation::IsolationPaths::derive(&fixture.socket_path.to_string_lossy()));
-        let root = isolation
-            .as_ref()
-            .and_then(|paths| paths.state_root.as_deref())
-            .or_else(|| self.work_db.path().parent())?;
-        Some(boss_engine_runtime::bg_coordinator::environment::Paths::under(root).directory)
+            .map(|fixture| fixture.socket_path.as_path());
+        self.resolve_bg_coordinator_paths(socket).map(|paths| paths.directory)
     }
+}
+
+fn lane_has_sync_work(directory: Option<&Path>, has_live_record: bool) -> bool {
+    directory.is_some_and(|path| has_live_record || path.is_dir())
+}
+
+fn should_sync_coordinator_usage(
+    working_directory: Option<&Path>,
+    has_live_record: bool,
+    bg_working_directory: Option<&Path>,
+    has_bg_live_record: bool,
+) -> bool {
+    lane_has_sync_work(working_directory, has_live_record)
+        || lane_has_sync_work(bg_working_directory, has_bg_live_record)
 }
 
 fn bg_coordinator_live_record(
@@ -1560,5 +1581,63 @@ mod tests {
             report.outcomes.run_predicate_label.as_deref(),
             Some("CI-fix revision with no failing check attached")
         );
+    }
+
+    #[test]
+    fn bg_coordinator_live_record_maps_spawn_identity_fields() {
+        let record = boss_work_db::bg_coordinator::BgCoordinatorRecord {
+            spawn_token: "bg-tok-42".into(),
+            generation_id: "gen-99".into(),
+            model: "claude-opus-4-6".into(),
+            pane_id: Some("%7".into()),
+            started_at: 1_795_600_800,
+        };
+        let mapped = bg_coordinator_live_record(record);
+        assert_eq!(
+            mapped.session_name,
+            boss_engine_runtime::bg_coordinator::lifecycle::SESSION
+        );
+        assert_eq!(mapped.spawn_token, "bg-tok-42");
+        assert_eq!(mapped.spawn_state, "created");
+        assert_eq!(mapped.model, "claude-opus-4-6");
+        assert_eq!(mapped.spawned_at, Some(1_795_600_800));
+        assert_eq!(mapped.pane_id.as_deref(), Some("%7"));
+        assert_eq!(mapped.chat_generation_id.as_deref(), Some("gen-99"));
+    }
+
+    #[test]
+    fn should_sync_coordinator_usage_allows_background_lane_independently() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let existing = dir.path().join("exists");
+        std::fs::create_dir_all(&existing).unwrap();
+        let missing = dir.path().join("missing");
+
+        assert!(!should_sync_coordinator_usage(None, false, None, false));
+        assert!(!should_sync_coordinator_usage(
+            Some(&missing),
+            false,
+            Some(&missing),
+            false
+        ));
+        assert!(should_sync_coordinator_usage(Some(&existing), false, None, false));
+        assert!(should_sync_coordinator_usage(Some(&missing), true, None, false));
+        // Interactive directory unavailable (`None`): background lane still syncs.
+        assert!(should_sync_coordinator_usage(None, false, Some(&existing), false));
+        assert!(should_sync_coordinator_usage(None, false, Some(&missing), true));
+        // Interactive live record without interactive directory does not force a sync.
+        assert!(!should_sync_coordinator_usage(None, true, Some(&missing), false));
+    }
+
+    #[test]
+    fn bg_coordinator_working_directory_uses_stored_startup_paths() {
+        let (state, _dir) = test_server_state();
+        let custom_root = tempfile::TempDir::new().unwrap();
+        let expected = boss_engine_runtime::bg_coordinator::environment::Paths::under(custom_root.path());
+        state
+            .bg_coordinator
+            .lock()
+            .expect("background slot mutex poisoned")
+            .paths = Some(expected.clone());
+        assert_eq!(state.bg_coordinator_working_directory(), Some(expected.directory));
     }
 }

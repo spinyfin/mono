@@ -39,6 +39,7 @@ use crate::run_cost::{
     enumerate_subagent_transcripts, merge_claude_chunk,
 };
 use crate::transcript_tail::TranscriptTail;
+use crate::work::bg_coordinator::BgResolvedGatekeeperEvent;
 use crate::work::{
     COORDINATOR_UNREADABLE_SPAWN_PREFIX, CoordinatorSessionSnapshot, CoordinatorTmuxRecord, CoordinatorUsageSlice,
     WorkDb,
@@ -55,8 +56,10 @@ const HOUR_SECS: i64 = 3_600;
 #[builder(on(String, into))]
 pub struct CoordinatorUsageContext {
     /// Coordinator session working directory (`boss-session` in production, or
-    /// the fixture-scoped session directory in an isolated engine).
-    pub working_directory: PathBuf,
+    /// the fixture-scoped session directory in an isolated engine). `None` when
+    /// the interactive directory could not be resolved; the background lane
+    /// still runs independently.
+    pub working_directory: Option<PathBuf>,
     /// Optional explicit Claude config directory (`~/.claude` / `CLAUDE_CONFIG_DIR`).
     /// When `None`, resolved from `CLAUDE_CONFIG_DIR` then `$HOME/.claude`.
     pub claude_config_dir: Option<PathBuf>,
@@ -72,6 +75,16 @@ pub struct CoordinatorUsageContext {
     /// Durable background coordinator record, mapped into the same live-session
     /// shape the interactive capture uses.
     pub bg_live_record: Option<CoordinatorTmuxRecord>,
+    /// Durable gatekeeper resolutions keyed by `coordinator_spawn_token`.
+    /// Populated by [`CoordinatorUsageRecorder`] from `WorkDb` when `None`.
+    /// Remains `None` if unavailable so background resolved counts stay unknown
+    /// rather than reporting zero.
+    pub bg_resolved_events: Option<HashMap<String, Vec<BgResolvedGatekeeperEvent>>>,
+    /// Previously stored `session_id -> spawn_token` mappings for background
+    /// coordinator sessions, so completed sessions keep joining their durable
+    /// gatekeeper outcomes across rotations and restarts.
+    #[builder(default)]
+    pub bg_session_spawn_tokens: HashMap<String, String>,
     /// Current wall-clock time (epoch seconds).
     pub now_epoch_s: i64,
 }
@@ -209,7 +222,60 @@ impl CoordinatorUsageRecorder {
     }
 
     async fn sync_locked(&self, work_db: &WorkDb, context: &CoordinatorUsageContext) -> Result<usize> {
-        let collection = self.source.collect(context).await;
+        let enriched;
+        let effective_context = if context.bg_working_directory.is_some() && context.bg_resolved_events.is_none() {
+            let db = work_db.clone();
+            let live_token = context.bg_live_record.as_ref().map(|r| r.spawn_token.clone());
+            let caller_tokens = context.bg_session_spawn_tokens.clone();
+            let loaded = crate::work::db_diagnostics::spawn_blocking(move || -> Result<_> {
+                let mut session_tokens = db.bg_coordinator_session_spawn_tokens()?;
+                for (session_id, token) in caller_tokens {
+                    session_tokens.entry(session_id).or_insert(token);
+                }
+                let mut tokens: Vec<String> = session_tokens.values().cloned().collect();
+                if let Some(token) = live_token
+                    && !token.is_empty()
+                {
+                    tokens.push(token);
+                }
+                tokens.sort();
+                tokens.dedup();
+                let events = db.bg_coordinator_resolved_events_for_tokens(&tokens)?;
+                let mut by_token: HashMap<String, Vec<BgResolvedGatekeeperEvent>> = HashMap::new();
+                for event in events {
+                    by_token.entry(event.spawn_token.clone()).or_default().push(event);
+                }
+                Ok((session_tokens, by_token))
+            })
+            .await;
+            match loaded {
+                Ok(Ok((session_tokens, by_token))) => {
+                    let mut ctx = context.clone();
+                    ctx.bg_session_spawn_tokens = session_tokens;
+                    ctx.bg_resolved_events = Some(by_token);
+                    enriched = ctx;
+                    &enriched
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "failed to load background coordinator resolved gatekeeper events; leaving counts unknown"
+                    );
+                    context
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        "background coordinator gatekeeper resolution lookup task failed; leaving counts unknown"
+                    );
+                    context
+                }
+            }
+        } else {
+            context
+        };
+
+        let collection = self.source.collect(effective_context).await;
         let lanes = recorder_lanes(&collection);
 
         let prepared: Vec<PreparedLane> = lanes
@@ -381,13 +447,16 @@ impl CoordinatorUsageRecorder {
 
 /// What a session's last emitted snapshot was built from. A session is
 /// re-emitted whenever any part changes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 struct EmitKey {
     progress: u64,
     status: String,
     spawn_token: Option<String>,
     launched_model: Option<String>,
     gap: Option<String>,
+    inbound_turns_measured: bool,
+    resolved_gatekeeper_ids: Vec<String>,
 }
 
 /// One transcript file read incrementally into a session accumulator.
@@ -434,6 +503,7 @@ struct SessionCapture {
     dirty: DirtyFacts,
     progress: u64,
     acknowledged: Option<EmitKey>,
+    count_transcript_inbound: bool,
 }
 
 /// Outcome of polling one session.
@@ -445,7 +515,7 @@ enum PollOutcome {
 }
 
 impl SessionCapture {
-    fn new(parent_path: &Path) -> Self {
+    fn new(parent_path: &Path, count_transcript_inbound: bool) -> Self {
         Self {
             parent: TrackedTail::new(parent_path, false),
             subagents: BTreeMap::new(),
@@ -453,6 +523,7 @@ impl SessionCapture {
             dirty: DirtyFacts::default(),
             progress: 0,
             acknowledged: None,
+            count_transcript_inbound,
         }
     }
 
@@ -474,7 +545,15 @@ impl SessionCapture {
         for path in paths {
             if let Some(tracked) = self.subagents.get_mut(&path)
                 && matches!(
-                    poll_tracked(tracked, &mut self.acc, &mut self.dirty, &mut self.progress, fallback_ts).await,
+                    poll_tracked(
+                        tracked,
+                        &mut self.acc,
+                        &mut self.dirty,
+                        &mut self.progress,
+                        fallback_ts,
+                        self.count_transcript_inbound,
+                    )
+                    .await,
                     PollOutcome::Rebuild
                 )
             {
@@ -487,6 +566,7 @@ impl SessionCapture {
             &mut self.dirty,
             &mut self.progress,
             fallback_ts,
+            self.count_transcript_inbound,
         )
         .await
     }
@@ -544,6 +624,7 @@ async fn poll_tracked(
     dirty: &mut DirtyFacts,
     progress: &mut u64,
     fallback_ts: i64,
+    count_transcript_inbound: bool,
 ) -> PollOutcome {
     if !tracked.path.exists() {
         tracked.read_error = Some("previously observed transcript is missing".into());
@@ -562,7 +643,14 @@ async fn poll_tracked(
             *progress += poll.skipped_lines as u64;
             let file_key = tracked.path.to_string_lossy().into_owned();
             for value in &poll.values {
-                if let Some(fact) = acc.ingest_value(&file_key, tracked.next_value_index, value, fallback_ts, tracked) {
+                if let Some(fact) = acc.ingest_value(
+                    &file_key,
+                    tracked.next_value_index,
+                    value,
+                    fallback_ts,
+                    tracked,
+                    count_transcript_inbound,
+                ) {
                     dirty.insert(fact);
                     *progress += 1;
                 }
@@ -622,15 +710,23 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
             let mut state = self.state.lock().await;
             state.pending.clear();
         }
-        let mut collection = self
-            .collect_lane(
-                COORDINATOR_USAGE_KIND,
-                &context.working_directory,
-                context.live_record.as_ref(),
-                context,
-            )
-            .await;
-        let mut lanes = vec![lane_from(&collection, COORDINATOR_USAGE_KIND)];
+        let mut collection = CoordinatorUsageCollection::default();
+        let mut lanes = Vec::new();
+        if let Some(working_dir) = &context.working_directory {
+            let interactive = self
+                .collect_lane(
+                    COORDINATOR_USAGE_KIND,
+                    working_dir,
+                    context.live_record.as_ref(),
+                    context,
+                )
+                .await;
+            lanes.push(lane_from(&interactive, COORDINATOR_USAGE_KIND));
+            collection.listed_session_ids = interactive.listed_session_ids;
+            collection.snapshots.extend(interactive.snapshots);
+            collection.active_session_ids.extend(interactive.active_session_ids);
+            collection.covered_spawn_tokens.extend(interactive.covered_spawn_tokens);
+        }
         if let Some(bg_dir) = &context.bg_working_directory {
             let bg = self
                 .collect_lane(
@@ -745,6 +841,7 @@ impl ClaudeTranscriptCoordinatorUsageSource {
         });
         let mut live_covered = false;
 
+        let is_bg_lane = kind == BG_COORDINATOR_USAGE_KIND;
         for entry in &session_files {
             let Some(session_id) = entry
                 .path
@@ -757,7 +854,14 @@ impl ClaudeTranscriptCoordinatorUsageSource {
             let capture_key = session_capture_key(kind, session_id);
             let is_active = active_transcript_path.as_deref() == Some(entry.path.as_path());
             let status = if is_active { "active" } else { "completed" }.to_owned();
-            let spawn_token = is_active.then(|| live_record.map(|r| r.spawn_token.clone())).flatten();
+            let spawn_token = is_active
+                .then(|| live_record.map(|r| r.spawn_token.clone()))
+                .flatten()
+                .or_else(|| {
+                    is_bg_lane
+                        .then(|| context.bg_session_spawn_tokens.get(session_id).cloned())
+                        .flatten()
+                });
             let session_launched_model = if is_active { launched_model.clone() } else { None };
             if is_active {
                 collection.active_session_ids.push(session_id.to_owned());
@@ -773,14 +877,32 @@ impl ClaudeTranscriptCoordinatorUsageSource {
             };
             let fallback_ts = entry.mtime_epoch_s.unwrap_or(context.now_epoch_s);
 
+            let count_transcript_inbound = !is_bg_lane;
             let mut capture = state
                 .sessions
                 .remove(&capture_key)
-                .unwrap_or_else(|| SessionCapture::new(&entry.path));
+                .unwrap_or_else(|| SessionCapture::new(&entry.path, count_transcript_inbound));
             if matches!(capture.poll(&subagent_paths, fallback_ts).await, PollOutcome::Rebuild) {
-                capture = SessionCapture::new(&entry.path);
+                capture = SessionCapture::new(&entry.path, count_transcript_inbound);
                 capture.poll(&subagent_paths, fallback_ts).await;
             }
+
+            let bg_events: Option<&[BgResolvedGatekeeperEvent]> = if is_bg_lane {
+                match (&spawn_token, &context.bg_resolved_events) {
+                    (Some(token), Some(by_token)) => Some(by_token.get(token).map(Vec::as_slice).unwrap_or(&[])),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let inbound_turns_measured = !is_bg_lane || bg_events.is_some();
+            let mut resolved_gatekeeper_ids: Vec<String> = bg_events
+                .unwrap_or(&[])
+                .iter()
+                .map(|event| event.event_id.clone())
+                .collect();
+            resolved_gatekeeper_ids.sort();
+            resolved_gatekeeper_ids.dedup();
 
             let gap = capture.gap_reason(subagent_dir_error.as_deref());
             let key = EmitKey {
@@ -789,6 +911,8 @@ impl ClaudeTranscriptCoordinatorUsageSource {
                 spawn_token: spawn_token.clone(),
                 launched_model: session_launched_model.clone(),
                 gap: gap.clone(),
+                inbound_turns_measured,
+                resolved_gatekeeper_ids,
             };
             if capture.acknowledged.as_ref() != Some(&key) {
                 let facts_complete = capture.acknowledged.is_none();
@@ -806,10 +930,12 @@ impl ClaudeTranscriptCoordinatorUsageSource {
                                 .then(|| live_record.and_then(|r| r.experiment_arms.clone()))
                                 .flatten(),
                         )
+                        .inbound_turns_measured(inbound_turns_measured)
                         .build(),
                     &capture.acc,
                     facts_complete,
                     &capture.dirty,
+                    bg_events.unwrap_or(&[]),
                 );
                 collection.snapshots.push(snapshot);
                 state.pending.insert(session_id.to_owned(), (kind.to_owned(), key));
@@ -964,6 +1090,12 @@ struct SnapshotInput<'a> {
     fallback_ts: i64,
     gap: Option<&'a str>,
     experiment_arms: Option<String>,
+    /// Whether `inbound_turns` is measured for this session (true for
+    /// interactive transcripts and for background sessions with a known
+    /// `spawn_token` and durable gatekeeper resolution lookup; false when
+    /// unknown so message facts emit `None` rather than `0`).
+    #[builder(default = true)]
+    inbound_turns_measured: bool,
 }
 
 /// What the transcript showed about one assistant message as a model call.
@@ -1085,6 +1217,18 @@ fn is_inbound_turn(value: &Value) -> bool {
 }
 
 impl SessionTranscriptAccumulator {
+    fn parent_model_for_bucket(&self, bucket_start: i64) -> Option<String> {
+        self.messages
+            .values()
+            .filter(|msg| {
+                msg.call != CallObservation::NotACall
+                    && hour_bucket(msg.timestamp_epoch_s) == bucket_start
+                    && msg.model.is_some()
+            })
+            .max_by_key(|msg| msg.timestamp_epoch_s)
+            .and_then(|msg| msg.model.clone())
+    }
+
     fn ingest_value(
         &mut self,
         file_key: &str,
@@ -1092,11 +1236,15 @@ impl SessionTranscriptAccumulator {
         value: &Value,
         fallback_ts: i64,
         tracked: &mut TrackedTail,
+        count_transcript_inbound: bool,
     ) -> Option<DirtyFact> {
         if !tracked.is_subagent {
             let kind = claude_compact_boundary_uuid(value)
                 .map(|uuid| (EventKind::Compaction, uuid))
-                .or_else(|| is_inbound_turn(value).then(|| (EventKind::InboundTurn, uuid_of(value))));
+                .or_else(|| {
+                    (count_transcript_inbound && is_inbound_turn(value))
+                        .then(|| (EventKind::InboundTurn, uuid_of(value)))
+                });
             if let Some((kind, uuid)) = kind {
                 let key = uuid
                     .map(str::to_owned)
@@ -1254,10 +1402,11 @@ fn message_fact_slice(input: &SnapshotInput<'_>, msg: &MessageUsageRecord) -> Co
         .maybe_peak_context_tokens(peak_context_tokens)
         .context_unknown(context_unknown)
         // A message is an observation of a call, so it measures zero
-        // compactions and zero inbound turns; the events themselves are
-        // separate facts. Zero is a measured figure, not a missing one.
+        // compactions and (when inbound/resolved counts are known for this
+        // session) zero inbound turns; the events themselves are separate
+        // facts. Zero is a measured figure, not a missing one.
         .compactions(0)
-        .inbound_turns(0)
+        .maybe_inbound_turns(input.inbound_turns_measured.then_some(0))
         .build()
 }
 
@@ -1304,11 +1453,37 @@ fn event_fact_slice(input: &SnapshotInput<'_>, event: &EventRecord) -> Coordinat
         .build()
 }
 
+/// One durable gatekeeper resolution by the background coordinator, counted in
+/// the UTC hour it resolved. Deduplicated by `gatekeeper:<event_id>` in
+/// `coordinator_usage_facts`.
+fn gatekeeper_fact_slice(
+    input: &SnapshotInput<'_>,
+    event: &BgResolvedGatekeeperEvent,
+    model: Option<String>,
+) -> CoordinatorUsageSlice {
+    CoordinatorUsageSlice::builder()
+        .kind(input.kind)
+        .session_id(input.session_id)
+        .maybe_spawn_token(input.spawn_token.map(str::to_owned))
+        .source(CLAUDE_TRANSCRIPT_SOURCE)
+        .driver(DRIVER_SLUG_CLAUDE)
+        .maybe_launched_model(input.launched_model.map(str::to_owned))
+        .status(input.status)
+        .bucket_start_epoch_s(hour_bucket(event.resolved_at_epoch_s))
+        .first_event_at(event.resolved_at_epoch_s)
+        .last_event_at(event.resolved_at_epoch_s)
+        .maybe_model(model)
+        .compactions(0)
+        .inbound_turns(1)
+        .build()
+}
+
 fn build_snapshot(
     input: SnapshotInput<'_>,
     acc: &SessionTranscriptAccumulator,
     facts_complete: bool,
     dirty: &DirtyFacts,
+    bg_events: &[BgResolvedGatekeeperEvent],
 ) -> CoordinatorSessionSnapshot {
     let mut facts = BTreeMap::new();
     if facts_complete {
@@ -1338,8 +1513,16 @@ fn build_snapshot(
             }
         }
     }
+    for event in bg_events {
+        let model = acc.parent_model_for_bucket(hour_bucket(event.resolved_at_epoch_s));
+        facts.insert(
+            format!("gatekeeper:{}", event.event_id),
+            gatekeeper_fact_slice(&input, event, model),
+        );
+    }
 
-    let slices = if acc.messages.is_empty() && acc.durations.is_empty() && acc.events.is_empty() {
+    let slices = if acc.messages.is_empty() && acc.durations.is_empty() && acc.events.is_empty() && bg_events.is_empty()
+    {
         let reason = input
             .gap
             .map(str::to_owned)
@@ -1477,6 +1660,36 @@ mod tests {
         assert_eq!(hour2[0].model.as_deref(), Some("claude-opus-4-6"));
     }
 
+    fn insert_gatekeeper_event(
+        db: &WorkDb,
+        id: &str,
+        state: &str,
+        disposition: Option<&str>,
+        resolved_at: Option<&str>,
+        spawn_token: &str,
+    ) {
+        let product = db
+            .list_products()
+            .unwrap()
+            .into_iter()
+            .next()
+            .map(|p| p.id)
+            .unwrap_or_else(|| crate::test_support::create_product(db));
+        let task = crate::test_support::create_active_chore(db, &product, &format!("gk-task-{id}"));
+        let exec = crate::test_support::create_execution_started_now(db, &task);
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO gatekeeper_events (id, work_item_id, product_id, execution_id, created_at,
+                 original_payload_json, state, disposition, resolved_at, task_description_sha256,
+                 task_snapshot_updated_at, trigger_kind, coordinator_spawn_token)
+                 VALUES (?1, ?2, ?3, ?4, '1795601000', '{}', ?5, ?6, ?7, 'sha', '1795601000',
+                         'operator_question', ?8)",
+                rusqlite::params![id, task, product, exec, state, disposition, resolved_at, spawn_token],
+            )
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn captures_background_coordinator_transcripts_as_a_distinct_kind() {
         let (_db_dir, db) = crate::test_support::open_db();
@@ -1487,24 +1700,90 @@ mod tests {
         std::fs::create_dir_all(&bg_working_dir).unwrap();
         std::fs::create_dir_all(&bg_projects_dir).unwrap();
 
+        // Interactive coordinator receives a peer-tagged inbound turn.
         std::fs::write(
             projects_dir.join("sess-interactive.jsonl"),
             concat!(
+                r#"{"type":"user","uuid":"peer-int","timestamp":"2026-11-25T10:04:00Z","origin":{"kind":"peer"},"message":{"role":"user","content":"worker note"}}"#,
+                "\n",
                 r#"{"type":"assistant","timestamp":"2026-11-25T10:05:00Z","message":{"id":"m-int","model":"claude-opus-4-6","usage":{"input_tokens":10,"output_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
                 "\n",
             ),
         )
         .unwrap();
+        // Background coordinator receives an ACP `session/prompt` user turn
+        // (plain user record, no `origin.kind == "peer"`), plus a stray peer
+        // record that must not be mistaken for a resolved question.
         std::fs::write(
             bg_projects_dir.join("sess-bg.jsonl"),
             concat!(
-                r#"{"type":"user","uuid":"peer-bg","timestamp":"2026-11-25T10:04:00Z","origin":{"kind":"peer"},"message":{"role":"user","content":[{"type":"text","text":"resolve this"}]}}"#,
+                r#"{"type":"user","uuid":"acp-bg-1","timestamp":"2026-11-25T10:04:00Z","message":{"role":"user","content":"Boss gatekeeper event: gk-ans\nEvaluate this event and resolve it through boss gatekeeper resolve."}}"#,
+                "\n",
+                r#"{"type":"user","uuid":"peer-bg-ignored","timestamp":"2026-11-25T10:04:30Z","origin":{"kind":"peer"},"message":{"role":"user","content":"stray peer"}}"#,
                 "\n",
                 r#"{"type":"assistant","timestamp":"2026-11-25T10:05:00Z","message":{"id":"m-bg","model":"claude-opus-4-6","usage":{"input_tokens":40,"output_tokens":8,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
                 "\n",
             ),
         )
         .unwrap();
+
+        // Durable gatekeeper outcomes for `tok-bg`:
+        // - 2 genuine coordinator resolutions (answered in 10:00, forwarded in 10:00)
+        // - 1 still evaluating (must not count)
+        // - 1 passthrough_unavailable (turn exited unresolved; must not count)
+        // - 1 passthrough_timeout (timed out; must not count)
+        // - 1 superseded_by_operator (cancelled; must not count)
+        // - 1 superseded_by_newer_event (cancelled; must not count)
+        // Hour 10:00 UTC on 2026-11-25 = 1795600800
+        insert_gatekeeper_event(
+            &db,
+            "gk-ans",
+            "resolved",
+            Some("answered"),
+            Some("1795601100"),
+            "tok-bg",
+        );
+        insert_gatekeeper_event(
+            &db,
+            "gk-fwd",
+            "resolved",
+            Some("forwarded"),
+            Some("1795601200"),
+            "tok-bg",
+        );
+        insert_gatekeeper_event(&db, "gk-eval", "evaluating", None, None, "tok-bg");
+        insert_gatekeeper_event(
+            &db,
+            "gk-unavail",
+            "passthrough",
+            Some("passthrough_unavailable"),
+            Some("1795601300"),
+            "tok-bg",
+        );
+        insert_gatekeeper_event(
+            &db,
+            "gk-timeout",
+            "passthrough",
+            Some("passthrough_timeout"),
+            Some("1795601400"),
+            "tok-bg",
+        );
+        insert_gatekeeper_event(
+            &db,
+            "gk-op-cancel",
+            "resolved",
+            Some("superseded_by_operator"),
+            Some("1795601500"),
+            "tok-bg",
+        );
+        insert_gatekeeper_event(
+            &db,
+            "gk-newer-cancel",
+            "resolved",
+            Some("superseded_by_newer_event"),
+            Some("1795601600"),
+            "tok-bg",
+        );
 
         let recorder = CoordinatorUsageRecorder::for_claude_transcripts();
         let ctx = CoordinatorUsageContext::builder()
@@ -1513,7 +1792,7 @@ mod tests {
             .live_record(live_record("tok-int", "opus", 1_795_514_000))
             .bg_working_directory(bg_working_dir)
             .bg_live_record(live_record("tok-bg", "opus", 1_795_514_000))
-            .now_epoch_s(1_795_520_000)
+            .now_epoch_s(1_795_602_000)
             .build();
         recorder.sync(&db, &ctx).await.unwrap();
 
@@ -1530,8 +1809,6 @@ mod tests {
         assert_eq!(background.input_tokens, Some(40));
         assert_ne!(interactive.execution_id, background.execution_id);
 
-        // The peer delivery is its own event fact, often in an event-only
-        // slice (no model yet). Cost rows skip those; usage rows keep them.
         let usage = db.usage_records_for_window(0, i64::MAX).unwrap();
         let inbound = |kind: &str| {
             usage
@@ -1541,8 +1818,114 @@ mod tests {
                 .filter_map(|r| r.inbound_turns)
                 .sum::<i64>()
         };
-        assert_eq!(inbound(BG_COORDINATOR_USAGE_KIND), 1);
-        assert_eq!(inbound(COORDINATOR_USAGE_KIND), 0);
+        assert_eq!(inbound(BG_COORDINATOR_USAGE_KIND), 2);
+        assert_eq!(inbound(COORDINATOR_USAGE_KIND), 1);
+
+        // Replaying the same events (repeated sync + simulated restart with a
+        // fresh recorder) must deduplicate by event id and never double-count.
+        assert_eq!(recorder.sync(&db, &ctx).await.unwrap(), 0);
+        let restarted = CoordinatorUsageRecorder::for_claude_transcripts();
+        restarted.sync(&db, &ctx).await.unwrap();
+        let usage_after_replay = db.usage_records_for_window(0, i64::MAX).unwrap();
+        let bg_after_replay: i64 = usage_after_replay
+            .runs
+            .iter()
+            .filter(|r| r.execution_kind == BG_COORDINATOR_USAGE_KIND)
+            .filter_map(|r| r.inbound_turns)
+            .sum();
+        assert_eq!(bg_after_replay, 2);
+
+        // Resolving one more event later (without any new transcript lines)
+        // must still update the count on the next sync.
+        insert_gatekeeper_event(
+            &db,
+            "gk-late",
+            "resolved",
+            Some("re_briefed"),
+            Some("1795601700"),
+            "tok-bg",
+        );
+        restarted.sync(&db, &ctx).await.unwrap();
+        let usage_after_late = db.usage_records_for_window(0, i64::MAX).unwrap();
+        let bg_after_late: i64 = usage_after_late
+            .runs
+            .iter()
+            .filter(|r| r.execution_kind == BG_COORDINATOR_USAGE_KIND)
+            .filter_map(|r| r.inbound_turns)
+            .sum();
+        assert_eq!(bg_after_late, 3);
+    }
+
+    #[tokio::test]
+    async fn background_resolved_count_preserves_unknown_vs_zero_and_runs_without_interactive_dir() {
+        let (_db_dir, db) = crate::test_support::open_db();
+        let dir = TempDir::new().unwrap();
+        let claude_config = dir.path().join("claude-config");
+        let bg_working_dir = dir.path().join("bg-coordinator");
+        let bg_projects_dir = transcript_projects_dir_in_config(&claude_config, &bg_working_dir);
+        std::fs::create_dir_all(&bg_working_dir).unwrap();
+        std::fs::create_dir_all(&bg_projects_dir).unwrap();
+
+        let acp_session = concat!(
+            r#"{"type":"user","uuid":"acp-1","timestamp":"2026-11-25T10:04:00Z","message":{"role":"user","content":"Boss gatekeeper event: gk-pending\nEvaluate this event."}}"#,
+            "\n",
+            r#"{"type":"assistant","timestamp":"2026-11-25T10:05:00Z","message":{"id":"m-bg","model":"claude-opus-4-6","usage":{"input_tokens":50,"output_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+            "\n",
+        );
+
+        // 1. Live background session with a known spawn_token and 0 resolved
+        //    questions (one still evaluating), captured with no interactive
+        //    working_directory at all.
+        std::fs::write(bg_projects_dir.join("sess-bg-zero.jsonl"), acp_session).unwrap();
+        insert_gatekeeper_event(&db, "gk-pending", "evaluating", None, None, "tok-bg-zero");
+
+        let recorder = CoordinatorUsageRecorder::for_claude_transcripts();
+        let ctx_zero = CoordinatorUsageContext::builder()
+            .claude_config_dir(claude_config.clone())
+            .bg_working_directory(bg_working_dir.clone())
+            .bg_live_record(live_record("tok-bg-zero", "opus", 1_795_514_000))
+            .now_epoch_s(1_795_602_000)
+            .build();
+        recorder.sync(&db, &ctx_zero).await.unwrap();
+
+        let usage_zero = db.usage_records_for_window(0, i64::MAX).unwrap();
+        let zero_slice = usage_zero
+            .runs
+            .iter()
+            .find(|r| r.execution_id.ends_with("sess-bg-zero"))
+            .expect("live bg slice captured even when interactive directory is None");
+        assert_eq!(
+            zero_slice.inbound_turns,
+            Some(0),
+            "known spawn_token with zero resolved events must be measured 0"
+        );
+
+        // 2. Historical background session with no spawn_token (spawn is in the
+        //    future, and no stored spawn_token in DB) -> resolved count is
+        //    unknown (None), never 0.
+        std::fs::write(bg_projects_dir.join("sess-bg-orphan.jsonl"), acp_session).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let ctx_orphan = CoordinatorUsageContext::builder()
+            .claude_config_dir(claude_config)
+            .bg_working_directory(bg_working_dir)
+            .bg_live_record(live_record("tok-bg-future", "opus", now + 600))
+            .now_epoch_s(now)
+            .build();
+        recorder.sync(&db, &ctx_orphan).await.unwrap();
+
+        let usage_orphan = db.usage_records_for_window(0, i64::MAX).unwrap();
+        let orphan_slice = usage_orphan
+            .runs
+            .iter()
+            .find(|r| r.execution_id.ends_with("sess-bg-orphan"))
+            .expect("historical bg slice captured");
+        assert_eq!(
+            orphan_slice.inbound_turns, None,
+            "background session without a spawn_token must report unknown (None), never 0"
+        );
     }
 
     #[tokio::test]

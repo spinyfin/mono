@@ -6,6 +6,7 @@ use boss_work_db::gatekeeper_guard::GatekeeperBinding;
 pub(super) struct BackgroundSlot {
     pub health_error: Option<String>,
     pub supervisor: Option<(tokio::sync::watch::Sender<bool>, tokio::task::JoinHandle<()>)>,
+    pub paths: Option<Paths>,
 }
 
 struct Observer(std::sync::Weak<ServerState>);
@@ -50,18 +51,31 @@ impl BgCoordinatorObserver for Observer {
 }
 
 impl ServerState {
+    /// Single derivation of the background coordinator's directory layout,
+    /// shared between host startup and transcript usage capture so both always
+    /// agree on the exact working directory.
+    pub(super) fn resolve_bg_coordinator_paths(&self, socket: Option<&Path>) -> Option<Paths> {
+        let isolation = socket.map(|path| isolation::IsolationPaths::derive(&path.to_string_lossy()));
+        let root = isolation
+            .as_ref()
+            .and_then(|paths| paths.state_root.as_deref())
+            .or_else(|| self.work_db.path().parent())?;
+        Some(Paths::under(root))
+    }
+
     pub(super) async fn start_bg_coordinator(self: &Arc<Self>, socket: &Path) -> anyhow::Result<()> {
         self.work_db.set_bg_coordinator_available(false)?;
-        let isolation = isolation::IsolationPaths::derive(&socket.to_string_lossy());
-        let root = isolation
-            .state_root
-            .as_deref()
-            .or_else(|| self.work_db.path().parent())
+        let paths = self
+            .resolve_bg_coordinator_paths(Some(socket))
             .context("background coordinator requires a state directory")?;
+        self.bg_coordinator
+            .lock()
+            .expect("background slot mutex poisoned")
+            .paths = Some(paths.clone());
         let host = Host::builder()
             .db(self.work_db.clone())
             .tmux(self.resolve_tmux()?)
-            .paths(Paths::under(root))
+            .paths(paths)
             .engine_socket(socket.to_path_buf())
             .observer(Arc::new(Observer(Arc::downgrade(self))))
             .model(

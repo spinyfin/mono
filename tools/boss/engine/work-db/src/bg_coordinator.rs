@@ -24,6 +24,25 @@ pub struct BgCoordinatorRecord {
     pub started_at: i64,
 }
 
+/// One durable gatekeeper event resolved by a background coordinator generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BgResolvedGatekeeperEvent {
+    pub event_id: String,
+    pub spawn_token: String,
+    pub resolved_at_epoch_s: i64,
+}
+
+fn parse_gatekeeper_timestamp(value: Option<&str>) -> Option<i64> {
+    let trimmed = value?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed
+        .parse::<i64>()
+        .ok()
+        .or_else(|| boss_engine_utils::iso8601::parse_iso8601_lenient(trimmed))
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     pub fn bg_coordinator_record(&self) -> Result<Option<BgCoordinatorRecord>> {
@@ -64,6 +83,86 @@ impl WorkDb {
             [spawn_token],
             |row| row.get(0),
         )?)
+    }
+
+    /// Durable gatekeeper events resolved by the background coordinator for the
+    /// given spawn tokens.
+    ///
+    /// Excludes active (`queued`, `evaluating`), fail-open `passthrough`
+    /// (timed-out, unavailable, loop-cap, rate-limit), and cancelled/superseded
+    /// (`superseded_by_operator`, `superseded_by_newer_event`) rows so only
+    /// questions genuinely resolved by the background coordinator are counted.
+    pub fn bg_coordinator_resolved_events_for_tokens(
+        &self,
+        spawn_tokens: &[String],
+    ) -> Result<Vec<BgResolvedGatekeeperEvent>> {
+        if spawn_tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, resolved_at, started_at, created_at
+             FROM gatekeeper_events
+             WHERE coordinator_spawn_token = ?1
+               AND state = 'resolved'
+               AND (disposition IS NULL
+                    OR disposition NOT IN ('superseded_by_operator', 'superseded_by_newer_event'))
+             ORDER BY id",
+        )?;
+        let mut events = Vec::new();
+        for token in spawn_tokens {
+            if token.is_empty() {
+                continue;
+            }
+            let rows = stmt.query_map([token], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (event_id, resolved_at, started_at, created_at) = row?;
+                let Some(ts) = parse_gatekeeper_timestamp(resolved_at.as_deref())
+                    .or_else(|| parse_gatekeeper_timestamp(started_at.as_deref()))
+                    .or_else(|| parse_gatekeeper_timestamp(Some(created_at.as_str())))
+                else {
+                    continue;
+                };
+                events.push(BgResolvedGatekeeperEvent {
+                    event_id,
+                    spawn_token: token.clone(),
+                    resolved_at_epoch_s: ts,
+                });
+            }
+        }
+        Ok(events)
+    }
+
+    /// Known `session_id -> spawn_token` mappings already persisted for
+    /// background coordinator sessions, so completed sessions keep joining
+    /// their durable gatekeeper outcomes across rotations and restarts.
+    pub fn bg_coordinator_session_spawn_tokens(&self) -> Result<std::collections::HashMap<String, String>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT session_id, spawn_token
+             FROM coordinator_usage_capture_state
+             WHERE kind = ?1 AND spawn_token IS NOT NULL AND spawn_token != ''
+             UNION
+             SELECT DISTINCT session_id, spawn_token
+             FROM coordinator_usage_slices
+             WHERE kind = ?1 AND spawn_token IS NOT NULL AND spawn_token != ''",
+        )?;
+        let rows = stmt.query_map([boss_protocol::BG_COORDINATOR_USAGE_KIND], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut map = std::collections::HashMap::new();
+        for row in rows {
+            let (session_id, spawn_token) = row?;
+            map.insert(session_id, spawn_token);
+        }
+        Ok(map)
     }
 }
 
@@ -140,5 +239,95 @@ mod tests {
             db.set_bg_coordinator_available(available).unwrap();
             assert_eq!(unavailable(&db.connect().unwrap()).unwrap(), !available);
         }
+    }
+
+    #[test]
+    fn resolved_events_for_tokens_counts_only_coordinator_resolutions() {
+        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        let product = crate::test_support::create_product(&db);
+        let cases = [
+            ("ev-queued", "queued", None, None, "tok-a"),
+            ("ev-eval", "evaluating", None, None, "tok-a"),
+            ("ev-ans", "resolved", Some("answered"), Some("1795601100"), "tok-a"),
+            ("ev-fwd", "resolved", Some("forwarded"), Some("1795601200"), "tok-a"),
+            ("ev-push", "resolved", Some("pushed_back"), Some("1795604500"), "tok-a"),
+            (
+                "ev-rebrief",
+                "resolved",
+                Some("re_briefed"),
+                Some("1795604600"),
+                "tok-a",
+            ),
+            ("ev-card", "resolved", Some("raised_card"), Some("1795604700"), "tok-a"),
+            (
+                "ev-op-cancel",
+                "resolved",
+                Some("superseded_by_operator"),
+                Some("1795601300"),
+                "tok-a",
+            ),
+            (
+                "ev-newer-cancel",
+                "resolved",
+                Some("superseded_by_newer_event"),
+                Some("1795601400"),
+                "tok-a",
+            ),
+            (
+                "ev-timeout",
+                "passthrough",
+                Some("passthrough_timeout"),
+                Some("1795601500"),
+                "tok-a",
+            ),
+            (
+                "ev-unavail",
+                "passthrough",
+                Some("passthrough_unavailable"),
+                Some("1795601600"),
+                "tok-a",
+            ),
+            (
+                "ev-other-tok",
+                "resolved",
+                Some("answered"),
+                Some("1795601700"),
+                "tok-b",
+            ),
+        ];
+        for (idx, (id, state, disposition, resolved_at, token)) in cases.into_iter().enumerate() {
+            let task = crate::test_support::create_active_chore(&db, &product, &format!("item-{idx}"));
+            let exec = crate::test_support::create_execution_started_now(&db, &task);
+            db.connect()
+                .unwrap()
+                .execute(
+                    "INSERT INTO gatekeeper_events (id, work_item_id, product_id, execution_id, created_at,
+                     original_payload_json, state, disposition, resolved_at, task_description_sha256,
+                     task_snapshot_updated_at, trigger_kind, coordinator_spawn_token)
+                     VALUES (?1, ?2, ?3, ?4, '1795601000', '{}', ?5, ?6, ?7, 'sha', '1795601000', 'operator_question', ?8)",
+                    params![id, task, product, exec, state, disposition, resolved_at, token],
+                )
+                .unwrap();
+        }
+
+        let resolved = db
+            .bg_coordinator_resolved_events_for_tokens(&["tok-a".to_owned()])
+            .unwrap();
+        let ids: Vec<&str> = resolved.iter().map(|ev| ev.event_id.as_str()).collect();
+        assert_eq!(ids, vec!["ev-ans", "ev-card", "ev-fwd", "ev-push", "ev-rebrief"]);
+        assert_eq!(resolved[0].resolved_at_epoch_s, 1_795_601_100);
+
+        let plan: String = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT id, resolved_at, started_at, created_at
+                 FROM gatekeeper_events
+                 WHERE coordinator_spawn_token = 'tok-a' AND state = 'resolved'",
+                [],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("gatekeeper_events_by_generation_state"), "{plan}");
     }
 }

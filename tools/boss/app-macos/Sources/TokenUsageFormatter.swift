@@ -604,7 +604,7 @@ enum TokenUsageFormatter {
         _ day: CoordinatorDayUsage,
         usageKind: String = TokenUsageTree.coordinatorKind
     ) -> String {
-        let inbound = usageKind == TokenUsageTree.bgCoordinatorKind ? "questions" : "inbound turns"
+        let inbound = usageKind == TokenUsageTree.bgCoordinatorKind ? "resolved questions" : "inbound turns"
         return "\(utcDateString(epochS: day.dayStartEpochS)) · peak \(peakContext(day.peakContextTokens)) · "
             + "compactions \(contextCount(day.compactions)) · \(inbound) \(contextCount(day.inboundTurns))"
     }
