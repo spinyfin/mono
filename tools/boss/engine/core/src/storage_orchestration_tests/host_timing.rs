@@ -1,9 +1,14 @@
 //! Host-timing monitor persistence against a real [`WorkDb`].
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use boss_host_suspension::{FakeHostClock, LOCAL_HOST_ID};
+use boss_event_bus::Event;
+use boss_host_suspension::{
+    ClockError, ClockPairKind, ClockUnits, FakeHostClock, HostClock, HostClockSample, HostIdentity, LOCAL_HOST_ID,
+};
+use rusqlite::Connection;
 
 use crate::host_timing::{HostTimingConfig, spawn_with_store};
 use crate::test_support::{create_product, create_ready_chore_execution, create_test_chore, open_db};
@@ -198,4 +203,400 @@ async fn window_query_from_monitor_ledger_stays_bounded() {
         .unwrap();
     assert_eq!(limited.len(), 2);
     monitor.abort();
+}
+
+/// Auto-advancing clock used to test concurrent poll/event interleaving: each
+/// `sample()` advances wall/continuous/awake by 10ms so any out-of-order
+/// persistence is immediately visible in the persisted sample & bracket chain.
+struct SteppingHostClock {
+    step: AtomicU64,
+}
+
+impl SteppingHostClock {
+    fn new() -> Self {
+        Self {
+            step: AtomicU64::new(0),
+        }
+    }
+}
+
+impl HostClock for SteppingHostClock {
+    fn sample(&self) -> Result<HostClockSample, ClockError> {
+        let n = self.step.fetch_add(1, Ordering::SeqCst);
+        let wall_unix_ms = BASE_WALL_MS + (n as i64) * 10;
+        let ns = n * 10_000_000;
+        // Brief yield to maximize interleaving pressure across worker threads.
+        std::thread::yield_now();
+        Ok(HostClockSample::builder()
+            .identity(HostIdentity::new(LOCAL_HOST_ID, "boot-1"))
+            .clock_pair(ClockPairKind::Synthetic)
+            .units(ClockUnits::Nanoseconds)
+            .wall_unix_ms(wall_unix_ms)
+            .continuous_ns(ns)
+            .awake_ns(ns)
+            .read_uncertainty_ns(1_000)
+            .build())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_polling_serializes_brackets_and_observation_order() {
+    let (_dir, db) = open_db();
+    let event_bus = Arc::clone(db.event_bus());
+    let db = Arc::new(db);
+    let monitor = Arc::new(spawn_with_store(
+        Box::new(SteppingHostClock::new()),
+        HostTimingConfig {
+            interval: Duration::from_secs(60),
+            ..HostTimingConfig::default()
+        },
+        Arc::clone(&db),
+        Arc::clone(&event_bus),
+    ));
+
+    let mut handles = Vec::new();
+    for worker in 0..4 {
+        let monitor = Arc::clone(&monitor);
+        let bus = Arc::clone(&event_bus);
+        handles.push(tokio::spawn(async move {
+            for i in 0..15 {
+                let _ = monitor.poll_now("periodic");
+                bus.publish(Event::ExecutionTerminal {
+                    execution_id: format!("exec-{worker}-{i}"),
+                    task_id: format!("task-{worker}-{i}"),
+                    host_id: LOCAL_HOST_ID.to_owned(),
+                    pool_claim: None,
+                });
+            }
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+
+    // Wait for all 60 event-driven samples + 60 manual polls + 1 startup = 121 samples.
+    let expected_samples = 1 + 4 * 15 * 2;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let samples = db.list_host_clock_samples(window()).unwrap();
+        if samples.len() >= expected_samples {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for concurrent samples: got {}/{expected_samples}",
+            samples.len()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    monitor.abort();
+
+    // Query in SQLite insertion (rowid) order to verify strict serialization.
+    let conn = Connection::open(db.path()).unwrap();
+    let sample_rows: Vec<(String, i64)> = {
+        let mut stmt = conn
+            .prepare("SELECT id, continuous_ns FROM host_clock_samples ORDER BY rowid ASC")
+            .unwrap();
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    assert_eq!(sample_rows.len(), expected_samples);
+    for pair in sample_rows.windows(2) {
+        assert!(
+            pair[1].1 > pair[0].1,
+            "persisted samples must have strictly monotonic continuous_ns in insertion order: {pair:?}"
+        );
+    }
+
+    let bracket_rows: Vec<(Option<String>, Option<String>)> = {
+        let mut stmt = conn
+            .prepare("SELECT start_sample_id, end_sample_id FROM host_suspension_brackets ORDER BY rowid ASC")
+            .unwrap();
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    assert_eq!(bracket_rows.len(), expected_samples - 1);
+    for (idx, (start_id, end_id)) in bracket_rows.iter().enumerate() {
+        assert_eq!(
+            start_id.as_deref(),
+            Some(sample_rows[idx].0.as_str()),
+            "bracket {idx} start_sample_id must equal immediately preceding persisted sample"
+        );
+        assert_eq!(
+            end_id.as_deref(),
+            Some(sample_rows[idx + 1].0.as_str()),
+            "bracket {idx} end_sample_id must equal the newly persisted sample"
+        );
+    }
+
+    let session = db.latest_engine_host_session(LOCAL_HOST_ID).unwrap().unwrap();
+    assert_eq!(
+        session.last_observed_continuous_ns,
+        sample_rows.last().unwrap().1 as u64,
+        "session last_observed_continuous_ns must match the last persisted sample"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_clock_error_closes_session_as_uncertain_exit_without_confirmed_timestamp() {
+    let (_dir, db) = open_db();
+    let event_bus = Arc::clone(db.event_bus());
+    let db = Arc::new(db);
+    let clock = FakeHostClock::new(LOCAL_HOST_ID, "boot-1", BASE_WALL_MS);
+    let first = spawn_with_store(
+        Box::new(clock.clone()),
+        config(),
+        Arc::clone(&db),
+        Arc::clone(&event_bus),
+    );
+
+    clock.advance_awake(Duration::from_secs(5));
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::task::yield_now().await;
+    let last_observed = db
+        .latest_engine_host_session(LOCAL_HOST_ID)
+        .unwrap()
+        .unwrap()
+        .last_observed_wall_unix_ms;
+    assert_eq!(last_observed, BASE_WALL_MS + 5_000);
+
+    // Advance time, then fail the shutdown clock read.
+    clock.advance_awake(Duration::from_secs(10));
+    clock.set_error(Some(ClockError::SyscallFailed {
+        call: "CLOCK_MONOTONIC_RAW",
+        errno: Some(libc::EIO),
+        detail: "injected shutdown read error".to_owned(),
+    }));
+    first.record_shutdown("test");
+
+    let closed = db.latest_engine_host_session(LOCAL_HOST_ID).unwrap().unwrap();
+    assert_eq!(
+        closed.exit_kind,
+        EngineHostSessionExitKind::UncertainExit,
+        "failed shutdown read must not record orderly_shutdown"
+    );
+    assert!(
+        closed.shutdown_wall_unix_ms.is_none(),
+        "failed shutdown read must not copy stale last_observed into shutdown_wall_unix_ms"
+    );
+
+    // Clear the clock error and restart: availability interval must be unconfirmed.
+    clock.set_error(None);
+    clock.advance_awake(Duration::from_secs(20));
+    let second = spawn_with_store(Box::new(clock.clone()), config(), Arc::clone(&db), event_bus);
+    let intervals = db.list_engine_availability_intervals(window()).unwrap();
+    assert_eq!(intervals.len(), 1);
+    assert_eq!(intervals[0].kind, EngineAvailabilityKind::UncertainExit);
+    assert!(!intervals[0].confirmed);
+    assert_eq!(intervals[0].lower_bound_wall_unix_ms, last_observed);
+    second.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_persistence_error_does_not_claim_orderly_shutdown() {
+    let (_dir, db) = open_db();
+    let event_bus = Arc::clone(db.event_bus());
+    let db = Arc::new(db);
+    let clock = FakeHostClock::new(LOCAL_HOST_ID, "boot-1", BASE_WALL_MS);
+    let monitor = spawn_with_store(Box::new(clock.clone()), config(), Arc::clone(&db), event_bus);
+
+    clock.advance_awake(Duration::from_secs(5));
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::task::yield_now().await;
+
+    // Inject a DB failure specifically on the shutdown sample write.
+    let conn = Connection::open(db.path()).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_shutdown_sample
+         BEFORE INSERT ON host_clock_samples
+         WHEN NEW.trigger = 'shutdown'
+         BEGIN
+             SELECT RAISE(ABORT, 'injected shutdown persist failure');
+         END;",
+    )
+    .unwrap();
+
+    clock.advance_awake(Duration::from_secs(10));
+    monitor.record_shutdown("test");
+
+    let closed = db.latest_engine_host_session(LOCAL_HOST_ID).unwrap().unwrap();
+    assert_eq!(
+        closed.exit_kind,
+        EngineHostSessionExitKind::UncertainExit,
+        "failed shutdown persistence must fall back to uncertain_exit, never orderly_shutdown"
+    );
+    assert!(closed.shutdown_wall_unix_ms.is_none());
+    let samples = db.list_host_clock_samples(window()).unwrap();
+    assert!(
+        !samples
+            .iter()
+            .any(|sample| sample.trigger == HostClockSampleTrigger::Shutdown),
+        "failed atomic shutdown must not leave a partial shutdown sample"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn transient_first_session_failure_recovers_on_later_sample() {
+    let (_dir, db) = open_db();
+    let event_bus = Arc::clone(db.event_bus());
+    let db = Arc::new(db);
+    let conn = Connection::open(db.path()).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_first_session
+         BEFORE INSERT ON engine_host_sessions
+         BEGIN
+             SELECT RAISE(ABORT, 'transient db failure');
+         END;",
+    )
+    .unwrap();
+
+    let clock = FakeHostClock::new(LOCAL_HOST_ID, "boot-1", BASE_WALL_MS);
+    let monitor = spawn_with_store(Box::new(clock.clone()), config(), Arc::clone(&db), event_bus);
+    // Initial sample succeeded in-memory, but DB session creation failed.
+    assert_eq!(monitor.diagnostics().samples_taken, 1);
+    assert!(db.latest_engine_host_session(LOCAL_HOST_ID).unwrap().is_none());
+
+    // Restore the DB and advance one periodic interval.
+    conn.execute_batch("DROP TRIGGER fail_first_session;").unwrap();
+    clock.advance_awake(Duration::from_secs(5));
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::task::yield_now().await;
+
+    let session = db
+        .latest_engine_host_session(LOCAL_HOST_ID)
+        .unwrap()
+        .expect("persistence must recover and open a session on a later sample");
+    assert_eq!(session.exit_kind, EngineHostSessionExitKind::Live);
+    assert_eq!(
+        session.started_at_wall_unix_ms,
+        BASE_WALL_MS + 5_000,
+        "recovered session must anchor at the sample that actually committed"
+    );
+
+    // Next periodic tick persists a bracket anchored to the newly opened session.
+    clock.advance_awake(Duration::from_secs(5));
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::task::yield_now().await;
+    let brackets = db.list_host_suspension_brackets(window()).unwrap();
+    assert_eq!(brackets.len(), 1);
+    monitor.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn execution_boundary_capture_survives_mailbox_overflow_and_rapid_status_coalescing() {
+    let (_dir, db) = open_db();
+    let event_bus = Arc::clone(db.event_bus());
+    let db = Arc::new(db);
+    let clock = FakeHostClock::new(LOCAL_HOST_ID, "boot-1", BASE_WALL_MS);
+    let monitor = spawn_with_store(
+        Box::new(clock.clone()),
+        config(),
+        Arc::clone(&db),
+        Arc::clone(&event_bus),
+    );
+    tokio::task::yield_now().await;
+
+    // Rapid same-key ExecutionStatusChanged: "running" immediately followed by
+    // "waiting_human" before the subscriber wakes up would coalesce and lose
+    // "running" on the bounded bus, but must be preserved here.
+    event_bus.publish(Event::ExecutionStatusChanged {
+        execution_id: "exec-rapid".to_owned(),
+        task_id: "task-rapid".to_owned(),
+        status: "running".to_owned(),
+    });
+    event_bus.publish(Event::ExecutionStatusChanged {
+        execution_id: "exec-rapid".to_owned(),
+        task_id: "task-rapid".to_owned(),
+        status: "waiting_human".to_owned(),
+    });
+
+    // Burst > 256 ExecutionTerminal events without yielding to exceed the
+    // default bounded mailbox capacity.
+    const BURST: usize = 300;
+    for i in 0..BURST {
+        event_bus.publish(Event::ExecutionTerminal {
+            execution_id: format!("exec-burst-{i}"),
+            task_id: format!("task-burst-{i}"),
+            host_id: LOCAL_HOST_ID.to_owned(),
+            pool_claim: None,
+        });
+    }
+
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+
+    let samples = db.list_host_clock_samples(window()).unwrap();
+    assert!(
+        samples.iter().any(|sample| {
+            sample.trigger == HostClockSampleTrigger::ExecutionStart
+                && sample.execution_id.as_deref() == Some("exec-rapid")
+        }),
+        "rapid running->waiting_human transition must not coalesce away execution_start"
+    );
+    let burst_end_count = samples
+        .iter()
+        .filter(|sample| {
+            sample.trigger == HostClockSampleTrigger::ExecutionEnd
+                && sample
+                    .execution_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("exec-burst-"))
+        })
+        .count();
+    assert_eq!(
+        burst_end_count, BURST,
+        "all {BURST} execution_end events in a >256 burst must be captured without drops"
+    );
+    monitor.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn aborted_monitor_recovers_live_execution_with_fresh_execution_recovery_sample() {
+    let (_dir, db) = open_db();
+    let event_bus = Arc::clone(db.event_bus());
+    let db = Arc::new(db);
+    let clock = FakeHostClock::new(LOCAL_HOST_ID, "boot-1", BASE_WALL_MS);
+    let first = spawn_with_store(
+        Box::new(clock.clone()),
+        config(),
+        Arc::clone(&db),
+        Arc::clone(&event_bus),
+    );
+    tokio::task::yield_now().await;
+
+    let product = create_product(&db);
+    let task = create_test_chore(&db, &product, "live-recovery");
+    let execution = create_ready_chore_execution(&db, &task.id);
+    clock.advance_awake(Duration::from_secs(2));
+    db.start_execution_run(&execution.id, "worker-1", "repo-1", "lease-1", "ws-1", "/tmp/ws")
+        .unwrap();
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    first.abort();
+
+    clock.advance_awake(Duration::from_secs(20));
+    let second = spawn_with_store(Box::new(clock.clone()), config(), Arc::clone(&db), event_bus);
+    let second_session = db.latest_engine_host_session(LOCAL_HOST_ID).unwrap().unwrap();
+
+    let samples = db.list_host_clock_samples(window()).unwrap();
+    assert!(
+        samples
+            .iter()
+            .any(|sample| { sample.trigger == HostClockSampleTrigger::Recovery && sample.execution_id.is_none() }),
+        "cross-session recovery must store the copied previous-session anchor with execution_id=None"
+    );
+    assert!(
+        samples.iter().any(|sample| {
+            sample.trigger == HostClockSampleTrigger::ExecutionRecovery
+                && sample.execution_id.as_deref() == Some(execution.id.as_str())
+                && sample.sample.wall_unix_ms >= second_session.started_at_wall_unix_ms
+        }),
+        "restart recovery must persist a fresh execution_recovery sample for live executions at or after new session start; got {samples:?}"
+    );
+    second.abort();
 }

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use boss_engine_metrics_registry::Registry;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 
 use crate::event::{Event, EventKind};
 use crate::filter::TopicFilter;
@@ -148,6 +148,11 @@ struct Subscriber {
     mailbox: Arc<Mailbox>,
 }
 
+struct UnboundedSubscriber {
+    filter: TopicFilter,
+    tx: mpsc::UnboundedSender<Event>,
+}
+
 /// In-process, in-memory typed topic bus. `publish` fans an event out to
 /// every matching subscriber's bounded, coalescing mailbox: a later event
 /// for a (topic, key) that already has a pending event always overwrites
@@ -158,6 +163,11 @@ struct Subscriber {
 /// bus drops.
 pub struct EventBus {
     subscribers: Mutex<Vec<Subscriber>>,
+    /// Non-coalescing, non-dropping taps for audit/telemetry subscribers (such
+    /// as host-timing execution-boundary capture) that must observe every
+    /// authoritative post-commit transition without mailbox drops or
+    /// same-key coalescing.
+    unbounded_subscribers: Mutex<Vec<UnboundedSubscriber>>,
     /// When set, every dropped event increments
     /// `bus_events_dropped_total.<topic>` here. `None` (the default via
     /// [`EventBus::new`]) skips metrics entirely, e.g. for unit tests
@@ -175,6 +185,7 @@ impl EventBus {
     pub fn new() -> Self {
         Self {
             subscribers: Mutex::new(Vec::new()),
+            unbounded_subscribers: Mutex::new(Vec::new()),
             metrics: None,
         }
     }
@@ -183,6 +194,7 @@ impl EventBus {
     pub fn with_metrics(registry: Arc<Registry>) -> Self {
         Self {
             subscribers: Mutex::new(Vec::new()),
+            unbounded_subscribers: Mutex::new(Vec::new()),
             metrics: Some(registry),
         }
     }
@@ -190,6 +202,22 @@ impl EventBus {
     /// Subscribe with the default mailbox capacity.
     pub fn subscribe(&self, filter: TopicFilter) -> Subscription {
         self.subscribe_with_capacity(filter, DEFAULT_MAILBOX_CAPACITY)
+    }
+
+    /// Subscribe with a non-coalescing, unbounded channel that receives every
+    /// matching event in publish order without dropping at capacity or
+    /// overwriting earlier events with the same coalesce key.
+    ///
+    /// Reserved for lightweight capture consumers (such as host-timing
+    /// boundary sampling) that require lossless delivery of every authoritative
+    /// post-commit transition. Reconcilers should use [`Self::subscribe`].
+    pub fn subscribe_unbounded(&self, filter: TopicFilter) -> UnboundedSubscription {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.unbounded_subscribers
+            .lock()
+            .expect("event bus unbounded subscriber lock poisoned")
+            .push(UnboundedSubscriber { filter, tx });
+        UnboundedSubscription { rx }
     }
 
     /// Subscribe with an explicit bounded mailbox capacity. `capacity`
@@ -254,6 +282,18 @@ impl EventBus {
             }
         }
         drop(subscribers);
+        {
+            let mut unbounded = self
+                .unbounded_subscribers
+                .lock()
+                .expect("event bus unbounded subscriber lock poisoned");
+            unbounded.retain(|subscriber| !subscriber.tx.is_closed());
+            for subscriber in unbounded.iter() {
+                if subscriber.filter.matches(&event) {
+                    let _ = subscriber.tx.send(event.clone());
+                }
+            }
+        }
         if dropped > 0 {
             self.record_drop(event.kind(), dropped);
         }
@@ -287,5 +327,24 @@ impl Subscription {
     /// has been dropped and this subscription's mailbox has drained.
     pub async fn recv(&mut self) -> Option<Event> {
         self.mailbox.recv().await
+    }
+}
+
+/// Non-coalescing, unbounded subscription handle returned by
+/// [`EventBus::subscribe_unbounded`].
+pub struct UnboundedSubscription {
+    rx: mpsc::UnboundedReceiver<Event>,
+}
+
+impl UnboundedSubscription {
+    /// Await the next matching event. Returns `None` once the bus itself
+    /// has been dropped and the channel has drained.
+    pub async fn recv(&mut self) -> Option<Event> {
+        self.rx.recv().await
+    }
+
+    /// Drain one already-queued event without awaiting.
+    pub fn try_recv(&mut self) -> Result<Event, mpsc::error::TryRecvError> {
+        self.rx.try_recv()
     }
 }

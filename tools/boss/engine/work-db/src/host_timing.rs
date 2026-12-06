@@ -33,6 +33,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS engine_host_sessions (
             id TEXT PRIMARY KEY NOT NULL,
             host_id TEXT NOT NULL,
+            session_seq INTEGER NOT NULL DEFAULT 0,
             boot_id TEXT NOT NULL,
             machine_id TEXT,
             clock_pair TEXT NOT NULL,
@@ -53,6 +54,8 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             WHERE exit_kind = 'live';
         CREATE INDEX IF NOT EXISTS engine_host_sessions_host_started_idx
             ON engine_host_sessions(host_id, started_at_wall_unix_ms);
+        CREATE INDEX IF NOT EXISTS engine_host_sessions_host_seq_idx
+            ON engine_host_sessions(host_id, session_seq DESC);
 
         CREATE TABLE IF NOT EXISTS host_clock_samples (
             id TEXT PRIMARY KEY NOT NULL,
@@ -67,7 +70,8 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             awake_ns INTEGER NOT NULL,
             read_uncertainty_ns INTEGER NOT NULL,
             trigger TEXT NOT NULL CHECK (trigger IN (
-                'startup', 'periodic', 'shutdown', 'execution_start', 'execution_end', 'recovery'
+                'startup', 'periodic', 'shutdown', 'execution_start', 'execution_end',
+                'recovery', 'execution_recovery'
             )),
             execution_id TEXT
         );
@@ -84,6 +88,18 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             end_sample_id TEXT REFERENCES host_clock_samples(id) ON DELETE SET NULL,
             start_wall_unix_ms INTEGER NOT NULL,
             end_wall_unix_ms INTEGER NOT NULL,
+            window_start_wall_unix_ms INTEGER GENERATED ALWAYS AS (
+                CASE
+                    WHEN start_wall_unix_ms <= end_wall_unix_ms THEN start_wall_unix_ms
+                    ELSE end_wall_unix_ms
+                END
+            ) STORED,
+            window_end_wall_unix_ms INTEGER GENERATED ALWAYS AS (
+                CASE
+                    WHEN start_wall_unix_ms >= end_wall_unix_ms THEN start_wall_unix_ms
+                    ELSE end_wall_unix_ms
+                END
+            ) STORED,
             outcome TEXT NOT NULL CHECK (outcome IN ('measured', 'discontinuity')),
             clock_pair TEXT,
             units TEXT NOT NULL DEFAULT 'ns',
@@ -100,7 +116,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             discontinuity_kind TEXT
         );
         CREATE INDEX IF NOT EXISTS host_suspension_brackets_host_window_idx
-            ON host_suspension_brackets(host_id, start_wall_unix_ms, end_wall_unix_ms);
+            ON host_suspension_brackets(host_id, window_start_wall_unix_ms, window_end_wall_unix_ms);
 
         CREATE TABLE IF NOT EXISTS engine_availability_intervals (
             id TEXT PRIMARY KEY NOT NULL,
@@ -110,6 +126,18 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             kind TEXT NOT NULL CHECK (kind IN ('orderly_unavailable', 'uncertain_exit')),
             lower_bound_wall_unix_ms INTEGER NOT NULL,
             upper_bound_wall_unix_ms INTEGER NOT NULL,
+            window_start_wall_unix_ms INTEGER GENERATED ALWAYS AS (
+                CASE
+                    WHEN lower_bound_wall_unix_ms <= upper_bound_wall_unix_ms THEN lower_bound_wall_unix_ms
+                    ELSE upper_bound_wall_unix_ms
+                END
+            ) STORED,
+            window_end_wall_unix_ms INTEGER GENERATED ALWAYS AS (
+                CASE
+                    WHEN lower_bound_wall_unix_ms >= upper_bound_wall_unix_ms THEN lower_bound_wall_unix_ms
+                    ELSE upper_bound_wall_unix_ms
+                END
+            ) STORED,
             confirmed INTEGER NOT NULL CHECK (confirmed IN (0, 1)),
             recovery_bracket_id TEXT REFERENCES host_suspension_brackets(id) ON DELETE SET NULL
         );
@@ -117,7 +145,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             ON engine_availability_intervals(previous_session_id)
             WHERE previous_session_id IS NOT NULL;
         CREATE INDEX IF NOT EXISTS engine_availability_intervals_host_window_idx
-            ON engine_availability_intervals(host_id, lower_bound_wall_unix_ms, upper_bound_wall_unix_ms);",
+            ON engine_availability_intervals(host_id, window_start_wall_unix_ms, window_end_wall_unix_ms);",
     )?;
     conn.execute(
         "INSERT OR IGNORE INTO metadata (key, value) VALUES (?1, CAST(strftime('%s', 'now') AS INTEGER))",
@@ -134,7 +162,12 @@ pub enum HostClockSampleTrigger {
     Shutdown,
     ExecutionStart,
     ExecutionEnd,
+    /// Previous session's last-observed reading copied as the start anchor of a
+    /// cross-session recovery bracket (`execution_id` is `None`).
     Recovery,
+    /// Fresh clock reading taken on restart for an execution that is still live
+    /// (`execution_id` is `Some(...)`).
+    ExecutionRecovery,
 }
 
 impl HostClockSampleTrigger {
@@ -146,6 +179,7 @@ impl HostClockSampleTrigger {
             Self::ExecutionStart => "execution_start",
             Self::ExecutionEnd => "execution_end",
             Self::Recovery => "recovery",
+            Self::ExecutionRecovery => "execution_recovery",
         }
     }
 }
@@ -167,6 +201,7 @@ impl FromStr for HostClockSampleTrigger {
             "execution_start" => Ok(Self::ExecutionStart),
             "execution_end" => Ok(Self::ExecutionEnd),
             "recovery" => Ok(Self::Recovery),
+            "execution_recovery" => Ok(Self::ExecutionRecovery),
             other => bail!("unknown host clock sample trigger: {other}"),
         }
     }
@@ -287,6 +322,8 @@ impl FromStr for StoredHostTimingBracketOutcome {
 pub struct EngineHostSession {
     pub id: String,
     pub host_id: String,
+    #[builder(default)]
+    pub session_seq: i64,
     pub boot_id: String,
     pub machine_id: Option<String>,
     pub clock_pair: ClockPairKind,
@@ -391,6 +428,17 @@ pub struct PersistedHostTimingStep {
     pub bracket_id: Option<String>,
 }
 
+/// Atomic orderly-shutdown input: persists the freshly read shutdown sample,
+/// its optional bracket, and closes the session with that sample's clocks.
+#[derive(Debug, Clone, bon::Builder)]
+#[builder(on(String, into))]
+pub struct RecordOrderlyEngineShutdown {
+    pub session_id: String,
+    pub sample: HostClockSample,
+    pub start_sample_id: Option<String>,
+    pub outcome: Option<BracketOutcome>,
+}
+
 /// Bounded indexed window read.
 #[derive(Debug, Clone, bon::Builder)]
 #[builder(on(String, into))]
@@ -402,7 +450,7 @@ pub struct HostTimingWindowQuery {
     pub limit: i64,
 }
 
-const SESSION_COLUMNS: &str = "id, host_id, boot_id, machine_id, clock_pair, units,
+const SESSION_COLUMNS: &str = "id, host_id, session_seq, boot_id, machine_id, clock_pair, units,
      started_at_wall_unix_ms, last_observed_wall_unix_ms, last_observed_continuous_ns,
      last_observed_awake_ns, last_observed_read_uncertainty_ns, shutdown_wall_unix_ms,
      shutdown_continuous_ns, shutdown_awake_ns, shutdown_read_uncertainty_ns, exit_kind";
@@ -427,26 +475,6 @@ fn ns_u64(ns: i64) -> Result<u64> {
     u64::try_from(ns).context("stored clock nanosecond count is negative")
 }
 
-fn parse_clock_pair(raw: &str) -> Result<ClockPairKind> {
-    match raw {
-        "macos_raw_pair" => Ok(ClockPairKind::MacosRawPair),
-        "linux_boottime_pair" => Ok(ClockPairKind::LinuxBoottimePair),
-        "synthetic" => Ok(ClockPairKind::Synthetic),
-        other => bail!("unknown clock pair: {other}"),
-    }
-}
-
-fn parse_units(raw: &str) -> Result<ClockUnits> {
-    match raw {
-        "ns" => Ok(ClockUnits::Nanoseconds),
-        other => bail!("unknown clock units: {other}"),
-    }
-}
-
-fn parse_epoch_opt(raw: Option<&str>) -> Option<i64> {
-    raw.and_then(|value| value.trim().parse::<i64>().ok())
-}
-
 fn clamp_window_limit(limit: i64) -> i64 {
     if limit <= 0 {
         HOST_TIMING_WINDOW_QUERY_MAX
@@ -456,51 +484,52 @@ fn clamp_window_limit(limit: i64) -> i64 {
 }
 
 fn map_session(row: &Row<'_>) -> rusqlite::Result<EngineHostSession> {
-    let clock_pair_raw: String = row.get(4)?;
-    let clock_pair = parse_clock_pair(&clock_pair_raw).map_err(|err| {
-        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::from(err.to_string()))
-    })?;
-    let units_raw: String = row.get(5)?;
-    let units = parse_units(&units_raw).map_err(|err| {
+    let clock_pair_raw: String = row.get(5)?;
+    let clock_pair = clock_pair_raw.parse::<ClockPairKind>().map_err(|err| {
         rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::from(err.to_string()))
     })?;
-    let exit_raw: String = row.get(15)?;
-    let exit_kind = exit_raw.parse::<EngineHostSessionExitKind>().map_err(|err| {
-        rusqlite::Error::FromSqlConversionFailure(15, rusqlite::types::Type::Text, Box::from(err.to_string()))
+    let units_raw: String = row.get(6)?;
+    let units = units_raw.parse::<ClockUnits>().map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::from(err.to_string()))
     })?;
-    let last_continuous: i64 = row.get(8)?;
-    let last_awake: i64 = row.get(9)?;
-    let last_uncertainty: i64 = row.get(10)?;
-    let shutdown_continuous: Option<i64> = row.get(12)?;
-    let shutdown_awake: Option<i64> = row.get(13)?;
-    let shutdown_uncertainty: Option<i64> = row.get(14)?;
+    let exit_raw: String = row.get(16)?;
+    let exit_kind = exit_raw.parse::<EngineHostSessionExitKind>().map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(16, rusqlite::types::Type::Text, Box::from(err.to_string()))
+    })?;
+    let last_continuous: i64 = row.get(9)?;
+    let last_awake: i64 = row.get(10)?;
+    let last_uncertainty: i64 = row.get(11)?;
+    let shutdown_continuous: Option<i64> = row.get(13)?;
+    let shutdown_awake: Option<i64> = row.get(14)?;
+    let shutdown_uncertainty: Option<i64> = row.get(15)?;
     Ok(EngineHostSession {
         id: row.get(0)?,
         host_id: row.get(1)?,
-        boot_id: row.get(2)?,
-        machine_id: row.get(3)?,
+        session_seq: row.get(2)?,
+        boot_id: row.get(3)?,
+        machine_id: row.get(4)?,
         clock_pair,
         units,
-        started_at_wall_unix_ms: row.get(6)?,
-        last_observed_wall_unix_ms: row.get(7)?,
+        started_at_wall_unix_ms: row.get(7)?,
+        last_observed_wall_unix_ms: row.get(8)?,
         last_observed_continuous_ns: ns_u64(last_continuous).map_err(|err| {
-            rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Integer, Box::from(err.to_string()))
-        })?,
-        last_observed_awake_ns: ns_u64(last_awake).map_err(|err| {
             rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Integer, Box::from(err.to_string()))
         })?,
-        last_observed_read_uncertainty_ns: ns_u64(last_uncertainty).map_err(|err| {
+        last_observed_awake_ns: ns_u64(last_awake).map_err(|err| {
             rusqlite::Error::FromSqlConversionFailure(10, rusqlite::types::Type::Integer, Box::from(err.to_string()))
         })?,
-        shutdown_wall_unix_ms: row.get(11)?,
-        shutdown_continuous_ns: shutdown_continuous.map(ns_u64).transpose().map_err(|err| {
-            rusqlite::Error::FromSqlConversionFailure(12, rusqlite::types::Type::Integer, Box::from(err.to_string()))
+        last_observed_read_uncertainty_ns: ns_u64(last_uncertainty).map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Integer, Box::from(err.to_string()))
         })?,
-        shutdown_awake_ns: shutdown_awake.map(ns_u64).transpose().map_err(|err| {
+        shutdown_wall_unix_ms: row.get(12)?,
+        shutdown_continuous_ns: shutdown_continuous.map(ns_u64).transpose().map_err(|err| {
             rusqlite::Error::FromSqlConversionFailure(13, rusqlite::types::Type::Integer, Box::from(err.to_string()))
         })?,
-        shutdown_read_uncertainty_ns: shutdown_uncertainty.map(ns_u64).transpose().map_err(|err| {
+        shutdown_awake_ns: shutdown_awake.map(ns_u64).transpose().map_err(|err| {
             rusqlite::Error::FromSqlConversionFailure(14, rusqlite::types::Type::Integer, Box::from(err.to_string()))
+        })?,
+        shutdown_read_uncertainty_ns: shutdown_uncertainty.map(ns_u64).transpose().map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(15, rusqlite::types::Type::Integer, Box::from(err.to_string()))
         })?,
         exit_kind,
     })
@@ -508,11 +537,11 @@ fn map_session(row: &Row<'_>) -> rusqlite::Result<EngineHostSession> {
 
 fn map_sample(row: &Row<'_>) -> rusqlite::Result<StoredHostClockSample> {
     let clock_pair_raw: String = row.get(5)?;
-    let clock_pair = parse_clock_pair(&clock_pair_raw).map_err(|err| {
+    let clock_pair = clock_pair_raw.parse::<ClockPairKind>().map_err(|err| {
         rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::from(err.to_string()))
     })?;
     let units_raw: String = row.get(6)?;
-    let units = parse_units(&units_raw).map_err(|err| {
+    let units = units_raw.parse::<ClockUnits>().map_err(|err| {
         rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::from(err.to_string()))
     })?;
     let trigger_raw: String = row.get(11)?;
@@ -564,13 +593,13 @@ fn map_bracket(row: &Row<'_>) -> rusqlite::Result<StoredHostTimingBracket> {
     let clock_pair_raw: Option<String> = row.get(8)?;
     let clock_pair = clock_pair_raw
         .as_deref()
-        .map(parse_clock_pair)
+        .map(str::parse::<ClockPairKind>)
         .transpose()
         .map_err(|err| {
             rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::from(err.to_string()))
         })?;
     let units_raw: String = row.get(9)?;
-    let units = parse_units(&units_raw).map_err(|err| {
+    let units = units_raw.parse::<ClockUnits>().map_err(|err| {
         rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Text, Box::from(err.to_string()))
     })?;
     let discontinuity_raw: Option<String> = row.get(20)?;
@@ -666,10 +695,28 @@ fn map_availability(row: &Row<'_>) -> rusqlite::Result<EngineAvailabilityInterva
     })
 }
 
-fn last_observed_sample(session: &EngineHostSession) -> HostClockSample {
+fn recovery_anchor_sample(session: &EngineHostSession) -> HostClockSample {
     let mut identity = HostIdentity::new(session.host_id.clone(), session.boot_id.clone());
     if let Some(machine_id) = &session.machine_id {
         identity = identity.with_machine_id(machine_id.clone());
+    }
+    if session.exit_kind == EngineHostSessionExitKind::OrderlyShutdown
+        && let (Some(wall), Some(continuous), Some(awake), Some(uncertainty)) = (
+            session.shutdown_wall_unix_ms,
+            session.shutdown_continuous_ns,
+            session.shutdown_awake_ns,
+            session.shutdown_read_uncertainty_ns,
+        )
+    {
+        return HostClockSample {
+            identity,
+            clock_pair: session.clock_pair,
+            units: session.units,
+            wall_unix_ms: wall,
+            continuous_ns: continuous,
+            awake_ns: awake,
+            read_uncertainty_ns: uncertainty,
+        };
     }
     HostClockSample {
         identity,
@@ -719,7 +766,9 @@ fn touch_session_last_observed(
     session_id: &str,
     sample: &HostClockSample,
 ) -> Result<()> {
-    let updated = tx.execute(
+    // Only advance last-observed clocks while the session is still live, and
+    // never move continuous_ns backwards within the same (boot_id, clock_pair).
+    tx.execute(
         "UPDATE engine_host_sessions
          SET last_observed_wall_unix_ms = ?2,
              last_observed_continuous_ns = ?3,
@@ -729,7 +778,13 @@ fn touch_session_last_observed(
              machine_id = ?7,
              clock_pair = ?8,
              units = ?9
-         WHERE id = ?1",
+         WHERE id = ?1
+           AND exit_kind = 'live'
+           AND (
+               boot_id != ?6
+               OR clock_pair != ?8
+               OR ?3 >= last_observed_continuous_ns
+           )",
         params![
             session_id,
             sample.wall_unix_ms,
@@ -742,7 +797,6 @@ fn touch_session_last_observed(
             sample.units.as_str(),
         ],
     )?;
-    anyhow::ensure!(updated == 1, "engine host session {session_id} was not found");
     Ok(())
 }
 
@@ -846,13 +900,44 @@ fn load_latest_session(conn: &Connection, host_id: &str) -> Result<Option<Engine
             &format!(
                 "SELECT {SESSION_COLUMNS} FROM engine_host_sessions
                  WHERE host_id = ?1
-                 ORDER BY started_at_wall_unix_ms DESC, id DESC
+                 ORDER BY session_seq DESC, rowid DESC
                  LIMIT 1"
             ),
             params![host_id],
             map_session,
         )
         .optional()?)
+}
+
+fn availability_interval_exists(conn: &Connection, previous_session_id: &str) -> Result<bool> {
+    let exists: i64 = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM engine_availability_intervals
+             WHERE previous_session_id = ?1
+         )",
+        params![previous_session_id],
+        |row| row.get(0),
+    )?;
+    Ok(exists != 0)
+}
+
+fn next_session_seq(tx: &rusqlite::Transaction<'_>, host_id: &str) -> Result<i64> {
+    let seq: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(session_seq), 0) + 1 FROM engine_host_sessions WHERE host_id = ?1",
+        params![host_id],
+        |row| row.get(0),
+    )?;
+    Ok(seq)
+}
+
+fn close_all_live_sessions_uncertain(tx: &rusqlite::Transaction<'_>, host_id: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE engine_host_sessions
+         SET exit_kind = 'uncertain_exit'
+         WHERE host_id = ?1 AND exit_kind = 'live'",
+        params![host_id],
+    )?;
+    Ok(())
 }
 
 fn load_bracket(conn: &Connection, bracket_id: &str) -> Result<StoredHostTimingBracket> {
@@ -871,17 +956,6 @@ fn load_availability(conn: &Connection, interval_id: &str) -> Result<EngineAvail
         map_availability,
     )
     .with_context(|| format!("engine availability interval {interval_id} was not found"))
-}
-
-fn close_live_session_uncertain(tx: &rusqlite::Transaction<'_>, session_id: &str) -> Result<()> {
-    let updated = tx.execute(
-        "UPDATE engine_host_sessions
-         SET exit_kind = 'uncertain_exit'
-         WHERE id = ?1 AND exit_kind = 'live'",
-        params![session_id],
-    )?;
-    anyhow::ensure!(updated == 1, "engine host session {session_id} was not live");
-    Ok(())
 }
 
 #[derive(bon::Builder)]
@@ -917,59 +991,89 @@ fn insert_availability_in_tx(tx: &rusqlite::Transaction<'_>, insert: Availabilit
     Ok(id)
 }
 
+fn insert_bracket_for_step_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+    sample: &HostClockSample,
+    start_sample_id: Option<&str>,
+    end_sample_id: &str,
+    outcome: &BracketOutcome,
+) -> Result<String> {
+    let start_wall = if let Some(start_id) = start_sample_id {
+        tx.query_row(
+            "SELECT wall_unix_ms FROM host_clock_samples WHERE id = ?1",
+            params![start_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(sample.wall_unix_ms)
+    } else {
+        sample.wall_unix_ms
+    };
+    insert_outcome_in_tx(
+        tx,
+        BracketInsert {
+            session_id,
+            host_id: &sample.identity.host_id,
+            start_sample_id,
+            end_sample_id: Some(end_sample_id),
+            start_wall_unix_ms: start_wall,
+            end_wall_unix_ms: sample.wall_unix_ms,
+            outcome,
+        },
+    )
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Unix epoch seconds when host-timing instrumentation was installed, or
     /// `None` if the stamp is absent.
     pub fn host_timing_since(&self) -> Result<Option<i64>> {
         let conn = self.connect()?;
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT value FROM metadata WHERE key = ?1",
-                params![HOST_TIMING_SINCE_METADATA_KEY],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(parse_epoch_opt(raw.as_deref()))
+        read_metadata_epoch(&conn, HOST_TIMING_SINCE_METADATA_KEY)
     }
 
-    /// Most recently started session for `host_id`.
+    /// Most recently started session for `host_id` (by monotonic sequence /
+    /// insertion order, immune to backward wall-clock steps).
     pub fn latest_engine_host_session(&self, host_id: &str) -> Result<Option<EngineHostSession>> {
         let conn = self.connect()?;
         load_latest_session(&conn, host_id)
     }
 
-    /// Close any previous live/orderly session, record availability bounds,
-    /// and open a new live session around `input.sample`.
+    /// Close any previous live session, record availability bounds for the
+    /// immediately preceding session if not yet recovered, and open a new live
+    /// session around `input.sample`.
     ///
-    /// A leftover live session is treated as an uncertain exit bounded by
-    /// last-observed → this startup. An orderly shutdown becomes a confirmed
-    /// unavailability interval. Same-boot recovery may store a measured
-    /// suspension quantity; a reboot or clock reset stores a discontinuity
-    /// instead of sleep.
+    /// A leftover live session (or a session closed as `uncertain_exit` after a
+    /// failed shutdown read) is treated as an unconfirmed uncertain exit
+    /// bounded by last-observed → this startup. An orderly shutdown with a
+    /// persisted shutdown sample becomes a confirmed unavailability interval.
+    /// Same-boot recovery may store a measured suspension quantity; a reboot or
+    /// clock reset stores a discontinuity instead of sleep.
     pub fn begin_engine_host_session(&self, input: OpenEngineHostSession) -> Result<BeginEngineHostSessionOutcome> {
         let sample = input.sample;
         let host_id = sample.identity.host_id.clone();
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous = load_latest_session(&tx, &host_id)?;
-        if let Some(previous) = &previous
-            && previous.exit_kind == EngineHostSessionExitKind::Live
-        {
-            close_live_session_uncertain(&tx, &previous.id)?;
-        }
+        let session_seq = next_session_seq(&tx, &host_id)?;
+        // Close any leftover live row for this host regardless of wall-clock
+        // ordering so a backward wall step can never wedge future startups on
+        // the unique live-session index.
+        close_all_live_sessions_uncertain(&tx, &host_id)?;
 
         let session_id = next_id("ehs");
         tx.execute(
             "INSERT INTO engine_host_sessions (
-                 id, host_id, boot_id, machine_id, clock_pair, units,
+                 id, host_id, session_seq, boot_id, machine_id, clock_pair, units,
                  started_at_wall_unix_ms, last_observed_wall_unix_ms,
                  last_observed_continuous_ns, last_observed_awake_ns,
                  last_observed_read_uncertainty_ns, exit_kind
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9, ?10, 'live')",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10, ?11, 'live')",
             params![
                 session_id,
                 host_id,
+                session_seq,
                 sample.identity.boot_id,
                 sample.identity.machine_id,
                 sample.clock_pair.as_str(),
@@ -982,76 +1086,70 @@ impl WorkDb {
         )?;
 
         let mut recovered = None;
-        if let Some(previous) = previous {
-            match previous.exit_kind {
-                EngineHostSessionExitKind::Live | EngineHostSessionExitKind::OrderlyShutdown => {
-                    let previous_last = last_observed_sample(&previous);
-                    let recovery_sample_id =
-                        insert_sample_in_tx(&tx, &session_id, &previous_last, HostClockSampleTrigger::Recovery, None)?;
-                    let startup_sample_id =
-                        insert_sample_in_tx(&tx, &session_id, &sample, HostClockSampleTrigger::Startup, None)?;
-                    let recovery_outcome = evaluate_bracket(&previous_last, &sample, &input.bracket);
-                    let recovery_bracket_id = insert_outcome_in_tx(
-                        &tx,
-                        BracketInsert {
-                            session_id: &session_id,
-                            host_id: &host_id,
-                            start_sample_id: Some(&recovery_sample_id),
-                            end_sample_id: Some(&startup_sample_id),
-                            start_wall_unix_ms: previous_last.wall_unix_ms,
-                            end_wall_unix_ms: sample.wall_unix_ms,
-                            outcome: &recovery_outcome,
-                        },
-                    )?;
-                    let kind = match previous.exit_kind {
-                        EngineHostSessionExitKind::OrderlyShutdown => EngineAvailabilityKind::OrderlyUnavailable,
-                        EngineHostSessionExitKind::Live | EngineHostSessionExitKind::UncertainExit => {
-                            EngineAvailabilityKind::UncertainExit
-                        }
-                    };
-                    let lower = match previous.exit_kind {
-                        EngineHostSessionExitKind::OrderlyShutdown => previous
-                            .shutdown_wall_unix_ms
-                            .unwrap_or(previous.last_observed_wall_unix_ms),
-                        EngineHostSessionExitKind::Live | EngineHostSessionExitKind::UncertainExit => {
-                            previous.last_observed_wall_unix_ms
-                        }
-                    };
-                    let interval_id = insert_availability_in_tx(
-                        &tx,
-                        AvailabilityInsert {
-                            host_id: &host_id,
-                            previous_session_id: &previous.id,
-                            next_session_id: &session_id,
-                            kind,
-                            lower_bound_wall_unix_ms: lower,
-                            upper_bound_wall_unix_ms: sample.wall_unix_ms,
-                            recovery_bracket_id: Some(&recovery_bracket_id),
-                        },
-                    )?;
-                    let previous_exit_kind = match previous.exit_kind {
-                        EngineHostSessionExitKind::Live => EngineHostSessionExitKind::UncertainExit,
-                        other => other,
-                    };
-                    recovered = Some(RecoveredEngineGap {
-                        previous_session_id: previous.id,
-                        previous_exit_kind,
-                        availability: load_availability(&tx, &interval_id)?,
-                        recovery_bracket: Some(load_bracket(&tx, &recovery_bracket_id)?),
-                    });
-                    let session = load_session(&tx, &session_id)?;
-                    tx.commit()?;
-                    return Ok(BeginEngineHostSessionOutcome {
-                        session,
-                        startup_sample_id,
-                        recovered,
-                    });
+        if let Some(previous) = previous
+            && !availability_interval_exists(&tx, &previous.id)?
+        {
+            let previous_anchor = recovery_anchor_sample(&previous);
+            let recovery_sample_id = insert_sample_in_tx(
+                &tx,
+                &session_id,
+                &previous_anchor,
+                HostClockSampleTrigger::Recovery,
+                None,
+            )?;
+            let startup_sample_id =
+                insert_sample_in_tx(&tx, &session_id, &sample, HostClockSampleTrigger::Startup, None)?;
+            let recovery_outcome = evaluate_bracket(&previous_anchor, &sample, &input.bracket);
+            let recovery_bracket_id = insert_outcome_in_tx(
+                &tx,
+                BracketInsert {
+                    session_id: &session_id,
+                    host_id: &host_id,
+                    start_sample_id: Some(&recovery_sample_id),
+                    end_sample_id: Some(&startup_sample_id),
+                    start_wall_unix_ms: previous_anchor.wall_unix_ms,
+                    end_wall_unix_ms: sample.wall_unix_ms,
+                    outcome: &recovery_outcome,
+                },
+            )?;
+            let (kind, lower) = match (previous.exit_kind, previous.shutdown_wall_unix_ms) {
+                (EngineHostSessionExitKind::OrderlyShutdown, Some(shutdown_wall)) => {
+                    (EngineAvailabilityKind::OrderlyUnavailable, shutdown_wall)
                 }
-                EngineHostSessionExitKind::UncertainExit => {
-                    // Latest session was already recovered. Do not insert a
-                    // second availability interval for the same previous row.
-                }
-            }
+                _ => (
+                    EngineAvailabilityKind::UncertainExit,
+                    previous.last_observed_wall_unix_ms,
+                ),
+            };
+            let interval_id = insert_availability_in_tx(
+                &tx,
+                AvailabilityInsert {
+                    host_id: &host_id,
+                    previous_session_id: &previous.id,
+                    next_session_id: &session_id,
+                    kind,
+                    lower_bound_wall_unix_ms: lower,
+                    upper_bound_wall_unix_ms: sample.wall_unix_ms,
+                    recovery_bracket_id: Some(&recovery_bracket_id),
+                },
+            )?;
+            let previous_exit_kind = match previous.exit_kind {
+                EngineHostSessionExitKind::Live => EngineHostSessionExitKind::UncertainExit,
+                other => other,
+            };
+            recovered = Some(RecoveredEngineGap {
+                previous_session_id: previous.id,
+                previous_exit_kind,
+                availability: load_availability(&tx, &interval_id)?,
+                recovery_bracket: Some(load_bracket(&tx, &recovery_bracket_id)?),
+            });
+            let session = load_session(&tx, &session_id)?;
+            tx.commit()?;
+            return Ok(BeginEngineHostSessionOutcome {
+                session,
+                startup_sample_id,
+                recovered,
+            });
         }
 
         let startup_sample_id = insert_sample_in_tx(&tx, &session_id, &sample, HostClockSampleTrigger::Startup, None)?;
@@ -1064,11 +1162,20 @@ impl WorkDb {
         })
     }
 
-    /// Persist one sample, refresh the session's last-observed clocks, and
-    /// store a measured bracket or discontinuity when `outcome` is present.
+    /// Persist one sample, refresh the session's last-observed clocks
+    /// monotonically, and store a measured bracket or discontinuity when
+    /// `outcome` is present. Rejects writes to sessions that are no longer
+    /// `live`.
     pub fn persist_host_timing_step(&self, step: PersistHostTimingStep) -> Result<PersistedHostTimingStep> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let session = load_session(&tx, &step.session_id)?;
+        anyhow::ensure!(
+            session.exit_kind == EngineHostSessionExitKind::Live,
+            "engine host session {} is not live (exit_kind={})",
+            step.session_id,
+            session.exit_kind.as_str()
+        );
         let sample_id = insert_sample_in_tx(
             &tx,
             &step.session_id,
@@ -1078,28 +1185,13 @@ impl WorkDb {
         )?;
         touch_session_last_observed(&tx, &step.session_id, &step.sample)?;
         let bracket_id = if let Some(outcome) = &step.outcome {
-            let start_wall = if let Some(start_id) = &step.start_sample_id {
-                tx.query_row(
-                    "SELECT wall_unix_ms FROM host_clock_samples WHERE id = ?1",
-                    params![start_id],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .unwrap_or(step.sample.wall_unix_ms)
-            } else {
-                step.sample.wall_unix_ms
-            };
-            Some(insert_outcome_in_tx(
+            Some(insert_bracket_for_step_in_tx(
                 &tx,
-                BracketInsert {
-                    session_id: &step.session_id,
-                    host_id: &step.sample.identity.host_id,
-                    start_sample_id: step.start_sample_id.as_deref(),
-                    end_sample_id: Some(&sample_id),
-                    start_wall_unix_ms: start_wall,
-                    end_wall_unix_ms: step.sample.wall_unix_ms,
-                    outcome,
-                },
+                &step.session_id,
+                &step.sample,
+                step.start_sample_id.as_deref(),
+                &sample_id,
+                outcome,
             )?)
         } else {
             None
@@ -1108,29 +1200,82 @@ impl WorkDb {
         Ok(PersistedHostTimingStep { sample_id, bracket_id })
     }
 
-    /// Mark a live session as an orderly shutdown using its last observed sample.
-    /// Idempotent when the session is already `orderly_shutdown`.
-    pub fn record_orderly_engine_shutdown(&self, session_id: &str) -> Result<EngineHostSession> {
+    /// Atomically persist a freshly read shutdown sample (and optional bracket)
+    /// and mark the live session as `orderly_shutdown` using that sample's
+    /// clocks. Never promotes an older `last_observed_*` reading into a
+    /// confirmed shutdown timestamp. Idempotent when the session is already
+    /// `orderly_shutdown`.
+    pub fn record_orderly_engine_shutdown(&self, input: RecordOrderlyEngineShutdown) -> Result<EngineHostSession> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing = load_session(&tx, session_id)?;
+        let existing = load_session(&tx, &input.session_id)?;
         match existing.exit_kind {
             EngineHostSessionExitKind::OrderlyShutdown => {
                 tx.commit()?;
                 return Ok(existing);
             }
             EngineHostSessionExitKind::UncertainExit => {
-                bail!("engine host session {session_id} already ended as an uncertain exit");
+                bail!(
+                    "engine host session {} already ended as an uncertain exit",
+                    input.session_id
+                );
             }
             EngineHostSessionExitKind::Live => {}
+        }
+        let sample_id = insert_sample_in_tx(
+            &tx,
+            &input.session_id,
+            &input.sample,
+            HostClockSampleTrigger::Shutdown,
+            None,
+        )?;
+        touch_session_last_observed(&tx, &input.session_id, &input.sample)?;
+        if let Some(outcome) = &input.outcome {
+            insert_bracket_for_step_in_tx(
+                &tx,
+                &input.session_id,
+                &input.sample,
+                input.start_sample_id.as_deref(),
+                &sample_id,
+                outcome,
+            )?;
         }
         tx.execute(
             "UPDATE engine_host_sessions
              SET exit_kind = 'orderly_shutdown',
-                 shutdown_wall_unix_ms = last_observed_wall_unix_ms,
-                 shutdown_continuous_ns = last_observed_continuous_ns,
-                 shutdown_awake_ns = last_observed_awake_ns,
-                 shutdown_read_uncertainty_ns = last_observed_read_uncertainty_ns
+                 shutdown_wall_unix_ms = ?2,
+                 shutdown_continuous_ns = ?3,
+                 shutdown_awake_ns = ?4,
+                 shutdown_read_uncertainty_ns = ?5
+             WHERE id = ?1 AND exit_kind = 'live'",
+            params![
+                input.session_id,
+                input.sample.wall_unix_ms,
+                ns_i64(input.sample.continuous_ns)?,
+                ns_i64(input.sample.awake_ns)?,
+                ns_i64(input.sample.read_uncertainty_ns)?,
+            ],
+        )?;
+        let session = load_session(&tx, &input.session_id)?;
+        tx.commit()?;
+        Ok(session)
+    }
+
+    /// Close a live session as `uncertain_exit` without recording `shutdown_*`
+    /// timestamps (used when a final shutdown clock read or orderly-shutdown
+    /// persistence fails so the ledger never invents a confirmed shutdown
+    /// edge from a stale observation).
+    pub fn record_uncertain_engine_shutdown(&self, session_id: &str) -> Result<EngineHostSession> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = load_session(&tx, session_id)?;
+        if existing.exit_kind != EngineHostSessionExitKind::Live {
+            tx.commit()?;
+            return Ok(existing);
+        }
+        tx.execute(
+            "UPDATE engine_host_sessions
+             SET exit_kind = 'uncertain_exit'
              WHERE id = ?1 AND exit_kind = 'live'",
             params![session_id],
         )?;
@@ -1175,16 +1320,17 @@ impl WorkDb {
         Ok(rows)
     }
 
-    /// Suspension brackets overlapping `[start, end]` for `query.host_id`.
+    /// Suspension brackets overlapping `[start, end]` for `query.host_id`,
+    /// including reversed windows caused by backward wall-clock steps.
     pub fn list_host_suspension_brackets(&self, query: HostTimingWindowQuery) -> Result<Vec<StoredHostTimingBracket>> {
         let conn = self.connect()?;
         let limit = clamp_window_limit(query.limit);
         let mut stmt = conn.prepare(&format!(
             "SELECT {BRACKET_COLUMNS} FROM host_suspension_brackets
              WHERE host_id = ?1
-               AND end_wall_unix_ms >= ?2
-               AND start_wall_unix_ms <= ?3
-             ORDER BY start_wall_unix_ms ASC, id ASC
+               AND window_end_wall_unix_ms >= ?2
+               AND window_start_wall_unix_ms <= ?3
+             ORDER BY window_start_wall_unix_ms ASC, id ASC
              LIMIT ?4"
         ))?;
         let rows = stmt
@@ -1196,7 +1342,9 @@ impl WorkDb {
         Ok(rows)
     }
 
-    /// Engine-availability intervals overlapping `[start, end]` for `query.host_id`.
+    /// Engine-availability intervals overlapping `[start, end]` for
+    /// `query.host_id`, including reversed windows caused by backward
+    /// wall-clock steps.
     pub fn list_engine_availability_intervals(
         &self,
         query: HostTimingWindowQuery,
@@ -1206,9 +1354,9 @@ impl WorkDb {
         let mut stmt = conn.prepare(&format!(
             "SELECT {AVAILABILITY_COLUMNS} FROM engine_availability_intervals
              WHERE host_id = ?1
-               AND upper_bound_wall_unix_ms >= ?2
-               AND lower_bound_wall_unix_ms <= ?3
-             ORDER BY lower_bound_wall_unix_ms ASC, id ASC
+               AND window_end_wall_unix_ms >= ?2
+               AND window_start_wall_unix_ms <= ?3
+             ORDER BY window_start_wall_unix_ms ASC, id ASC
              LIMIT ?4"
         ))?;
         let rows = stmt

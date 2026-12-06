@@ -1,6 +1,6 @@
 use boss_host_suspension::{
     BracketConfig, BracketDiscontinuity, BracketOutcome, ClockPairKind, ClockUnits, HostClockSample, HostIdentity,
-    LOCAL_HOST_ID, SampleBracket, evaluate_bracket,
+    LOCAL_HOST_ID, evaluate_bracket,
 };
 
 use super::*;
@@ -97,21 +97,31 @@ fn first_session_persists_startup_sample_without_availability_gap() {
 #[test]
 fn orderly_shutdown_then_restart_records_confirmed_unavailability() {
     let db = WorkDb::open_in_memory().unwrap();
-    let first = open_session(&db, sample("boot-1", BASE_WALL_MS, 1_000, 1_000));
-    db.persist_host_timing_step(
-        PersistHostTimingStep::builder()
-            .session_id(first.session.id.clone())
-            .sample(sample("boot-1", BASE_WALL_MS + 15_000, 16_000_000_000, 16_000_000_000))
-            .trigger(HostClockSampleTrigger::Shutdown)
-            .start_sample_id(first.startup_sample_id.clone())
-            .build(),
-    )
-    .unwrap();
-    let shutdown = db.record_orderly_engine_shutdown(&first.session.id).unwrap();
+    let first_sample = sample("boot-1", BASE_WALL_MS, 1_000, 1_000);
+    let first = open_session(&db, first_sample.clone());
+    let shutdown_sample = sample("boot-1", BASE_WALL_MS + 15_000, 16_000_000_000, 16_000_000_000);
+    let shutdown_outcome = evaluate_bracket(&first_sample, &shutdown_sample, &BracketConfig::default());
+    let shutdown = db
+        .record_orderly_engine_shutdown(
+            RecordOrderlyEngineShutdown::builder()
+                .session_id(first.session.id.clone())
+                .sample(shutdown_sample.clone())
+                .start_sample_id(first.startup_sample_id.clone())
+                .outcome(shutdown_outcome)
+                .build(),
+        )
+        .unwrap();
     assert_eq!(shutdown.exit_kind, EngineHostSessionExitKind::OrderlyShutdown);
     assert_eq!(shutdown.shutdown_wall_unix_ms, Some(BASE_WALL_MS + 15_000));
     assert_eq!(
-        db.record_orderly_engine_shutdown(&first.session.id).unwrap().id,
+        db.record_orderly_engine_shutdown(
+            RecordOrderlyEngineShutdown::builder()
+                .session_id(first.session.id.clone())
+                .sample(shutdown_sample)
+                .build(),
+        )
+        .unwrap()
+        .id,
         shutdown.id,
         "orderly shutdown is idempotent"
     );
@@ -314,20 +324,237 @@ fn unique_live_session_is_enforced_per_host() {
 
 #[test]
 fn measured_bracket_never_stores_sleep_edges() {
-    let bracket = SampleBracket::builder()
-        .identity(HostIdentity::new(LOCAL_HOST_ID, "boot-1"))
-        .clock_pair(ClockPairKind::Synthetic)
-        .start_wall_unix_ms(BASE_WALL_MS)
-        .end_wall_unix_ms(BASE_WALL_MS + 60_000)
-        .continuous_delta_ns(60_000_000_000)
-        .awake_delta_ns(10_000_000_000)
-        .suspended_ns(50_000_000_000)
-        .suspended_min_ns(49_999_000_000)
-        .suspended_max_ns(50_001_000_000)
-        .read_uncertainty_ns(2_000)
-        .build();
-    let encoded = serde_json::to_value(&bracket).unwrap();
-    assert!(encoded.get("sleep_start").is_none());
-    assert!(encoded.get("sleep_end").is_none());
-    assert_eq!(bracket.suspended_ms(), 50_000);
+    let db = WorkDb::open_in_memory().unwrap();
+    let start = sample("boot-1", BASE_WALL_MS, 10_000_000_000, 10_000_000_000);
+    let end = sample("boot-1", BASE_WALL_MS + 60_000, 70_000_000_000, 20_000_000_000);
+    let session = open_session(&db, start.clone());
+    let outcome = evaluate_bracket(&start, &end, &BracketConfig::default());
+    assert!(matches!(outcome, BracketOutcome::Measured(_)));
+    db.persist_host_timing_step(
+        PersistHostTimingStep::builder()
+            .session_id(session.session.id.clone())
+            .sample(end)
+            .trigger(HostClockSampleTrigger::Periodic)
+            .start_sample_id(session.startup_sample_id)
+            .outcome(outcome)
+            .build(),
+    )
+    .unwrap();
+
+    let brackets = db
+        .list_host_suspension_brackets(window(BASE_WALL_MS, BASE_WALL_MS + 60_000))
+        .unwrap();
+    assert_eq!(brackets.len(), 1);
+    assert_eq!(brackets[0].measured.as_ref().unwrap().suspended_ms(), 50_000);
+
+    let conn = db.connect().unwrap();
+    let mut stmt = conn.prepare("PRAGMA table_info(host_suspension_brackets)").unwrap();
+    let columns: Vec<String> = stmt
+        .query_map([], |row| row.get(1))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert!(
+        !columns.iter().any(|col| col.contains("sleep")),
+        "host_suspension_brackets must never store sleep_start/sleep_end columns; got {columns:?}"
+    );
+}
+
+#[test]
+fn three_session_crash_with_backward_wall_step_recovers_latest_by_sequence() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let first = open_session(&db, sample("boot-1", BASE_WALL_MS, 10_000_000_000, 10_000_000_000));
+    assert_eq!(first.session.session_seq, 1);
+
+    // Wall clock steps backwards by 2 minutes; second session starts and then crashes while live.
+    let second = open_session(
+        &db,
+        sample("boot-1", BASE_WALL_MS - 120_000, 20_000_000_000, 20_000_000_000),
+    );
+    assert_eq!(second.session.session_seq, 2);
+    assert_eq!(second.recovered.as_ref().unwrap().previous_session_id, first.session.id);
+
+    // Third session starts with wall clock still earlier than session 1.
+    let third = open_session(
+        &db,
+        sample("boot-1", BASE_WALL_MS - 60_000, 30_000_000_000, 30_000_000_000),
+    );
+    assert_eq!(third.session.session_seq, 3);
+    let recovered = third
+        .recovered
+        .expect("third session must recover crashed second session");
+    assert_eq!(recovered.previous_session_id, second.session.id);
+    assert_eq!(recovered.previous_exit_kind, EngineHostSessionExitKind::UncertainExit);
+    assert_eq!(recovered.availability.lower_bound_wall_unix_ms, BASE_WALL_MS - 120_000);
+    assert_eq!(recovered.availability.upper_bound_wall_unix_ms, BASE_WALL_MS - 60_000);
+    assert_eq!(
+        db.latest_engine_host_session(LOCAL_HOST_ID).unwrap().unwrap().id,
+        third.session.id
+    );
+}
+
+#[test]
+fn three_session_orderly_restart_with_backward_wall_step_recovers_each_gap() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let s1_start = sample("boot-1", BASE_WALL_MS, 10_000_000_000, 10_000_000_000);
+    let first = open_session(&db, s1_start);
+    db.record_orderly_engine_shutdown(
+        RecordOrderlyEngineShutdown::builder()
+            .session_id(first.session.id.clone())
+            .sample(sample("boot-1", BASE_WALL_MS + 10_000, 20_000_000_000, 20_000_000_000))
+            .build(),
+    )
+    .unwrap();
+
+    // Wall clock steps backwards; session 2 starts and shuts down orderly.
+    let second = open_session(
+        &db,
+        sample("boot-1", BASE_WALL_MS - 120_000, 30_000_000_000, 30_000_000_000),
+    );
+    assert_eq!(second.recovered.as_ref().unwrap().previous_session_id, first.session.id);
+    db.record_orderly_engine_shutdown(
+        RecordOrderlyEngineShutdown::builder()
+            .session_id(second.session.id.clone())
+            .sample(sample("boot-1", BASE_WALL_MS - 110_000, 40_000_000_000, 40_000_000_000))
+            .build(),
+    )
+    .unwrap();
+
+    // Session 3 starts with wall clock still earlier than session 1; must recover
+    // session 2's gap rather than colliding with session 1's availability row.
+    let third = open_session(
+        &db,
+        sample("boot-1", BASE_WALL_MS - 100_000, 50_000_000_000, 50_000_000_000),
+    );
+    let recovered = third.recovered.expect("third session must recover session 2 gap");
+    assert_eq!(recovered.previous_session_id, second.session.id);
+    assert_eq!(recovered.availability.kind, EngineAvailabilityKind::OrderlyUnavailable);
+    assert!(recovered.availability.confirmed);
+    assert_eq!(recovered.availability.lower_bound_wall_unix_ms, BASE_WALL_MS - 110_000);
+    assert_eq!(recovered.availability.upper_bound_wall_unix_ms, BASE_WALL_MS - 100_000);
+
+    let intervals = db.list_engine_availability_intervals(window(0, i64::MAX)).unwrap();
+    assert_eq!(intervals.len(), 2);
+}
+
+#[test]
+fn window_queries_return_reversed_brackets_and_availability_intervals() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let s1_sample = sample("boot-1", 1_000, 10_000_000_000, 10_000_000_000);
+    let first = open_session(&db, s1_sample.clone());
+
+    // Backward wall step: bracket raw bounds are [1000, 880].
+    let stepped = sample("boot-1", 880, 15_000_000_000, 15_000_000_000);
+    let outcome = evaluate_bracket(&s1_sample, &stepped, &BracketConfig::default());
+    db.persist_host_timing_step(
+        PersistHostTimingStep::builder()
+            .session_id(first.session.id.clone())
+            .sample(stepped)
+            .trigger(HostClockSampleTrigger::Periodic)
+            .start_sample_id(first.startup_sample_id)
+            .outcome(outcome)
+            .build(),
+    )
+    .unwrap();
+
+    // Query strictly inside the reversed bracket [1000, 880] -> [900, 950].
+    let brackets = db.list_host_suspension_brackets(window(900, 950)).unwrap();
+    assert_eq!(brackets.len(), 1);
+    assert_eq!(brackets[0].start_wall_unix_ms, 1_000);
+    assert_eq!(brackets[0].end_wall_unix_ms, 880);
+
+    // Crash and restart with another backward wall step: availability bounds [880, 700].
+    let _second = open_session(&db, sample("boot-1", 700, 20_000_000_000, 20_000_000_000));
+    let intervals = db.list_engine_availability_intervals(window(750, 800)).unwrap();
+    assert_eq!(intervals.len(), 1);
+    assert_eq!(intervals[0].lower_bound_wall_unix_ms, 880);
+    assert_eq!(intervals[0].upper_bound_wall_unix_ms, 700);
+}
+
+#[test]
+fn persist_step_rejects_closed_sessions_and_keeps_last_observed_monotonic() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let first = open_session(&db, sample("boot-1", BASE_WALL_MS, 10_000_000_000, 10_000_000_000));
+
+    // Advance last_observed to continuous_ns = 20s.
+    db.persist_host_timing_step(
+        PersistHostTimingStep::builder()
+            .session_id(first.session.id.clone())
+            .sample(sample("boot-1", BASE_WALL_MS + 10_000, 20_000_000_000, 20_000_000_000))
+            .trigger(HostClockSampleTrigger::Periodic)
+            .build(),
+    )
+    .unwrap();
+
+    // Out-of-order older continuous_ns on the same boot must not regress last_observed.
+    db.persist_host_timing_step(
+        PersistHostTimingStep::builder()
+            .session_id(first.session.id.clone())
+            .sample(sample("boot-1", BASE_WALL_MS + 5_000, 15_000_000_000, 15_000_000_000))
+            .trigger(HostClockSampleTrigger::Periodic)
+            .build(),
+    )
+    .unwrap();
+    let live = db.latest_engine_host_session(LOCAL_HOST_ID).unwrap().unwrap();
+    assert_eq!(live.last_observed_continuous_ns, 20_000_000_000);
+
+    // Close as orderly_shutdown; further writes to the session must be rejected.
+    db.record_orderly_engine_shutdown(
+        RecordOrderlyEngineShutdown::builder()
+            .session_id(first.session.id.clone())
+            .sample(sample("boot-1", BASE_WALL_MS + 15_000, 25_000_000_000, 25_000_000_000))
+            .build(),
+    )
+    .unwrap();
+    let before_count = db.list_host_clock_samples(window(0, i64::MAX)).unwrap().len();
+    let err = db
+        .persist_host_timing_step(
+            PersistHostTimingStep::builder()
+                .session_id(first.session.id.clone())
+                .sample(sample("boot-1", BASE_WALL_MS + 20_000, 30_000_000_000, 30_000_000_000))
+                .trigger(HostClockSampleTrigger::Periodic)
+                .build(),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("not live"));
+    assert_eq!(
+        db.list_host_clock_samples(window(0, i64::MAX)).unwrap().len(),
+        before_count,
+        "rejected write must not leave a sample row in a closed session"
+    );
+
+    // Also verify uncertain_exit rejects writes.
+    let second = open_session(
+        &db,
+        sample("boot-1", BASE_WALL_MS + 30_000, 40_000_000_000, 40_000_000_000),
+    );
+    db.record_uncertain_engine_shutdown(&second.session.id).unwrap();
+    let err = db
+        .persist_host_timing_step(
+            PersistHostTimingStep::builder()
+                .session_id(second.session.id.clone())
+                .sample(sample("boot-1", BASE_WALL_MS + 35_000, 45_000_000_000, 45_000_000_000))
+                .trigger(HostClockSampleTrigger::Periodic)
+                .build(),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("not live"));
+}
+
+#[test]
+fn clock_pair_and_units_round_trip_via_from_str() {
+    for pair in [
+        ClockPairKind::MacosRawPair,
+        ClockPairKind::LinuxBoottimePair,
+        ClockPairKind::Synthetic,
+    ] {
+        assert_eq!(pair.as_str().parse::<ClockPairKind>().unwrap(), pair);
+        assert_eq!(ClockPairKind::from_str_opt(pair.as_str()), Some(pair));
+    }
+    assert!("bogus".parse::<ClockPairKind>().is_err());
+    assert_eq!(
+        ClockUnits::Nanoseconds.as_str().parse::<ClockUnits>().unwrap(),
+        ClockUnits::Nanoseconds
+    );
+    assert!("ms".parse::<ClockUnits>().is_err());
 }
