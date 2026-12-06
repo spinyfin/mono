@@ -1381,3 +1381,111 @@ async fn production_socket_keeps_the_production_session_directory_and_exports_no
     assert_eq!(state.coordinator_session_directory().unwrap(), production_dir);
     assert_eq!(state.coordinator_engine_socket(), None);
 }
+
+#[tokio::test]
+async fn coordinator_reattach_and_reset_after_app_restart_propagate_current_app_pid() {
+    let f = fixture(Duration::from_millis(50)).await;
+    f.runner.faults.lock().unwrap().fail = Some("inbox idle".to_owned());
+
+    let mut exited_app = std::process::Command::new("/usr/bin/true")
+        .spawn()
+        .expect("spawn exited app stand-in");
+    let stale_app_pid = exited_app.id() as libc::pid_t;
+    let _ = exited_app.wait();
+    let current_app_pid = std::process::id() as libc::pid_t;
+    assert_ne!(stale_app_pid, current_app_pid);
+
+    f.state.set_app_pid(stale_app_pid);
+    let reattach_sink = make_session_sink();
+    let mut register_ctx = dispatch(&f.state, &reattach_sink, "register-restarted-app");
+    register_ctx.session_id = "session-restarted-app".to_owned();
+    register_ctx.peer_pid = Some(current_app_pid);
+    sessions::handle_register_app_session(register_ctx, FrontendRequest::RegisterAppSession).await;
+    assert_eq!(f.state.current_app_pid(), Some(current_app_pid));
+
+    let expected_pid_str = current_app_pid.to_string();
+    let stale_pid_str = stale_app_pid.to_string();
+    wait_until(
+        "re-registration must refresh BOSS_APP_PID on surviving coordinator session",
+        || {
+            f.runner.calls().iter().any(|call| {
+                call.get(2..)
+                    == Some(
+                        &[
+                            "set-environment".to_owned(),
+                            "-t".to_owned(),
+                            "boss-coordinator".to_owned(),
+                            "BOSS_APP_PID".to_owned(),
+                            expected_pid_str.clone(),
+                        ][..],
+                    )
+            })
+        },
+    )
+    .await;
+
+    // Drain events from `handle_register_app_session` until the coordinator attach request arrives,
+    // then acknowledge it so the next reset sees the registered app session cleanly.
+    loop {
+        match next_event(&reattach_sink).await.1 {
+            FrontendEvent::EngineRequest {
+                request_id,
+                request: EngineToAppRequest::AttachCoordinatorPane(_),
+            } => {
+                f.state
+                    .deliver_app_response(
+                        "session-restarted-app",
+                        &request_id,
+                        EngineToAppResponse::AttachCoordinatorPane {
+                            result: Ok(boss_protocol::AttachCoordinatorPaneResult {}),
+                        },
+                    )
+                    .await;
+                break;
+            }
+            _ => continue,
+        }
+    }
+
+    let mut reset_ctx = dispatch(&f.state, &reattach_sink, "reset-after-app-restart");
+    reset_ctx.session_id = "session-restarted-app".to_owned();
+    reset_ctx.peer_pid = Some(current_app_pid);
+    sessions::handle_recreate_coordinator(
+        reset_ctx,
+        FrontendRequest::RecreateCoordinator {
+            expected_spawn_token: TOKEN.to_owned(),
+            reason: CoordinatorRecreateReason::OperatorReset,
+            force_without_handoff: true,
+        },
+    )
+    .await;
+
+    wait_until(
+        "coordinator reset must spawn new-session with current BOSS_APP_PID",
+        || {
+            f.runner
+                .calls()
+                .iter()
+                .any(|call| call.get(2).map(String::as_str) == Some("new-session"))
+        },
+    )
+    .await;
+    let new_session = f
+        .runner
+        .calls()
+        .into_iter()
+        .find(|call| call.get(2).map(String::as_str) == Some("new-session"))
+        .expect("new-session call");
+    assert!(
+        new_session
+            .windows(2)
+            .any(|pair| pair[0] == "-e" && pair[1] == format!("BOSS_APP_PID={expected_pid_str}")),
+        "new coordinator session must receive current app pid: {new_session:?}"
+    );
+    assert!(
+        !new_session
+            .iter()
+            .any(|arg| arg.contains(&format!("BOSS_APP_PID={stale_pid_str}"))),
+        "new coordinator session must never receive stale app pid: {new_session:?}"
+    );
+}

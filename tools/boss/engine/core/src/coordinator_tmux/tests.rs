@@ -133,7 +133,7 @@ impl CommandRunner for FakeTmux {
                 }
                 (true, String::new(), String::new())
             }
-            Some("start-server") | Some("new-session") | Some("detach-client") | Some("if-shell") => {
+            Some("start-server") | Some("new-session") | Some("detach-client") | Some("if-shell") | Some("set-environment") => {
                 (true, String::new(), String::new())
             }
             Some("send-keys") if self.send_keys_fails => (

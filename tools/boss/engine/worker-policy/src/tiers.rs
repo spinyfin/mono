@@ -21,13 +21,12 @@ use crate::WorkerVerbDecision;
 ///   gated strictly on app/Boss subtree membership and locked the
 ///   coordinator out whenever it ran from a shell outside both
 ///   (e.g. a tmux pane started before the app launched).
-/// - `BossOnly`: reserved for future control verbs that must reject
-///   worker-pane callers. No live verb uses this tier today; the
-///   `bossctl` verbs that previously gated on it (`probe_run`,
-///   `tail_run_transcript`, `stop_run`) were all downgraded after
-///   they kept locking the coordinator out of legitimate calls. Keep
-///   the tier so any future verb can opt into it explicitly rather
-///   than accidentally inheriting it.
+/// - `BossOnly`: coordinator-session tier (`current_boss_pid` /
+///   `current_bg_coordinator_pid`). Evaluated by [`crate::verb_decision`]
+///   against [`boss_protocol::CoordinatorAccess`] in the request contract, so
+///   verbs marked [`boss_protocol::CoordinatorAccess::HumanOnly`] are refused
+///   before dispatch through the same policy gate as worker and progression
+///   tiers.
 /// - `Worker`: the odd one out — a *classification* rather than a
 ///   privilege level. `authorize_rpc(Worker, peer)` asks "is this
 ///   peer a live worker session?", i.e. does its process ancestry

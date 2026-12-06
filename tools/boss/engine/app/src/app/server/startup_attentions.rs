@@ -74,6 +74,7 @@ pub(super) fn spawn_coordinator_supervisor(coordinator_supervisor_state: Arc<Ser
                                 .version_probe(&boss_engine_runtime::coordinator_tmux::RealClaudeVersionProbe)
                                 .design_docs(&coordinator_supervisor_state.design_docs)
                                 .maybe_engine_socket_path(coordinator_supervisor_state.coordinator_engine_socket())
+                                .maybe_app_pid(coordinator_supervisor_state.current_app_pid())
                                 .experiment_arms(experiment_arms.as_str())
                                 .backend(desired_backend)
                                 .chat(&chat_ctx)
