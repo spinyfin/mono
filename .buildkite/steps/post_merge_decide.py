@@ -148,6 +148,17 @@ def pipeline(number, reason, env):
         'agents': {'queue': env.get('BUILDKITE_ANY_QUEUE') or 'bazel-any'},
         'notify': [{'github_commit_status': {'context': f'buildkite/mono/{key}'}}
                    for key in CHECKS],
+    }, {
+        'label': ':grafana: select NativeLink publication',
+        'command': (
+            'if [[ "${NATIVELINK_GRAFANA_PUBLISH:-}" == "1" ]]; then\n'
+            '  buildkite-agent pipeline upload tools/remote-execution/grafana/pipeline-force.yml\n'
+            'else\n'
+            '  buildkite-agent pipeline upload --apply-if-changed --git-diff-base=HEAD^ '
+            'tools/remote-execution/grafana/pipeline.yml\n'
+            'fi\n'),
+        'depends_on': ['post-merge-verified'],
+        'agents': {'queue': env.get('BUILDKITE_ANY_QUEUE') or 'bazel-any'},
     }]})
 
 

@@ -516,7 +516,7 @@ _IF_TOKEN = re.compile(
     r'\s+|'
     r'&&|\|\||==|!=|=~|!~|[()]|'
     r'build\.env\("[^"]*"\)|'
-    r'build\.[A-Za-z_]+|'
+    r'build\.pull_request\.id|build\.[A-Za-z_]+|'
     r'"[^"]*"|'
     r'/[^/]*/|'
     r'null'
@@ -612,6 +612,9 @@ class IfParser:
             return self.branch
         if subject == 'build.tag':
             return self.tag
+        if subject == 'build.pull_request.id':
+            value = self.env.get('BUILDKITE_PULL_REQUEST')
+            return None if value in (None, 'false') else value
         if subject == 'build.source':
             return self.source
         match = re.match(r'^build\.env\("([^"]*)"\)$', subject)

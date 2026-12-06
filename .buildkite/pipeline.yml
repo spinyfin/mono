@@ -33,9 +33,10 @@
 steps:
   # Evaluate changes against the main commit's first parent, not origin/main
   # (which already contains this commit). Explicitly enable agent filtering.
+  # Ordinary main webhooks upload this selector after post-merge verification.
   # Set NATIVELINK_GRAFANA_PUBLISH=1 on a main build to force a catch-up publish.
   - label: ":grafana: select NativeLink publication"
-    if: build.branch == "main" && build.pull_request.id == null
+    if: build.branch == "main" && build.pull_request.id == null && (build.source != "webhook" || build.tag != null || build.env("BOSS_SIGNING_PREFLIGHT") == "1" || build.env("BOSS_VERIFY_TAG_CACHE") == "1")
     command: |
       if [[ "${NATIVELINK_GRAFANA_PUBLISH:-}" == "1" ]]; then
         buildkite-agent pipeline upload tools/remote-execution/grafana/pipeline-force.yml

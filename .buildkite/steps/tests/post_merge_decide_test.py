@@ -8,7 +8,7 @@ import subprocess
 import unittest
 from unittest.mock import Mock, patch
 
-from mac_app_build_decision_test import condition, evaluate, step
+from mac_app_build_decision_test import condition, evaluate, step, steps
 
 ROOT = Path(os.environ['TEST_SRCDIR']) / os.environ['TEST_WORKSPACE']
 spec = importlib.util.spec_from_file_location(
@@ -191,7 +191,7 @@ class DecisionTest(unittest.TestCase):
     def test_receipt_keeps_statuses_and_never_uses_a_mac_or_bazel(self):
         number, reason = self.decide([BUILD])
         steps = json.loads(decision.pipeline(number, reason, ENV))['steps']
-        self.assertEqual(len(steps), 1)
+        self.assertEqual(len(steps), 2)
         receipt = steps[0]
         self.assertEqual(receipt['key'], 'post-merge-verified')
         self.assertEqual(receipt['agents'], {'queue': 'bazel-any'})
@@ -230,6 +230,78 @@ class PipelineTest(unittest.TestCase):
             self.assertIn(f'      - "{key}-post-merge"', receipt)
         self.assertNotIn('allow_dependency_failure', receipt)
 
+    def test_grafana_selector_waits_for_verification_in_both_paths(self):
+        static = steps('pipeline.yml')[0]
+        self.assertFalse(evaluate(condition(static), 'main', None, 'webhook'))
+        for tag, source, env in [
+                ('boss-v1.0.1', 'webhook', {}),
+                (None, 'webhook', {'BOSS_SIGNING_PREFLIGHT': '1'}),
+                (None, 'webhook', {'BOSS_VERIFY_TAG_CACHE': '1'}),
+                (None, 'trigger', {})]:
+            self.assertTrue(evaluate(condition(static), 'main', tag, source, env))
+            for key in decision.CHECKS:
+                self.assertTrue(evaluate(condition(step('pipeline.yml', key)),
+                                         'main', tag, source, env))
+
+        fallback = steps('pipeline-post-merge.yml')
+        selector = fallback[-1]
+        self.assertIn('      - "post-merge-verified"', selector)
+        self.assertNotIn('allow_dependency_failure', '\n'.join(selector))
+        receipt = json.loads(decision.pipeline(42, 'queue passed', ENV))['steps']
+        self.assertEqual(receipt[1]['depends_on'], ['post-merge-verified'])
+        # The normal and forced upload commands stay identical in all paths.
+        def command(lines):
+            start = lines.index('    command: |') + 1
+            end = lines.index('    depends_on:')
+            return '\n'.join(line[6:] for line in lines[start:end]) + '\n'
+        self.assertEqual(command(static), command(selector))
+        self.assertEqual(command(selector), receipt[1]['command'])
+
+        # Every static dependency on an ordinary main webhook has an active
+        # producer; the excluded static selector cannot bypass verification.
+        active = [lines for lines in steps('pipeline.yml')
+                  if evaluate(condition(lines), 'main', None, 'webhook')]
+        self.assertTrue(active)
+        self.assertFalse(any('    depends_on:' in lines for lines in active))
+        # Read the fallback dependency graph from the fragment itself.
+        graph = {}
+        for lines in fallback:
+            key = next((line.split('"')[1] for line in lines
+                        if line.startswith('    key:')), 'selector')
+            graph[key] = []
+            if '    depends_on:' in lines:
+                for line in lines[lines.index('    depends_on:') + 1:]:
+                    if not line.startswith('      - "'):
+                        break
+                    graph[key].append(line.split('"')[1])
+        self.assertEqual(graph['selector'], ['post-merge-verified'])
+        required = {key + '-post-merge' for key in decision.CHECKS}
+        self.assertEqual(set(graph['post-merge-verified']), required)
+
+        def can_pass(key, outcomes):
+            if key in outcomes:
+                return outcomes[key] == 'passed'
+            return all(can_pass(dependency, outcomes) for dependency in graph[key])
+
+        self.assertTrue(can_pass('selector', dict.fromkeys(required, 'passed')))
+        for failed in required:
+            for state in ['failed', 'running', 'canceled']:
+                outcomes = dict.fromkeys(required, 'passed')
+                outcomes[failed] = state
+                self.assertFalse(can_pass('selector', outcomes))
+        # On reuse, the uploaded receipt is the selector's only precondition.
+        for state in ['failed', 'running', 'passed']:
+            self.assertEqual(
+                all({'post-merge-verified': state}[key] == 'passed'
+                    for key in receipt[1]['depends_on']),
+                state == 'passed')
+        gate = '\n'.join(step('pipeline-post-merge.yml', 'post-merge-verified'))
+        self.assertNotIn('allow_dependency_failure', gate)
+        self.assertNotIn('if:', gate)
+        for key in decision.CHECKS:
+            self.assertIn('      - "' + key + '-post-merge"', gate)
+            self.assertNotIn('if:', '\n'.join(step('pipeline-post-merge.yml', key + '-post-merge')))
+
     def test_upload_failure_fails_and_retry_is_idempotent(self):
         with patch.object(decision, 'step_exists', side_effect=[False, False]), \
                 patch.object(decision, 'decide', return_value=(None, 'API unavailable')), \
@@ -255,7 +327,7 @@ class PipelineTest(unittest.TestCase):
                 self.assertEqual(run.call_args.args[0], ['buildkite-agent', 'pipeline', 'upload'])
                 content = run.call_args.kwargs['input']
                 if builds:
-                    self.assertEqual(len(json.loads(content)['steps']), 1)
+                    self.assertEqual(len(json.loads(content)['steps']), 2)
                     self.assertIn('/builds/42', content)
                     self.assertNotIn('mac-app-build.sh', content)
                 else:
