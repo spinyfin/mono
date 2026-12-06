@@ -58,9 +58,11 @@ pub(super) async fn handle_register_app_session(ctx: Dispatch, req: FrontendRequ
         //       real one.
         let engine_pid = std::process::id() as libc::pid_t;
         let current_app_pid = server_state.current_app_pid();
-        // Autonomous callers cannot acquire the app identity during a restart,
-        // even when the ordinary worker verb gate is disabled.
-        let autonomous = server_state.classify_peer(peer_pid).is_agent()
+        // Autonomous callers cannot acquire the app identity during startup or
+        // restart, even when the ordinary worker verb gate is disabled.
+        let peer_class = server_state.classify_peer(peer_pid);
+        let autonomous = peer_class.is_agent()
+            || peer_class.is_coordinator()
             || resolve_status_actor(&server_state, peer_pid) == boss_protocol::LAST_STATUS_ACTOR_BOSS;
         let trust_ok = !autonomous && register_app_session_trust_ok(current_app_pid, peer_pid, engine_pid);
         if !trust_ok {
@@ -79,32 +81,48 @@ pub(super) async fn handle_register_app_session(ctx: Dispatch, req: FrontendRequ
             );
             return;
         }
-        // Re-pin the trust root to the (re)connecting app when it
-        // differs from the stale pid. Keeps RPC authorization
-        // (`AttachWorkerPane`, BossOnly/AppOrBoss tiers) following
-        // the live app across restarts. Only when a real trust
-        // root was configured — test mode (`None`) stays
-        // permissive so unit tests aren't pinned to a live pid.
-        if let (Some(prior), Some(observed)) = (current_app_pid, peer_pid)
-            && prior != observed
-        {
-            server_state.set_app_pid(observed);
-            boss_engine_runtime::audit::record_event(
-                "app_session_reattached",
-                &serde_json::json!({
-                    "prior_app_pid": prior,
-                    "app_pid": observed,
-                }),
-            );
-            tracing::info!(
-                prior_app_pid = prior,
-                new_app_pid = observed,
-                "app session re-attached: trust root re-pinned to relaunched app",
-            );
-            // Worker shells are children of the tmux server, not the app
-            // process, so a relaunched app never kills any in-flight
-            // worker — there is nothing here for the dead-PID sweep to
-            // reconcile ahead of its normal periodic pass.
+        // Pin the trust root to the (re)connecting app when no app pid
+        // is set yet (e.g. startup discarded a stale BOSS_APP_PID or
+        // the engine started without one) or when it differs from a
+        // prior stale pid. Keeps RPC authorization (`AttachWorkerPane`,
+        // BossOnly/AppOrBoss tiers) and coordinator `BOSS_APP_PID`
+        // propagation following the live app. Callers with no peer pid
+        // (`None`) leave the trust root unset so in-process unit tests
+        // remain permissive.
+        match (current_app_pid, peer_pid) {
+            (Some(prior), Some(observed)) if prior != observed => {
+                server_state.set_app_pid(observed);
+                boss_engine_runtime::audit::record_event(
+                    "app_session_reattached",
+                    &serde_json::json!({
+                        "prior_app_pid": prior,
+                        "app_pid": observed,
+                    }),
+                );
+                tracing::info!(
+                    prior_app_pid = prior,
+                    new_app_pid = observed,
+                    "app session re-attached: trust root re-pinned to relaunched app",
+                );
+                // Worker shells are children of the tmux server, not the app
+                // process, so a relaunched app never kills any in-flight
+                // worker — there is nothing here for the dead-PID sweep to
+                // reconcile ahead of its normal periodic pass.
+            }
+            (None, Some(observed)) => {
+                server_state.set_app_pid(observed);
+                boss_engine_runtime::audit::record_event(
+                    "app_session_pinned",
+                    &serde_json::json!({
+                        "app_pid": observed,
+                    }),
+                );
+                tracing::info!(
+                    new_app_pid = observed,
+                    "app session registered: trust root pinned to live app",
+                );
+            }
+            _ => {}
         }
         server_state
             .register_app_session(session_id.clone(), sink.clone())
