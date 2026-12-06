@@ -1372,18 +1372,23 @@ pub(crate) fn format_background_activity_lines(digest: &boss_protocol::Gatekeepe
         for detail in &digest.events {
             let event = &detail.event;
             let ts = format_stored_epoch(event.activity_timestamp());
-            let summary = event
-                .decision_summary
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+            let status_text = if event.disposition == Some(boss_protocol::GatekeeperDisposition::QuestionWithdrawn) {
+                event.display_outcome()
+            } else {
+                event.status_label()
+            };
+            let summary = if event.disposition == Some(boss_protocol::GatekeeperDisposition::QuestionWithdrawn) {
+                None
+            } else {
+                event
+                    .decision_summary
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            };
             let mut headline = format!(
                 "  {} on {} ({}, {}, {})",
-                event.id,
-                event.work_item_id,
-                event.trigger_kind,
-                event.status_label(),
-                ts
+                event.id, event.work_item_id, event.trigger_kind, status_text, ts
             );
             if let Some(summary) = summary {
                 headline.push_str(&format!(": {summary}"));

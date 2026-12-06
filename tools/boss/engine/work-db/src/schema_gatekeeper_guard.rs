@@ -160,6 +160,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
 /// consume it. Mark this migration pending so reopen reinstalls them.
 #[cfg(test)]
 pub(crate) fn drop_for_upgrade_test(conn: &Connection) {
+    crate::schema_gatekeeper_withdrawn::drop_for_upgrade_test(conn);
     conn.execute_batch(
         "DROP TRIGGER IF EXISTS gatekeeper_operator_edit;
         DROP TRIGGER IF EXISTS gatekeeper_operator_question_edit;

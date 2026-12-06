@@ -14,11 +14,28 @@ fn pending_question(
         .operator_question_id
         .as_deref()
         .ok_or_else(|| refuse(Refusal::InvalidResolution, "This event has no pending question."))?;
-    let record = conn.query_row(
-        &format!("{} WHERE id = ?1", crate::mappers::OPERATOR_QUESTION_RECORD_SELECT),
-        [id],
-        crate::mappers::map_question,
-    )?;
+    let Some(record) = conn
+        .query_row(
+            &format!("{} WHERE id = ?1", crate::mappers::OPERATOR_QUESTION_RECORD_SELECT),
+            [id],
+            crate::mappers::map_question,
+        )
+        .optional()?
+    else {
+        return Err(refuse(Refusal::QuestionWithdrawn, "question withdrawn: missing"));
+    };
+    if record.status == OperatorQuestionStatus::Withdrawn {
+        let reason = record
+            .withdrawn_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown");
+        return Err(refuse(
+            Refusal::QuestionWithdrawn,
+            format!("question withdrawn: {reason}"),
+        ));
+    }
     if record.status != OperatorQuestionStatus::PendingGatekeeper
         || record.gatekeeper_event_id.as_deref() != Some(&event.id)
     {
@@ -28,6 +45,16 @@ fn pending_question(
         ));
     }
     Ok(record)
+}
+
+fn item_can_hold_card(task: &Task) -> bool {
+    task.deleted_at.is_none()
+        && (matches!(task.status, TaskStatus::Active | TaskStatus::Todo)
+            || (task.status == TaskStatus::Blocked
+                && matches!(
+                    task.blocked_reason.as_deref(),
+                    Some(boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER | "awaiting_operator_answer")
+                )))
 }
 
 fn publish_card(conn: &Connection, item: &str, text: &str, now: &str) -> Result<()> {
@@ -250,6 +277,13 @@ impl WorkDb {
             let (disposition, result_question, kind, target) = match resolution {
                 GatekeeperResolution::Forward { text, explanation } => {
                     let record = pending_question(tx, event)?;
+                    let task = query_task(tx, &event.work_item_id)?.context("asking item missing")?;
+                    if !item_can_hold_card(&task) {
+                        return Err(refuse(
+                            Refusal::InvalidResolution,
+                            "This item cannot hold an open card in its current state; raise a card on a follow-up or prerequisite item instead.",
+                        ));
+                    }
                     let question = OperatorQuestion { text, explanation, answer_type: record.question.answer_type.clone() };
                     boss_protocol::validate_gatekeeper_card(&question).map_err(|e| refuse(Refusal::InvalidResolution, e))?;
                     // Patch only these two keys. Original payload, option keys,
@@ -262,6 +296,12 @@ impl WorkDb {
                 GatekeeperResolution::RaiseCard { on_item, question, complete_item_on_yes } => {
                     let id = crate::revision_helpers::resolve_task_id_from_selector(tx, &on_item)?;
                     let task = scoped_task(tx, event, &id)?;
+                    if !item_can_hold_card(&task) {
+                        return Err(refuse(
+                            Refusal::InvalidResolution,
+                            "The target item cannot hold an open card in its current state.",
+                        ));
+                    }
                     boss_protocol::validate_gatekeeper_card(&question).map_err(|e| refuse(Refusal::InvalidResolution, e))?;
                     if !matches!(question.answer_type, OperatorAnswerType::YesNo | OperatorAnswerType::MultipleChoice { .. }) {
                         return Err(refuse(Refusal::InvalidResolution, "A new card must ask a yes/no or multiple-choice decision."));

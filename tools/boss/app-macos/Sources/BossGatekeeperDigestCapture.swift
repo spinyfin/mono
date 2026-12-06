@@ -21,6 +21,7 @@ enum BossGatekeeperDigestCapture {
         case window
         case popover
         case degraded
+        case withdrawn
     }
 
     private static var window: NSWindow?
@@ -69,6 +70,18 @@ enum BossGatekeeperDigestCapture {
                         initialWindow: .hours24,
                         initialExpandedEventIDs: ["gk_forwarded_1"],
                         initialNotesExpanded: true,
+                        now: now,
+                        skipLifecycleFetch: true
+                    )
+                    .environmentObject(model)
+                )
+            case .withdrawn:
+                rect = NSRect(x: 0, y: 0, width: 1020, height: 820)
+                rootView = AnyView(
+                    GatekeeperDigestWindow(
+                        initialWindow: .hours24,
+                        initialFilter: .withdrawn,
+                        initialExpandedEventIDs: ["gk_withdrawn_1"],
                         now: now,
                         skipLifecycleFetch: true
                     )
@@ -424,6 +437,32 @@ enum BossGatekeeperDigestCapture {
                     body: "Recent worker questions failed open to Needs Attention."
                 ),
             ]
+        } else if scene == .withdrawn {
+            let withdrawnEvent = GatekeeperEventDetail(
+                event: GatekeeperEvent(
+                    id: "gk_withdrawn_1",
+                    workItemID: "task_prereq",
+                    productID: "prod_boss",
+                    executionID: "exec_wd1",
+                    createdAt: String(epoch - 300),
+                    originalPayloadJSON: """
+                    {"outcome":"blocked","summary":"Waiting for Swift macro path prerequisite.","question":{"text":"Wait for 'Fix macOS Swift toolchain macro path in BUILD rules'? This task will wait for it.","explanation":"Context:\\nThis build depends on the Swift macro path fix already tracked in the open prerequisite chore.","answer_type":{"kind":"link_prerequisite_task","work_item_id":"task_prereq","name":"Fix macOS Swift toolchain macro path in BUILD rules"}}}
+                    """,
+                    state: .resolved,
+                    taskDescriptionSHA256: "sha_wd1",
+                    taskSnapshotUpdatedAt: String(epoch - 350),
+                    triggerKind: .operatorQuestion,
+                    decisionSummary: "question withdrawn: task_not_parkable",
+                    disposition: .questionWithdrawn,
+                    operatorQuestionID: "oq_wd1",
+                    proposalID: "prp_wd1",
+                    resolvedAt: String(epoch - 295),
+                    resultQuestionID: nil,
+                    startedAt: String(epoch - 298)
+                ),
+                actions: []
+            )
+            events.insert(withdrawnEvent, at: 0)
         } else {
             // Fill out a realistic 24h count matching the design headline shape:
             // 12 questions (24h): 9 answered, 2 pushed back, 1 forwarded.

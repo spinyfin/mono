@@ -151,6 +151,29 @@ pub fn compose_handoff_delta(state: &HandoffState, now_epoch_secs: i64) -> Optio
     }
 }
 
+/// Compose a notice block informing the background coordinator generation of
+/// earlier evaluating events that the engine closed automatically because
+/// their pending worker question was withdrawn.
+pub fn compose_withdrawn_events_notice(events: &[GatekeeperEvent]) -> Option<String> {
+    if events.is_empty() {
+        return None;
+    }
+    let mut out = String::from("[Engine notice: prior evaluating gatekeeper event(s) closed]\n");
+    for event in events {
+        let summary = event
+            .decision_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("question withdrawn: unknown");
+        out.push_str(&format!(
+            "- Gatekeeper event {} on {} closed automatically ({summary}); terminal — no action needed.\n",
+            event.id, event.work_item_id
+        ));
+    }
+    Some(out)
+}
+
 /// Compose one gatekeeper evaluation turn. Line 1 always carries the engine
 /// event header (`Boss gatekeeper event: <id>`) so `prompt_event_id` cannot be
 /// spoofed by untrusted worker text. Any engine-authored session-start brief or
@@ -160,6 +183,16 @@ pub fn compose_turn_prompt(
     event: &GatekeeperEvent,
     start_brief: Option<&str>,
     handoff_delta: Option<&str>,
+) -> Result<String> {
+    compose_turn_prompt_with_notice(db, event, start_brief, handoff_delta, None)
+}
+
+pub fn compose_turn_prompt_with_notice(
+    db: &WorkDb,
+    event: &GatekeeperEvent,
+    start_brief: Option<&str>,
+    handoff_delta: Option<&str>,
+    engine_notice: Option<&str>,
 ) -> Result<String> {
     let item = match db.get_work_item(&event.work_item_id)? {
         boss_protocol::WorkItem::Task(task) | boss_protocol::WorkItem::Chore(task) => task,
@@ -190,6 +223,10 @@ pub fn compose_turn_prompt(
         out.push_str("\n\n");
     } else if let Some(delta) = handoff_delta {
         out.push_str(delta.trim_end());
+        out.push_str("\n\n");
+    }
+    if let Some(notice) = engine_notice {
+        out.push_str(notice.trim_end());
         out.push_str("\n\n");
     }
     out.push_str(&format!(

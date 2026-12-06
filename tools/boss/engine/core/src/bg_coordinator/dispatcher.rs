@@ -12,7 +12,8 @@ use super::{
     BgCoordinatorObserver,
     lifecycle::Session,
     prompt::{
-        BgStartBriefInputs, compose_bg_start_brief, compose_handoff_delta, compose_turn_prompt, handoff_write_marker,
+        BgStartBriefInputs, compose_bg_start_brief, compose_handoff_delta, compose_turn_prompt,
+        compose_turn_prompt_with_notice, compose_withdrawn_events_notice, handoff_write_marker,
     },
 };
 use crate::work::WorkDb;
@@ -33,14 +34,20 @@ struct HandoffSyncState {
     last_delivered_handoff_write_id: Option<String>,
     last_delivered_handoff_intent_id: Option<u64>,
     last_delivered_unreadable: Option<String>,
+    #[builder(default)]
+    notified_withdrawn_events: Vec<(String, u64)>,
 }
 
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
 struct SyncSnapshot {
     start_brief_delivered: bool,
     start_brief_intent_id: Option<u64>,
     last_delivered_handoff_write_id: Option<String>,
     last_delivered_handoff_intent_id: Option<u64>,
     last_delivered_unreadable: Option<String>,
+    #[builder(default)]
+    notified_withdrawn_event_ids: Vec<String>,
 }
 
 #[derive(bon::Builder)]
@@ -162,6 +169,7 @@ impl BgCoordinatorDispatcher {
             state.last_delivered_handoff_write_id = last_write_id;
             state.last_delivered_handoff_intent_id = last_handoff_intent_id;
             state.last_delivered_unreadable = None;
+            state.notified_withdrawn_events.clear();
         }
         let state = self
             .handoff_sync
@@ -173,6 +181,11 @@ impl BgCoordinatorDispatcher {
             last_delivered_handoff_write_id: state.last_delivered_handoff_write_id.clone(),
             last_delivered_handoff_intent_id: state.last_delivered_handoff_intent_id,
             last_delivered_unreadable: state.last_delivered_unreadable.clone(),
+            notified_withdrawn_event_ids: state
+                .notified_withdrawn_events
+                .iter()
+                .map(|(id, _)| id.clone())
+                .collect(),
         })
     }
 
@@ -254,6 +267,7 @@ impl BgCoordinatorDispatcher {
             last_delivered_handoff_write_id: last_write_id,
             last_delivered_handoff_intent_id: last_handoff_intent_id,
             last_delivered_unreadable: last_unreadable,
+            notified_withdrawn_event_ids,
         } = self.sync_state_for(session)?;
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
         let handoff_state = self.db.coordinator_handoff_state();
@@ -311,7 +325,21 @@ impl BgCoordinatorDispatcher {
             }
         };
 
-        let prompt = compose_turn_prompt(&self.db, event, start_brief.as_deref(), handoff_delta.as_deref())?;
+        let pending_withdrawn: Vec<GatekeeperEvent> = self
+            .db
+            .withdrawn_gatekeeper_events_for_spawn_token(&session.record.spawn_token)?
+            .into_iter()
+            .filter(|closed| !notified_withdrawn_event_ids.contains(&closed.id))
+            .collect();
+        let withdrawn_notice = compose_withdrawn_events_notice(&pending_withdrawn);
+
+        let prompt = compose_turn_prompt_with_notice(
+            &self.db,
+            event,
+            start_brief.as_deref(),
+            handoff_delta.as_deref(),
+            withdrawn_notice.as_deref(),
+        )?;
         self.observer.bind(Some(GatekeeperBinding {
             event_id: event.id.clone(),
             spawn_token: session.record.spawn_token.clone(),
@@ -339,6 +367,9 @@ impl BgCoordinatorDispatcher {
             state.last_delivered_handoff_write_id = next_write_id.clone();
             state.last_delivered_handoff_intent_id = next_handoff_intent_id;
             state.last_delivered_unreadable = next_unreadable;
+            for closed in &pending_withdrawn {
+                state.notified_withdrawn_events.push((closed.id.clone(), intent_id));
+            }
         }
         if let Err(error) = self.db.record_bg_coordinator_handoff_sync(
             &session.record.generation_id,
@@ -371,7 +402,10 @@ impl BgCoordinatorDispatcher {
             return Ok(false);
         };
         if event.state != GatekeeperEventState::Resolved
-            || event.disposition == Some(GatekeeperDisposition::SupersededByOperator)
+            || matches!(
+                event.disposition,
+                Some(GatekeeperDisposition::SupersededByOperator | GatekeeperDisposition::QuestionWithdrawn)
+            )
         {
             return Ok(false);
         }
@@ -395,6 +429,9 @@ impl BgCoordinatorDispatcher {
                     .lock()
                     .expect("background handoff sync mutex poisoned");
                 if state.generation_id.as_deref() == Some(session.record.generation_id.as_str()) {
+                    state
+                        .notified_withdrawn_events
+                        .retain(|(_, queued_intent)| *queued_intent != intent_id);
                     if state.start_brief_intent_id == Some(intent_id) {
                         state.start_brief_delivered = false;
                         state.start_brief_intent_id = None;

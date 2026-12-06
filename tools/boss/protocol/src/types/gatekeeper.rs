@@ -53,6 +53,7 @@ pub struct GatekeeperDigest {
 pub enum GatekeeperRefusal {
     EventRequired,
     SupersededByOperator,
+    QuestionWithdrawn,
     Scope,
     CreationLimit,
     HumanOnly,
@@ -317,6 +318,7 @@ pub enum GatekeeperDisposition {
     RaisedCard,
     SupersededByOperator,
     SupersededByNewerEvent,
+    QuestionWithdrawn,
     PassthroughUnavailable,
     PassthroughTimeout,
     PassthroughLoopCap,
@@ -332,6 +334,7 @@ impl GatekeeperDisposition {
         Self::RaisedCard,
         Self::SupersededByOperator,
         Self::SupersededByNewerEvent,
+        Self::QuestionWithdrawn,
         Self::PassthroughUnavailable,
         Self::PassthroughTimeout,
         Self::PassthroughLoopCap,
@@ -347,6 +350,7 @@ impl GatekeeperDisposition {
             Self::RaisedCard => "raised_card",
             Self::SupersededByNewerEvent => "superseded_by_newer_event",
             Self::SupersededByOperator => "superseded_by_operator",
+            Self::QuestionWithdrawn => "question_withdrawn",
             Self::PassthroughUnavailable => "passthrough_unavailable",
             Self::PassthroughTimeout => "passthrough_timeout",
             Self::PassthroughLoopCap => "passthrough_loop_cap",
@@ -389,6 +393,7 @@ impl std::str::FromStr for GatekeeperDisposition {
             "raised_card" => Ok(Self::RaisedCard),
             "superseded_by_newer_event" => Ok(Self::SupersededByNewerEvent),
             "superseded_by_operator" => Ok(Self::SupersededByOperator),
+            "question_withdrawn" => Ok(Self::QuestionWithdrawn),
             "passthrough_unavailable" => Ok(Self::PassthroughUnavailable),
             "passthrough_timeout" => Ok(Self::PassthroughTimeout),
             "passthrough_loop_cap" => Ok(Self::PassthroughLoopCap),
@@ -570,6 +575,94 @@ impl GatekeeperEvent {
         }
     }
 
+    /// Raw withdrawal reason code extracted from `decision_summary` when
+    /// `disposition == Some(GatekeeperDisposition::QuestionWithdrawn)`.
+    pub fn raw_withdrawn_reason(&self) -> Option<&str> {
+        if self.disposition != Some(GatekeeperDisposition::QuestionWithdrawn) {
+            return None;
+        }
+        let summary = self.decision_summary.as_deref()?.trim();
+        if summary.is_empty() {
+            return None;
+        }
+        let raw = summary
+            .strip_prefix("question withdrawn:")
+            .map(str::trim)
+            .unwrap_or(summary);
+        (!raw.is_empty()).then_some(raw)
+    }
+
+    /// Plain-language explanation of why an event's worker question was
+    /// withdrawn by the engine, for Gatekeeper Digest surfaces.
+    pub fn plain_withdrawn_reason(&self) -> Option<String> {
+        if self.disposition != Some(GatekeeperDisposition::QuestionWithdrawn) {
+            return None;
+        }
+        let raw = self.raw_withdrawn_reason().unwrap_or("unknown");
+        let is_link_prereq = serde_json::from_str::<serde_json::Value>(&self.original_payload_json)
+            .ok()
+            .and_then(|v| {
+                v.get("question")
+                    .and_then(|q| q.get("answer_type"))
+                    .or_else(|| v.get("answer_type"))
+                    .and_then(|at| at.get("kind"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(|k| k == "link_prerequisite_task")
+            })
+            .unwrap_or(false);
+        let plain = match raw {
+            "already_linked_prerequisite" | "dependency_edge" => "the task already waits on that prerequisite",
+            "task_not_parkable" if is_link_prereq => "the task already waits on that prerequisite",
+            "task_not_parkable" => "the task cannot hold a question in its current state",
+            "restarted_without_answer" => "the worker restarted before the question was answered",
+            "work_resumed" => "work on the item resumed",
+            "declaration_superseded" => "the worker replaced its completion report",
+            "superseded_by_newer_event" => "a newer question replaced this one",
+            "superseded_by_finding_confirmation" => "replaced by a review finding decision",
+            "finding_already_answered" => "the review finding was already answered",
+            "progression_ladder_takeback" | "progression_takeback" => "automatic recovery took back the question",
+            "canonical_withdrawn" => "the shared question was withdrawn",
+            "promoted_to_canonical" => "merged into a shared question",
+            "gatekeeper_replaced" => "replaced by the coordinator",
+            "task_deleted" => "the task was deleted",
+            "status_edited" => "the task status changed",
+            "reason_edited" => "the task blocked reason changed",
+            "deleted" | "missing" => "the question was removed",
+            "unknown" => "the question was withdrawn",
+            other => return Some(other.replace('_', " ")),
+        };
+        Some(plain.to_owned())
+    }
+
+    /// Human-readable outcome label for Gatekeeper Digest surfaces, e.g.
+    /// `"Answered"`, `"Bypassed (timeout)"`, or `"Withdrawn: the task already waits on that prerequisite"`.
+    pub fn display_outcome(&self) -> String {
+        if let Some(plain) = self.plain_withdrawn_reason() {
+            return format!("Withdrawn: {plain}");
+        }
+        match self.disposition {
+            Some(GatekeeperDisposition::Answered) => "Answered".to_owned(),
+            Some(GatekeeperDisposition::PushedBack) => "Pushed back".to_owned(),
+            Some(GatekeeperDisposition::ReBriefed) => "Re-briefed".to_owned(),
+            Some(GatekeeperDisposition::Forwarded) => "Forwarded".to_owned(),
+            Some(GatekeeperDisposition::RaisedCard) => "Raised card".to_owned(),
+            Some(GatekeeperDisposition::SupersededByOperator | GatekeeperDisposition::SupersededByNewerEvent) => {
+                "Superseded".to_owned()
+            }
+            Some(GatekeeperDisposition::QuestionWithdrawn) => "Withdrawn".to_owned(),
+            Some(GatekeeperDisposition::PassthroughUnavailable) => "Bypassed (unavailable)".to_owned(),
+            Some(GatekeeperDisposition::PassthroughTimeout) => "Bypassed (timeout)".to_owned(),
+            Some(GatekeeperDisposition::PassthroughLoopCap) => "Bypassed (loop cap)".to_owned(),
+            Some(GatekeeperDisposition::PassthroughRateLimit) => "Bypassed (rate limit)".to_owned(),
+            None => match self.state {
+                GatekeeperEventState::Queued => "Queued".to_owned(),
+                GatekeeperEventState::Evaluating => "Evaluating".to_owned(),
+                GatekeeperEventState::Passthrough => "Bypassed".to_owned(),
+                GatekeeperEventState::Resolved => "Resolved".to_owned(),
+            },
+        }
+    }
+
     /// Timestamp used in activity headlines: resolution time when present,
     /// otherwise creation time.
     pub fn activity_timestamp(&self) -> &str {
@@ -705,5 +798,52 @@ mod tests {
             .build();
         assert_eq!(open.status_label(), open.state.to_string());
         assert_eq!(open.activity_timestamp(), "100");
+    }
+
+    #[test]
+    fn question_withdrawn_is_not_passthrough_and_renders_plain_reason() {
+        assert!(!GatekeeperDisposition::QuestionWithdrawn.is_passthrough());
+        assert!(!GatekeeperDisposition::QuestionWithdrawn.is_autonomous_resolution());
+
+        let link_withdrawn = GatekeeperEvent::builder()
+            .id("gk_w1")
+            .work_item_id("task_1")
+            .product_id("prod_1")
+            .execution_id("exec_1")
+            .created_at("100")
+            .original_payload_json(r#"{"question":{"answer_type":{"kind":"link_prerequisite_task","work_item_id":"task_p","name":"Prereq"}}}"#)
+            .state(GatekeeperEventState::Resolved)
+            .disposition(GatekeeperDisposition::QuestionWithdrawn)
+            .decision_summary("question withdrawn: task_not_parkable")
+            .resolved_at("110")
+            .task_description_sha256("sha")
+            .task_snapshot_updated_at("100")
+            .trigger_kind(GatekeeperTriggerKind::OperatorQuestion)
+            .build();
+        assert_eq!(link_withdrawn.raw_withdrawn_reason(), Some("task_not_parkable"));
+        assert_eq!(
+            link_withdrawn.display_outcome(),
+            "Withdrawn: the task already waits on that prerequisite"
+        );
+
+        let restarted = GatekeeperEvent::builder()
+            .id("gk_w2")
+            .work_item_id("task_1")
+            .product_id("prod_1")
+            .execution_id("exec_1")
+            .created_at("100")
+            .original_payload_json("{}")
+            .state(GatekeeperEventState::Resolved)
+            .disposition(GatekeeperDisposition::QuestionWithdrawn)
+            .decision_summary("question withdrawn: restarted_without_answer")
+            .resolved_at("110")
+            .task_description_sha256("sha")
+            .task_snapshot_updated_at("100")
+            .trigger_kind(GatekeeperTriggerKind::OperatorQuestion)
+            .build();
+        assert_eq!(
+            restarted.display_outcome(),
+            "Withdrawn: the worker restarted before the question was answered"
+        );
     }
 }

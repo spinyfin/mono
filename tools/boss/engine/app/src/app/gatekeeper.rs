@@ -107,6 +107,22 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
         .lock()
         .expect("background event mutex poisoned")
         .clone();
+    let requested_event = match &request {
+        FrontendRequest::ResolveGatekeeperEvent { event_id, .. }
+        | FrontendRequest::WriteGatekeeperNotes { event_id, .. } => Some(event_id.clone()),
+        _ => None,
+    };
+    if let Some(ref event_id) = requested_event
+        && binding.as_ref().is_none_or(|bound| &bound.event_id == event_id)
+        && let Ok(Some(message)) = ctx.work_db.check_gatekeeper_event_withdrawn(event_id)
+    {
+        send_response(
+            &ctx.sink,
+            &ctx.request_id,
+            rejection(Some(event_id.clone()), GatekeeperRefusal::QuestionWithdrawn, &message),
+        );
+        return;
+    }
     let Some(binding) = binding else {
         send_response(
             &ctx.sink,
@@ -115,12 +131,7 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
         );
         return;
     };
-    let requested_event = match &request {
-        FrontendRequest::ResolveGatekeeperEvent { event_id, .. }
-        | FrontendRequest::WriteGatekeeperNotes { event_id, .. } => Some(event_id),
-        _ => None,
-    };
-    if requested_event.is_some_and(|id| id != &binding.event_id) {
+    if requested_event.as_ref().is_some_and(|id| id != &binding.event_id) {
         send_response(
             &ctx.sink,
             &ctx.request_id,

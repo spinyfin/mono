@@ -1604,3 +1604,55 @@ async fn raise_card_on_failed_item_supports_resume_gated_resume_and_park_answers
         }
     }
 }
+
+#[tokio::test]
+async fn resolve_on_withdrawn_question_reports_exact_reason_even_after_unbinding() {
+    let (state, _dir, item) = fixture();
+    question(&state, &item, json!({"kind": "yes_no"}));
+
+    // Engine withdraws the pending question while the coordinator turn is active.
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'task_not_parkable' WHERE id = 'oq_test'",
+            [],
+        )
+        .unwrap();
+
+    let stored = state.work_db.get_gatekeeper_event("gk_test").unwrap().unwrap();
+    assert_eq!(stored.state, GatekeeperEventState::Resolved);
+    assert_eq!(stored.disposition, Some(GatekeeperDisposition::QuestionWithdrawn));
+    assert_eq!(
+        stored.decision_summary.as_deref(),
+        Some("question withdrawn: task_not_parkable")
+    );
+
+    // 1. While still bound, `resolve_gatekeeper_event` returns `question_withdrawn`.
+    let reply = request(
+        &state,
+        resolution(json!({"outcome": "answer", "answer": {"kind": "yes_no", "value": true}})),
+    )
+    .await;
+    assert_eq!(reply["type"], "gatekeeper_rejected", "{reply}");
+    assert_eq!(reply["reason"], "question_withdrawn", "{reply}");
+    assert_eq!(reply["message"], "question withdrawn: task_not_parkable", "{reply}");
+
+    // 2. Even after the dispatcher unbinds the turn, retrying `resolve` for that event still
+    // reports the exact terminal withdrawal reason instead of a generic unbound error.
+    state.bind_gatekeeper_event(None);
+    let reply_after_unbind = request(&state, resolution(json!({"outcome": "push_back", "feedback": "Retry"}))).await;
+    assert_eq!(
+        reply_after_unbind["type"], "gatekeeper_rejected",
+        "{reply_after_unbind}"
+    );
+    assert_eq!(
+        reply_after_unbind["reason"], "question_withdrawn",
+        "{reply_after_unbind}"
+    );
+    assert_eq!(
+        reply_after_unbind["message"], "question withdrawn: task_not_parkable",
+        "{reply_after_unbind}"
+    );
+}

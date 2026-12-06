@@ -88,6 +88,8 @@ enum GatekeeperDisposition: Equatable, Hashable, Sendable {
     case forwarded
     case raisedCard
     case supersededByOperator
+    case supersededByNewerEvent
+    case questionWithdrawn
     case passthroughUnavailable
     case passthroughTimeout
     case passthroughLoopCap
@@ -102,6 +104,8 @@ enum GatekeeperDisposition: Equatable, Hashable, Sendable {
         case "forwarded": self = .forwarded
         case "raised_card": self = .raisedCard
         case "superseded_by_operator": self = .supersededByOperator
+        case "superseded_by_newer_event": self = .supersededByNewerEvent
+        case "question_withdrawn": self = .questionWithdrawn
         case "passthrough_unavailable": self = .passthroughUnavailable
         case "passthrough_timeout": self = .passthroughTimeout
         case "passthrough_loop_cap": self = .passthroughLoopCap
@@ -118,6 +122,8 @@ enum GatekeeperDisposition: Equatable, Hashable, Sendable {
         case .forwarded: return "forwarded"
         case .raisedCard: return "raised_card"
         case .supersededByOperator: return "superseded_by_operator"
+        case .supersededByNewerEvent: return "superseded_by_newer_event"
+        case .questionWithdrawn: return "question_withdrawn"
         case .passthroughUnavailable: return "passthrough_unavailable"
         case .passthroughTimeout: return "passthrough_timeout"
         case .passthroughLoopCap: return "passthrough_loop_cap"
@@ -142,7 +148,8 @@ enum GatekeeperDisposition: Equatable, Hashable, Sendable {
         case .reBriefed: return "Re-briefed"
         case .forwarded: return "Forwarded"
         case .raisedCard: return "Raised card"
-        case .supersededByOperator: return "Superseded"
+        case .supersededByOperator, .supersededByNewerEvent: return "Superseded"
+        case .questionWithdrawn: return "Withdrawn"
         case .passthroughUnavailable: return "Bypassed (unavailable)"
         case .passthroughTimeout: return "Bypassed (timeout)"
         case .passthroughLoopCap: return "Bypassed (loop cap)"
@@ -303,6 +310,82 @@ struct GatekeeperEvent: Identifiable, Equatable, Hashable, Sendable {
         case .unknown(let raw): return raw.replacingOccurrences(of: "_", with: " ")
         }
     }
+
+    var rawWithdrawnReason: String? {
+        guard disposition == .questionWithdrawn,
+              let summary = decisionSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !summary.isEmpty
+        else {
+            return nil
+        }
+        let prefix = "question withdrawn:"
+        if summary.lowercased().hasPrefix(prefix) {
+            let trimmed = summary.dropFirst(prefix.count).trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        return summary
+    }
+
+    var plainWithdrawnReason: String? {
+        guard disposition == .questionWithdrawn else { return nil }
+        let raw = rawWithdrawnReason ?? "unknown"
+        let isLinkPrereq: Bool = {
+            guard let data = originalPayloadJSON.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else {
+                return false
+            }
+            let answerType = (object["question"] as? [String: Any])?["answer_type"] as? [String: Any]
+                ?? object["answer_type"] as? [String: Any]
+            return (answerType?["kind"] as? String) == "link_prerequisite_task"
+        }()
+
+        switch raw {
+        case "already_linked_prerequisite", "dependency_edge":
+            return "the task already waits on that prerequisite"
+        case "task_not_parkable" where isLinkPrereq:
+            return "the task already waits on that prerequisite"
+        case "task_not_parkable":
+            return "the task cannot hold a question in its current state"
+        case "restarted_without_answer":
+            return "the worker restarted before the question was answered"
+        case "work_resumed":
+            return "work on the item resumed"
+        case "declaration_superseded":
+            return "the worker replaced its completion report"
+        case "superseded_by_newer_event":
+            return "a newer question replaced this one"
+        case "superseded_by_finding_confirmation":
+            return "replaced by a review finding decision"
+        case "finding_already_answered":
+            return "the review finding was already answered"
+        case "progression_ladder_takeback", "progression_takeback":
+            return "automatic recovery took back the question"
+        case "canonical_withdrawn":
+            return "the shared question was withdrawn"
+        case "promoted_to_canonical":
+            return "merged into a shared question"
+        case "gatekeeper_replaced":
+            return "replaced by the coordinator"
+        case "task_deleted":
+            return "the task was deleted"
+        case "status_edited":
+            return "the task status changed"
+        case "reason_edited":
+            return "the task blocked reason changed"
+        case "deleted", "missing":
+            return "the question was removed"
+        case "unknown":
+            return "the question was withdrawn"
+        default:
+            return raw.replacingOccurrences(of: "_", with: " ")
+        }
+    }
+
+    var withdrawnOutcomeHeadline: String? {
+        guard let plain = plainWithdrawnReason else { return nil }
+        return "Withdrawn: \(plain)"
+    }
 }
 
 /// One durable audit row in `gatekeeper_actions`.
@@ -372,6 +455,7 @@ enum GatekeeperDigestFilter: String, CaseIterable, Identifiable, Equatable, Hash
     case answered
     case pushedBack
     case forwarded
+    case withdrawn
     case bypassed
 
     var id: String { rawValue }
@@ -382,6 +466,7 @@ enum GatekeeperDigestFilter: String, CaseIterable, Identifiable, Equatable, Hash
         case .answered: return "Answered"
         case .pushedBack: return "Pushed back"
         case .forwarded: return "Forwarded"
+        case .withdrawn: return "Withdrawn"
         case .bypassed: return "Bypassed"
         }
     }
@@ -396,6 +481,8 @@ enum GatekeeperDigestFilter: String, CaseIterable, Identifiable, Equatable, Hash
             return event.disposition == .pushedBack
         case .forwarded:
             return event.disposition == .forwarded || event.disposition == .raisedCard
+        case .withdrawn:
+            return event.disposition == .questionWithdrawn
         case .bypassed:
             return event.isPassthrough
         }
@@ -410,6 +497,7 @@ struct GatekeeperDigestSummary: Equatable, Sendable {
     let reBriefed: Int
     let pushedBack: Int
     let forwarded: Int
+    let withdrawn: Int
     let bypassed: Int
     let inFlight: Int
     let superseded: Int
@@ -428,6 +516,7 @@ struct GatekeeperDigestSummary: Equatable, Sendable {
         case .answered: return answeredBucketCount
         case .pushedBack: return pushedBack
         case .forwarded: return forwarded
+        case .withdrawn: return withdrawn
         case .bypassed: return bypassed
         }
     }
@@ -441,6 +530,7 @@ struct GatekeeperDigestSummary: Equatable, Sendable {
         if answeredBucketCount > 0 { parts.append("\(answeredBucketCount) answered") }
         if pushedBack > 0 { parts.append("\(pushedBack) pushed back") }
         if forwarded > 0 { parts.append("\(forwarded) forwarded") }
+        if withdrawn > 0 { parts.append("\(withdrawn) withdrawn") }
         if bypassed > 0 { parts.append("\(bypassed) bypassed") }
         if inFlight > 0 { parts.append("\(inFlight) evaluating") }
         if superseded > 0 { parts.append("\(superseded) superseded") }
@@ -462,6 +552,7 @@ struct GatekeeperDigestSummary: Equatable, Sendable {
         var reBriefed = 0
         var pushedBack = 0
         var forwarded = 0
+        var withdrawn = 0
         var bypassed = 0
         var inFlight = 0
         var superseded = 0
@@ -479,7 +570,8 @@ struct GatekeeperDigestSummary: Equatable, Sendable {
                 case .reBriefed: reBriefed += 1
                 case .pushedBack: pushedBack += 1
                 case .forwarded, .raisedCard: forwarded += 1
-                case .supersededByOperator: superseded += 1
+                case .questionWithdrawn: withdrawn += 1
+                case .supersededByOperator, .supersededByNewerEvent: superseded += 1
                 case .passthroughUnavailable, .passthroughTimeout, .passthroughLoopCap, .passthroughRateLimit:
                     bypassed += 1
                 case .unknown:
@@ -497,6 +589,7 @@ struct GatekeeperDigestSummary: Equatable, Sendable {
             reBriefed: reBriefed,
             pushedBack: pushedBack,
             forwarded: forwarded,
+            withdrawn: withdrawn,
             bypassed: bypassed,
             inFlight: inFlight,
             superseded: superseded,

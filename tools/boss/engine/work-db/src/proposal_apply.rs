@@ -1336,12 +1336,12 @@ fn apply_run_done(
         && payload.question.is_none()
         && super::conflict_mismatch::execution_has_open_mismatch_question(tx, execution_id)?;
     if !preserve_mismatch_question {
+        crate::gatekeeper::supersede_active_events_for_execution_in_tx(tx, execution_id, &now_string())?;
         tx.execute(
             "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'declaration_superseded'
              WHERE execution_id = ?1 AND status IN ('open', 'pending_gatekeeper')",
             [execution_id],
         )?;
-        crate::gatekeeper::supersede_active_events_for_execution_in_tx(tx, execution_id, &now_string())?;
         tx.execute(
             "UPDATE operator_question_links SET status = 'withdrawn', withdrawn_reason = 'declaration_superseded'
              WHERE execution_id = ?1 AND status = 'open'",
@@ -1356,72 +1356,109 @@ fn apply_run_done(
         // open question here would offer a file-count bypass, which is not a real choice.
         if question.answer_type.over_limit_split().is_none() {
             let is_confirmation = super::finding_confirmation::is_confirmation_decision(question);
-            // Non-worker engine gates (finding confirmation, over-limit split, conflict
-            // mismatch) bypass the background coordinator unchanged.
-            let canonical = if background_coordinator_enabled
-                && !is_confirmation
-                && let Some(task) = query_task(tx, &execution.work_item_id)?
+            let already_linked = if !is_confirmation
+                && let Some(asking) = query_task(tx, &execution.work_item_id)?
+                    .filter(|t| t.deleted_at.is_none() && !t.status.is_terminal())
             {
-                let parkable = super::pr_flow::question_parkable(&task, execution.kind);
-                if let Some(linked) = super::question_dedup::try_link_to_canonical_question(
-                    tx,
-                    Some(&mut pending_events),
-                    &task,
-                    parkable,
-                    (execution_id, proposal_id),
-                    question,
-                    &dedup_payload,
-                )? {
-                    preserved_attentions.extend(linked.preserved_attentions);
-                    Some(linked.canonical_id)
-                } else {
-                    None
-                }
+                already_linked_prerequisite_question(tx, &asking, question)?
             } else {
                 None
             };
-            if let Some(canonical_id) = canonical {
-                tracing::debug!(
-                    execution_id,
-                    canonical_question_id = %canonical_id,
-                    "deduplicated operator question onto existing canonical question",
-                );
-            } else if background_coordinator_enabled && !is_confirmation {
-                let ingress = crate::gatekeeper::ingress_operator_question_in_tx(
-                    tx,
-                    execution_id,
-                    proposal_id,
-                    question,
-                    payload_json,
-                    question_worker,
-                    &mut crate::gatekeeper::GatekeeperTxSinks {
-                        pending: &mut pending_events,
-                        preserved_attentions,
-                    },
+            if let Some(resolved_link_question) = already_linked {
+                let now = now_string();
+                let question_id = next_id("oq");
+                let question_json = serde_json::to_string(&resolved_link_question)?;
+                let answer_json = serde_json::to_string(&boss_protocol::OperatorAnswer::YesNo { value: true })?;
+                tx.execute(
+                    "INSERT INTO operator_questions
+                     (id, work_item_id, execution_id, proposal_id, question_json, original_question_json,
+                      status, answer_json, answered_by, answered_at, created_at, stuck_classification)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5, 'answered', ?6, ?7, ?8, ?8, 'S8_operator_question')",
+                    params![
+                        question_id,
+                        execution.work_item_id,
+                        execution_id,
+                        proposal_id,
+                        question_json,
+                        answer_json,
+                        crate::prerequisite_edge_resolution::ANSWERED_BY_DEPENDENCY_EDGE,
+                        now,
+                    ],
                 )?;
-                tracing::debug!(?ingress, execution_id, "gatekeeper ingress decision");
-            } else {
-                let allow_dedup = !is_confirmation;
-                match super::pr_flow::insert_question_with_liveness(
-                    tx,
+                tracing::info!(
                     execution_id,
-                    proposal_id,
-                    question,
-                    question_worker,
-                    allow_dedup.then_some(&dedup_payload),
-                    preserved_attentions,
-                )? {
-                    super::pr_flow::QuestionInsertOutcome::Opened(question_id) => {
-                        super::finding_confirmation::link_question(tx, execution_id, &question_id, question)?;
+                    work_item_id = %execution.work_item_id,
+                    question_id = %question_id,
+                    "prerequisite link question answered idempotently by existing blocks dependency",
+                );
+            } else {
+                // Non-worker engine gates (finding confirmation, over-limit split, conflict
+                // mismatch) bypass the background coordinator unchanged.
+                let canonical = if background_coordinator_enabled
+                    && !is_confirmation
+                    && let Some(task) = query_task(tx, &execution.work_item_id)?
+                {
+                    let parkable = super::pr_flow::question_parkable(&task, execution.kind);
+                    if let Some(linked) = super::question_dedup::try_link_to_canonical_question(
+                        tx,
+                        Some(&mut pending_events),
+                        &task,
+                        parkable,
+                        (execution_id, proposal_id),
+                        question,
+                        &dedup_payload,
+                    )? {
+                        preserved_attentions.extend(linked.preserved_attentions);
+                        Some(linked.canonical_id)
+                    } else {
+                        None
                     }
-                    super::pr_flow::QuestionInsertOutcome::Linked(canonical_id) => {
-                        tracing::debug!(
-                            execution_id,
-                            canonical_question_id = %canonical_id,
-                            "deduplicated operator question onto existing canonical question",
-                        );
+                } else {
+                    None
+                };
+                if let Some(canonical_id) = canonical {
+                    tracing::debug!(
+                        execution_id,
+                        canonical_question_id = %canonical_id,
+                        "deduplicated operator question onto existing canonical question",
+                    );
+                } else if background_coordinator_enabled && !is_confirmation {
+                    let ingress = crate::gatekeeper::ingress_operator_question_in_tx(
+                        tx,
+                        execution_id,
+                        proposal_id,
+                        question,
+                        payload_json,
+                        question_worker,
+                        &mut crate::gatekeeper::GatekeeperTxSinks {
+                            pending: &mut pending_events,
+                            preserved_attentions,
+                        },
+                    )?;
+                    tracing::debug!(?ingress, execution_id, "gatekeeper ingress decision");
+                } else {
+                    let allow_dedup = !is_confirmation;
+                    match super::pr_flow::insert_question_with_liveness(
+                        tx,
+                        execution_id,
+                        proposal_id,
+                        question,
+                        question_worker,
+                        allow_dedup.then_some(&dedup_payload),
+                        preserved_attentions,
+                    )? {
+                        super::pr_flow::QuestionInsertOutcome::Opened(question_id) => {
+                            super::finding_confirmation::link_question(tx, execution_id, &question_id, question)?;
+                        }
+                        super::pr_flow::QuestionInsertOutcome::Linked(canonical_id) => {
+                            tracing::debug!(
+                                execution_id,
+                                canonical_question_id = %canonical_id,
+                                "deduplicated operator question onto existing canonical question",
+                            );
+                        }
+                        super::pr_flow::QuestionInsertOutcome::NotParkable => {}
                     }
-                    super::pr_flow::QuestionInsertOutcome::NotParkable => {}
                 }
             }
         }
@@ -1455,6 +1492,47 @@ fn apply_run_done(
         review_batch_quorum_outcome: None,
         pending_events,
     }))
+}
+
+fn already_linked_prerequisite_question(
+    conn: &Connection,
+    asking: &Task,
+    question: &boss_protocol::OperatorQuestion,
+) -> Result<Option<boss_protocol::OperatorQuestion>> {
+    use boss_protocol::{OperatorAnswerType, OperatorQuestion};
+    match &question.answer_type {
+        OperatorAnswerType::LinkPrerequisiteTask { work_item_id, .. } => {
+            if deps::query_edge(conn, &asking.id, work_item_id, RELATION_BLOCKS)?.is_some() {
+                return Ok(Some(question.clone()));
+            }
+            Ok(None)
+        }
+        OperatorAnswerType::CreatePrerequisiteTask {
+            name,
+            file_count_bypass: None,
+            ..
+        } => {
+            let Some(prereq) = super::prerequisite_question::find_equivalent_open_task(conn, asking, name)? else {
+                return Ok(None);
+            };
+            if deps::query_edge(conn, &asking.id, &prereq.id, RELATION_BLOCKS)?.is_none() {
+                return Ok(None);
+            }
+            let pr_label = prereq.pr_url.as_deref().and_then(boss_github::pr_url::compact_pr_label);
+            Ok(Some(OperatorQuestion {
+                text: OperatorAnswerType::link_prerequisite_question_text(&prereq.name, pr_label.as_deref()),
+                answer_type: OperatorAnswerType::LinkPrerequisiteTask {
+                    existing_id: Some(prereq.id.clone()),
+                    existing_pr: prereq.pr_url.clone(),
+                    work_item_id: prereq.id,
+                    name: prereq.name,
+                    pr_url: prereq.pr_url,
+                },
+                explanation: question.explanation.clone(),
+            }))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Mark this execution's prior `run_done` proposals `superseded`, per

@@ -1471,3 +1471,89 @@ async fn adoption_redelivers_handoff_delta_when_delta_intent_was_withdrawn_befor
     f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(req);
     host.retire(Some(adopted)).await.unwrap();
 }
+
+#[tokio::test]
+async fn withdrawn_question_cancels_active_turn_without_passthrough_and_notifies_next_turn() {
+    let f = Fixture::new();
+    let host = f.host();
+    let session = host.launch().await.unwrap();
+    let dispatcher = f.dispatcher();
+
+    let first = f.event("question that gets withdrawn");
+    f.db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO operator_questions (id, work_item_id, execution_id, question_json, original_question_json, status, created_at, gatekeeper_event_id)
+             SELECT 'oq_wd_1', work_item_id, execution_id, '{\"text\":\"Wait?\",\"explanation\":\"Ctx\",\"answer_type\":{\"kind\":\"yes_no\"}}',
+                    '{\"text\":\"Wait?\",\"explanation\":\"Ctx\",\"answer_type\":{\"kind\":\"yes_no\"}}', 'pending_gatekeeper', '1', id
+             FROM gatekeeper_events WHERE id = ?1",
+            [&first],
+        )
+        .unwrap();
+    f.db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE gatekeeper_events SET trigger_kind = 'operator_question', operator_question_id = 'oq_wd_1' WHERE id = ?1",
+            [&first],
+        )
+        .unwrap();
+
+    dispatcher.drain(&session).await.unwrap();
+    let (req1, _) = f.wait_prompt().await;
+    assert!(f.observer.binding.lock().unwrap().is_some());
+
+    // Withdraw the pending question while the coordinator's ACP turn is still running.
+    f.db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'task_not_parkable' WHERE id = 'oq_wd_1'",
+            [],
+        )
+        .unwrap();
+
+    let closed = f.db.get_gatekeeper_event(&first).unwrap().unwrap();
+    assert_eq!(closed.state, boss_protocol::GatekeeperEventState::Resolved);
+    assert_eq!(
+        closed.disposition,
+        Some(boss_protocol::GatekeeperDisposition::QuestionWithdrawn)
+    );
+    assert_eq!(
+        closed.decision_summary.as_deref(),
+        Some("question withdrawn: task_not_parkable")
+    );
+
+    // Dispatcher immediately unbinds and cancels the active turn (no 15s grace, no passthrough_unavailable).
+    assert!(
+        dispatcher.drain(&session).await.unwrap(),
+        "withdrawn-question turn must cancel immediately without waiting for post-resolution grace"
+    );
+    assert!(f.observer.binding.lock().unwrap().is_none());
+    f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(req1);
+    wait_idle(&session).await;
+
+    let still_closed = f.db.get_gatekeeper_event(&first).unwrap().unwrap();
+    assert_eq!(still_closed.state, boss_protocol::GatekeeperEventState::Resolved);
+    assert_eq!(
+        still_closed.disposition,
+        Some(boss_protocol::GatekeeperDisposition::QuestionWithdrawn)
+    );
+
+    // Next turn in the same generation informs the coordinator about the closed event before worker evidence.
+    let second = f.event("subsequent event");
+    dispatcher.drain(&session).await.unwrap();
+    eventually(|| f.prompts().len() == 2).await;
+    let (req2, prompt2) = f.prompts()[1].clone();
+    assert_eq!(dispatcher::prompt_event_id(&prompt2), Some(second.as_str()));
+    let notice_pos = prompt2
+        .find("[Engine notice: prior evaluating gatekeeper event(s) closed]")
+        .expect("next turn must include engine notice of withdrawn event");
+    let fence_pos = prompt2
+        .find("<untrusted-worker-evidence")
+        .expect("untrusted evidence fence");
+    assert!(notice_pos < fence_pos);
+    assert!(prompt2.contains(&first));
+    assert!(prompt2.contains("question withdrawn: task_not_parkable"));
+
+    f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(req2);
+    host.retire(Some(session)).await.unwrap();
+}

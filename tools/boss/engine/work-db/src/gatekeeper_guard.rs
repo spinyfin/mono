@@ -47,6 +47,35 @@ pub(crate) fn load_event(conn: &Connection, id: &str) -> Result<GatekeeperEvent>
     .ok_or_else(|| refuse(GatekeeperRefusal::EventRequired, "No active gatekeeper event exists."))
 }
 
+pub(crate) fn withdrawn_question_message(conn: &Connection, event: &GatekeeperEvent) -> Result<Option<String>> {
+    if event.disposition == Some(GatekeeperDisposition::QuestionWithdrawn) {
+        let reason = event.raw_withdrawn_reason().unwrap_or("unknown");
+        return Ok(Some(format!("question withdrawn: {reason}")));
+    }
+    let Some(oq_id) = event.operator_question_id.as_deref() else {
+        return Ok(None);
+    };
+    let row: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT status, withdrawn_reason FROM operator_questions WHERE id = ?1",
+            [oq_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    match row {
+        None => Ok(Some("question withdrawn: missing".to_owned())),
+        Some((status, reason)) if status == "withdrawn" => {
+            let reason = reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown");
+            Ok(Some(format!("question withdrawn: {reason}")))
+        }
+        Some(_) => Ok(None),
+    }
+}
+
 /// Mutations may affect the asking item or the one item this event created.
 /// Existing shared prerequisites can be linked, but not silently rewritten.
 pub(crate) fn scoped_task(conn: &Connection, event: &GatekeeperEvent, id: &str) -> Result<Task> {
@@ -90,6 +119,43 @@ pub(crate) fn check_autostart(conn: &Connection, event: &GatekeeperEvent, id: &s
 }
 
 impl WorkDb {
+    /// If `event_id` is a gatekeeper event whose worker question was withdrawn
+    /// or deleted, finalize any still-active row to `question_withdrawn` and
+    /// return the canonical `"question withdrawn: <reason>"` message.
+    pub fn check_gatekeeper_event_withdrawn(&self, event_id: &str) -> Result<Option<String>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(event) = tx
+            .query_row(
+                &format!("{GATEKEEPER_EVENT_SELECT} WHERE id = ?1"),
+                [event_id],
+                map_gatekeeper_event,
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        if event.disposition == Some(GatekeeperDisposition::SupersededByOperator) {
+            return Ok(None);
+        }
+        let Some(message) = withdrawn_question_message(&tx, &event)? else {
+            return Ok(None);
+        };
+        if event.state.is_active() {
+            tx.execute(
+                "UPDATE gatekeeper_events
+                 SET state = 'resolved',
+                     disposition = 'question_withdrawn',
+                     decision_summary = ?2,
+                     resolved_at = ?3
+                 WHERE id = ?1 AND state IN ('queued', 'evaluating')",
+                params![event.id, message, now_string()],
+            )?;
+            tx.commit()?;
+        }
+        Ok(Some(message))
+    }
+
     pub(crate) fn gatekeeper_transaction<T>(
         &self,
         binding: &GatekeeperBinding,
@@ -107,6 +173,21 @@ impl WorkDb {
                 GatekeeperRefusal::SupersededByOperator,
                 "A human or interactive coordinator edit superseded this event.",
             ));
+        }
+        if let Some(message) = withdrawn_question_message(&tx, &event)? {
+            if event.state.is_active() {
+                tx.execute(
+                    "UPDATE gatekeeper_events
+                     SET state = 'resolved',
+                         disposition = 'question_withdrawn',
+                         decision_summary = ?2,
+                         resolved_at = ?3
+                     WHERE id = ?1 AND state IN ('queued', 'evaluating')",
+                    params![event.id, message, now_string()],
+                )?;
+                tx.commit()?;
+            }
+            return Err(refuse(GatekeeperRefusal::QuestionWithdrawn, message));
         }
         if event.state != GatekeeperEventState::Evaluating
             || binding.spawn_token.is_empty()
@@ -150,6 +231,29 @@ impl WorkDb {
                 tx.execute(
                     "UPDATE gatekeeper_events SET state = 'resolved', disposition = 'superseded_by_operator', resolved_at = ?2 WHERE id = ?1",
                     params![event.id, now_string()],
+                )?;
+                tx.commit()?;
+                return Err(error);
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<GatekeeperError>()
+                    .is_some_and(|e| e.reason == GatekeeperRefusal::QuestionWithdrawn) =>
+            {
+                let summary = error
+                    .downcast_ref::<GatekeeperError>()
+                    .map(|e| e.message.clone())
+                    .unwrap_or_else(|| "question withdrawn: unknown".to_owned());
+                tx.execute_batch("ROLLBACK TO SAVEPOINT gatekeeper_apply; RELEASE SAVEPOINT gatekeeper_apply;")?;
+                tx.execute("DELETE FROM gatekeeper_mutation_context", [])?;
+                tx.execute(
+                    "UPDATE gatekeeper_events
+                     SET state = 'resolved',
+                         disposition = 'question_withdrawn',
+                         decision_summary = ?2,
+                         resolved_at = ?3
+                     WHERE id = ?1",
+                    params![event.id, summary, now_string()],
                 )?;
                 tx.commit()?;
                 return Err(error);

@@ -1007,6 +1007,7 @@ pub mod merge_conflict_handoff;
 mod merge_conflict_merging;
 mod schema_gatekeeper;
 mod schema_gatekeeper_guard;
+mod schema_gatekeeper_withdrawn;
 pub use merge_conflict_merging::human_reason as human_conflict_stop_reason;
 mod merge_intent;
 mod merge_intent_audit;

@@ -615,12 +615,14 @@ fn migration_preserves_existing_operator_questions_and_foreign_key_links() {
         conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
         crate::progression_candidates::drop_views(&conn).unwrap();
         conn.execute_batch(
-            "DROP TRIGGER IF EXISTS gatekeeper_events_task_override;
+            "DROP TRIGGER IF EXISTS gatekeeper_pending_question_withdrawn;
+             DROP TRIGGER IF EXISTS gatekeeper_pending_question_deleted;
+             DROP TRIGGER IF EXISTS gatekeeper_events_task_override;
              DROP VIEW IF EXISTS open_operator_questions;
              DROP TABLE IF EXISTS operator_questions;
              DROP TABLE IF EXISTS gatekeeper_actions;
              DROP TABLE IF EXISTS gatekeeper_events;
-             DELETE FROM schema_migrations WHERE id IN ('20261203_2105_background_coordinator_gatekeeper', '20261204_2310_preserve_gatekeeper_questions');",
+             DELETE FROM schema_migrations WHERE id IN ('20261203_2105_background_coordinator_gatekeeper', '20261204_2310_preserve_gatekeeper_questions', '20261206_1830_gatekeeper_withdrawn_questions');",
         )
         .unwrap();
         crate::pr_flow::migrate_operator_questions(&conn).unwrap();
@@ -2187,12 +2189,36 @@ fn preserve_superseded_questions_does_not_claim_promotion_when_row_already_withd
     let ev1 = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
     let oq1_id = ev1.operator_question_id.clone().unwrap();
 
-    // Withdraw the question row directly while leaving the gatekeeper event active so promotion returns false.
+    // 1. Withdrawing the pending question row immediately finalizes `ev1` as `question_withdrawn`.
     db.connect()
         .unwrap()
         .execute(
             "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'manual_test' WHERE id = ?1",
             [&oq1_id],
+        )
+        .unwrap();
+    let ev1_auto = db.get_gatekeeper_event(&ev1.id).unwrap().unwrap();
+    assert_eq!(ev1_auto.state, GatekeeperEventState::Resolved);
+    assert_eq!(ev1_auto.disposition, Some(GatekeeperDisposition::QuestionWithdrawn));
+    assert_eq!(
+        ev1_auto.decision_summary.as_deref(),
+        Some("question withdrawn: manual_test")
+    );
+
+    // 2. Also verify the defensive fallback inside `preserve_superseded_questions` when an active
+    // event references a non-pending question row (`promote_pending_question_to_open_in_tx == false`).
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE gatekeeper_events SET state = 'queued', disposition = NULL, decision_summary = NULL, resolved_at = NULL WHERE id = ?1",
+            [&ev1.id],
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_gatekeeper' WHERE id = ?1",
+            [&chore.id],
         )
         .unwrap();
 
@@ -2295,4 +2321,203 @@ fn progression_ladder_supersession_returns_preserved_attentions_on_commit_and_ro
         db.get_gatekeeper_event(&ev1.id).unwrap().unwrap().disposition,
         Some(GatekeeperDisposition::SupersededByNewerEvent)
     );
+}
+
+#[test]
+fn withdrawn_pending_question_terminates_gatekeeper_event_with_reason_and_rejects_resolve() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+
+    for reason in ["task_not_parkable", "restarted_without_answer"] {
+        let chore = create_test_chore(&db, product.id.clone(), format!("Withdrawn {reason}"));
+        let exec = start_chore_execution(&db, &chore.id);
+        let q = sample_question("Should we proceed?");
+        submit_run_done_question(&db, &exec, &chore.id, &q, true, &format!("wd-{reason}"));
+        db.record_worker_awaiting_operator_answer(&exec, "blocked", &q)
+            .unwrap()
+            .unwrap();
+
+        let active = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+        let evaluating = db
+            .mark_gatekeeper_event_evaluating(&active.id, Some("spawn-wd-token"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(evaluating.state, GatekeeperEventState::Evaluating);
+
+        crate::pr_flow::withdraw_questions(&db.connect().unwrap(), &chore.id, reason).unwrap();
+
+        let terminal = db.get_gatekeeper_event(&evaluating.id).unwrap().unwrap();
+        assert_eq!(terminal.state, GatekeeperEventState::Resolved);
+        assert_eq!(terminal.disposition, Some(GatekeeperDisposition::QuestionWithdrawn));
+        let expected_msg = format!("question withdrawn: {reason}");
+        assert_eq!(terminal.decision_summary.as_deref(), Some(expected_msg.as_str()));
+        assert_ne!(
+            load_task(&db, &chore.id).blocked_reason.as_deref(),
+            Some(BLOCKED_REASON_AWAITING_GATEKEEPER)
+        );
+
+        let binding = crate::gatekeeper_guard::GatekeeperBinding {
+            event_id: evaluating.id.clone(),
+            spawn_token: "spawn-wd-token".into(),
+        };
+        let card_explanation = "Context:\nContext line.\nYes:\nProceed.\nNo:\nStop.\nRecommendation:\nYes.";
+        let resolutions = [
+            boss_protocol::GatekeeperResolution::Answer {
+                answer: Some(OperatorAnswer::YesNo { value: true }),
+            },
+            boss_protocol::GatekeeperResolution::PushBack {
+                feedback: "Try another path".into(),
+            },
+            boss_protocol::GatekeeperResolution::ReBrief {
+                description: "Updated brief".into(),
+            },
+            boss_protocol::GatekeeperResolution::Forward {
+                text: "Proceed?".into(),
+                explanation: card_explanation.into(),
+            },
+            boss_protocol::GatekeeperResolution::RaiseCard {
+                on_item: chore.id.clone(),
+                question: Box::new(OperatorQuestion {
+                    text: "Proceed?".into(),
+                    explanation: card_explanation.into(),
+                    answer_type: OperatorAnswerType::YesNo,
+                }),
+                complete_item_on_yes: false,
+            },
+        ];
+        for resolution in resolutions {
+            let err = db
+                .resolve_gatekeeper_event(&binding, "Attempted resolution", resolution)
+                .expect_err("resolving an event with a withdrawn question must be rejected");
+            let gk_err = err
+                .downcast_ref::<crate::gatekeeper_guard::GatekeeperError>()
+                .expect("expected typed GatekeeperError");
+            assert_eq!(gk_err.reason, boss_protocol::GatekeeperRefusal::QuestionWithdrawn);
+            assert_eq!(gk_err.message, expected_msg);
+        }
+
+        let after = db.get_gatekeeper_event(&evaluating.id).unwrap().unwrap();
+        assert_eq!(after.state, GatekeeperEventState::Resolved);
+        assert_eq!(after.disposition, Some(GatekeeperDisposition::QuestionWithdrawn));
+        assert_eq!(after.decision_summary.as_deref(), Some(expected_msg.as_str()));
+    }
+}
+
+#[test]
+fn linking_already_linked_prerequisite_is_idempotent_and_parks_execution_waiting_dependency() {
+    for bg_enabled in [false, true] {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let prerequisite = create_test_chore(&db, product.id.clone(), "Prerequisite item");
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/spinyfin/mono/pull/4242' WHERE id = ?1",
+                [&prerequisite.id],
+            )
+            .unwrap();
+
+        let chore = create_test_chore(&db, product.id.clone(), "Dependent chore");
+        let exec = db
+            .create_execution(
+                boss_protocol::CreateExecutionInput::builder()
+                    .work_item_id(&chore.id)
+                    .kind(boss_protocol::ExecutionKind::ChoreImplementation)
+                    .status(boss_protocol::ExecutionStatus::Claimed)
+                    .repo_remote_url("git@github.com:spinyfin/mono.git")
+                    .build(),
+            )
+            .unwrap();
+
+        // Reproduce the creation race: dependency added while execution is `claimed`,
+        // moving the chore to `blocked: dependency`, followed by `start_execution_run`.
+        db.add_dependency(boss_protocol::AddDependencyInput {
+            dependent: chore.id.clone(),
+            prerequisite: prerequisite.id.clone(),
+            relation: Some("blocks".into()),
+        })
+        .unwrap();
+        assert_eq!(load_task(&db, &chore.id).status, TaskStatus::Blocked);
+        assert_eq!(load_task(&db, &chore.id).blocked_reason.as_deref(), Some("dependency"));
+
+        db.start_execution_run(&exec.id, "agent-1", "repo-1", "lease-1", "ws-1", "/tmp/ws-1")
+            .unwrap();
+        assert_eq!(load_task(&db, &chore.id).status, TaskStatus::Blocked);
+        assert_eq!(load_task(&db, &chore.id).blocked_reason.as_deref(), Some("dependency"));
+
+        let mut q = sample_question("Wait for Prerequisite item?");
+        q.answer_type = OperatorAnswerType::LinkPrerequisiteTask {
+            existing_id: None,
+            existing_pr: Some("https://github.com/spinyfin/mono/pull/4242".into()),
+            work_item_id: prerequisite.id.clone(),
+            name: prerequisite.name.clone(),
+            pr_url: Some("https://github.com/spinyfin/mono/pull/4242".into()),
+        };
+        submit_run_done_question(&db, &exec.id, &chore.id, &q, bg_enabled, "already-linked-1");
+
+        // Zero active or historical gatekeeper events: idempotent edge resolution needed none.
+        assert!(db.list_gatekeeper_events_for_item(&chore.id).unwrap().is_empty());
+
+        let completion = db
+            .record_worker_awaiting_operator_answer(&exec.id, "waiting on prerequisite", &q)
+            .unwrap()
+            .expect("completion record");
+        assert!(completion.attentions.is_empty());
+        assert_eq!(completion.released_lease_id.as_deref(), Some("lease-1"));
+        assert_eq!(
+            completion.execution.status,
+            boss_protocol::ExecutionStatus::WaitingDependency,
+            "asking execution must end waiting on dependency, not failed (bg_enabled={bg_enabled})"
+        );
+        assert_eq!(completion.execution.preferred_workspace_id.as_deref(), Some("ws-1"));
+
+        let questions = db.list_operator_questions(&chore.id).unwrap();
+        assert_eq!(questions.len(), 1);
+        assert_eq!(questions[0].status, OperatorQuestionStatus::Answered);
+        assert_eq!(questions[0].answered_by.as_deref(), Some("dependency_edge"));
+
+        let parked_task = load_task(&db, &chore.id);
+        assert_eq!(parked_task.status, TaskStatus::Blocked);
+        assert_eq!(parked_task.blocked_reason.as_deref(), Some("dependency"));
+        assert!(parked_task.autostart);
+        assert!(
+            parked_task
+                .blocked_detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Answered · waits for")
+        );
+
+        let all_execs = db.list_executions(Some(&chore.id)).unwrap();
+        assert_eq!(
+            all_execs.len(),
+            1,
+            "must reuse the asking execution in waiting_dependency"
+        );
+        assert_eq!(all_execs[0].id, exec.id);
+        assert_eq!(all_execs[0].status, boss_protocol::ExecutionStatus::WaitingDependency);
+
+        // Completing the prerequisite unblocks the chore and promotes the same execution to Ready.
+        db.update_work_item(
+            &prerequisite.id,
+            boss_protocol::WorkItemPatch {
+                status: Some("done".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let unblocked = load_task(&db, &chore.id);
+        assert_eq!(unblocked.status, TaskStatus::Todo);
+        assert!(unblocked.blocked_reason.is_none());
+        let promoted_exec = db.get_execution(&exec.id).unwrap();
+        assert_eq!(promoted_exec.status, boss_protocol::ExecutionStatus::Ready);
+
+        // Starting a resumed run on the promoted execution succeeds cleanly.
+        db.start_execution_run(&exec.id, "agent-2", "repo-1", "lease-2", "ws-1", "/tmp/ws-1")
+            .unwrap();
+        assert_eq!(
+            db.get_execution(&exec.id).unwrap().status,
+            boss_protocol::ExecutionStatus::Running
+        );
+    }
 }
