@@ -29,6 +29,117 @@ pub struct CiBudgetSnapshot {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub per_pr_override: Option<i64>,
+
+    /// Recent pre-dispatch CI failure classifications recorded for this work item
+    /// (freshest first).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub recent_classifications: Vec<CiFailureClassification>,
+}
+
+/// Recorded pre-dispatch classification of one failing CI job (infrastructure
+/// vs deterministic/indeterminate), its retry/fallback decision, host metadata,
+/// same-host retry flag, and any refunded CI-fix attempt.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CiFailureClassification {
+    pub id: String,
+    pub work_item_id: String,
+    pub pr_url: String,
+    pub head_sha: String,
+    pub check_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
+    pub job_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// `"infra"`, `"deterministic"`, or `"indeterminate"`.
+    pub verdict: String,
+    /// `"retried"`, `"retried_and_refunded"`, `"fallback_retry_limit"`,
+    /// `"fallback_retry_failed"`, or `"dispatch_fix"`.
+    pub decision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_signature: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_excerpt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_source_job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_host: Option<String>,
+    #[serde(default)]
+    #[builder(default)]
+    pub same_host_retry: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refunded_attempt_id: Option<String>,
+    /// Engine-formatted one-line summary for the CI popover and CLI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_summary: Option<String>,
+    pub created_at: String,
+}
+
+impl CiFailureClassification {
+    /// Whether this decision represents an automatic infrastructure retry that
+    /// avoided spending a CI-fix attempt.
+    pub fn is_auto_retry(&self) -> bool {
+        matches!(self.decision.as_str(), "retried" | "retried_and_refunded")
+    }
+
+    /// Canonical one-line human description of this classification decision.
+    pub fn summary_line(&self) -> String {
+        if let Some(ref s) = self.display_summary
+            && !s.is_empty()
+        {
+            return s.clone();
+        }
+        self.format_summary()
+    }
+
+    /// Compute the canonical one-line human description from the structured fields.
+    pub fn format_summary(&self) -> String {
+        let host_part = self
+            .host
+            .as_deref()
+            .filter(|h| !h.is_empty())
+            .map(|h| format!(" on {h}"))
+            .unwrap_or_default();
+        let label = self
+            .signal_label
+            .as_deref()
+            .or(self.matched_signature.as_deref())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.verdict.as_str());
+        match self.decision.as_str() {
+            "retried" => format!("Infrastructure failure{host_part} ({label}): retried, no attempt used"),
+            "retried_and_refunded" => {
+                format!("Infrastructure failure{host_part} ({label}): retried, prior attempt refunded")
+            }
+            "fallback_retry_limit" => {
+                if self.same_host_retry {
+                    if self.verdict == "infra" {
+                        format!(
+                            "Infrastructure failure{host_part} ({label}): retry landed on same host; falling back to CI repair"
+                        )
+                    } else {
+                        format!("Retry on same host{host_part} failed ({label}); falling back to CI repair")
+                    }
+                } else if self.verdict == "infra" {
+                    format!(
+                        "Infrastructure failure{host_part} ({label}): retry limit reached; falling back to CI repair"
+                    )
+                } else {
+                    format!("Retry{host_part} failed ({label}); falling back to CI repair")
+                }
+            }
+            "fallback_retry_failed" => {
+                format!("Infrastructure failure{host_part} ({label}): retry API call failed; falling back to CI repair")
+            }
+            _ => format!("Failure{host_part} ({label}): dispatching CI repair"),
+        }
+    }
 }
 
 /// One engine attempt to clear a CI failure on an `in_review` PR —

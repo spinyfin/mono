@@ -1619,6 +1619,7 @@ fn attach_task_projections_with_merge_presentation(
         "attach_task_derived_projections",
     );
     super::auto_stop_notice::attach(conn, &mut tasks, &mut chores, "attach_task_derived_projections");
+    super::ci_failure_classifications::attach(conn, &mut tasks, &mut chores, "attach_task_derived_projections");
     attach_ready_for_review_flag(&mut tasks, &mut chores);
     if let Err(err) = attach_ai_reviewing_flag(conn, &mut tasks, &mut chores) {
         tracing::warn!(
@@ -1690,6 +1691,7 @@ fn copy_derived_projection_fields(dst: &mut Task, src: &Task) {
     dst.conflict_resolution_deferred = src.conflict_resolution_deferred;
     dst.merge_blocking_state = src.merge_blocking_state.clone();
     dst.auto_stop_notice = src.auto_stop_notice.clone();
+    dst.ci_failure_classifications = src.ci_failure_classifications.clone();
     dst.ai_reviewing = src.ai_reviewing;
     dst.ai_review_stage = src.ai_review_stage.clone();
     dst.ai_review_state = src.ai_review_state.clone();

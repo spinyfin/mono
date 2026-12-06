@@ -237,6 +237,15 @@ pub trait ExecutionPublisher: Send + Sync {
     fn experiment_treated(&self, _experiment_key: &str, _family_root_id: &str) -> bool {
         false
     }
+
+    /// Whether the named engine feature flag is enabled right now. Read-only;
+    /// production `BrokerExecutionPublisher` delegates to the live
+    /// `FeatureFlagsStore` so `bossctl flags set <name> off` takes effect
+    /// immediately on the next poll pass. Default is `false` in unit test
+    /// doubles unless explicitly enabled.
+    fn feature_flag_enabled(&self, _flag_name: &str) -> bool {
+        false
+    }
 }
 
 #[derive(Default)]

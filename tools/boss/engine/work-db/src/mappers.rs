@@ -374,6 +374,8 @@ pub(crate) fn map_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         // `pr_blocked_diagnoses` side table lands with #3242.
         review_blocked_reason: None,
         review_blocked_category: None,
+        // Derived; populated after mapping by ci_failure_classifications::attach.
+        ci_failure_classifications: Vec::new(),
         merge_blocking_state: None,
         // Derived; populated after mapping by attach_navigator.
         navigator: None,

@@ -594,6 +594,39 @@ final class WorkCardStatusTests: XCTestCase {
         }
     }
 
+    func testCIInfraClassificationRendersInPopoverWithoutMarkingGreen() {
+        var task = task()
+        task.ciRequiredState = "fail"
+        task.ciRequiredDetail = #"[{"name":"bazel-build-test","conclusion":"FAILURE"}]"#
+        task.ciFailureClassifications = [
+            WorkCiFailureClassification(
+                id: "cfc_1",
+                checkName: "bazel-build-test",
+                buildId: "32156",
+                jobId: "job-1",
+                host: "rascal",
+                verdict: "infra",
+                decision: "retried",
+                matchedSignature: "disk_full",
+                signalLabel: "disk full",
+                sameHostRetry: false,
+                refundedAttemptId: nil,
+                displaySummary: "Infrastructure failure on rascal (disk full): retried, no attempt used"
+            ),
+        ]
+        let ci = status(task, .ci)
+        XCTAssertEqual(ci.tone, .pending, "failed check under infra retry must stay amber, never green")
+        XCTAssertNotEqual(ci.tone, .good)
+        XCTAssertTrue(ci.detail.contains("Infrastructure failure on rascal (disk full): retried, no attempt used"))
+        XCTAssertTrue(ci.detail.contains("bazel-build-test: FAILURE"))
+
+        // While the retried build is running, the popover keeps showing why it was retried.
+        task.ciRequiredState = "in_progress"
+        let running = status(task, .ci)
+        XCTAssertEqual(running.tone, .progress)
+        XCTAssertTrue(running.detail.contains("Infrastructure failure on rascal (disk full): retried, no attempt used"))
+    }
+
     func testReviewDiagnosisAndStatePrecedence() {
         var task = task()
         task.aiReviewState = "not_reviewed"

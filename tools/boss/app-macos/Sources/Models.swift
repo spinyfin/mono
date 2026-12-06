@@ -101,6 +101,9 @@ struct WorkTask: Identifiable, Hashable {
     /// Each object has `"name"` and `"conclusion"` keys. `nil` unless
     /// `ciRequiredState == "fail"`.
     var ciRequiredDetail: String? = nil
+    /// Pre-dispatch CI failure classifications recorded for the current PR head
+    /// (freshest first). Populated by the engine; rendered in the CI popover.
+    var ciFailureClassifications: [WorkCiFailureClassification] = []
     /// Review-gating state at last merge-poller probe. One of:
     /// `"required"`, `"approved"`, `"changes_requested"`, `"unknown"`. `nil`
     /// until the first probe completes. Only rendered when `status == "in_review"`
@@ -985,5 +988,82 @@ struct WorkMergeBlockingState: Hashable {
             statusLine: statusLine,
             tooltip: tooltip
         )
+    }
+}
+
+/// Recorded pre-dispatch CI failure classification (`Task.ci_failure_classifications`).
+struct WorkCiFailureClassification: Hashable, Identifiable {
+    var id: String
+    var checkName: String
+    var buildId: String?
+    var jobId: String
+    var host: String?
+    var verdict: String
+    var decision: String
+    var matchedSignature: String?
+    var signalLabel: String?
+    var sameHostRetry: Bool
+    var refundedAttemptId: String?
+    var displaySummary: String?
+
+    var isAutoRetry: Bool {
+        decision == "retried" || decision == "retried_and_refunded"
+    }
+
+    var summaryLine: String {
+        if let displaySummary, !displaySummary.isEmpty {
+            return displaySummary
+        }
+        let hostPart = host.flatMap { $0.isEmpty ? nil : " on \($0)" } ?? ""
+        let label = [signalLabel, matchedSignature]
+            .compactMap { $0 }
+            .first(where: { !$0.isEmpty }) ?? verdict
+        switch decision {
+        case "retried":
+            return "Infrastructure failure\(hostPart) (\(label)): retried, no attempt used"
+        case "retried_and_refunded":
+            return "Infrastructure failure\(hostPart) (\(label)): retried, prior attempt refunded"
+        case "fallback_retry_limit":
+            if sameHostRetry {
+                return verdict == "infra"
+                    ? "Infrastructure failure\(hostPart) (\(label)): retry landed on same host; falling back to CI repair"
+                    : "Retry on same host\(hostPart) failed (\(label)); falling back to CI repair"
+            }
+            return verdict == "infra"
+                ? "Infrastructure failure\(hostPart) (\(label)): retry limit reached; falling back to CI repair"
+                : "Retry\(hostPart) failed (\(label)); falling back to CI repair"
+        case "fallback_retry_failed":
+            return "Infrastructure failure\(hostPart) (\(label)): retry API call failed; falling back to CI repair"
+        default:
+            return "Failure\(hostPart) (\(label)): dispatching CI repair"
+        }
+    }
+
+    static func parseList(_ payload: Any?) -> [WorkCiFailureClassification] {
+        guard let list = payload as? [[String: Any]] else { return [] }
+        return list.compactMap { obj in
+            guard let id = obj["id"] as? String,
+                  let checkName = obj["check_name"] as? String,
+                  let jobId = obj["job_id"] as? String,
+                  let verdict = obj["verdict"] as? String,
+                  let decision = obj["decision"] as? String
+            else {
+                return nil
+            }
+            return WorkCiFailureClassification(
+                id: id,
+                checkName: checkName,
+                buildId: obj["build_id"] as? String,
+                jobId: jobId,
+                host: obj["host"] as? String,
+                verdict: verdict,
+                decision: decision,
+                matchedSignature: obj["matched_signature"] as? String,
+                signalLabel: obj["signal_label"] as? String,
+                sameHostRetry: obj["same_host_retry"] as? Bool ?? false,
+                refundedAttemptId: obj["refunded_attempt_id"] as? String,
+                displaySummary: obj["display_summary"] as? String
+            )
+        }
     }
 }

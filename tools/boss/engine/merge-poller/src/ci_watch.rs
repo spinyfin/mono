@@ -654,6 +654,27 @@ pub async fn on_ci_failure_detected(
         }
     }
 
+    // Pre-dispatch infrastructure failure triage (behind `ci_infra_failure_retry`):
+    // classify failing Buildkite jobs from their build logs BEFORE checking
+    // budget exhaustion or spawning a CI-fix worker. On an infrastructure
+    // match, retry that Buildkite job once via the API without consuming a
+    // CI-fix attempt (and refund the preceding CI-fix attempt if this build
+    // followed one). When the feature flag is off, this is a no-op and
+    // behaviour is unchanged.
+    if crate::ci_infra_triage::triage_infra_failures_before_dispatch(
+        work_db,
+        publisher,
+        candidate,
+        head_sha,
+        failures,
+        resolve_ci_log_reader_factory(),
+    )
+    .await
+        == crate::ci_infra_triage::InfraTriageOutcome::HandledByInfraRetry
+    {
+        return false;
+    }
+
     // Budget check (design §Q3). A used >= budget here means we've
     // already burned the allotment for this PR — flip the parent to
     // `ci_failure_exhausted` and emit the typed event, but do not

@@ -183,10 +183,11 @@ struct WorkCardStatus: Equatable, Identifiable {
                     || ["ci_transient_exhausted", "ci_fix_exhausted"].contains(task.reviewBlockedCategory ?? "")
                 let queueFailure = task.mergeBlockingState?.kind == MergeBlockingKind.queueRejectedCi
                 let ciFixRevisionRunning = task.hasInProgressCiFixRevision
+                let infraRetrying = task.ciFailureClassifications.first?.isAutoRetry == true
                 let repairEnded = ["failed", "abandoned"].contains(context.ciRepairStatus ?? "")
                 // Exhausted budgets always win; only a non-blocked CI-fix revision whose
                 // structured target matches the current failure counts as repairing.
-                let repairing = !exhausted && (ciFixRevisionRunning || (!repairEnded && (context.ciFailureBadge?.state == .inFlight || task.blockedReason == "ci_failure"
+                let repairing = !exhausted && (ciFixRevisionRunning || infraRetrying || (!repairEnded && (context.ciFailureBadge?.state == .inFlight || task.blockedReason == "ci_failure"
                     || ["ci_transient_retrying", "ci_fix_revision_live"].contains(task.reviewBlockedCategory ?? ""))))
                 let stopped = !repairing && !exhausted && repairEnded
                 // Without repair evidence the failure awaits diagnosis (amber), except a current-head queue failure with no fix.
@@ -200,6 +201,14 @@ struct WorkCardStatus: Equatable, Identifiable {
             result.linkTitle = "Open checks and builds"
         }
         var detailLines: [String] = []
+        if task.ciRequiredState != "success" {
+            for classification in task.ciFailureClassifications {
+                let line = classification.summaryLine
+                if !line.isEmpty && !detailLines.contains(line) {
+                    detailLines.append(line)
+                }
+            }
+        }
         if let data = task.ciRequiredDetail?.data(using: .utf8),
            let checks = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
             result.builds = checks.compactMap { check in
@@ -207,10 +216,10 @@ struct WorkCardStatus: Equatable, Identifiable {
                       ["https", "http"].contains(url.scheme) else { return nil }
                 return BuildLink(name: check["name"] as? String ?? "Build", url: url)
             }
-            detailLines = checks.compactMap { check in
+            detailLines.append(contentsOf: checks.compactMap { check in
                 guard let name = check["name"] as? String else { return nil }
                 return (check["conclusion"] as? String).map { "\(name): \($0)" } ?? name
-            }
+            })
         }
         if context.showsCIAutoFixedBadge && context.ciFailureBadge == nil {
             detailLines.append("CI was automatically fixed.")
@@ -424,7 +433,8 @@ struct WorkCardStatus: Equatable, Identifiable {
             let exhausted = context.ciFailureBadge?.state == .exhausted || task.blockedReason == "ci_failure_exhausted"
                 || ["ci_transient_exhausted", "ci_fix_exhausted"].contains(task.reviewBlockedCategory ?? "")
             let repairEnded = ["failed", "abandoned"].contains(context.ciRepairStatus ?? "")
-            let repairing = !exhausted && (task.hasInProgressCiFixRevision || (!repairEnded && (
+            let infraRetrying = task.ciFailureClassifications.first?.isAutoRetry == true
+            let repairing = !exhausted && (task.hasInProgressCiFixRevision || infraRetrying || (!repairEnded && (
                 context.ciFailureBadge?.state == .inFlight || task.blockedReason == "ci_failure"
                 || ["ci_transient_retrying", "ci_fix_revision_live"].contains(task.reviewBlockedCategory ?? "")
             )))

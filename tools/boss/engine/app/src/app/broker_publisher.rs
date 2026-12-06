@@ -146,4 +146,10 @@ impl ExecutionPublisher for BrokerExecutionPublisher {
                 .is_treated(experiment_key)
         })
     }
+
+    fn feature_flag_enabled(&self, flag_name: &str) -> bool {
+        self.feature_flags
+            .get()
+            .is_some_and(|flags| flags.is_enabled(flag_name))
+    }
 }

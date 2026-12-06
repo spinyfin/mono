@@ -69,6 +69,21 @@ pub trait CiLogReader: Send + Sync {
         Ok((None, None))
     }
 
+    /// Structured Buildkite build record (jobs, states, exit statuses, signal
+    /// reasons, retry lineage, and agent host names) when the provider
+    /// supports it. Returns `Ok(None)` for non-Buildkite providers or test
+    /// readers without build metadata.
+    async fn read_build_record(&self) -> Result<Option<BuildkiteBuild>> {
+        Ok(None)
+    }
+
+    /// Retry a single failing job via the provider API (Buildkite per-job
+    /// retry). Returns the trimmed provider stdout (which may contain the new
+    /// retry job URL/id).
+    async fn retry_job(&self, _job_id: &str) -> Result<String> {
+        Err(anyhow!("per-job retry not supported for this CI provider"))
+    }
+
     /// Bounded recent failed jobs on this pipeline or repository, excluding
     /// the current build when the reader knows it. An error means history is
     /// unavailable, not that the target is stable.
@@ -141,6 +156,22 @@ impl BuildkiteLogReader {
             metadata: Default::default(),
         }
     }
+
+    async fn load_validated_metadata(&self) -> Result<&ValidatedBuildkiteBuild> {
+        let url = self
+            .build_url
+            .as_deref()
+            .context("Buildkite metadata requires the original build URL")?;
+        self.metadata
+            .get_or_init(|| async {
+                fetch_validated_buildkite_build(&self.binary, url)
+                    .await
+                    .map_err(|err| format!("{err:#}"))
+            })
+            .await
+            .as_ref()
+            .map_err(|err| anyhow!("{err}"))
+    }
 }
 
 #[async_trait]
@@ -177,25 +208,21 @@ impl CiLogReader for BuildkiteLogReader {
     }
 
     async fn read_host(&self, job_id: &str) -> Result<(Option<String>, Option<String>)> {
-        let url = self
-            .build_url
-            .as_deref()
-            .context("Buildkite metadata requires the original build URL")?;
-        let metadata = self
-            .metadata
-            .get_or_init(|| async {
-                fetch_validated_buildkite_build(&self.binary, url)
-                    .await
-                    .map_err(|err| format!("{err:#}"))
-            })
-            .await
-            .as_ref()
-            .map_err(|err| anyhow!("{err}"))?;
+        let metadata = self.load_validated_metadata().await?;
         metadata
             .hosts
             .get(job_id)
             .cloned()
             .context("job missing from validated Buildkite build")
+    }
+
+    async fn read_build_record(&self) -> Result<Option<BuildkiteBuild>> {
+        let metadata = self.load_validated_metadata().await?;
+        Ok(Some(script_jobs_ref(metadata)))
+    }
+
+    async fn retry_job(&self, job_id: &str) -> Result<String> {
+        retry_buildkite_job(&self.binary, job_id).await
     }
 
     async fn retrigger(&self, id: &str) -> Result<String> {
@@ -977,13 +1004,16 @@ async fn run_capture(binary: &str, args: &[&str]) -> Result<String> {
 
 /// One `jobs[]` entry of a Buildkite build, restricted to the fields the
 /// transient classifier and retry ledger consume.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, bon::Builder)]
+#[builder(on(String, into))]
 pub struct BuildkiteJob {
     pub id: String,
     /// Display label (`:white_check_mark: checks`).
     pub name: Option<String>,
     /// Stable step key (`checks`), when the pipeline declares one.
     pub step_key: Option<String>,
+    /// Buildkite agent name (host) that ran this job, when assigned.
+    pub agent_name: Option<String>,
     pub outcome: JobOutcome,
     pub retry: JobRetry,
 }
@@ -1069,6 +1099,21 @@ fn script_jobs(parsed: ValidatedBuildkiteBuild) -> BuildkiteBuild {
     }
 }
 
+fn script_jobs_ref(parsed: &ValidatedBuildkiteBuild) -> BuildkiteBuild {
+    BuildkiteBuild {
+        number: parsed.number,
+        branch: parsed.branch.clone(),
+        state: parsed.state.clone(),
+        web_url: parsed.web_url.clone(),
+        jobs: parsed
+            .jobs
+            .iter()
+            .filter(|(job_type, _)| job_type.as_str() == "script")
+            .map(|(_, job)| job.clone())
+            .collect(),
+    }
+}
+
 /// Shared JSON parse and organization `web_url` guard. Returns every job
 /// that has an id, including trigger / block / input / waiter entries.
 fn parse_validated_buildkite_build(output: &str, url: &str) -> Result<ValidatedBuildkiteBuild> {
@@ -1089,6 +1134,7 @@ fn parse_validated_buildkite_build(output: &str, url: &str) -> Result<ValidatedB
                     id: job["id"].as_str()?.to_owned(),
                     name: job["name"].as_str().map(str::to_owned),
                     step_key: job["step_key"].as_str().map(str::to_owned),
+                    agent_name: job["agent"]["name"].as_str().map(str::to_owned),
                     outcome: JobOutcome {
                         state: job["state"].as_str().unwrap_or_default().to_owned(),
                         exit_status: job["exit_status"].as_i64(),

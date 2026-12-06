@@ -64,11 +64,10 @@ pub struct JobEvidence {
 }
 
 /// The infrastructure class a transient verdict names. Stored verbatim
-/// (the `ci_job_retries` ledger that persists it lands with #3242) and
-/// rendered on the card.
+/// in `ci_failure_classifications.matched_signature` and rendered on the card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransientSignal {
-    /// The Buildkite agent stopped, refused, or could not start the job.
+    /// The Buildkite agent stopped, refused, expired, disconnected, or could not start the job.
     AgentLost,
     /// The check tool reported it could not gather its inputs (checkleft
     /// exit 3 with its PR-description-unavailable status line).
@@ -76,6 +75,17 @@ pub enum TransientSignal {
     /// An upstream dependency (an API, a package mirror, DNS) was
     /// unreachable or answered 5xx.
     UpstreamUnavailable,
+    /// Host disk filled up (`No space left on device` / `ENOSPC`).
+    DiskFull,
+    /// Bazel environmental failure (`Exit 34` / exit status 34).
+    BazelExit34,
+    /// `java.io.IOException` originating in Bazel's disk, remote, or repository cache.
+    CacheIoError,
+    /// Bazel external repository / bzlmod extension or toolchain resolution corruption
+    /// (e.g. `... has no package` on a canonical external/bzlmod repo).
+    BazelExternalRepoCorrupt,
+    /// Remote execution service unavailable (capabilities query or gRPC UNAVAILABLE).
+    RemoteExecutionUnavailable,
 }
 
 impl TransientSignal {
@@ -84,6 +94,11 @@ impl TransientSignal {
             Self::AgentLost => "agent_lost",
             Self::CheckInputUnavailable => "check_input_unavailable",
             Self::UpstreamUnavailable => "upstream_unavailable",
+            Self::DiskFull => "disk_full",
+            Self::BazelExit34 => "bazel_exit_34",
+            Self::CacheIoError => "cache_io_error",
+            Self::BazelExternalRepoCorrupt => "bazel_external_repo_corrupt",
+            Self::RemoteExecutionUnavailable => "remote_execution_unavailable",
         }
     }
 
@@ -92,6 +107,11 @@ impl TransientSignal {
             "agent_lost" => Some(Self::AgentLost),
             "check_input_unavailable" => Some(Self::CheckInputUnavailable),
             "upstream_unavailable" => Some(Self::UpstreamUnavailable),
+            "disk_full" => Some(Self::DiskFull),
+            "bazel_exit_34" => Some(Self::BazelExit34),
+            "cache_io_error" => Some(Self::CacheIoError),
+            "bazel_external_repo_corrupt" => Some(Self::BazelExternalRepoCorrupt),
+            "remote_execution_unavailable" => Some(Self::RemoteExecutionUnavailable),
             _ => None,
         }
     }
@@ -147,7 +167,14 @@ const AGENT_SIGNAL_REASONS: &[(&str, &str)] = &[
     ("agent_stop", "agent stopped"),
     ("agent_refused", "agent refused the job"),
     ("process_run_error", "agent could not start the job"),
+    ("agent_lost", "agent lost"),
+    ("agent_disconnected", "agent disconnected"),
+    ("expired", "job expired"),
 ];
+
+/// Bazel exit code for `LOCAL_ENVIRONMENTAL_ERROR` (e.g. disk full, I/O error
+/// on local cache or action output).
+const BAZEL_LOCAL_ENVIRONMENTAL_EXIT: i64 = 34;
 
 /// Exit code checkleft uses for "could not gather inputs" (its
 /// `EXIT_CHANGESET_UNDETERMINED`).
@@ -162,16 +189,75 @@ const CHECKLEFT_INPUT_UNAVAILABLE_LINES: &[&str] = &[
     "GitHub API PR description lookup",
 ];
 
-/// Log markers that prove the change (not infrastructure) failed. Any one of
-/// these vetoes a transient verdict for the whole job.
-const DETERMINISTIC_MARKERS: &[(&str, &str)] = &[
+/// Log markers that prove the change itself (a test failure, compiler error,
+/// or Xcode build/test failure) is at fault. Any one of these vetoes every
+/// infrastructure signature for the whole job.
+const CONCRETE_CHANGE_DETERMINISTIC_MARKERS: &[(&str, &str)] = &[
     ("FAIL: //", "test target failed"),
     ("TIMEOUT: //", "test target timed out"),
-    ("FAILED: Build did NOT complete", "build failed"),
-    ("ERROR: Analysis of target", "build analysis failed"),
     ("error[E", "compiler error"),
     ("** TEST FAILED **", "test failed"),
     ("** BUILD FAILED **", "build failed"),
+];
+
+/// Generic Bazel build/analysis terminators that appear both on real build
+/// errors and as the trailing footer of a host-infrastructure crash (disk
+/// full, Bazel exit 34, cache I/O exception, bzlmod repo corruption, remote
+/// execution unavailable). These veto upstream-unavailable hints (preserving
+/// existing download/fetch rules) but do NOT veto hard host-infrastructure
+/// signatures.
+const BAZEL_BUILD_TERMINATORS: &[(&str, &str)] = &[
+    ("FAILED: Build did NOT complete", "build failed"),
+    ("ERROR: Analysis of target", "build analysis failed"),
+];
+
+/// Concrete host/infrastructure signatures matched against the failing step's
+/// cleaned output (never host name alone). Evaluated in order so more specific
+/// root causes (`DiskFull`) take precedence over generic symptoms (`CacheIoError`
+/// on the same `java.io.IOException ... (No space left on device)` line).
+const DISK_FULL_SIGNATURES: &[(&str, &str)] = &[("No space left on device", "disk full"), ("ENOSPC", "disk full")];
+
+const BAZEL_EXIT_34_SIGNATURES: &[(&str, &str)] = &[
+    ("(Exit 34)", "Bazel exit 34"),
+    ("exited with status 34", "Bazel exit 34"),
+    ("Bazel exited with status 34", "Bazel exit 34"),
+];
+
+/// Substrings that anchor a `java.io.IOException` line to Bazel's disk,
+/// remote, or repository cache rather than an arbitrary test exception or a
+/// repository download error (`Error downloading [...]`).
+const CACHE_IO_CONTEXT_NEEDLES: &[&str] = &[
+    "disk_cache",
+    "remote_cache",
+    "Remote Cache",
+    "repository_cache",
+    "bazel_cache",
+    "ActionCache",
+    "DiskCacheClient",
+    "RemoteCacheClient",
+    "RemoteActionFileSystem",
+];
+
+const AGENT_LOG_SIGNATURES: &[(&str, &str)] = &[
+    ("Agent lost", "agent lost"),
+    ("agent lost", "agent lost"),
+    ("The agent lost connection", "agent lost"),
+    ("Agent disconnected", "agent disconnected"),
+    ("agent disconnected", "agent disconnected"),
+    ("Job expired", "job expired"),
+    ("job expired", "job expired"),
+    ("job has expired", "job expired"),
+    ("The command exited with status -1", "agent lost"),
+];
+
+const REMOTE_EXEC_UNAVAILABLE_SIGNATURES: &[(&str, &str)] = &[
+    (
+        "Failed to query remote execution capabilities",
+        "remote execution unavailable",
+    ),
+    ("Remote execution unavailable", "remote execution unavailable"),
+    ("remote execution unavailable", "remote execution unavailable"),
+    ("Cannot connect to remote execution", "remote execution unavailable"),
 ];
 
 /// The loading-phase terminator. It proves the build failed, but a Bazel
@@ -208,7 +294,10 @@ fn is_in_repo_build_file_error(line: &str) -> bool {
     let Some(rest) = line.strip_prefix("ERROR: ") else {
         return false;
     };
-    if rest.starts_with("An error occurred during the fetch of repository") || rest.contains(DOWNLOAD_FAILURE_NEEDLE) {
+    if rest.starts_with("An error occurred during the fetch of repository")
+        || rest.contains(DOWNLOAD_FAILURE_NEEDLE)
+        || first_host_infra_signature(line).is_some()
+    {
         return false;
     }
     let Some(path) = rest.split(':').next() else {
@@ -276,7 +365,7 @@ const RETRYABLE_DOWNLOAD_CAUSES: &[(&str, &str)] = &[
 
 /// Classify one failed job from its structured record and cleaned log tail.
 pub fn classify_job(evidence: &JobEvidence) -> Verdict {
-    // 1. Structured Buildkite signals.
+    // 1. Structured Buildkite signals (never host name alone).
     if let Some(reason) = evidence.signal_reason.as_deref()
         && let Some((_, summary)) = AGENT_SIGNAL_REASONS.iter().find(|(r, _)| *r == reason)
     {
@@ -286,11 +375,33 @@ pub fn classify_job(evidence: &JobEvidence) -> Verdict {
             evidence: format!("buildkite job signal_reason={reason}"),
         };
     }
+    if evidence.state == "expired" {
+        return Verdict::Transient {
+            signal: TransientSignal::AgentLost,
+            summary: "job expired".to_owned(),
+            evidence: "buildkite job state=expired".to_owned(),
+        };
+    }
     if evidence.state == "failed" && evidence.exit_status == Some(-1) {
         return Verdict::Transient {
             signal: TransientSignal::AgentLost,
             summary: "agent lost".to_owned(),
             evidence: "buildkite job failed with exit_status=-1 (no exit status: agent lost)".to_owned(),
+        };
+    }
+    if evidence.state == "failed" && evidence.exit_status == Some(BAZEL_LOCAL_ENVIRONMENTAL_EXIT) {
+        let line_evidence = evidence.log_tail.as_deref().and_then(first_host_infra_signature);
+        if let Some((signal, summary, line)) = line_evidence {
+            return Verdict::Transient {
+                signal,
+                summary: summary.to_owned(),
+                evidence: line,
+            };
+        }
+        return Verdict::Transient {
+            signal: TransientSignal::BazelExit34,
+            summary: "Bazel exit 34".to_owned(),
+            evidence: "buildkite job failed with exit_status=34 (Bazel local environmental error)".to_owned(),
         };
     }
 
@@ -304,15 +415,35 @@ pub fn classify_job(evidence: &JobEvidence) -> Verdict {
         };
     };
 
-    // 2. Deterministic markers veto everything below.
-    if let Some((line, summary)) = first_deterministic_marker(log) {
+    // 2. Concrete change-defect markers veto every infra signature.
+    if let Some((line, summary)) = first_concrete_change_defect(log) {
         return Verdict::Deterministic {
             summary: summary.to_owned(),
             evidence: line,
         };
     }
 
-    // 3. The tool's own machine-readable "input unavailable" outcome.
+    // 3. Hard host/infrastructure signatures in step output. These naturally
+    //    produce generic Bazel build-aborted footers (`FAILED: Build did NOT
+    //    complete`, `ERROR: Analysis of target`), so they run before the
+    //    generic terminator check below.
+    if let Some((signal, summary, line)) = first_host_infra_signature(log) {
+        return Verdict::Transient {
+            signal,
+            summary: summary.to_owned(),
+            evidence: line,
+        };
+    }
+
+    // 4. Generic Bazel build/analysis terminators veto upstream hints.
+    if let Some((line, summary)) = first_bazel_build_terminator(log) {
+        return Verdict::Deterministic {
+            summary: summary.to_owned(),
+            evidence: line,
+        };
+    }
+
+    // 5. The tool's own machine-readable "input unavailable" outcome.
     if evidence.exit_status == Some(CHECKLEFT_INPUT_UNAVAILABLE_EXIT)
         && let Some(line) = first_line_containing(log, CHECKLEFT_INPUT_UNAVAILABLE_LINES)
     {
@@ -323,7 +454,7 @@ pub fn classify_job(evidence: &JobEvidence) -> Verdict {
         };
     }
 
-    // 4. Upstream-unavailable signatures.
+    // 6. Upstream-unavailable signatures.
     for line in log.lines() {
         if let Some(summary) = upstream_summary(line) {
             return Verdict::Transient {
@@ -393,21 +524,21 @@ fn first_line_containing(log: &str, needles: &[&str]) -> Option<String> {
         .map(|line| truncate(line.trim(), 300))
 }
 
-/// First log line proving the change failed, with its summary. A checkleft
-/// finding line (`error[<check>]: …`) counts, except the input-unavailable
-/// refusal, which is the tool declining to report, not a finding about the
-/// change.
-fn first_deterministic_marker(log: &str) -> Option<(String, &'static str)> {
-    let retryable_download = log.lines().any(|l| download_failure_summary(l).is_some());
+/// First log line proving the change itself (not infrastructure) failed.
+/// Does NOT include Bazel's generic build-aborted footers (`FAILED: Build did
+/// NOT complete`, `ERROR: Analysis of target`, `LOADING_TERMINATOR`), because
+/// those also follow host-infrastructure failures (disk full, exit 34, cache
+/// I/O errors, bzlmod external repo corruption, remote execution unavailable).
+fn first_concrete_change_defect(log: &str) -> Option<(String, &'static str)> {
     for line in log.lines() {
         let trimmed = line.trim();
-        if !retryable_download && trimmed.contains(LOADING_TERMINATOR) {
-            return Some((truncate(trimmed, 300), "build failed"));
-        }
         if is_loading_change_defect(trimmed) {
             return Some((truncate(trimmed, 300), "build loading failed"));
         }
-        if let Some((_, summary)) = DETERMINISTIC_MARKERS.iter().find(|(m, _)| trimmed.contains(m)) {
+        if let Some((_, summary)) = CONCRETE_CHANGE_DETERMINISTIC_MARKERS
+            .iter()
+            .find(|(m, _)| trimmed.contains(m))
+        {
             return Some((truncate(trimmed, 300), summary));
         }
         if is_check_finding_line(trimmed) {
@@ -418,6 +549,139 @@ fn first_deterministic_marker(log: &str) -> Option<(String, &'static str)> {
         if is_permanent_download_failure(trimmed) {
             return Some((truncate(trimmed, 300), "dependency download failed permanently"));
         }
+    }
+    None
+}
+
+/// First generic Bazel build/analysis failure terminator in `log`.
+fn first_bazel_build_terminator(log: &str) -> Option<(String, &'static str)> {
+    let retryable_download = log.lines().any(|l| download_failure_summary(l).is_some());
+    for line in log.lines() {
+        let trimmed = line.trim();
+        if !retryable_download && trimmed.contains(LOADING_TERMINATOR) {
+            return Some((truncate(trimmed, 300), "build failed"));
+        }
+        if let Some((_, summary)) = BAZEL_BUILD_TERMINATORS.iter().find(|(m, _)| trimmed.contains(m)) {
+            return Some((truncate(trimmed, 300), summary));
+        }
+    }
+    None
+}
+
+/// Match concrete host/infrastructure failure signatures in step output.
+/// Order matters: more specific root causes (`DiskFull`) win over secondary
+/// symptoms (`CacheIoError` or `BazelExit34`) in the same log. Never matches
+/// on host name alone.
+fn first_host_infra_signature(log: &str) -> Option<(TransientSignal, &'static str, String)> {
+    // Pass 1: disk full / ENOSPC (highest specificity — e.g. a `java.io.IOException`
+    // in disk_cache with `(No space left on device)` reports `"disk full"`).
+    for line in log.lines() {
+        let trimmed = line.trim();
+        if let Some((_, summary)) = DISK_FULL_SIGNATURES.iter().find(|(needle, _)| trimmed.contains(needle)) {
+            return Some((TransientSignal::DiskFull, summary, truncate(trimmed, 300)));
+        }
+    }
+    // Pass 2: Buildkite agent/job lifecycle failures printed in logs.
+    for line in log.lines() {
+        let trimmed = line.trim();
+        if let Some((_, summary)) = AGENT_LOG_SIGNATURES.iter().find(|(needle, _)| trimmed.contains(needle)) {
+            return Some((TransientSignal::AgentLost, summary, truncate(trimmed, 300)));
+        }
+    }
+    // Pass 3: Bazel exit 34 (`LOCAL_ENVIRONMENTAL_ERROR` or action `(Exit 34)`).
+    for line in log.lines() {
+        let trimmed = line.trim();
+        if let Some((_, summary)) = BAZEL_EXIT_34_SIGNATURES
+            .iter()
+            .find(|(needle, _)| trimmed.contains(needle))
+        {
+            return Some((TransientSignal::BazelExit34, summary, truncate(trimmed, 300)));
+        }
+    }
+    // Pass 4: `java.io.IOException` anchored to Bazel's disk/remote/repo cache
+    // (excluding `Error downloading [...]`, which is handled separately by the
+    // permanent-vs-retryable download rules).
+    for line in log.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("java.io.IOException")
+            && !trimmed.contains(DOWNLOAD_FAILURE_NEEDLE)
+            && CACHE_IO_CONTEXT_NEEDLES.iter().any(|needle| trimmed.contains(needle))
+        {
+            return Some((
+                TransientSignal::CacheIoError,
+                "Bazel cache I/O error",
+                truncate(trimmed, 300),
+            ));
+        }
+    }
+    // Pass 5: Bazel external repo / bzlmod extension or toolchain resolution corruption.
+    for line in log.lines() {
+        let trimmed = line.trim();
+        if let Some(summary) = external_repo_corruption_summary(trimmed) {
+            return Some((
+                TransientSignal::BazelExternalRepoCorrupt,
+                summary,
+                truncate(trimmed, 300),
+            ));
+        }
+    }
+    // Pass 6: Remote execution unavailable (ignoring non-fatal `WARNING:` lines).
+    for line in log.lines() {
+        let trimmed = line.trim();
+        if let Some(summary) = remote_execution_unavailable_summary(trimmed) {
+            return Some((
+                TransientSignal::RemoteExecutionUnavailable,
+                summary,
+                truncate(trimmed, 300),
+            ));
+        }
+    }
+    None
+}
+
+/// Match Bazel bzlmod / external-repo or toolchain-resolution corruption lines
+/// (e.g. `... has no package` for a canonical bzlmod extension repo like
+/// `@@rules_rust++...`). In-repo packages (`//tools/...`) never match.
+fn external_repo_corruption_summary(line: &str) -> Option<&'static str> {
+    let references_external_bzlmod = line.contains("@@")
+        || line.contains("+//")
+        || line.contains("+'")
+        || line.contains("~//")
+        || line.contains("~'")
+        || line.contains("/external/");
+    if line.contains(" has no package") && references_external_bzlmod {
+        return Some("external repo corruption");
+    }
+    if (line.contains("Toolchain resolution") || line.contains("toolchain resolution"))
+        && (line.contains("corrupt") || line.contains("IOException") || line.contains("has no package"))
+        && references_external_bzlmod
+    {
+        return Some("toolchain resolution corruption");
+    }
+    None
+}
+
+/// Match fatal remote-execution unavailability (excluding non-fatal `WARNING:`
+/// cache lines that Bazel continues past).
+fn remote_execution_unavailable_summary(line: &str) -> Option<&'static str> {
+    if line.starts_with("WARNING:") {
+        return None;
+    }
+    if let Some((_, summary)) = REMOTE_EXEC_UNAVAILABLE_SIGNATURES
+        .iter()
+        .find(|(needle, _)| line.contains(needle))
+    {
+        return Some(summary);
+    }
+    let has_unavailable = line.contains("UNAVAILABLE") || line.contains("Unavailable");
+    let has_remote_exec_context = line.contains("remote execution")
+        || line.contains("Remote Execution")
+        || line.contains("RemoteExecution")
+        || line.contains("StatusRuntimeException")
+        || line.contains("gRPC")
+        || line.contains("grpc");
+    if has_unavailable && has_remote_exec_context {
+        return Some("remote execution unavailable");
     }
     None
 }
@@ -873,10 +1137,198 @@ ERROR: Build did NOT complete successfully\n";
             TransientSignal::AgentLost,
             TransientSignal::CheckInputUnavailable,
             TransientSignal::UpstreamUnavailable,
+            TransientSignal::DiskFull,
+            TransientSignal::BazelExit34,
+            TransientSignal::CacheIoError,
+            TransientSignal::BazelExternalRepoCorrupt,
+            TransientSignal::RemoteExecutionUnavailable,
         ] {
             assert_eq!(TransientSignal::parse(signal.as_str()), Some(signal));
         }
         assert_eq!(TransientSignal::parse("bogus"), None);
+    }
+
+    #[test]
+    fn table_driven_infra_signatures_and_non_infra_controls() {
+        // Real incident excerpts (spinyfin/mono PR #4299, 2026-12-05) plus each
+        // required infrastructure class and non-infra controls.
+        const BUILD_32156_DISK_FULL_LOG: &str = "\
+INFO: Analyzed 412 targets (0 packages loaded, 0 targets configured).
+ERROR: /Volumes/ssd/buildkite/builds/rascal-1/spinyfin/mono/tools/boss/engine/work-db/BUILD.bazel:6:13: Compiling Rust rlib boss_work_db (64 files) failed: java.io.IOException: /Volumes/ssd/bazel/disk_cache/cas/a1/a1b2c3d4 (No space left on device)
+INFO: Elapsed time: 18.421s, Critical Path: 9.12s
+FAILED: Build did NOT complete successfully
+🚨 Error: The command exited with status 1
+";
+        const BUILD_32182_ARG_TOO_LONG_NON_INFRA_LOG: &str = "\
+INFO: From Testing //tools/boss/engine/core:engine_lib_test (shard 4 of 11):
+thread 'dispatch::tests::launch_cmd' panicked at tools/boss/engine/core/src/dispatch.rs:142:9:
+called `Result::unwrap()` on an `Err` value: Os { code: 7, kind: ArgumentListTooLong, message: \"Argument list too long\" }
+FAIL: //tools/boss/engine/core:engine_lib_test (shard 4 of 11) (Exit 101) (see /Volumes/ssd/bazel/testlogs/tools/boss/engine/core/engine_lib_test/shard_4_of_11/test.log)
+INFO: Build completed, 1 test FAILED, 845 total actions
+FAILED: Build did NOT complete successfully
+🚨 Error: The command exited with status 3
+";
+        const BUILD_32196_BAZEL_EXIT_34_LOG: &str = "\
+ERROR: /Volumes/ssd/buildkite/builds/rascal-1/spinyfin/mono/tools/boss/engine/core/BUILD.bazel:14:13: Compiling Rust rlib boss_engine (128 files) failed: (Exit 34): process_wrapper failed: error executing Rustc command
+ERROR: /Volumes/ssd/buildkite/builds/rascal-1/spinyfin/mono/tools/boss/engine/core/BUILD.bazel:14:13: Clippy boss_engine failed: (Exit 34): process_wrapper failed
+FAILED: Build did NOT complete successfully
+🚨 Error: The command exited with status 1
+";
+        const CACHE_IO_EXCEPTION_LOG: &str = "\
+ERROR: Failed to upload outputs to remote cache: java.io.IOException: Remote Cache write failed: Broken pipe
+FAILED: Build did NOT complete successfully
+🚨 Error: The command exited with status 1
+";
+        const BZLMOD_EXTERNAL_REPO_CORRUPT_LOG: &str = "\
+ERROR: /Volumes/ssd/buildkite/builds/rascal-1/spinyfin/mono/tools/boss/cli/BUILD.bazel:10:12: no such target '@@rules_rust++crate+mono_crates//:tokio': repository '@@rules_rust++crate+mono_crates' has no package ''
+ERROR: Analysis of target '//tools/boss/cli:boss' failed; build aborted
+ERROR: Build did NOT complete successfully
+";
+        const REMOTE_EXEC_UNAVAILABLE_LOG: &str = "\
+ERROR: Failed to query remote execution capabilities: UNAVAILABLE: io exception (grpcs://remote.example:443)
+ERROR: Build did NOT complete successfully
+🚨 Error: The command exited with status 36
+";
+        const AGENT_DISCONNECTED_LOG: &str = "\
+Running commands on rascal
+Agent disconnected while running job
+🚨 Error: The command exited with status -1
+";
+        const ENOSPC_LOG: &str = "\
+fatal: write error: ENOSPC while writing packfile
+🚨 Error: The command exited with status 128
+";
+        const HOST_NAME_ONLY_LOG: &str = "\
+Running on agent rascal-1
+error: assertion failed in integration harness
+🚨 Error: The command exited with status 1
+";
+        const IN_REPO_NO_PACKAGE_NON_INFRA_LOG: &str = "\
+ERROR: no such package 'tools/boss/missing': BUILD file not found in directory 'tools/boss/missing' of main repository
+ERROR: Analysis of target '//tools/boss/missing:all' failed; build aborted
+ERROR: Build did NOT complete successfully
+";
+
+        struct Case<'a> {
+            name: &'a str,
+            evidence: JobEvidence,
+            expected_kind: &'a str,
+            expected_signal: Option<TransientSignal>,
+            expected_summary: Option<&'a str>,
+        }
+
+        let cases = [
+            Case {
+                name: "build 32156 rascal disk_cache No space left on device",
+                evidence: failed(1, BUILD_32156_DISK_FULL_LOG),
+                expected_kind: "transient",
+                expected_signal: Some(TransientSignal::DiskFull),
+                expected_summary: Some("disk full"),
+            },
+            Case {
+                name: "build 32182 empiricist ArgumentListTooLong is NON-infra deterministic",
+                evidence: failed(3, BUILD_32182_ARG_TOO_LONG_NON_INFRA_LOG),
+                expected_kind: "deterministic",
+                expected_signal: None,
+                expected_summary: Some("test target failed"),
+            },
+            Case {
+                name: "build 32196 rascal Rust compile and Clippy Exit 34",
+                evidence: failed(1, BUILD_32196_BAZEL_EXIT_34_LOG),
+                expected_kind: "transient",
+                expected_signal: Some(TransientSignal::BazelExit34),
+                expected_summary: Some("Bazel exit 34"),
+            },
+            Case {
+                name: "structured Bazel exit_status 34 without log",
+                evidence: JobEvidence {
+                    state: "failed".into(),
+                    exit_status: Some(34),
+                    signal_reason: None,
+                    log_tail: None,
+                },
+                expected_kind: "transient",
+                expected_signal: Some(TransientSignal::BazelExit34),
+                expected_summary: Some("Bazel exit 34"),
+            },
+            Case {
+                name: "ENOSPC error without disk_cache path",
+                evidence: failed(128, ENOSPC_LOG),
+                expected_kind: "transient",
+                expected_signal: Some(TransientSignal::DiskFull),
+                expected_summary: Some("disk full"),
+            },
+            Case {
+                name: "java.io.IOException from remote cache",
+                evidence: failed(1, CACHE_IO_EXCEPTION_LOG),
+                expected_kind: "transient",
+                expected_signal: Some(TransientSignal::CacheIoError),
+                expected_summary: Some("Bazel cache I/O error"),
+            },
+            Case {
+                name: "bzlmod external repo has no package corruption",
+                evidence: failed(1, BZLMOD_EXTERNAL_REPO_CORRUPT_LOG),
+                expected_kind: "transient",
+                expected_signal: Some(TransientSignal::BazelExternalRepoCorrupt),
+                expected_summary: Some("external repo corruption"),
+            },
+            Case {
+                name: "remote execution capabilities query unavailable",
+                evidence: failed(36, REMOTE_EXEC_UNAVAILABLE_LOG),
+                expected_kind: "transient",
+                expected_signal: Some(TransientSignal::RemoteExecutionUnavailable),
+                expected_summary: Some("remote execution unavailable"),
+            },
+            Case {
+                name: "Buildkite job state expired",
+                evidence: JobEvidence {
+                    state: "expired".into(),
+                    exit_status: None,
+                    signal_reason: None,
+                    log_tail: None,
+                },
+                expected_kind: "transient",
+                expected_signal: Some(TransientSignal::AgentLost),
+                expected_summary: Some("job expired"),
+            },
+            Case {
+                name: "Buildkite agent disconnected log line",
+                evidence: failed(1, AGENT_DISCONNECTED_LOG),
+                expected_kind: "transient",
+                expected_signal: Some(TransientSignal::AgentLost),
+                expected_summary: Some("agent disconnected"),
+            },
+            Case {
+                name: "host name rascal alone without infra signature is NOT infra",
+                evidence: failed(1, HOST_NAME_ONLY_LOG),
+                expected_kind: "indeterminate",
+                expected_signal: None,
+                expected_summary: None,
+            },
+            Case {
+                name: "in-repo missing package is deterministic, not external repo corruption",
+                evidence: failed(1, IN_REPO_NO_PACKAGE_NON_INFRA_LOG),
+                expected_kind: "deterministic",
+                expected_signal: None,
+                expected_summary: Some("build loading failed"),
+            },
+        ];
+
+        for case in cases {
+            let verdict = classify_job(&case.evidence);
+            assert_eq!(verdict.kind(), case.expected_kind, "case {:?}: {verdict:?}", case.name);
+            if let Some(expected_sig) = case.expected_signal {
+                match &verdict {
+                    Verdict::Transient { signal, .. } => {
+                        assert_eq!(*signal, expected_sig, "case {:?}: {verdict:?}", case.name);
+                    }
+                    other => panic!("case {:?}: expected transient, got {other:?}", case.name),
+                }
+            }
+            if let Some(expected_sum) = case.expected_summary {
+                assert_eq!(verdict.summary(), expected_sum, "case {:?}: {verdict:?}", case.name);
+            }
+        }
     }
 
     #[test]

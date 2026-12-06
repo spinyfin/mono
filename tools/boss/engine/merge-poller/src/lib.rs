@@ -97,6 +97,7 @@ pub use host::{
     PopulationRequest, PopulationRequests, QueueConflictHandoff, SweepHost, SweepPasses,
 };
 
+mod ci_infra_triage;
 mod classify;
 mod deferred_review_admission;
 mod disarm_drain;
