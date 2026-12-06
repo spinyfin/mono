@@ -159,25 +159,25 @@ fn subscription_estimates_and_build_proxy_are_labelled() {
     }
 }
 
-    #[test]
-    fn pricing_table_as_of_is_at_least_every_retrieved_date_comment() {
-        let src = include_str!("cost_pricing_table.rs");
-        let mut checked = 0usize;
-        for line in src.lines() {
-            let trimmed = line.trim_start();
-            if !trimmed.starts_with("//") {
-                continue;
-            }
-            if let Some((_, rest)) = trimmed.split_once("retrieved ") {
-                let date = rest
-                    .get(..10)
-                    .unwrap_or_else(|| panic!("malformed retrieved date on line: {line}"));
-                assert!(
-                    date <= PRICING_TABLE_AS_OF,
-                    "retrieved date {date} is newer than PRICING_TABLE_AS_OF ({PRICING_TABLE_AS_OF}); bump PRICING_TABLE_AS_OF when updating MODEL_PRICING"
-                );
-                checked += 1;
-            }
+#[test]
+fn pricing_table_as_of_is_at_least_every_retrieved_date_comment() {
+    let src = include_str!("cost_pricing_table.rs");
+    let mut checked = 0usize;
+    for line in src.lines() {
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with("//") {
+            continue;
         }
-        assert!(checked > 0, "expected at least one retrieved YYYY-MM-DD source comment");
+        if let Some((_, rest)) = trimmed.split_once("retrieved ") {
+            let date = rest
+                .get(..10)
+                .unwrap_or_else(|| panic!("malformed retrieved date on line: {line}"));
+            assert!(
+                date <= PRICING_TABLE_AS_OF,
+                "retrieved date {date} is newer than PRICING_TABLE_AS_OF ({PRICING_TABLE_AS_OF}); bump PRICING_TABLE_AS_OF when updating MODEL_PRICING"
+            );
+            checked += 1;
+        }
     }
+    assert!(checked > 0, "expected at least one retrieved YYYY-MM-DD source comment");
+}

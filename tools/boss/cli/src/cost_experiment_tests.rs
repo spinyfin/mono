@@ -609,7 +609,10 @@ fn cost_first_readout_leads_with_estimated_cost_before_tokens() {
         "{after}"
     );
     assert!(
-        after.contains("[ESTIMATE, API list price as of 2026-11-27, not billing]"),
+        after.contains(&format!(
+            "[ESTIMATE, API list price as of {}, not billing]",
+            boss_engine::cost_pricing::PRICING_TABLE_AS_OF
+        )),
         "{after}"
     );
 }
