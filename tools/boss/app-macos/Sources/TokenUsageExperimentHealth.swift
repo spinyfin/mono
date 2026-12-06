@@ -30,17 +30,30 @@ struct ExperimentArmHealth: Codable, Equatable, Hashable, Sendable {
     var arm: String
     var qualifyingEvents: UInt64?
     var unknownQualificationRuns: UInt64
+    var qualificationRecordedSince: String? = nil
     var qualifyingEventsPerDay: Double?
     var windowDays: Double?
     var comparisonProjection: ExperimentGateProjection
     var guardrailProjection: ExperimentGateProjection?
 
     var eventSummary: String {
-        let count = qualifyingEvents.map(String.init) ?? "unknown"
+        let events = qualifyingEvents.map { "\($0) known qualifying events" } ?? "unknown qualifying events"
         let rate = qualifyingEventsPerDay.map { String(format: "%.2f/day", $0) } ?? "rate unknown"
-        let unknown = unknownQualificationRuns > 0 ? "; \(unknownQualificationRuns) runs with unknown qualification (count is a lower bound)" : ""
         let window = windowDays.map { String(format: " over %.1f days", $0) } ?? ""
-        return "\(arm.capitalized): \(count) qualifying events · \(rate)\(window)\(unknown)"
+        let unknownNote: String
+        switch (unknownQualificationRuns, qualifyingEvents != nil, qualificationRecordedSince) {
+        case (0, _, _):
+            unknownNote = ""
+        case (_, true, let since?):
+            unknownNote = " (count is a lower bound; qualification not recorded before \(since))"
+        case (_, false, let since?):
+            unknownNote = " (qualification not recorded before \(since))"
+        case (_, true, nil):
+            unknownNote = " (count is a lower bound)"
+        case (_, false, nil):
+            unknownNote = ""
+        }
+        return "\(arm.capitalized): \(events) · \(rate)\(window); \(unknownQualificationRuns) runs with unknown qualification\(unknownNote)"
     }
 }
 
@@ -48,12 +61,14 @@ struct ExperimentGateProjection: Codable, Equatable, Hashable, Sendable {
     var requiredPerArm: UInt64
     var unit: String
     var observed: UInt64
+    var observedUnknown: Bool? = nil
     var daysRemaining: Double?
     var projectedEpochS: Int64?
     var notProjectedReason: String?
 
     var summary: String {
-        let progress = "\(observed)/\(requiredPerArm) \(unit)"
+        let observedText = (observedUnknown == true) ? "unknown" : "\(observed)"
+        let progress = "\(observedText)/\(requiredPerArm) \(unit)"
         guard let days = daysRemaining else {
             return "\(progress) · not projected: \(notProjectedReason ?? "rate unknown")"
         }
@@ -87,7 +102,7 @@ struct TokenUsageExperimentHealthView: View {
                         cohortView(cohort)
                     }
                 }
-                Text("Forecasts assume each gate sample continues to arrive at its observed rate. Repeated runs do not advance family gates. Eligibility rates exclude unmeasured runs. SRM uses enrolled families and the current split; historical split changes can explain a warning.")
+                Text("Forecasts assume each gate sample continues to arrive at its observed rate. Repeated runs do not advance family gates. Per-driver family counts use first-launched driver; qualifying event counts use the stage run's launch driver. Eligibility rates exclude unmeasured runs. SRM uses enrolled families and the current split; historical split changes can explain a warning.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -128,7 +143,8 @@ extension ExperimentComparisonBuilder {
         let guardrail = ExperimentGateProjection(requiredPerArm: 40, unit: "enrolled families", observed: 30,
             daysRemaining: 2.0 / 3.0, projectedEpochS: 1_796_377_600)
         let arms = [
-            ExperimentArmHealth(arm: "treatment", qualifyingEvents: 1, unknownQualificationRuns: 0,
+            ExperimentArmHealth(arm: "treatment", qualifyingEvents: 1, unknownQualificationRuns: 5,
+                qualificationRecordedSince: "2026-12-03T17:50:39Z",
                 qualifyingEventsPerDay: 0.5, windowDays: 2, comparisonProjection: reached, guardrailProjection: guardrail),
             ExperimentArmHealth(arm: "control", qualifyingEvents: 0, unknownQualificationRuns: 0,
                 qualifyingEventsPerDay: 0, windowDays: 2, comparisonProjection: pending,

@@ -187,6 +187,22 @@ pub enum QualificationSource {
     InvestigationRouting,
 }
 
+impl QualificationSource {
+    /// UTC timestamp when launch-time recording for this qualification source
+    /// landed on `main` (`None` when stage-level provenance has always been
+    /// derivable from execution/task rows). Historical runs before this cutoff
+    /// cannot be backfilled because launch-time mutable task inputs (`reasoning`,
+    /// `effort_level`, `model_override`, `design_reasoning_effort_xhigh`) were
+    /// not snapshotted per run.
+    pub const fn recorded_since_utc(self) -> Option<&'static str> {
+        match self {
+            Self::PrimaryStage => None,
+            Self::ExperimentMatches => Some("2026-12-03T17:50:39Z"),
+            Self::InvestigationRouting => Some("2026-12-04T05:53:40Z"),
+        }
+    }
+}
+
 /// Where an experiment's treatment takes effect, grouped so the registry
 /// entry stays small and a const-constructible literal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -117,6 +117,15 @@ fn remote_unsupported(kind: &ExecutionKind, item: &WorkItem) -> Option<&'static 
 
 /// Compose a validated spoke [`Spawn`] from the shared worker-spawn policy.
 pub async fn compose_remote_spawn(request: ComposeRemoteSpawn<'_>) -> Result<Spawn> {
+    compose_remote_spawn_with_config(request).await.map(|(spawn, _)| spawn)
+}
+
+/// Compose a validated spoke [`Spawn`] together with the resolved [`crate::effort::SpawnConfig`]
+/// so the dispatch coordinator persists the execution's launch record (`{}`
+/// `not_enrolled` arm set) and per-run experiment predicate qualification.
+pub async fn compose_remote_spawn_with_config(
+    request: ComposeRemoteSpawn<'_>,
+) -> Result<(Spawn, crate::effort::SpawnConfig)> {
     let ComposeRemoteSpawn {
         record_launch_evidence,
         db,
@@ -252,7 +261,7 @@ pub async fn compose_remote_spawn(request: ComposeRemoteSpawn<'_>) -> Result<Spa
                 .build(),
         )?;
     }
-    Ok(spawn)
+    Ok((spawn, composed.spawn_config))
 }
 
 /// Peers that predate the launch-input fields would launch with default
@@ -829,5 +838,37 @@ mod tests {
             assert_eq!(features[0].name, "spawn-launch-inputs");
             assert_eq!(features[0].revision, 1);
         }
+    }
+
+    #[tokio::test]
+    async fn compose_remote_spawn_with_config_preserves_launch_record_and_qualification() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (db, mut execution, mut item) = chore_fixture(workspace.path());
+        execution.kind = ExecutionKind::InvestigationImplementation;
+        if let WorkItem::Chore(task) = &mut item {
+            task.kind = boss_protocol::TaskKind::Investigation;
+            task.reasoning = Some(boss_protocol::ReasoningMode::Investigation);
+            task.effort_level = Some(boss_protocol::EffortLevel::Small);
+        }
+        let (_spawn, config) = compose_remote_spawn_with_config(
+            ComposeRemoteSpawn::builder()
+                .db(&db)
+                .worker_id("worker-1")
+                .host_id("spoke-1")
+                .execution(&execution)
+                .item(&item)
+                .workspace_path(Path::new("/remote/ws"))
+                .events_socket_path(Path::new("/spoke/run/events.sock"))
+                .lease_id("lease-1")
+                .workspace_id("ws-1")
+                .opts(opts(Some(true)))
+                .build(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(config.driver, "claude");
+        assert_eq!(config.experiment_arms.as_deref(), Some("{}"));
+        assert_eq!(config.matched_experiments, Some(Vec::new()));
+        assert_eq!(config.investigation_routing_qualifies, Some(true));
     }
 }

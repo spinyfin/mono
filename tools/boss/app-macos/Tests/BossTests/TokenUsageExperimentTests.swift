@@ -85,14 +85,84 @@ final class TokenUsageExperimentTests: XCTestCase {
     }
 
     func testMissingOutcomesLeavesFamilyCountsUnknown() {
-        let snapshot = ExperimentComparisonBuilder.buildExperiment(
-            key: "alpha", usageReport: nil, outcomesReport: nil, estimateUsd: false
+        let loading = ExperimentComparisonBuilder.buildExperiment(
+            key: "alpha", usageReport: nil, outcomesReport: nil, estimateUsd: false, outcomesLoading: true
         )
-        XCTAssertNil(snapshot.treatmentFamilies)
-        XCTAssertNil(snapshot.controlFamilies)
+        XCTAssertNil(loading.treatmentFamilies)
+        XCTAssertNil(loading.controlFamilies)
+        XCTAssertTrue(loading.outcomeRows.allSatisfy { $0.treatment.isUnknown && $0.treatment.annotation == "loading" })
+        XCTAssertTrue(loading.outcomeRows.allSatisfy { $0.control.isUnknown && $0.control.annotation == "loading" })
+        XCTAssertFalse(loading.outcomeRows.contains { $0.treatment.annotation == "no merged families" })
+
+        let unavailable = ExperimentComparisonBuilder.buildExperiment(
+            key: "alpha", usageReport: nil, outcomesReport: nil, estimateUsd: false, outcomesLoading: false
+        )
+        XCTAssertNil(unavailable.treatmentFamilies)
+        XCTAssertNil(unavailable.controlFamilies)
+        XCTAssertTrue(unavailable.outcomeRows.allSatisfy { $0.treatment.isUnknown && $0.treatment.annotation == "unavailable" })
+        XCTAssertTrue(unavailable.outcomeRows.allSatisfy { $0.control.isUnknown && $0.control.annotation == "unavailable" })
+        XCTAssertFalse(unavailable.outcomeRows.contains { $0.treatment.annotation == "no merged families" })
+
         let sol = ExperimentComparisonBuilder.buildSolComparison(report: SolComparisonReport(arms: [], notes: []))
         XCTAssertNil(sol.treatmentFamilies)
         XCTAssertNil(sol.controlFamilies)
+    }
+
+    func testUnknownQualificationFormatsAsUnknownWithRecordingCutoffNeverZero() throws {
+        let json = """
+        {
+          "overall": {
+            "sample_ratio": {
+              "treatment_families": 10,
+              "control_families": 10,
+              "expected_treatment_share": 0.5,
+              "two_sided_p_value": 1.0,
+              "warning": false
+            },
+            "arms": [
+              {
+                "arm": "treatment",
+                "qualifying_events": null,
+                "unknown_qualification_runs": 30,
+                "qualification_recorded_since": "2026-12-03T17:50:39Z",
+                "qualifying_events_per_day": null,
+                "window_days": null,
+                "comparison_projection": {
+                  "required_per_arm": 15,
+                  "unit": "families",
+                  "observed": 10,
+                  "days_remaining": 1.0,
+                  "projected_epoch_s": 1796406400
+                },
+                "guardrail_projection": {
+                  "required_per_arm": 40,
+                  "unit": "qualifying events",
+                  "observed": 0,
+                  "observed_unknown": true,
+                  "not_projected_reason": "qualification not recorded before 2026-12-03T17:50:39Z; select a window after measurement began with --since"
+                }
+              }
+            ],
+            "excluded": []
+          },
+          "by_driver": []
+        }
+        """
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let health = try decoder.decode(ExperimentHealth.self, from: Data(json.utf8))
+        let arm = try XCTUnwrap(health.overall.arms.first)
+        XCTAssertNil(arm.qualifyingEvents)
+        XCTAssertEqual(arm.qualificationRecordedSince, "2026-12-03T17:50:39Z")
+        XCTAssertEqual(
+            arm.eventSummary,
+            "Treatment: unknown qualifying events · rate unknown; 30 runs with unknown qualification (qualification not recorded before 2026-12-03T17:50:39Z)"
+        )
+        XCTAssertFalse(arm.eventSummary.contains("0 known qualifying events"))
+        XCTAssertEqual(
+            arm.guardrailProjection?.summary,
+            "unknown/40 qualifying events · not projected: qualification not recorded before 2026-12-03T17:50:39Z; select a window after measurement began with --since"
+        )
     }
 
     func testStageTokensDecodeAndPrimaryStageLeadsFamilyTotals() throws {
@@ -1844,6 +1914,7 @@ final class TokenUsageExperimentTests: XCTestCase {
         )
         XCTAssertTrue(overall.reachedStage)
         XCTAssertEqual(overall.primaryStage, "ci_fix_revision")
+        XCTAssertTrue(overall.outcomeSubtitle.contains("cohort: families that reached ci_fix_revision"))
         XCTAssertEqual(overall.treatmentFamilies, 16)
         XCTAssertEqual(overall.treatmentEnrolledFamilies, 40)
         XCTAssertEqual(overall.treatmentQualifyingFamilies, 16)

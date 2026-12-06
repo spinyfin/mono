@@ -441,7 +441,8 @@ enum ExperimentComparisonBuilder {
         registryEntries: [ExperimentListEntry]? = nil,
         masterSwitchOn: Bool? = nil,
         estimateUsd: Bool,
-        driverFilter: String? = nil
+        driverFilter: String? = nil,
+        outcomesLoading: Bool = false
     ) -> ExperimentComparisonSnapshot {
         let entries = outcomesReport?.experiments ?? registryEntries
         let entry = entries?.first(where: { $0.key == key })
@@ -530,11 +531,19 @@ enum ExperimentComparisonBuilder {
             hasDeltas: deltas != nil
         )
 
+        let outcomeReasons: OutcomeUnknownReasons = if matchedOutcomes != nil {
+            .experiment
+        } else if outcomesLoading {
+            OutcomeUnknownReasons(noFamilies: "loading", noMerged: "loading", noCi: "loading")
+        } else {
+            OutcomeUnknownReasons(noFamilies: "unavailable", noMerged: "unavailable", noCi: "unavailable")
+        }
         let outcomeRows = buildOutcomeRows(
             treatment: treatmentMetrics,
             control: controlMetrics,
             deltas: deltas,
-            primaryStage: primaryStage
+            primaryStage: primaryStage,
+            reasons: outcomeReasons
         )
 
         let driverBreakdowns = buildDriverBreakdowns(
@@ -556,11 +565,7 @@ enum ExperimentComparisonBuilder {
 
         var scopeNotes: [String] = []
         if reachedStage, let primaryStage {
-            if let runPredicateLabel {
-                scopeNotes.append("cohort: \(runPredicateLabel) (stage \(primaryStage))")
-            } else {
-                scopeNotes.append("cohort: families that reached \(primaryStage)")
-            }
+            scopeNotes.append("cohort: families that reached \(primaryStage)")
         }
         if let activeDriver {
             scopeNotes.append("first driver: \(TokenUsageFormatter.experimentDriverLabel(activeDriver))")
@@ -1181,10 +1186,10 @@ enum ExperimentComparisonBuilder {
         treatment: FamilyOutcomeMetrics?,
         control: FamilyOutcomeMetrics?,
         deltas: ExperimentOutcomeDeltas?,
-        primaryStage: String? = nil
+        primaryStage: String? = nil,
+        reasons: OutcomeUnknownReasons = .experiment
     ) -> [ExperimentComparisonRow] {
         let hasDeltas = deltas != nil
-        let reasons = OutcomeUnknownReasons.experiment
         var seenStages = Set<String>()
         var orderedStages = ((treatment?.stageTokens ?? []) + (control?.stageTokens ?? [])
             + (deltas?.stageTokens ?? [])).map(\.stage).filter { seenStages.insert($0).inserted }

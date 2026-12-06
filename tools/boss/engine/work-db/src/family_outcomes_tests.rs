@@ -1276,3 +1276,49 @@ fn retired_review_experiments_still_read_recorded_family_arms() {
         assert_eq!(db.family_outcome_records(Some(key), None, None).unwrap().len(), 2);
     }
 }
+
+#[test]
+fn experiment_event_records_resolves_missing_launch_drivers_and_bounds_window() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let mut item = create_test_chore(&db, &product, "event-driver-fallback");
+    item.driver = Some("codex".into());
+    sql(&db, "UPDATE tasks SET driver='codex' WHERE id=?1", [&item.id]);
+    let exec = create_ready_chore_execution(&db, &item.id);
+    // Simulate a recorded arm set with a missing launch-tuple driver (legacy / pre-launch-tuple).
+    sql(
+        &db,
+        "UPDATE work_executions SET experiment_arms=?1 WHERE id=?2",
+        [ALPHA_TREATED, exec.id.as_str()],
+    );
+    let early = db
+        .create_run(
+            boss_protocol::CreateRunInput::builder()
+                .execution_id(&exec.id)
+                .agent_id("worker")
+                .status("completed")
+                .build(),
+        )
+        .unwrap();
+    let in_win = db
+        .create_run(
+            boss_protocol::CreateRunInput::builder()
+                .execution_id(&exec.id)
+                .agent_id("worker")
+                .status("completed")
+                .build(),
+        )
+        .unwrap();
+    sql(&db, "UPDATE work_runs SET created_at='50' WHERE id=?1", [&early.id]);
+    sql(&db, "UPDATE work_runs SET created_at='150' WHERE id=?1", [&in_win.id]);
+    db.record_run_experiment_matches(&in_win.id, &["alpha".to_owned()], Some(true))
+        .unwrap();
+
+    let windowed = db.experiment_event_records("alpha", Some(100), Some(200)).unwrap();
+    assert_eq!(windowed.len(), 1);
+    assert_eq!(windowed[0].run.run_id, in_win.id);
+    assert_eq!(windowed[0].arm.as_deref(), Some("treatment"));
+    assert_eq!(windowed[0].run.driver.as_deref(), Some("codex"));
+    assert_eq!(windowed[0].experiment_matches, Some(vec!["alpha".to_owned()]));
+    assert_eq!(windowed[0].investigation_routing, Some(true));
+}

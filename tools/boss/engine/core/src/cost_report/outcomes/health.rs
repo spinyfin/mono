@@ -117,15 +117,8 @@ fn cohort(
             options.since_epoch_s.is_none_or(|s| run.created_at_epoch_s >= s)
                 && end.is_none_or(|e| run.created_at_epoch_s < e)
         };
-        let source = options
-            .qualification_source
-            .or_else(|| {
-                options
-                    .experiment
-                    .and_then(boss_feature_flags::experiment_spec)
-                    .map(|spec| spec.focus.qualification_source)
-            })
-            .unwrap_or_default();
+        let source = super::resolve_qualification_source(options);
+        let recorded_since = source.recorded_since_utc();
         let qualification = |family: &FamilyOutcomeRecord, run: &super::CostRunRecord| {
             use boss_feature_flags::QualificationSource;
             match source {
@@ -133,10 +126,6 @@ fn cohort(
                     family.run_investigation_routing_qualification.get(&run.run_id).copied()
                 }
                 QualificationSource::ExperimentMatches => family
-                    .run_experiment_matches
-                    .get(&run.run_id)
-                    .map(|keys| keys.iter().any(|key| Some(key.as_str()) == options.experiment)),
-                QualificationSource::PrimaryStage if scope.is_some_and(|s| s.use_run_predicate) => family
                     .run_experiment_matches
                     .get(&run.run_id)
                     .map(|keys| keys.iter().any(|key| Some(key.as_str()) == options.experiment)),
@@ -188,6 +177,7 @@ fn cohort(
             }
         }
         let events = measured.iter().filter(|(_, qualifies)| *qualifies).count() as u64;
+        let all_unknown = measured.is_empty() && unknown > 0;
         // Legacy measurements are excluded, never interpreted as negative eligibility.
         // Once measurement exists, use only its observed span for the event rate.
         let rate_start = if unknown > 0 {
@@ -205,14 +195,21 @@ fn cohort(
                 .and_then(|(start, end)| (end > start).then_some((end - start) as f64 / 86400.0))
         };
         let event_rate = scope.and(event_days).map(|d| events as f64 / d);
-        let event_reason = if scope.is_none() {
-            Some("affected stage is not recorded")
-        } else if measured.is_empty() && unknown > 0 {
-            Some("no recorded eligibility measurements; select a window after measurement began with --since")
+        let event_reason: Option<String> = if scope.is_none() {
+            Some("affected stage is not recorded".into())
+        } else if all_unknown {
+            Some(match recorded_since {
+                Some(since) => format!(
+                    "qualification not recorded before {since}; select a window after measurement began with --since"
+                ),
+                None => {
+                    "no recorded eligibility measurements; select a window after measurement began with --since".into()
+                }
+            })
         } else if events == 0 {
-            Some("0 qualifying events in window")
+            Some("0 qualifying events in window".into())
         } else if event_days.is_none() {
-            Some("observation window is unknown")
+            Some("observation window is unknown".into())
         } else {
             None
         };
@@ -237,8 +234,14 @@ fn cohort(
         });
         let guardrail = sample.map(|sample| {
             use boss_feature_flags::GuardrailSample;
-            let (unit, count, rate, reason) = match sample {
-                GuardrailSample::QualifyingRuns => ("qualifying events", events, event_rate, event_reason),
+            let (unit, count, observed_unknown, rate, reason) = match sample {
+                GuardrailSample::QualifyingRuns => (
+                    "qualifying events",
+                    events,
+                    all_unknown,
+                    event_rate,
+                    event_reason.as_deref(),
+                ),
                 GuardrailSample::Families | GuardrailSample::MergedFamilies => {
                     let merged = sample == GuardrailSample::MergedFamilies;
                     let count = enrolled.iter().filter(|f| !merged || f.merged).count() as u64;
@@ -252,24 +255,28 @@ fn cohort(
                     (
                         if merged { "merged families" } else { "enrolled families" },
                         count,
+                        false,
                         days.map(|d| count as f64 / d),
                         reason,
                     )
                 }
             };
-            projection(40, unit, count, rate, end, reason)
+            projection(40, unit, count, observed_unknown, rate, end, reason)
         });
+        let qualification_recorded_since = (unknown > 0).then(|| recorded_since.map(str::to_owned)).flatten();
         arms.push(
             ExperimentArmHealth::builder()
                 .arm(arm)
-                .maybe_qualifying_events(scope.map(|_| events))
+                .maybe_qualifying_events(scope.filter(|_| !all_unknown).map(|_| events))
                 .unknown_qualification_runs(unknown)
+                .maybe_qualification_recorded_since(qualification_recorded_since)
                 .maybe_qualifying_events_per_day(event_rate)
                 .maybe_window_days(event_days)
                 .comparison_projection(projection(
                     super::MIN_COMPARABLE_FAMILIES_PER_ARM,
                     "families",
                     comparison_count,
+                    false,
                     comparison_rate,
                     end,
                     comparison_reason,
@@ -333,14 +340,15 @@ fn projection(
     required: u64,
     unit: &str,
     observed: u64,
+    observed_unknown: bool,
     rate: Option<f64>,
     end: Option<i64>,
     reason: Option<&str>,
 ) -> ExperimentGateProjection {
     let remaining = required.saturating_sub(observed);
-    let days = if remaining == 0 {
+    let days = if !observed_unknown && remaining == 0 {
         Some(0.0)
-    } else if reason.is_none() {
+    } else if !observed_unknown && reason.is_none() {
         rate.filter(|r| *r > 0.0).map(|r| remaining as f64 / r)
     } else {
         None
@@ -349,6 +357,7 @@ fn projection(
         .required_per_arm(required)
         .unit(unit)
         .observed(observed)
+        .observed_unknown(observed_unknown)
         .maybe_days_remaining(days)
         .maybe_projected_epoch_s(
             days.zip(end)
@@ -434,7 +443,7 @@ mod tests {
     }
 
     #[test]
-    fn investigation_reached_stage_forecasts_the_existing_filed_work_gate() {
+    fn investigation_reached_stage_forecasts_the_existing_filed_work_gate_and_reports_unknown_qualification() {
         let records = vec![family(false, Some("filed_work")); 10];
         let options = ExperimentOutcomesOptions {
             experiment: Some("investigation_routing"),
@@ -446,7 +455,20 @@ mod tests {
         };
         let report = super::super::build_experiment_outcomes_with_options(&records, &options);
         let arm = &report.health.unwrap().overall.arms[0];
-        assert_eq!(arm.qualifying_events, Some(0));
+        assert_eq!(arm.qualifying_events, None);
+        assert_eq!(arm.unknown_qualification_runs, 10);
+        assert_eq!(
+            arm.qualification_recorded_since.as_deref(),
+            Some("2026-12-04T05:53:40Z")
+        );
+        let guardrail = arm.guardrail_projection.as_ref().unwrap();
+        assert!(guardrail.observed_unknown);
+        assert_eq!(
+            guardrail.not_projected_reason.as_deref(),
+            Some(
+                "qualification not recorded before 2026-12-04T05:53:40Z; select a window after measurement began with --since"
+            )
+        );
         assert_eq!(arm.comparison_projection.observed, 10);
         assert_eq!(arm.comparison_projection.days_remaining, Some(1.0));
     }
@@ -519,6 +541,7 @@ mod tests {
             15,
             "families",
             2,
+            false,
             Some(0.0),
             Some(100),
             Some("0 qualifying events in window"),
@@ -527,8 +550,19 @@ mod tests {
         assert_eq!(p.projected_epoch_s, None);
         assert_eq!(p.not_projected_reason.as_deref(), Some("0 qualifying events in window"));
         assert_eq!(
-            projection(15, "families", 15, Some(0.0), Some(100), None).days_remaining,
+            projection(15, "families", 15, false, Some(0.0), Some(100), None).days_remaining,
             Some(0.0)
         );
+        let unknown = projection(
+            40,
+            "qualifying events",
+            0,
+            true,
+            None,
+            Some(100),
+            Some("qualification not recorded before 2026-12-03T17:50:39Z"),
+        );
+        assert!(unknown.observed_unknown);
+        assert_eq!(unknown.days_remaining, None);
     }
 }

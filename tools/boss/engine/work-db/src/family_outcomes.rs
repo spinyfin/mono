@@ -270,6 +270,17 @@ impl WorkDb {
         since: Option<i64>,
         until: Option<i64>,
     ) -> Result<Vec<boss_engine_storage_values::ExperimentEventRecord>> {
+        let mut clauses = vec!["we.experiment_arms IS NOT NULL"];
+        let mut bound: Vec<i64> = Vec::new();
+        if let Some(since_epoch_s) = since {
+            clauses.push("CAST(wr.created_at AS INTEGER) >= ?");
+            bound.push(since_epoch_s);
+        }
+        if let Some(until_epoch_s) = until {
+            clauses.push("CAST(wr.created_at AS INTEGER) < ?");
+            bound.push(until_epoch_s);
+        }
+        let where_sql = clauses.join(" AND ");
         let conn = self.connect()?;
         let mut stmt = conn.prepare(&format!(
             "SELECT {COST_RECORD_COLUMNS},
@@ -277,12 +288,11 @@ impl WorkDb {
              t.created_via, we.experiment_arms, wr.experiment_matches
              FROM work_runs wr JOIN work_executions we ON we.id = wr.execution_id
              LEFT JOIN tasks t ON t.id = COALESCE(we.owner_task_id, we.work_item_id)
-             WHERE (?1 IS NULL OR CAST(wr.created_at AS INTEGER) >= ?1)
-               AND (?2 IS NULL OR CAST(wr.created_at AS INTEGER) < ?2)
+             WHERE {where_sql}
              ORDER BY CAST(wr.created_at AS INTEGER), wr.id"
         ))?;
-        let records = stmt
-            .query_map(params![since, until], |row| {
+        let mut records = stmt
+            .query_map(rusqlite::params_from_iter(bound), |row| {
                 let arms: Option<String> = row.get("experiment_arms")?;
                 let measurement: Option<String> = row.get("experiment_matches")?;
                 Ok(boss_engine_storage_values::ExperimentEventRecord {
@@ -300,6 +310,9 @@ impl WorkDb {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        drop(conn);
+        crate::cost_report_db::fill_resolved_experiment_event_drivers(self, &mut records);
         Ok(records)
     }
 

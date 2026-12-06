@@ -68,10 +68,7 @@ pub(super) fn experiment_outcome_lines(
     if outcomes.reached_stage
         && let Some(stage) = outcomes.primary_stage.as_deref()
     {
-        match outcomes.run_predicate_label.as_deref() {
-            Some(predicate) => lines.push(format!("  Cohort: families matching {predicate} (stage {stage})")),
-            None => lines.push(format!("  Cohort: families that reached {stage}")),
-        }
+        lines.push(format!("  Cohort: families that reached {stage}"));
     }
     match (outcomes.since_epoch_s, outcomes.until_epoch_s) {
         (Some(since), Some(until)) => {

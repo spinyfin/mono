@@ -334,12 +334,7 @@ fn reached_stage_prints_cohort_qualifying_counts_and_affected_stage_run_stats() 
             .build(),
     );
     let text = experiment_outcome_lines(&report, &resolve_display_tz(true)).join("\n");
-    assert!(
-        text.contains(
-            "Cohort: families matching CI-fix revision with no failing check attached (stage ci_fix_revision)"
-        ),
-        "{text}"
-    );
+    assert!(text.contains("Cohort: families that reached ci_fix_revision"), "{text}");
     assert!(text.contains("treatment: 18 of 42 enrolled families"), "{text}");
     assert!(
         text.contains("affected stage ci_fix_revision (CI-fix revision with no failing check attached) runs: 27 (25/27 measured); estimated cost/run unknown (median unknown); mean tokens/run 400,000; median tokens/run 350,000; runs/qualifying family 1.50"),

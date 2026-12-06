@@ -437,6 +437,38 @@ fn fill_resolved_cost_drivers(db: &WorkDb, records: &mut [CostRunRecord]) {
     }
 }
 
+pub(crate) fn fill_resolved_experiment_event_drivers(
+    db: &WorkDb,
+    records: &mut [boss_engine_storage_values::ExperimentEventRecord],
+) {
+    if records.is_empty() {
+        return;
+    }
+    let mut recorded: Vec<RecordedDriver> = records
+        .iter()
+        .map(
+            |event| match event.run.driver.as_deref().filter(|slug| !slug.is_empty()) {
+                Some(slug) => RecordedDriver::LaunchTuple(slug.to_owned()),
+                None => RecordedDriver::Unknown,
+            },
+        )
+        .collect();
+    let mut resolved = HashMap::new();
+    fill_resolved_drivers_with_cache(
+        db,
+        records
+            .iter()
+            .map(|event| event.run.execution_id.as_str())
+            .zip(recorded.iter_mut()),
+        &mut resolved,
+    );
+    for (event, driver) in records.iter_mut().zip(recorded) {
+        if event.run.driver.as_deref().filter(|slug| !slug.is_empty()).is_none() {
+            event.run.driver = driver.slug().map(str::to_owned);
+        }
+    }
+}
+
 fn cost_records_for_task_ids(conn: &Connection, task_ids: &[impl AsRef<str>]) -> Result<Vec<CostRunRecord>> {
     let source = cost_record_source();
     let owned = execution_owned_by_any_sql("?1");
