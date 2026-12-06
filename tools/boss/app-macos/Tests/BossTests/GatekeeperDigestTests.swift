@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import Textual
 import XCTest
 @testable import Boss
 
@@ -287,6 +288,20 @@ final class GatekeeperDigestTests: XCTestCase {
         )
         XCTAssertEqual(GatekeeperActionDetailPresentation.parse(action: effortAction).summaryText, "Set effort to high")
 
+        let notesAction = GatekeeperAction(
+            id: "gka_notes",
+            gatekeeperEventID: "gk_1",
+            actionKind: .writeNotes,
+            createdAt: "1796399000",
+            detailJSON: "{\"body\":\"# Patterns\\n\\n## Toolbar\\n\\n- Point workers at `ToolbarCountBadge`\"}",
+            targetID: "task_1"
+        )
+        XCTAssertEqual(
+            GatekeeperActionDetailPresentation.parse(action: notesAction).summaryText,
+            "# Patterns\n\n## Toolbar\n\n- Point workers at `ToolbarCountBadge`"
+        )
+        XCTAssertEqual(GatekeeperActionDetailPresentation.parse(action: notesAction).chipLabel, "Updated notes")
+
         let detail = GatekeeperEventDetail(
             event: makeDetail(id: "gk_chips", createdAt: 1_796_399_000, disposition: .pushedBack).event,
             actions: [
@@ -513,6 +528,7 @@ final class GatekeeperDigestTests: XCTestCase {
                     GatekeeperDigestWindow(
                         initialWindow: .hours24,
                         initialExpandedEventIDs: ["gk_forwarded_1"],
+                        initialNotesExpanded: true,
                         now: referenceNow,
                         skipLifecycleFetch: true
                     )
@@ -535,6 +551,189 @@ final class GatekeeperDigestTests: XCTestCase {
                 throw XCTSkip("offscreen SwiftUI render came back uniformly blank on this host for \(label)")
             }
         }
+    }
+
+    func testCoordinatorNotesMarkdownRendersHeadingsListsAndInlineCode() throws {
+        let markdown = """
+        # Recurring patterns
+
+        ## Toolbar
+
+        - Workers missed `ToolbarCountBadge` in ContentViewChrome.swift
+        - Pointing them at that type resolves the miss
+        """
+        let parsed = try AttributedStringMarkdownParser.markdown().attributedString(for: markdown)
+        let kinds = parsed.runs.flatMap { $0.presentationIntent?.components.map(\.kind) ?? [] }
+        XCTAssertTrue(
+            kinds.contains { if case .header(level: 1) = $0 { return true }; return false },
+            "expected H1 in \(kinds)"
+        )
+        XCTAssertTrue(
+            kinds.contains { if case .header(level: 2) = $0 { return true }; return false },
+            "expected H2 in \(kinds)"
+        )
+        XCTAssertTrue(
+            kinds.contains { if case .listItem(ordinal: _) = $0 { return true }; return false }
+                || kinds.contains { if case .unorderedList = $0 { return true }; return false },
+            "expected list in \(kinds)"
+        )
+        let inlineCodeRuns = parsed.runs
+            .filter { $0.inlinePresentationIntent?.contains(.code) == true }
+            .map { String(parsed[$0.range].characters) }
+        XCTAssertEqual(inlineCodeRuns, ["ToolbarCountBadge"], "expected exact inline code span for ToolbarCountBadge")
+        XCTAssertFalse(String(parsed.characters).contains("# Recurring"))
+        XCTAssertFalse(String(parsed.characters).contains("`ToolbarCountBadge`"))
+
+        let size = CGSize(width: 520, height: 280)
+        let panelPNG = try renderHostedPNG(
+            notesHostView(markdown: markdown, style: .panel, width: size.width),
+            size: size,
+            label: "coordinator notes markdown (panel)"
+        )
+        let rawTextPNG = try renderHostedPNG(
+            rawNotesHostView(text: markdown, font: .callout, width: size.width),
+            size: size,
+            label: "raw text comparison"
+        )
+        XCTAssertNotEqual(
+            panelPNG, rawTextPNG,
+            "GatekeeperCoordinatorNotesMarkdown must render formatted markdown, not raw text"
+        )
+
+        // Headings: H1 > H2 > plain paragraph height on the production view itself.
+        // A raw Text(markdown) body renders all three as single lines of identical height.
+        let h1Height = measureNotesHeight("# Recurring patterns", style: .panel)
+        let h2Height = measureNotesHeight("## Recurring patterns", style: .panel)
+        let plainHeight = measureNotesHeight("Recurring patterns", style: .panel)
+        XCTAssertGreaterThan(h1Height, 0, "expected non-zero laid-out height for H1")
+        XCTAssertGreaterThan(h1Height, h2Height, "H1 must lay out taller than H2")
+        XCTAssertGreaterThan(h2Height, plainHeight, "H2 must lay out taller than a plain paragraph")
+
+        // Lists: bullet list renders differently from both plain paragraphs and raw hyphen text.
+        let listSize = CGSize(width: 420, height: 120)
+        let listMarkdown = "- First item\n- Second item"
+        let listPNG = try renderHostedPNG(
+            notesHostView(markdown: listMarkdown, style: .panel, width: listSize.width),
+            size: listSize,
+            label: "bullet list"
+        )
+        let plainParagraphsPNG = try renderHostedPNG(
+            notesHostView(markdown: "First item\n\nSecond item", style: .panel, width: listSize.width),
+            size: listSize,
+            label: "plain paragraphs"
+        )
+        let rawListPNG = try renderHostedPNG(
+            rawNotesHostView(text: listMarkdown, font: .callout, width: listSize.width),
+            size: listSize,
+            label: "raw list text"
+        )
+        XCTAssertNotEqual(listPNG, plainParagraphsPNG, "bullet list must render differently from plain paragraphs")
+        XCTAssertNotEqual(listPNG, rawListPNG, "bullet list must not render as raw hyphen-prefixed text")
+
+        // Inline code: code span renders differently from the same sentence without backticks.
+        let inlineSize = CGSize(width: 420, height: 80)
+        let inlineCodePNG = try renderHostedPNG(
+            notesHostView(markdown: "Missed `ToolbarCountBadge` in chrome", style: .panel, width: inlineSize.width),
+            size: inlineSize,
+            label: "inline code"
+        )
+        let plainInlinePNG = try renderHostedPNG(
+            notesHostView(markdown: "Missed ToolbarCountBadge in chrome", style: .panel, width: inlineSize.width),
+            size: inlineSize,
+            label: "plain inline text"
+        )
+        XCTAssertNotEqual(inlineCodePNG, plainInlinePNG, "inline code span must render differently from plain text")
+
+        // Compact After-column style: smaller font scale and secondary foreground colour.
+        let panelHeight = measureNotesHeight(markdown, style: .panel)
+        let compactHeight = measureNotesHeight(markdown, style: .compact)
+        XCTAssertGreaterThan(
+            panelHeight, compactHeight,
+            "panel style (.callout) must lay out taller than compact After-column style (.caption)"
+        )
+        let compactPNG = try renderHostedPNG(
+            notesHostView(markdown: markdown, style: .compact, width: size.width),
+            size: size,
+            label: "coordinator notes markdown (compact)"
+        )
+        XCTAssertNotEqual(panelPNG, compactPNG, "compact After-column style must render differently from panel style")
+
+        let directory = ProcessInfo.processInfo.environment["TEST_UNDECLARED_OUTPUTS_DIR"] ?? NSTemporaryDirectory()
+        try panelPNG.write(to: URL(fileURLWithPath: directory).appendingPathComponent("gatekeeper-notes-markdown.png"))
+    }
+
+    private func notesHostView(
+        markdown: String,
+        style: GatekeeperCoordinatorNotesMarkdown.Style,
+        width: CGFloat
+    ) -> some View {
+        GatekeeperCoordinatorNotesMarkdown(markdown: markdown, style: style)
+            .padding(16)
+            .frame(width: width, alignment: .leading)
+            .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private func rawNotesHostView(text: String, font: Font, width: CGFloat) -> some View {
+        Text(verbatim: text)
+            .font(font)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(16)
+            .frame(width: width, alignment: .leading)
+            .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private func measureNotesHeight(
+        _ markdown: String,
+        style: GatekeeperCoordinatorNotesMarkdown.Style,
+        width: CGFloat = 520
+    ) -> CGFloat {
+        let host = NSHostingView(
+            rootView: GatekeeperCoordinatorNotesMarkdown(markdown: markdown, style: style)
+                .frame(width: width, alignment: .leading)
+        )
+        host.appearance = NSAppearance(named: .aqua)
+        host.frame = NSRect(x: 0, y: 0, width: width, height: 10)
+        for _ in 0..<4 {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        return host.fittingSize.height
+    }
+
+    private func renderHostedPNG<Content: View>(
+        _ view: Content,
+        size: CGSize,
+        label: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) throws -> Data {
+        let host = NSHostingView(rootView: view)
+        host.appearance = NSAppearance(named: .aqua)
+        host.frame = NSRect(origin: .zero, size: size)
+        for _ in 0..<4 {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        let rep = try XCTUnwrap(
+            host.bitmapImageRepForCachingDisplay(in: host.bounds),
+            "bitmapImageRepForCachingDisplay returned nil for \(label)",
+            file: file,
+            line: line
+        )
+        host.cacheDisplay(in: host.bounds, to: rep)
+        XCTAssertFalse(
+            isUniformlyBlank(rep),
+            "offscreen SwiftUI render came back uniformly blank for \(label)",
+            file: file,
+            line: line
+        )
+        return try XCTUnwrap(
+            rep.representation(using: .png, properties: [:]),
+            "PNG encoding failed for \(label)",
+            file: file,
+            line: line
+        )
     }
 
     // MARK: - Helpers
