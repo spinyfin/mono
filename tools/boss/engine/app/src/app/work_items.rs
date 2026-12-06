@@ -128,7 +128,7 @@ pub(super) async fn handle_operator_question(ctx: Dispatch, req: FrontendRequest
             Err(err) => {
                 let msg = err.to_string();
                 let pass_through_to_question_lookup = msg.contains(boss_protocol::WORK_ITEM_ID_NOT_FOUND_MARKER)
-                    && !msg.contains("(selected in the app)")
+                    && !msg.contains(super::selected_product::SELECTED_PRODUCT_NOT_FOUND_MARKER)
                     && !boss_protocol::is_friendly_work_item_selector(&id);
                 if pass_through_to_question_lookup {
                     id

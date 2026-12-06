@@ -203,7 +203,16 @@ fn multiple_open_questions_error_clearly_listing_them_while_specific_question_id
         .unwrap();
     let direct_qid = db.list_operator_questions(&dual.id).unwrap()[0].question.id.clone();
 
-    let exec_dual_2 = start_chore_execution(&db, &dual.id);
+    let exec_dual_2 = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&dual.id)
+                .kind(ExecutionKind::ChoreImplementation)
+                .status(ExecutionStatus::Failed)
+                .build(),
+        )
+        .unwrap()
+        .id;
     {
         let conn = db.connect().unwrap();
         crate::question_dedup::link_to_existing_question(
@@ -237,6 +246,8 @@ fn multiple_open_questions_error_clearly_listing_them_while_specific_question_id
     let rendered = oq_err.to_string();
     assert!(rendered.contains(&direct_qid), "{rendered}");
     assert!(rendered.contains(&canonical_qid), "{rendered}");
+    assert!(rendered.contains(&exec_dual_1), "{rendered}");
+    assert!(rendered.contains(&exec_canonical), "{rendered}");
     assert!(rendered.contains("Keep local migration fallback?"), "{rendered}");
     assert!(rendered.contains("Approve shared schema change?"), "{rendered}");
 
@@ -253,71 +264,17 @@ fn multiple_open_questions_error_clearly_listing_them_while_specific_question_id
     // open question on `dual` so answering by `&dual.id` now succeeds.
     db.answer_operator_question(&direct_qid, OperatorAnswer::YesNo { value: false })
         .unwrap();
-    // Put `dual` back in `blocked: awaiting_operator_answer` for its remaining
-    // linked open question and verify answering by `&dual.id` resolves it.
     let dual_after_first = load_task(&db, &dual.id);
     assert_eq!(dual_after_first.status, TaskStatus::Blocked);
+    assert_eq!(
+        dual_after_first.blocked_reason.as_deref(),
+        Some("awaiting_operator_answer")
+    );
     db.answer_operator_question(&dual.id, OperatorAnswer::YesNo { value: true })
         .unwrap();
     assert_eq!(
         db.list_operator_questions(&canonical.id).unwrap()[0].status,
         OperatorQuestionStatus::Answered
-    );
-
-    // Case 2: Multiple direct `open` rows in `operator_questions` on one item
-    // (simulating legacy/unindexed rows across two executions).
-    let multi = create_test_chore(&db, product.id, "Item with two direct open questions");
-    let exec_a = start_chore_execution(&db, &multi.id);
-    let exec_b = start_chore_execution(&db, &multi.id);
-    let q_a = yes_no_question("First open question?");
-    let q_b = yes_no_question("Second open question?");
-    {
-        let conn = db.connect().unwrap();
-        conn.execute_batch("DROP INDEX IF EXISTS operator_questions_one_open_per_item;")
-            .unwrap();
-        conn.execute(
-            "INSERT INTO operator_questions (id, work_item_id, execution_id, proposal_id, question_json, status, created_at)
-             VALUES ('oq_multi_1', ?1, ?2, 'prop_m1', ?3, 'open', '1000'),
-                    ('oq_multi_2', ?1, ?4, 'prop_m2', ?5, 'open', '1001')",
-            params![
-                multi.id,
-                exec_a,
-                serde_json::to_string(&q_a).unwrap(),
-                exec_b,
-                serde_json::to_string(&q_b).unwrap(),
-            ],
-        )
-        .unwrap();
-        conn.execute(
-            "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer', autostart = 0 WHERE id = ?1",
-            [&multi.id],
-        )
-        .unwrap();
-    }
-
-    let multi_err = db
-        .answer_operator_question(&multi.id, OperatorAnswer::YesNo { value: true })
-        .unwrap_err();
-    let msg = multi_err.to_string();
-    assert!(msg.contains("oq_multi_1"), "{msg}");
-    assert!(msg.contains("oq_multi_2"), "{msg}");
-    assert!(msg.contains(&exec_a), "{msg}");
-    assert!(msg.contains(&exec_b), "{msg}");
-
-    // Addressing `oq_multi_1` directly succeeds, and `&multi.id` then resolves `oq_multi_2`.
-    db.answer_operator_question("oq_multi_1", OperatorAnswer::YesNo { value: false })
-        .unwrap();
-    db.answer_operator_question(&multi.id, OperatorAnswer::YesNo { value: true })
-        .unwrap();
-    let statuses: Vec<OperatorQuestionStatus> = db
-        .list_operator_questions(&multi.id)
-        .unwrap()
-        .into_iter()
-        .map(|r| r.status)
-        .collect();
-    assert_eq!(
-        statuses,
-        vec![OperatorQuestionStatus::Answered, OperatorQuestionStatus::Answered]
     );
 }
 
@@ -452,4 +409,441 @@ fn awaiting_operator_answer_state_and_open_question_lookup_agree() {
         .unwrap();
     assert!(coord_outcome.minted_execution);
     assert_eq!(load_task(&db, &coord_chore.id).status, TaskStatus::Todo);
+}
+
+#[test]
+fn withdrawn_link_cannot_answer_or_dismiss_canonical_open_question() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let item_a = create_test_chore(&db, product.id.clone(), "Canonical holder");
+    let item_b = create_test_chore(&db, product.id, "Detached linked item");
+
+    let exec_a = start_chore_execution(&db, &item_a.id);
+    let q = yes_no_question("Approve shared release step?");
+    submit_run_done_question(&db, &exec_a, &item_a.id, &q, false, "canon-withdraw-q");
+    db.record_worker_awaiting_operator_answer(&exec_a, "blocked", &q)
+        .unwrap()
+        .unwrap();
+    let canonical_qid = db.list_operator_questions(&item_a.id).unwrap()[0].question.id.clone();
+
+    let exec_b = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&item_b.id)
+                .kind(ExecutionKind::ChoreImplementation)
+                .status(ExecutionStatus::Failed)
+                .build(),
+        )
+        .unwrap()
+        .id;
+    {
+        let conn = db.connect().unwrap();
+        crate::question_dedup::link_to_existing_question(&conn, &canonical_qid, &item_b.id, &exec_b, "prop_b_link", &q)
+            .unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer', autostart = 0 WHERE id = ?1",
+            [&item_b.id],
+        )
+        .unwrap();
+        // Moving B back to `todo` fires `operator_question_links_task_override`,
+        // withdrawing B's link while A's canonical question remains open.
+        conn.execute(
+            "UPDATE tasks SET status = 'todo', blocked_reason = NULL WHERE id = ?1",
+            [&item_b.id],
+        )
+        .unwrap();
+    }
+
+    let answer_err = db
+        .answer_operator_question(&item_b.id, OperatorAnswer::YesNo { value: true })
+        .unwrap_err();
+    assert_eq!(
+        answer_err.downcast_ref::<OperatorQuestionError>(),
+        Some(&OperatorQuestionError::Conflict {
+            state: "withdrawn".to_owned(),
+            answer: None,
+        })
+    );
+
+    let dismiss_by_qid_err = db
+        .dismiss_operator_question_from(&item_b.id, Some(&canonical_qid), Some("stale"), "human", None)
+        .unwrap_err();
+    assert_eq!(
+        dismiss_by_qid_err.downcast_ref::<OperatorQuestionError>(),
+        Some(&OperatorQuestionError::Conflict {
+            state: "withdrawn".to_owned(),
+            answer: None,
+        })
+    );
+
+    let dismiss_bare_err = db
+        .dismiss_operator_question_from(&item_b.id, None, Some("stale"), "human", None)
+        .unwrap_err();
+    assert_eq!(
+        dismiss_bare_err.downcast_ref::<OperatorQuestionError>(),
+        Some(&OperatorQuestionError::Conflict {
+            state: "withdrawn".to_owned(),
+            answer: None,
+        })
+    );
+
+    // A's canonical question and blocked hold must remain untouched.
+    let canon_after = &db.list_operator_questions(&item_a.id).unwrap()[0];
+    assert_eq!(canon_after.status, OperatorQuestionStatus::Open);
+    let task_a = load_task(&db, &item_a.id);
+    assert_eq!(task_a.status, TaskStatus::Blocked);
+    assert_eq!(task_a.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+}
+
+#[test]
+fn progression_answer_preserves_remaining_open_question_hold() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let sibling = create_test_chore(&db, product.id.clone(), "Sibling canonical holder");
+    let chore = create_test_chore(&db, product.id, "Item with primary PR and two open questions");
+
+    // Sibling holds a shared open question.
+    let sibling_exec = start_chore_execution(&db, &sibling.id);
+    let q_shared = yes_no_question("Approve shared dependency upgrade?");
+    submit_run_done_question(&db, &sibling_exec, &sibling.id, &q_shared, false, "prog-sibling-q");
+    db.record_worker_awaiting_operator_answer(&sibling_exec, "blocked", &q_shared)
+        .unwrap()
+        .unwrap();
+    let shared_qid = db.list_operator_questions(&sibling.id).unwrap()[0].question.id.clone();
+
+    // `chore` has a primary PR awaiting review, a progression-origin open
+    // question, AND an open link to `shared_qid`.
+    let prog_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&chore.id)
+                .kind(ExecutionKind::Progression)
+                .status(ExecutionStatus::Failed)
+                .build(),
+        )
+        .unwrap();
+    let q_prog = yes_no_question("Re-run CI after rebase?");
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks
+             SET pr_url = 'https://github.com/spinyfin/mono/pull/9999',
+                 status = 'blocked',
+                 blocked_reason = 'awaiting_operator_answer',
+                 autostart = 0
+             WHERE id = ?1",
+            [&chore.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO operator_questions (id, work_item_id, execution_id, proposal_id, question_json, status, created_at)
+             VALUES ('oq_prog_first', ?1, ?2, 'prop_prog_1', ?3, 'open', '1000')",
+            params![chore.id, prog_exec.id, serde_json::to_string(&q_prog).unwrap()],
+        )
+        .unwrap();
+        crate::question_dedup::link_to_existing_question(
+            &conn,
+            &shared_qid,
+            &chore.id,
+            &prog_exec.id,
+            "prop_prog_link",
+            &q_shared,
+        )
+        .unwrap();
+    }
+
+    // Answer the progression-origin question by id.
+    db.answer_operator_question("oq_prog_first", OperatorAnswer::YesNo { value: true })
+        .unwrap();
+
+    // The task must remain blocked awaiting an answer (not restored to
+    // `in_review`), and the second open link must stay open.
+    let after = load_task(&db, &chore.id);
+    assert_eq!(after.status, TaskStatus::Blocked);
+    assert_eq!(after.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+    let link_status: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT status FROM operator_question_links WHERE work_item_id = ?1 AND canonical_question_id = ?2",
+            params![chore.id, shared_qid],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(link_status, "open", "sibling open link must not be withdrawn");
+}
+
+#[test]
+fn stale_card_on_active_item_with_running_execution_does_not_rewrite_status_or_mint() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+
+    let count_executions = |work_item_id: &str| -> i64 {
+        db.connect()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM work_executions WHERE work_item_id = ?1",
+                [work_item_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+
+    let make_active_with_stale_card = |chore_id: &str, question: &OperatorQuestion, key: &str| {
+        let earlier = start_chore_execution(&db, chore_id);
+        submit_run_done_question(&db, &earlier, chore_id, question, false, key);
+        {
+            let conn = db.connect().unwrap();
+            conn.execute("UPDATE work_executions SET status = 'failed' WHERE id = ?1", [&earlier])
+                .unwrap();
+        }
+        let _running = start_chore_execution(&db, chore_id);
+        assert_eq!(load_task(&db, chore_id).status, TaskStatus::Active);
+        assert_eq!(
+            db.list_operator_questions(chore_id).unwrap()[0].status,
+            OperatorQuestionStatus::Open
+        );
+    };
+
+    // 1. Answering with a `Resume` choice leaves the active task active and
+    //    mints no second execution.
+    let resume_chore = create_test_chore(&db, product.id.clone(), "Active item with stale resume card");
+    let q_1 = multiple_choice_question("Proceed with retry?", "Retry now", "Park item");
+    make_active_with_stale_card(&resume_chore.id, &q_1, "stale-active-resume");
+    let exec_count_before_1 = count_executions(&resume_chore.id);
+
+    let outcome_1 = db
+        .answer_operator_question(
+            &resume_chore.id,
+            OperatorAnswer::MultipleChoice {
+                value: "Retry now".to_owned(),
+            },
+        )
+        .unwrap();
+    assert!(!outcome_1.minted_execution);
+    assert_eq!(load_task(&db, &resume_chore.id).status, TaskStatus::Active);
+    assert_eq!(count_executions(&resume_chore.id), exec_count_before_1);
+    assert_eq!(
+        db.list_operator_questions(&resume_chore.id).unwrap()[0].status,
+        OperatorQuestionStatus::Answered
+    );
+
+    // 2. Answering with a `Park` choice leaves the active task active and
+    //    unparked, minting no second execution.
+    let park_chore = create_test_chore(&db, product.id.clone(), "Active item with stale park card");
+    let q_2 = multiple_choice_question("Pause work?", "Keep going", "Park item");
+    make_active_with_stale_card(&park_chore.id, &q_2, "stale-active-park");
+    let exec_count_before_2 = count_executions(&park_chore.id);
+
+    let outcome_2 = db
+        .answer_operator_question(
+            &park_chore.id,
+            OperatorAnswer::MultipleChoice {
+                value: "Park item".to_owned(),
+            },
+        )
+        .unwrap();
+    assert!(!outcome_2.minted_execution);
+    let after_park = load_task(&db, &park_chore.id);
+    assert_eq!(after_park.status, TaskStatus::Active);
+    assert!(after_park.parked_at.is_none());
+    assert_eq!(count_executions(&park_chore.id), exec_count_before_2);
+    assert_eq!(
+        db.list_operator_questions(&park_chore.id).unwrap()[0].status,
+        OperatorQuestionStatus::Answered
+    );
+
+    // 3. Dismissing a stale card leaves the active task active and mints no
+    //    second execution.
+    let dismiss_chore = create_test_chore(&db, product.id, "Active item with stale dismiss card");
+    let q_3 = yes_no_question("Still relevant?");
+    make_active_with_stale_card(&dismiss_chore.id, &q_3, "stale-active-dismiss");
+    let exec_count_before_3 = count_executions(&dismiss_chore.id);
+
+    db.dismiss_operator_question_from(&dismiss_chore.id, None, Some("superseded"), "human", None)
+        .unwrap();
+    let after_dismiss = load_task(&db, &dismiss_chore.id);
+    assert_eq!(after_dismiss.status, TaskStatus::Active);
+    assert!(after_dismiss.blocked_reason.is_none());
+    assert_eq!(count_executions(&dismiss_chore.id), exec_count_before_3);
+    assert_eq!(
+        db.list_operator_questions(&dismiss_chore.id).unwrap()[0].status,
+        OperatorQuestionStatus::Dismissed
+    );
+}
+
+#[test]
+fn gatekeeper_dependency_resolution_preserves_earlier_open_card() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let prereq = create_test_chore(&db, product.id.clone(), "Prerequisite chore");
+    let chore = create_test_chore(
+        &db,
+        product.id.clone(),
+        "Item with open card and later gatekeeper event",
+    );
+
+    // Earlier execution leaves an open card and parks the item at
+    // `blocked: awaiting_operator_answer`.
+    let earlier_exec = start_chore_execution(&db, &chore.id);
+    let q_earlier = yes_no_question("Keep earlier human decision card open?");
+    submit_run_done_question(&db, &earlier_exec, &chore.id, &q_earlier, false, "gk-dep-earlier-q");
+    db.record_worker_awaiting_operator_answer(&earlier_exec, "blocked", &q_earlier)
+        .unwrap()
+        .unwrap();
+    let earlier_qid = db.list_operator_questions(&chore.id).unwrap()[0].question.id.clone();
+
+    // Later execution queues a `pending_gatekeeper` event while the item
+    // remains at `blocked: awaiting_operator_answer`.
+    let later_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&chore.id)
+                .kind(ExecutionKind::ChoreImplementation)
+                .status(ExecutionStatus::Failed)
+                .build(),
+        )
+        .unwrap();
+    let task_now = load_task(&db, &chore.id);
+    let event_id = "gk_evt_dep_preserve";
+    let spawn_token = "tok_dep_preserve";
+    let q_later = yes_no_question("Blocked on prerequisite?");
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "INSERT INTO gatekeeper_events (
+                 id, work_item_id, product_id, execution_id, proposal_id, operator_question_id,
+                 trigger_kind, original_payload_json, task_snapshot_updated_at, task_description_sha256,
+                 state, coordinator_spawn_token, created_at
+             ) VALUES (?1, ?2, ?3, ?4, NULL, 'oq_gk_later', 'operator_question', '{}', ?5, ?6, 'evaluating', ?7, '2000')",
+            params![
+                event_id,
+                chore.id,
+                product.id,
+                later_exec.id,
+                task_now.updated_at,
+                crate::gatekeeper::task_description_sha256(&task_now.description),
+                spawn_token,
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO operator_questions (id, work_item_id, execution_id, proposal_id, question_json, status, created_at, gatekeeper_event_id)
+             VALUES ('oq_gk_later', ?1, ?2, NULL, ?3, 'pending_gatekeeper', '2001', ?4)",
+            params![chore.id, later_exec.id, serde_json::to_string(&q_later).unwrap(), event_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO work_item_dependencies (dependent_id, prerequisite_id, relation, created_at)
+             VALUES (?1, ?2, 'blocks', '2002')",
+            params![chore.id, prereq.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO gatekeeper_actions (id, gatekeeper_event_id, action_kind, target_id, detail_json, created_at)
+             VALUES ('gka_dep_1', ?1, 'add_dependency', ?2, '{}', '2002')",
+            params![event_id, chore.id],
+        )
+        .unwrap();
+    }
+
+    let binding = crate::gatekeeper_guard::GatekeeperBinding {
+        event_id: event_id.to_owned(),
+        spawn_token: spawn_token.to_owned(),
+    };
+    db.resolve_gatekeeper_event(
+        &binding,
+        "Linked prerequisite dependency",
+        boss_protocol::GatekeeperResolution::Answer { answer: None },
+    )
+    .unwrap();
+
+    // The earlier card must remain open and the task must stay at
+    // `blocked: awaiting_operator_answer` rather than being stranded.
+    let questions = db.list_operator_questions(&chore.id).unwrap();
+    let earlier_after = questions
+        .iter()
+        .find(|q| q.question.id == earlier_qid)
+        .expect("earlier question present");
+    assert_eq!(earlier_after.status, OperatorQuestionStatus::Open);
+    let after = load_task(&db, &chore.id);
+    assert_eq!(after.status, TaskStatus::Blocked);
+    assert_eq!(after.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+}
+
+#[test]
+fn multiple_drifted_pending_gatekeeper_rows_promote_oldest_and_close_event() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, product.id.clone(), "Multiple drifted pending rows");
+    let exec_1 = start_chore_execution(&db, &chore.id);
+    let q_1 = yes_no_question("Oldest drifted pending question?");
+    submit_run_done_question(&db, &exec_1, &chore.id, &q_1, true, "drift-multi-1");
+    db.record_worker_awaiting_operator_answer(&exec_1, "blocked", &q_1)
+        .unwrap()
+        .unwrap();
+    let oldest_qid = db.list_operator_questions(&chore.id).unwrap()[0].question.id.clone();
+
+    let exec_2 = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&chore.id)
+                .kind(ExecutionKind::ChoreImplementation)
+                .status(ExecutionStatus::Failed)
+                .build(),
+        )
+        .unwrap();
+    let q_2 = yes_no_question("Newer drifted pending question?");
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "INSERT INTO operator_questions (id, work_item_id, execution_id, proposal_id, question_json, status, created_at)
+             VALUES ('oq_drift_newer', ?1, ?2, 'prop_drift_2', ?3, 'pending_gatekeeper', '9999999999')",
+            params![chore.id, exec_2.id, serde_json::to_string(&q_2).unwrap()],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer' WHERE id = ?1",
+            [&chore.id],
+        )
+        .unwrap();
+    }
+
+    // Answering by work-item id promotes and answers the oldest pending row
+    // instead of returning an unanswerable Ambiguous error, and closes its
+    // gatekeeper event out of `queued`.
+    let outcome = db
+        .answer_operator_question(&chore.id, OperatorAnswer::YesNo { value: true })
+        .unwrap();
+    assert!(outcome.minted_execution);
+    let oldest_after = db
+        .list_operator_questions(&chore.id)
+        .unwrap()
+        .into_iter()
+        .find(|q| q.question.id == oldest_qid)
+        .unwrap();
+    assert_eq!(oldest_after.status, OperatorQuestionStatus::Answered);
+    if let Some(ev_id) = oldest_after.gatekeeper_event_id {
+        let ev_state: String = db
+            .connect()
+            .unwrap()
+            .query_row("SELECT state FROM gatekeeper_events WHERE id = ?1", [&ev_id], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(ev_state, "resolved");
+    }
+}
+
+#[test]
+fn parkable_blocked_reasons_sql_matches_rust_list() {
+    let expected = format!(
+        "({})",
+        crate::question_lookup::PARKABLE_QUESTION_BLOCKED_REASONS
+            .iter()
+            .map(|r| format!("'{r}'"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    assert_eq!(crate::question_lookup::PARKABLE_QUESTION_BLOCKED_REASONS_SQL, expected);
 }
