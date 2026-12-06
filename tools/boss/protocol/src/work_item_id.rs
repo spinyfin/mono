@@ -37,16 +37,16 @@ pub const WORK_ITEM_ID_NOT_FOUND_MARKER: &str = "no matching work item";
 /// Parsed form of a task/chore/project selector.
 ///
 /// Priority order:
-/// 1. `#42` / `42` / `T42` / `t42` / `P7` / `p7` → short id
-/// 2. `boss/42` / `boss/#42` / `boss/T42` → cross-product short id
+/// 1. `#<n>` / `<n>` / `T<n>` / `t<n>` / `P<n>` / `p<n>` → short id
+/// 2. `slug/<n>` / `slug/#<n>` / `slug/T<n>` → cross-product short id
 /// 3. `task_…` / `proj_…` / `prod_…` → primary id (typed)
 /// 4. anything else → opaque (slug / execution id / pass-through)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkItemSelector {
-    /// `42` / `#42` / `T42` / `P7` — short id; product may still be needed
+    /// `<n>` / `#<n>` / `T<n>` / `P<n>` — short id; product may still be needed
     /// when the number is not globally unique.
     ShortId(i64),
-    /// `boss/42`, `boss/#42`, or `boss/T42` — short id in the named product slug.
+    /// `slug/<n>`, `slug/#<n>`, or `slug/T<n>` — short id in the named product slug.
     ProductShortId { product_slug: String, n: i64 },
     /// `task_…` / `proj_…` / `prod_…` — primary engine id.
     PrimaryId(String),
@@ -85,7 +85,7 @@ pub fn short_id_wire_form(n: i64) -> String {
 /// Parse `s` into a [`WorkItemSelector`].
 pub fn parse_work_item_selector(s: &str) -> WorkItemSelector {
     let s = s.trim();
-    // Cross-product form: "boss/42", "boss/#42", or "boss/T42"
+    // Cross-product form: `slug/<n>`, `slug/#<n>`, or `slug/T<n>`
     if let Some(slash) = s.find('/') {
         let product_slug = &s[..slash];
         if !product_slug.is_empty()
@@ -137,7 +137,7 @@ pub fn parse_short_id_number(s: &str) -> Option<i64> {
     }
 }
 
-/// Number after a product slug: `42`, `#42`, `T42`, `t42`, `P7`, `p7`.
+/// Number after a product slug: `<n>`, `#<n>`, `T<n>`, `t<n>`, `P<n>`, `p<n>`.
 fn parse_product_scoped_short_id_number(rest: &str) -> Option<i64> {
     let rest = rest.trim_start_matches('#');
     if let Ok(n) = rest.parse::<i64>() {

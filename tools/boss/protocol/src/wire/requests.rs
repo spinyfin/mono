@@ -2344,11 +2344,11 @@ pub enum FrontendRequest {
     /// specific work item's card and play a short transient highlight.
     /// `id` accepts a canonical id (`task_…`, `proj_…`), a product-qualified
     /// short id (`slug/n`, `slug/T<n>`), or a bare short-id form (`T<n>`).
-    /// Bare short ids resolve only when they are unique across products,
-    /// named by the conversation, or the sole live candidate; they do not
-    /// fall back to the app's currently viewed product. Idempotent — repeat
-    /// calls re-pulse without animation overlap. Replies with
-    /// [`FrontendEvent::WorkItemRevealed`] on success,
+    /// Bare short ids resolve only when they are unique across products or
+    /// named by the conversation; they do not fall back to the app's
+    /// currently viewed product or auto-resolve across products by status.
+    /// Idempotent — repeat calls re-pulse without animation overlap. Replies
+    /// with [`FrontendEvent::WorkItemRevealed`] on success,
     /// [`FrontendEvent::WorkItemRevealAmbiguous`] when a bare short id still
     /// matches more than one product after chat resolution, or
     /// [`FrontendEvent::WorkError`] on failure (item not found, item

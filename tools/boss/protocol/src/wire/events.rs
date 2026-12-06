@@ -1598,10 +1598,10 @@ pub enum FrontendEvent {
     #[worker(passthrough)]
     WorkItemRevealed { id: String },
     /// Reply to [`FrontendRequest::RevealWorkItem`] when a short id still
-    /// matches more than one row after chat resolution (conversation
-    /// product, then a single non-terminal candidate). `message` is
-    /// user-facing; `candidates` are the picker actions (product + title).
-    /// CLI `resolve_work_item_ref` keeps the flag-oriented error.
+    /// matches more than one row after chat resolution (globally unique or
+    /// conversation product). `message` is user-facing; `candidates` are the
+    /// picker actions (product + title, non-terminal first). CLI
+    /// `resolve_work_item_ref` keeps the flag-oriented error.
     #[worker(passthrough)]
     WorkItemRevealAmbiguous {
         selector: String,

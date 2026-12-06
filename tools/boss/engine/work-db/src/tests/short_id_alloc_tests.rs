@@ -454,8 +454,16 @@ fn chat_short_id_does_not_prefer_a_viewed_product() {
         cand("task_isse", "prod_isse", "isse", "live in isse", "active"),
     ];
     match resolve_short_id_in_context("T42", candidates, None) {
-        ContextualShortIdResolution::Resolved(id) => assert_eq!(id, "task_isse"),
-        other => panic!("the sole live candidate must win over a done row in another product, got {other:?}"),
+        ContextualShortIdResolution::Ambiguous { selector, candidates } => {
+            assert_eq!(selector, "T42");
+            let ids: Vec<&str> = candidates.iter().map(|c| c.id.as_str()).collect();
+            assert_eq!(
+                ids,
+                vec!["task_isse", "task_boss"],
+                "must stay ambiguous with live candidates ordered first"
+            );
+        }
+        other => panic!("mixed-status candidates across products must stay ambiguous, got {other:?}"),
     }
 }
 
@@ -472,15 +480,23 @@ fn chat_short_id_conversation_product_beats_live_tie() {
 }
 
 #[test]
-fn chat_short_id_single_non_terminal_wins() {
+fn chat_short_id_mixed_status_stays_ambiguous_with_live_first() {
     let candidates = vec![
         cand("task_flunge", "prod_flunge", "Flunge", "done in Flunge", "done"),
         cand("task_boss", "prod_boss", "Boss", "done in Boss", "done"),
         cand("task_isse", "prod_isse", "isse", "live in isse", "active"),
     ];
     match resolve_short_id_in_context("T42", candidates, None) {
-        ContextualShortIdResolution::Resolved(id) => assert_eq!(id, "task_isse"),
-        other => panic!("single live candidate must win, got {other:?}"),
+        ContextualShortIdResolution::Ambiguous { selector, candidates } => {
+            assert_eq!(selector, "T42");
+            let ids: Vec<&str> = candidates.iter().map(|c| c.id.as_str()).collect();
+            assert_eq!(
+                ids,
+                vec!["task_isse", "task_flunge", "task_boss"],
+                "live candidate should sort ahead of done rows without auto-resolving"
+            );
+        }
+        other => panic!("single live candidate across products must stay ambiguous, got {other:?}"),
     }
 }
 

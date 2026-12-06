@@ -106,10 +106,10 @@ fn resolve_with_selection(
 
 impl ServerState {
     /// Chat/reveal resolution for a work-item selector. Bare short ids
-    /// resolve when they are globally unique, when a conversation names
-    /// one product, or when exactly one candidate is still live.
-    /// Remaining ties are [`RevealItemError::Ambiguous`] so the app can
-    /// show a picker. The app's currently viewed product is not a
+    /// resolve only when they are globally unique or when a conversation
+    /// names one product. Remaining ties are [`RevealItemError::Ambiguous`]
+    /// so the app can show a picker (with non-terminal candidates ordered
+    /// ahead of terminal ones). The app's currently viewed product is not a
     /// fallback: short ids are only unique within a product. Dispatch
     /// focus is a scheduling filter, not a conversation signal, so it is
     /// intentionally not consulted here. Canonical and product-qualified

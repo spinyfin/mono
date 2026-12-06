@@ -57,15 +57,18 @@ enum CoordinatorChatLinks {
     }
 
     private static func isValidProductSlug<S: StringProtocol>(_ slug: S) -> Bool {
-        guard let first = slug.first, first.isASCII, first.isLetter else { return false }
-        return slug.dropFirst().allSatisfy { ch in
-            guard let ascii = ch.asciiValue else { return false }
-            return (ascii >= UInt8(ascii: "a") && ascii <= UInt8(ascii: "z"))
-                || (ascii >= UInt8(ascii: "A") && ascii <= UInt8(ascii: "Z"))
-                || (ascii >= UInt8(ascii: "0") && ascii <= UInt8(ascii: "9"))
-                || ascii == UInt8(ascii: "-")
-                || ascii == UInt8(ascii: "_")
+        guard let first = slug.first, isASCIIAlphanumeric(first) else { return false }
+        guard let last = slug.last, last != "-" else { return false }
+        return slug.allSatisfy { ch in
+            isASCIIAlphanumeric(ch) || ch == "-" || ch == "_"
         }
+    }
+
+    private static func isASCIIAlphanumeric(_ ch: Character) -> Bool {
+        guard let ascii = ch.asciiValue else { return false }
+        return (ascii >= UInt8(ascii: "a") && ascii <= UInt8(ascii: "z"))
+            || (ascii >= UInt8(ascii: "A") && ascii <= UInt8(ascii: "Z"))
+            || (ascii >= UInt8(ascii: "0") && ascii <= UInt8(ascii: "9"))
     }
 
     private static func isBareShortID<S: StringProtocol>(_ token: S) -> Bool {
@@ -248,8 +251,8 @@ enum CoordinatorChatLinks {
                 continue
             }
 
-            // Product-qualified id (`isse/T42`) before a bare `T<n>` / `P<n>`.
-            if ch.isASCII, ch.isLetter,
+            // Product-qualified id (`slug/T<n>` or `slug/P<n>`) before a bare `T<n>` / `P<n>`.
+            if isASCIIAlphanumeric(ch),
                let tokenEnd = matchProductQualifiedToken(in: markdown, at: idx) {
                 let token = String(markdown[idx..<tokenEnd])
                 ids.append(token)
@@ -452,30 +455,31 @@ enum CoordinatorChatLinks {
     private static func matchProductQualifiedToken(in s: String, at start: String.Index) -> String.Index? {
         if start > s.startIndex {
             let prev = s[s.index(before: start)]
-            if isBoundaryBlockingChar(prev) { return nil }
+            if isBoundaryBlockingChar(prev) || prev == "-" || prev == "." { return nil }
         }
-        guard start < s.endIndex else { return nil }
-        let first = s[start]
-        guard first.isASCII, first.isLetter else { return nil }
+        guard start < s.endIndex, isASCIIAlphanumeric(s[start]) else { return nil }
         var i = s.index(after: start)
         while i < s.endIndex {
             let ch = s[i]
-            guard let ascii = ch.asciiValue else { return nil }
-            if ascii == UInt8(ascii: "/") { break }
-            let ok = (ascii >= UInt8(ascii: "a") && ascii <= UInt8(ascii: "z"))
-                || (ascii >= UInt8(ascii: "A") && ascii <= UInt8(ascii: "Z"))
-                || (ascii >= UInt8(ascii: "0") && ascii <= UInt8(ascii: "9"))
-                || ascii == UInt8(ascii: "-")
-                || ascii == UInt8(ascii: "_")
-            guard ok else { return nil }
+            if ch == "/" { break }
+            guard isASCIIAlphanumeric(ch) || ch == "-" || ch == "_" else { return nil }
             i = s.index(after: i)
         }
         guard i < s.endIndex, s[i] == "/" else { return nil }
+        guard s[s.index(before: i)] != "-" else { return nil }
         let afterSlash = s.index(after: i)
         guard afterSlash < s.endIndex else { return nil }
         let prefix = s[afterSlash]
         guard prefix == "T" || prefix == "P" else { return nil }
-        return matchBareShortID(in: s, at: afterSlash)
+        guard let tokenEnd = matchBareShortID(in: s, at: afterSlash) else { return nil }
+        // Reject file-path-like tokens such as `designs/T<n>.md`.
+        if tokenEnd < s.endIndex, s[tokenEnd] == "." {
+            let afterDot = s.index(after: tokenEnd)
+            if afterDot < s.endIndex, s[afterDot].isASCII, s[afterDot].isLetter {
+                return nil
+            }
+        }
+        return tokenEnd
     }
 
     private static func matchBareShortID(in s: String, at start: String.Index) -> String.Index? {
