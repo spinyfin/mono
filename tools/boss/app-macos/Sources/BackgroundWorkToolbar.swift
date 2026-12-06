@@ -133,15 +133,7 @@ struct BackgroundWorkToolbarButton: View {
                 } label: {
                     let badge = BackgroundWorkToolbarChrome.badgeText(count: count)
                     Image(systemName: "gearshape.2")
-                        .padding(.top, badge != nil ? 4 : 0)
-                        .padding(.bottom, badge != nil ? 4 : 0)
-                        .padding(.trailing, badge != nil ? 16 : 0)
-                        .frame(minHeight: 24)
-                        .overlay(alignment: .topTrailing) {
-                            if let badge {
-                                ToolbarCountBadge(text: badge, fill: Color.accentColor)
-                            }
-                        }
+                        .toolbarCountBadge(badge, fill: Color.accentColor)
                 }
                 .help(BackgroundWorkToolbarChrome.accessibilityLabel(count: count))
                 .accessibilityLabel(BackgroundWorkToolbarChrome.accessibilityLabel(count: count))

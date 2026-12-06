@@ -50,15 +50,25 @@ final class BossCaptureTests: XCTestCase {
         XCTAssertEqual(chrome.captureAppearance, "dark")
         XCTAssertEqual(chrome.captureSize, CGSize(width: 1600, height: 720))
         XCTAssertEqual(chrome.nsAppearance?.name, .darkAqua)
+        XCTAssertTrue(chrome.parseErrors.isEmpty)
 
         let chromeEquals = BossCaptureArgs.parse([
             "Boss",
-            "--capture-appearance", "light",
+            "--capture-appearance", "Light",
             "--capture-size", "1400x200",
         ])
         XCTAssertEqual(chromeEquals.captureAppearance, "light")
         XCTAssertEqual(chromeEquals.captureSize, CGSize(width: 1400, height: 200))
         XCTAssertEqual(chromeEquals.nsAppearance?.name, .aqua)
+        XCTAssertTrue(chromeEquals.parseErrors.isEmpty)
+
+        let uppercaseDark = BossCaptureArgs.parse([
+            "Boss",
+            "--capture-appearance=DARK",
+        ])
+        XCTAssertEqual(uppercaseDark.captureAppearance, "dark")
+        XCTAssertEqual(uppercaseDark.nsAppearance?.name, .darkAqua)
+        XCTAssertTrue(uppercaseDark.parseErrors.isEmpty)
 
         let briefFile = BossCaptureArgs.parse([
             "Boss",
@@ -72,6 +82,64 @@ final class BossCaptureTests: XCTestCase {
             "--capture-brief-markdown=/tmp/eq.md",
         ])
         XCTAssertEqual(briefEquals.captureBriefMarkdown, "/tmp/eq.md")
+    }
+
+    func testParseCaptureArgsRejectsInvalidAppearanceAndSize() {
+        for invalidSize in ["abc", "1600", "0x0", "1x1", "-100x200", "1600x", "x720", "1x2x3", "NaNx100", "infx100"] {
+            let eq = BossCaptureArgs.parse(["Boss", "--capture-to=/tmp/out.png", "--capture-size=\(invalidSize)"])
+            XCTAssertNil(eq.captureSize, "expected nil size for '\(invalidSize)'")
+            XCTAssertEqual(eq.parseErrors.count, 1, "expected 1 parse error for '\(invalidSize)'")
+            XCTAssertTrue(
+                eq.parseErrors.first?.contains("--capture-size") == true,
+                "expected --capture-size error for '\(invalidSize)', got: \(eq.parseErrors)"
+            )
+
+            let split = BossCaptureArgs.parse(["Boss", "--capture-to=/tmp/out.png", "--capture-size", invalidSize])
+            XCTAssertNil(split.captureSize, "expected nil size for split '\(invalidSize)'")
+            XCTAssertEqual(split.parseErrors.count, 1, "expected 1 parse error for split '\(invalidSize)'")
+        }
+
+        let missingSize = BossCaptureArgs.parse(["Boss", "--capture-to=/tmp/out.png", "--capture-size"])
+        XCTAssertNil(missingSize.captureSize)
+        XCTAssertEqual(missingSize.parseErrors.count, 1)
+        XCTAssertTrue(missingSize.parseErrors.first?.contains("--capture-size") == true)
+
+        for invalidAppearance in ["sepia", "auto", "system", ""] {
+            let eq = BossCaptureArgs.parse([
+                "Boss",
+                "--capture-to=/tmp/out.png",
+                "--capture-appearance=\(invalidAppearance)",
+            ])
+            XCTAssertNil(eq.captureAppearance, "expected nil appearance for '\(invalidAppearance)'")
+            XCTAssertNil(eq.nsAppearance)
+            XCTAssertEqual(eq.parseErrors.count, 1, "expected 1 parse error for '\(invalidAppearance)'")
+            XCTAssertTrue(
+                eq.parseErrors.first?.contains("--capture-appearance") == true,
+                "expected --capture-appearance error for '\(invalidAppearance)', got: \(eq.parseErrors)"
+            )
+
+            let split = BossCaptureArgs.parse([
+                "Boss",
+                "--capture-to=/tmp/out.png",
+                "--capture-appearance",
+                invalidAppearance,
+            ])
+            XCTAssertNil(split.captureAppearance, "expected nil appearance for split '\(invalidAppearance)'")
+            XCTAssertEqual(split.parseErrors.count, 1)
+        }
+
+        let missingAppearance = BossCaptureArgs.parse(["Boss", "--capture-to=/tmp/out.png", "--capture-appearance"])
+        XCTAssertNil(missingAppearance.captureAppearance)
+        XCTAssertEqual(missingAppearance.parseErrors.count, 1)
+        XCTAssertTrue(missingAppearance.parseErrors.first?.contains("--capture-appearance") == true)
+
+        let bothInvalid = BossCaptureArgs.parse([
+            "Boss",
+            "--capture-to=/tmp/out.png",
+            "--capture-appearance=invalid",
+            "--capture-size=abc",
+        ])
+        XCTAssertEqual(bothInvalid.parseErrors.count, 2)
     }
 
     func testSampleNonBlankPixelsDetectsSolidFill() {

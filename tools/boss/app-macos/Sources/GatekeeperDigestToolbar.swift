@@ -36,19 +36,13 @@ struct GatekeeperDigestToolbarButton: View {
                 Button {
                     isPopoverPresented.toggle()
                 } label: {
+                    let badge = GatekeeperDigestChrome.badgeText(
+                        summary24h: summary24h,
+                        isUnhealthy: isUnhealthy
+                    )
                     Image(systemName: isDegraded ? "exclamationmark.shield.fill" : "shield.lefthalf.filled")
                         .foregroundStyle(isDegraded ? Color.orange : Color.primary)
-                        .overlay(alignment: .topTrailing) {
-                            if let badge = GatekeeperDigestChrome.badgeText(
-                                summary24h: summary24h,
-                                isUnhealthy: isUnhealthy
-                            ) {
-                                ToolbarCountBadge(
-                                    text: badge,
-                                    fill: isDegraded ? Color.orange : Color.accentColor
-                                )
-                            }
-                        }
+                        .toolbarCountBadge(badge, fill: isDegraded ? Color.orange : Color.accentColor)
                 }
                 .help(GatekeeperDigestChrome.accessibilityLabel(summary24h: summary24h, isUnhealthy: isUnhealthy))
                 .accessibilityLabel(
