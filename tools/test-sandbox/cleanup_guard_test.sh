@@ -9,6 +9,7 @@ fi
 
 wrapper="${TEST_SRCDIR:?}/${TEST_WORKSPACE:?}/tools/test-sandbox/hermetic_test_wrapper"
 child="${TEST_SRCDIR:?}/${TEST_WORKSPACE:?}/tools/test-sandbox/cleanup_child"
+runtime_python="${TEST_SRCDIR:?}/+test_runtime_repository+test_runtime_tools/bin/python3"
 
 # Every process of one inner run carries its marker on its command line: the
 # wrapper, the watchdog it forks, and the fixture. The fixture's own descendant
@@ -43,14 +44,22 @@ run_interruption_case() {
   local outputs="${TEST_UNDECLARED_OUTPUTS_DIR:?}/outputs-${marker}"
   local log="${TEST_TMPDIR}/stderr-${marker}"
   local hold="${TEST_TMPDIR}/capture-${marker}"
+  local inner_runfiles="${TEST_SRCDIR}"
   mkdir "${outputs}"
   if [[ "${mode}" == "takeover" ]]; then
     : >"${hold}"
   fi
+  if [[ "${mode}" == "remove-runfiles" ]]; then
+    inner_runfiles="${TEST_TMPDIR}/disposable-runfiles"
+    mkdir -p "${inner_runfiles}"
+    ln -s "${TEST_SRCDIR}/${TEST_WORKSPACE}" "${inner_runfiles}/${TEST_WORKSPACE}"
+    mkdir -p "${inner_runfiles}/+test_runtime_repository+test_runtime_tools"
+    cp -R "${TEST_SRCDIR}/+test_runtime_repository+test_runtime_tools/." "${inner_runfiles}/+test_runtime_repository+test_runtime_tools/"
+  fi
 
   set -m
   TEST_UNDECLARED_OUTPUTS_DIR="${outputs}" MONO_CAPTURE_TEST_HOLD="${hold}" \
-    "${wrapper}" "${child}" "${marker}" 2>"${log}" &
+    TEST_SRCDIR="${inner_runfiles}" "${wrapper}" "${child}" "${marker}" 2>"${log}" &
   inner_pid=$!
   set +m
 
@@ -107,9 +116,15 @@ run_interruption_case() {
     fi
   elif [[ "${mode}" == "dropped" ]]; then
     rm -rf "${outputs}"
+  elif [[ "${mode}" == "remove-runfiles" ]]; then
+    rm -rf "${inner_runfiles}"
   fi
+
   if [[ "${signal}" == "KILL" ]]; then
-    kill -KILL -- "-${inner_pid}"
+    kill -KILL -- "-${inner_pid}" || {
+      printf 'kill of inner wrapper group failed: %s\n' "${inner_pid}" >&2
+      return 1
+    }
     wait "${inner_pid}" 2>/dev/null || true
     # Nothing is left to wait on: the watchdog that takes over is not a child
     # of this shell. It gives the fixture, which ignores SIGTERM, one second
@@ -141,7 +156,7 @@ run_interruption_case() {
     grep -q "timeout stacks pid=${descendant_pid} .*Thread_" "${log}"
     grep -q "test thread backtraces: not retained (output directory unavailable)" "${log}"
     ! grep -q "test thread backtraces: /" "${log}" || { printf '%s\n' 'log names a deleted backtrace path' >&2; return 1; }
-  elif [[ "${signal}" == "TERM" || "${signal}" == "KILL" ]]; then
+  elif [[ "${mode}" != "remove-runfiles" && ( "${signal}" == "TERM" || "${signal}" == "KILL" ) ]]; then
     local pid report
     for pid in "${child_pid}" "${descendant_pid}"; do
       report="${outputs}/timeout-${child_pid}/threads-${pid}.txt"
@@ -199,8 +214,9 @@ run_startup_kill_case() {
   for _ in {1..400}; do
     for candidate in /private/tmp/mono-test.*; do
       if [[ "${candidate}" != "${TEST_TMPDIR}" && -f "${candidate}/watchdog-ready" ]]; then
-        # Another run can remove its root or exit while it is being inspected.
-        # Keep looking for this run; a vanished discovery candidate is not its owner.
+        # Other actions share host /tmp. A vanished or stale watchdog-ready
+        # whose owner has already exited is not this run; keep looking.
+        # A failing `ps` must not trip errexit.
         read -r owner <"${candidate}/watchdog-ready" || continue
         owner_pgid="$(ps -o pgid= -p "${owner}" 2>/dev/null || true)"
         owner_pgid="${owner_pgid// /}"
@@ -221,7 +237,10 @@ run_startup_kill_case() {
     return 1
   fi
 
-  kill -KILL -- "-${inner_pid}"
+  kill -KILL -- "-${inner_pid}" || {
+    printf 'kill of inner wrapper group failed: %s\n' "${inner_pid}" >&2
+    return 1
+  }
   wait "${inner_pid}" 2>/dev/null || true
   for _ in {1..200}; do
     if [[ ! -e "${inner_root}" ]] && [[ -z "$(marker_processes "${marker}")" ]]; then
@@ -334,8 +353,8 @@ wait_bounded() {
   return 1
 }
 
-# A healthy watchdog that is slow to become ready (longer than the old fixed
-# two-second bound) must still end with the test running and succeeding.
+# A healthy watchdog that is slow to become ready must still let the test
+# run and succeed; readiness has a liveness check, not a time limit.
 run_slow_watchdog_case() {
   local marker="cleanup-$$-SLOWREADY"
   local status=0
@@ -394,14 +413,22 @@ run_cancel_before_ready_case() {
 
 # The test must start with SIGINT live, so an INT sent to the wrapper reaches
 # a fixture that handles it. A fixture handles INT only if it did not start
-# with INT ignored (a shell cannot trap a signal ignored on entry).
+# with INT ignored (a shell cannot trap a signal ignored on entry). This case
+# backgrounds the wrapper, which would otherwise inherit SIG_IGN for INT;
+# python restores the defaults so the wrapper can trap INT, matching a
+# foreground Bazel test action.
 run_sigint_forwarding_case() {
   local marker="cleanup-$$-SIGINT"
   local out="${TEST_TMPDIR}/sigint-out"
   local inner_pid=""
   : >"${out}"
   set -m
-  "${wrapper}" /bin/sh -c 'trap "echo got-int" INT; trap "" TERM; echo ready; while :; do :; done' "${marker}" >"${out}" 2>&1 &
+  "${runtime_python}" -c \
+    'import os, signal, sys
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+os.execvp(sys.argv[1], sys.argv[1:])' \
+    "${wrapper}" /bin/sh -c 'trap "echo got-int; exit 0" INT; trap "" TERM; echo ready; while :; do :; done' "${marker}" >"${out}" 2>&1 &
   inner_pid=$!
   set +m
   for _ in {1..400}; do
@@ -541,6 +568,7 @@ run_interruption_case HUP
 run_interruption_case KILL
 run_interruption_case KILL dropped
 run_interruption_case KILL takeover
+run_interruption_case KILL remove-runfiles
 run_startup_kill_case
 run_pre_setpgid_case TERM
 run_pre_setpgid_case HUP
