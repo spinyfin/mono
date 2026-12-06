@@ -1016,7 +1016,8 @@ impl ServerState {
         let Some(session_name) = pane.tmux_session_name else {
             return false;
         };
-        let Some(driver) = boss_engine_completion::driver_transcript::driver_for_execution(&self.work_db, run_id)
+        let Some(driver) =
+            boss_engine_completion::driver_transcript::driver_for_spawned_execution(&self.work_db, run_id)
         else {
             return false;
         };

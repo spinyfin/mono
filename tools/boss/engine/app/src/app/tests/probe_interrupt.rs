@@ -1372,6 +1372,28 @@ async fn pane_text_does_not_confirm_a_turn_end_on_a_grok_busy_marker() {
     assert!(!server_state.pane_text_shows_turn_ended(&run_id).await);
 }
 
+#[tokio::test]
+async fn pane_text_uses_recorded_launch_stamp_over_live_policy() {
+    let (server_state, _dir) = test_server_state();
+    let run_id = register_working_worker_with_driver(&server_state, 18, Some("grok"));
+    let execution = server_state.work_db.get_execution(&run_id).unwrap();
+    server_state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET driver = 'claude' WHERE id = ?1",
+            [&execution.work_item_id],
+        )
+        .unwrap();
+    let live = boss_engine_completion::driver_transcript::driver_for_execution(&server_state.work_db, &run_id).unwrap();
+    assert_eq!(live.descriptor().name, "claude");
+    // Under live `claude` policy, `❯ ` with `[stop]` would confirm turn end;
+    // under the recorded `grok` stamp, `[stop]` is a busy marker so it stays false.
+    pane_showing(&server_state, &run_id, 18, "❯ \n[stop]\n");
+    assert!(!server_state.pane_text_shows_turn_ended(&run_id).await);
+}
+
 // ── Confirmation must not report a landed write as "NOT delivered" ──────────
 
 /// The production failure: interrupt a mid-tool-call worker, the write

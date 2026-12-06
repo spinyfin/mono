@@ -2687,7 +2687,7 @@ pub(super) async fn dispatch_one_probe_reply(
         );
         return false;
     };
-    let driver = boss_engine_completion::driver_transcript::driver_for_execution(&server_state.work_db, run_id);
+    let driver = boss_engine_completion::driver_transcript::driver_for_spawned_execution(&server_state.work_db, run_id);
     let text = match read_assistant_reply(
         driver.as_deref(),
         transcript_path,

@@ -1033,3 +1033,145 @@ async fn provider_limit_on_a_batch_member_tears_the_worker_down() {
         "orphaned status must be published; got {published:?}"
     );
 }
+
+#[tokio::test]
+async fn read_final_triage_message_uses_recorded_launch_stamp_over_live_policy() {
+    let (_dir, db) = open_db();
+    let db = Arc::new(db);
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, &product.id, "stamped triage");
+    let execution = create_ready_chore_execution(&db, &chore.id);
+    db.start_execution_run(&execution.id, "review-1", "mono", "lease-1", "ws-1", "/tmp/ws-1")
+        .unwrap();
+    db.record_execution_launch_config(&execution.id, "codex", "gpt-5.5-codex", None)
+        .unwrap();
+
+    let codex_rollout = format!(
+        "{}\n{}\n",
+        json!({"timestamp": "2026-07-27T00:00:00Z", "type": "session_meta", "payload": {"id": "s1"}}),
+        json!({
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "recovered via recorded codex stamp"}],
+            }
+        })
+    );
+    let transcript_dir = tempdir().unwrap();
+    let transcript_path = transcript_dir.path().join("codex-rollout.jsonl");
+    std::fs::write(&transcript_path, &codex_rollout).unwrap();
+    db.set_run_transcript_path_if_unset(&execution.id, transcript_path.to_str().unwrap())
+        .unwrap();
+
+    let live = crate::driver_transcript::driver_for_execution(&db, &execution.id).unwrap();
+    assert_eq!(live.descriptor().name, "claude");
+
+    let TestHarness { handler, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let (driver, transcript) = handler.read_final_triage_message_with_driver(&execution.id).await;
+    assert_eq!(driver.as_deref().map(|d| d.descriptor().name), Some("codex"));
+    assert_eq!(
+        transcript.into_message().as_deref(),
+        Some("recovered via recorded codex stamp"),
+    );
+
+    // Guard-only stamp beats live `codex` policy: Codex rollout is not normalized
+    // as Codex, while canonical assistant text still recovers.
+    let guard_chore = create_test_chore(&db, &product.id, "guard-only stamped triage");
+    db.update_work_item(
+        &guard_chore.id,
+        crate::work::WorkItemPatch {
+            driver: Some("codex".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let guard_exec = create_ready_chore_execution(&db, &guard_chore.id);
+    db.start_execution_run(&guard_exec.id, "worker-1", "mono", "lease-2", "ws-2", "/tmp/ws-2")
+        .unwrap();
+    db.record_execution_launch_config(&guard_exec.id, "kiro", "claude-sonnet-5.5", None)
+        .unwrap();
+    let guard_path = transcript_dir.path().join("kiro-transcript.jsonl");
+    std::fs::write(&guard_path, &codex_rollout).unwrap();
+    db.set_run_transcript_path_if_unset(&guard_exec.id, guard_path.to_str().unwrap())
+        .unwrap();
+
+    let (guard_driver, guard_transcript) = handler.read_final_triage_message_with_driver(&guard_exec.id).await;
+    assert_eq!(guard_driver.as_deref().map(|d| d.descriptor().name), Some("kiro"));
+    assert!(guard_transcript.into_message().is_none());
+
+    std::fs::write(
+        &guard_path,
+        format!(
+            "{}\n",
+            json!({
+                "type": "assistant",
+                "message": {"content": [{"type": "text", "text": "guard-only retained text"}]}
+            })
+        ),
+    )
+    .unwrap();
+    let (guard_driver, guard_transcript) = handler.read_final_triage_message_with_driver(&guard_exec.id).await;
+    assert_eq!(guard_driver.as_deref().map(|d| d.descriptor().name), Some("kiro"));
+    assert_eq!(
+        guard_transcript.into_message().as_deref(),
+        Some("guard-only retained text"),
+    );
+
+    // Missing execution still reports NoPath without panicking.
+    let (_, missing) = handler.read_final_triage_message_with_driver("exec_missing").await;
+    assert!(matches!(missing, crate::TriageTranscript::NoPath));
+}
+
+#[tokio::test]
+async fn read_transcript_for_fatal_recovery_refuses_unregistered_launch_stamp() {
+    let (_dir, db) = open_db();
+    let db = Arc::new(db);
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, &product.id, "unknown stamp fatal recovery");
+    db.update_work_item(
+        &chore.id,
+        crate::work::WorkItemPatch {
+            driver: Some("codex".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let execution = create_ready_chore_execution(&db, &chore.id);
+    db.start_execution_run(&execution.id, "worker-1", "mono", "lease-1", "ws-1", "/tmp/ws-1")
+        .unwrap();
+    db.record_execution_launch_config(&execution.id, "not-a-registered-driver", "gpt-5.5-codex", None)
+        .unwrap();
+
+    let transcript_dir = tempdir().unwrap();
+    let transcript_path = transcript_dir.path().join("codex-rollout.jsonl");
+    std::fs::write(
+        &transcript_path,
+        format!(
+            "{}\n{}\n",
+            json!({"timestamp": "2026-07-27T00:00:00Z", "type": "session_meta", "payload": {"id": "s2"}}),
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "must not normalize via live codex fallback"}],
+                }
+            })
+        ),
+    )
+    .unwrap();
+    db.set_run_transcript_path_if_unset(&execution.id, transcript_path.to_str().unwrap())
+        .unwrap();
+
+    let live = crate::driver_transcript::driver_for_execution(&db, &execution.id).unwrap();
+    assert_eq!(live.descriptor().name, "codex");
+
+    let TestHarness { handler, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let view = handler.read_transcript_for_fatal_recovery(&execution.id).await;
+    assert!(
+        view.driver.is_none(),
+        "unregistered launch stamp must not fall back to live policy",
+    );
+    assert!(view.assistant_turns.is_empty());
+}

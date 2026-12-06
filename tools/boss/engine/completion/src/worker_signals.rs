@@ -773,7 +773,7 @@ impl WorkerCompletionHandler {
             let (title, body) = if command.starts_with(boss_engine_driver::agy::REFUSED_TOOL_PREFIX) {
                 if agy_context.is_none() {
                     let path = self.work_db.transcript_path_for_execution(&execution.id).ok().flatten();
-                    let root = crate::driver_transcript::driver_for_execution(&self.work_db, &execution.id)
+                    let root = crate::driver_transcript::driver_for_spawned_execution(&self.work_db, &execution.id)
                         .and_then(|driver| driver.transcript_containment_root(&execution.id).ok().flatten());
                     agy_context = Some(crate::agy_tool_evidence::transcript_context(path, root).await);
                 }

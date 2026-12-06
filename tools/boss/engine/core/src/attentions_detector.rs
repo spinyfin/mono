@@ -360,7 +360,7 @@ pub async fn reconcile_task_followups(
                     return None;
                 }
             };
-            let driver = crate::driver_transcript::driver_for_execution(work_db, execution_id);
+            let driver = crate::driver_transcript::driver_for_spawned_execution(work_db, execution_id);
             let assistant_text = extract_assistant_text(driver.as_deref(), &jsonl);
             followups_from_driver_fallback(
                 crate::driver_transcript::driver_or_default(driver.as_deref()),
@@ -799,7 +799,7 @@ pub async fn extract_followups_backstop(
     // call this function goes on to make. The Claude pinning that's actually
     // intentional lives one level down, in `followups_from_driver_fallback`'s
     // parse of the utility model's own (always Claude-shaped) answer.
-    let driver = crate::driver_transcript::driver_for_execution(work_db, execution_id);
+    let driver = crate::driver_transcript::driver_for_spawned_execution(work_db, execution_id);
     let assistant_text = extract_assistant_text(driver.as_deref(), &jsonl);
     if assistant_text.is_empty() {
         return None;
@@ -1185,5 +1185,104 @@ mod tests {
         assert!(prompt.contains(tail));
         assert!(prompt.contains("JSON array"));
         assert!(prompt.contains("proposed_name"));
+    }
+
+    #[tokio::test]
+    async fn reconcile_task_followups_uses_recorded_launch_stamp_over_live_policy() {
+        let (_dir, db) = crate::test_support::open_db();
+        let product = crate::test_support::create_test_product(&db);
+        let chore = crate::test_support::create_test_chore(&db, &product.id, "stamped followup");
+        db.update_work_item(
+            &chore.id,
+            crate::work::WorkItemPatch {
+                driver: Some("codex".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let execution = crate::test_support::create_ready_chore_execution(&db, &chore.id);
+        db.start_execution_run(&execution.id, "worker-1", "mono", "lease-1", "ws-1", "/tmp/ws-1")
+            .unwrap();
+        db.record_execution_launch_config(&execution.id, "claude", "claude-sonnet-4-6", None)
+            .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let canonical_path = dir.path().join("claude-canonical.jsonl");
+        std::fs::write(
+            &canonical_path,
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "assistant",
+                    "message": {
+                        "content": [{
+                            "type": "text",
+                            "text": "Done.\n\nFOLLOWUPS:\n[{\"proposed_name\": \"Wire stamped followup\", \"proposed_description\": \"keep recorded driver\"}]"
+                        }]
+                    }
+                })
+            ),
+        )
+        .unwrap();
+
+        // Live policy is `codex` (whose `structured_output_fallback(Followups)`
+        // returns empty); the recorded `claude` launch stamp must win and
+        // recover the followup from canonical prose.
+        let live = crate::driver_transcript::driver_for_execution(&db, &execution.id).unwrap();
+        assert_eq!(live.descriptor().name, "codex");
+
+        let (_, members) = reconcile_task_followups(&db, &chore.id, &execution.id, None, canonical_path.to_str())
+            .await
+            .expect("recorded claude stamp must recover followup despite live codex policy");
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].proposed_name.as_deref(), Some("Wire stamped followup"));
+
+        // Guard-only `kiro` stamp beats live `claude` policy: Kiro declares no
+        // prose followup fallback, whereas live `claude` would scrape the block.
+        let guard_chore = crate::test_support::create_test_chore(&db, &product.id, "guard followup");
+        let guard_exec = crate::test_support::create_ready_chore_execution(&db, &guard_chore.id);
+        db.start_execution_run(&guard_exec.id, "review-1", "mono", "lease-2", "ws-2", "/tmp/ws-2")
+            .unwrap();
+        db.record_execution_launch_config(&guard_exec.id, "kiro", "claude-sonnet-5.5", None)
+            .unwrap();
+        let guard_live = crate::driver_transcript::driver_for_execution(&db, &guard_exec.id).unwrap();
+        assert_eq!(guard_live.descriptor().name, "claude");
+        assert!(
+            reconcile_task_followups(&db, &guard_chore.id, &guard_exec.id, None, canonical_path.to_str())
+                .await
+                .is_none(),
+            "guard-only kiro stamp must not fall back to live claude prose scraping",
+        );
+
+        // Unregistered stamp refuses live `codex` normalization on a Codex rollout.
+        let codex_path = dir.path().join("codex-rollout.jsonl");
+        std::fs::write(
+            &codex_path,
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"timestamp": "2026-07-27T00:00:00Z", "type": "session_meta", "payload": {"id": "s1"}}),
+                serde_json::json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{
+                            "type": "output_text",
+                            "text": "FOLLOWUPS:\n[{\"proposed_name\": \"Must not parse\", \"proposed_description\": \"unknown stamp\"}]"
+                        }]
+                    }
+                })
+            ),
+        )
+        .unwrap();
+        let bad_exec = crate::test_support::create_ready_chore_execution(&db, &chore.id);
+        db.record_execution_launch_config(&bad_exec.id, "not-a-registered-driver", "gpt-5.5-codex", None)
+            .unwrap();
+        assert!(
+            reconcile_task_followups(&db, &chore.id, &bad_exec.id, None, codex_path.to_str())
+                .await
+                .is_none(),
+            "unregistered stamp must not fall back to live codex policy",
+        );
     }
 }

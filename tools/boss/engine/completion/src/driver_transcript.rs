@@ -184,7 +184,7 @@ fn require_driver_slug(execution_id: &str, slug: &str) -> Option<Arc<dyn AgentDr
 static CLAUDE_FALLBACK: crate::driver::ClaudeDriver = crate::driver::ClaudeDriver;
 
 /// Defaults an already-resolved `Option<&dyn AgentDriver>` — the shape every
-/// Stop-boundary fallback site holds after calling [`driver_for_execution`] or
+/// Stop-boundary fallback site holds after calling [`driver_for_spawned_execution`] or
 /// the `read_final_triage_message_with_driver` helper those sites share — to
 /// [`crate::driver::ClaudeDriver`]. The single documented home for the
 /// `driver.as_deref().unwrap_or(&ClaudeDriver)` idiom, instead of that idiom
@@ -247,7 +247,7 @@ fn pool_override_driver_slug(work_db: &WorkDb, execution_id: &str) -> Option<Str
 /// entry through that driver first.
 ///
 /// `driver` is `None` only when the run's driver could not be resolved (see
-/// [`driver_for_execution`]); the entries are then parsed as written, which is
+/// [`driver_for_spawned_execution`]); the entries are then parsed as written, which is
 /// what this call site did for every driver before normalization existed here.
 /// For the Claude driver the normalization is the identity, so its events are
 /// byte-for-byte what they always were.
