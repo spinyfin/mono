@@ -42,13 +42,13 @@ def permitted(payload, root):
     if not isinstance(command, str) or any(c in command for c in "$`\n\r\\"):
         return False
     quote = None
-    for char in command:
+    for index, char in enumerate(command):
         if quote:
             if char == quote:
                 quote = None
         elif char in "\"'":
             quote = char
-        elif char in ";&|<>*?[]{}~#":
+        elif char in ";&|<>*?[]{}~" or (char == "#" and (index == 0 or command[index - 1].isspace())):
             return False
     argv = shlex.split(command)
     if not argv:
@@ -111,6 +111,16 @@ def permitted(payload, root):
             allowed_flags = {"--work-item", "--reason", "--json", "--no-retry", "--help"}
             flags = [arg.split("=", 1)[0] for arg in rest[2:] if arg.startswith("-")]
             return all(flag in allowed_flags for flag in flags) and len(rest) >= 3
+        if rest[:2] == ["ci", "log"]:
+            allowed_flags = {"--pr", "--job", "--json", "--no-retry", "--help"}
+            flags = [arg.split("=", 1)[0] for arg in rest[2:] if arg.startswith("-")]
+            return all(flag in allowed_flags for flag in flags) and ("--help" in flags or "--pr" in flags)
+        if rest[:2] == ["ci", "retry"]:
+            allowed_flags = {"--pr", "--job", "--reason", "--json", "--no-retry", "--help"}
+            flags = [arg.split("=", 1)[0] for arg in rest[2:] if arg.startswith("-")]
+            return all(flag in allowed_flags for flag in flags) and (
+                "--help" in flags or {"--pr", "--job", "--reason"}.issubset(flags)
+            )
         return False
     if name == "cube":
         return rest in (["workspace", "summary"], ["workspace", "summary", "--json"])

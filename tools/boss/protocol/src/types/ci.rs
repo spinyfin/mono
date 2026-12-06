@@ -621,6 +621,87 @@ impl CiRemediation {
     }
 }
 
+/// One failing target parsed from a CI job log excerpt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiJobTargetDetail {
+    pub label: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Infrastructure-vs-change classification attached to a CI job log read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CiJobFailureClassification {
+    /// `"infra"`, `"deterministic"`, or `"indeterminate"`.
+    pub verdict: String,
+    /// `"stored"` when loaded from `ci_failure_classifications`, or `"live"` when
+    /// evaluated directly against the provider build record and log.
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_signature: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_label: Option<String>,
+}
+
+/// Bounded failing-job log excerpt plus metadata returned by `ReadCiJobLog`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CiJobLogExcerpt {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub available_jobs: Vec<String>,
+    pub classification: CiJobFailureClassification,
+    pub conclusion: String,
+    pub job_name: String,
+    pub pr_url: String,
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub targets: Vec<CiJobTargetDetail>,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_tail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+}
+
+/// Receipt returned by `RetryCiJob` after triggering a provider job retry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CiJobRetryReceipt {
+    pub classification_verdict: String,
+    pub evidence: String,
+    pub job_id: String,
+    pub job_name: String,
+    pub pr_url: String,
+    pub provider_output: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gatekeeper_action_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_signature: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_label: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

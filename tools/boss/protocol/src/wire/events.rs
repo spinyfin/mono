@@ -29,6 +29,10 @@ pub enum FrontendEvent {
     #[worker(passthrough)]
     GatekeeperSupersededByOperator { event_id: String },
     #[worker(passthrough)]
+    CiJobLog { log: crate::CiJobLogExcerpt },
+    #[worker(passthrough)]
+    CiJobRetried { receipt: crate::CiJobRetryReceipt },
+    #[worker(passthrough)]
     CriticalPriorityRequests { requests: Vec<serde_json::Value> },
     #[worker(passthrough)]
     CriticalPriorityRequested { id: String },

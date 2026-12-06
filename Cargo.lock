@@ -709,6 +709,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "bon",
+ "boss-ci-log-reader",
  "boss-command-runner",
  "boss-comment-anchor",
  "boss-dispatch-events",

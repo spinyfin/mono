@@ -321,6 +321,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::ProbeRun { .. } => on_heap(|| executions::handle_probe_run(ctx, r)),
         r @ FrontendRequest::ProbeStatus { .. } => on_heap(|| executions::handle_probe_status(ctx, r)),
         r @ FrontendRequest::QueryExecutions { .. } => on_heap(|| executions::handle_query_executions(ctx, r)),
+        r @ FrontendRequest::ReadCiJobLog { .. } => on_heap(|| ci_jobs::handle_read_ci_job_log(ctx, r)),
         r @ FrontendRequest::ReapRun { .. } => on_heap(|| executions::handle_reap_run(ctx, r)),
         r @ FrontendRequest::RecordEffortEscalation { .. } => {
             on_heap(|| effort::handle_record_effort_escalation(ctx, r))
@@ -352,6 +353,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         }
         r @ FrontendRequest::RestoreWorkItem { .. } => on_heap(|| work_items::handle_restore_work_item(ctx, r)),
         r @ FrontendRequest::RetirePane { .. } => on_heap(|| panes::handle_retire_pane(ctx, r)),
+        r @ FrontendRequest::RetryCiJob { .. } => on_heap(|| ci_jobs::handle_retry_ci_job(ctx, r)),
         r @ FrontendRequest::RetryCiRemediation { .. } => {
             on_heap(|| ci_remediation::handle_retry_ci_remediation(ctx, r))
         }

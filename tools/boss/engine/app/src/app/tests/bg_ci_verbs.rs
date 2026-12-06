@@ -1,0 +1,557 @@
+//! Integration tests for background coordinator CI job log read and
+//! infrastructure-classified job retry verbs (`ReadCiJobLog`, `RetryCiJob`).
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use async_trait::async_trait;
+use boss_ci_log_reader::{BuildkiteBuild, BuildkiteJob, CiLogReader, JobOutcome, JobRetry};
+use boss_engine_merge_poller::{
+    OpenPrCiStatus, OpenPrMergeability, OpenPrStatus, PrLifecycleProbe, PrLifecycleState, PrReviewState,
+};
+use boss_github::{CiProvider, RequiredCheckFailure};
+use boss_protocol::{GatekeeperActionKind, Task};
+use boss_work_db::gatekeeper_guard::GatekeeperBinding;
+use rusqlite::params;
+use serde_json::{Value, json};
+
+use super::background_confinement::child_requests;
+use super::*;
+
+struct StubMergeProbe {
+    probes: std::collections::HashMap<String, PrLifecycleProbe>,
+}
+
+#[async_trait]
+impl MergeProbe for StubMergeProbe {
+    async fn probe(&self, pr_url: &str) -> anyhow::Result<PrLifecycleProbe> {
+        self.probes
+            .get(pr_url)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("unknown PR in stub probe: {pr_url}"))
+    }
+}
+
+struct StubCiLogReader {
+    log: String,
+    build: Option<BuildkiteBuild>,
+    retry_calls: Arc<AtomicUsize>,
+    retried_job_ids: Arc<StdMutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl CiLogReader for StubCiLogReader {
+    async fn read_log_tail(&self, _job_id: &str, n_lines: usize) -> anyhow::Result<String> {
+        Ok(boss_ci_log_reader::tail_lines(&self.log, n_lines))
+    }
+
+    async fn read_log_full(&self, _job_id: &str) -> anyhow::Result<String> {
+        Ok(self.log.clone())
+    }
+
+    async fn read_build_record(&self) -> anyhow::Result<Option<BuildkiteBuild>> {
+        Ok(self.build.clone())
+    }
+
+    async fn retry_job(&self, job_id: &str) -> anyhow::Result<String> {
+        self.retry_calls.fetch_add(1, Ordering::SeqCst);
+        self.retried_job_ids.lock().unwrap().push(job_id.to_owned());
+        Ok(format!("https://buildkite.com/spinyfin/mono/builds/500#{job_id}-retry"))
+    }
+
+    async fn retrigger(&self, id: &str) -> anyhow::Result<String> {
+        Ok(id.to_owned())
+    }
+
+    fn worker_cli_invocation_hint(&self, job_id: &str) -> String {
+        format!("bk job log {job_id}")
+    }
+}
+
+fn failing_probe(pr_url: &str, head_sha: &str, failures: Vec<RequiredCheckFailure>) -> PrLifecycleProbe {
+    PrLifecycleProbe::builder()
+        .url(pr_url)
+        .state(PrLifecycleState::Open(OpenPrStatus {
+            mergeability: OpenPrMergeability::Clean,
+            ci: OpenPrCiStatus::Failing { failures },
+        }))
+        .head_ref_oid(head_sha)
+        .labels(vec![])
+        .review(PrReviewState::Unknown)
+        .build()
+}
+
+fn bk_failure(name: &str, job_id: &str) -> RequiredCheckFailure {
+    RequiredCheckFailure::builder()
+        .name(name)
+        .conclusion("FAILURE")
+        .target_url(format!("https://buildkite.com/spinyfin/mono/builds/500#{job_id}"))
+        .provider(CiProvider::Buildkite)
+        .provider_job_id(job_id)
+        .build()
+}
+
+fn bk_build(jobs: Vec<BuildkiteJob>) -> BuildkiteBuild {
+    BuildkiteBuild {
+        number: 500,
+        branch: "boss/exec_test".into(),
+        state: "failed".into(),
+        web_url: "https://buildkite.com/spinyfin/mono/builds/500".into(),
+        jobs,
+    }
+}
+
+fn bk_job(id: &str, step_key: &str, agent: &str, exit_status: i64) -> BuildkiteJob {
+    BuildkiteJob::builder()
+        .id(id)
+        .name(format!(":bazel: {step_key}"))
+        .step_key(step_key)
+        .agent_name(agent)
+        .outcome(JobOutcome {
+            state: "failed".into(),
+            exit_status: Some(exit_status),
+            signal_reason: None,
+        })
+        .retry(JobRetry::default())
+        .build()
+}
+
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
+struct BgCiFixture {
+    state: Arc<ServerState>,
+    _dir: tempfile::TempDir,
+    item: Task,
+    pr_url: String,
+    retry_calls: Arc<AtomicUsize>,
+    retried_job_ids: Arc<StdMutex<Vec<String>>>,
+}
+
+impl BgCiFixture {
+    fn new(log: &str, exit_status: i64, failures: Vec<RequiredCheckFailure>, jobs: Vec<BuildkiteJob>) -> Self {
+        let pr_url = "https://github.com/spinyfin/mono/pull/42".to_owned();
+        let other_pr_url = "https://github.com/spinyfin/mono/pull/99".to_owned();
+        let mut probes = std::collections::HashMap::new();
+        probes.insert(pr_url.clone(), failing_probe(&pr_url, "sha-head-42", failures.clone()));
+        probes.insert(
+            other_pr_url.clone(),
+            failing_probe(&other_pr_url, "sha-head-99", failures),
+        );
+
+        let retry_calls = Arc::new(AtomicUsize::new(0));
+        let retried_job_ids = Arc::new(StdMutex::new(Vec::new()));
+        let log_owned = log.to_owned();
+        let build = Some(bk_build(jobs));
+        let calls_for_factory = retry_calls.clone();
+        let ids_for_factory = retried_job_ids.clone();
+
+        let (state, dir) = test_server_state_with_overrides(ServerStateOverrides {
+            merge_probe: Some(Arc::new(StubMergeProbe { probes })),
+            ci_log_reader: Some(Arc::new(move |_provider, _url| {
+                Box::new(StubCiLogReader {
+                    log: log_owned.clone(),
+                    build: build.clone(),
+                    retry_calls: calls_for_factory.clone(),
+                    retried_job_ids: ids_for_factory.clone(),
+                })
+            })),
+            ..Default::default()
+        });
+
+        let product = boss_engine_runtime::test_support::create_test_product_with_repo(
+            &state.work_db,
+            "mono",
+            Some("git@github.com:spinyfin/mono.git"),
+        );
+        let parent = boss_engine_runtime::test_support::create_test_chore_manual(
+            &state.work_db,
+            product.id.clone(),
+            "Parent chore with PR",
+        );
+        {
+            let conn = state.work_db.connect().unwrap();
+            conn.execute(
+                "UPDATE tasks SET status = 'in_review', pr_url = ?2, pr_head_sha = 'sha-head-42' WHERE id = ?1",
+                params![parent.id, pr_url],
+            )
+            .unwrap();
+        }
+        // Seed a CI-fix revision under `parent`, mirroring the real blocker scenario
+        // where `event.work_item_id` is the revision while the PR lives on the parent.
+        let revision = state
+            .work_db
+            .create_revision(
+                boss_protocol::CreateRevisionInput::builder()
+                    .parent_task_id(&parent.id)
+                    .description("Fix failing CI check")
+                    .ci_fix(true)
+                    .build(),
+                &boss_work_db::FakePrStateChecker::always(boss_work_db::PrOpenState::Open),
+            )
+            .unwrap();
+        let execution = state
+            .work_db
+            .create_execution(
+                boss_protocol::CreateExecutionInput::builder()
+                    .work_item_id(&revision.id)
+                    .kind(boss_protocol::ExecutionKind::RevisionImplementation)
+                    .status(boss_protocol::ExecutionStatus::Completed)
+                    .build(),
+            )
+            .unwrap();
+        {
+            let conn = state.work_db.connect().unwrap();
+            conn.execute(
+                "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_gatekeeper' WHERE id = ?1",
+                [&revision.id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO gatekeeper_events (id, work_item_id, product_id, execution_id, trigger_kind, \
+                 original_payload_json, task_snapshot_updated_at, task_description_sha256, state, \
+                 coordinator_spawn_token, created_at, started_at)
+                 VALUES ('gk_ci', ?1, ?2, ?3, 'declared_blocked', '{}', ?4, ?5, 'evaluating', \
+                 'spawn-ci', strftime('%s', 'now'), strftime('%s', 'now'))",
+                params![
+                    revision.id,
+                    revision.product_id,
+                    execution.id,
+                    revision.updated_at,
+                    boss_work_db::gatekeeper::task_description_sha256(&revision.description)
+                ],
+            )
+            .unwrap();
+        }
+        let _ = exit_status;
+        state.set_bg_coordinator_pid(Some(std::process::id() as libc::pid_t));
+        state.bind_gatekeeper_event(Some(GatekeeperBinding {
+            event_id: "gk_ci".into(),
+            spawn_token: "spawn-ci".into(),
+        }));
+        Self {
+            state,
+            _dir: dir,
+            item: revision,
+            pr_url,
+            retry_calls,
+            retried_job_ids,
+        }
+    }
+
+    async fn send(&self, payload: Value) -> Value {
+        child_requests(self.state.clone(), &[payload]).await.remove(0)["payload"].clone()
+    }
+}
+
+const DISK_FULL_LOG: &str = "\
+Runner name: rascal
+Runner OS: macOS
+ERROR: java.io.IOException: Failed to write to disk_cache (No space left on device)
+FAILED: Build did NOT complete successfully
+";
+
+const DETERMINISTIC_TEST_LOG: &str = "\
+Runner name: empiricist
+Runner OS: macOS
+FAIL: //tools/boss/engine/app:app_test (Exit 1)
+thread 'bg_test' panicked at src/lib.rs:42:5:
+assertion `left == right` failed
+FAILED: Build did NOT complete successfully
+";
+
+#[tokio::test]
+async fn confinement_allows_bg_read_and_infra_retry_records_audit_and_allows_resolve() {
+    let fx = BgCiFixture::new(
+        DISK_FULL_LOG,
+        36,
+        vec![bk_failure("buildkite/mono/bazel-build-test", "job-disk")],
+        vec![bk_job("job-disk", "bazel-build-test", "rascal", 36)],
+    );
+
+    // 1. Read using `<repo#n>` shorthand works for background coordinator.
+    let read_reply = fx.send(json!({"type": "read_ci_job_log", "pr": "mono#42"})).await;
+    assert_eq!(read_reply["type"], "ci_job_log", "{read_reply}");
+    assert_eq!(read_reply["log"]["pr_url"], fx.pr_url);
+    assert_eq!(read_reply["log"]["job_id"], "job-disk");
+    assert_eq!(read_reply["log"]["agent"], "rascal");
+    assert_eq!(read_reply["log"]["classification"]["verdict"], "infra");
+    assert_eq!(read_reply["log"]["classification"]["matched_signature"], "disk_full");
+
+    // 2. Infra-classified retry succeeds, triggers provider retry, and audits in gatekeeper digest.
+    let retry_reply = fx
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "job": "bazel-build-test",
+            "reason": "Host rascal hit ENOSPC"
+        }))
+        .await;
+    assert_eq!(retry_reply["type"], "ci_job_retried", "{retry_reply}");
+    assert_eq!(retry_reply["receipt"]["job_id"], "job-disk");
+    assert_eq!(retry_reply["receipt"]["retry_job_id"], "job-disk-retry");
+    assert_eq!(retry_reply["receipt"]["classification_verdict"], "infra");
+    assert_eq!(retry_reply["receipt"]["matched_signature"], "disk_full");
+    assert!(retry_reply["receipt"]["gatekeeper_action_id"].as_str().is_some());
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(*fx.retried_job_ids.lock().unwrap(), vec!["job-disk".to_owned()]);
+
+    // 3. Audit entry appears in gatekeeper digest with reason and evidence.
+    let digest = fx.state.work_db.gatekeeper_digest(None, 10).unwrap();
+    let actions = &digest
+        .events
+        .iter()
+        .find(|e| e.event.id == "gk_ci")
+        .expect("gk_ci in digest")
+        .actions;
+    let retry_action = actions
+        .iter()
+        .find(|a| a.action_kind == GatekeeperActionKind::RetryCiJob)
+        .expect("retry_ci_job action audited in gatekeeper digest");
+    let detail: Value = serde_json::from_str(&retry_action.detail_json).unwrap();
+    assert_eq!(detail["reason"], "Host rascal hit ENOSPC");
+    assert!(detail["evidence"].as_str().unwrap().contains("No space left on device"));
+    let summary = retry_action.detail_summary().unwrap();
+    assert!(summary.contains("Host rascal hit ENOSPC"), "{summary}");
+    assert!(summary.contains("No space left on device"), "{summary}");
+
+    // 4. Background coordinator can resolve the blocker event without escalating.
+    let resolve_reply = fx
+        .send(json!({
+            "type": "resolve_gatekeeper_event",
+            "event_id": "gk_ci",
+            "decision_summary": "Retried disk-full Buildkite job",
+            "resolution": {"outcome": "answer"}
+        }))
+        .await;
+    assert_eq!(resolve_reply["type"], "gatekeeper_event", "{resolve_reply}");
+    let updated = fx.state.work_db.get_work_item(&fx.item.id).unwrap();
+    let (boss_protocol::WorkItem::Task(task) | boss_protocol::WorkItem::Chore(task)) = updated else {
+        panic!("expected task");
+    };
+    assert_eq!(task.status, boss_protocol::TaskStatus::InReview);
+    assert_eq!(task.blocked_reason, None);
+}
+
+#[tokio::test]
+async fn confinement_refuses_non_infra_retry_for_background_coordinator() {
+    let fx = BgCiFixture::new(
+        DETERMINISTIC_TEST_LOG,
+        1,
+        vec![bk_failure("buildkite/mono/bazel-build-test", "job-det")],
+        vec![bk_job("job-det", "bazel-build-test", "empiricist", 1)],
+    );
+
+    // Read still works and returns the failing Bazel target + deterministic verdict.
+    let read_reply = fx
+        .send(json!({"type": "read_ci_job_log", "pr": "mono#42", "job": "bazel-build-test"}))
+        .await;
+    assert_eq!(read_reply["type"], "ci_job_log", "{read_reply}");
+    assert_eq!(read_reply["log"]["classification"]["verdict"], "deterministic");
+    assert_eq!(
+        read_reply["log"]["targets"][0]["label"],
+        "//tools/boss/engine/app:app_test"
+    );
+
+    // Retry is refused for background coordinator and never invokes Buildkite.
+    let retry_reply = fx
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "job": "bazel-build-test",
+            "reason": "trying anyway"
+        }))
+        .await;
+    assert_eq!(retry_reply["type"], "gatekeeper_rejected", "{retry_reply}");
+    assert_eq!(retry_reply["reason"], "non_infra_failure", "{retry_reply}");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 0);
+
+    // No retry audit row was written.
+    let actions = fx.state.work_db.list_gatekeeper_actions_for_event("gk_ci").unwrap();
+    assert!(
+        !actions
+            .iter()
+            .any(|a| a.action_kind == GatekeeperActionKind::RetryCiJob)
+    );
+}
+
+#[tokio::test]
+async fn bg_retry_enforces_per_pr_job_hourly_rate_limit() {
+    let fx = BgCiFixture::new(
+        DISK_FULL_LOG,
+        36,
+        vec![
+            bk_failure("buildkite/mono/bazel-build-test", "job-a"),
+            bk_failure("buildkite/mono/checks", "job-b"),
+        ],
+        vec![
+            bk_job("job-a", "bazel-build-test", "rascal", 36),
+            bk_job("job-b", "checks", "rascal", 36),
+        ],
+    );
+
+    // First retry of job-a succeeds.
+    let first = fx
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "job": "bazel-build-test",
+            "reason": "disk full"
+        }))
+        .await;
+    assert_eq!(first["type"], "ci_job_retried", "{first}");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 1);
+
+    // Second retry of the same PR/job within the hour is rate-limited.
+    let second = fx
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "job": "bazel-build-test",
+            "reason": "disk full again"
+        }))
+        .await;
+    assert_eq!(second["type"], "gatekeeper_rejected", "{second}");
+    assert_eq!(second["reason"], "rate_limited", "{second}");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 1);
+
+    // Different job on the same PR is allowed independently.
+    let other_job = fx
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "job": "checks",
+            "reason": "disk full on checks job"
+        }))
+        .await;
+    assert_eq!(other_job["type"], "ci_job_retried", "{other_job}");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn kill_switch_blocks_bg_ci_verbs_and_scope_blocks_unrelated_pr() {
+    let fx = BgCiFixture::new(
+        DISK_FULL_LOG,
+        36,
+        vec![bk_failure("buildkite/mono/bazel-build-test", "job-disk")],
+        vec![bk_job("job-disk", "bazel-build-test", "rascal", 36)],
+    );
+
+    // Unrelated PR #99 is outside active event scope.
+    let wrong_pr = fx
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#99",
+            "job": "bazel-build-test",
+            "reason": "unrelated PR"
+        }))
+        .await;
+    assert_eq!(wrong_pr["type"], "gatekeeper_rejected", "{wrong_pr}");
+    assert_eq!(wrong_pr["reason"], "scope", "{wrong_pr}");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 0);
+
+    // Flipping kill-switch off blocks both read and retry for background coordinator.
+    fx.state
+        .feature_flags
+        .set(boss_feature_flags::BG_COORDINATOR_CI_VERBS_FLAG, false)
+        .unwrap();
+    let denied_read = fx.send(json!({"type": "read_ci_job_log", "pr": "mono#42"})).await;
+    assert_eq!(denied_read["type"], "worker_tier_denied", "{denied_read}");
+    let denied_retry = fx
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "job": "bazel-build-test",
+            "reason": "kill switch off"
+        }))
+        .await;
+    assert_eq!(denied_retry["type"], "worker_tier_denied", "{denied_retry}");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 0);
+
+    // Non-background operator can still read & retry even with the bg kill-switch off.
+    fx.state.set_bg_coordinator_pid(None);
+    let operator_read = fx.send(json!({"type": "read_ci_job_log", "pr": "mono#42"})).await;
+    assert_eq!(operator_read["type"], "ci_job_log", "{operator_read}");
+    let operator_retry = fx
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "job": "bazel-build-test",
+            "reason": "operator retry"
+        }))
+        .await;
+    assert_eq!(operator_retry["type"], "ci_job_retried", "{operator_retry}");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn bg_retry_without_active_event_is_denied() {
+    let fx = BgCiFixture::new(
+        DISK_FULL_LOG,
+        36,
+        vec![bk_failure("buildkite/mono/bazel-build-test", "job-disk")],
+        vec![bk_job("job-disk", "bazel-build-test", "rascal", 36)],
+    );
+    fx.state.bind_gatekeeper_event(None);
+    let reply = fx
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "job": "bazel-build-test",
+            "reason": "no event"
+        }))
+        .await;
+    assert_eq!(reply["type"], "worker_tier_denied", "{reply}");
+    assert_eq!(reply["denial"]["reason"], "background_event_required", "{reply}");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn bg_retry_reuses_stored_ci_failure_classification_verdict() {
+    // Log has no inline signature, but `ci_failure_classifications` already recorded
+    // an `infra` verdict for `(parent, head_sha, job-stored)`.
+    let fx = BgCiFixture::new(
+        "build exited without specific text\n",
+        1,
+        vec![bk_failure("buildkite/mono/bazel-build-test", "job-stored")],
+        vec![bk_job("job-stored", "bazel-build-test", "rascal", 1)],
+    );
+    let parent_id = fx.item.parent_task_id.clone().expect("parent task");
+    fx.state
+        .work_db
+        .record_ci_failure_classification(
+            boss_work_db::CiFailureClassificationInsertInput::builder()
+                .product_id(fx.item.product_id.clone())
+                .work_item_id(parent_id)
+                .pr_url(fx.pr_url.clone())
+                .head_sha("sha-head-42")
+                .check_name("buildkite/mono/bazel-build-test")
+                .build_id("500")
+                .job_id("job-stored")
+                .host("rascal")
+                .verdict("infra")
+                .decision("fallback_retry_limit")
+                .matched_signature("disk_full")
+                .signal_label("disk full")
+                .log_excerpt("No space left on device")
+                .build(),
+        )
+        .unwrap();
+
+    let read_reply = fx
+        .send(json!({"type": "read_ci_job_log", "pr": "mono#42", "job": "bazel-build-test"}))
+        .await;
+    assert_eq!(read_reply["type"], "ci_job_log", "{read_reply}");
+    assert_eq!(read_reply["log"]["classification"]["verdict"], "infra");
+    assert_eq!(read_reply["log"]["classification"]["source"], "stored");
+    assert_eq!(read_reply["log"]["classification"]["matched_signature"], "disk_full");
+
+    let retry_reply = fx
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "job": "bazel-build-test",
+            "reason": "stored infra classification after same-host retry"
+        }))
+        .await;
+    assert_eq!(retry_reply["type"], "ci_job_retried", "{retry_reply}");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 1);
+}

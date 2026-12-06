@@ -99,6 +99,43 @@ fn tag_cases() -> Vec<TagCase> {
             expected_tag: "gatekeeper_superseded_by_operator",
         },
         TagCase {
+            label: "CiJobLog",
+            event: FrontendEvent::CiJobLog {
+                log: crate::CiJobLogExcerpt::builder()
+                    .pr_url("https://github.com/spinyfin/mono/pull/42")
+                    .job_name("buildkite/mono/bazel-build-test")
+                    .provider("buildkite")
+                    .conclusion("FAILURE")
+                    .url("https://buildkite.com/spinyfin/mono/builds/10#job-1")
+                    .classification(
+                        crate::CiJobFailureClassification::builder()
+                            .verdict("infra")
+                            .source("live")
+                            .matched_signature("disk_full")
+                            .signal_label("disk full")
+                            .evidence("No space left on device")
+                            .build(),
+                    )
+                    .build(),
+            },
+            expected_tag: "ci_job_log",
+        },
+        TagCase {
+            label: "CiJobRetried",
+            event: FrontendEvent::CiJobRetried {
+                receipt: crate::CiJobRetryReceipt::builder()
+                    .pr_url("https://github.com/spinyfin/mono/pull/42")
+                    .job_name("buildkite/mono/bazel-build-test")
+                    .job_id("job-1")
+                    .provider_output("https://buildkite.com/spinyfin/mono/builds/10#job-2")
+                    .classification_verdict("infra")
+                    .evidence("No space left on device")
+                    .reason("disk full on CI host")
+                    .build(),
+            },
+            expected_tag: "ci_job_retried",
+        },
+        TagCase {
             label: "OperatorDecisionSnapshot",
             event: FrontendEvent::OperatorDecisionSnapshot { questions: vec![] },
             expected_tag: "operator_decision_snapshot",
@@ -2159,6 +2196,8 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::GatekeeperNotesWritten
         | FrontendEvent::GatekeeperRejected { .. }
         | FrontendEvent::GatekeeperSupersededByOperator { .. }
+        | FrontendEvent::CiJobLog { .. }
+        | FrontendEvent::CiJobRetried { .. }
         | FrontendEvent::CriticalPriorityRequested { .. }
         | FrontendEvent::CriticalPriorityResolved { .. }
         | FrontendEvent::CriticalPriorityRequests { .. }

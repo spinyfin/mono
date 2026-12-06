@@ -333,4 +333,131 @@ impl WorkDb {
             Ok(((), Kind::ProbeLiveWorker, execution.work_item_id, detail))
         })
     }
+
+    /// Pre-flight check for a background coordinator CI job retry: validates
+    /// active evaluating turn ownership, verifies `pr_url` belongs to the
+    /// active event's work item or PR revision chain, and enforces the
+    /// per-PR/job rate limit (1 background retry per job per hour).
+    pub fn check_bg_ci_retry_allowed(
+        &self,
+        binding: &GatekeeperBinding,
+        pr_url: &str,
+        job_key: &str,
+    ) -> Result<String> {
+        let conn = self.connect()?;
+        let event = crate::gatekeeper_guard::load_event(&conn, &binding.event_id)?;
+        if event.disposition == Some(boss_protocol::GatekeeperDisposition::SupersededByOperator) {
+            return Err(refuse(
+                Refusal::SupersededByOperator,
+                "A human or interactive coordinator edit superseded this event.",
+            ));
+        }
+        if event.state != boss_protocol::GatekeeperEventState::Evaluating
+            || binding.spawn_token.is_empty()
+            || event.coordinator_spawn_token.as_deref() != Some(binding.spawn_token.as_str())
+        {
+            return Err(refuse(
+                Refusal::EventRequired,
+                "The event is not evaluating in the current coordinator session.",
+            ));
+        }
+        check_bg_ci_retry_pr_scope(&conn, &event, pr_url)?;
+        check_bg_ci_retry_rate_limit(&conn, pr_url, job_key, boss_engine_utils::epoch_time::now_epoch_secs())?;
+        Ok(event.work_item_id)
+    }
+
+    /// Atomically audit a completed background coordinator CI job retry in
+    /// `gatekeeper_actions` (visible in `boss gatekeeper digest`) under the
+    /// active gatekeeper turn, re-checking PR scope and the 1-retry-per-hour
+    /// rate limit inside the transaction.
+    pub fn record_gatekeeper_ci_retry(
+        &self,
+        binding: &GatekeeperBinding,
+        pr_url: &str,
+        job_key: &str,
+        detail: serde_json::Value,
+    ) -> Result<String> {
+        self.gatekeeper_transaction(binding, |tx, _, event| {
+            check_bg_ci_retry_pr_scope(tx, event, pr_url)?;
+            check_bg_ci_retry_rate_limit(tx, pr_url, job_key, boss_engine_utils::epoch_time::now_epoch_secs())?;
+            Ok(((), Kind::RetryCiJob, event.work_item_id.clone(), detail))
+        })?;
+        let conn = self.connect()?;
+        let action_id: String = conn
+            .query_row(
+                "SELECT id FROM gatekeeper_actions
+                  WHERE gatekeeper_event_id = ?1 AND action_kind = 'retry_ci_job'
+                  ORDER BY CAST(created_at AS INTEGER) DESC, rowid DESC
+                  LIMIT 1",
+                [&binding.event_id],
+                |row| row.get(0),
+            )
+            .context("reading recorded retry_ci_job gatekeeper action")?;
+        Ok(action_id)
+    }
+}
+
+/// Rolling rate-limit window for background coordinator CI job retries: at most
+/// one background retry per `(pr_url, job_key)` per hour.
+pub const BG_CI_RETRY_RATE_LIMIT_WINDOW_SECS: i64 = 3600;
+
+fn check_bg_ci_retry_pr_scope(conn: &Connection, event: &boss_protocol::GatekeeperEvent, pr_url: &str) -> Result<()> {
+    let mut allowed_prs: Vec<String> = Vec::new();
+    if let Some(task) = query_task(conn, &event.work_item_id)?
+        && let Some(url) = task.pr_url.filter(|u| !u.trim().is_empty())
+    {
+        allowed_prs.push(url);
+    }
+    if let Ok(root_id) = crate::chain_helpers::chain_root(conn, &event.work_item_id)
+        && let Some(root) = query_task(conn, &root_id)?
+        && let Some(url) = root.pr_url.filter(|u| !u.trim().is_empty())
+    {
+        allowed_prs.push(url);
+    }
+    if let Some(exec) = query_execution(conn, &event.execution_id)?
+        && let Some(url) = exec.pr_url.filter(|u| !u.trim().is_empty())
+    {
+        allowed_prs.push(url);
+    }
+    if allowed_prs
+        .iter()
+        .any(|bound| boss_github::pr_url::same_pr(bound, pr_url))
+    {
+        return Ok(());
+    }
+    Err(refuse(
+        Refusal::Scope,
+        format!("PR `{pr_url}` does not belong to the active gatekeeper event's work item or revision chain."),
+    ))
+}
+
+fn check_bg_ci_retry_rate_limit(conn: &Connection, pr_url: &str, job_key: &str, now_epoch: i64) -> Result<()> {
+    let canonical_pr = boss_github::pr_url::canonical_pr_url(pr_url).unwrap_or_else(|| pr_url.to_ascii_lowercase());
+    let normalized_job = job_key.trim().to_ascii_lowercase();
+    let cutoff = now_epoch.saturating_sub(BG_CI_RETRY_RATE_LIMIT_WINDOW_SECS);
+    let last_retry_at: Option<i64> = conn
+        .query_row(
+            "SELECT MAX(CAST(created_at AS INTEGER))
+               FROM gatekeeper_actions
+              WHERE action_kind = 'retry_ci_job'
+                AND CAST(created_at AS INTEGER) > ?1
+                AND LOWER(COALESCE(json_extract(detail_json, '$.pr_url'), '')) = ?2
+                AND LOWER(COALESCE(json_extract(detail_json, '$.job_key'), '')) = ?3",
+            params![cutoff, canonical_pr, normalized_job],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    if let Some(ts) = last_retry_at {
+        let elapsed = now_epoch.saturating_sub(ts);
+        let remaining = BG_CI_RETRY_RATE_LIMIT_WINDOW_SECS.saturating_sub(elapsed).max(1);
+        return Err(refuse(
+            Refusal::RateLimited,
+            format!(
+                "Rate limit exceeded: background coordinator already retried job `{job_key}` on `{canonical_pr}` \
+                 {elapsed}s ago (limit: 1 retry per job per hour; retry allowed again in {remaining}s)."
+            ),
+        ));
+    }
+    Ok(())
 }
