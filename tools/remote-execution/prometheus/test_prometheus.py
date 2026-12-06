@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import plistlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -24,7 +25,27 @@ class PrometheusConfigTest(unittest.TestCase):
     def test_versioned_config_is_valid(self):
         config = validate_config(self.valid_text)
         jobs = {job["job_name"]: job for job in config["scrape_configs"]}
-        self.assertEqual({"prometheus", "nativelink", "nativelink-pool", "node"}, set(jobs))
+        self.assertEqual(
+            {"prometheus", "nativelink", "nativelink-pool", "node", "nativelink-volume", "fseventsd"},
+            set(jobs),
+        )
+        self.assertEqual("15s", jobs["nativelink-volume"]["scrape_interval"])
+        self.assertEqual("5s", jobs["nativelink-volume"]["scrape_timeout"])
+        self.assertEqual("30s", jobs["fseventsd"]["scrape_interval"])
+        self.assertEqual("10s", jobs["fseventsd"]["scrape_timeout"])
+        macos = [
+            sc["labels"]["instance"]
+            for sc in jobs["node"]["static_configs"]
+            if sc["labels"]["platform"] == "macos"
+        ]
+        self.assertEqual(
+            macos,
+            [sc["labels"]["instance"] for sc in jobs["nativelink-volume"]["static_configs"]],
+        )
+        self.assertEqual(
+            macos,
+            [sc["labels"]["instance"] for sc in jobs["fseventsd"]["static_configs"]],
+        )
         instances = [sc["labels"]["instance"] for sc in jobs["node"]["static_configs"]]
         self.assertEqual(
             ["headcrash", "empiricist", "diziet", "zoologist", "anaplian", "arbitrary", "determinist", "rascal", "skaffen", "zakalwe"],
@@ -48,6 +69,9 @@ class PrometheusConfigTest(unittest.TestCase):
             self.valid_text.replace("job_name: nativelink-pool", "job_name: nativelink"),
             self.valid_text.replace("instance: zakalwe", "instance: anaplian"),
             self.valid_text.replace("100.97.39.14:9100", "192.168.1.50:9100"),
+            self.valid_text.replace("job_name: nativelink-volume", "job_name: nativelink-volumes"),
+            self.valid_text.replace("100.97.39.14:9111", "100.97.39.14:9113"),
+            self.valid_text.replace("100.97.39.14:9112", "192.168.1.50:9112"),
             "global:\n\tscrape_interval: 15s\n",
             "global:\n  scrape_interval: 15s\n  scrape_interval: 30s\n",
         ]
@@ -88,6 +112,19 @@ class PrometheusConfigTest(unittest.TestCase):
             self.assertFalse(reloaded_again)
             self.assertEqual(mtime_before, config_path.stat().st_mtime_ns)
             reload_service.assert_called_once_with()
+
+    def test_alerting_jobs_exist_in_prometheus_config(self):
+        config = validate_config(self.valid_text)
+        jobs = {job["job_name"] for job in config["scrape_configs"]}
+        alerting_dir = HERE.parent / "grafana" / "alerting"
+        referenced = set()
+        for path in sorted(alerting_dir.glob("*.yaml")):
+            referenced.update(re.findall(r'job="([^"]+)"', path.read_text()))
+        self.assertTrue(referenced, "grafana/alerting must name at least one Prometheus job")
+        self.assertTrue(
+            referenced <= jobs,
+            f"alert rules reference scrape jobs missing from prometheus.yml: {sorted(referenced - jobs)}",
+        )
 
     def test_publish_retries_reload_after_failed_reload(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -169,6 +206,9 @@ class NodeExporterSetupTest(unittest.TestCase):
         self.assertIn("StartLimitIntervalSec=0", setup)
         self.assertIn("Restart=always", setup)
         self.assertIn("daemon-reload", setup)
+        self.assertIn("sport = :9100", setup)
+        self.assertIn("systemctl --user disable --now node-exporter.service", setup)
+        self.assertIn("prometheus-node-exporter.service", setup)
 
 
 if __name__ == "__main__":

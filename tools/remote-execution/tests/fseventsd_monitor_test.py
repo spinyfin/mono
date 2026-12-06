@@ -906,7 +906,9 @@ class GrafanaTest(unittest.TestCase):
                 "volume-scrape-config.py",
                 "promtool check config",
                 "preview-fseventsd-alerts.py",
-                "/var/lib/grafana/dashboards/mac-fseventsd.json",
+                "/etc/grafana/nativelink-dashboards/",
+                "grafana/README.md",
+                "prometheus/prometheus.yml",
                 "/etc/grafana/provisioning/alerting/mac-fseventsd.yaml",
                 # The root-only collector: every sudo command is written out.
                 "sudo install -o root -g wheel -m 755",

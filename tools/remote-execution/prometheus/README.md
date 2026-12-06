@@ -1,6 +1,6 @@
 # NativeLink Prometheus config and node_exporter setup
 
-`prometheus.yml` is the versioned `/etc/prometheus/prometheus.yml` for `headcrash`, covering Prometheus self-scraping, NativeLink OTLP metrics (`nativelink`), hub admin pool metrics (`nativelink-pool`), and per-host `node_exporter` targets (`node`).
+`prometheus.yml` is the versioned `/etc/prometheus/prometheus.yml` for `headcrash`, covering Prometheus self-scraping, NativeLink OTLP metrics (`nativelink`), hub admin pool metrics (`nativelink-pool`), per-host `node_exporter` targets (`node`), Mac volume probes (`nativelink-volume` on port 9111), and the Mac fseventsd exporter (`fseventsd` on port 9112). The two Mac exporter jobs reuse the `node` job's macOS inventory.
 
 ## Publishing
 
@@ -10,7 +10,7 @@ The root-owned helper `install.py` validates the incoming config with both `vali
 
 ### One-time enablement on headcrash
 
-**`publish.sh` invokes `/usr/local/libexec/nativelink-prometheus/install.py` unconditionally under `pipefail`, so all NativeLink publications (including dashboard-only ones) fail until a host administrator installs the Prometheus helper and sudoers rule on `headcrash`:**
+**Until a host administrator installs the Prometheus helper and sudoers rule on `headcrash`, `publish.sh` publishes Grafana dashboards and skips Prometheus with a message on stderr. Prometheus config is not published until these steps are done:**
 
 1. From a reviewed `mono` checkout on `headcrash`, install `install.py` (`0755`), `validate.py` (`0644`), and `../root_fs.py` (`0644`) into `/usr/local/libexec/nativelink-prometheus/`, owned by `root:root` in a `0755` `root:root` directory.
 2. Confirm `/etc/prometheus` is `root:root` and not group/world writable, `/usr/local/bin/promtool` exists, and `systemctl show -p CanReload --value prometheus.service` returns `yes` (if not, define `ExecReload=/bin/kill -HUP $MAINPID` in `prometheus.service` and run `systemctl daemon-reload`).
@@ -31,7 +31,7 @@ The root-owned helper `install.py` validates the incoming config with both `vali
    curl -fsS "http://$(tailscale ip -4 | head -n1):9100/metrics" | head -n 5
    ```
 
-3. **Register the host in `tools/remote-execution/prometheus/prometheus.yml`:** add a `static_configs` entry under the `node` job with its Tailscale IPv4 on port `9100` and labels (`instance`, `platform`, `pool`, plus `worker_id` for macOS workers).
+3. **Register the host in `tools/remote-execution/prometheus/prometheus.yml`:** add a `static_configs` entry under the `node` job with its Tailscale IPv4 on port `9100` and labels (`instance`, `platform`, `pool`, plus `worker_id` for macOS workers). For a macOS worker, add the same Tailscale IPv4 to `nativelink-volume` (`:9111`) and `fseventsd` (`:9112`) with `labels: { instance: <name> }` in the same change. `validate.py` requires those jobs' Mac inventories to match the `node` job.
 4. **Validate locally and open a PR:**
 
    ```sh
@@ -51,3 +51,14 @@ Verify on each host:
 launchctl print "gui/$(id -u)/com.brianduff.node_exporter" | grep -E 'state =|pid ='
 lsof -nP -iTCP:9100 -sTCP:LISTEN
 ```
+
+## Migrating empiricist, diziet and zoologist off the user-unit exporter
+
+Those Linux workers previously ran `node-exporter.service` as a user unit on `<tailscale-ip>:9100`. Disable that before `setup-ubuntu.sh --mode worker`, or the new system unit cannot bind the port and crash-loops (`Restart=always` / `StartLimitIntervalSec=0`):
+
+```sh
+systemctl --user disable --now node-exporter.service
+bash tools/remote-execution/node_exporter/setup-ubuntu.sh --mode worker
+```
+
+`setup-ubuntu.sh` refuses to start if port 9100 is already taken by something other than `prometheus-node-exporter.service`.

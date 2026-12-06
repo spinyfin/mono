@@ -32,6 +32,19 @@ def canonical(value):
     return json.dumps(value, indent=2, sort_keys=True, allow_nan=False) + "\n"
 
 
+def assert_sorted_keys(value, path):
+    """Fail unless every JSON object under value has lexicographically sorted keys."""
+    if isinstance(value, dict):
+        keys = list(value.keys())
+        if keys != sorted(keys):
+            raise ValueError(f"{path}: object keys are not sorted: {keys}")
+        for key, child in value.items():
+            assert_sorted_keys(child, f"{path}.{key}")
+    elif isinstance(value, list):
+        for idx, child in enumerate(value):
+            assert_sorted_keys(child, f"{path}[{idx}]")
+
+
 def unique_keys(pairs):
     result = {}
     for key, value in pairs:
@@ -78,28 +91,55 @@ def validate_dashboard(dashboard, uid):
     panels(dashboard["panels"])
 
 
+def _prune_empty(value):
+    """Drop empty Grafana-export noise so normalised JSON stays reviewable and under file/size."""
+    if isinstance(value, dict):
+        pruned = {}
+        for key, child in value.items():
+            if key == "pluginVersion":
+                continue
+            cleaned = _prune_empty(child)
+            if cleaned in ("", [], {}):
+                continue
+            if key == "collapsed" and cleaned is False:
+                continue
+            pruned[key] = cleaned
+        return pruned
+    if isinstance(value, list):
+        return [_prune_empty(item) for item in value]
+    return value
+
+
+def _fill_datasources(items):
+    for panel in items:
+        if not panel.get("datasource"):
+            if panel.get("type") in ("row", "text"):
+                panel["datasource"] = {"type": "grafana", "uid": "-- Grafana --"}
+            else:
+                target_ds = [
+                    t["datasource"]
+                    for t in panel.get("targets", [])
+                    if isinstance(t, dict) and isinstance(t.get("datasource"), dict)
+                ]
+                if target_ds:
+                    panel["datasource"] = target_ds[0]
+        panel_ds = panel.get("datasource")
+        for target in panel.get("targets") or []:
+            if isinstance(target, dict) and target.get("datasource") == panel_ds:
+                target.pop("datasource", None)
+        _fill_datasources(panel.get("panels", []))
+
+
 def normalize_dashboard(dashboard, uid):
     """Strip volatile fields, add missing datasources, and validate."""
     dashboard.pop("id", None)
     dashboard.pop("version", None)
     dashboard.pop("iteration", None)
-
-    def fill_datasources(items):
-        for panel in items:
-            if not panel.get("datasource"):
-                if panel.get("type") in ("row", "text"):
-                    panel["datasource"] = {"type": "grafana", "uid": "-- Grafana --"}
-                else:
-                    target_ds = [
-                        t["datasource"]
-                        for t in panel.get("targets", [])
-                        if isinstance(t, dict) and isinstance(t.get("datasource"), dict)
-                    ]
-                    if target_ds:
-                        panel["datasource"] = target_ds[0]
-            fill_datasources(panel.get("panels", []))
-
-    fill_datasources(dashboard.get("panels", []))
+    dashboard.pop("pluginVersion", None)
+    _fill_datasources(dashboard.get("panels", []))
+    pruned = _prune_empty(dashboard)
+    dashboard.clear()
+    dashboard.update(pruned)
     validate_dashboard(dashboard, uid)
     return canonical(dashboard)
 
@@ -118,7 +158,13 @@ def load_bundle(directory):
     bundle = {PROVIDER: (directory / "provisioning" / PROVIDER).read_text()}
     for name in DASHBOARDS:
         text = (directory / "dashboards" / name).read_text()
-        bundle[name] = parse(normalize_dashboard(parse(text), Path(name).stem))
+        dashboard = parse(text)
+        assert_sorted_keys(dashboard, name)
+        # normalize_dashboard mutates its argument; parse a second copy.
+        normalised = parse(normalize_dashboard(parse(text), Path(name).stem))
+        if dashboard != normalised:
+            raise ValueError(f"{name}: committed dashboard is not in normalised form")
+        bundle[name] = dashboard
     validate_bundle(bundle)
     return bundle
 

@@ -1,118 +1,44 @@
 {
-  "uid": "buildkite-pipelines",
-  "title": "Buildkite Pipelines",
-  "tags": ["buildkite", "ci"],
-  "timezone": "browser",
-  "schemaVersion": 39,
-  "version": 1,
-  "refresh": "1m",
-  "editable": true,
-  "time": {
-    "from": "now-24h",
-    "to": "now"
-  },
   "description": "Builds, steps, queues and agents for the flunge Buildkite organisation. Build and step figures come from a collector on headcrash that reads the Buildkite API once a minute (Prometheus job buildkite); queue and agent figures come from Buildkite's buildkite-agent-metrics (job buildkite-agents). Totals start when the collector was installed.",
+  "editable": true,
   "links": [
     {
+      "icon": "external link",
+      "targetBlank": true,
       "title": "Buildkite",
       "type": "link",
-      "url": "https://buildkite.com/flunge",
-      "targetBlank": true,
-      "icon": "external link"
+      "url": "https://buildkite.com/flunge"
     }
   ],
-  "templating": {
-    "list": [
-      {
-        "name": "pipeline",
-        "label": "Pipeline",
-        "type": "query",
-        "datasource": {
-          "type": "prometheus",
-          "uid": "PBFA97CFB590B2093"
-        },
-        "query": {
-          "query": "label_values(buildkite_pipeline_last_build_passed, pipeline)",
-          "refId": "PipelineVariable"
-        },
-        "definition": "label_values(buildkite_pipeline_last_build_passed, pipeline)",
-        "includeAll": true,
-        "multi": true,
-        "allValue": ".*",
-        "refresh": 2,
-        "sort": 1,
-        "current": {
-          "selected": true,
-          "text": ["All"],
-          "value": ["$__all"]
-        }
-      },
-      {
-        "name": "queue",
-        "label": "Queue",
-        "type": "query",
-        "datasource": {
-          "type": "prometheus",
-          "uid": "PBFA97CFB590B2093"
-        },
-        "query": {
-          "query": "label_values(buildkite_queues_total_agent_count, queue)",
-          "refId": "QueueVariable"
-        },
-        "definition": "label_values(buildkite_queues_total_agent_count, queue)",
-        "includeAll": true,
-        "multi": true,
-        "allValue": ".*",
-        "refresh": 2,
-        "sort": 1,
-        "current": {
-          "selected": true,
-          "text": ["All"],
-          "value": ["$__all"]
-        }
-      }
-    ]
-  },
   "panels": [
     {
-      "id": 1,
-      "type": "row",
-      "title": "Now",
-      "collapsed": false,
-      "panels": [],
+      "datasource": {
+        "type": "grafana",
+        "uid": "-- Grafana --"
+      },
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
         "y": 0
-      }
+      },
+      "id": 1,
+      "title": "Now",
+      "type": "row"
     },
     {
-      "id": 2,
-      "title": "Builds running",
-      "type": "stat",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "Builds that have started and not finished, across every pipeline.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "sum(buildkite_builds_active{state=~\"running|failing|canceling\"}) or vector(0)",
-          "legendFormat": "",
-          "refId": "A",
-          "instant": true,
-          "range": false
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "color": {
+            "mode": "thresholds"
+          },
           "decimals": 0,
+          "noValue": "\u2013",
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -122,54 +48,48 @@
               }
             ]
           },
-          "color": {
-            "mode": "thresholds"
-          },
-          "noValue": "\u2013"
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": ["lastNotNull"]
-        },
-        "colorMode": "value",
-        "graphMode": "none",
-        "textMode": "auto"
+          "unit": "short"
+        }
       },
       "gridPos": {
         "h": 5,
         "w": 4,
         "x": 0,
         "y": 1
-      }
+      },
+      "id": 2,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"]
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "expr": "sum(buildkite_builds_active{state=~\"running|failing|canceling\"}) or vector(0)",
+          "instant": true,
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Builds running",
+      "type": "stat"
     },
     {
-      "id": 3,
-      "title": "Jobs waiting for an agent",
-      "type": "stat",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "Jobs that are ready to run and have no agent yet, from Buildkite's own collector.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "sum(buildkite_queues_scheduled_jobs_count) or vector(0)",
-          "legendFormat": "",
-          "refId": "A",
-          "instant": true,
-          "range": false
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "color": {
+            "mode": "thresholds"
+          },
           "decimals": 0,
+          "noValue": "\u2013",
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -187,54 +107,48 @@
               }
             ]
           },
-          "color": {
-            "mode": "thresholds"
-          },
-          "noValue": "\u2013"
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": ["lastNotNull"]
-        },
-        "colorMode": "value",
-        "graphMode": "none",
-        "textMode": "auto"
+          "unit": "short"
+        }
       },
       "gridPos": {
         "h": 5,
         "w": 4,
         "x": 4,
         "y": 1
-      }
+      },
+      "id": 3,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"]
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "expr": "sum(buildkite_queues_scheduled_jobs_count) or vector(0)",
+          "instant": true,
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Jobs waiting for an agent",
+      "type": "stat"
     },
     {
-      "id": 4,
-      "title": "Longest wait now",
-      "type": "stat",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "How long the longest-waiting job has been ready to run. Read from the builds API once a minute.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "max(buildkite_oldest_waiting_job_age_seconds) or vector(0)",
-          "legendFormat": "",
-          "refId": "A",
-          "instant": true,
-          "range": false
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "s",
+          "color": {
+            "mode": "thresholds"
+          },
           "decimals": 0,
+          "noValue": "\u2013",
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -252,54 +166,48 @@
               }
             ]
           },
-          "color": {
-            "mode": "thresholds"
-          },
-          "noValue": "\u2013"
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": ["lastNotNull"]
-        },
-        "colorMode": "value",
-        "graphMode": "none",
-        "textMode": "auto"
+          "unit": "s"
+        }
       },
       "gridPos": {
         "h": 5,
         "w": 4,
         "x": 8,
         "y": 1
-      }
+      },
+      "id": 4,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"]
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "expr": "max(buildkite_oldest_waiting_job_age_seconds) or vector(0)",
+          "instant": true,
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Longest wait now",
+      "type": "stat"
     },
     {
-      "id": 5,
-      "title": "Agents busy, by queue",
-      "type": "stat",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "Agents running a job now, for each queue that has agents.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "buildkite_queues_busy_agent_count and on(queue) (buildkite_queues_total_agent_count > 0)",
-          "legendFormat": "{{queue}}",
-          "refId": "A",
-          "instant": true,
-          "range": false
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "color": {
+            "mode": "thresholds"
+          },
           "decimals": 0,
+          "noValue": "\u2013",
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -309,54 +217,49 @@
               }
             ]
           },
-          "color": {
-            "mode": "thresholds"
-          },
-          "noValue": "\u2013"
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": ["lastNotNull"]
-        },
-        "colorMode": "value",
-        "graphMode": "none",
-        "textMode": "value_and_name"
+          "unit": "short"
+        }
       },
       "gridPos": {
         "h": 5,
         "w": 4,
         "x": 12,
         "y": 1
-      }
+      },
+      "id": 5,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"]
+        },
+        "textMode": "value_and_name"
+      },
+      "targets": [
+        {
+          "expr": "buildkite_queues_busy_agent_count and on(queue) (buildkite_queues_total_agent_count > 0)",
+          "instant": true,
+          "legendFormat": "{{queue}}",
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Agents busy, by queue",
+      "type": "stat"
     },
     {
-      "id": 6,
-      "title": "Agents connected, by queue",
-      "type": "stat",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "Agents registered with Buildkite, for each queue that has any.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "buildkite_queues_total_agent_count > 0",
-          "legendFormat": "{{queue}}",
-          "refId": "A",
-          "instant": true,
-          "range": false
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "color": {
+            "mode": "thresholds"
+          },
           "decimals": 0,
+          "noValue": "\u2013",
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -366,54 +269,49 @@
               }
             ]
           },
-          "color": {
-            "mode": "thresholds"
-          },
-          "noValue": "\u2013"
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": ["lastNotNull"]
-        },
-        "colorMode": "value",
-        "graphMode": "none",
-        "textMode": "value_and_name"
+          "unit": "short"
+        }
       },
       "gridPos": {
         "h": 5,
         "w": 4,
         "x": 16,
         "y": 1
-      }
+      },
+      "id": 6,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"]
+        },
+        "textMode": "value_and_name"
+      },
+      "targets": [
+        {
+          "expr": "buildkite_queues_total_agent_count > 0",
+          "instant": true,
+          "legendFormat": "{{queue}}",
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Agents connected, by queue",
+      "type": "stat"
     },
     {
-      "id": 7,
-      "title": "Pipelines failing on main",
-      "type": "stat",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "Pipelines whose latest finished build on the default branch failed.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "count(buildkite_pipeline_last_build_passed{branch=\"main\"} == 0) or vector(0)",
-          "legendFormat": "",
-          "refId": "A",
-          "instant": true,
-          "range": false
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "color": {
+            "mode": "thresholds"
+          },
           "decimals": 0,
+          "noValue": "\u2013",
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -427,91 +325,41 @@
               }
             ]
           },
-          "color": {
-            "mode": "thresholds"
-          },
-          "noValue": "\u2013"
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": ["lastNotNull"]
-        },
-        "colorMode": "value",
-        "graphMode": "none",
-        "textMode": "auto"
+          "unit": "short"
+        }
       },
       "gridPos": {
         "h": 5,
         "w": 4,
         "x": 20,
         "y": 1
-      }
+      },
+      "id": 7,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"]
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "expr": "count(buildkite_pipeline_last_build_passed{branch=\"main\"} == 0) or vector(0)",
+          "instant": true,
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Pipelines failing on main",
+      "type": "stat"
     },
     {
-      "id": 8,
-      "title": "Latest result on main, by pipeline",
-      "type": "table",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "The result of each pipeline's most recent passed or failed build on its default branch, and when it finished. A pipeline appears once it has had a build since the collector was installed or in the day before.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "buildkite_pipeline_last_build_passed{branch=\"main\"}",
-          "legendFormat": "",
-          "refId": "A",
-          "instant": true,
-          "range": false,
-          "format": "table"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "1000 * buildkite_pipeline_last_build_finished_timestamp_seconds{branch=\"main\"}",
-          "legendFormat": "",
-          "refId": "B",
-          "instant": true,
-          "range": false,
-          "format": "table"
-        }
-      ],
-      "transformations": [
-        {
-          "id": "merge",
-          "options": {}
-        },
-        {
-          "id": "organize",
-          "options": {
-            "excludeByName": {
-              "Time": true,
-              "branch": true,
-              "__name__": true,
-              "instance": true,
-              "job": true
-            },
-            "indexByName": {
-              "pipeline": 0,
-              "Value #A": 1,
-              "Value #B": 2
-            },
-            "renameByName": {
-              "pipeline": "Pipeline",
-              "Value #A": "Latest result",
-              "Value #B": "Finished"
-            }
-          }
-        }
-      ],
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -529,19 +377,19 @@
                 "id": "mappings",
                 "value": [
                   {
-                    "type": "value",
                     "options": {
-                      "1": {
-                        "text": "passed",
-                        "color": "green",
-                        "index": 0
-                      },
                       "0": {
-                        "text": "failed",
                         "color": "red",
-                        "index": 1
+                        "index": 1,
+                        "text": "failed"
+                      },
+                      "1": {
+                        "color": "green",
+                        "index": 0,
+                        "text": "passed"
                       }
-                    }
+                    },
+                    "type": "value"
                   }
                 ]
               },
@@ -575,8 +423,8 @@
                 "id": "links",
                 "value": [
                   {
-                    "title": "Open the pipeline in Buildkite",
                     "targetBlank": true,
+                    "title": "Open the pipeline in Buildkite",
                     "url": "https://buildkite.com/flunge/${__value.raw}"
                   }
                 ]
@@ -585,57 +433,42 @@
           }
         ]
       },
-      "options": {
-        "showHeader": true,
-        "sortBy": [
-          {
-            "displayName": "Latest result",
-            "desc": false
-          }
-        ]
-      },
       "gridPos": {
         "h": 10,
         "w": 8,
         "x": 0,
         "y": 6
-      }
-    },
-    {
-      "id": 9,
-      "title": "Recent builds",
-      "type": "table",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "PBFA97CFB590B2093"
       },
-      "description": "The last 40 builds to finish, newest first. Failed steps lists the steps that failed and were not retried. The build number links to the build in Buildkite.",
+      "id": 8,
+      "options": {
+        "showHeader": true,
+        "sortBy": [
+          {
+            "desc": false,
+            "displayName": "Latest result"
+          }
+        ]
+      },
       "targets": [
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "1000 * buildkite_recent_build_finished_timestamp_seconds{pipeline=~\"$pipeline\"}",
-          "legendFormat": "",
-          "refId": "A",
+          "expr": "buildkite_pipeline_last_build_passed{branch=\"main\"}",
+          "format": "table",
           "instant": true,
           "range": false,
-          "format": "table"
+          "refId": "A"
+        },
+        {
+          "expr": "1000 * buildkite_pipeline_last_build_finished_timestamp_seconds{branch=\"main\"}",
+          "format": "table",
+          "instant": true,
+          "range": false,
+          "refId": "B"
         }
       ],
+      "title": "Latest result on main, by pipeline",
       "transformations": [
         {
-          "id": "convertFieldType",
-          "options": {
-            "fields": {},
-            "conversions": [
-              {
-                "targetField": "duration_s",
-                "destinationType": "number"
-              }
-            ]
-          }
+          "id": "merge"
         },
         {
           "id": "organize",
@@ -643,36 +476,31 @@
             "excludeByName": {
               "Time": true,
               "__name__": true,
-              "instance": true,
-              "job": true,
               "branch": true,
-              "commit": true
+              "instance": true,
+              "job": true
             },
             "indexByName": {
-              "Value": 0,
-              "pipeline": 1,
-              "number": 2,
-              "state": 3,
-              "duration_s": 4,
-              "kind": 5,
-              "source": 6,
-              "failed_steps": 7,
-              "message": 8
+              "Value #A": 1,
+              "Value #B": 2,
+              "pipeline": 0
             },
             "renameByName": {
-              "Value": "Finished",
-              "pipeline": "Pipeline",
-              "number": "Build",
-              "state": "Result",
-              "duration_s": "Took",
-              "kind": "Branch kind",
-              "source": "Started by",
-              "failed_steps": "Failed steps",
-              "message": "Message"
+              "Value #A": "Latest result",
+              "Value #B": "Finished",
+              "pipeline": "Pipeline"
             }
           }
         }
       ],
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PBFA97CFB590B2093"
+      },
+      "description": "The last 40 builds to finish, newest first. Failed steps lists the steps that failed and were not retried. The build number links to the build in Buildkite.",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -722,59 +550,59 @@
                 "id": "mappings",
                 "value": [
                   {
-                    "type": "value",
                     "options": {
-                      "passed": {
-                        "text": "passed",
-                        "color": "green",
-                        "index": 0
-                      },
-                      "failed": {
-                        "text": "failed",
-                        "color": "red",
-                        "index": 1
-                      },
-                      "timed_out": {
-                        "text": "timed out",
-                        "color": "dark-red",
-                        "index": 2
-                      },
-                      "soft_failed": {
-                        "text": "soft failed",
-                        "color": "orange",
-                        "index": 3
-                      },
-                      "canceled": {
-                        "text": "canceled",
-                        "color": "#8e8e8e",
-                        "index": 4
-                      },
                       "blocked": {
-                        "text": "blocked",
                         "color": "yellow",
-                        "index": 5
-                      },
-                      "skipped": {
-                        "text": "skipped",
-                        "color": "#b8b8b8",
-                        "index": 6
-                      },
-                      "not_run": {
-                        "text": "not run",
-                        "color": "#b8b8b8",
-                        "index": 7
+                        "index": 5,
+                        "text": "blocked"
                       },
                       "broken": {
-                        "text": "broken",
                         "color": "#b8b8b8",
-                        "index": 8
+                        "index": 8,
+                        "text": "broken"
+                      },
+                      "canceled": {
+                        "color": "#8e8e8e",
+                        "index": 4,
+                        "text": "canceled"
                       },
                       "expired": {
-                        "text": "expired",
                         "color": "purple",
-                        "index": 9
+                        "index": 9,
+                        "text": "expired"
+                      },
+                      "failed": {
+                        "color": "red",
+                        "index": 1,
+                        "text": "failed"
+                      },
+                      "not_run": {
+                        "color": "#b8b8b8",
+                        "index": 7,
+                        "text": "not run"
+                      },
+                      "passed": {
+                        "color": "green",
+                        "index": 0,
+                        "text": "passed"
+                      },
+                      "skipped": {
+                        "color": "#b8b8b8",
+                        "index": 6,
+                        "text": "skipped"
+                      },
+                      "soft_failed": {
+                        "color": "orange",
+                        "index": 3,
+                        "text": "soft failed"
+                      },
+                      "timed_out": {
+                        "color": "dark-red",
+                        "index": 2,
+                        "text": "timed out"
                       }
-                    }
+                    },
+                    "type": "value"
                   }
                 ]
               },
@@ -804,8 +632,8 @@
                 "id": "links",
                 "value": [
                   {
-                    "title": "Open the build in Buildkite",
                     "targetBlank": true,
+                    "title": "Open the build in Buildkite",
                     "url": "https://buildkite.com/flunge/${__data.fields.Pipeline}/builds/${__value.raw}"
                   }
                 ]
@@ -838,61 +666,110 @@
           }
         ]
       },
-      "options": {
-        "showHeader": true,
-        "sortBy": [
-          {
-            "displayName": "Finished",
-            "desc": true
-          }
-        ]
-      },
       "gridPos": {
         "h": 10,
         "w": 16,
         "x": 8,
         "y": 6
-      }
+      },
+      "id": 9,
+      "options": {
+        "showHeader": true,
+        "sortBy": [
+          {
+            "desc": true,
+            "displayName": "Finished"
+          }
+        ]
+      },
+      "targets": [
+        {
+          "expr": "1000 * buildkite_recent_build_finished_timestamp_seconds{pipeline=~\"$pipeline\"}",
+          "format": "table",
+          "instant": true,
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Recent builds",
+      "transformations": [
+        {
+          "id": "convertFieldType",
+          "options": {
+            "conversions": [
+              {
+                "destinationType": "number",
+                "targetField": "duration_s"
+              }
+            ]
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "__name__": true,
+              "branch": true,
+              "commit": true,
+              "instance": true,
+              "job": true
+            },
+            "indexByName": {
+              "Value": 0,
+              "duration_s": 4,
+              "failed_steps": 7,
+              "kind": 5,
+              "message": 8,
+              "number": 2,
+              "pipeline": 1,
+              "source": 6,
+              "state": 3
+            },
+            "renameByName": {
+              "Value": "Finished",
+              "duration_s": "Took",
+              "failed_steps": "Failed steps",
+              "kind": "Branch kind",
+              "message": "Message",
+              "number": "Build",
+              "pipeline": "Pipeline",
+              "source": "Started by",
+              "state": "Result"
+            }
+          }
+        }
+      ],
+      "type": "table"
     },
     {
-      "id": 10,
-      "type": "row",
-      "title": "Builds (selected pipelines, over the dashboard's time range)",
-      "collapsed": false,
-      "panels": [],
+      "datasource": {
+        "type": "grafana",
+        "uid": "-- Grafana --"
+      },
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
         "y": 16
-      }
+      },
+      "id": 10,
+      "title": "Builds (selected pipelines, over the dashboard's time range)",
+      "type": "row"
     },
     {
-      "id": 11,
-      "title": "Builds finished",
-      "type": "stat",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "Builds that finished in the time range, whatever the result.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "sum(increase(buildkite_builds_finished_total{pipeline=~\"$pipeline\"}[$__range])) or vector(0)",
-          "legendFormat": "",
-          "refId": "A",
-          "instant": true,
-          "range": false
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "color": {
+            "mode": "thresholds"
+          },
           "decimals": 0,
+          "noValue": "\u2013",
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -902,54 +779,48 @@
               }
             ]
           },
-          "color": {
-            "mode": "thresholds"
-          },
-          "noValue": "\u2013"
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": ["lastNotNull"]
-        },
-        "colorMode": "value",
-        "graphMode": "none",
-        "textMode": "auto"
+          "unit": "short"
+        }
       },
       "gridPos": {
         "h": 5,
         "w": 4,
         "x": 0,
         "y": 17
-      }
+      },
+      "id": 11,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"]
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "expr": "sum(increase(buildkite_builds_finished_total{pipeline=~\"$pipeline\"}[$__range])) or vector(0)",
+          "instant": true,
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Builds finished",
+      "type": "stat"
     },
     {
-      "id": 12,
-      "title": "Pass rate",
-      "type": "stat",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "Passed builds as a share of passed and failed builds. Canceled and skipped builds are left out.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "100 * sum(increase(buildkite_builds_finished_total{pipeline=~\"$pipeline\",state=\"passed\"}[$__range])) / sum(increase(buildkite_builds_finished_total{pipeline=~\"$pipeline\",state=~\"passed|failed\"}[$__range]))",
-          "legendFormat": "",
-          "refId": "A",
-          "instant": true,
-          "range": false
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "percent",
+          "color": {
+            "mode": "thresholds"
+          },
           "decimals": 1,
+          "noValue": "\u2013",
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -967,54 +838,48 @@
               }
             ]
           },
-          "color": {
-            "mode": "thresholds"
-          },
-          "noValue": "\u2013"
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": ["lastNotNull"]
-        },
-        "colorMode": "value",
-        "graphMode": "none",
-        "textMode": "auto"
+          "unit": "percent"
+        }
       },
       "gridPos": {
         "h": 5,
         "w": 4,
         "x": 4,
         "y": 17
-      }
+      },
+      "id": 12,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"]
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "expr": "100 * sum(increase(buildkite_builds_finished_total{pipeline=~\"$pipeline\",state=\"passed\"}[$__range])) / sum(increase(buildkite_builds_finished_total{pipeline=~\"$pipeline\",state=~\"passed|failed\"}[$__range]))",
+          "instant": true,
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Pass rate",
+      "type": "stat"
     },
     {
-      "id": 13,
-      "title": "Failed builds",
-      "type": "stat",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "Builds that finished as failed in the time range.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "sum(increase(buildkite_builds_finished_total{pipeline=~\"$pipeline\",state=\"failed\"}[$__range])) or vector(0)",
-          "legendFormat": "",
-          "refId": "A",
-          "instant": true,
-          "range": false
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "color": {
+            "mode": "thresholds"
+          },
           "decimals": 0,
+          "noValue": "\u2013",
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -1028,54 +893,48 @@
               }
             ]
           },
-          "color": {
-            "mode": "thresholds"
-          },
-          "noValue": "\u2013"
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": ["lastNotNull"]
-        },
-        "colorMode": "value",
-        "graphMode": "none",
-        "textMode": "auto"
+          "unit": "short"
+        }
       },
       "gridPos": {
         "h": 5,
         "w": 4,
         "x": 8,
         "y": 17
-      }
+      },
+      "id": 13,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"]
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "expr": "sum(increase(buildkite_builds_finished_total{pipeline=~\"$pipeline\",state=\"failed\"}[$__range])) or vector(0)",
+          "instant": true,
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Failed builds",
+      "type": "stat"
     },
     {
-      "id": 14,
-      "title": "Build time, median",
-      "type": "stat",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "Half of the passed builds ran for less than this, from first job starting to build finishing. Read from a histogram, so it is an estimate between two bucket edges.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "histogram_quantile(0.5, sum by (le) (increase(buildkite_build_duration_seconds_bucket{pipeline=~\"$pipeline\",state=\"passed\"}[$__range])))",
-          "legendFormat": "",
-          "refId": "A",
-          "instant": true,
-          "range": false
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "s",
+          "color": {
+            "mode": "thresholds"
+          },
           "decimals": 0,
+          "noValue": "\u2013",
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -1085,54 +944,48 @@
               }
             ]
           },
-          "color": {
-            "mode": "thresholds"
-          },
-          "noValue": "\u2013"
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": ["lastNotNull"]
-        },
-        "colorMode": "value",
-        "graphMode": "none",
-        "textMode": "auto"
+          "unit": "s"
+        }
       },
       "gridPos": {
         "h": 5,
         "w": 4,
         "x": 12,
         "y": 17
-      }
+      },
+      "id": 14,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"]
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.5, sum by (le) (increase(buildkite_build_duration_seconds_bucket{pipeline=~\"$pipeline\",state=\"passed\"}[$__range])))",
+          "instant": true,
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Build time, median",
+      "type": "stat"
     },
     {
-      "id": 15,
-      "title": "Build time, 90th percentile",
-      "type": "stat",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "Nine in ten passed builds ran for less than this. Estimated from a histogram.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "histogram_quantile(0.9, sum by (le) (increase(buildkite_build_duration_seconds_bucket{pipeline=~\"$pipeline\",state=\"passed\"}[$__range])))",
-          "legendFormat": "",
-          "refId": "A",
-          "instant": true,
-          "range": false
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "s",
+          "color": {
+            "mode": "thresholds"
+          },
           "decimals": 0,
+          "noValue": "\u2013",
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -1142,54 +995,48 @@
               }
             ]
           },
-          "color": {
-            "mode": "thresholds"
-          },
-          "noValue": "\u2013"
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": ["lastNotNull"]
-        },
-        "colorMode": "value",
-        "graphMode": "none",
-        "textMode": "auto"
+          "unit": "s"
+        }
       },
       "gridPos": {
         "h": 5,
         "w": 4,
         "x": 16,
         "y": 17
-      }
+      },
+      "id": 15,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"]
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.9, sum by (le) (increase(buildkite_build_duration_seconds_bucket{pipeline=~\"$pipeline\",state=\"passed\"}[$__range])))",
+          "instant": true,
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Build time, 90th percentile",
+      "type": "stat"
     },
     {
-      "id": 16,
-      "title": "Wait to start, 90th percentile",
-      "type": "stat",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "Nine in ten builds started within this long of being created.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "histogram_quantile(0.9, sum by (le) (increase(buildkite_build_wait_seconds_bucket{pipeline=~\"$pipeline\"}[$__range])))",
-          "legendFormat": "",
-          "refId": "A",
-          "instant": true,
-          "range": false
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "s",
+          "color": {
+            "mode": "thresholds"
+          },
           "decimals": 0,
+          "noValue": "\u2013",
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -1207,65 +1054,55 @@
               }
             ]
           },
-          "color": {
-            "mode": "thresholds"
-          },
-          "noValue": "\u2013"
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": ["lastNotNull"]
-        },
-        "colorMode": "value",
-        "graphMode": "none",
-        "textMode": "auto"
+          "unit": "s"
+        }
       },
       "gridPos": {
         "h": 5,
         "w": 4,
         "x": 20,
         "y": 17
-      }
+      },
+      "id": 16,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"]
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.9, sum by (le) (increase(buildkite_build_wait_seconds_bucket{pipeline=~\"$pipeline\"}[$__range])))",
+          "instant": true,
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Wait to start, 90th percentile",
+      "type": "stat"
     },
     {
-      "id": 17,
-      "title": "Builds finished, by result",
-      "type": "timeseries",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "Each bar is the builds that finished in that interval, split by result.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "sum by (state) (increase(buildkite_builds_finished_total{pipeline=~\"$pipeline\"}[$__interval]))",
-          "legendFormat": "{{state}}",
-          "refId": "A",
-          "instant": false,
-          "range": true,
-          "interval": "15m"
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
-          "min": 0,
           "custom": {
-            "drawStyle": "bars",
-            "lineWidth": 0,
-            "fillOpacity": 85,
             "barAlignment": -1,
+            "drawStyle": "bars",
+            "fillOpacity": 85,
+            "lineWidth": 0,
             "stacking": {
               "mode": "normal"
             }
           },
-          "decimals": 0
+          "decimals": 0,
+          "min": 0,
+          "unit": "short"
         },
         "overrides": [
           {
@@ -1277,8 +1114,8 @@
               {
                 "id": "color",
                 "value": {
-                  "mode": "fixed",
-                  "fixedColor": "green"
+                  "fixedColor": "green",
+                  "mode": "fixed"
                 }
               }
             ]
@@ -1292,8 +1129,8 @@
               {
                 "id": "color",
                 "value": {
-                  "mode": "fixed",
-                  "fixedColor": "red"
+                  "fixedColor": "red",
+                  "mode": "fixed"
                 }
               }
             ]
@@ -1307,8 +1144,8 @@
               {
                 "id": "color",
                 "value": {
-                  "mode": "fixed",
-                  "fixedColor": "dark-red"
+                  "fixedColor": "dark-red",
+                  "mode": "fixed"
                 }
               }
             ]
@@ -1322,8 +1159,8 @@
               {
                 "id": "color",
                 "value": {
-                  "mode": "fixed",
-                  "fixedColor": "orange"
+                  "fixedColor": "orange",
+                  "mode": "fixed"
                 }
               }
             ]
@@ -1337,8 +1174,8 @@
               {
                 "id": "color",
                 "value": {
-                  "mode": "fixed",
-                  "fixedColor": "#8e8e8e"
+                  "fixedColor": "#8e8e8e",
+                  "mode": "fixed"
                 }
               }
             ]
@@ -1352,8 +1189,8 @@
               {
                 "id": "color",
                 "value": {
-                  "mode": "fixed",
-                  "fixedColor": "yellow"
+                  "fixedColor": "yellow",
+                  "mode": "fixed"
                 }
               }
             ]
@@ -1367,8 +1204,8 @@
               {
                 "id": "color",
                 "value": {
-                  "mode": "fixed",
-                  "fixedColor": "#b8b8b8"
+                  "fixedColor": "#b8b8b8",
+                  "mode": "fixed"
                 }
               }
             ]
@@ -1382,8 +1219,8 @@
               {
                 "id": "color",
                 "value": {
-                  "mode": "fixed",
-                  "fixedColor": "#b8b8b8"
+                  "fixedColor": "#b8b8b8",
+                  "mode": "fixed"
                 }
               }
             ]
@@ -1397,8 +1234,8 @@
               {
                 "id": "color",
                 "value": {
-                  "mode": "fixed",
-                  "fixedColor": "#b8b8b8"
+                  "fixedColor": "#b8b8b8",
+                  "mode": "fixed"
                 }
               }
             ]
@@ -1412,81 +1249,65 @@
               {
                 "id": "color",
                 "value": {
-                  "mode": "fixed",
-                  "fixedColor": "purple"
+                  "fixedColor": "purple",
+                  "mode": "fixed"
                 }
               }
             ]
           }
         ]
       },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 22
+      },
+      "id": 17,
       "options": {
         "legend": {
+          "calcs": ["mean", "max"],
           "displayMode": "table",
-          "placement": "right",
-          "calcs": ["mean", "max"]
+          "placement": "right"
         },
         "tooltip": {
           "mode": "multi",
           "sort": "desc"
         }
       },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 22
-      }
+      "targets": [
+        {
+          "expr": "sum by (state) (increase(buildkite_builds_finished_total{pipeline=~\"$pipeline\"}[$__interval]))",
+          "instant": false,
+          "interval": "15m",
+          "legendFormat": "{{state}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Builds finished, by result",
+      "type": "timeseries"
     },
     {
-      "id": 18,
-      "title": "Builds finished, by pipeline",
-      "type": "timeseries",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "Each bar is the builds that finished in that interval, split by pipeline.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "sum by (pipeline) (increase(buildkite_builds_finished_total{pipeline=~\"$pipeline\"}[$__interval]))",
-          "legendFormat": "{{pipeline}}",
-          "refId": "A",
-          "instant": false,
-          "range": true,
-          "interval": "15m"
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
-          "min": 0,
           "custom": {
-            "drawStyle": "bars",
-            "lineWidth": 0,
-            "fillOpacity": 85,
             "barAlignment": -1,
+            "drawStyle": "bars",
+            "fillOpacity": 85,
+            "lineWidth": 0,
             "stacking": {
               "mode": "normal"
             }
           },
-          "decimals": 0
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "right",
-          "calcs": ["mean", "max"]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
+          "decimals": 0,
+          "min": 0,
+          "unit": "short"
         }
       },
       "gridPos": {
@@ -1494,52 +1315,48 @@
         "w": 12,
         "x": 12,
         "y": 22
-      }
+      },
+      "id": 18,
+      "options": {
+        "legend": {
+          "calcs": ["mean", "max"],
+          "displayMode": "table",
+          "placement": "right"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum by (pipeline) (increase(buildkite_builds_finished_total{pipeline=~\"$pipeline\"}[$__interval]))",
+          "instant": false,
+          "interval": "15m",
+          "legendFormat": "{{pipeline}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Builds finished, by pipeline",
+      "type": "timeseries"
     },
     {
-      "id": 19,
-      "title": "Build time, median, by pipeline (trailing hour)",
-      "type": "timeseries",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "Median run time of passed builds over the hour before each point. Gaps mean no build passed in that hour.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "histogram_quantile(0.5, sum by (le, pipeline) (increase(buildkite_build_duration_seconds_bucket{pipeline=~\"$pipeline\",state=\"passed\"}[1h])))",
-          "legendFormat": "{{pipeline}}",
-          "refId": "A",
-          "instant": false,
-          "range": true
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "s",
-          "min": 0,
           "custom": {
-            "lineWidth": 2,
             "fillOpacity": 0,
+            "lineWidth": 2,
             "showPoints": "never",
             "spanNulls": false
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "right",
-          "calcs": ["mean", "max"]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
+          },
+          "min": 0,
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -1547,52 +1364,47 @@
         "w": 12,
         "x": 0,
         "y": 30
-      }
+      },
+      "id": 19,
+      "options": {
+        "legend": {
+          "calcs": ["mean", "max"],
+          "displayMode": "table",
+          "placement": "right"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.5, sum by (le, pipeline) (increase(buildkite_build_duration_seconds_bucket{pipeline=~\"$pipeline\",state=\"passed\"}[1h])))",
+          "instant": false,
+          "legendFormat": "{{pipeline}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Build time, median, by pipeline (trailing hour)",
+      "type": "timeseries"
     },
     {
-      "id": 20,
-      "title": "Build time, 90th percentile, by pipeline (trailing hour)",
-      "type": "timeseries",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "90th-percentile run time of passed builds over the hour before each point.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "histogram_quantile(0.9, sum by (le, pipeline) (increase(buildkite_build_duration_seconds_bucket{pipeline=~\"$pipeline\",state=\"passed\"}[1h])))",
-          "legendFormat": "{{pipeline}}",
-          "refId": "A",
-          "instant": false,
-          "range": true
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "s",
-          "min": 0,
           "custom": {
-            "lineWidth": 2,
             "fillOpacity": 0,
+            "lineWidth": 2,
             "showPoints": "never",
             "spanNulls": false
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "right",
-          "calcs": ["mean", "max"]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
+          },
+          "min": 0,
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -1600,53 +1412,48 @@
         "w": 12,
         "x": 12,
         "y": 30
-      }
+      },
+      "id": 20,
+      "options": {
+        "legend": {
+          "calcs": ["mean", "max"],
+          "displayMode": "table",
+          "placement": "right"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.9, sum by (le, pipeline) (increase(buildkite_build_duration_seconds_bucket{pipeline=~\"$pipeline\",state=\"passed\"}[1h])))",
+          "instant": false,
+          "legendFormat": "{{pipeline}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Build time, 90th percentile, by pipeline (trailing hour)",
+      "type": "timeseries"
     },
     {
-      "id": 21,
-      "title": "Pass rate, by pipeline (trailing 3 hours)",
-      "type": "timeseries",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "Passed builds as a share of passed and failed builds over the three hours before each point.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "100 * sum by (pipeline) (increase(buildkite_builds_finished_total{pipeline=~\"$pipeline\",state=\"passed\"}[3h])) / sum by (pipeline) (increase(buildkite_builds_finished_total{pipeline=~\"$pipeline\",state=~\"passed|failed\"}[3h]))",
-          "legendFormat": "{{pipeline}}",
-          "refId": "A",
-          "instant": false,
-          "range": true
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "percent",
-          "min": 0,
           "custom": {
-            "lineWidth": 2,
             "fillOpacity": 0,
+            "lineWidth": 2,
             "showPoints": "never",
             "spanNulls": false
           },
-          "max": 100
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "right",
-          "calcs": ["mean", "max"]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
+          "max": 100,
+          "min": 0,
+          "unit": "percent"
         }
       },
       "gridPos": {
@@ -1654,310 +1461,282 @@
         "w": 12,
         "x": 0,
         "y": 38
-      }
+      },
+      "id": 21,
+      "options": {
+        "legend": {
+          "calcs": ["mean", "max"],
+          "displayMode": "table",
+          "placement": "right"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "100 * sum by (pipeline) (increase(buildkite_builds_finished_total{pipeline=~\"$pipeline\",state=\"passed\"}[3h])) / sum by (pipeline) (increase(buildkite_builds_finished_total{pipeline=~\"$pipeline\",state=~\"passed|failed\"}[3h]))",
+          "instant": false,
+          "legendFormat": "{{pipeline}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Pass rate, by pipeline (trailing 3 hours)",
+      "type": "timeseries"
     },
     {
-      "id": 22,
-      "title": "Builds, by kind of branch",
-      "type": "bargauge",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "main is the pipeline's default branch; merge-queue is GitHub's merge queue; pr is a pull-request branch.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "sum by (branch) (increase(buildkite_builds_finished_total{pipeline=~\"$pipeline\"}[$__range])) > 0",
-          "legendFormat": "{{branch}}",
-          "refId": "A",
-          "instant": true,
-          "range": false
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
-          "min": 0,
-          "decimals": 0,
-          "noValue": "none",
           "color": {
-            "mode": "fixed",
-            "fixedColor": "blue"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": ["lastNotNull"]
-        },
-        "orientation": "horizontal",
-        "displayMode": "gradient"
+            "fixedColor": "blue",
+            "mode": "fixed"
+          },
+          "decimals": 0,
+          "min": 0,
+          "noValue": "none",
+          "unit": "short"
+        }
       },
       "gridPos": {
         "h": 8,
         "w": 6,
         "x": 12,
         "y": 38
-      }
+      },
+      "id": 22,
+      "options": {
+        "displayMode": "gradient",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"]
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum by (branch) (increase(buildkite_builds_finished_total{pipeline=~\"$pipeline\"}[$__range])) > 0",
+          "instant": true,
+          "legendFormat": "{{branch}}",
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Builds, by kind of branch",
+      "type": "bargauge"
     },
     {
-      "id": 23,
-      "title": "Builds, by what started them",
-      "type": "bargauge",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "schedule is a Buildkite schedule, webhook is a push or pull request, ui and api are manual, trigger_job is another pipeline.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "sum by (source) (increase(buildkite_builds_finished_total{pipeline=~\"$pipeline\"}[$__range])) > 0",
-          "legendFormat": "{{source}}",
-          "refId": "A",
-          "instant": true,
-          "range": false
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
-          "min": 0,
-          "decimals": 0,
-          "noValue": "none",
           "color": {
-            "mode": "fixed",
-            "fixedColor": "blue"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": ["lastNotNull"]
-        },
-        "orientation": "horizontal",
-        "displayMode": "gradient"
+            "fixedColor": "blue",
+            "mode": "fixed"
+          },
+          "decimals": 0,
+          "min": 0,
+          "noValue": "none",
+          "unit": "short"
+        }
       },
       "gridPos": {
         "h": 8,
         "w": 6,
         "x": 18,
         "y": 38
-      }
+      },
+      "id": 23,
+      "options": {
+        "displayMode": "gradient",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"]
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum by (source) (increase(buildkite_builds_finished_total{pipeline=~\"$pipeline\"}[$__range])) > 0",
+          "instant": true,
+          "legendFormat": "{{source}}",
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Builds, by what started them",
+      "type": "bargauge"
     },
     {
-      "id": 24,
-      "type": "row",
-      "title": "Steps (selected pipelines, over the dashboard's time range)",
-      "collapsed": false,
-      "panels": [],
+      "datasource": {
+        "type": "grafana",
+        "uid": "-- Grafana --"
+      },
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
         "y": 46
-      }
+      },
+      "id": 24,
+      "title": "Steps (selected pipelines, over the dashboard's time range)",
+      "type": "row"
     },
     {
-      "id": 25,
-      "title": "Slowest steps, 90th-percentile run time",
-      "type": "bargauge",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "The 15 steps whose passed runs took longest. Estimated from a histogram.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "topk(15, histogram_quantile(0.9, sum by (le, pipeline, step) (increase(buildkite_job_duration_seconds_bucket{pipeline=~\"$pipeline\",state=\"passed\"}[$__range]))))",
-          "legendFormat": "{{pipeline}} / {{step}}",
-          "refId": "A",
-          "instant": true,
-          "range": false
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "s",
-          "min": 0,
-          "decimals": null,
-          "noValue": "none",
           "color": {
-            "mode": "fixed",
-            "fixedColor": "blue"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": ["lastNotNull"]
-        },
-        "orientation": "horizontal",
-        "displayMode": "gradient"
+            "fixedColor": "blue",
+            "mode": "fixed"
+          },
+          "decimals": null,
+          "min": 0,
+          "noValue": "none",
+          "unit": "s"
+        }
       },
       "gridPos": {
         "h": 10,
         "w": 12,
         "x": 0,
         "y": 47
-      }
+      },
+      "id": 25,
+      "options": {
+        "displayMode": "gradient",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"]
+        }
+      },
+      "targets": [
+        {
+          "expr": "topk(15, histogram_quantile(0.9, sum by (le, pipeline, step) (increase(buildkite_job_duration_seconds_bucket{pipeline=~\"$pipeline\",state=\"passed\"}[$__range]))))",
+          "instant": true,
+          "legendFormat": "{{pipeline}} / {{step}}",
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Slowest steps, 90th-percentile run time",
+      "type": "bargauge"
     },
     {
-      "id": 26,
-      "title": "Failed steps",
-      "type": "bargauge",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "Runs of each step that failed or timed out, including ones that were then retried.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "topk(15, sum by (pipeline, step) (increase(buildkite_jobs_finished_total{pipeline=~\"$pipeline\",state=~\"failed|timed_out\"}[$__range])) > 0)",
-          "legendFormat": "{{pipeline}} / {{step}}",
-          "refId": "A",
-          "instant": true,
-          "range": false
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
-          "min": 0,
-          "decimals": 0,
-          "noValue": "none",
           "color": {
-            "mode": "fixed",
-            "fixedColor": "red"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": ["lastNotNull"]
-        },
-        "orientation": "horizontal",
-        "displayMode": "gradient"
+            "fixedColor": "red",
+            "mode": "fixed"
+          },
+          "decimals": 0,
+          "min": 0,
+          "noValue": "none",
+          "unit": "short"
+        }
       },
       "gridPos": {
         "h": 10,
         "w": 6,
         "x": 12,
         "y": 47
-      }
+      },
+      "id": 26,
+      "options": {
+        "displayMode": "gradient",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"]
+        }
+      },
+      "targets": [
+        {
+          "expr": "topk(15, sum by (pipeline, step) (increase(buildkite_jobs_finished_total{pipeline=~\"$pipeline\",state=~\"failed|timed_out\"}[$__range])) > 0)",
+          "instant": true,
+          "legendFormat": "{{pipeline}} / {{step}}",
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Failed steps",
+      "type": "bargauge"
     },
     {
-      "id": 27,
-      "title": "Retried steps",
-      "type": "bargauge",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "Runs of each step that were replaced by a retry, automatic or manual.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "topk(15, sum by (pipeline, step, retry_type) (increase(buildkite_job_retries_total{pipeline=~\"$pipeline\"}[$__range])) > 0)",
-          "legendFormat": "{{pipeline}} / {{step}} ({{retry_type}})",
-          "refId": "A",
-          "instant": true,
-          "range": false
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
-          "min": 0,
-          "decimals": 0,
-          "noValue": "none",
           "color": {
-            "mode": "fixed",
-            "fixedColor": "orange"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": ["lastNotNull"]
-        },
-        "orientation": "horizontal",
-        "displayMode": "gradient"
+            "fixedColor": "orange",
+            "mode": "fixed"
+          },
+          "decimals": 0,
+          "min": 0,
+          "noValue": "none",
+          "unit": "short"
+        }
       },
       "gridPos": {
         "h": 10,
         "w": 6,
         "x": 18,
         "y": 47
-      }
+      },
+      "id": 27,
+      "options": {
+        "displayMode": "gradient",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"]
+        }
+      },
+      "targets": [
+        {
+          "expr": "topk(15, sum by (pipeline, step, retry_type) (increase(buildkite_job_retries_total{pipeline=~\"$pipeline\"}[$__range])) > 0)",
+          "instant": true,
+          "legendFormat": "{{pipeline}} / {{step}} ({{retry_type}})",
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Retried steps",
+      "type": "bargauge"
     },
     {
-      "id": 28,
-      "title": "Step run time, median (trailing hour)",
-      "type": "timeseries",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "Median run time of each step's passed runs over the hour before each point. Narrow the Pipeline filter to make this readable.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "histogram_quantile(0.5, sum by (le, pipeline, step) (increase(buildkite_job_duration_seconds_bucket{pipeline=~\"$pipeline\",state=\"passed\"}[1h])))",
-          "legendFormat": "{{pipeline}} / {{step}}",
-          "refId": "A",
-          "instant": false,
-          "range": true
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "s",
-          "min": 0,
           "custom": {
-            "lineWidth": 2,
             "fillOpacity": 0,
+            "lineWidth": 2,
             "showPoints": "never",
             "spanNulls": false
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "right",
-          "calcs": ["mean", "max"]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
+          },
+          "min": 0,
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -1965,56 +1744,50 @@
         "w": 12,
         "x": 0,
         "y": 57
-      }
+      },
+      "id": 28,
+      "options": {
+        "legend": {
+          "calcs": ["mean", "max"],
+          "displayMode": "table",
+          "placement": "right"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.5, sum by (le, pipeline, step) (increase(buildkite_job_duration_seconds_bucket{pipeline=~\"$pipeline\",state=\"passed\"}[1h])))",
+          "instant": false,
+          "legendFormat": "{{pipeline}} / {{step}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Step run time, median (trailing hour)",
+      "type": "timeseries"
     },
     {
-      "id": 29,
-      "title": "Agent time used, by pipeline",
-      "type": "timeseries",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "Total job run time in each interval, split by pipeline. Jobs running at once add up, so this can exceed the interval.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "sum by (pipeline) (increase(buildkite_job_duration_seconds_sum{pipeline=~\"$pipeline\"}[$__interval]))",
-          "legendFormat": "{{pipeline}}",
-          "refId": "A",
-          "instant": false,
-          "range": true,
-          "interval": "15m"
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "s",
-          "min": 0,
           "custom": {
-            "drawStyle": "bars",
-            "lineWidth": 0,
-            "fillOpacity": 85,
             "barAlignment": -1,
+            "drawStyle": "bars",
+            "fillOpacity": 85,
+            "lineWidth": 0,
             "stacking": {
               "mode": "normal"
             }
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "right",
-          "calcs": ["mean", "max"]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
+          },
+          "min": 0,
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -2022,81 +1795,69 @@
         "w": 12,
         "x": 12,
         "y": 57
-      }
+      },
+      "id": 29,
+      "options": {
+        "legend": {
+          "calcs": ["mean", "max"],
+          "displayMode": "table",
+          "placement": "right"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum by (pipeline) (increase(buildkite_job_duration_seconds_sum{pipeline=~\"$pipeline\"}[$__interval]))",
+          "instant": false,
+          "interval": "15m",
+          "legendFormat": "{{pipeline}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Agent time used, by pipeline",
+      "type": "timeseries"
     },
     {
-      "id": 30,
-      "type": "row",
-      "title": "Queues and agents (all pipelines)",
-      "collapsed": false,
-      "panels": [],
+      "datasource": {
+        "type": "grafana",
+        "uid": "-- Grafana --"
+      },
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
         "y": 65
-      }
+      },
+      "id": 30,
+      "title": "Queues and agents (all pipelines)",
+      "type": "row"
     },
     {
-      "id": 44,
-      "title": "Agent and job activity",
-      "type": "timeseries",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "Jobs running on agents (teal) and queued jobs (orange) stack to show total demand, with connected agents overlaid as a blue capacity line. Filters by the selected queues; queue metrics have been collected since 2026-11-25 and retained for 30 days.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "sum(buildkite_queues_running_jobs_count{queue=~\"$queue\"})",
-          "legendFormat": "Jobs on agents",
-          "refId": "B",
-          "instant": false,
-          "range": true
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "sum(buildkite_queues_scheduled_jobs_count{queue=~\"$queue\"})",
-          "legendFormat": "Queued jobs",
-          "refId": "C",
-          "instant": false,
-          "range": true
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "sum(buildkite_queues_total_agent_count{queue=~\"$queue\"})",
-          "legendFormat": "Connected agents",
-          "refId": "A",
-          "instant": false,
-          "range": true
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
-          "min": 0,
           "custom": {
-            "lineWidth": 0,
+            "drawStyle": "bars",
             "fillOpacity": 90,
+            "lineWidth": 0,
             "showPoints": "never",
             "spanNulls": false,
-            "drawStyle": "bars",
             "stacking": {
-              "mode": "normal",
-              "group": "jobs"
+              "group": "jobs",
+              "mode": "normal"
             }
           },
-          "decimals": 0
+          "decimals": 0,
+          "min": 0,
+          "unit": "short"
         },
         "overrides": [
           {
@@ -2108,8 +1869,8 @@
               {
                 "id": "color",
                 "value": {
-                  "mode": "fixed",
-                  "fixedColor": "#26A69A"
+                  "fixedColor": "#26A69A",
+                  "mode": "fixed"
                 }
               }
             ]
@@ -2123,8 +1884,8 @@
               {
                 "id": "color",
                 "value": {
-                  "mode": "fixed",
-                  "fixedColor": "#FF9830"
+                  "fixedColor": "#FF9830",
+                  "mode": "fixed"
                 }
               }
             ]
@@ -2138,8 +1899,8 @@
               {
                 "id": "color",
                 "value": {
-                  "mode": "fixed",
-                  "fixedColor": "#3274D9"
+                  "fixedColor": "#3274D9",
+                  "mode": "fixed"
                 }
               },
               {
@@ -2157,24 +1918,13 @@
               {
                 "id": "custom.stacking",
                 "value": {
-                  "mode": "none",
-                  "group": "agents"
+                  "group": "agents",
+                  "mode": "none"
                 }
               }
             ]
           }
         ]
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "right",
-          "calcs": ["min", "mean", "max"]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
       },
       "gridPos": {
         "h": 8,
@@ -2182,53 +1932,62 @@
         "x": 0,
         "y": 66
       },
-      "interval": "5m"
+      "id": 44,
+      "interval": "5m",
+      "options": {
+        "legend": {
+          "calcs": ["min", "mean", "max"],
+          "displayMode": "table",
+          "placement": "right"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum(buildkite_queues_running_jobs_count{queue=~\"$queue\"})",
+          "instant": false,
+          "legendFormat": "Jobs on agents",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "expr": "sum(buildkite_queues_scheduled_jobs_count{queue=~\"$queue\"})",
+          "instant": false,
+          "legendFormat": "Queued jobs",
+          "range": true,
+          "refId": "C"
+        },
+        {
+          "expr": "sum(buildkite_queues_total_agent_count{queue=~\"$queue\"})",
+          "instant": false,
+          "legendFormat": "Connected agents",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Agent and job activity",
+      "type": "timeseries"
     },
     {
-      "id": 31,
-      "title": "Jobs waiting for an agent, by queue",
-      "type": "timeseries",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "Jobs ready to run with no agent yet. From Buildkite's own collector, every 30 seconds.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "buildkite_queues_scheduled_jobs_count",
-          "legendFormat": "{{queue}}",
-          "refId": "A",
-          "instant": false,
-          "range": true
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
-          "min": 0,
           "custom": {
-            "lineWidth": 2,
             "fillOpacity": 0,
+            "lineWidth": 2,
             "showPoints": "never",
             "spanNulls": false
           },
-          "decimals": 0
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "right",
-          "calcs": ["mean", "max"]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
+          "decimals": 0,
+          "min": 0,
+          "unit": "short"
         }
       },
       "gridPos": {
@@ -2236,53 +1995,48 @@
         "w": 12,
         "x": 0,
         "y": 74
-      }
+      },
+      "id": 31,
+      "options": {
+        "legend": {
+          "calcs": ["mean", "max"],
+          "displayMode": "table",
+          "placement": "right"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "buildkite_queues_scheduled_jobs_count",
+          "instant": false,
+          "legendFormat": "{{queue}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Jobs waiting for an agent, by queue",
+      "type": "timeseries"
     },
     {
-      "id": 32,
-      "title": "Agents busy, by queue",
-      "type": "timeseries",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "Agents running a job, for each queue that has agents.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "buildkite_queues_busy_agent_count and on(queue) (buildkite_queues_total_agent_count > 0)",
-          "legendFormat": "{{queue}}",
-          "refId": "A",
-          "instant": false,
-          "range": true
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
-          "min": 0,
           "custom": {
-            "lineWidth": 2,
             "fillOpacity": 0,
+            "lineWidth": 2,
             "showPoints": "never",
             "spanNulls": false
           },
-          "decimals": 0
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "right",
-          "calcs": ["mean", "max"]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
+          "decimals": 0,
+          "min": 0,
+          "unit": "short"
         }
       },
       "gridPos": {
@@ -2290,37 +2044,42 @@
         "w": 12,
         "x": 12,
         "y": 74
-      }
+      },
+      "id": 32,
+      "options": {
+        "legend": {
+          "calcs": ["mean", "max"],
+          "displayMode": "table",
+          "placement": "right"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "buildkite_queues_busy_agent_count and on(queue) (buildkite_queues_total_agent_count > 0)",
+          "instant": false,
+          "legendFormat": "{{queue}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Agents busy, by queue",
+      "type": "timeseries"
     },
     {
-      "id": 33,
-      "title": "Share of agents busy, by queue",
-      "type": "timeseries",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "Busy agents as a share of the queue's connected agents.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "100 * buildkite_queues_busy_agent_count / (buildkite_queues_total_agent_count > 0)",
-          "legendFormat": "{{queue}}",
-          "refId": "A",
-          "instant": false,
-          "range": true
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "percent",
-          "min": 0,
           "custom": {
-            "lineWidth": 2,
             "fillOpacity": 0,
+            "lineWidth": 2,
             "showPoints": "never",
             "spanNulls": false,
             "thresholdsStyle": {
@@ -2328,6 +2087,7 @@
             }
           },
           "max": 100,
+          "min": 0,
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -2344,19 +2104,8 @@
                 "value": 95
               }
             ]
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "right",
-          "calcs": ["mean", "max"]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
+          },
+          "unit": "percent"
         }
       },
       "gridPos": {
@@ -2364,54 +2113,49 @@
         "w": 12,
         "x": 0,
         "y": 82
-      }
+      },
+      "id": 33,
+      "options": {
+        "legend": {
+          "calcs": ["mean", "max"],
+          "displayMode": "table",
+          "placement": "right"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "100 * buildkite_queues_busy_agent_count / (buildkite_queues_total_agent_count > 0)",
+          "instant": false,
+          "legendFormat": "{{queue}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Share of agents busy, by queue",
+      "type": "timeseries"
     },
     {
-      "id": 34,
-      "title": "Wait for an agent, by queue (trailing hour)",
-      "type": "timeseries",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "How long jobs were ready to run before an agent started them, over the hour before each point.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "histogram_quantile(0.5, sum by (le, queue) (increase(buildkite_job_wait_seconds_bucket[1h])))",
-          "legendFormat": "{{queue}} median",
-          "refId": "A",
-          "instant": false,
-          "range": true
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "histogram_quantile(0.9, sum by (le, queue) (increase(buildkite_job_wait_seconds_bucket[1h])))",
-          "legendFormat": "{{queue}} 90th percentile",
-          "refId": "B",
-          "instant": false,
-          "range": true
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "s",
-          "min": 0,
           "custom": {
-            "lineWidth": 2,
             "fillOpacity": 0,
+            "lineWidth": 2,
             "showPoints": "never",
             "spanNulls": false,
             "thresholdsStyle": {
               "mode": "dashed"
             }
           },
+          "min": 0,
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -2428,19 +2172,8 @@
                 "value": 600
               }
             ]
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "right",
-          "calcs": ["mean", "max"]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
+          },
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -2448,167 +2181,160 @@
         "w": 12,
         "x": 12,
         "y": 82
-      }
+      },
+      "id": 34,
+      "options": {
+        "legend": {
+          "calcs": ["mean", "max"],
+          "displayMode": "table",
+          "placement": "right"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.5, sum by (le, queue) (increase(buildkite_job_wait_seconds_bucket[1h])))",
+          "instant": false,
+          "legendFormat": "{{queue}} median",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.9, sum by (le, queue) (increase(buildkite_job_wait_seconds_bucket[1h])))",
+          "instant": false,
+          "legendFormat": "{{queue}} 90th percentile",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "Wait for an agent, by queue (trailing hour)",
+      "type": "timeseries"
     },
     {
-      "id": 35,
-      "type": "row",
-      "title": "Agent hosts (all pipelines, over the dashboard's time range)",
-      "collapsed": false,
-      "panels": [],
+      "datasource": {
+        "type": "grafana",
+        "uid": "-- Grafana --"
+      },
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
         "y": 90
-      }
+      },
+      "id": 35,
+      "title": "Agent hosts (all pipelines, over the dashboard's time range)",
+      "type": "row"
     },
     {
-      "id": 36,
-      "title": "Jobs run, by host",
-      "type": "bargauge",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "Jobs each agent host ran to the end, whatever the result.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "sum by (host) (increase(buildkite_jobs_by_host_total[$__range])) > 0",
-          "legendFormat": "{{host}}",
-          "refId": "A",
-          "instant": true,
-          "range": false
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
-          "min": 0,
-          "decimals": 0,
-          "noValue": "none",
           "color": {
-            "mode": "fixed",
-            "fixedColor": "blue"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": ["lastNotNull"]
-        },
-        "orientation": "horizontal",
-        "displayMode": "gradient"
+            "fixedColor": "blue",
+            "mode": "fixed"
+          },
+          "decimals": 0,
+          "min": 0,
+          "noValue": "none",
+          "unit": "short"
+        }
       },
       "gridPos": {
         "h": 8,
         "w": 8,
         "x": 0,
         "y": 91
-      }
+      },
+      "id": 36,
+      "options": {
+        "displayMode": "gradient",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"]
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum by (host) (increase(buildkite_jobs_by_host_total[$__range])) > 0",
+          "instant": true,
+          "legendFormat": "{{host}}",
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Jobs run, by host",
+      "type": "bargauge"
     },
     {
-      "id": 37,
-      "title": "Failed jobs, by host",
-      "type": "bargauge",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "Jobs that failed or timed out on each host. One host standing out suggests a problem with that host rather than the code.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "sum by (host) (increase(buildkite_jobs_by_host_total{state=~\"failed|timed_out\"}[$__range])) > 0",
-          "legendFormat": "{{host}}",
-          "refId": "A",
-          "instant": true,
-          "range": false
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
-          "min": 0,
-          "decimals": 0,
-          "noValue": "none",
           "color": {
-            "mode": "fixed",
-            "fixedColor": "red"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": ["lastNotNull"]
-        },
-        "orientation": "horizontal",
-        "displayMode": "gradient"
+            "fixedColor": "red",
+            "mode": "fixed"
+          },
+          "decimals": 0,
+          "min": 0,
+          "noValue": "none",
+          "unit": "short"
+        }
       },
       "gridPos": {
         "h": 8,
         "w": 8,
         "x": 8,
         "y": 91
-      }
+      },
+      "id": 37,
+      "options": {
+        "displayMode": "gradient",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"]
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum by (host) (increase(buildkite_jobs_by_host_total{state=~\"failed|timed_out\"}[$__range])) > 0",
+          "instant": true,
+          "legendFormat": "{{host}}",
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Failed jobs, by host",
+      "type": "bargauge"
     },
     {
-      "id": 38,
-      "title": "Job time, by host",
-      "type": "timeseries",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "Total job run time on each host in each interval.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "sum by (host) (increase(buildkite_job_run_seconds_by_host_total[$__interval]))",
-          "legendFormat": "{{host}}",
-          "refId": "A",
-          "instant": false,
-          "range": true,
-          "interval": "15m"
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "s",
-          "min": 0,
           "custom": {
-            "drawStyle": "bars",
-            "lineWidth": 0,
-            "fillOpacity": 85,
             "barAlignment": -1,
+            "drawStyle": "bars",
+            "fillOpacity": 85,
+            "lineWidth": 0,
             "stacking": {
               "mode": "normal"
             }
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "right",
-          "calcs": ["mean", "max"]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
+          },
+          "min": 0,
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -2616,47 +2342,60 @@
         "w": 8,
         "x": 16,
         "y": 91
-      }
+      },
+      "id": 38,
+      "options": {
+        "legend": {
+          "calcs": ["mean", "max"],
+          "displayMode": "table",
+          "placement": "right"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum by (host) (increase(buildkite_job_run_seconds_by_host_total[$__interval]))",
+          "instant": false,
+          "interval": "15m",
+          "legendFormat": "{{host}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Job time, by host",
+      "type": "timeseries"
     },
     {
-      "id": 39,
-      "type": "row",
-      "title": "Collectors",
-      "collapsed": false,
-      "panels": [],
+      "datasource": {
+        "type": "grafana",
+        "uid": "-- Grafana --"
+      },
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
         "y": 99
-      }
+      },
+      "id": 39,
+      "title": "Collectors",
+      "type": "row"
     },
     {
-      "id": 40,
-      "title": "Builds data age",
-      "type": "stat",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "Seconds since the build collector last read the Buildkite API. It reads once a minute.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "time() - buildkite_exporter_last_success_timestamp_seconds",
-          "legendFormat": "",
-          "refId": "A",
-          "instant": true,
-          "range": false
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "s",
+          "color": {
+            "mode": "thresholds"
+          },
           "decimals": 0,
+          "noValue": "\u2013",
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -2674,54 +2413,48 @@
               }
             ]
           },
-          "color": {
-            "mode": "thresholds"
-          },
-          "noValue": "\u2013"
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": ["lastNotNull"]
-        },
-        "colorMode": "value",
-        "graphMode": "none",
-        "textMode": "auto"
+          "unit": "s"
+        }
       },
       "gridPos": {
         "h": 5,
         "w": 6,
         "x": 0,
         "y": 100
-      }
+      },
+      "id": 40,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"]
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "expr": "time() - buildkite_exporter_last_success_timestamp_seconds",
+          "instant": true,
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Builds data age",
+      "type": "stat"
     },
     {
-      "id": 41,
-      "title": "Failed API reads (24h)",
-      "type": "stat",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "Times the build collector could not read the Buildkite API in the last day.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "increase(buildkite_exporter_poll_errors_total[24h])",
-          "legendFormat": "",
-          "refId": "A",
-          "instant": true,
-          "range": false
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "color": {
+            "mode": "thresholds"
+          },
           "decimals": 0,
+          "noValue": "\u2013",
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -2735,54 +2468,48 @@
               }
             ]
           },
-          "color": {
-            "mode": "thresholds"
-          },
-          "noValue": "\u2013"
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": ["lastNotNull"]
-        },
-        "colorMode": "value",
-        "graphMode": "none",
-        "textMode": "auto"
+          "unit": "short"
+        }
       },
       "gridPos": {
         "h": 5,
         "w": 6,
         "x": 6,
         "y": 100
-      }
+      },
+      "id": 41,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"]
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "expr": "increase(buildkite_exporter_poll_errors_total[24h])",
+          "instant": true,
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Failed API reads (24h)",
+      "type": "stat"
     },
     {
-      "id": 42,
-      "title": "API requests left this minute",
-      "type": "stat",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "What is left of Buildkite's 200-requests-a-minute limit for the collector's token after its last read.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "buildkite_exporter_api_rate_limit_remaining",
-          "legendFormat": "",
-          "refId": "A",
-          "instant": true,
-          "range": false
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "color": {
+            "mode": "thresholds"
+          },
           "decimals": 0,
+          "noValue": "\u2013",
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -2800,54 +2527,48 @@
               }
             ]
           },
-          "color": {
-            "mode": "thresholds"
-          },
-          "noValue": "\u2013"
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": ["lastNotNull"]
-        },
-        "colorMode": "value",
-        "graphMode": "none",
-        "textMode": "auto"
+          "unit": "short"
+        }
       },
       "gridPos": {
         "h": 5,
         "w": 6,
         "x": 12,
         "y": 100
-      }
+      },
+      "id": 42,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"]
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "expr": "buildkite_exporter_api_rate_limit_remaining",
+          "instant": true,
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "API requests left this minute",
+      "type": "stat"
     },
     {
-      "id": 43,
-      "title": "Collectors up",
-      "type": "stat",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "description": "Of the two collectors Prometheus reads (builds, and queues and agents), how many answered.",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "sum(up{job=~\"buildkite|buildkite-agents\"})",
-          "legendFormat": "",
-          "refId": "A",
-          "instant": true,
-          "range": false
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "color": {
+            "mode": "thresholds"
+          },
           "decimals": 0,
+          "noValue": "\u2013",
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -2861,27 +2582,96 @@
               }
             ]
           },
-          "color": {
-            "mode": "thresholds"
-          },
-          "noValue": "\u2013"
-        },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": ["lastNotNull"]
-        },
-        "colorMode": "value",
-        "graphMode": "none",
-        "textMode": "auto"
+          "unit": "short"
+        }
       },
       "gridPos": {
         "h": 5,
         "w": 6,
         "x": 18,
         "y": 100
-      }
+      },
+      "id": 43,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"]
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "expr": "sum(up{job=~\"buildkite|buildkite-agents\"})",
+          "instant": true,
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Collectors up",
+      "type": "stat"
     }
-  ]
+  ],
+  "refresh": "1m",
+  "schemaVersion": 39,
+  "tags": ["buildkite", "ci"],
+  "templating": {
+    "list": [
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": ["All"],
+          "value": ["$__all"]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "PBFA97CFB590B2093"
+        },
+        "definition": "label_values(buildkite_pipeline_last_build_passed, pipeline)",
+        "includeAll": true,
+        "label": "Pipeline",
+        "multi": true,
+        "name": "pipeline",
+        "query": {
+          "query": "label_values(buildkite_pipeline_last_build_passed, pipeline)",
+          "refId": "PipelineVariable"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": ["All"],
+          "value": ["$__all"]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "PBFA97CFB590B2093"
+        },
+        "definition": "label_values(buildkite_queues_total_agent_count, queue)",
+        "includeAll": true,
+        "label": "Queue",
+        "multi": true,
+        "name": "queue",
+        "query": {
+          "query": "label_values(buildkite_queues_total_agent_count, queue)",
+          "refId": "QueueVariable"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
+  "timezone": "browser",
+  "title": "Buildkite Pipelines",
+  "uid": "buildkite-pipelines"
 }

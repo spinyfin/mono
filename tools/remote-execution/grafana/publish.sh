@@ -17,5 +17,10 @@ git diff --exit-code HEAD FETCH_HEAD -- tools/remote-execution/grafana tools/rem
 # pipefail propagates validation, sudo, write and service failures to Buildkite.
 python3 "${here}/validate.py" --bundle |
   sudo -n /usr/local/libexec/nativelink-grafana/install.py
-python3 "${here}/../prometheus/validate.py" --print |
-  sudo -n /usr/local/libexec/nativelink-prometheus/install.py
+prometheus_install="/usr/local/libexec/nativelink-prometheus/install.py"
+if [[ -x "${prometheus_install}" ]]; then
+  python3 "${here}/../prometheus/validate.py" --print |
+    sudo -n "${prometheus_install}"
+else
+  echo "Prometheus helper ${prometheus_install} is not installed; skipping Prometheus publication. Dashboard publication continues. Install the helper per tools/remote-execution/prometheus/README.md before Prometheus config can be published." >&2
+fi
