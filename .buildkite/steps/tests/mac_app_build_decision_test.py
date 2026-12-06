@@ -641,7 +641,12 @@ class PipelineTest(unittest.TestCase):
 
     def test_release_upload_and_verification_gates(self):
         bootstrap = steps('pipeline.yml')
-        self.assertEqual(len(bootstrap), 7)
+        self.assertEqual(len(bootstrap), 8)
+        self.assertTrue(
+            any(':grafana: select NativeLink publication' in line for line in bootstrap[0]),
+            bootstrap[0][:3],
+        )
+        self.assertFalse(any(line.startswith('    key: ') for line in bootstrap[0]))
         self.assertEqual([key for lines in bootstrap for line in lines
                           if line.startswith('    key: ')
                           for key in [line.split('"')[1]]],
