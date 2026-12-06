@@ -12,23 +12,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::board_patch::BOARD_TASK_COLUMNS;
 use crate::mappers::map_task_with_external_ref_parent_source_and_provenance;
-use crate::{
-    AI_REVIEW_STATE_NOT_REVIEWED, AI_REVIEW_STATE_REVIEW_QUEUED, AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS,
-    AI_REVIEW_STATE_REVIEWING,
-};
-
-/// Actionable `blocked_reason` values on a work item, revision, or
-/// prerequisite that require human intervention to unblock.
-const ACTIONABLE_BLOCK_REASONS: &[&str] = &[
-    "human",
-    "review_feedback",
-    "merge_conflict",
-    "ci_failure_exhausted",
-    "deletion_signoff",
-    "awaiting_operator_answer",
-    "worker_failed",
-    "spawning_attempt_retired_unsuccessfully",
-];
+use crate::status_reason::{PrStateInputs, classify_blocked_reason_code, classify_pr_state, walk_to_root};
 
 #[derive(Clone)]
 enum PrereqSnapshot {
@@ -45,14 +29,21 @@ struct ProjectPrereqSnapshot {
     parked_at: Option<String>,
 }
 
-/// Attach `blocked_prerequisites` to every blocked or dependency-gated card,
+/// Attach `blocked_prerequisites` to every dependency-gated card,
 /// `block_state` to every blocked card itself, and `revision_block_state` to
 /// every chain root whose in-progress revisions are all blocked.
 ///
-/// In-slice cards are formatted from `&Task`. Cloning every card into a
-/// snapshot map overflowed Linux CI's test-thread stack once block-state
-/// fields landed on `Task`.
-pub(crate) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task], caller: &str) {
+/// Reuses `prefetched_gating` from `status_reason::attach` so board reads do
+/// not repeat `gating_prereqs_for` queries. In-slice cards are formatted by
+/// reference rather than cloned because `Task` is large and board assembly
+/// runs on bounded-stack threads.
+pub(crate) fn attach(
+    conn: &Connection,
+    tasks: &mut [Task],
+    chores: &mut [Task],
+    prefetched_gating: &HashMap<String, Vec<String>>,
+    caller: &str,
+) {
     struct Pending {
         id: String,
         product_id: String,
@@ -62,19 +53,24 @@ pub(crate) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
     let in_slice: HashSet<String> = tasks.iter().chain(chores.iter()).map(|item| item.id.clone()).collect();
     let mut pending = Vec::new();
     for item in tasks.iter().chain(chores.iter()) {
-        if item.status != TaskStatus::Blocked && item.blocked_reason.as_deref() != Some("dependency") {
-            continue;
-        }
-        match crate::work_dependencies::gating_prereqs_for(conn, &item.id) {
-            Ok(prereq_ids) => pending.push(Pending {
-                id: item.id.clone(),
-                product_id: item.product_id.clone(),
-                prereq_ids,
-            }),
-            Err(err) => {
-                tracing::warn!(?err, task_id = %item.id, "{caller}: failed to load gating prereqs; ignoring");
+        let prereq_ids = if let Some(cached) = prefetched_gating.get(&item.id) {
+            cached.clone()
+        } else if item.blocked_reason.as_deref() == Some("dependency") {
+            match crate::work_dependencies::gating_prereqs_for(conn, &item.id) {
+                Ok(ids) => ids,
+                Err(err) => {
+                    tracing::warn!(?err, task_id = %item.id, "{caller}: failed to load gating prereqs; ignoring");
+                    continue;
+                }
             }
-        }
+        } else {
+            continue;
+        };
+        pending.push(Pending {
+            id: item.id.clone(),
+            product_id: item.product_id.clone(),
+            prereq_ids,
+        });
     }
 
     let mut extra: HashMap<String, Option<PrereqSnapshot>> = HashMap::new();
@@ -159,22 +155,24 @@ fn load_prereq_snapshot(conn: &Connection, prereq_id: &str) -> rusqlite::Result<
     Ok(Some(PrereqSnapshot::Task(Box::new(task))))
 }
 
-fn human_label_for_blocked_reason(reason: &str) -> &'static str {
-    match reason {
-        "human" => "needs your attention",
-        "review_feedback" => "needs review changes addressed",
-        "merge_conflict" => "has merge conflicts",
-        "ci_failure_exhausted" => "CI repair exhausted",
-        "deletion_signoff" => "needs deletion sign-off",
-        "awaiting_operator_answer" => "awaiting your answer",
-        "worker_failed" | "spawning_attempt_retired_unsuccessfully" => "worker failed",
-        "dependency" => "waiting on dependencies",
-        _ => "blocked",
+fn blocked_prereq_action(blocked_reason: Option<&str>) -> (bool, Option<String>) {
+    match blocked_reason.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(reason) => {
+            let (tone, label, _is_unknown) = classify_blocked_reason_code(reason);
+            (tone == "attention", Some(label))
+        }
+        None => (false, Some("reason unknown".to_owned())),
     }
 }
 
-fn is_actionable_block_reason(reason: &str) -> bool {
-    ACTIONABLE_BLOCK_REASONS.contains(&reason)
+fn pr_ref_label(pr_url: &str) -> String {
+    if let Some(label) = boss_github::pr_url::repo_pr_label(pr_url) {
+        return label;
+    }
+    match boss_github::pr_url::pr_number_from_url(pr_url) {
+        Some(num) => format!("PR #{num}"),
+        None => "PR".to_owned(),
+    }
 }
 
 fn format_prerequisite(
@@ -228,13 +226,7 @@ fn format_task_prerequisite(p: &Task) -> BlockedPrerequisite {
         };
         let summary = format!("Waiting for revision {rev_label} to finish");
         let (needs_human_action, human_action_label) = match p.status {
-            TaskStatus::Blocked => match p.blocked_reason.as_deref() {
-                Some(reason) => (
-                    is_actionable_block_reason(reason),
-                    Some(human_label_for_blocked_reason(reason).to_owned()),
-                ),
-                None => (false, Some("blocked".to_owned())),
-            },
+            TaskStatus::Blocked => blocked_prereq_action(p.blocked_reason.as_deref()),
             TaskStatus::Todo if p.parked_at.is_some() => (true, Some("parked".to_owned())),
             TaskStatus::Todo if !p.autostart => (true, Some("needs manual start".to_owned())),
             _ => (false, None),
@@ -252,68 +244,40 @@ fn format_task_prerequisite(p: &Task) -> BlockedPrerequisite {
     if p.status == TaskStatus::InReview
         && let Some(pr_url) = p.pr_url.as_deref()
     {
-        let pr_ref = match boss_github::pr_url::pr_number_from_url(pr_url) {
-            Some(num) => format!("PR #{num}"),
-            None => "PR".to_owned(),
-        };
+        let pr_ref = pr_ref_label(pr_url);
         let summary = format!("Waiting for {pr_ref} to merge: {}", p.name);
-        let (needs_human_action, human_action_label) =
-            if matches!(p.merge_queue_state.as_deref(), Some("queued" | "auto_merge_enabled")) {
-                (false, Some("in merge queue".to_owned()))
-            } else if p.has_in_progress_revision {
-                if p.in_revision_blocked_only {
-                    (true, Some("revision blocked".to_owned()))
-                } else {
-                    (false, Some("revision in progress".to_owned()))
-                }
-            } else if p
-                .merge_blocking_state
-                .as_ref()
-                .is_some_and(|m| m.blocks_review_progress())
-                || p.pr_mergeable_state.as_deref() == Some("conflicting")
-            {
-                (true, Some("needs your attention".to_owned()))
-            } else if p.review_required_state.as_deref() == Some("changes_requested") {
-                (true, Some("changes requested".to_owned()))
-            } else if p.ci_required_state.as_deref() == Some("fail") {
-                (true, Some("CI failing".to_owned()))
-            } else if p.ai_reviewing
-                || matches!(
-                    p.ai_review_state.as_deref(),
-                    Some(AI_REVIEW_STATE_REVIEWING | AI_REVIEW_STATE_REVIEW_QUEUED)
+        let (tone, human_action_label) = classify_pr_state(
+            &PrStateInputs::builder()
+                .maybe_merge_queue_state(p.merge_queue_state.as_deref())
+                .maybe_merge_queue_detail(p.merge_queue_detail.as_deref())
+                .maybe_pr_mergeable_state(p.pr_mergeable_state.as_deref())
+                .maybe_ci_required_state(p.ci_required_state.as_deref())
+                .maybe_review_required_state(p.review_required_state.as_deref())
+                .has_in_progress_revision(p.has_in_progress_revision)
+                .in_revision_blocked_only(p.in_revision_blocked_only)
+                .merge_blocking_blocks_review(
+                    p.merge_blocking_state
+                        .as_ref()
+                        .is_some_and(|m| m.blocks_review_progress()),
                 )
-            {
-                (false, Some("AI review in progress".to_owned()))
-            } else if p.ai_review_state.as_deref() == Some(AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS) {
-                (false, Some("AI review findings".to_owned()))
-            } else if p.ai_review_state.as_deref() == Some(AI_REVIEW_STATE_NOT_REVIEWED) {
-                (false, Some("awaiting AI review".to_owned()))
-            } else if p.ci_required_state.as_deref() == Some("in_progress") {
-                (false, Some("CI running".to_owned()))
-            } else if p.ready_for_review {
-                (true, Some("needs your merge".to_owned()))
-            } else {
-                (false, None)
-            };
+                .ai_reviewing(p.ai_reviewing)
+                .maybe_ai_review_state(p.ai_review_state.as_deref())
+                .ready_for_review(p.ready_for_review)
+                .build(),
+        );
         return BlockedPrerequisite {
             work_item_id: p.id.clone(),
             product_id: p.product_id.clone(),
             pr_url: Some(pr_url.to_owned()),
             summary,
             human_action_label,
-            needs_human_action,
+            needs_human_action: tone == "attention",
         };
     }
 
     let summary = format!("Waiting for {} to finish", p.name);
     let (needs_human_action, human_action_label) = match p.status {
-        TaskStatus::Blocked => match p.blocked_reason.as_deref() {
-            Some(reason) => (
-                is_actionable_block_reason(reason),
-                Some(human_label_for_blocked_reason(reason).to_owned()),
-            ),
-            None => (false, Some("blocked".to_owned())),
-        },
+        TaskStatus::Blocked => blocked_prereq_action(p.blocked_reason.as_deref()),
         TaskStatus::Todo if p.parked_at.is_some() => (true, Some("parked".to_owned())),
         TaskStatus::Todo if !p.autostart => (true, Some("needs manual start".to_owned())),
         TaskStatus::Active => (false, Some("in progress".to_owned())),
@@ -336,6 +300,7 @@ fn build_block_state<'a>(is_revision: bool, items: impl IntoIterator<Item = &'a 
     let mut details: Vec<String> = Vec::new();
     let mut needs_human_action = false;
     let mut has_dependency_reason = false;
+    let mut has_unknown_reason = false;
 
     for item in items {
         for prereq in &item.blocked_prerequisites {
@@ -344,25 +309,44 @@ fn build_block_state<'a>(is_revision: bool, items: impl IntoIterator<Item = &'a 
                 prerequisites.push(prereq.clone());
             }
         }
-        match item.blocked_reason.as_deref() {
+        match item.blocked_reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some("dependency") => {
                 has_dependency_reason = true;
             }
             Some(reason) => {
-                if is_actionable_block_reason(reason) {
+                let (tone, _label, is_unknown) = classify_blocked_reason_code(reason);
+                if tone == "attention" {
                     needs_human_action = true;
+                }
+                if is_unknown {
+                    has_unknown_reason = true;
                 }
                 let detail = item
                     .blocked_detail
                     .as_deref()
+                    .map(str::trim)
                     .filter(|d| !d.is_empty())
-                    .unwrap_or(reason)
-                    .to_owned();
-                if !details.contains(&detail) {
+                    .map(str::to_owned)
+                    .or_else(|| (!is_unknown).then(|| reason.to_owned()));
+                if let Some(detail) = detail
+                    && !details.contains(&detail)
+                {
                     details.push(detail);
                 }
             }
-            None => {}
+            None => {
+                has_unknown_reason = true;
+                if let Some(detail) = item
+                    .blocked_detail
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                    .map(str::to_owned)
+                    && !details.contains(&detail)
+                {
+                    details.push(detail);
+                }
+            }
         }
     }
 
@@ -371,19 +355,19 @@ fn build_block_state<'a>(is_revision: bool, items: impl IntoIterator<Item = &'a 
             "Revision: needs attention".to_owned()
         } else if !prerequisites.is_empty() || has_dependency_reason {
             "Revision: waiting for dependencies".to_owned()
-        } else if !details.is_empty() {
+        } else if !details.is_empty() && !has_unknown_reason {
             "Revision: blocked".to_owned()
         } else {
-            "Revision: blocked; reason not reported as requiring human action".to_owned()
+            "Revision: blocked — reason unknown".to_owned()
         }
     } else if needs_human_action {
         "Blocked: needs attention".to_owned()
     } else if !prerequisites.is_empty() || has_dependency_reason {
         "Blocked: waiting for dependencies".to_owned()
-    } else if !details.is_empty() {
+    } else if !details.is_empty() && !has_unknown_reason {
         "Blocked".to_owned()
     } else {
-        "Blocked: reason not reported as requiring human action".to_owned()
+        "Blocked: reason unknown".to_owned()
     };
 
     WorkItemBlockState {
@@ -408,18 +392,6 @@ fn attach_revision_block_states(tasks: &mut [Task], chores: &mut [Task]) {
     let mut lookup: HashMap<String, (TaskKind, Option<String>)> = HashMap::new();
     for t in tasks.iter().chain(chores.iter()) {
         lookup.insert(t.id.clone(), (t.kind.clone(), t.parent_task_id.clone()));
-    }
-
-    fn walk_to_root(start: &str, lookup: &HashMap<String, (TaskKind, Option<String>)>) -> Option<String> {
-        let mut cur = start.to_owned();
-        for _ in 0..20 {
-            let (kind, parent_id) = lookup.get(&cur)?;
-            if *kind != TaskKind::Revision {
-                return Some(cur);
-            }
-            cur = parent_id.clone()?;
-        }
-        None
     }
 
     let mut blocked_by_root: HashMap<String, Vec<&Task>> = HashMap::new();
@@ -454,12 +426,19 @@ fn attach_revision_block_states(tasks: &mut [Task], chores: &mut [Task]) {
 
 #[cfg(test)]
 mod tests {
-    use boss_protocol::{AddDependencyInput, CreateProjectInput, CreateRevisionInput, WorkItem, WorkItemPatch};
+    use boss_protocol::{
+        AddDependencyInput, BLOCKED_REASON_AWAITING_GATEKEEPER, CreateProjectInput, CreateRevisionInput, WorkItem,
+        WorkItemPatch,
+    };
 
     use super::*;
     use crate::WorkDb;
     use crate::pr_state::{FakePrStateChecker, PrOpenState};
     use crate::test_support::{create_test_chore, create_test_product};
+    use crate::{
+        AI_REVIEW_STATE_NOT_REVIEWED, AI_REVIEW_STATE_REVIEW_QUEUED, AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS,
+        AI_REVIEW_STATE_REVIEWING,
+    };
 
     fn base_pr_snapshot() -> Task {
         Task::builder()
@@ -507,7 +486,7 @@ mod tests {
                 mutate: |p| {
                     p.pr_url = Some("https://github.com/spinyfin/mono/pull/4255/files".to_owned());
                 },
-                expected_summary: "Waiting for PR #4255 to merge: Fix lint",
+                expected_summary: "Waiting for mono#4255 to merge: Fix lint",
                 expected_label: Some("needs your merge"),
                 expected_needs_human: true,
             },
@@ -516,17 +495,17 @@ mod tests {
                 mutate: |p| {
                     p.merge_queue_state = Some("queued".to_owned());
                 },
-                expected_summary: "Waiting for PR #4255 to merge: Fix lint",
+                expected_summary: "Waiting for mono#4255 to merge: Fix lint",
                 expected_label: Some("in merge queue"),
                 expected_needs_human: false,
             },
             Case {
-                name: "auto_merge_enabled ready PR stays in merge queue",
+                name: "auto_merge_enabled ready PR shows merge requested",
                 mutate: |p| {
                     p.merge_queue_state = Some("auto_merge_enabled".to_owned());
                 },
-                expected_summary: "Waiting for PR #4255 to merge: Fix lint",
-                expected_label: Some("in merge queue"),
+                expected_summary: "Waiting for mono#4255 to merge: Fix lint",
+                expected_label: Some("merge requested"),
                 expected_needs_human: false,
             },
             Case {
@@ -536,7 +515,7 @@ mod tests {
                     p.has_in_progress_revision = true;
                     p.in_revision_blocked_only = true;
                 },
-                expected_summary: "Waiting for PR #4255 to merge: Fix lint",
+                expected_summary: "Waiting for mono#4255 to merge: Fix lint",
                 expected_label: Some("revision blocked"),
                 expected_needs_human: true,
             },
@@ -547,7 +526,7 @@ mod tests {
                     p.has_in_progress_revision = true;
                     p.in_revision_blocked_only = false;
                 },
-                expected_summary: "Waiting for PR #4255 to merge: Fix lint",
+                expected_summary: "Waiting for mono#4255 to merge: Fix lint",
                 expected_label: Some("revision in progress"),
                 expected_needs_human: false,
             },
@@ -557,8 +536,8 @@ mod tests {
                     p.ready_for_review = false;
                     p.pr_mergeable_state = Some("conflicting".to_owned());
                 },
-                expected_summary: "Waiting for PR #4255 to merge: Fix lint",
-                expected_label: Some("needs your attention"),
+                expected_summary: "Waiting for mono#4255 to merge: Fix lint",
+                expected_label: Some("merge conflict"),
                 expected_needs_human: true,
             },
             Case {
@@ -566,7 +545,7 @@ mod tests {
                 mutate: |p| {
                     p.review_required_state = Some("changes_requested".to_owned());
                 },
-                expected_summary: "Waiting for PR #4255 to merge: Fix lint",
+                expected_summary: "Waiting for mono#4255 to merge: Fix lint",
                 expected_label: Some("changes requested"),
                 expected_needs_human: true,
             },
@@ -576,8 +555,8 @@ mod tests {
                     p.ready_for_review = false;
                     p.ci_required_state = Some("fail".to_owned());
                 },
-                expected_summary: "Waiting for PR #4255 to merge: Fix lint",
-                expected_label: Some("CI failing"),
+                expected_summary: "Waiting for mono#4255 to merge: Fix lint",
+                expected_label: Some("CI failed"),
                 expected_needs_human: true,
             },
             Case {
@@ -586,7 +565,7 @@ mod tests {
                     p.ai_reviewing = true;
                     p.ai_review_state = Some(AI_REVIEW_STATE_REVIEWING.to_owned());
                 },
-                expected_summary: "Waiting for PR #4255 to merge: Fix lint",
+                expected_summary: "Waiting for mono#4255 to merge: Fix lint",
                 expected_label: Some("AI review in progress"),
                 expected_needs_human: false,
             },
@@ -595,7 +574,7 @@ mod tests {
                 mutate: |p| {
                     p.ai_review_state = Some(AI_REVIEW_STATE_REVIEW_QUEUED.to_owned());
                 },
-                expected_summary: "Waiting for PR #4255 to merge: Fix lint",
+                expected_summary: "Waiting for mono#4255 to merge: Fix lint",
                 expected_label: Some("AI review in progress"),
                 expected_needs_human: false,
             },
@@ -604,7 +583,7 @@ mod tests {
                 mutate: |p| {
                     p.ai_review_state = Some(AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS.to_owned());
                 },
-                expected_summary: "Waiting for PR #4255 to merge: Fix lint",
+                expected_summary: "Waiting for mono#4255 to merge: Fix lint",
                 expected_label: Some("AI review findings"),
                 expected_needs_human: false,
             },
@@ -613,7 +592,7 @@ mod tests {
                 mutate: |p| {
                     p.ai_review_state = Some(AI_REVIEW_STATE_NOT_REVIEWED.to_owned());
                 },
-                expected_summary: "Waiting for PR #4255 to merge: Fix lint",
+                expected_summary: "Waiting for mono#4255 to merge: Fix lint",
                 expected_label: Some("awaiting AI review"),
                 expected_needs_human: false,
             },
@@ -623,7 +602,7 @@ mod tests {
                     p.ready_for_review = false;
                     p.ci_required_state = Some("in_progress".to_owned());
                 },
-                expected_summary: "Waiting for PR #4255 to merge: Fix lint",
+                expected_summary: "Waiting for mono#4255 to merge: Fix lint",
                 expected_label: Some("CI running"),
                 expected_needs_human: false,
             },
@@ -633,7 +612,7 @@ mod tests {
                     p.ready_for_review = false;
                     p.ci_required_state = None;
                 },
-                expected_summary: "Waiting for PR #4255 to merge: Fix lint",
+                expected_summary: "Waiting for mono#4255 to merge: Fix lint",
                 expected_label: None,
                 expected_needs_human: false,
             },
@@ -725,7 +704,10 @@ mod tests {
         blocked_rev.blocked_reason = Some("merge_conflict".to_owned());
         let out = format_prerequisite("task_1", "prod_1", Some(&PrereqSnapshot::Task(Box::new(blocked_rev))));
         assert_eq!(out.summary, "Waiting for revision R2 (Background work) to finish");
-        assert_eq!(out.human_action_label.as_deref(), Some("has merge conflicts"));
+        assert_eq!(
+            out.human_action_label.as_deref(),
+            Some("merge conflict needs attention")
+        );
         assert!(out.needs_human_action);
     }
 
@@ -1149,7 +1131,7 @@ mod tests {
             .iter()
             .find(|p| p.work_item_id == other_chore.id)
             .expect("PR #4255 prerequisite present");
-        assert_eq!(pr_prereq.summary, "Waiting for PR #4255 to merge: Fix lint");
+        assert_eq!(pr_prereq.summary, "Waiting for mono#4255 to merge: Fix lint");
         assert_eq!(
             pr_prereq.pr_url.as_deref(),
             Some("https://github.com/spinyfin/mono/pull/4255")
@@ -1187,5 +1169,101 @@ mod tests {
             })
             .expect("root in runtime patch");
         assert_eq!(patched_root.revision_block_state, projected_root.revision_block_state);
+    }
+
+    #[test]
+    fn awaiting_gatekeeper_agrees_between_status_reason_and_block_state_for_standalone_and_prereq() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blocked-prereq-gatekeeper.db");
+        let db = WorkDb::open(path).unwrap();
+        let product = create_test_product(&db);
+
+        let gatekeeper_prereq = create_test_chore(&db, product.id.clone(), "Needs gatekeeper");
+        db.update_work_item(
+            &gatekeeper_prereq.id,
+            WorkItemPatch {
+                status: Some("blocked".to_owned()),
+                blocked_reason: Some(BLOCKED_REASON_AWAITING_GATEKEEPER.to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let dependent = create_test_chore(&db, product.id.clone(), "Waiting on gatekeeper item");
+        db.add_dependency(AddDependencyInput {
+            dependent: dependent.id.clone(),
+            prerequisite: gatekeeper_prereq.id.clone(),
+            relation: None,
+        })
+        .unwrap();
+        db.update_work_item(
+            &dependent.id,
+            WorkItemPatch {
+                status: Some("blocked".to_owned()),
+                blocked_reason: Some("dependency".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let unknown_item = create_test_chore(&db, product.id.clone(), "No reason recorded");
+        db.update_work_item(
+            &unknown_item.id,
+            WorkItemPatch {
+                status: Some("blocked".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let tree = db.get_work_tree(&product.id).unwrap();
+
+        // Standalone item in awaiting_gatekeeper: both payloads report attention.
+        let standalone = tree
+            .chores
+            .iter()
+            .find(|c| c.id == gatekeeper_prereq.id)
+            .expect("standalone chore");
+        let standalone_status = standalone
+            .blocked_status_summary
+            .as_ref()
+            .expect("blocked_status_summary");
+        let standalone_block = standalone.block_state.as_ref().expect("block_state");
+        assert_eq!(standalone_status.tone, "attention");
+        assert!(standalone_block.needs_human_action);
+        assert_eq!(standalone_block.summary, "Blocked: needs attention");
+
+        // Dependent item whose prerequisite is in awaiting_gatekeeper: prerequisite
+        // carries the shared label and raises needs_human_action.
+        let dep = tree
+            .chores
+            .iter()
+            .find(|c| c.id == dependent.id)
+            .expect("dependent chore");
+        let dep_block = dep.block_state.as_ref().expect("dependent block_state");
+        assert!(dep_block.needs_human_action);
+        assert_eq!(dep_block.summary, "Blocked: needs attention");
+        let prereq_entry = dep_block
+            .prerequisites
+            .iter()
+            .find(|p| p.work_item_id == gatekeeper_prereq.id)
+            .expect("gatekeeper prerequisite");
+        assert!(prereq_entry.needs_human_action);
+        assert_eq!(
+            prereq_entry.human_action_label.as_deref(),
+            Some("awaiting gatekeeper decision")
+        );
+
+        // No-reason blocked item uses "reason unknown" wording in both payloads.
+        let unk = tree
+            .chores
+            .iter()
+            .find(|c| c.id == unknown_item.id)
+            .expect("unknown chore");
+        let unk_status = unk.blocked_status_summary.as_ref().expect("unk status summary");
+        let unk_block = unk.block_state.as_ref().expect("unk block_state");
+        assert_eq!(unk_status.summary, "Blocked: reason unknown");
+        assert_eq!(unk_block.summary, "Blocked: reason unknown");
+        assert!(!unk_block.needs_human_action);
     }
 }
