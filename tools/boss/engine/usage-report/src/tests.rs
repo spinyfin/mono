@@ -2344,3 +2344,194 @@ fn large_codex_revision_record_counts_cache_reads_once() {
     assert_eq!(64_042_623 + 103_078 + 63_717_632, 127_863_333);
     assert_eq!(report.overall.total_tokens, 64_145_701);
 }
+
+#[test]
+fn mixed_driver_rows_keep_kiro_credits_separate_unpriced_and_out_of_token_totals() {
+    use boss_protocol::{DRIVER_SLUG_KIRO, PROVIDER_CREDIT_UNIT_KIRO, RunProviderCredits};
+
+    let claude = with_model(
+        tokens(run("r_claude", "e_claude", "t_claude", BASE_EPOCH_S), 100, 20, 10, 50),
+        "claude-sonnet-5",
+    );
+    let mut kiro_full = with_model(
+        with_driver(
+            run("r_kiro_full", "e_kiro_1", "t_kiro", BASE_EPOCH_S + 1),
+            Some(DRIVER_SLUG_KIRO),
+        ),
+        "claude-sonnet-5",
+    );
+    kiro_full.usage_unavailable = Some(crate::classify::DEFAULT_NO_TOKEN_USAGE_REASON.to_owned());
+    kiro_full.provider_credits = Some(
+        RunProviderCredits::builder()
+            .unit(PROVIDER_CREDIT_UNIT_KIRO)
+            .main(0.0891193294527363)
+            .auxiliary(0.0058450264013267)
+            .delegated(0.0)
+            .basis("session_cumulative")
+            .build(),
+    );
+    let mut kiro_aux = with_model(
+        with_driver(
+            run("r_kiro_aux", "e_kiro_2", "t_kiro", BASE_EPOCH_S + 2),
+            Some(DRIVER_SLUG_KIRO),
+        ),
+        "claude-sonnet-5",
+    );
+    kiro_aux.provider_credits = Some(
+        RunProviderCredits::builder()
+            .unit(PROVIDER_CREDIT_UNIT_KIRO)
+            .auxiliary(0.0125)
+            .build(),
+    );
+
+    let report = build_usage_rows_report(
+        &window(),
+        &records(
+            vec![claude, kiro_full, kiro_aux],
+            vec![task("t_claude", "t_claude", 1), task("t_kiro", "t_kiro", 2)],
+        ),
+        Some(&priced_only_claude),
+    );
+
+    assert_eq!(report.overall.runs_total, 3);
+    assert_eq!(report.overall.runs_measured, 1);
+    assert_eq!(report.overall.runs_unmeasured, 0);
+    assert_eq!(report.overall.runs_zero, 0);
+    assert_eq!(report.overall.runs_excluded_credit_billed, 2);
+    assert_eq!(report.overall.total_tokens, 180);
+    assert_eq!(report.overall.estimated_usd, Some(1.5));
+    assert!(!report.overall.estimated_usd_partial);
+    assert!(report.pricing_gaps.is_empty());
+    assert_eq!(report.coverage.runs_total, 1);
+    assert_eq!(report.coverage.runs_complete, 1);
+    assert_eq!(report.coverage.runs_unmeasured, 0);
+    assert_eq!(report.coverage.runs_excluded_credit_billed, 2);
+    assert!(
+        report
+            .coverage
+            .notes
+            .iter()
+            .any(|n| n.code == note::CREDIT_BILLED_EXCLUDED)
+    );
+
+    let credits = &report.overall.provider_credits[0];
+    assert_eq!(credits.unit, PROVIDER_CREDIT_UNIT_KIRO);
+    assert_eq!(credits.runs_with_credits, 2);
+    assert_eq!(credits.runs_with_main, 1);
+    assert!(credits.main_partial());
+    assert!((credits.main.unwrap() - 0.0891193294527363).abs() < 1e-12);
+    assert_eq!(credits.runs_with_auxiliary, 2);
+    assert!((credits.auxiliary.unwrap() - 0.0183450264013267).abs() < 1e-12);
+    assert_eq!(credits.runs_with_delegated, 1);
+    assert_eq!(credits.delegated, Some(0.0));
+
+    let kiro_task = report.tasks.iter().find(|t| t.task_id == "t_kiro").unwrap();
+    let kiro_row = &kiro_task.executions[0].runs[0];
+    assert_eq!(kiro_row.tokens, None);
+    assert_eq!(kiro_row.total_tokens, None);
+    assert_eq!(kiro_row.estimated_usd, None);
+    assert_eq!(
+        kiro_row.unpriceable_cause.as_deref(),
+        Some(cause::CREDIT_BILLED_UNPRICED)
+    );
+    assert_eq!(kiro_row.usage_unavailable, None);
+    assert!(kiro_row.caveats.iter().any(|c| c.code == caveat::CREDIT_BILLED));
+    assert!(!kiro_row.caveats.iter().any(|c| c.code == caveat::USAGE_UNAVAILABLE));
+    assert_eq!(
+        kiro_row.provider_credits.as_ref().unwrap().unit,
+        PROVIDER_CREDIT_UNIT_KIRO
+    );
+}
+
+#[test]
+fn series_excludes_kiro_from_buckets_shares_and_ratios_and_reports_excluded_count_and_credits() {
+    use boss_protocol::{DRIVER_SLUG_KIRO, PROVIDER_CREDIT_UNIT_KIRO, RunProviderCredits, UsageBucketWidth};
+
+    let day0 = (BASE_EPOCH_S / DAY) * DAY;
+    let mut claude_run = with_model(
+        tokens(run("r_c", "e_c", "t_c", day0 + 60), 1_000, 200, 0, 0),
+        "claude-sonnet-5",
+    );
+    claude_run.agent_active_ms = Some(3_600_000);
+    let mut kiro_run = with_model(
+        with_driver(run("r_k", "e_k", "t_k", day0 + 120), Some(DRIVER_SLUG_KIRO)),
+        "claude-sonnet-5",
+    );
+    kiro_run.agent_active_ms = Some(3_600_000);
+    kiro_run.provider_credits = Some(
+        RunProviderCredits::builder()
+            .unit(PROVIDER_CREDIT_UNIT_KIRO)
+            .main(0.125)
+            .auxiliary(0.01)
+            .build(),
+    );
+
+    let mut t_c = task("t_c", "t_c", 1);
+    t_c.completed_at_epoch_s = Some(day0 + 300);
+    let mut t_k = task("t_k", "t_k", 1);
+    t_k.completed_at_epoch_s = Some(day0 + 360);
+
+    let finished_exec = |exec_id: &str, item_id: &str, driver: &str, pr_url: &str| {
+        UsageExecutionRecord::builder()
+            .execution_id(exec_id)
+            .work_item_id(item_id)
+            .execution_kind("task_implementation")
+            .execution_status("completed")
+            .execution_created_at_epoch_s(day0 + 60)
+            .execution_finished_at_epoch_s(day0 + 240)
+            .execution_pr_url(pr_url)
+            .driver(RecordedDriver::LaunchTuple(driver.to_owned()))
+            .build()
+    };
+
+    let series_query = UsageSeriesQuery::builder()
+        .since_epoch_s(day0)
+        .until_epoch_s(day0 + DAY)
+        .generated_at_epoch_s(day0 + DAY)
+        .capture_start_epoch_s(CAPTURE_START)
+        .completed_at_start_epoch_s(CAPTURE_START)
+        .retention_max_age_secs(RETENTION)
+        .bucket(UsageBucketWidth::Day)
+        .build();
+
+    let report = build_usage_series_report(
+        &series_query,
+        &UsageSeriesRecords {
+            runs: vec![claude_run, kiro_run],
+            finished_executions: vec![
+                finished_exec("e_c", "t_c", "claude", "https://example/pr/1"),
+                finished_exec("e_k", "t_k", DRIVER_SLUG_KIRO, "https://example/pr/2"),
+            ],
+            tasks: vec![t_c, t_k],
+        },
+        Some(&priced_only_claude),
+    );
+
+    assert_eq!(report.buckets.len(), 1);
+    let cell = &report.buckets[0].cells[0];
+    assert_eq!(cell.measurement.runs_total, 1);
+    assert_eq!(cell.measurement.total_tokens, 1_200);
+    assert_eq!(cell.executions_completed, 1);
+    assert_eq!(cell.tasks_completed, 1);
+    assert_eq!(cell.distinct_prs, 1);
+    // Kiro never diluted any denominator as zero!
+    assert_eq!(cell.ratios.tokens_per_run, Some(1_200.0));
+    assert_eq!(cell.ratios.tokens_per_completed_execution, Some(1_200.0));
+    assert_eq!(cell.ratios.tokens_per_active_hour, Some(1_200.0));
+    assert_eq!(cell.ratios.tokens_per_completed_task, Some(1_200.0));
+    assert_eq!(cell.ratios.tokens_per_pr, Some(1_200.0));
+
+    assert_eq!(report.coverage.runs_excluded_credit_billed, 1);
+    assert!(
+        report
+            .coverage
+            .notes
+            .iter()
+            .any(|n| n.code == note::CREDIT_BILLED_EXCLUDED)
+    );
+    assert_eq!(report.coverage.excluded_credit_totals.len(), 1);
+    assert_eq!(report.coverage.excluded_credit_totals[0].main, Some(0.125));
+    assert_eq!(report.coverage.excluded_credit_totals[0].auxiliary, Some(0.01));
+    assert_eq!(report.coverage.excluded_credit_totals[0].delegated, None);
+    assert!(report.pricing_gaps.is_empty());
+}

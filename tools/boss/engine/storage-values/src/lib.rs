@@ -107,6 +107,10 @@ pub struct CostRunRecord {
     /// review-batch role and its task's provenance. `None` elsewhere, where the
     /// stage is derived from `execution_kind` alone.
     pub pipeline_stage: Option<String>,
+    /// Provider credits recorded for this run in a non-token unit (for example
+    /// Kiro credits). `None` on token-billed runs or when no credits were
+    /// recorded.
+    pub provider_credits: Option<provider_credits::RunProviderCredits>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]

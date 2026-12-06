@@ -7,7 +7,7 @@
 //! charge. Nothing here reads or writes a token column, and nothing converts a
 //! credit into tokens or dollars.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use boss_engine_storage_values::provider_credits::{
     ProviderCreditAmount, ProviderCreditBasis, ProviderCreditPortion, ProviderCreditRecord, ProviderCreditSource,
@@ -30,26 +30,61 @@ impl WorkDb {
     /// A run holds credits in one unit; a record in another unit is an error
     /// rather than a sum across units.
     pub fn record_provider_credits(&self, execution_id: &str, record: &ProviderCreditRecord) -> Result<bool> {
-        record.validate()?;
+        self.sync_provider_credits(execution_id, std::slice::from_ref(record), false)
+    }
+
+    /// Persist a batch of credit records for `execution_id` in one write
+    /// transaction. When `full_replacement` is `true` (e.g. after transcript
+    /// truncation or generation reset), clears prior `run_provider_credits`
+    /// rows for that run before inserting `records` and refreshing headline
+    /// columns so stale credits do not survive.
+    pub fn sync_provider_credits(
+        &self,
+        execution_id: &str,
+        records: &[ProviderCreditRecord],
+        full_replacement: bool,
+    ) -> Result<bool> {
+        for record in records {
+            record.validate()?;
+        }
+        if records.is_empty() && !full_replacement {
+            return Ok(false);
+        }
+        if let Some(first) = records.first() {
+            for record in &records[1..] {
+                if record.unit != first.unit {
+                    bail!(
+                        "refusing to mix {} and {} credits in one run",
+                        first.unit.as_str(),
+                        record.unit.as_str()
+                    );
+                }
+            }
+        }
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let Some(run_id) = resolve_run_id_for_execution_hooks(&tx, execution_id)? else {
             return Ok(false);
         };
-        let other_unit: Option<String> = tx
-            .query_row(
-                "SELECT unit FROM run_provider_credits WHERE run_id = ?1 AND unit <> ?2 LIMIT 1",
-                params![run_id, record.unit.as_str()],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(other_unit) = other_unit {
-            bail!(
-                "run {run_id} already holds credits in {other_unit}; refusing to mix {} into it",
-                record.unit.as_str()
-            );
+        if !full_replacement && let Some(first) = records.first() {
+            let other_unit: Option<String> = tx
+                .query_row(
+                    "SELECT unit FROM run_provider_credits WHERE run_id = ?1 AND unit <> ?2 LIMIT 1",
+                    params![run_id, first.unit.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(other_unit) = other_unit {
+                bail!(
+                    "run {run_id} already holds credits in {other_unit}; refusing to mix {} into it",
+                    first.unit.as_str()
+                );
+            }
         }
-        {
+        if full_replacement {
+            tx.execute("DELETE FROM run_provider_credits WHERE run_id = ?1", [&run_id])?;
+        }
+        if !records.is_empty() {
             let mut upsert = tx.prepare_cached(
                 "INSERT INTO run_provider_credits
                      (run_id, session_id, turn_id, portion, amount, unit, source, cli_version, recorded_at)
@@ -62,18 +97,20 @@ impl WorkDb {
                      recorded_at = excluded.recorded_at",
             )?;
             let now = now_string();
-            for entry in &record.amounts {
-                upsert.execute(params![
-                    run_id,
-                    record.session_id,
-                    record.turn_id.as_deref().unwrap_or(SESSION_SCOPE),
-                    entry.portion.as_str(),
-                    entry.amount,
-                    record.unit.as_str(),
-                    entry.source.as_str(),
-                    record.cli_version,
-                    now,
-                ])?;
+            for record in records {
+                for entry in &record.amounts {
+                    upsert.execute(params![
+                        run_id,
+                        record.session_id,
+                        record.turn_id.as_deref().unwrap_or(SESSION_SCOPE),
+                        entry.portion.as_str(),
+                        entry.amount,
+                        record.unit.as_str(),
+                        entry.source.as_str(),
+                        record.cli_version,
+                        now,
+                    ])?;
+                }
             }
         }
         refresh_run_credit_columns(&tx, &run_id)?;
@@ -94,6 +131,91 @@ impl WorkDb {
         let conn = self.connect()?;
         stored_rows(&conn, run_id)
     }
+}
+
+pub(crate) fn attach_cost_record_credits(
+    conn: &Connection,
+    records: &mut [boss_engine_storage_values::CostRunRecord],
+) -> Result<()> {
+    let ids: Vec<&str> = records.iter().map(|record| record.run_id.as_str()).collect();
+    let credits = provider_credits_for_runs(conn, &ids)?;
+    if credits.is_empty() {
+        return Ok(());
+    }
+    for record in records {
+        record.provider_credits = credits.get(&record.run_id).cloned();
+    }
+    Ok(())
+}
+
+pub(crate) fn attach_usage_record_credits(
+    conn: &Connection,
+    records: &mut [boss_usage_report::UsageRunRecord],
+) -> Result<()> {
+    let ids: Vec<&str> = records.iter().map(|record| record.run_id.as_str()).collect();
+    let credits = provider_credits_for_runs(conn, &ids)?;
+    if credits.is_empty() {
+        return Ok(());
+    }
+    for record in records {
+        record.provider_credits = credits.get(&record.run_id).map(to_wire_credits);
+    }
+    Ok(())
+}
+
+fn to_wire_credits(credits: &RunProviderCredits) -> boss_protocol::RunProviderCredits {
+    boss_protocol::RunProviderCredits {
+        unit: credits.unit.as_str().to_owned(),
+        main: credits.main,
+        auxiliary: credits.auxiliary,
+        delegated: credits.delegated,
+        basis: credits.basis.map(|basis| basis.as_str().to_owned()),
+    }
+}
+
+fn provider_credits_for_runs(conn: &Connection, run_ids: &[&str]) -> Result<HashMap<String, RunProviderCredits>> {
+    if run_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT run_id, session_id, turn_id, portion, amount, unit, source, cli_version
+         FROM run_provider_credits
+         WHERE run_id IN (SELECT value FROM json_each(?1))
+         ORDER BY run_id, session_id, turn_id, portion",
+    )?;
+    let rows = stmt.query_map([query_ensure::id_array(run_ids)], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, f64>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, String>(6)?,
+            row.get::<_, Option<String>>(7)?,
+        ))
+    })?;
+    let mut by_run: HashMap<String, Vec<StoredProviderCredit>> = HashMap::new();
+    for row in rows {
+        let (run_id, session_id, turn_id, portion, amount, unit, source, cli_version) = row?;
+        by_run.entry(run_id).or_default().push(StoredProviderCredit {
+            session_id,
+            turn_id: (turn_id != SESSION_SCOPE).then_some(turn_id),
+            unit: ProviderCreditUnit::parse(&unit).with_context(|| format!("unknown credit unit {unit}"))?,
+            entry: ProviderCreditAmount {
+                portion: ProviderCreditPortion::parse(&portion)
+                    .with_context(|| format!("unknown credit portion {portion}"))?,
+                amount,
+                source: ProviderCreditSource::parse(&source)
+                    .with_context(|| format!("unknown credit source {source}"))?,
+            },
+            cli_version,
+        });
+    }
+    Ok(by_run
+        .into_iter()
+        .filter_map(|(run_id, rows)| summarize_stored_rows(&rows).map(|summary| (run_id, summary)))
+        .collect())
 }
 
 fn stored_rows(conn: &Connection, run_id: &str) -> Result<Vec<StoredProviderCredit>> {
@@ -137,18 +259,20 @@ fn stored_rows(conn: &Connection, run_id: &str) -> Result<Vec<StoredProviderCred
 /// beneath it (they describe the same charge); with no cumulative figure the
 /// turns are summed. Sessions then add up, since they are distinct charges.
 fn summarize_run_credits(conn: &Connection, run_id: &str) -> Result<Option<RunProviderCredits>> {
+    let rows = stored_rows(conn, run_id)?;
+    Ok(summarize_stored_rows(&rows))
+}
+
+fn summarize_stored_rows(rows: &[StoredProviderCredit]) -> Option<RunProviderCredits> {
     #[derive(Default)]
     struct SessionPortion {
         cumulative: Option<f64>,
         turn_sum: f64,
     }
-    let rows = stored_rows(conn, run_id)?;
-    let Some(first) = rows.first() else {
-        return Ok(None);
-    };
+    let first = rows.first()?;
     let unit = first.unit;
     let mut portions: BTreeMap<ProviderCreditPortion, BTreeMap<&str, SessionPortion>> = BTreeMap::new();
-    for row in &rows {
+    for row in rows {
         let cell = portions
             .entry(row.entry.portion)
             .or_default()
@@ -177,13 +301,13 @@ fn summarize_run_credits(conn: &Connection, run_id: &str) -> Result<Option<RunPr
             ProviderCreditBasis::Mixed
         }
     });
-    Ok(Some(RunProviderCredits {
+    Some(RunProviderCredits {
         unit,
         main: total(ProviderCreditPortion::Main),
         auxiliary: total(ProviderCreditPortion::Auxiliary),
         delegated: total(ProviderCreditPortion::Delegated),
         basis,
-    }))
+    })
 }
 
 /// The run's headline credit amount is its main portion, with the unit and how

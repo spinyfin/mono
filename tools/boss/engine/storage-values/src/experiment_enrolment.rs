@@ -2,6 +2,9 @@ use crate::RecordedLaunchArm;
 
 const STOPPED: &str = "stopped";
 const NOT_APPLICABLE: &str = "not_applicable";
+/// Credit-billed driver whose runs carry no provider token counts and therefore
+/// cannot enter token-saving experiment comparisons unless explicitly named.
+const CREDIT_BILLED_DRIVER_KIRO: &str = "kiro";
 
 /// Where one family stands for one experiment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +50,11 @@ pub fn experiment_enrolment<'a>(
         if !applicable {
             return Enrolment::NotApplicable;
         }
+    } else if first_driver == Some(CREDIT_BILLED_DRIVER_KIRO) {
+        // Token experiments with `ApplicableDrivers::All` (`None`) still do not
+        // apply to credit-billed Kiro families: Kiro exposes credits rather
+        // than exact token classes and cannot enter a token comparison.
+        return Enrolment::NotApplicable;
     }
     if arms
         .iter()

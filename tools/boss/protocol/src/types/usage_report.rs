@@ -34,6 +34,12 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
 
+use super::cost_report::{ProviderCreditTotals, RunProviderCredits};
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
 use super::{CostBucket, CostMeasurement, default_true};
 
 /// Machine execution-kind value for Boss coordinator session usage rows,
@@ -735,6 +741,11 @@ pub struct RunUsageRow {
     /// tool calls or for runs predating the capture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<RunToolCalls>,
+    /// Provider credits recorded for this run in a non-token unit (for example
+    /// Kiro credits). Main, auxiliary and delegated portions stay separate;
+    /// absent on token-billed runs or when no credits were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_credits: Option<RunProviderCredits>,
 }
 
 /// One `work_executions` row with its runs.
@@ -992,6 +1003,12 @@ pub struct UsageCoverage {
     pub notes: Vec<UsageNote>,
     /// Runs a USD estimate was produced for. `None` unless an estimate was requested.
     pub runs_priceable: Option<u32>,
+    /// Credit-billed runs (for example Kiro) left out of the token coverage
+    /// breakdown (`runs_complete`/`runs_partial`/`runs_zero`/`runs_unmeasured`)
+    /// rather than being counted as zero tokens.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[builder(default)]
+    pub runs_excluded_credit_billed: u32,
 }
 
 /// Counts of runs and distinct launch families in one recorded arm.
@@ -1465,7 +1482,7 @@ pub struct UsageSeriesNote {
 }
 
 /// Range and data-quality coverage for [`TokenUsageSeriesReport`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
 pub struct UsageSeriesCoverage {
     /// Caveat counts across the filtered in-window runs (e.g. `subagents_excluded` so
     /// a driver-mix shift reveals when comparability changes).
@@ -1480,6 +1497,16 @@ pub struct UsageSeriesCoverage {
     #[serde(default)]
     #[builder(default)]
     pub runs_excluded_from_active_hour: u32,
+    /// Credit-billed in-window runs (for example Kiro) left out of the token
+    /// series buckets, shares and ratios rather than being counted as zero.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[builder(default)]
+    pub runs_excluded_credit_billed: u32,
+    /// Credit-only totals of the left-out credit-billed runs in the window,
+    /// grouped by provider credit unit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub excluded_credit_totals: Vec<ProviderCreditTotals>,
     /// Later of the earliest fact in the reply and `capture_start_epoch_s`;
     /// `None` when the reply has no facts.
     pub data_from_epoch_s: Option<i64>,

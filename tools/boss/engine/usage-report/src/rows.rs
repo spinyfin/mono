@@ -72,6 +72,9 @@ pub mod note {
     /// token comparison covers only the retained runs while the observed
     /// experiment counts cover the whole window.
     pub const EXPERIMENT_COMPARISON_CAPPED: &str = "experiment_comparison_capped";
+    /// One or more credit-billed runs (for example Kiro) are excluded from
+    /// token totals, ratios and series instead of being counted as zero tokens.
+    pub const CREDIT_BILLED_EXCLUDED: &str = "credit_billed_excluded";
 }
 
 /// What a rows request asks for, plus the engine constants the report
@@ -373,15 +376,16 @@ fn dimension_values(
 }
 
 /// Distinct models a requested USD estimate left out, among measured runs.
-/// Subscription-billed drivers (`subscription_unpriced`) are excluded by driver
-/// rather than a pricing gap, so they are omitted.
+/// Subscription-billed (`subscription_unpriced`) and credit-billed
+/// (`credit_billed_unpriced`) drivers are excluded by driver rather than a
+/// pricing gap, so they are omitted.
 pub(crate) fn pricing_gaps(runs: &[&RunFacts<'_>]) -> BTreeSet<String> {
     runs.iter()
         .filter(|facts| {
             facts.coverage != RunCoverage::Unmeasured
                 && matches!(
                     facts.usd,
-                    UsdOutcome::Unpriceable(c) if c != crate::classify::cause::SUBSCRIPTION_UNPRICED
+                    UsdOutcome::Unpriceable(c) if !crate::classify::is_driver_unpriced_cause(c)
                 )
         })
         .map(|facts| model_label(facts.rec))
@@ -389,10 +393,11 @@ pub(crate) fn pricing_gaps(runs: &[&RunFacts<'_>]) -> BTreeSet<String> {
 }
 
 fn coverage(query: &UsageRowsQuery, runs: &[&RunFacts<'_>], gaps: &BTreeSet<String>, want_usd: bool) -> UsageCoverage {
+    let credit_billed_count = runs.iter().filter(|facts| facts.is_credit_billed()).count() as u32;
     let token_runs: Vec<&RunFacts<'_>> = runs
         .iter()
         .copied()
-        .filter(|facts| facts.contributes_token_coverage())
+        .filter(|facts| facts.contributes_token_coverage() && !facts.is_credit_billed())
         .collect();
     let count = |state: RunCoverage| token_runs.iter().filter(|facts| facts.coverage == state).count() as u32;
     let mut by_caveat: BTreeMap<&str, u32> = BTreeMap::new();
@@ -402,6 +407,14 @@ fn coverage(query: &UsageRowsQuery, runs: &[&RunFacts<'_>], gaps: &BTreeSet<Stri
         }
     }
     let mut notes = Vec::new();
+    if credit_billed_count > 0 {
+        notes.push(UsageNote {
+            code: note::CREDIT_BILLED_EXCLUDED.to_owned(),
+            detail: format!(
+                "{credit_billed_count} credit-billed run(s) are left out of token totals and token coverage (reported separately in credits, never counted as zero tokens)"
+            ),
+        });
+    }
     if query.since_epoch_s < query.capture_start_epoch_s {
         notes.push(UsageNote {
             code: note::CAPTURE_STARTED.to_owned(),
@@ -451,6 +464,7 @@ fn coverage(query: &UsageRowsQuery, runs: &[&RunFacts<'_>], gaps: &BTreeSet<Stri
                 .filter(|facts| matches!(facts.usd, UsdOutcome::Estimate { .. }))
                 .count() as u32
         }))
+        .runs_excluded_credit_billed(credit_billed_count)
         .build()
 }
 
@@ -712,6 +726,9 @@ fn run_row(facts: &RunFacts<'_>) -> RunUsageRow {
         UsdOutcome::Estimate { usd, .. } => (Some(usd), None),
         UsdOutcome::Unpriceable(cause) => (None, Some(cause.to_owned())),
     };
+    let usage_unavailable =
+        crate::classify::effective_usage_unavailable(rec.usage_unavailable.as_deref(), facts.is_credit_billed())
+            .map(str::to_owned);
     RunUsageRow::builder()
         .run_id(&rec.run_id)
         .coverage(facts.coverage)
@@ -737,9 +754,10 @@ fn run_row(facts: &RunFacts<'_>) -> RunUsageRow {
         .maybe_rounds(rec.rounds)
         .maybe_started_at_epoch_s(rec.run_started_at_epoch_s)
         .maybe_total_tokens(known_total(rec, facts.coverage))
-        .maybe_usage_unavailable(rec.usage_unavailable.clone())
+        .maybe_usage_unavailable(usage_unavailable)
         .maybe_estimated_usd(estimated_usd)
         .maybe_unpriceable_cause(unpriceable_cause)
         .maybe_tool_calls(facts.tool_calls.clone())
+        .maybe_provider_credits(rec.provider_credits.clone())
         .build()
 }

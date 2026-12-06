@@ -7,11 +7,11 @@
 //! NULL to zero. Callers project their own run shape into a [`RunSample`] and
 //! decide the USD outcome themselves, because pricing rules are theirs.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use boss_protocol::{
-    CallStats, CostMeasurement, InputConvention, RunCoverage, RunToolCalls, ToolCallClass, ToolCallClassAverage,
-    ToolCallStats,
+    CallStats, CostMeasurement, InputConvention, ProviderCreditTotals, RunCoverage, RunProviderCredits, RunToolCalls,
+    ToolCallClass, ToolCallClassAverage, ToolCallStats, UnpricedCauseCount,
 };
 
 /// The USD outcome for one run.
@@ -71,13 +71,78 @@ impl RunTokens {
 }
 
 /// One run, reduced to what an accumulator needs.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, bon::Builder)]
 pub struct RunSample<'a> {
     pub tokens: RunTokens,
     pub agent_active_ms: Option<i64>,
     pub usage_unavailable: Option<&'a str>,
     pub usd: UsdOutcome,
     pub convention: InputConvention,
+    /// `true` for runs billed in provider credits (e.g. Kiro) rather than
+    /// provider tokens: excluded from token sums and never counted as zero.
+    pub credit_billed: bool,
+    /// Recorded provider credits for this run, if any.
+    pub provider_credits: Option<&'a RunProviderCredits>,
+}
+
+/// Per-unit credit accumulator shared by [`RunFold`], `boss cost top`, and
+/// `boss cost series`. Distinct units stay in separate map entries and are
+/// never summed together; main, auxiliary and delegated portions stay separate
+/// and unrecorded portions stay `None` (never zero).
+#[derive(Debug, Default, Clone)]
+pub struct CreditFold {
+    units: BTreeMap<String, UnitCreditAcc>,
+}
+
+#[derive(Debug, Default, Clone, bon::Builder)]
+struct UnitCreditAcc {
+    runs_with_credits: u32,
+    main_sum: f64,
+    runs_with_main: u32,
+    auxiliary_sum: f64,
+    runs_with_auxiliary: u32,
+    delegated_sum: f64,
+    runs_with_delegated: u32,
+}
+
+impl CreditFold {
+    pub fn add(&mut self, credits: &RunProviderCredits) {
+        if credits.main.is_none() && credits.auxiliary.is_none() && credits.delegated.is_none() {
+            return;
+        }
+        let acc = self.units.entry(credits.unit.clone()).or_default();
+        acc.runs_with_credits += 1;
+        if let Some(main) = credits.main {
+            acc.main_sum += main;
+            acc.runs_with_main += 1;
+        }
+        if let Some(auxiliary) = credits.auxiliary {
+            acc.auxiliary_sum += auxiliary;
+            acc.runs_with_auxiliary += 1;
+        }
+        if let Some(delegated) = credits.delegated {
+            acc.delegated_sum += delegated;
+            acc.runs_with_delegated += 1;
+        }
+    }
+
+    pub fn finish(&self) -> Vec<ProviderCreditTotals> {
+        self.units
+            .iter()
+            .map(|(unit, acc)| {
+                ProviderCreditTotals::builder()
+                    .unit(unit.clone())
+                    .runs_with_credits(acc.runs_with_credits)
+                    .maybe_main((acc.runs_with_main > 0).then_some(acc.main_sum))
+                    .runs_with_main(acc.runs_with_main)
+                    .maybe_auxiliary((acc.runs_with_auxiliary > 0).then_some(acc.auxiliary_sum))
+                    .runs_with_auxiliary(acc.runs_with_auxiliary)
+                    .maybe_delegated((acc.runs_with_delegated > 0).then_some(acc.delegated_sum))
+                    .runs_with_delegated(acc.runs_with_delegated)
+                    .build()
+            })
+            .collect()
+    }
 }
 
 /// Running totals for one set of runs, folded in one pass.
@@ -87,6 +152,9 @@ pub struct RunFold {
     measured: u32,
     unmeasured: u32,
     zero: u32,
+    excluded_credit_billed: u32,
+    credits: CreditFold,
+    unpriced_causes: BTreeMap<&'static str, u32>,
     input: i64,
     output: i64,
     cache_creation: i64,
@@ -112,7 +180,19 @@ impl RunFold {
         if let Some(reason) = run.usage_unavailable {
             self.unavailable.insert(reason.to_owned());
         }
+        if let Some(credits) = run.provider_credits {
+            self.credits.add(credits);
+        }
+        if let UsdOutcome::Unpriceable(cause) = run.usd
+            && crate::classify::is_driver_unpriced_cause(cause)
+        {
+            *self.unpriced_causes.entry(cause).or_default() += 1;
+        }
         let coverage = run.tokens.coverage();
+        if run.credit_billed && coverage == RunCoverage::Unmeasured {
+            self.excluded_credit_billed += 1;
+            return;
+        }
         if coverage == RunCoverage::Unmeasured {
             self.unmeasured += 1;
             return;
@@ -150,7 +230,7 @@ impl RunFold {
                     self.unsplit_cache_write_runs += 1;
                 }
             }
-            UsdOutcome::Unpriceable(cause) if cause == crate::classify::cause::SUBSCRIPTION_UNPRICED => {}
+            UsdOutcome::Unpriceable(cause) if crate::classify::is_driver_unpriced_cause(cause) => {}
             UsdOutcome::Unpriceable(_) => self.usd_partial = true,
         }
     }
@@ -175,6 +255,17 @@ impl RunFold {
             .runs_total(self.total)
             .runs_unmeasured(self.unmeasured)
             .runs_zero(self.zero)
+            .runs_excluded_credit_billed(self.excluded_credit_billed)
+            .provider_credits(self.credits.finish())
+            .unpriced_causes(
+                self.unpriced_causes
+                    .iter()
+                    .map(|(&cause, &runs)| UnpricedCauseCount {
+                        cause: cause.to_owned(),
+                        runs,
+                    })
+                    .collect(),
+            )
             .total_tokens(self.input + self.output + self.cache_creation + self.cache_read)
             .maybe_estimated_usd((self.priced_runs > 0).then_some(self.priced_usd))
             .unsplit_cache_write_runs(self.unsplit_cache_write_runs)
@@ -402,6 +493,8 @@ mod tests {
             usage_unavailable: None,
             usd,
             convention: InputConvention::Unknown,
+            credit_billed: false,
+            provider_credits: None,
         }
     }
 
@@ -519,6 +612,8 @@ mod tests {
             usage_unavailable: None,
             usd: UsdOutcome::NotRequested,
             convention: InputConvention::Gross,
+            credit_billed: false,
+            provider_credits: None,
         });
         fold.add(&sample(all(1), UsdOutcome::NotRequested));
         assert!(fold.finish().contains_gross);
@@ -533,6 +628,8 @@ mod tests {
             usage_unavailable: None,
             usd: UsdOutcome::NotRequested,
             convention: InputConvention::Gross,
+            credit_billed: false,
+            provider_credits: None,
         });
         fold.add(&sample(all(1), UsdOutcome::NotRequested));
         assert!(!fold.finish().contains_gross);

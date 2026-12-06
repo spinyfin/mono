@@ -15,13 +15,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use boss_protocol::{
-    CostBucket, CostTopRow, CostUnmeasuredCoordinatorRow, ExecutionCostRow, TaskCostReport, TopCostReport, UsageCaveat,
-    WindowCostReport,
+    CostBucket, CostCreditTopRow, CostTopRow, CostUnmeasuredCoordinatorRow, ExecutionCostRow, RunProviderCredits,
+    TaskCostReport, TopCostReport, UsageCaveat, WindowCostReport,
 };
 
 use boss_usage_report::{
-    CaveatInput, RunFold, RunSample, RunTokens, UsdOutcome, cause, input_convention, normalise_run_tokens,
-    price_run_tokens, run_caveats,
+    CaveatInput, RunFold, RunSample, RunTokens, UsdOutcome, cause,
+    classify::{effective_usage_unavailable, is_credit_billed_run, is_driver_unpriced_cause},
+    fold::CreditFold,
+    input_convention, normalise_run_tokens, price_run_tokens, run_caveats,
 };
 
 use crate::cost_pricing;
@@ -57,7 +59,7 @@ pub mod sol {
                         fold_record(&mut family, run, false, &mut gaps);
                     }
                     let family = family.finish();
-                    if !pr.runs.is_empty() && family.runs_unmeasured == 0 {
+                    if !pr.runs.is_empty() && family.runs_unmeasured == 0 && family.runs_excluded_credit_billed == 0 {
                         measured_tokens += family.total_tokens as u64;
                         measured_prs += 1;
                     }
@@ -360,31 +362,63 @@ fn is_event_only_coordinator_record(record: &CostRunRecord) -> bool {
         && (record.compactions.is_some() || record.inbound_turns.is_some())
 }
 
+fn wire_credits(record: &CostRunRecord) -> Option<RunProviderCredits> {
+    record.provider_credits.as_ref().map(|credits| RunProviderCredits {
+        unit: credits.unit.as_str().to_owned(),
+        main: credits.main,
+        auxiliary: credits.auxiliary,
+        delegated: credits.delegated,
+        basis: credits.basis.map(|basis| basis.as_str().to_owned()),
+    })
+}
+
+fn is_credit_billed(record: &CostRunRecord) -> bool {
+    is_credit_billed_run(
+        record_driver_slug(record),
+        run_tokens(record),
+        record.provider_credits.is_some(),
+    )
+}
+
 /// Folds one record into `fold`. `gaps` collects the distinct unpriced model
 /// strings seen across the whole report (not just this bucket) so the caller
 /// can surface them once at the report level. Pricing is attempted only for a
-/// measured run: an unmeasured one has nothing to price and is not a gap.
+/// measured run (plus credit-billed runs, which report their named unpriced
+/// cause without becoming pricing gaps).
 fn fold_record(fold: &mut RunFold, record: &CostRunRecord, want_usd: bool, gaps: &mut BTreeSet<String>) {
     if is_event_only_coordinator_record(record) {
         return;
     }
     let tokens = run_tokens(record);
-    let usd = if !tokens.is_measured() {
+    let credit_billed = is_credit_billed(record);
+    let usd = if credit_billed {
+        if want_usd {
+            UsdOutcome::Unpriceable(cause::CREDIT_BILLED_UNPRICED)
+        } else {
+            UsdOutcome::NotRequested
+        }
+    } else if !tokens.is_measured() {
         UsdOutcome::NotRequested
     } else {
         record_usd(record, want_usd)
     };
     note_pricing_gap(record, usd, gaps);
+    let credits = wire_credits(record);
     fold.add(&RunSample {
         tokens,
         agent_active_ms: record.agent_active_ms,
-        usage_unavailable: record.usage_unavailable.as_deref(),
+        usage_unavailable: effective_usage_unavailable(record.usage_unavailable.as_deref(), credit_billed),
         usd,
         convention: input_convention(record_driver_slug(record)),
+        credit_billed,
+        provider_credits: credits.as_ref(),
     });
 }
 
 fn record_usd(record: &CostRunRecord, want_usd: bool) -> UsdOutcome {
+    if want_usd && is_credit_billed(record) {
+        return UsdOutcome::Unpriceable(cause::CREDIT_BILLED_UNPRICED);
+    }
     price_run_tokens(
         record_driver_slug(record),
         run_tokens(record),
@@ -396,7 +430,7 @@ fn record_usd(record: &CostRunRecord, want_usd: bool) -> UsdOutcome {
 }
 
 fn note_pricing_gap(record: &CostRunRecord, usd: UsdOutcome, gaps: &mut BTreeSet<String>) {
-    if matches!(usd, UsdOutcome::Unpriceable(c) if c != cause::SUBSCRIPTION_UNPRICED && c != cause::UNMEASURED) {
+    if matches!(usd, UsdOutcome::Unpriceable(c) if !is_driver_unpriced_cause(c) && c != cause::UNMEASURED) {
         gaps.insert(record.model.as_deref().unwrap_or(NO_MODEL_GAP_LABEL).to_owned());
     }
 }
@@ -441,23 +475,63 @@ fn record_caveats(record: &CostRunRecord, usd: UsdOutcome) -> Vec<UsageCaveat> {
             .usd(usd)
             .created_at_epoch_s(record.created_at_epoch_s)
             .capture_start_epoch_s(TOKEN_CAPTURE_START_EPOCH_S)
+            .maybe_provider_credit_unit(record.provider_credits.as_ref().map(|credits| credits.unit.as_str()))
             .build(),
     )
 }
 
-/// Indices of measured records that occupy the top `limit` ranking rows, in
-/// ranking order, used by [`build_top_cost_report`].
+/// Indices of measured token records that occupy the top `limit` ranking rows,
+/// in ranking order, used by [`build_top_cost_report`]. Credit-billed runs are
+/// ranked separately in [`top_credit_indices`].
 fn top_measured_indices(records: &[CostRunRecord], limit: u32) -> Vec<usize> {
     let mut idxs: Vec<usize> = records
         .iter()
         .enumerate()
-        .filter(|(_, record)| run_tokens(record).is_measured())
+        .filter(|(_, record)| !is_credit_billed(record) && run_tokens(record).is_measured())
         .map(|(i, _)| i)
         .collect();
     idxs.sort_by(|&a, &b| {
         run_tokens(&records[b])
             .known_total()
             .cmp(&run_tokens(&records[a]).known_total())
+            .then_with(|| records[a].run_id.cmp(&records[b].run_id))
+    });
+    idxs.truncate(limit as usize);
+    idxs
+}
+
+/// Indices of credit-billed runs ordered by headline (`main`) credits
+/// descending, with auxiliary/delegated-only runs after them and deterministic
+/// tie-breaking by `run_id`.
+fn top_credit_indices(records: &[CostRunRecord], limit: u32) -> Vec<usize> {
+    let sort_key = |record: &CostRunRecord| {
+        let Some(credits) = record.provider_credits.as_ref() else {
+            return (0u8, 0.0_f64, 0.0_f64);
+        };
+        if let Some(main) = credits.main {
+            (
+                2u8,
+                main,
+                credits.auxiliary.unwrap_or(0.0) + credits.delegated.unwrap_or(0.0),
+            )
+        } else if credits.auxiliary.is_some() || credits.delegated.is_some() {
+            (1u8, credits.auxiliary.unwrap_or(0.0), credits.delegated.unwrap_or(0.0))
+        } else {
+            (0u8, 0.0, 0.0)
+        }
+    };
+    let mut idxs: Vec<usize> = records
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| !is_event_only_coordinator_record(record) && is_credit_billed(record))
+        .map(|(i, _)| i)
+        .collect();
+    idxs.sort_by(|&a, &b| {
+        let ka = sort_key(&records[a]);
+        let kb = sort_key(&records[b]);
+        kb.0.cmp(&ka.0)
+            .then_with(|| kb.1.total_cmp(&ka.1))
+            .then_with(|| kb.2.total_cmp(&ka.2))
             .then_with(|| records[a].run_id.cmp(&records[b].run_id))
     });
     idxs.truncate(limit as usize);
@@ -652,17 +726,26 @@ pub fn build_top_cost_report(
 ) -> TopCostReport {
     let mut gaps: BTreeSet<String> = BTreeSet::new();
     let mut excluded_unmeasured_count = 0u32;
+    let mut excluded_credit_billed_count = 0u32;
+    let mut credit_fold = CreditFold::default();
     let mut unmeasured_coordinator: BTreeMap<&str, CostUnmeasuredCoordinatorRow> = BTreeMap::new();
     let mut excluded_by_kind: BTreeMap<&str, u32> = BTreeMap::new();
     let measured_sessions: BTreeSet<&str> = records
         .iter()
-        .filter(|record| run_tokens(record).is_measured())
+        .filter(|record| !is_credit_billed(record) && run_tokens(record).is_measured())
         .map(|record| record.execution_id.as_str())
         .collect();
     let mut measured_count = 0u32;
 
     for record in records {
         if is_event_only_coordinator_record(record) {
+            continue;
+        }
+        if is_credit_billed(record) {
+            excluded_credit_billed_count += 1;
+            if let Some(credits) = wire_credits(record) {
+                credit_fold.add(&credits);
+            }
             continue;
         }
         if run_tokens(record).is_measured() {
@@ -695,6 +778,35 @@ pub fn build_top_cost_report(
 
     let ranking = top_measured_indices(records, limit);
     let truncated = measured_count > limit;
+    let credit_ranking = top_credit_indices(records, limit);
+    let credit_rows_truncated = excluded_credit_billed_count > limit;
+    let credit_rows: Vec<CostCreditTopRow> = credit_ranking
+        .into_iter()
+        .map(|index| {
+            let record = &records[index];
+            let usd = record_usd(record, want_usd);
+            let unpriceable_cause = match usd {
+                UsdOutcome::Unpriceable(cause) => Some(cause.to_owned()),
+                _ => None,
+            };
+            CostCreditTopRow::builder()
+                .execution_id(record.execution_id.clone())
+                .run_id(record.run_id.clone())
+                .work_item_id(record.work_item_id.clone())
+                .maybe_short_id(record.work_item_short_id)
+                .kind(record.execution_kind.clone())
+                .name(record.work_item_name.as_deref().unwrap_or(NO_TASK_NAME))
+                .status(record.run_status.clone())
+                .maybe_driver(record.driver.clone())
+                .maybe_model(record.model.clone())
+                .maybe_effort_level(record.effort_level.clone())
+                .maybe_started_at_epoch_s(record.started_at_epoch_s)
+                .maybe_provider_credits(wire_credits(record))
+                .maybe_unpriceable_cause(unpriceable_cause)
+                .caveats(record_caveats(record, usd))
+                .build()
+        })
+        .collect();
     let mut rows: Vec<CostTopRow> = Vec::with_capacity(ranking.len());
     for &index in &ranking {
         let record = &records[index];
@@ -739,6 +851,10 @@ pub fn build_top_cost_report(
     TopCostReport::builder()
         .rows(rows)
         .excluded_unmeasured_count(excluded_unmeasured_count)
+        .excluded_credit_billed_count(excluded_credit_billed_count)
+        .credit_rows(credit_rows)
+        .credit_rows_truncated(credit_rows_truncated)
+        .credit_totals(credit_fold.finish())
         .unmeasured_coordinator(unmeasured_coordinator.into_values().collect())
         .excluded_unmeasured_by_kind(
             excluded_by_kind
@@ -1513,5 +1629,86 @@ mod tests {
         assert_eq!(window.overall.runs_measured, 0);
         assert_eq!(window.overall.runs_unmeasured, 1);
         assert_eq!(window.overall.runs_total, 1);
+    }
+
+    #[test]
+    fn kiro_credits_stay_separate_from_tokens_and_usd_even_with_claude_model_names() {
+        use boss_engine_storage_values::provider_credits::{
+            ProviderCreditBasis, ProviderCreditUnit, RunProviderCredits as StoredCredits,
+        };
+        use boss_protocol::{DRIVER_SLUG_KIRO, PROVIDER_CREDIT_UNIT_KIRO};
+
+        let mut claude = with_claude_driver(measured(record("run_claude", "exec_claude"), 1_000_000, 0, 0, 0));
+        claude.model = Some("claude-sonnet-5".to_owned());
+
+        let mut kiro_full = record("run_kiro_full", "exec_kiro_1");
+        kiro_full.driver = Some(DRIVER_SLUG_KIRO.to_owned());
+        kiro_full.model = Some("claude-sonnet-5".to_owned());
+        kiro_full.provider_credits = Some(StoredCredits {
+            unit: ProviderCreditUnit::KiroCredit,
+            main: Some(0.0891193294527363),
+            auxiliary: Some(0.0058450264013267),
+            delegated: Some(0.0),
+            basis: Some(ProviderCreditBasis::SessionCumulative),
+        });
+
+        let mut kiro_aux_only = record("run_kiro_aux", "exec_kiro_2");
+        kiro_aux_only.driver = Some(DRIVER_SLUG_KIRO.to_owned());
+        kiro_aux_only.model = Some("claude-sonnet-5".to_owned());
+        kiro_aux_only.provider_credits = Some(StoredCredits {
+            unit: ProviderCreditUnit::KiroCredit,
+            main: None,
+            auxiliary: Some(0.01),
+            delegated: None,
+            basis: None,
+        });
+
+        let records = vec![claude, kiro_full, kiro_aux_only];
+
+        let window = build_window_cost_report(0, i64::MAX, &records, true, 0);
+        assert_eq!(window.overall.runs_total, 3);
+        assert_eq!(window.overall.runs_measured, 1);
+        assert_eq!(window.overall.runs_unmeasured, 0);
+        assert_eq!(window.overall.runs_zero, 0);
+        assert_eq!(window.overall.runs_excluded_credit_billed, 2);
+        assert_eq!(window.overall.total_tokens, 1_000_000);
+        // Only the Claude run is priced; Kiro is never priced with Anthropic API rates.
+        assert!((window.overall.estimated_usd.unwrap() - 2.0).abs() < 1e-9);
+        assert!(!window.overall.estimated_usd_partial);
+        assert!(window.pricing_gaps.is_empty());
+        assert_eq!(
+            window.overall.unpriced_causes,
+            vec![boss_protocol::UnpricedCauseCount {
+                cause: cause::CREDIT_BILLED_UNPRICED.to_owned(),
+                runs: 2,
+            }]
+        );
+        assert_eq!(window.overall.provider_credits.len(), 1);
+        let totals = &window.overall.provider_credits[0];
+        assert_eq!(totals.unit, PROVIDER_CREDIT_UNIT_KIRO);
+        assert_eq!(totals.runs_with_credits, 2);
+        assert_eq!(totals.runs_with_main, 1);
+        assert!(totals.main_partial());
+        assert!((totals.main.unwrap() - 0.0891193294527363).abs() < 1e-12);
+        assert_eq!(totals.runs_with_auxiliary, 2);
+        assert!((totals.auxiliary.unwrap() - 0.0158450264013267).abs() < 1e-12);
+        assert_eq!(totals.runs_with_delegated, 1);
+        assert!(totals.delegated_partial());
+        assert_eq!(totals.delegated, Some(0.0));
+
+        // Top report leaves Kiro out of token ranking and ranks credits separately.
+        let top = build_top_cost_report(0, i64::MAX, 10, &records, true, 0);
+        assert_eq!(top.rows.len(), 1);
+        assert_eq!(top.rows[0].run_id, "run_claude");
+        assert_eq!(top.excluded_unmeasured_count, 0);
+        assert_eq!(top.excluded_credit_billed_count, 2);
+        assert_eq!(top.credit_rows.len(), 2);
+        assert_eq!(top.credit_rows[0].run_id, "run_kiro_full");
+        assert_eq!(top.credit_rows[1].run_id, "run_kiro_aux");
+        assert_eq!(
+            top.credit_rows[0].unpriceable_cause.as_deref(),
+            Some(cause::CREDIT_BILLED_UNPRICED)
+        );
+        assert!(top.pricing_gaps.is_empty());
     }
 }

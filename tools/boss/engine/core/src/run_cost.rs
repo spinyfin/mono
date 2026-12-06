@@ -417,10 +417,7 @@ impl CostAccumulator {
     }
 
     fn snapshot(&self) -> Option<RunCostSnapshot> {
-        let tool_calls_json = self
-            .native
-            .snapshot()
-            .is_none()
+        let tool_calls_json = (!self.native.has_kiro_credits() && self.native.snapshot().is_none())
             .then(|| self.tool_calls.snapshot_json())
             .flatten();
         let mut snapshot = match self.usage_snapshot() {
@@ -493,6 +490,10 @@ impl CostAccumulator {
             agent_active_ms: self.active_time.total(),
             ..Default::default()
         })
+    }
+
+    fn provider_credit_records(&self) -> Vec<boss_engine_storage_values::provider_credits::ProviderCreditRecord> {
+        self.native.provider_credit_records()
     }
 
     fn merge_from(&mut self, other: &Self) {
@@ -677,13 +678,14 @@ impl TranscriptCostTail {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, bon::Builder)]
 struct RunCostTail {
     tails: BTreeMap<PathBuf, TranscriptCostTail>,
     parent_path: Option<PathBuf>,
     subagents_unreadable_reason: Option<String>,
     warned_subagents_reason: Option<String>,
     capture_provider_usage: Option<bool>,
+    had_provider_credits: bool,
 }
 
 impl RunCostTail {
@@ -723,6 +725,9 @@ impl RunCostTail {
         }
         for value in values {
             state.accumulator.ingest(path, &value, capture_provider_usage);
+        }
+        if let Some(session_json) = read_kiro_session_json(path, containment_root).await {
+            state.accumulator.native.observe_kiro_session_json(path, &session_json);
         }
         Ok(full_replacement)
     }
@@ -795,7 +800,7 @@ impl RunCostTail {
         self.subagents_unreadable_reason.as_deref()
     }
 
-    fn snapshot(&self) -> Option<RunCostSnapshot> {
+    fn combined_accumulator(&self) -> CostAccumulator {
         let mut combined = CostAccumulator::default();
         // Fold subagent tails first and the parent tail last so the parent's
         // observed model wins deterministically over any subagent model.
@@ -814,6 +819,11 @@ impl RunCostTail {
             // become the run's first call or peak.
             combined.context = parent_state.accumulator.context.clone();
         }
+        combined
+    }
+
+    fn snapshot(&self) -> Option<RunCostSnapshot> {
+        let combined = self.combined_accumulator();
         let mut snapshot = combined.snapshot();
         if let Some(reason) = &self.subagents_unreadable_reason {
             let snap = snapshot.get_or_insert_with(RunCostSnapshot::default);
@@ -823,6 +833,33 @@ impl RunCostTail {
         }
         snapshot
     }
+
+    fn provider_credit_records(&self) -> Vec<boss_engine_storage_values::provider_credits::ProviderCreditRecord> {
+        self.combined_accumulator().provider_credit_records()
+    }
+}
+
+/// Best-effort read of Kiro's sibling `session.json` beside `messages.jsonl`
+/// for observed `modelId` and optional CLI version, refusing symlinks or paths
+/// outside `containment_root`.
+async fn read_kiro_session_json(transcript_path: &Path, containment_root: Option<&Path>) -> Option<Value> {
+    if transcript_path.file_name().and_then(|name| name.to_str()) != Some("messages.jsonl") {
+        return None;
+    }
+    let session_json = transcript_path.parent()?.join("session.json");
+    let meta = tokio::fs::symlink_metadata(&session_json).await.ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    if let Some(root) = containment_root {
+        let canonical_root = tokio::fs::canonicalize(root).await.ok()?;
+        let canonical_file = tokio::fs::canonicalize(&session_json).await.ok()?;
+        if !canonical_file.starts_with(&canonical_root) {
+            return None;
+        }
+    }
+    let bytes = tokio::fs::read(&session_json).await.ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 fn subagents_dir_for_transcript(transcript_path: &Path) -> Option<PathBuf> {
@@ -973,17 +1010,32 @@ impl RunCostCapture {
             }
             state.warned_subagents_reason = current_reason;
         }
-        let mut snapshot = match state.snapshot() {
-            Some(snapshot) => snapshot,
-            None if full_replacement => RunCostSnapshot::default(),
-            None => return Ok(false),
-        };
-        snapshot.full_replacement |= full_replacement;
-        // Keep the per-execution lock through the DB assignment so two hooks
-        // cannot persist cumulative snapshots out of order.
-        work_db
-            .set_run_cost_snapshot(execution_id, snapshot)
-            .map_err(|error| CaptureError::Transient(error.to_string()))
+        let credit_records = state.provider_credit_records();
+        let sync_credits = !credit_records.is_empty() || (full_replacement && state.had_provider_credits);
+        if !credit_records.is_empty() {
+            state.had_provider_credits = true;
+        } else if full_replacement {
+            state.had_provider_credits = false;
+        }
+        let mut wrote = false;
+        if let Some(mut snapshot) = match state.snapshot() {
+            Some(snapshot) => Some(snapshot),
+            None if full_replacement => Some(RunCostSnapshot::default()),
+            None => None,
+        } {
+            snapshot.full_replacement |= full_replacement;
+            // Keep the per-execution lock through the DB assignment so two hooks
+            // cannot persist cumulative snapshots out of order.
+            wrote |= work_db
+                .set_run_cost_snapshot(execution_id, snapshot)
+                .map_err(|error| CaptureError::Transient(error.to_string()))?;
+        }
+        if sync_credits {
+            wrote |= work_db
+                .sync_provider_credits(execution_id, &credit_records, full_replacement)
+                .map_err(|error| CaptureError::Transient(error.to_string()))?;
+        }
+        Ok(wrote)
     }
 
     pub fn forget(&self, execution_id: &str) {

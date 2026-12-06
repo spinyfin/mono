@@ -653,9 +653,10 @@ fn metrics_scoped(
             *by_stage.entry(run_stage(run)).or_default() += run_fold.finish().total_tokens;
         }
         let one = one.finish();
-        // A family with no recorded run has no measurement either, so it is
-        // unmeasured and not a zero-token family.
-        if !family.runs.is_empty() && one.runs_unmeasured == 0 {
+        // A family with no recorded run, any unmeasured run, or any
+        // credit-billed run has no complete token measurement and is never
+        // counted as a zero-token family.
+        if !family.runs.is_empty() && one.runs_unmeasured == 0 && one.runs_excluded_credit_billed == 0 {
             measured_tokens += one.total_tokens as u64;
             measured_families += 1;
             if let Some(output) = one.output_tokens.and_then(|v| u64::try_from(v).ok()) {
@@ -801,7 +802,8 @@ fn affected_stage_run_stats(qualifying: &[&FamilyOutcomeRecord], scope: StageSco
             let mut one = RunFold::default();
             fold_record(&mut one, run, false, &mut gaps);
             let finished = one.finish();
-            if finished.runs_unmeasured == 0 {
+            if finished.runs_measured > 0 && finished.runs_unmeasured == 0 && finished.runs_excluded_credit_billed == 0
+            {
                 measured_tokens.push(finished.total_tokens);
             } else {
                 runs_unmeasured += 1;
@@ -2289,5 +2291,47 @@ mod tests {
         assert_eq!(legacy.overall.arms[0].unknown_qualification_runs, 2);
         assert_eq!(legacy.overall.arms[0].qualifying_events_per_day, None);
         assert_eq!(legacy.overall.arms[0].comparison_projection.days_remaining, Some(14.0));
+    }
+
+    #[test]
+    fn kiro_families_are_excluded_as_not_applicable_even_for_all_driver_experiments() {
+        let mut claude_t = family(&[arm_val("treatment")]);
+        claude_t.first_driver = Some("claude".into());
+        claude_t.merged = true;
+        claude_t.runs = vec![staged_run("r_c_t", "filed_work", Some(1_000))];
+
+        let mut claude_c = family(&[arm_val("control")]);
+        claude_c.first_driver = Some("claude".into());
+        claude_c.merged = true;
+        claude_c.runs = vec![staged_run("r_c_c", "filed_work", Some(2_000))];
+
+        let mut kiro_t = family(&[arm_val("treatment")]);
+        kiro_t.first_driver = Some(boss_protocol::DRIVER_SLUG_KIRO.into());
+        kiro_t.merged = true;
+        let mut kiro_run = staged_run("r_k_t", "filed_work", None);
+        kiro_run.driver = Some(boss_protocol::DRIVER_SLUG_KIRO.into());
+        kiro_t.runs = vec![kiro_run];
+
+        // Even with `applicable_drivers: None` (ApplicableDrivers::All), Kiro
+        // is left out on the existing `not_applicable` count and never enters
+        // either arm or dilutes tokens per merged family.
+        let report = build_experiment_outcomes(Some("any_token_experiment"), &[claude_t, claude_c, kiro_t.clone()]);
+        assert_eq!(report.not_applicable_families, 1);
+        assert_eq!(report.arms[0].outcomes.families, 1);
+        assert_eq!(report.arms[1].outcomes.families, 1);
+        assert_eq!(report.arms[0].outcomes.tokens_per_merged_family, Some(1_000.0));
+        assert_eq!(report.arms[1].outcomes.tokens_per_merged_family, Some(2_000.0));
+        assert!(
+            report.arms[0]
+                .by_driver
+                .iter()
+                .all(|driver| driver.driver != boss_protocol::DRIVER_SLUG_KIRO)
+        );
+
+        // And in the unexperimented all-families view, Kiro is never counted as
+        // a 0-token merged family.
+        let all = build_experiment_outcomes(None, &[kiro_t]);
+        assert_eq!(all.arms[0].outcomes.tokens_per_merged_family, None);
+        assert_eq!(all.arms[0].outcomes.merged_families_tokens_unmeasured, 1);
     }
 }
