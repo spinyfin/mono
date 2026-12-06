@@ -23,12 +23,15 @@ pub fn compose_prompt(db: &WorkDb, event: &GatekeeperEvent) -> Result<String> {
     compose_turn_prompt(db, event, None, None)
 }
 
-#[derive(Default)]
+#[derive(Default, bon::Builder)]
+#[builder(on(String, into))]
 struct HandoffSyncState {
     generation_id: Option<String>,
+    #[builder(default)]
     start_brief_delivered: bool,
     start_brief_intent_id: Option<u64>,
     last_delivered_handoff_write_id: Option<String>,
+    last_delivered_handoff_intent_id: Option<u64>,
     last_delivered_unreadable: Option<String>,
 }
 
@@ -36,6 +39,7 @@ struct SyncSnapshot {
     start_brief_delivered: bool,
     start_brief_intent_id: Option<u64>,
     last_delivered_handoff_write_id: Option<String>,
+    last_delivered_handoff_intent_id: Option<u64>,
     last_delivered_unreadable: Option<String>,
 }
 
@@ -103,13 +107,20 @@ impl BgCoordinatorDispatcher {
                 .and_then(|record| record.start_brief_intent_id)
                 .or(session.record.start_brief_intent_id);
             let mut last_write_id = persisted
-                .and_then(|record| record.last_delivered_handoff_write_id)
+                .as_ref()
+                .and_then(|record| record.last_delivered_handoff_write_id.clone())
                 .or_else(|| session.record.last_delivered_handoff_write_id.clone());
+            let mut last_handoff_intent_id = persisted
+                .and_then(|record| record.last_delivered_handoff_intent_id)
+                .or(session.record.last_delivered_handoff_intent_id);
+            let mut needs_persist = false;
             // If the turn carrying the start brief was withdrawn before dispatch
             // (for example `WithdrawReason::StaleOnRestart` on catch-up or a
             // pre-dispatch cancel), the adopted generation never received the
             // handoff, guidance, or notes credential — reset so the next turn
-            // delivers the full start brief.
+            // delivers the full start brief. Likewise, if a later delta-only
+            // handoff turn was withdrawn before dispatch, clear the write marker
+            // so the next turn re-delivers the delta.
             if start_brief_delivered
                 && let Some(intent_id) = start_brief_intent_id
                 && self.intent_withdrawn_before_dispatch(&session.record.generation_id, intent_id)?
@@ -117,17 +128,29 @@ impl BgCoordinatorDispatcher {
                 start_brief_delivered = false;
                 start_brief_intent_id = None;
                 last_write_id = None;
-                if let Err(error) =
-                    self.db
-                        .record_bg_coordinator_handoff_sync(&session.record.generation_id, false, None, None)
-                {
-                    tracing::warn!(
-                        ?error,
-                        generation_id = %session.record.generation_id,
-                        intent_id,
-                        "failed to reset withdrawn background coordinator start-brief sync marker"
-                    );
-                }
+                last_handoff_intent_id = None;
+                needs_persist = true;
+            } else if let Some(intent_id) = last_handoff_intent_id
+                && self.intent_withdrawn_before_dispatch(&session.record.generation_id, intent_id)?
+            {
+                last_write_id = None;
+                last_handoff_intent_id = None;
+                needs_persist = true;
+            }
+            if needs_persist
+                && let Err(error) = self.db.record_bg_coordinator_handoff_sync(
+                    &session.record.generation_id,
+                    start_brief_delivered,
+                    start_brief_intent_id,
+                    last_write_id.as_deref(),
+                    last_handoff_intent_id,
+                )
+            {
+                tracing::warn!(
+                    ?error,
+                    generation_id = %session.record.generation_id,
+                    "failed to reset withdrawn background coordinator handoff sync marker"
+                );
             }
             let mut state = self
                 .handoff_sync
@@ -137,6 +160,7 @@ impl BgCoordinatorDispatcher {
             state.start_brief_delivered = start_brief_delivered;
             state.start_brief_intent_id = start_brief_intent_id;
             state.last_delivered_handoff_write_id = last_write_id;
+            state.last_delivered_handoff_intent_id = last_handoff_intent_id;
             state.last_delivered_unreadable = None;
         }
         let state = self
@@ -147,6 +171,7 @@ impl BgCoordinatorDispatcher {
             start_brief_delivered: state.start_brief_delivered,
             start_brief_intent_id: state.start_brief_intent_id,
             last_delivered_handoff_write_id: state.last_delivered_handoff_write_id.clone(),
+            last_delivered_handoff_intent_id: state.last_delivered_handoff_intent_id,
             last_delivered_unreadable: state.last_delivered_unreadable.clone(),
         })
     }
@@ -206,7 +231,7 @@ impl BgCoordinatorDispatcher {
                     if self.within_post_resolution_grace(event_id)? {
                         return Ok(false);
                     }
-                    return Ok(session.service.cancel_engine_prompt(intent_id).await?);
+                    return self.cancel_intent(session, intent_id).await;
                 }
             }
             return Ok(false);
@@ -222,11 +247,12 @@ impl BgCoordinatorDispatcher {
         Ok(false)
     }
 
-    async fn deliver(&self, session: &Session, event: &GatekeeperEvent) -> Result<()> {
+    pub(super) async fn deliver(&self, session: &Session, event: &GatekeeperEvent) -> Result<()> {
         let SyncSnapshot {
             start_brief_delivered,
             start_brief_intent_id,
             last_delivered_handoff_write_id: last_write_id,
+            last_delivered_handoff_intent_id: last_handoff_intent_id,
             last_delivered_unreadable: last_unreadable,
         } = self.sync_state_for(session)?;
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
@@ -296,6 +322,11 @@ impl BgCoordinatorDispatcher {
         } else {
             start_brief_intent_id
         };
+        let next_handoff_intent_id = if handoff_delta.is_some() || (start_brief.is_some() && next_write_id.is_some()) {
+            Some(intent_id)
+        } else {
+            last_handoff_intent_id
+        };
 
         {
             let mut state = self
@@ -306,6 +337,7 @@ impl BgCoordinatorDispatcher {
             state.start_brief_delivered = true;
             state.start_brief_intent_id = next_brief_intent_id;
             state.last_delivered_handoff_write_id = next_write_id.clone();
+            state.last_delivered_handoff_intent_id = next_handoff_intent_id;
             state.last_delivered_unreadable = next_unreadable;
         }
         if let Err(error) = self.db.record_bg_coordinator_handoff_sync(
@@ -313,6 +345,7 @@ impl BgCoordinatorDispatcher {
             true,
             next_brief_intent_id,
             next_write_id.as_deref(),
+            next_handoff_intent_id,
         ) {
             tracing::warn!(
                 ?error,
@@ -349,43 +382,62 @@ impl BgCoordinatorDispatcher {
         Ok(elapsed < POST_RESOLUTION_GRACE_SECS)
     }
 
+    async fn cancel_intent(&self, session: &Session, intent_id: u64) -> Result<bool> {
+        let cancelled = session.service.cancel_engine_prompt(intent_id).await?;
+        if self.intent_withdrawn_before_dispatch(&session.record.generation_id, intent_id)? {
+            // Hydrate in-memory state if this dispatcher has not yet delivered
+            // on this generation (e.g. an adopted session whose queued intent
+            // is cancelled before the first local `deliver()` call).
+            let _ = self.sync_state_for(session)?;
+            let persist_update = {
+                let mut state = self
+                    .handoff_sync
+                    .lock()
+                    .expect("background handoff sync mutex poisoned");
+                if state.generation_id.as_deref() == Some(session.record.generation_id.as_str()) {
+                    if state.start_brief_intent_id == Some(intent_id) {
+                        state.start_brief_delivered = false;
+                        state.start_brief_intent_id = None;
+                        state.last_delivered_handoff_write_id = None;
+                        state.last_delivered_handoff_intent_id = None;
+                        state.last_delivered_unreadable = None;
+                        Some((false, None, None, None))
+                    } else if state.last_delivered_handoff_intent_id == Some(intent_id) {
+                        state.last_delivered_handoff_write_id = None;
+                        state.last_delivered_handoff_intent_id = None;
+                        state.last_delivered_unreadable = None;
+                        Some((state.start_brief_delivered, state.start_brief_intent_id, None, None))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((brief_delivered, brief_intent_id, write_id, handoff_intent_id)) = persist_update
+                && let Err(error) = self.db.record_bg_coordinator_handoff_sync(
+                    &session.record.generation_id,
+                    brief_delivered,
+                    brief_intent_id,
+                    write_id,
+                    handoff_intent_id,
+                )
+            {
+                tracing::warn!(
+                    ?error,
+                    generation_id = %session.record.generation_id,
+                    intent_id,
+                    "failed to reset cancelled background coordinator handoff sync marker"
+                );
+            }
+        }
+        Ok(cancelled)
+    }
+
     pub async fn cancel(&self, session: &Session, event_id: &str) -> Result<bool> {
         self.observer.unbind(event_id);
         match self.intent_for(session, event_id)? {
-            Some(id) => {
-                let cancelled = session.service.cancel_engine_prompt(id).await?;
-                if self.intent_withdrawn_before_dispatch(&session.record.generation_id, id)? {
-                    let mut should_persist_reset = false;
-                    {
-                        let mut state = self
-                            .handoff_sync
-                            .lock()
-                            .expect("background handoff sync mutex poisoned");
-                        if state.generation_id.as_deref() == Some(session.record.generation_id.as_str())
-                            && state.start_brief_intent_id == Some(id)
-                        {
-                            state.start_brief_delivered = false;
-                            state.start_brief_intent_id = None;
-                            state.last_delivered_handoff_write_id = None;
-                            state.last_delivered_unreadable = None;
-                            should_persist_reset = true;
-                        }
-                    }
-                    if should_persist_reset
-                        && let Err(error) =
-                            self.db
-                                .record_bg_coordinator_handoff_sync(&session.record.generation_id, false, None, None)
-                    {
-                        tracing::warn!(
-                            ?error,
-                            generation_id = %session.record.generation_id,
-                            intent_id = id,
-                            "failed to reset cancelled background coordinator start-brief sync marker"
-                        );
-                    }
-                }
-                Ok(cancelled)
-            }
+            Some(id) => self.cancel_intent(session, id).await,
             None => Ok(false),
         }
     }

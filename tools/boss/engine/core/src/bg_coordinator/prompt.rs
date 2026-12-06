@@ -116,7 +116,9 @@ pub fn compose_bg_start_brief(inputs: BgStartBriefInputs<'_>) -> String {
         ));
     } else if let Some(notes) = existing_notes.map(str::trim).filter(|s| !s.is_empty()) {
         out.push_str("\n### Existing background coordinator notes\n");
-        out.push_str(&crate::coordinator_handoff::render_bg_coordinator_notes_fence(notes));
+        out.push_str(&boss_engine_utils::notes_fence::render_bg_coordinator_notes_fence(
+            notes,
+        ));
     } else {
         out.push_str(
             "\nNO EXISTING NOTES STORED: no previous background coordinator generation has written notes yet.\n",

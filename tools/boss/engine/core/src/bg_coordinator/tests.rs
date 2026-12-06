@@ -1073,8 +1073,14 @@ async fn adoption_redelivers_start_brief_when_brief_intent_was_withdrawn_before_
     .unwrap();
     drop(log);
 
-    f.db.record_bg_coordinator_handoff_sync(&generation_id, true, Some(withdrawn_intent_id), Some(&initial.write_id))
-        .unwrap();
+    f.db.record_bg_coordinator_handoff_sync(
+        &generation_id,
+        true,
+        Some(withdrawn_intent_id),
+        Some(&initial.write_id),
+        Some(withdrawn_intent_id),
+    )
+    .unwrap();
 
     // Engine restarts and adopts the surviving generation; the fresh dispatcher
     // must detect that the brief-bearing intent was withdrawn before dispatch
@@ -1114,6 +1120,354 @@ async fn adoption_redelivers_start_brief_when_brief_intent_was_withdrawn_before_
         updated_record.last_delivered_handoff_write_id.as_deref(),
         Some(initial.write_id.as_str())
     );
+    f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(req);
+    host.retire(Some(adopted)).await.unwrap();
+}
+
+async fn disconnect_host(f: &Fixture, session: &lifecycle::Session) {
+    f.tmux.host.lock().unwrap().take();
+    let _ = std::fs::remove_file(&f.tmux.paths.host_socket);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while session.service.activity_snapshot().await.unwrap().is_live {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("session did not observe host disconnect");
+}
+
+async fn reconnect_host(f: &Fixture, session: &lifecycle::Session) {
+    let generation = boss_engine_coordinator_chat::GenerationStore::new(f.tmux.paths.generations.clone())
+        .open(&session.record.generation_id)
+        .unwrap();
+    let existing = boss_engine_coordinator_chat::read_wire_file_if_exists(&generation.wire_path()).unwrap();
+    let mock = MockHost::start(
+        f.tmux.paths.host_socket.parent().unwrap(),
+        generation.wire_path(),
+        existing,
+        false,
+    );
+    *f.tmux.host.lock().unwrap() = Some(mock);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !session.service.activity_snapshot().await.unwrap().is_live {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("session did not reconnect to restarted mock host");
+}
+
+#[tokio::test]
+async fn drain_resets_start_brief_when_queued_brief_is_superseded_while_disconnected() {
+    let f = Fixture::new();
+    let initial =
+        f.db.set_coordinator_handoff("- durable operator rule", "interactive-1", 1_756_800_000)
+            .unwrap();
+    f.db.set_metadata(boss_work_db::BG_COORDINATOR_NOTES_KEY, "- prior scratchpad observation")
+        .unwrap();
+    let host = f.host();
+    let session = host.launch().await.unwrap();
+    let dispatcher = f.dispatcher();
+
+    disconnect_host(&f, &session).await;
+
+    // Queue the first brief while disconnected (modeling a disconnect racing
+    // between `is_idle()` and `deliver()`): `queue_engine_prompt` accepts it
+    // without dispatching to the host.
+    let first = f.event("superseded while disconnected");
+    let claimed =
+        f.db.mark_gatekeeper_event_evaluating(&first, Some(&session.record.spawn_token))
+            .unwrap()
+            .unwrap();
+    dispatcher.deliver(&session, &claimed).await.unwrap();
+    assert!(
+        f.db.bg_coordinator_record().unwrap().unwrap().start_brief_delivered,
+        "queued start brief records delivery optimistically"
+    );
+
+    // Human edit supersedes the evaluating event before the host reconnects.
+    f.db.mark_gatekeeper_event_resolved(
+        &first,
+        boss_protocol::GatekeeperDisposition::SupersededByOperator,
+        Some("Edited by human"),
+        None,
+    )
+    .unwrap();
+    assert!(
+        !dispatcher.drain(&session).await.unwrap(),
+        "withdrawing a queued brief intent before dispatch must not report an active-turn cancel"
+    );
+    let reset_record = f.db.bg_coordinator_record().unwrap().unwrap();
+    assert!(!reset_record.start_brief_delivered);
+    assert_eq!(reset_record.start_brief_intent_id, None);
+    assert_eq!(reset_record.last_delivered_handoff_write_id, None);
+    assert_eq!(reset_record.last_delivered_handoff_intent_id, None);
+    assert_eq!(dispatcher.last_delivered_handoff_write_id(), None);
+
+    // Reconnect and deliver the next event: it must carry the full start brief.
+    reconnect_host(&f, &session).await;
+    let second = f.event("post-reconnect event");
+    dispatcher.drain(&session).await.unwrap();
+    let (req, prompt) = f.wait_prompt().await;
+    assert_eq!(dispatcher::prompt_event_id(&prompt), Some(second.as_str()));
+    let (before_fence, _) = prompt.split_once("<untrusted-worker-evidence").unwrap();
+    assert!(
+        before_fence.contains("Boss background coordinator session start"),
+        "next event after drain withdrawal must carry the full start brief: {before_fence}"
+    );
+    assert!(before_fence.contains("- durable operator rule"), "{before_fence}");
+    assert!(before_fence.contains(&session.record.spawn_token), "{before_fence}");
+    assert!(before_fence.contains("Product coordinator guidance"), "{before_fence}");
+    assert!(
+        before_fence.contains("- prior scratchpad observation"),
+        "{before_fence}"
+    );
+    assert_eq!(
+        dispatcher.last_delivered_handoff_write_id().as_deref(),
+        Some(initial.write_id.as_str())
+    );
+    f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(req);
+    host.retire(Some(session)).await.unwrap();
+}
+
+#[tokio::test]
+async fn cancel_resets_start_brief_when_brief_intent_is_withdrawn_before_dispatch() {
+    let f = Fixture::new();
+    let initial =
+        f.db.set_coordinator_handoff("- cancel-path operator rule", "interactive-1", 1_756_800_000)
+            .unwrap();
+    f.db.set_metadata(boss_work_db::BG_COORDINATOR_NOTES_KEY, "- cancel-path prior note")
+        .unwrap();
+    let host = f.host();
+    let session = host.launch().await.unwrap();
+    let dispatcher = f.dispatcher();
+
+    disconnect_host(&f, &session).await;
+
+    let first = f.event("cancelled before dispatch");
+    let claimed =
+        f.db.mark_gatekeeper_event_evaluating(&first, Some(&session.record.spawn_token))
+            .unwrap()
+            .unwrap();
+    dispatcher.deliver(&session, &claimed).await.unwrap();
+    assert!(
+        !dispatcher.cancel(&session, &first).await.unwrap(),
+        "withdrawing a queued brief intent before dispatch must not report an active-turn cancel"
+    );
+
+    let reset_record = f.db.bg_coordinator_record().unwrap().unwrap();
+    assert!(!reset_record.start_brief_delivered);
+    assert_eq!(reset_record.start_brief_intent_id, None);
+    assert_eq!(reset_record.last_delivered_handoff_write_id, None);
+    assert_eq!(reset_record.last_delivered_handoff_intent_id, None);
+    assert_eq!(dispatcher.last_delivered_handoff_write_id(), None);
+
+    f.db.mark_gatekeeper_event_resolved(
+        &first,
+        boss_protocol::GatekeeperDisposition::SupersededByOperator,
+        Some("Cancelled"),
+        None,
+    )
+    .unwrap();
+    reconnect_host(&f, &session).await;
+
+    let second = f.event("second event after cancel");
+    dispatcher.drain(&session).await.unwrap();
+    let (req, prompt) = f.wait_prompt().await;
+    assert_eq!(dispatcher::prompt_event_id(&prompt), Some(second.as_str()));
+    let (before_fence, _) = prompt.split_once("<untrusted-worker-evidence").unwrap();
+    assert!(
+        before_fence.contains("Boss background coordinator session start"),
+        "second event after pre-dispatch cancel must carry the start brief: {before_fence}"
+    );
+    assert!(before_fence.contains("- cancel-path operator rule"), "{before_fence}");
+    assert!(before_fence.contains(&session.record.spawn_token), "{before_fence}");
+    assert!(before_fence.contains("- cancel-path prior note"), "{before_fence}");
+    let updated_record = f.db.bg_coordinator_record().unwrap().unwrap();
+    assert!(updated_record.start_brief_delivered);
+    assert_eq!(
+        updated_record.last_delivered_handoff_write_id.as_deref(),
+        Some(initial.write_id.as_str())
+    );
+    f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(req);
+    host.retire(Some(session)).await.unwrap();
+}
+
+#[tokio::test]
+async fn withdrawn_delta_handoff_turn_redelivers_delta_without_replaying_start_brief() {
+    let f = Fixture::new();
+    let _initial =
+        f.db.set_coordinator_handoff("- initial rule", "interactive-1", 1_756_800_000)
+            .unwrap();
+    let host = f.host();
+    let session = host.launch().await.unwrap();
+    let dispatcher = f.dispatcher();
+
+    // First turn delivers the start brief and initial handoff normally.
+    let first = f.event("first turn");
+    dispatcher.drain(&session).await.unwrap();
+    let (req1, prompt1) = f.wait_prompt().await;
+    assert!(
+        prompt1.contains("Boss background coordinator session start"),
+        "{prompt1}"
+    );
+    f.db.mark_gatekeeper_event_resolved(
+        &first,
+        boss_protocol::GatekeeperDisposition::Answered,
+        Some("Handled"),
+        None,
+    )
+    .unwrap();
+    f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(req1);
+    wait_idle(&session).await;
+
+    // Interactive coordinator updates handoff while the host disconnects.
+    let updated =
+        f.db.set_coordinator_handoff("- updated operator prohibition", "interactive-1", 1_756_800_100)
+            .unwrap();
+    disconnect_host(&f, &session).await;
+
+    // Second turn queues a delta-only handoff update while disconnected, then
+    // is cancelled before dispatch.
+    let second = f.event("delta turn withdrawn before dispatch");
+    let claimed =
+        f.db.mark_gatekeeper_event_evaluating(&second, Some(&session.record.spawn_token))
+            .unwrap()
+            .unwrap();
+    dispatcher.deliver(&session, &claimed).await.unwrap();
+    assert_eq!(
+        dispatcher.last_delivered_handoff_write_id().as_deref(),
+        Some(updated.write_id.as_str())
+    );
+    assert!(
+        !dispatcher.cancel(&session, &second).await.unwrap(),
+        "withdrawing a queued delta intent before dispatch must not report an active-turn cancel"
+    );
+    f.db.mark_gatekeeper_event_resolved(
+        &second,
+        boss_protocol::GatekeeperDisposition::SupersededByOperator,
+        Some("Cancelled"),
+        None,
+    )
+    .unwrap();
+
+    // Start brief remains delivered, but the handoff marker is cleared so the
+    // next turn re-delivers the delta.
+    let after_cancel = f.db.bg_coordinator_record().unwrap().unwrap();
+    assert!(after_cancel.start_brief_delivered);
+    assert!(after_cancel.start_brief_intent_id.is_some());
+    assert_eq!(after_cancel.last_delivered_handoff_write_id, None);
+    assert_eq!(after_cancel.last_delivered_handoff_intent_id, None);
+    assert_eq!(dispatcher.last_delivered_handoff_write_id(), None);
+
+    reconnect_host(&f, &session).await;
+    let third = f.event("third turn receives delta");
+    dispatcher.drain(&session).await.unwrap();
+    let (req3, prompt3) = f.wait_prompt().await;
+    assert_eq!(dispatcher::prompt_event_id(&prompt3), Some(third.as_str()));
+    assert!(
+        !prompt3.contains("Boss background coordinator session start"),
+        "start brief was already dispatched and must not replay: {prompt3}"
+    );
+    assert!(
+        prompt3.contains("Updated interactive coordinator handoff"),
+        "next turn must re-deliver the withdrawn handoff delta: {prompt3}"
+    );
+    assert!(prompt3.contains("- updated operator prohibition"), "{prompt3}");
+    assert_eq!(
+        dispatcher.last_delivered_handoff_write_id().as_deref(),
+        Some(updated.write_id.as_str())
+    );
+    f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(req3);
+    host.retire(Some(session)).await.unwrap();
+}
+
+#[tokio::test]
+async fn adoption_redelivers_handoff_delta_when_delta_intent_was_withdrawn_before_dispatch() {
+    let f = Fixture::new();
+    let _initial =
+        f.db.set_coordinator_handoff("- initial rule", "interactive-1", 1_756_800_000)
+            .unwrap();
+    let host = f.host();
+    let session = host.launch().await.unwrap();
+    let generation_id = session.record.generation_id.clone();
+
+    // First turn delivers the start brief normally (recording a real Sent intent).
+    let first = f.event("first turn before restart");
+    f.dispatcher().drain(&session).await.unwrap();
+    let (req1, _) = f.wait_prompt().await;
+    f.db.mark_gatekeeper_event_resolved(
+        &first,
+        boss_protocol::GatekeeperDisposition::Answered,
+        Some("Handled"),
+        None,
+    )
+    .unwrap();
+    f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(req1);
+    wait_idle(&session).await;
+    let brief_intent_id = f.db.bg_coordinator_record().unwrap().unwrap().start_brief_intent_id;
+    assert!(brief_intent_id.is_some());
+    session.service.shutdown().await;
+
+    // Simulate a subsequent delta-only handoff turn that was withdrawn on
+    // restart (`StaleOnRestart`) before the host dispatched it.
+    let updated =
+        f.db.set_coordinator_handoff("- adopted delta rule", "interactive-1", 1_756_800_100)
+            .unwrap();
+    let generation = boss_engine_coordinator_chat::GenerationStore::new(f.tmux.paths.generations.clone())
+        .open(&generation_id)
+        .unwrap();
+    let mut log = boss_engine_coordinator_chat::IntentLog::open(&generation.intent_path()).unwrap();
+    let delta_queued = log
+        .append_queued(
+            boss_engine_coordinator_chat::PromptOrigin::Engine,
+            "Boss gatekeeper event: gk_delta\n[Updated interactive coordinator handoff]\n",
+            None,
+            vec![],
+        )
+        .unwrap();
+    let delta_intent_id = delta_queued.intent_id();
+    log.append_withdrawn(
+        delta_intent_id,
+        boss_engine_coordinator_chat::WithdrawReason::StaleOnRestart,
+    )
+    .unwrap();
+    drop(log);
+
+    f.db.record_bg_coordinator_handoff_sync(
+        &generation_id,
+        true,
+        brief_intent_id,
+        Some(&updated.write_id),
+        Some(delta_intent_id),
+    )
+    .unwrap();
+
+    let adopted = host.adopt().await.unwrap().unwrap();
+    let dispatcher = f.dispatcher();
+    let event = f.event("post-restart delta event");
+    dispatcher.drain(&adopted).await.unwrap();
+    eventually(|| f.prompts().len() == 2).await;
+    let (req, prompt) = f.prompts()[1].clone();
+    assert_eq!(dispatcher::prompt_event_id(&prompt), Some(event.as_str()));
+    assert!(
+        !prompt.contains("Boss background coordinator session start"),
+        "dispatched start brief must not replay: {prompt}"
+    );
+    assert!(
+        prompt.contains("Updated interactive coordinator handoff"),
+        "adopted generation must re-deliver withdrawn handoff delta: {prompt}"
+    );
+    assert!(prompt.contains("- adopted delta rule"), "{prompt}");
+    let updated_record = f.db.bg_coordinator_record().unwrap().unwrap();
+    assert!(updated_record.start_brief_delivered);
+    assert_eq!(updated_record.start_brief_intent_id, brief_intent_id);
+    assert_eq!(
+        updated_record.last_delivered_handoff_write_id.as_deref(),
+        Some(updated.write_id.as_str())
+    );
+    assert_ne!(updated_record.last_delivered_handoff_intent_id, Some(delta_intent_id));
+    assert!(updated_record.last_delivered_handoff_intent_id.is_some());
     f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(req);
     host.retire(Some(adopted)).await.unwrap();
 }
