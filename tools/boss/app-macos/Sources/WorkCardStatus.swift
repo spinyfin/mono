@@ -818,6 +818,9 @@ struct WorkCardStatus: Equatable, Identifiable {
             MergePopoverDiagnostics.reportUnknownReviewState(task: task, pr: pr)
             detailLines.append("Review state unknown")
         }
+        if let allowance = task.fileCountAllowance {
+            detailLines.append(allowance.summary)
+        }
         result.detail = detailLines.uniquedLines().joined(separator: "\n")
         result.link = pr
         let isQueuedOrPending = (task.mergeQueueState == "queued"

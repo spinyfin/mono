@@ -165,6 +165,7 @@ pub struct PostMergeReviewFollowup {
 
 /// Everything the orientation section is built from.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 pub struct GuideContext {
     pub root: RootTask,
     /// Resolved from the current automation record when generating the guide.
@@ -177,6 +178,8 @@ pub struct GuideContext {
     pub project: Option<Project>,
     /// Present when this PR is a follow-up to a merged PR's post-merge review.
     pub post_merge_review_followup: Option<PostMergeReviewFollowup>,
+    /// Plain-language small-overage file-count allowance summary, when recorded.
+    pub file_count_allowance: Option<String>,
 }
 
 /// Render the `### Task context` block appended to the prompt.
@@ -290,6 +293,20 @@ pub fn render_guide_context(context: &GuideContext) -> String {
             }
             out.push('\n');
         }
+    }
+
+    if let Some(allowance) = context
+        .file_count_allowance
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str("#### File-count allowance\n\n");
+        let _ = writeln!(out, "- {}", one_line(allowance));
+        out.push_str(
+            "Report this file-count overage plainly in the Orientation section so the reviewer can see that the \
+             PR exceeded the repository file-count limit under the small-overage allowance.\n\n",
+        );
     }
     out
 }
@@ -566,6 +583,19 @@ mod tests {
         assert!(rendered.contains("- Design document: `docs/designs/transport.md` on `main`"));
         assert!(rendered.contains("Retry policy types (done) — builds on (earlier piece)"));
         assert!(rendered.contains("Circuit breaker (todo) — enabled by this change (later piece)"));
+        assert!(!rendered.contains("#### File-count allowance"));
+    }
+
+    #[test]
+    fn file_count_allowance_renders_plainly_when_present() {
+        let context = GuideContext::builder()
+            .root(root())
+            .file_count_allowance("33 / 30 files: within small-overage allowance")
+            .build();
+        let rendered = render_guide_context(&context);
+        assert!(rendered.contains("#### File-count allowance\n\n"));
+        assert!(rendered.contains("- 33 / 30 files: within small-overage allowance\n"));
+        assert!(rendered.contains("Report this file-count overage plainly"));
     }
 
     #[test]

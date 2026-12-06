@@ -614,6 +614,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: family_outcomes::migrate_first_green_at,
         },
         Migration {
+            id: file_count_allowance::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: file_count_allowance::migrate,
+        },
+        Migration {
             id: "20261204_2100_finding_decision_explanations".into(),
             legacy_version: None,
             apply: finding_decision::migrate,

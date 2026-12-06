@@ -160,6 +160,10 @@ impl WorkDb {
         }
         revisions.sort_by(|a, b| a.0.cmp(&b.0));
 
+        let file_count_allowance = file_count_allowance::latest_for_work_item(&conn, root_task_id)
+            .with_context(|| format!("loading file-count allowance for {root_task_id}"))?
+            .map(|allowance| allowance.summary);
+
         let mut project = match root.project_id.as_deref() {
             Some(project_id) => Some(self.project_context(&conn, project_id, root_task_id, slim)?),
             None => None,
@@ -185,6 +189,7 @@ impl WorkDb {
             .revisions(revisions.into_iter().map(|(_, revision)| revision).collect())
             .maybe_project(project)
             .maybe_post_merge_review_followup(post_merge_review_followup)
+            .maybe_file_count_allowance(file_count_allowance)
             .build())
     }
 
@@ -1637,5 +1642,34 @@ mod tests {
             ],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn review_guide_context_includes_latest_file_count_allowance() {
+        let (_dir, db) = open_db();
+        let product_id = create_product(&db);
+        let chore = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(product_id)
+                    .name("Expand wire types")
+                    .description("Add allowance wire fields.")
+                    .build(),
+            )
+            .unwrap();
+        {
+            let conn = db.connect().unwrap();
+            file_count_allowance::record_in_tx(&conn, &chore.id, 32, 30, "exec_1", "2026-12-06T17:30:00Z").unwrap();
+        }
+        let context = db
+            .review_guide_task_context(&chore.id, "https://github.com/acme/widget/pull/9", "head")
+            .unwrap();
+        assert_eq!(
+            context.file_count_allowance.as_deref(),
+            Some("32 / 30 files: within small-overage allowance")
+        );
+        let rendered = boss_review_guide::render_guide_context(&context);
+        assert!(rendered.contains("#### File-count allowance"));
+        assert!(rendered.contains("32 / 30 files: within small-overage allowance"));
     }
 }

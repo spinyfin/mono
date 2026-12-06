@@ -136,6 +136,8 @@ struct WorkTask: Identifiable, Hashable {
     /// blocked merge intent). Mirrors `Task.merge_blocking_state`.
     var mergeBlockingState: WorkMergeBlockingState? = nil
     var mergePopoverStatus: WorkMergePopoverStatus? = nil
+    /// Recorded small-overage file-count allowance. Mirrors `Task.file_count_allowance`.
+    var fileCountAllowance: WorkFileCountAllowance? = nil
     /// Raw GitHub mergeability at last poll, independent of CI, review, and
     /// merge-queue state. One of `"mergeable"`, `"conflicting"`, or
     /// `"unknown"`; `nil` until the first probe completes. This is the only
@@ -1110,5 +1112,34 @@ struct WorkMergePopoverStatus: Hashable {
               let tone = object["tone"] as? String else { return nil }
         return Self(repairReview: WorkMergeRepairReview.parse(object["repair_review"]),
                     summary: summary, detail: detail, tone: tone)
+    }
+}
+
+/// Recorded small-overage file-count allowance (`Task.file_count_allowance`).
+struct WorkFileCountAllowance: Hashable {
+    var files: Int
+    var limit: Int
+    var executionId: String
+    var recordedAt: String
+    var summary: String
+
+    static func parse(_ payload: Any?) -> WorkFileCountAllowance? {
+        guard let object = payload as? [String: Any],
+              let files = (object["files"] as? NSNumber)?.intValue,
+              let limit = (object["limit"] as? NSNumber)?.intValue,
+              let executionId = object["execution_id"] as? String,
+              let recordedAt = object["recorded_at"] as? String,
+              let summary = object["summary"] as? String,
+              !summary.isEmpty
+        else {
+            return nil
+        }
+        return WorkFileCountAllowance(
+            files: files,
+            limit: limit,
+            executionId: executionId,
+            recordedAt: recordedAt,
+            summary: summary
+        )
     }
 }

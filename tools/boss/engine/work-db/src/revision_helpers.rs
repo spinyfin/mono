@@ -1780,6 +1780,7 @@ fn attach_task_projections_with_merge_presentation(
         );
     }
     super::board_patch::attach_conflict_deferral(conn, &mut tasks, &mut chores, "attach_task_derived_projections");
+    crate::file_count_allowance::attach(conn, &mut tasks, &mut chores, "attach_task_derived_projections");
     crate::github_dequeue_identity::attach_in_progress_ci_fix_revision_flag(
         conn,
         &mut tasks,
@@ -1862,6 +1863,7 @@ fn copy_derived_projection_fields(dst: &mut Task, src: &Task) {
     dst.merge_intent = src.merge_intent.clone();
     dst.merge_blocking_state = src.merge_blocking_state.clone();
     dst.merge_popover_status = src.merge_popover_status.clone();
+    dst.file_count_allowance = src.file_count_allowance.clone();
     dst.auto_stop_notice = src.auto_stop_notice.clone();
     dst.ci_failure_classifications = src.ci_failure_classifications.clone();
     dst.ai_reviewing = src.ai_reviewing;

@@ -272,17 +272,23 @@ struct WorkNavigatorReview: View {
     }
 
     static func gateExplanation(_ root: WorkTask) -> String {
+        let base: String
         if root.navigator?.root?.mergeEvidence != nil {
-            return "Merged — review guide and evidence are retained for this completed attempt."
+            base = "Merged — review guide and evidence are retained for this completed attempt."
+        } else {
+            let reason = root.navigator?.root?.reasonLabel ?? root.status.replacingOccurrences(of: "_", with: " ")
+            if let queue = root.mergeQueueState {
+                base = "\(reason) · Merge queue: \(queue). Waiting for the engine to observe the merge."
+            } else if root.isMergeWhenReadyEligible {
+                base = "\(reason). Merge when ready checks the current PR gates and asks for confirmation if revisions remain open. Guide freshness does not grant approval."
+            } else {
+                base = "\(reason). Merge is not currently available; the engine updates readiness as work and checks progress."
+            }
         }
-        let reason = root.navigator?.root?.reasonLabel ?? root.status.replacingOccurrences(of: "_", with: " ")
-        if let queue = root.mergeQueueState {
-            return "\(reason) · Merge queue: \(queue). Waiting for the engine to observe the merge."
+        if let allowance = root.fileCountAllowance {
+            return "\(base) · \(allowance.summary)"
         }
-        if root.isMergeWhenReadyEligible {
-            return "\(reason). Merge when ready checks the current PR gates and asks for confirmation if revisions remain open. Guide freshness does not grant approval."
-        }
-        return "\(reason). Merge is not currently available; the engine updates readiness as work and checks progress."
+        return base
     }
 }
 

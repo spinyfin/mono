@@ -838,6 +838,7 @@ mod executions_runs;
 mod explicit_start_queue;
 mod family_outcomes;
 mod feedback_target;
+pub mod file_count_allowance;
 mod finding_confirmation;
 pub mod finding_decision;
 mod finding_decision_reconcile;
