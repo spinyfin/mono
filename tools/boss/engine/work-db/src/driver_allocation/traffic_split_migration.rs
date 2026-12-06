@@ -300,7 +300,8 @@ mod tests {
         let tx = conn.transaction().unwrap();
         migrate_five_way(&tx).unwrap();
         migrate_five_way(&tx).unwrap();
-        let values: Vec<Option<String>> = tx
+        tx.commit().unwrap();
+        let values: Vec<Option<String>> = conn
             .prepare("SELECT split_at_decision FROM execution_driver_decisions ORDER BY rowid")
             .unwrap()
             .query_map([], |row| row.get(0))
@@ -309,22 +310,19 @@ mod tests {
             .unwrap();
         assert_eq!(values[0], None);
         assert_eq!(values[1].as_deref(), Some("not json"));
+        let existing_raw = values[2].as_deref().unwrap();
+        assert_eq!(existing_raw.matches("\"agy-3p\"").count(), 1);
         assert_eq!(
-            serde_json::from_str::<DriverTrafficSplit>(values[2].as_ref().unwrap()).unwrap(),
+            serde_json::from_str::<DriverTrafficSplit>(existing_raw).unwrap(),
             DriverTrafficSplit::with_agy_3p(10, 20, 30, 35, 5)
         );
+        let migrated_raw = values[3].as_deref().unwrap();
+        assert_eq!(migrated_raw.matches("\"agy-3p\"").count(), 1);
+        let migrated_json: serde_json::Value = serde_json::from_str(migrated_raw).unwrap();
+        assert_eq!(migrated_json["agy-3p"], 0);
         assert_eq!(
-            serde_json::from_str::<DriverTrafficSplit>(values[3].as_ref().unwrap()).unwrap(),
+            serde_json::from_str::<DriverTrafficSplit>(migrated_raw).unwrap(),
             DriverTrafficSplit::new(10, 60, 30, 0)
         );
-        tx.rollback().unwrap();
-        let legacy: String = conn
-            .query_row(
-                "SELECT split_at_decision FROM execution_driver_decisions WHERE rowid = 4",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert!(!legacy.contains("agy-3p"));
     }
 }

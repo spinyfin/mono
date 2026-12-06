@@ -2133,6 +2133,10 @@ fn expired_agy_hold_serializes_pinned_agy_3p_probes_and_clears_on_owner_exit() {
     assert!(!after_first.contains_key(boss_protocol::DRIVER_SLUG_AGY_3P));
     let agy_entry = &after_first[boss_protocol::DRIVER_SLUG_AGY];
     assert_eq!(agy_entry.probe_execution_id.as_deref(), Some(first.id.as_str()));
+    assert_eq!(
+        agy_entry.probe_driver.as_deref(),
+        Some(boss_protocol::DRIVER_SLUG_AGY_3P)
+    );
     assert!(agy_entry.until_epoch_s > now());
 
     // Second pinned agy-3p claim is withheld while first owns the agy probe.
@@ -2151,11 +2155,16 @@ fn expired_agy_hold_serializes_pinned_agy_3p_probes_and_clears_on_owner_exit() {
         "non-owner must fail launch recheck while probe is held",
     );
 
-    // Abandoning the first probe lets the second take over once the hold expires.
+    // Once the agy-3p probe reaches Launched and its probe window elapses,
+    // reconciliation releases the probe reservation without removing the
+    // underlying agy (Gemini-group) entry.
     {
         let conn = db.connect().unwrap();
-        conn.execute("UPDATE work_executions SET status='ready' WHERE id=?1", [&first.id])
-            .unwrap();
+        conn.execute(
+            "UPDATE work_executions SET status='running', started_at='2026-12-06T00:00:00Z' WHERE id=?1",
+            [&first.id],
+        )
+        .unwrap();
         conn.execute(
             "UPDATE metadata SET value=json_set(value, '$.agy.until_epoch_s', ?1) WHERE key='driver_exhaustion'",
             [now() - 1],
@@ -2166,24 +2175,121 @@ fn expired_agy_hold_serializes_pinned_agy_3p_probes_and_clears_on_owner_exit() {
             params![second.id, now() - 1],
         )
         .unwrap();
+        let available = available_drivers(&conn, &[boss_protocol::DRIVER_SLUG_AGY], None).unwrap();
+        assert_eq!(available.available, vec![boss_protocol::DRIVER_SLUG_AGY]);
     }
+    let after_launch_reconcile = db.list_driver_exhaustion().unwrap();
+    let agy_after_launch = after_launch_reconcile
+        .get(boss_protocol::DRIVER_SLUG_AGY)
+        .expect("launched agy-3p probe must not clear the shared agy entry");
+    assert_eq!(agy_after_launch.probe_execution_id, None);
+    assert_eq!(agy_after_launch.probe_driver, None);
+    assert!(agy_after_launch.until_epoch_s <= now());
+
+    // A replacement agy-3p claim can reserve the still-expired agy entry.
     assert_eq!(
         db.claim_execution_for_dispatch(&second.id).unwrap(),
         DispatchClaimOutcome::Won,
-        "abandoned inherited probe must transfer to the replacement agy-3p claim",
+        "replacement agy-3p claim must reserve the expired agy entry",
     );
+    let agy_after_second = &db.list_driver_exhaustion().unwrap()[boss_protocol::DRIVER_SLUG_AGY];
+    assert_eq!(agy_after_second.probe_execution_id.as_deref(), Some(second.id.as_str()));
     assert_eq!(
-        db.list_driver_exhaustion().unwrap()[boss_protocol::DRIVER_SLUG_AGY]
-            .probe_execution_id
-            .as_deref(),
-        Some(second.id.as_str()),
+        agy_after_second.probe_driver.as_deref(),
+        Some(boss_protocol::DRIVER_SLUG_AGY_3P)
     );
 
-    // Clearing the owner's probe via agy-3p also clears the inherited agy entry.
+    // Clearing the owner's probe via agy-3p releases the temporary probe hold
+    // without removing the underlying agy entry.
     clear_own_probe(&db.connect().unwrap(), boss_protocol::DRIVER_SLUG_AGY_3P, &second.id).unwrap();
+    let after_3p_clear = db.list_driver_exhaustion().unwrap();
+    let agy_after_3p_clear = after_3p_clear
+        .get(boss_protocol::DRIVER_SLUG_AGY)
+        .expect("clearing an agy-3p probe must not remove the shared agy entry");
+    assert_eq!(agy_after_3p_clear.probe_execution_id, None);
+    assert_eq!(agy_after_3p_clear.probe_driver, None);
+    assert!(agy_after_3p_clear.until_epoch_s <= now());
+
+    // Only an agy-owned probe clears the agy entry.
+    let agy_task = create_test_chore_manual(&db, &product.id, "pinned agy probe");
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET driver='agy' WHERE id=?1", [&agy_task.id])
+        .unwrap();
+    let agy_exec = create_ready_chore_execution(&db, &agy_task.id);
+    assert_eq!(
+        db.claim_execution_for_dispatch(&agy_exec.id).unwrap(),
+        DispatchClaimOutcome::Won,
+    );
+    let agy_owned = &db.list_driver_exhaustion().unwrap()[boss_protocol::DRIVER_SLUG_AGY];
+    assert_eq!(agy_owned.probe_execution_id.as_deref(), Some(agy_exec.id.as_str()));
+    assert_eq!(agy_owned.probe_driver, None);
+    clear_own_probe(&db.connect().unwrap(), boss_protocol::DRIVER_SLUG_AGY, &agy_exec.id).unwrap();
     assert!(
         !db.list_driver_exhaustion()
             .unwrap()
             .contains_key(boss_protocol::DRIVER_SLUG_AGY)
+    );
+}
+
+#[test]
+fn driver_availability_uses_binding_inherited_deadline_when_agy_outlasts_agy_3p() {
+    let (_dir, db) = open_db();
+    let observed = now();
+    let shorter_3p_reset = observed + 600;
+    let longer_agy_reset = observed + 3600;
+    let snapshot = boss_protocol::DriverQuotaSnapshot {
+        entries: vec![boss_protocol::DriverQuotaEntry {
+            driver: boss_protocol::DRIVER_SLUG_AGY.into(),
+            observed_at_epoch_s: observed,
+            outcome: boss_protocol::DriverQuotaOutcome::Reading(boss_protocol::DriverQuotaReading::from_windows(
+                vec![
+                    boss_protocol::DriverQuotaLimit::builder()
+                        .id("gemini-weekly")
+                        .label("weekly")
+                        .model_group("Gemini Models")
+                        .applies_to_dispatch(true)
+                        .used_percent(100.0)
+                        .window(boss_protocol::DriverQuotaWindow::Weekly)
+                        .resets_at_epoch_s(longer_agy_reset)
+                        .source("agy --print /usage")
+                        .build(),
+                    boss_protocol::DriverQuotaLimit::builder()
+                        .id("3p-5h")
+                        .label("5h")
+                        .model_group("Claude and GPT models")
+                        .applies_to_dispatch(false)
+                        .used_percent(100.0)
+                        .window(boss_protocol::DriverQuotaWindow::from_minutes(300))
+                        .resets_at_epoch_s(shorter_3p_reset)
+                        .source("agy --print /usage")
+                        .build(),
+                ],
+                0,
+            )),
+        }],
+        generated_at_epoch_s: Some(observed),
+        ..Default::default()
+    };
+    assert!(db.record_quota_snapshot(&snapshot, observed).unwrap());
+
+    {
+        let conn = db.connect().unwrap();
+        let dispatch_wait = available_drivers(&conn, &[boss_protocol::DRIVER_SLUG_AGY_3P], None)
+            .unwrap_err()
+            .downcast::<DriverAllocationWait>()
+            .unwrap();
+        assert_eq!(dispatch_wait.until_epoch_s, longer_agy_reset);
+    }
+
+    let expected_until = boss_engine_utils::iso8601::format_epoch_iso8601(longer_agy_reset);
+    let availability = db.driver_availability().unwrap();
+    assert!(
+        availability
+            .exclusions
+            .iter()
+            .any(|line| line == &format!("agy-3p excluded: gated by agy quota hold until {expected_until}")),
+        "presentation exclusion must match dispatch's binding deadline: {:?}",
+        availability.exclusions,
     );
 }
