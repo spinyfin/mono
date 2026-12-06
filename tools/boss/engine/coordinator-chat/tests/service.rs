@@ -490,6 +490,9 @@ async fn unattended_permissions_are_denied_on_live_and_recovered_turns() {
         assert!(service.is_idle().await.unwrap());
         // No human callback or timer is involved: the reply is written from
         // the same host-frame handler that receives/replays the request.
+        // Journal `seq` is the ordering authority; `ts_ms` is wall-clock and
+        // must not be used as a latency bound (clocks step, and a loaded
+        // worker can take more than a few dozen milliseconds to append).
         let records = boss_engine_coordinator_chat::read_wire_file_if_exists(&harness.generation.wire_path()).unwrap();
         let request = records
             .iter()
@@ -500,9 +503,10 @@ async fn unattended_permissions_are_denied_on_live_and_recovered_turns() {
             .find(|r| r.dir == Direction::ToAgent && r.line == permission_cancelled(0))
             .unwrap();
         if !recover {
-            assert!(
-                response.ts_ms - request.ts_ms < 50,
-                "permission denial must be immediate"
+            assert_eq!(
+                response.seq,
+                request.seq + 1,
+                "permission denial must be the next journal record after the request"
             );
         }
         service.shutdown().await;
