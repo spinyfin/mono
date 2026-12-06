@@ -86,7 +86,10 @@ final class AttachmentZoomScrollView: NSScrollView {
         super.layout()
         guard !applyingMode, contentSize != previousSize else { return }
         previousSize = contentSize
-        if mode != .manual { apply(mode == .fit ? .fit : .width) }
+        if mode != .manual {
+            apply(mode == .fit ? .fit : .width)
+            previousSize = contentSize
+        }
     }
 
     func apply(_ action: AttachmentZoomCommand.Action, anchor: NSPoint? = nil) {
@@ -108,10 +111,14 @@ final class AttachmentZoomScrollView: NSScrollView {
         let cursor = window.map { picture.convert($0.mouseLocationOutsideOfEventStream, from: nil) }
         let cursorAnchor = cursor.flatMap { visible.contains($0) ? $0 : nil }
         let center = anchor ?? cursorAnchor ?? NSPoint(x: visible.midX, y: visible.midY)
-        setMagnification(min(max(scale, minMagnification), maxMagnification), centeredAt: center)
+        let initial = min(max(scale, minMagnification), maxMagnification)
+        setMagnification(initial, centeredAt: center)
         if action == .fit || action == .width {
             // Legacy scrollers consume viewport space as they appear or disappear.
-            // Settle both axes before using the final viewport for a fitted mode.
+            // Settle both axes before using the final viewport for a fitted mode,
+            // clamping to the smaller scale if a floating-point boundary ratio
+            // would otherwise bounce between scroller-visible and scroller-hidden.
+            var seen: [CGFloat] = [initial]
             for _ in 0..<3 {
                 tile()
                 let viewport = contentView.frame.size
@@ -119,6 +126,12 @@ final class AttachmentZoomScrollView: NSScrollView {
                 let desired = action == .width ? viewport.width / picture.frame.width : fitted.width / picture.frame.width
                 let bounded = min(max(desired, minMagnification), maxMagnification)
                 guard abs(bounded - magnification) > 0.000001 else { break }
+                if seen.contains(where: { abs($0 - bounded) <= 0.000001 }) {
+                    setMagnification(min(bounded, magnification), centeredAt: center)
+                    tile()
+                    break
+                }
+                seen.append(bounded)
                 setMagnification(bounded, centeredAt: center)
             }
         }

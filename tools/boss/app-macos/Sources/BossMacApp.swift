@@ -111,6 +111,7 @@ struct BossMacApp: App {
         // content can be updated after it opens.
         Window("Boss", id: "async-markdown-viewer") {
             AsyncMarkdownViewerView()
+                .secondaryWindowConfiguration()
         }
         // Inject the viewer VM directly so the window observes its
         // `.loading -> .loaded` transition immediately, rather than waiting
@@ -129,10 +130,13 @@ struct BossMacApp: App {
         // window instead of dispatching to the OS-registered `.md`
         // handler — chore #12 of `project-design-doc-pointer.md`.
         WindowGroup("Design Doc", id: "design-renderer", for: DesignRendererContent.self) { $content in
-            if let content {
-                DesignRendererView(content: content)
-                    .navigationTitle(content.title)
+            Group {
+                if let content {
+                    DesignRendererView(content: content)
+                        .navigationTitle(content.title)
+                }
             }
+            .secondaryWindowConfiguration()
         }
         .environmentObject(chatModel)
         .environment(\.commentBackend, chatModel.commentBridge)
@@ -149,10 +153,13 @@ struct BossMacApp: App {
         // re-invoking "View transcripts" for the same task focuses the
         // existing window instead of spawning a duplicate.
         WindowGroup("Transcripts", id: "transcript-viewer", for: TranscriptViewerRef.self) { $ref in
-            if let ref {
-                TranscriptViewerView(ref: ref)
-                    .environmentObject(chatModel)
+            Group {
+                if let ref {
+                    TranscriptViewerView(ref: ref)
+                        .environmentObject(chatModel)
+                }
             }
+            .secondaryWindowConfiguration()
         }
         .defaultSize(width: 900, height: 640)
 
@@ -163,15 +170,19 @@ struct BossMacApp: App {
         // the same task focuses the existing window instead of spawning a
         // duplicate.
         WindowGroup("Screenshots", id: "attachment-viewer", for: AttachmentViewerRef.self) { $ref in
-            if let ref {
-                AttachmentViewerView(ref: ref)
-                    .environmentObject(chatModel)
+            Group {
+                if let ref {
+                    AttachmentViewerView(ref: ref)
+                        .environmentObject(chatModel)
+                }
             }
+            .secondaryWindowConfiguration()
         }
         .defaultSize(width: 900, height: 640)
 
         Window("Review Terminal", id: "review-terminal") {
             ReviewTerminalView()
+                .secondaryWindowConfiguration()
         }
         .environmentObject(chatModel)
         .environmentObject(chatModel.reviewTerminalVM)
@@ -183,41 +194,48 @@ struct BossMacApp: App {
         // there is one product-scoped notifications surface, not many.
         Window("Notifications", id: "attentions") {
             AttentionsView()
+                .secondaryWindowConfiguration()
         }
         .environmentObject(chatModel)
         .defaultSize(width: 460, height: 560)
 
         Window("Activity", id: "activity") {
             ActivityView()
+                .secondaryWindowConfiguration()
         }
         .environmentObject(chatModel)
         .defaultSize(width: 1100, height: 640)
 
         Window("Metrics", id: "metrics") {
             MetricsViewer()
+                .secondaryWindowConfiguration()
         }
         .environmentObject(chatModel)
         .defaultSize(width: 720, height: 520)
 
         Window("Token Usage", id: "token-usage") {
             TokenUsageWindow()
+                .secondaryWindowConfiguration()
         }
         .environmentObject(chatModel)
         .defaultSize(width: 1180, height: 720)
 
         Window("Gatekeeper Digest", id: "gatekeeper-digest") {
             GatekeeperDigestWindow()
+                .secondaryWindowConfiguration()
         }
         .environmentObject(chatModel)
         .defaultSize(width: 960, height: 680)
 
         Window("UI Stalls", id: "ui-stalls") {
             UIStallsViewer()
+                .secondaryWindowConfiguration()
         }
         .defaultSize(width: 720, height: 520)
 
         Window("Terminal Loop", id: "terminal-loop") {
             TerminalLoopViewer()
+                .secondaryWindowConfiguration()
         }
         .defaultSize(width: 720, height: 540)
     }

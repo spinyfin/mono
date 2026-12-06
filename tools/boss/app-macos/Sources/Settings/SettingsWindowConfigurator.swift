@@ -46,6 +46,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         super.init(window: window)
         window.title = "Settings"
         window.isReleasedWhenClosed = false
+        SecondaryWindowConfiguration.apply(to: window)
         tabs.tabStyle = .toolbar
         // AppKit must preserve the user's size when selecting a different tab.
         tabs.tabView.translatesAutoresizingMaskIntoConstraints = true
@@ -66,6 +67,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    override func showWindow(_ sender: Any?) {
+        if let window {
+            SecondaryWindowConfiguration.apply(to: window)
+        }
+        super.showWindow(sender)
+    }
 
     func windowDidResize(_ notification: Notification) {
         guard let window else { return }
