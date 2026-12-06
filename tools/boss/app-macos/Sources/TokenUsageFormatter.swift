@@ -645,21 +645,30 @@ enum TokenUsageFormatter {
 
     static func driverLabel(_ slug: String?, source: DriverSource? = nil) -> String {
         let name: String
-        switch slug {
-        case "claude": name = "Claude"
-        case "codex": name = "Codex"
-        case "grok": name = "Grok"
-        case "agy": name = "Antigravity"
-        case "kiro": name = "Kiro"
-        case nil, .some(""):
+        if slug == "kiro" {
+            name = "Kiro"
+        } else if let slug, !slug.isEmpty {
+            name = DriverSlug(rawValue: slug)?.displayName ?? slug
+        } else {
             name = "not recorded"
-        case let other?:
-            name = other
         }
         if source == .resolved {
             return "\(name) (current routing)"
         }
         return name
+    }
+
+    /// Driver-group heading when the engine's label is the slug itself
+    /// (`agy-3p`) or missing. A distinct engine label wins so a future
+    /// rename on the wire still shows through.
+    static func driverGroupLabel(value: String, engineLabel: String?) -> String {
+        if let engineLabel, !engineLabel.isEmpty, engineLabel != value {
+            return engineLabel
+        }
+        if value == "(none)" {
+            return "not recorded"
+        }
+        return driverLabel(value)
     }
 
     static func duration(ms: Int64?) -> String {

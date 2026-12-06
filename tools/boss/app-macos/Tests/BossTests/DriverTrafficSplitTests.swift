@@ -50,6 +50,21 @@ final class DriverTrafficSplitTests: XCTestCase {
         )
         XCTAssertNotEqual(configuredOnlyPng, unavailablePng, "All-unavailable state must render its notice")
         XCTAssertNotEqual(effectivePng, unavailablePng, "All-unavailable differs from partial exhaustion")
+
+        let withAgy3p = DriverTrafficSplit(grok: 10, claude: 40, codex: 20, agy: 10, agy3p: 20)
+        let agy3pPng = try renderAndAssertStructure(
+            split: withAgy3p,
+            outputFilename: "driver-split-agy-3p.png"
+        )
+        XCTAssertNotEqual(firstPng, agy3pPng, "Fifth share must change the rendered bar and stepper row")
+    }
+
+    func testAgy3pShareHasItsOwnTintAndDisplayName() {
+        XCTAssertEqual(DriverSlug.agy3p.displayName, "Antigravity (Claude/GPT)")
+        XCTAssertEqual(DriverSlug.agy3p.rawValue, "agy-3p")
+        XCTAssertEqual(DriverSlug.agy.tint, .green)
+        XCTAssertEqual(DriverSlug.agy3p.tint, .teal)
+        XCTAssertNotEqual(DriverSlug.agy.tint, DriverSlug.agy3p.tint)
     }
 
     @MainActor
@@ -113,12 +128,12 @@ final class DriverTrafficSplitTests: XCTestCase {
         model.driverEffectiveRouting = routing
         let view = AnyView(
             DriverTrafficSplitRow().environmentObject(model)
-                .padding(16).frame(width: 540)
+                .padding(16).frame(width: 620)
                 .background(Color(nsColor: .windowBackgroundColor))
         )
         let host = NSHostingView(rootView: view)
         host.appearance = NSAppearance(named: .aqua)
-        host.frame = NSRect(x: 0, y: 0, width: 540, height: 400)
+        host.frame = NSRect(x: 0, y: 0, width: 620, height: 400)
         host.layoutSubtreeIfNeeded()
         let height = host.fittingSize.height
         XCTAssertGreaterThan(height, 120)

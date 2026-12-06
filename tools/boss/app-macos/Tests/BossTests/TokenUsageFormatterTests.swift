@@ -130,6 +130,17 @@ final class TokenUsageFormatterTests: XCTestCase {
         )
         XCTAssertFalse(grok!.display.contains("$0.00"))
 
+        let agy3p = TokenUsageFormatter.usd(
+            estimated: 1.20,
+            partial: false,
+            subscriptionEstimated: 1.20
+        )
+        XCTAssertEqual(
+            agy3p?.text,
+            "est. $1.20 (of which $1.20 API-equivalent for subscription drivers)"
+        )
+        XCTAssertFalse(agy3p!.display.contains("$0.00"))
+
         let hidden = TokenUsageFormatter.usd(
             estimated: nil,
             partial: true,
@@ -490,6 +501,10 @@ final class TokenUsageFormatterTests: XCTestCase {
             .noExperiments
         )
         XCTAssertNil(TokenUsageCapture.parseScene(from: ["Boss", "--capture-token-usage"]))
+        XCTAssertEqual(
+            TokenUsageCapture.parseScene(from: ["Boss", "--capture-token-usage-scene=over-time-agy-3p"]),
+            .overTimeAgy3p
+        )
     }
 
     func testOverlappingExecutionCaveatHasReadableSentenceLabelTooltipAndFooter() {
@@ -640,15 +655,28 @@ final class TokenUsageFormatterTests: XCTestCase {
         XCTAssertEqual(UsageDimension.pipelineStage.rawValue, "pipeline_stage")
     }
 
-    func testFourDriverLabelsIncludeAntigravity() {
+    func testFiveDriverLabelsIncludeAntigravityClaudeGptShare() {
         XCTAssertEqual(TokenUsageFormatter.driverLabel("claude"), "Claude")
         XCTAssertEqual(TokenUsageFormatter.driverLabel("codex"), "Codex")
         XCTAssertEqual(TokenUsageFormatter.driverLabel("grok"), "Grok")
         XCTAssertEqual(TokenUsageFormatter.driverLabel("agy"), "Antigravity")
+        XCTAssertEqual(TokenUsageFormatter.driverLabel("agy-3p"), "Antigravity (Claude/GPT)")
         XCTAssertEqual(TokenUsageFormatter.driverLabel(nil), "not recorded")
         XCTAssertEqual(
-            TokenUsageFormatter.driverLabel("claude", source: .resolved),
-            "Claude (current routing)"
+            TokenUsageFormatter.driverLabel("agy-3p", source: .resolved),
+            "Antigravity (Claude/GPT) (current routing)"
+        )
+        XCTAssertEqual(
+            TokenUsageFormatter.driverGroupLabel(value: "agy-3p", engineLabel: "agy-3p"),
+            "Antigravity (Claude/GPT)"
+        )
+        XCTAssertEqual(
+            TokenUsageFormatter.driverGroupLabel(value: "agy-3p", engineLabel: nil),
+            "Antigravity (Claude/GPT)"
+        )
+        XCTAssertEqual(
+            TokenUsageFormatter.driverGroupLabel(value: "(none)", engineLabel: nil),
+            "not recorded"
         )
     }
 

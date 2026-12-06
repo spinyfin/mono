@@ -327,13 +327,10 @@ struct UsageSeriesMapper {
 
     private static func rawGroupLabel(_ key: String, report: TokenUsageSeriesReport) -> String {
         if report.groupBy == .driver, key != Self.allGroupKey {
-            if let engineLabel = report.groupLabels[key], !engineLabel.isEmpty, engineLabel != key {
-                return engineLabel
-            }
-            if key == "(none)" {
-                return "not recorded"
-            }
-            return TokenUsageFormatter.driverLabel(key)
+            return TokenUsageFormatter.driverGroupLabel(
+                value: key,
+                engineLabel: report.groupLabels[key]
+            )
         }
         if let label = report.groupLabels[key], !label.isEmpty { return label }
         return key == Self.allGroupKey ? "All" : key

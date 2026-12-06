@@ -316,6 +316,34 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
         XCTAssertEqual(mapper.groupLabels, ["Antigravity"])
     }
 
+    func testAgy3pDriverGroupGetsItsOwnLabelSeriesAndSubscriptionUsdNote() {
+        let priced = measurement(usd: 1.5, usdPartial: false)
+        let agy3p = measurement(tokens: 800, cacheWrite: nil, partial: true, usd: nil, usdPartial: false)
+        let mapper = makeMapper(report(
+            buckets: [(day0, [cell("claude", measurement: priced), cell("agy-3p", measurement: agy3p)])],
+            groups: ["claude", "agy-3p"],
+            groupBy: .driver,
+            labels: ["claude": "claude", "agy-3p": "agy-3p"]
+        ))
+        XCTAssertEqual(mapper.groupLabels, ["Claude", "Antigravity (Claude/GPT)"])
+        XCTAssertEqual(mapper.tokenBarsByGroup().map(\.series), ["Claude", "Antigravity (Claude/GPT)"])
+        XCTAssertEqual(mapper.tokenBarsByGroup().map(\.seriesKey), ["claude", "agy-3p"])
+        XCTAssertEqual(mapper.usdBars().map(\.seriesKey), ["claude"])
+        XCTAssertTrue(mapper.usdFlags().isEmpty, "subscription-unpriced agy-3p beside a priced driver is not a floor gap")
+        XCTAssertEqual(
+            mapper.hoverUsd(0).rows.map(\.value),
+            ["est. $1.50", "unpriced (subscription)"]
+        )
+        XCTAssertEqual(
+            mapper.hoverUsd(0).rows.map(\.label),
+            ["Claude", "Antigravity (Claude/GPT)"]
+        )
+
+        let fixture = makeMapper(TokenUsageCapture.agy3pFixtureReport())
+        XCTAssertEqual(fixture.groupLabels, ["Claude", "Antigravity (Claude/GPT)"])
+        XCTAssertEqual(fixture.hoverUsd(0).rows.last?.value, "unpriced (subscription)")
+    }
+
     func testUnrecordedDriverGroupUsesEngineNotRecordedLabel() {
         let withEngineLabels = makeMapper(report(
             buckets: [(day0, [cell("claude"), cell("(none)")])],
