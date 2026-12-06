@@ -880,6 +880,10 @@ final class ChatViewModel: ObservableObject {
     /// headless) falls back to [[openDesignDocFallback]].
     var asyncMarkdownViewerOpener: (() -> Void)?
 
+    /// Opens the shared Settings controller, including from the product form's Trunk warning.
+    /// Wired by BossMacApp using the same controller factory as the Settings menu.
+    var settingsWindowOpener: (() -> Void)?
+
     /// Shared state for the `"async-markdown-viewer"` Window scene.
     /// The window observes this object to transition from loading →
     /// loaded/failed without needing to pass content through the

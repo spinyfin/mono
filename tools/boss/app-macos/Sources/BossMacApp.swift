@@ -20,6 +20,10 @@ struct BossMacApp: App {
                 .task {
                     appDelegate.liveWorkerStates = chatModel.liveWorkerStates
                     appDelegate.chatModel = chatModel
+                    chatModel.settingsWindowOpener = { [weak delegate = appDelegate, weak model = chatModel] in
+                        guard let model else { return }
+                        delegate?.settingsWindow(chatModel: model).showWindow(nil)
+                    }
                     // Capture instances do not poll for updates — keep the
                     // quiet background launch free of network activity.
                     if !BossEnginePaths.isIsolatedInstance {
@@ -62,6 +66,12 @@ struct BossMacApp: App {
                     ])
                 }
             }
+            CommandGroup(replacing: .appSettings) {
+                Button("Settings…") {
+                    appDelegate.settingsWindow(chatModel: chatModel).showWindow(nil)
+                }
+                .keyboardShortcut(",", modifiers: .command)
+            }
             CommandGroup(after: .appInfo) {
                 CheckForUpdatesCommand(updateModel: appDelegate.updateModel)
             }
@@ -80,12 +90,6 @@ struct BossMacApp: App {
                 UIStallsCommand()
                 TerminalLoopCommand()
             }
-        }
-
-        Settings {
-            SettingsView()
-                .environmentObject(chatModel)
-                .environmentObject(appDelegate.updateModel)
         }
 
         // Singleton markdown-document window. Two callers open it:
@@ -421,6 +425,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
     }
+    private var settingsController: SettingsWindowController?
+
+    func settingsWindow(chatModel: ChatViewModel) -> SettingsWindowController {
+        if let settingsController { return settingsController }
+        let controller = SettingsWindowController(chatModel: chatModel, updateModel: updateModel)
+        settingsController = controller
+        return controller
+    }
+
     private var pendingMarkdownOpenURLs: [URL] = []
 
     /// Handles the open-document Apple Event — delivered when the app is
@@ -592,7 +605,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if BossRevealCapture.state != nil {
             BossRevealCapture.start(updateModel: updateModel)
         } else if let path = BossCaptureArgs.shared.captureTo {
-            if BossMetricsCapture.enabled {
+            if BossSettingsCapture.enabled {
+                BossSettingsCapture.schedule(delegate: self, to: path, after: BossCaptureArgs.shared.captureAfter)
+            } else if BossMetricsCapture.enabled {
                 BossMetricsCapture.schedule(to: path, after: BossCaptureArgs.shared.captureAfter)
             } else if TokenUsageCapture.enabled {
                 TokenUsageCapture.schedule(to: path, after: BossCaptureArgs.shared.captureAfter)
