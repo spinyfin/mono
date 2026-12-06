@@ -204,6 +204,18 @@ pub fn ab_split_flag_name(key: &str) -> String {
     format!("{key}_ab_split")
 }
 
+/// Whether `flag_name` is a token-experiment flag: either an active
+/// experiment's own key or its `_ab_split` companion.
+///
+/// Derived from [`EXPERIMENT_REGISTRY`] so new experiments are covered
+/// automatically and non-experiment flags (including `token_experiments`)
+/// return `false`.
+pub fn is_token_experiment_flag(flag_name: &str) -> bool {
+    EXPERIMENT_REGISTRY
+        .iter()
+        .any(|spec| spec.key == flag_name || (spec.splits && ab_split_flag_name(spec.key) == flag_name))
+}
+
 /// Retired first window; preserves the historical Claude-only read filter.
 const RETIRED_CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT: &str = "claude_lean_environment";
 
@@ -2445,5 +2457,23 @@ mod tests {
                 .resolve_experiment_arms(|_| 90)
                 .is_treated(SLIM_WORKER_BRIEF_EXPERIMENT)
         );
+    }
+
+    #[test]
+    fn is_token_experiment_flag_derives_from_registry_and_excludes_non_experiments() {
+        for spec in EXPERIMENT_REGISTRY.iter() {
+            assert!(is_token_experiment_flag(spec.key), "{}", spec.key);
+            let split = ab_split_flag_name(spec.key);
+            assert_eq!(is_token_experiment_flag(&split), spec.splits, "{split}");
+        }
+        for non_experiment in [
+            "token_experiments",
+            "coordinator_experiment_flags",
+            "background_coordinator",
+            "worker_rpc_tier",
+            "not_a_real_flag",
+        ] {
+            assert!(!is_token_experiment_flag(non_experiment), "{non_experiment}");
+        }
     }
 }

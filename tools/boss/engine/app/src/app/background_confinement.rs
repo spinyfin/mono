@@ -22,87 +22,116 @@ impl ServerState {
         request: &FrontendRequest,
     ) -> Option<WorkerTierDenial> {
         use FrontendRequest as R;
+        use boss_protocol::CoordinatorAccess;
         // If kernel identity lookup fails while an unattended session exists,
         // do not let that session fall through to the legacy human surface.
         let background = matches!(peer, PeerClass::BackgroundCoordinator)
             || (peer_pid.is_none() && self.current_bg_coordinator_pid().is_some());
-        let human_only = matches!(
-            request,
-            R::SetFeatureFlag { .. }
-                | R::UnsetFeatureFlag { .. }
-                | R::SetDriverTrafficSplit { .. }
-                | R::SetCodexSolPercentage { .. }
-        );
-        let interactive = human_only
+        let interactive = !background
             && self
                 .current_boss_pid()
                 .zip(peer_pid)
                 .is_some_and(|(root, pid)| is_descendant_of_any(pid, &[root]));
-        let reason = if human_only && (background || interactive) {
-            WorkerTierDenialReason::HumanOnly
-        } else if background {
-            if background_read(request) {
-                return None;
+        let (reason, message) = match boss_protocol::request_contract(request).coordinator {
+            CoordinatorAccess::HumanOnly if background || interactive => (
+                WorkerTierDenialReason::HumanOnly,
+                "This action requires the human; coordinator sessions cannot authorize it.".to_owned(),
+            ),
+            CoordinatorAccess::TokenExperimentFlagOnly if background => (
+                WorkerTierDenialReason::HumanOnly,
+                "This action requires the human; coordinator sessions cannot authorize it.".to_owned(),
+            ),
+            CoordinatorAccess::TokenExperimentFlagOnly if interactive => {
+                let flag_name = match request {
+                    R::SetFeatureFlag { name, .. } | R::UnsetFeatureFlag { name, .. } => name.as_str(),
+                    _ => unreachable!("TokenExperimentFlagOnly only applies to SetFeatureFlag/UnsetFeatureFlag"),
+                };
+                if !self
+                    .feature_flags
+                    .is_enabled(boss_feature_flags::COORDINATOR_EXPERIMENT_FLAGS_FLAG)
+                {
+                    (
+                        WorkerTierDenialReason::HumanOnly,
+                        format!(
+                            "Coordinator sessions may not change feature flags while {} is switched off; this action requires the human.",
+                            boss_feature_flags::COORDINATOR_EXPERIMENT_FLAGS_FLAG
+                        ),
+                    )
+                } else if !boss_feature_flags::is_token_experiment_flag(flag_name) {
+                    (
+                        WorkerTierDenialReason::HumanOnly,
+                        format!(
+                            "Coordinator sessions may only change token-experiment flags; '{flag_name}' is not an experiment flag and requires the human."
+                        ),
+                    )
+                } else {
+                    return None;
+                }
             }
-            if matches!(peer, PeerClass::BackgroundCoordinator)
-                && gatekeeper::is_event_mutation(request)
-                && self
-                    .bg_coordinator_event
-                    .lock()
-                    .expect("background event mutex poisoned")
-                    .is_some()
-                && !critical_write(request)
-                && !matches!(request, R::RequestExecution { input } if input.force || input.bypass_dispatch_pause)
-            {
-                return None;
-            }
-            // These human-only boundaries remain closed for background sessions.
-            // Pending questions are resolved via ResolveGatekeeperEvent, never
-            // AnswerOperatorQuestion.
-            if critical_write(request)
-                || matches!(
-                    request,
-                    R::MergeWhenReady { .. }
-                        | R::SetDispatchPaused { .. }
-                        | R::Shutdown { .. }
-                        | R::UnpopulateProject { .. }
-                        | R::CreateProject { .. }
-                        | R::RegisterAppSession
-                        | R::RecreateCoordinator { .. }
-                        | R::CoordinatorChat { .. }
-                        | R::SetCoordinatorHandoff { .. }
-                        | R::AnswerOperatorQuestion { .. }
-                        | R::RequestExecution {
-                            input: boss_protocol::RequestExecutionInput {
-                                bypass_dispatch_pause: true,
-                                ..
+            CoordinatorAccess::HumanOnly | CoordinatorAccess::TokenExperimentFlagOnly => return None,
+            CoordinatorAccess::Allow if background => {
+                if background_read(request) {
+                    return None;
+                }
+                if matches!(peer, PeerClass::BackgroundCoordinator)
+                    && gatekeeper::is_event_mutation(request)
+                    && self
+                        .bg_coordinator_event
+                        .lock()
+                        .expect("background event mutex poisoned")
+                        .is_some()
+                    && !critical_write(request)
+                    && !matches!(request, R::RequestExecution { input } if input.force || input.bypass_dispatch_pause)
+                {
+                    return None;
+                }
+                // These human-only boundaries remain closed for background sessions.
+                // Pending questions are resolved via ResolveGatekeeperEvent, never
+                // AnswerOperatorQuestion.
+                if critical_write(request)
+                    || matches!(
+                        request,
+                        R::MergeWhenReady { .. }
+                            | R::SetDispatchPaused { .. }
+                            | R::Shutdown { .. }
+                            | R::UnpopulateProject { .. }
+                            | R::CreateProject { .. }
+                            | R::RegisterAppSession
+                            | R::RecreateCoordinator { .. }
+                            | R::CoordinatorChat { .. }
+                            | R::SetCoordinatorHandoff { .. }
+                            | R::AnswerOperatorQuestion { .. }
+                            | R::RequestExecution {
+                                input: boss_protocol::RequestExecutionInput {
+                                    bypass_dispatch_pause: true,
+                                    ..
+                                }
                             }
-                        }
-                        | R::RequestExecution {
-                            input: boss_protocol::RequestExecutionInput { force: true, .. }
-                        }
-                )
-            {
-                WorkerTierDenialReason::HumanOnly
-            } else {
-                // Deny by default, including generic patches, bulk creation,
-                // ordinary worker control and every future RPC. No mutation is
-                // safe until an active-event transaction records its audit action.
-                WorkerTierDenialReason::BackgroundEventRequired
+                            | R::RequestExecution {
+                                input: boss_protocol::RequestExecutionInput { force: true, .. }
+                            }
+                    )
+                {
+                    (
+                        WorkerTierDenialReason::HumanOnly,
+                        "This action requires the human; coordinator sessions cannot authorize it.".to_owned(),
+                    )
+                } else {
+                    // Deny by default, including generic patches, bulk creation,
+                    // ordinary worker control and every future RPC. No mutation is
+                    // safe until an active-event transaction records its audit action.
+                    (
+                        WorkerTierDenialReason::BackgroundEventRequired,
+                        "Background mutations require an audited active event; this route is closed.".to_owned(),
+                    )
+                }
             }
-        } else {
-            return None;
+            CoordinatorAccess::Allow => return None,
         };
         Some(WorkerTierDenial {
             verb: variant_name(request),
             reason,
-            message: match reason {
-                WorkerTierDenialReason::HumanOnly => {
-                    "This action requires the human; coordinator sessions cannot authorize it."
-                }
-                _ => "Background mutations require an audited active event; this route is closed.",
-            }
-            .to_owned(),
+            message,
             use_instead: None,
         })
     }

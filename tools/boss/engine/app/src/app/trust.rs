@@ -266,6 +266,35 @@ impl ServerState {
         }
     }
 
+    /// Classify the caller surface for a feature-flag audit entry:
+    /// `"human_app"`, `"coordinator"`, or `"terminal"` (plus `"worker"` /
+    /// `"progression"` / `"background_coordinator"` if ever reached).
+    pub fn flag_change_caller_class(&self, peer_pid: Option<libc::pid_t>, source: &str) -> &'static str {
+        match self.classify_peer(peer_pid) {
+            PeerClass::Worker { .. } => "worker",
+            PeerClass::Progression { .. } => "progression",
+            PeerClass::BackgroundCoordinator => "background_coordinator",
+            PeerClass::Other => {
+                if self
+                    .current_boss_pid()
+                    .zip(peer_pid)
+                    .is_some_and(|(root, pid)| is_descendant_of_any(pid, &[root]))
+                {
+                    "coordinator"
+                } else if self
+                    .current_app_pid()
+                    .zip(peer_pid)
+                    .is_some_and(|(app, pid)| pid == app || is_descendant_of_any(pid, &[app]))
+                    || (peer_pid.is_none() && source == "macos-app")
+                {
+                    "human_app"
+                } else {
+                    "terminal"
+                }
+            }
+        }
+    }
+
     /// Decide whether `request` may run on a connection classified as
     /// `peer_class`, returning the typed refusal when it may not.
     ///
