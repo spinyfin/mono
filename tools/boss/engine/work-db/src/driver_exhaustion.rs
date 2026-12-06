@@ -409,13 +409,9 @@ pub(crate) fn available_drivers<'a>(
     let entries = load_and_reconcile_exhaustion(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let credentials = super::driver_credentials::active(conn)?;
-    let (available, exhausted): (Vec<_>, Vec<_>) = drivers
-        .iter()
-        .copied()
-        .partition(|driver| {
-            !credentials.contains_key(*driver)
-                && driver_blocking_until(&entries, driver, probe, now).is_none()
-        });
+    let (available, exhausted): (Vec<_>, Vec<_>) = drivers.iter().copied().partition(|driver| {
+        !credentials.contains_key(*driver) && driver_blocking_until(&entries, driver, probe, now).is_none()
+    });
     let exhausted = exhausted.into_iter().map(str::to_owned).collect();
     if available.is_empty() && !drivers.is_empty() {
         return Err(DriverAllocationWait {
@@ -451,13 +447,9 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
     let entries = load_and_reconcile_exhaustion(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let credentials = super::driver_credentials::active(conn)?;
-    let (available, exhausted): (Vec<_>, Vec<_>) = drivers
-        .iter()
-        .copied()
-        .partition(|driver| {
-            !credentials.contains_key(*driver)
-                && driver_refusal_blocking_until(&entries, driver, probe, now).is_none()
-        });
+    let (available, exhausted): (Vec<_>, Vec<_>) = drivers.iter().copied().partition(|driver| {
+        !credentials.contains_key(*driver) && driver_refusal_blocking_until(&entries, driver, probe, now).is_none()
+    });
     let exhausted = exhausted.into_iter().map(str::to_owned).collect();
     if available.is_empty() && !drivers.is_empty() {
         return Err(DriverAllocationWait {

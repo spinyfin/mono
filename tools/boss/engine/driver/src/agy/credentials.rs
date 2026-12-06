@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use crate::scoped_home::LOGIN_KEYCHAIN_LEAF;
 
 pub(super) const AUTHENTICATED: &str = "ChainedAuth: authenticated via";
-pub(super) const ERROR_PREFIX: &str = "agy credentials missing or invalid in worker home";
+pub(super) const ERROR_PREFIX: &str = "agy credentials missing or invalid";
 pub(super) const FILE_TOKEN_STORAGE: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
 pub(super) const TOKEN_LEAF: &str = ".gemini/antigravity-cli/antigravity-oauth-token";
 pub(super) const OWNER_HELPER_LEAF: &str = "credential-owner.py";
@@ -94,10 +94,14 @@ fn owner_failure(status: std::process::ExitStatus) -> String {
 pub(super) fn validate_bridge(home: &Path, source: Option<&Path>) -> anyhow::Result<()> {
     let source = source.ok_or_else(|| DriverCredentialsUnavailable::new("agy", "host login keychain is missing"))?;
     let bridge = home.join(LOGIN_KEYCHAIN_LEAF);
-    let target = fs::read_link(&bridge)
-        .with_context(|| format!("{ERROR_PREFIX}: login keychain bridge is missing or is not a symlink"))?;
+    let target = fs::read_link(&bridge).map_err(|_| {
+        DriverCredentialsUnavailable::new("agy", "login keychain bridge is missing or is not a symlink")
+    })?;
     if target != source {
-        bail!("{ERROR_PREFIX}: login keychain bridge points to a different host store");
+        bail!(DriverCredentialsUnavailable::new(
+            "agy",
+            "login keychain bridge points to a different host store"
+        ));
     }
     let metadata = fs::metadata(&bridge).context(DriverCredentialsUnavailable::new(
         "agy",

@@ -6,13 +6,11 @@ use boss_work_db::DispatchClaimOutcome;
 #[test]
 fn credential_banner_requires_sign_in_and_clears_only_after_probe_recovery() {
     let (state, _dir) = test_server_state();
-    state
-        .work_db
-        .record_driver_credential_failure(&boss_work_db::DriverCredentialsUnavailable::new(
-            "agy",
-            "CLI requested sign-in",
-        ))
-        .unwrap();
+    boss_work_db::test_support::record_driver_credential_failure(
+        &state.work_db,
+        &boss_work_db::DriverCredentialsUnavailable::new("agy", "CLI requested sign-in"),
+    )
+    .unwrap();
     let issues = state.quota_health_issues();
     let issue = issues
         .iter()

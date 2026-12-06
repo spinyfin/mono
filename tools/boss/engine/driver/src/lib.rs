@@ -2120,15 +2120,15 @@ pub trait AgentDriver: Send + Sync {
     }
 
     /// Dialog policy shared by every pane input transport.
-    /// Driver-owned classification of a sign-in dialog, distinct from approvals.
-    fn credential_failure_for_dialog(&self, _marker: &str) -> Option<DriverCredentialsUnavailable> {
-        None
-    }
-
     fn blocking_dialog_markers(&self) -> Vec<String> {
         self.pane_monitor_spec()
             .map(|spec| spec.blocking_dialog_markers)
             .unwrap_or_default()
+    }
+
+    /// Driver-owned classification of a sign-in dialog, distinct from approvals.
+    fn credential_failure_for_dialog(&self, _marker: &str) -> Option<DriverCredentialsUnavailable> {
+        None
     }
 
     /// Whether launch is implemented. Only skeletons opt out; rollout uses the split share (0% = off).

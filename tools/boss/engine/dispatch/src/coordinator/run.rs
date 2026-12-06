@@ -82,6 +82,37 @@ fn pane_spawn_failed_attention_body(
 }
 
 impl ExecutionCoordinator {
+    /// Host-wide credential failure that must not consume item retries.
+    /// Unconfirmed spawn aborts keep the per-item path: the pane may still be live.
+    pub(super) fn credential_failure_to_defer<'a>(
+        &self,
+        err: &'a anyhow::Error,
+    ) -> Option<&'a boss_work_db::DriverCredentialsUnavailable> {
+        if !err.is::<boss_work_db::DriverCredentialsUnavailable>()
+            || !self.work_db.driver_credential_availability_enabled().unwrap_or(false)
+            || self.lifecycle.is_unconfirmed_spawn_abort(err)
+        {
+            return None;
+        }
+        err.downcast_ref()
+    }
+
+    /// Persist the hold and attention. `false` means the caller must use
+    /// per-item failure handling so a DB error cannot requeue this launch forever.
+    pub(super) fn persist_credential_hold(&self, execution_id: &str, err: &anyhow::Error) -> bool {
+        match self.work_db.record_credential_launch_failure(execution_id, err) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::error!(
+                    ?error,
+                    execution_id,
+                    "could not persist driver credential hold and attention"
+                );
+                false
+            }
+        }
+    }
+
     // `change` is `None` for `pr_review` executions that checked out the PR
     // head directly; `Some` for all other executions that created a jj change.
     #[allow(clippy::too_many_arguments)]
@@ -543,20 +574,14 @@ impl ExecutionCoordinator {
                     .await;
             }
             Err(err)
-                if err.is::<boss_work_db::DriverCredentialsUnavailable>()
-                    && self.work_db.driver_credential_availability_enabled().unwrap_or(false)
-                    && !self.lifecycle.is_unconfirmed_spawn_abort(&err) =>
+                if self.credential_failure_to_defer(&err).is_some()
+                    && self.persist_credential_hold(&execution.id, &err) =>
             {
                 let failure = err
                     .downcast_ref::<boss_work_db::DriverCredentialsUnavailable>()
                     .unwrap();
                 tracing::error!(execution_id = %execution.id, error = %format!("{err:#}"),
                     "driver credentials unavailable; sign in on the host; preserving item retries");
-                // Persist the hold before releasing the slot, so other claims cannot
-                // repeatedly select the same unauthenticated driver.
-                if let Err(error) = self.work_db.record_credential_launch_failure(&execution.id, &err) {
-                    tracing::error!(?error, "could not persist driver credential hold and attention");
-                }
                 self.dispatch_events.emit(
                     DispatchEvent::new(Stage::SpawnFailed, DispatchOutcome::Error, &execution.id)
                         .with_work_item(&execution.work_item_id)

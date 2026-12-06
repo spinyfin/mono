@@ -75,6 +75,8 @@ fn record(conn: &Connection, failure: &DriverCredentialsUnavailable, execution_i
 impl WorkDb {
     /// Mirror the live kill switch into allocation's transactional read model.
     /// Retain failures while disabled, so re-enabling cannot forget a bad login.
+    /// Open sign-in attentions follow the switch: they close while it is off
+    /// and are re-filed for still-held launches when it comes back on.
     pub fn set_driver_credential_availability(&self, enabled: bool) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -82,6 +84,34 @@ impl WorkDb {
             "INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             params![DRIVER_CREDENTIAL_AVAILABILITY_FLAG, enabled.to_string()],
         )?;
+        if enabled {
+            for (driver, failure) in load(&tx)? {
+                for execution_id in &failure.executions {
+                    if !row_exists(
+                        &tx,
+                        "SELECT EXISTS(SELECT 1 FROM work_executions WHERE id = ?1)",
+                        &[&execution_id.as_str()],
+                    )? {
+                        continue;
+                    }
+                    crate::attention_filing::upsert_execution_attention_in_tx(
+                        &tx,
+                        execution_id,
+                        DRIVER_CREDENTIAL_ATTENTION_KIND,
+                        &format!("{driver} credentials missing; sign in on the host"),
+                        &format!(
+                            "{}\n\nNew work avoids this driver until an authentication probe succeeds. Item retries are unchanged.",
+                            failure.reason
+                        ),
+                    )?;
+                }
+            }
+        } else {
+            tx.execute(
+                "UPDATE work_attention_items SET status='resolved', resolved_at=?1 WHERE kind=?2 AND status='open'",
+                params![now_string(), DRIVER_CREDENTIAL_ATTENTION_KIND],
+            )?;
+        }
         let mut pending = PendingEvents::new();
         super::driver_exhaustion::refresh_quota_waiters(&tx, &mut pending)?;
         commit_and_publish(tx, pending, self.event_bus())?;
@@ -98,7 +128,7 @@ impl WorkDb {
 
     /// Mark the driver unavailable before releasing the failed launch's lease.
     /// No item status, retry counter, or recovery budget is changed here.
-    pub fn record_driver_credential_failure(&self, failure: &DriverCredentialsUnavailable) -> Result<()> {
+    pub(crate) fn record_driver_credential_failure(&self, failure: &DriverCredentialsUnavailable) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         record(&tx, failure, None)?;

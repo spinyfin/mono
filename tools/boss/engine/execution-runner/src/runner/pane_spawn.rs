@@ -1872,13 +1872,7 @@ impl ExecutionRunner for PaneSpawnRunner {
                     "spawn confirmation failed; reaping the worker pane",
                 );
                 spawner.reap_worker_pane(&execution.id).await;
-                let credential = err
-                    .downcast_ref::<boss_tmux::BlockingDialogOnScreen>()
-                    .and_then(|dialog| driver.credential_failure_for_dialog(&dialog.marker));
-                return Err(match credential {
-                    Some(credential) => err.context(credential),
-                    None => err,
-                });
+                return Err(attach_dialog_credential_failure(err, driver.as_ref()));
             }
         }
 
@@ -2224,6 +2218,47 @@ pub(crate) async fn confirm_local_spawn(
             "spawn confirmation evidence at failure");
     }
     result
+}
+
+/// Attach a typed credential failure when the driver classifies the blocking
+/// dialog as sign-in. The original `BlockingDialogOnScreen` stays on the chain
+/// so spawn confirmation still reaps rather than treating this as an unconfirmed abort.
+fn attach_dialog_credential_failure(err: anyhow::Error, driver: &dyn crate::driver::AgentDriver) -> anyhow::Error {
+    match err
+        .downcast_ref::<boss_tmux::BlockingDialogOnScreen>()
+        .and_then(|dialog| driver.credential_failure_for_dialog(&dialog.marker))
+    {
+        Some(credential) => err.context(credential),
+        None => err,
+    }
+}
+
+#[cfg(test)]
+mod dialog_credential_tests {
+    use super::*;
+    use crate::driver::AgyDriver;
+
+    #[test]
+    fn sign_in_dialog_is_typed_and_still_a_confirmed_spawn_refusal() {
+        let err = anyhow::Error::new(boss_tmux::BlockingDialogOnScreen {
+            marker: crate::driver::agy::SELECT_LOGIN_METHOD.into(),
+        });
+        let err = attach_dialog_credential_failure(err, &AgyDriver::default());
+        assert!(err.is::<crate::driver::DriverCredentialsUnavailable>(), "{err:#}");
+        // The dialog cause stays on the chain, so confirmation reaps the pane
+        // instead of treating this as an unconfirmed spawn abort.
+        assert!(err.is::<boss_tmux::BlockingDialogOnScreen>(), "{err:#}");
+    }
+
+    #[test]
+    fn approval_dialog_is_not_a_credential_failure() {
+        let err = anyhow::Error::new(boss_tmux::BlockingDialogOnScreen {
+            marker: "Run this command?".into(),
+        });
+        let err = attach_dialog_credential_failure(err, &AgyDriver::default());
+        assert!(!err.is::<crate::driver::DriverCredentialsUnavailable>(), "{err:#}");
+        assert!(err.is::<boss_tmux::BlockingDialogOnScreen>(), "{err:#}");
+    }
 }
 
 fn with_launcher_diagnostics(result: Result<()>, home: &Path) -> Result<()> {

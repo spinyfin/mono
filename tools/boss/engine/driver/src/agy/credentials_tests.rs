@@ -94,7 +94,9 @@ fn owner_exit_codes_name_the_failure_stage_without_secrets() {
 fn sign_in_dialog_is_typed_but_approval_dialogs_are_not_credentials() {
     use crate::AgentDriver;
     let driver = crate::AgyDriver::default();
-    let error = driver.credential_failure_for_dialog("Select login method:").unwrap();
+    let error = driver
+        .credential_failure_for_dialog(crate::agy::SELECT_LOGIN_METHOD)
+        .unwrap();
     assert_eq!(error.driver, "agy");
     assert!(error.reason.contains("sign-in"));
     assert!(driver.credential_failure_for_dialog("Run this command?").is_none());
@@ -120,7 +122,18 @@ fn bridge_follows_atomic_replacement_and_rejects_missing_empty_or_wrong_store() 
     fs::rename(&replacement, &host).unwrap();
     validate_bridge(&home, Some(&host)).unwrap();
     assert_eq!(fs::read(&bridge).unwrap(), b"dummy refreshed credential");
-    assert!(validate_bridge(&home, Some(&replacement)).is_err());
+    let wrong_store = validate_bridge(&home, Some(&replacement)).unwrap_err();
+    assert!(
+        wrong_store.is::<crate::DriverCredentialsUnavailable>(),
+        "{wrong_store:#}"
+    );
+    fs::remove_file(&bridge).unwrap();
+    let missing_bridge = validate_bridge(&home, Some(&host)).unwrap_err();
+    assert!(
+        missing_bridge.is::<crate::DriverCredentialsUnavailable>(),
+        "{missing_bridge:#}"
+    );
+    symlink(&host, &bridge).unwrap();
     fs::write(&host, b"").unwrap();
     assert!(
         validate_bridge(&home, Some(&host))

@@ -96,3 +96,36 @@ fn kill_switch_ignores_holds_without_forgetting_them() {
     db.set_driver_credential_availability(true).unwrap();
     assert!(db.driver_credential_failures().unwrap().contains_key("agy"));
 }
+
+#[test]
+fn kill_switch_closes_sign_in_attentions_and_refiles_them_when_reenabled() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let task = create_test_chore(&db, &product.id, "credentials");
+    let execution = create_ready_chore_execution(&db, &task.id);
+    db.record_credential_launch_failure(
+        &execution.id,
+        &anyhow::Error::new(DriverCredentialsUnavailable::new("agy", "missing login")),
+    )
+    .unwrap();
+    assert!(
+        db.list_attention_items(&execution.id)
+            .unwrap()
+            .iter()
+            .any(|item| item.kind == DRIVER_CREDENTIAL_ATTENTION_KIND && item.status == "open")
+    );
+    db.set_driver_credential_availability(false).unwrap();
+    assert!(
+        db.list_attention_items(&execution.id)
+            .unwrap()
+            .iter()
+            .all(|item| item.kind != DRIVER_CREDENTIAL_ATTENTION_KIND || item.status == "resolved")
+    );
+    db.set_driver_credential_availability(true).unwrap();
+    assert!(
+        db.list_attention_items(&execution.id)
+            .unwrap()
+            .iter()
+            .any(|item| item.kind == DRIVER_CREDENTIAL_ATTENTION_KIND && item.status == "open")
+    );
+}

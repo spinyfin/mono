@@ -19,11 +19,7 @@ impl DriverCredentialsUnavailable {
 
 impl std::fmt::Display for DriverCredentialsUnavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{} credentials missing or invalid in worker home: {}",
-            self.driver, self.reason
-        )
+        write!(f, "{} credentials missing or invalid: {}", self.driver, self.reason)
     }
 }
 

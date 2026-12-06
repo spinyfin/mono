@@ -12,61 +12,6 @@ use boss_work_db::DriverAvailability;
 
 const RESET_DEADLINE_ID: &str = "driver_availability_reset";
 
-#[cfg(test)]
-mod credential_tests {
-    use super::*;
-    use boss_engine_driver_quota::{DriverQuotaProbe, QuotaCache};
-    use boss_protocol::{DriverQuotaFailureKind, DriverQuotaOutcome, DriverQuotaReading, DriverQuotaWindow};
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    struct Probe(AtomicBool);
-
-    #[async_trait::async_trait]
-    impl DriverQuotaProbe for Probe {
-        fn driver(&self) -> &'static str {
-            "agy"
-        }
-        async fn probe(&self) -> DriverQuotaOutcome {
-            if self.0.load(Ordering::SeqCst) {
-                DriverQuotaOutcome::Reading(DriverQuotaReading {
-                    windows: Vec::new(),
-                    used_percent: 0.0,
-                    window: DriverQuotaWindow::Weekly,
-                    resets_at_epoch_s: None,
-                    resets_at_text: None,
-                    source: "fixture".into(),
-                })
-            } else {
-                DriverQuotaOutcome::Unavailable {
-                    kind: DriverQuotaFailureKind::NotAuthenticated,
-                    reason: "sign in".into(),
-                }
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn background_recovery_keeps_failed_probes_held_and_restores_a_successful_driver() {
-        let (_dir, db) = boss_work_db::test_support::open_db();
-        let probe = Arc::new(Probe(AtomicBool::new(false)));
-        let quota = QuotaCache::new(vec![probe.clone()]);
-        db.record_driver_credential_failure(&boss_work_db::DriverCredentialsUnavailable::new("agy", "missing"))
-            .unwrap();
-        assert!(!recover_credential_holds(&db, &quota).await.unwrap());
-        assert!(
-            db.driver_availability()
-                .unwrap()
-                .blocked
-                .iter()
-                .any(|block| block.credentials)
-        );
-        probe.0.store(true, Ordering::SeqCst);
-        assert!(recover_credential_holds(&db, &quota).await.unwrap());
-        assert!(db.driver_credential_failures().unwrap().is_empty());
-        assert!(db.driver_availability().unwrap().blocked.is_empty());
-    }
-}
-
 #[derive(Debug, Default)]
 pub(super) struct PublishedAvailability {
     last: StdMutex<Option<AvailabilityFingerprint>>,
@@ -356,5 +301,63 @@ impl ServerState {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+    use boss_engine_driver_quota::{DriverQuotaProbe, QuotaCache};
+    use boss_protocol::{DriverQuotaFailureKind, DriverQuotaOutcome, DriverQuotaReading, DriverQuotaWindow};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Probe(AtomicBool);
+
+    #[async_trait::async_trait]
+    impl DriverQuotaProbe for Probe {
+        fn driver(&self) -> &'static str {
+            "agy"
+        }
+        async fn probe(&self) -> DriverQuotaOutcome {
+            if self.0.load(Ordering::SeqCst) {
+                DriverQuotaOutcome::Reading(DriverQuotaReading {
+                    windows: Vec::new(),
+                    used_percent: 0.0,
+                    window: DriverQuotaWindow::Weekly,
+                    resets_at_epoch_s: None,
+                    resets_at_text: None,
+                    source: "fixture".into(),
+                })
+            } else {
+                DriverQuotaOutcome::Unavailable {
+                    kind: DriverQuotaFailureKind::NotAuthenticated,
+                    reason: "sign in".into(),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn background_recovery_keeps_failed_probes_held_and_restores_a_successful_driver() {
+        let (_dir, db) = boss_work_db::test_support::open_db();
+        let probe = Arc::new(Probe(AtomicBool::new(false)));
+        let quota = QuotaCache::new(vec![probe.clone()]);
+        boss_work_db::test_support::record_driver_credential_failure(
+            &db,
+            &boss_work_db::DriverCredentialsUnavailable::new("agy", "missing"),
+        )
+        .unwrap();
+        assert!(!recover_credential_holds(&db, &quota).await.unwrap());
+        assert!(
+            db.driver_availability()
+                .unwrap()
+                .blocked
+                .iter()
+                .any(|block| block.credentials)
+        );
+        probe.0.store(true, Ordering::SeqCst);
+        assert!(recover_credential_holds(&db, &quota).await.unwrap());
+        assert!(db.driver_credential_failures().unwrap().is_empty());
+        assert!(db.driver_availability().unwrap().blocked.is_empty());
     }
 }

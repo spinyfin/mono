@@ -74,6 +74,14 @@ impl tracing::Subscriber for TraceLog {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
+/// Record a host credential hold without an owning execution.
+pub fn record_driver_credential_failure(
+    db: &WorkDb,
+    failure: &crate::DriverCredentialsUnavailable,
+) -> anyhow::Result<()> {
+    db.record_driver_credential_failure(failure)
+}
+
 /// Run a synchronization callback while holding the database connection.
 /// The callback must not call another operation on this database.
 pub fn with_connection_held(db: &WorkDb, callback: impl FnOnce()) {

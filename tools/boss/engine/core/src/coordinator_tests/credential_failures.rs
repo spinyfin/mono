@@ -110,3 +110,48 @@ async fn disabled_credential_gate_retains_per_item_spawn_failure_handling() {
             .any(|item| item.kind == "pane_spawn_failed")
     );
 }
+
+#[tokio::test]
+async fn persist_failure_uses_per_item_handling_instead_of_requeueing() {
+    let dir = tempdir().unwrap();
+    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    seed_local_claude_driver(&db);
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, product.id.clone(), "Persist failure");
+    db.reconcile_product_executions(&product.id).unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "CREATE TRIGGER reject_credential_hold BEFORE INSERT ON metadata
+             WHEN NEW.key = 'driver_credential_failures'
+             BEGIN SELECT RAISE(ABORT, 'injected persist failure'); END;",
+            [],
+        )
+        .unwrap();
+    let cube = Arc::new(FakeCubeClient::default().with_real_workspace(dir.path()));
+    let runner = Arc::new(FakeExecutionRunner {
+        fail_credentials: true,
+        ..Default::default()
+    });
+    let coordinator = Arc::new(ExecutionCoordinator::new(
+        db.clone(),
+        WorkerPool::new(1),
+        cube,
+        runner.clone(),
+    ));
+    let id = db.list_executions(Some(&chore.id)).unwrap()[0].id.clone();
+    coordinator.kick();
+    wait_for_execution_status(&db, &id, ExecutionStatus::Failed).await;
+    let execution = db.get_execution(&id).unwrap();
+    assert_eq!(execution.pre_start_failure_count, 1);
+    assert!(db.driver_credential_failures().unwrap().is_empty());
+    assert!(
+        db.list_attention_items(&id)
+            .unwrap()
+            .iter()
+            .any(|item| item.kind == "pane_spawn_failed")
+    );
+    coordinator.kick();
+    tokio::task::yield_now().await;
+    assert_eq!(runner.calls.lock().await.len(), 1);
+}

@@ -454,10 +454,7 @@ assert os.read(0, 1) == b'\r'
         assert!(!root.path().join(initial_prompt::DELIVERED_MARKER).exists(), "{mode}");
         assert!(root.path().join(initial_prompt::UNDELIVERED_MARKER).exists(), "{mode}");
         if mode == "auth-missing" {
-            assert!(
-                stderr.contains("agy credentials missing or invalid in worker home"),
-                "{stderr}"
-            );
+            assert!(stderr.contains("agy credentials missing or invalid"), "{stderr}");
         }
         if mode == "absent" {
             assert!(
