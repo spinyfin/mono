@@ -703,6 +703,9 @@ mod tests {
                 crate::driver::Capability::TurnBoundary,
             ])
         }
+        fn sign_in_instructions(&self) -> crate::driver::DriverSignInInstructions {
+            unimplemented!()
+        }
         fn spawn_invocation(&self, _: crate::driver::SpawnRequest<'_>) -> crate::driver::SpawnPlan {
             unimplemented!()
         }

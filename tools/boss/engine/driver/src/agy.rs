@@ -36,8 +36,8 @@ use super::{
 };
 
 mod classify_error;
-mod credentials;
-mod environment;
+pub(crate) mod credentials;
+pub(crate) mod environment;
 mod home;
 mod hooks;
 mod model_menu;
@@ -183,6 +183,54 @@ impl AgentDriver for AgyDriver {
 
     fn natively_owns_model(&self, model: &str) -> bool {
         self.quota_group != AgyQuotaGroup::ThirdParty && self.descriptor().model_menu.accepts_model(model)
+    }
+
+    fn sign_in_instructions(&self) -> crate::DriverSignInInstructions {
+        crate::DriverSignInInstructions {
+            command: "agy".to_owned(),
+            where_to_run: "an interactive terminal on this Mac".to_owned(),
+            steps: vec![
+                "Run `agy` (with no arguments) in an interactive terminal on this Mac.".to_owned(),
+                "Complete the interactive Google sign-in flow when prompted.".to_owned(),
+                "Confirm `agy models` authenticates via your login keychain, then exit `agy`.".to_owned(),
+            ],
+            supports_interactive_terminal_launch: true,
+        }
+    }
+
+    fn classify_auth_failure(&self, raw_output: &str) -> Option<crate::DriverAuthFailure> {
+        const MARKERS: &[&str] = &[
+            credentials::ERROR_PREFIX,
+            "unauthenticated",
+            "authentication required",
+            "authentication failed",
+            "invalid_grant",
+            "invalid api key",
+            "api key not valid",
+            "not logged in",
+            "login required",
+            "oauth token",
+            "token expired",
+            "expired token",
+            "unauthorized",
+        ];
+        crate::auth::match_auth_failure(self.descriptor().name, raw_output, MARKERS, true)
+    }
+
+    async fn check_authentication(&self) -> crate::DriverAuthCheckOutcome {
+        let program = crate::auth::default_agy_program();
+        tokio::task::spawn_blocking(move || {
+            let login_keychain = crate::scoped_home::HostToolPaths::resolve()
+                .ok()
+                .and_then(|paths| paths.login_keychain);
+            crate::auth::check_agy_auth(&program, login_keychain.as_deref(), environment::AGY_MODELS_TIMEOUT)
+        })
+        .await
+        .unwrap_or_else(|err| {
+            crate::DriverAuthCheckOutcome::Inconclusive(crate::sanitize_auth_reason(&format!(
+                "agy auth check task failed: {err}"
+            )))
+        })
     }
 
     fn capabilities(&self) -> CapabilitySet {

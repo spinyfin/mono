@@ -112,6 +112,15 @@ impl AgentDriver for CodexShapedDriver {
         CapabilitySet::new([Capability::ProgressObservation, Capability::TurnBoundary])
     }
 
+    fn sign_in_instructions(&self) -> boss_engine_driver::DriverSignInInstructions {
+        boss_engine_driver::DriverSignInInstructions {
+            command: "codex login".to_owned(),
+            where_to_run: "an interactive terminal".to_owned(),
+            steps: vec!["Run `codex login`.".to_owned()],
+            supports_interactive_terminal_launch: true,
+        }
+    }
+
     fn spawn_invocation(&self, _: SpawnRequest<'_>) -> SpawnPlan {
         unimplemented!()
     }
