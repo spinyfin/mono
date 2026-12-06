@@ -311,3 +311,16 @@ sh_test(
         "//.buildkite/steps:upload-failed-test-logs.py",
     ],
 )
+
+sh_test(
+    name = "post_merge_decide_test",
+    size = "small",
+    srcs = ["post_merge_decide_test.sh"],
+    data = [
+        "mac_app_build_decision_test.py",
+        "post_merge_decide_test.py",
+        "//.buildkite:pipeline_ymls",
+        "//.buildkite/steps:mac_app_build_decision.py",
+        "//.buildkite/steps:post_merge_decide.py",
+    ],
+)

@@ -1,7 +1,9 @@
 # Boss/mono Buildkite CI pipeline.
 #
-# Verification steps are declared here so PR, merge-queue, branch, and main
-# webhook builds start them without a serial pipeline-upload hop. Main
+# Verification steps are declared here so PR, merge-queue, and branch
+# builds start them without a serial pipeline-upload hop. Main webhook builds
+# use post-merge-decide to reuse a passed queue build at the exact same SHA,
+# or upload pipeline-post-merge.yml for full verification. Main
 # schedule/ui/api builds exclude those steps (their keys stay reserved) and
 # run boss-release-decide, which uploads pipeline-verify.yml — a release
 # fragment whose verification steps use distinct keys and the same GitHub
@@ -23,6 +25,7 @@
 # (bazel-build-test 16 min, mac-app-build 15 min, checks 8 min), so a cold
 # cache does not reach them.
 #
+# post-merge-decide executes no Bazel actions and bounds its API lookup at 45s.
 # mac-app-build-decide executes nothing remotely. It runs two bazel queries
 # and three git commands, each with a limit of its own that ends in running
 # mac-app-build in full, and its 15 min is above the sum of those limits.
@@ -30,9 +33,10 @@
 steps:
   # Evaluate changes against the main commit's first parent, not origin/main
   # (which already contains this commit). Explicitly enable agent filtering.
+  # Ordinary main webhooks upload this selector after post-merge verification.
   # Set NATIVELINK_GRAFANA_PUBLISH=1 on a main build to force a catch-up publish.
   - label: ":grafana: select NativeLink publication"
-    if: build.branch == "main" && build.pull_request.id == null
+    if: build.branch == "main" && build.pull_request.id == null && (build.source != "webhook" || build.tag != null || build.env("BOSS_SIGNING_PREFLIGHT") == "1" || build.env("BOSS_VERIFY_TAG_CACHE") == "1")
     command: |
       if [[ "${NATIVELINK_GRAFANA_PUBLISH:-}" == "1" ]]; then
         buildkite-agent pipeline upload tools/remote-execution/grafana/pipeline-force.yml
@@ -82,7 +86,7 @@ steps:
 
   - label: ":bazel: bazel-build-test"
     key: "bazel-build-test"
-    if: build.branch != "main" || (build.source != "schedule" && build.source != "ui" && build.source != "api") || build.env("BOSS_SIGNING_PREFLIGHT") == "1"
+    if: build.branch != "main" || (build.source != "webhook" && build.source != "schedule" && build.source != "ui" && build.source != "api") || build.env("BOSS_SIGNING_PREFLIGHT") == "1" || (build.source == "webhook" && (build.tag != null || build.env("BOSS_VERIFY_TAG_CACHE") == "1"))
     command: ".buildkite/steps/bazel-build-test.sh"
     # Retry infrastructure interruptions once; build/test exits 1 and 2 stay failed.
     retry:
@@ -105,8 +109,9 @@ steps:
   # mac-app-build needs an agent on the macos-arm64 queue for as long as its
   # bazel actions take. The step is here, and so always runs, only in a build
   # that can land or release code by itself: the default branch, a merge-queue
-  # branch, a release branch, a tag — except main schedule/ui/api, which
-  # boss-release-decide admits by uploading pipeline-verify.yml. In every
+  # branch, a release branch, a tag — except ordinary main webhooks, which
+  # post-merge-decide admits through pipeline-post-merge.yml, and main
+  # schedule/ui/api, which boss-release-decide admits via pipeline-verify.yml. In every
   # other build mac-app-build-decide (the next step, whose `if` is the
   # opposite of the branch/tag half of this one) uploads it when a changed
   # file is an input of the macOS app or the installer, and otherwise uploads
@@ -114,10 +119,10 @@ steps:
   # mac-app-build runs" in README.md. A copy of this step without the `if`,
   # under the key mac-app-build-branch, is in pipeline-mac-app-build.yml;
   # another copy under mac-app-build-release is in pipeline-verify.yml;
-  # change all three together.
+  # pipeline-post-merge.yml has a fourth copy; change all four together.
   - label: ":apple: mac-app-build"
     key: "mac-app-build"
-    if: (build.branch == "main" || build.branch =~ /^gh-readonly-queue/ || build.branch =~ /^release/ || build.tag != null) && (build.branch != "main" || (build.source != "schedule" && build.source != "ui" && build.source != "api") || build.env("BOSS_SIGNING_PREFLIGHT") == "1")
+    if: (build.branch == "main" || build.branch =~ /^gh-readonly-queue/ || build.branch =~ /^release/ || build.tag != null) && (build.branch != "main" || (build.source != "webhook" && build.source != "schedule" && build.source != "ui" && build.source != "api") || build.env("BOSS_SIGNING_PREFLIGHT") == "1" || (build.source == "webhook" && (build.tag != null || build.env("BOSS_VERIFY_TAG_CACHE") == "1")))
     command: ".buildkite/steps/mac-app-build.sh"
     # Retry infrastructure interruptions once; build/test exits 1 and 2 stay failed.
     retry:
@@ -156,7 +161,7 @@ steps:
 
   - label: ":white_check_mark: checks"
     key: "checks"
-    if: build.branch != "main" || (build.source != "schedule" && build.source != "ui" && build.source != "api") || build.env("BOSS_SIGNING_PREFLIGHT") == "1"
+    if: build.branch != "main" || (build.source != "webhook" && build.source != "schedule" && build.source != "ui" && build.source != "api") || build.env("BOSS_SIGNING_PREFLIGHT") == "1" || (build.source == "webhook" && (build.tag != null || build.env("BOSS_VERIFY_TAG_CACHE") == "1"))
     command: ".buildkite/steps/checks.sh"
     # Retry infrastructure interruptions once; build/test exits 1 and 2 stay failed.
     retry:
@@ -189,3 +194,17 @@ steps:
         - signal_reason: agent_stop
           limit: 2
     timeout_in_minutes: 15
+
+  - label: ":mag: post-merge-decide"
+    key: "post-merge-decide"
+    if: build.branch == "main" && build.source == "webhook" && build.tag == null && build.env("BOSS_SIGNING_PREFLIGHT") != "1" && build.env("BOSS_VERIFY_TAG_CACHE") != "1"
+    command: "python3 .buildkite/steps/post_merge_decide.py"
+    agents:
+      queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"
+    retry:
+      automatic:
+        - exit_status: "*"
+          limit: 2
+        - signal_reason: agent_stop
+          limit: 2
+    timeout_in_minutes: 5
