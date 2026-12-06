@@ -368,14 +368,14 @@ enum BossCardStatusCapture {
         }
     }
 
-    /// Card in AI Review with two named review-batch workers, plus the
-    /// worker popover that lists them. The under-card annotation lines are gone.
+    /// AI Review card with two named review-batch workers, rendered next to
+    /// the worker popover that lists them as repeated single-worker blocks.
     static func startWorkerPopover(path: String) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
         let snap = workerPopoverSnapshot()
         let workerStatus = snap.statuses.first { $0.id == .worker }!
         let view = VStack(alignment: .leading, spacing: 18) {
-            Text("Worker popover lists attached review-batch members").font(.title2.bold())
+            Text("Worker popover repeats the single-worker block per attached worker").font(.title2.bold())
             HStack(alignment: .top, spacing: 24) {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("AI Review card — worker icon carries the count").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
@@ -396,10 +396,10 @@ enum BossCardStatusCapture {
             Spacer(minLength: 0)
         }
         .padding(24)
-        .frame(width: 780, height: 420, alignment: .topLeading)
+        .frame(width: 780, height: 720, alignment: .topLeading)
         .background(Color(nsColor: .windowBackgroundColor))
         let captureWindow = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 780, height: 420),
+            contentRect: NSRect(x: 0, y: 0, width: 780, height: 720),
             styleMask: [.titled], backing: .buffered, defer: false
         )
         captureWindow.contentView = NSHostingView(rootView: view)

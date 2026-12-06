@@ -64,6 +64,24 @@ extension ChatViewModel {
         return cachedInReviewRevisionsByParentID?[parentID] ?? []
     }
 
+    /// Live states for workers on this parent's revision chain: engine-folded
+    /// in-review revisions plus active (todo/active/blocked) chain members that
+    /// are still changing the PR. Run-id and terminated filtering happen in
+    /// `WorkCardAttachedWorkers.merge`.
+    func attachedRevisionLiveStates(forParentTaskID parentID: String) -> [WorkerLiveState] {
+        let folded = inReviewRevisions(forParentTaskID: parentID)
+        let active = activeRevisions(forParentID: parentID)
+        var seen = Set<String>()
+        var result: [WorkerLiveState] = []
+        for task in folded + active {
+            guard seen.insert(task.id).inserted else { continue }
+            if let live = workerLiveState(forTaskID: task.id) {
+                result.append(live)
+            }
+        }
+        return result
+    }
+
     /// `kind == "revision"` tasks for parentID with status `"done"`. O(1)
     /// per card; see `inReviewRevisions(forParentTaskID:)`.
     func doneRevisions(forParentTaskID parentID: String) -> [WorkTask] {

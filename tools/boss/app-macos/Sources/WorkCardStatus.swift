@@ -661,12 +661,11 @@ struct WorkCardStatus: Equatable, Identifiable {
             }
             return Self(id: .worker, tone: .neutral, symbol: "person.crop.circle", summary: "Worker: none running")
         }
-        let now = context.now ?? Date()
         let resolving = context.column == .doing
             && task.status == "blocked"
             && task.blockedReason == "merge_conflict"
         let presented = running.map {
-            WorkCardAttachedWorkers.present($0, resolvingConflict: resolving, now: now)
+            WorkCardAttachedWorkers.present($0, resolvingConflict: resolving)
         }
         if running.count == 1, let live = running.first {
             return singleWorker(live, presented: presented, context: context)
@@ -710,8 +709,7 @@ struct WorkCardStatus: Equatable, Identifiable {
             id: .worker,
             tone: needsAttention ? (attention?.recoveryStatus == nil ? .attention : .pending) : .progress,
             symbol: "person.crop.circle.fill",
-            summary: summary,
-            popoverTitle: "Workers"
+            summary: summary
         )
         result.iconDescription = summary
         result.workerRunID = attention?.runId ?? running.first?.runId

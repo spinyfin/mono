@@ -1,18 +1,27 @@
 import Foundation
 
-/// One worker shown in the card worker popover: name, role, model, and
-/// how long the run has been up. Clicking focuses that run in Agents.
+/// One worker attached to a kanban card. The worker popover repeats the
+/// single-worker block (avatar, "Worker: Name", model/liveness/activity,
+/// View agent) for each entry.
 struct WorkCardAttachedWorker: Equatable, Identifiable {
     var id: String { runId }
     let runId: String
     let displayName: String
-    let persona: String?
+    var persona: String?
     let role: String
     let activity: String
     let model: String?
     let progress: String?
-    let runningFor: String?
     let needsAttention: Bool
+
+    var headline: String { "Worker: \(displayName)" }
+
+    var detailText: String {
+        [model, activity, progress]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+    }
 }
 
 /// The workers a kanban card treats as attached: the row's own execution,
@@ -39,8 +48,7 @@ enum WorkCardAttachedWorkers {
 
     static func present(
         _ live: WorkerLiveState,
-        resolvingConflict: Bool,
-        now: Date
+        resolvingConflict: Bool
     ) -> WorkCardAttachedWorker {
         WorkCardAttachedWorker(
             runId: live.runId,
@@ -52,7 +60,6 @@ enum WorkCardAttachedWorkers {
             progress: [live.recoveryStatus, live.liveStatus, live.currentTool]
                 .compactMap { $0 }
                 .first { !$0.isEmpty },
-            runningFor: WorkerStaleness.elapsedShort(since: live.startedAt, now: now),
             needsAttention: live.needsAttention
         )
     }

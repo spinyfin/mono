@@ -55,7 +55,7 @@ final class WorkCardRenderState: ObservableObject {
         let reviewers = (column == .doing || column == .review)
             ? WorkBoardSectionItemsView.reviewWorkers(for: task, index: model.presentationUpdates.reviewersByPR) : []
         let revisionWorkers = (column == .doing || column == .review)
-            ? model.inReviewRevisions(forParentTaskID: id).compactMap { model.workerLiveState(forTaskID: $0.id) }
+            ? model.attachedRevisionLiveStates(forParentTaskID: id)
             : []
         let attached = WorkCardAttachedWorkers.merge(
             liveState: live, reviewers: reviewers, revisionWorkers: revisionWorkers)
