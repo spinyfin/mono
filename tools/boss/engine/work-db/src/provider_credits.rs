@@ -81,8 +81,13 @@ impl WorkDb {
                 );
             }
         }
-        if full_replacement {
-            tx.execute("DELETE FROM run_provider_credits WHERE run_id = ?1", [&run_id])?;
+        let deleted = if full_replacement {
+            tx.execute("DELETE FROM run_provider_credits WHERE run_id = ?1", [&run_id])?
+        } else {
+            0
+        };
+        if records.is_empty() && deleted == 0 {
+            return Ok(false);
         }
         if !records.is_empty() {
             let mut upsert = tx.prepare_cached(

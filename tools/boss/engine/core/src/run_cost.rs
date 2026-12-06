@@ -661,6 +661,7 @@ struct TranscriptCostTail {
     containment_root: Option<PathBuf>,
     accumulator: CostAccumulator,
     accumulator_generation: u64,
+    initial_poll_succeeded: bool,
 }
 
 impl TranscriptCostTail {
@@ -674,6 +675,7 @@ impl TranscriptCostTail {
             containment_root: containment_root.map(Path::to_owned),
             accumulator: CostAccumulator::default(),
             accumulator_generation: 0,
+            initial_poll_succeeded: false,
         })
     }
 }
@@ -685,7 +687,16 @@ struct RunCostTail {
     subagents_unreadable_reason: Option<String>,
     warned_subagents_reason: Option<String>,
     capture_provider_usage: Option<bool>,
-    had_provider_credits: bool,
+    /// Set whenever a transcript is reconstructed from scratch (first
+    /// successful poll after engine start/`forget`, containment reset, or
+    /// detected truncation) and cleared only after `sync_provider_credits`
+    /// commits, so stale rows cannot survive restarts or transient DB failures.
+    pending_credit_replacement: bool,
+}
+
+struct PollFileOutcome {
+    full_replacement: bool,
+    credit_reconcile: bool,
 }
 
 impl RunCostTail {
@@ -695,7 +706,7 @@ impl RunCostTail {
         containment_root: Option<&Path>,
         capture_provider_usage: bool,
         limit: u64,
-    ) -> Result<bool, CaptureError> {
+    ) -> Result<PollFileOutcome, CaptureError> {
         let replace = match self.tails.get(path) {
             Some(state)
                 if state.containment_root.is_some() && state.containment_root.as_deref() != containment_root =>
@@ -717,6 +728,8 @@ impl RunCostTail {
             .get_mut(path)
             .expect("transcript cost tail was just inserted");
         let values = state.tail.poll_through(limit).await?;
+        let is_initial = !state.initial_poll_succeeded;
+        state.initial_poll_succeeded = true;
         let mut full_replacement = replace;
         if state.tail.generation() != state.accumulator_generation {
             state.accumulator = CostAccumulator::default();
@@ -729,7 +742,10 @@ impl RunCostTail {
         if let Some(session_json) = read_kiro_session_json(path, containment_root).await {
             state.accumulator.native.observe_kiro_session_json(path, &session_json);
         }
-        Ok(full_replacement)
+        Ok(PollFileOutcome {
+            full_replacement,
+            credit_reconcile: full_replacement || is_initial,
+        })
     }
 
     async fn poll(
@@ -741,9 +757,13 @@ impl RunCostTail {
         subagent_source: SubagentSource,
     ) -> Result<bool, CaptureError> {
         self.parent_path = Some(transcript_path.to_owned());
-        let mut full_replacement = self
+        let parent_outcome = self
             .poll_file(transcript_path, containment_root, capture_provider_usage, limit)
             .await?;
+        let mut full_replacement = parent_outcome.full_replacement;
+        if parent_outcome.credit_reconcile {
+            self.pending_credit_replacement = true;
+        }
 
         let mut unreadable_reason = None;
         // Only Claude parents have sidechain transcripts; Claude assistant
@@ -781,7 +801,12 @@ impl RunCostTail {
                 .poll_file(&subagent_path, containment_root, capture_provider_usage, u64::MAX)
                 .await
             {
-                Ok(replaced) => full_replacement |= replaced,
+                Ok(outcome) => {
+                    full_replacement |= outcome.full_replacement;
+                    if outcome.credit_reconcile {
+                        self.pending_credit_replacement = true;
+                    }
+                }
                 Err(error) => {
                     if unreadable_reason.is_none() {
                         unreadable_reason = Some(format!(
@@ -908,6 +933,8 @@ pub struct RunCostCapture {
     inner: StdMutex<HashMap<String, Arc<Mutex<RunCostTail>>>>,
     #[cfg(any(test, feature = "test-support"))]
     persist_blocked: AtomicBool,
+    #[cfg(any(test, feature = "test-support"))]
+    credit_sync_blocked: AtomicBool,
 }
 
 /// Check a hub transcript against custody before opening it. Local paths have
@@ -930,6 +957,15 @@ impl RunCostCapture {
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_persist_blocked_for_test(&self, blocked: bool) {
         self.persist_blocked.store(blocked, Ordering::SeqCst);
+    }
+
+    /// Hold [`Self::capture_and_persist`] in the transient-failure path *after*
+    /// polling the transcript (advancing the tail generation) and right before
+    /// `sync_provider_credits` commits, so tests can verify pending credit
+    /// replacement survives transient DB failures.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_credit_sync_blocked_for_test(&self, blocked: bool) {
+        self.credit_sync_blocked.store(blocked, Ordering::SeqCst);
     }
 
     pub async fn capture_and_persist(
@@ -1011,12 +1047,8 @@ impl RunCostCapture {
             state.warned_subagents_reason = current_reason;
         }
         let credit_records = state.provider_credit_records();
-        let sync_credits = !credit_records.is_empty() || (full_replacement && state.had_provider_credits);
-        if !credit_records.is_empty() {
-            state.had_provider_credits = true;
-        } else if full_replacement {
-            state.had_provider_credits = false;
-        }
+        let credit_full_replacement = full_replacement || state.pending_credit_replacement;
+        let sync_credits = !credit_records.is_empty() || credit_full_replacement;
         let mut wrote = false;
         if let Some(mut snapshot) = match state.snapshot() {
             Some(snapshot) => Some(snapshot),
@@ -1031,9 +1063,14 @@ impl RunCostCapture {
                 .map_err(|error| CaptureError::Transient(error.to_string()))?;
         }
         if sync_credits {
+            #[cfg(any(test, feature = "test-support"))]
+            if self.credit_sync_blocked.load(Ordering::SeqCst) {
+                return Err(CaptureError::Transient("credit sync blocked for test".to_owned()));
+            }
             wrote |= work_db
-                .sync_provider_credits(execution_id, &credit_records, full_replacement)
+                .sync_provider_credits(execution_id, &credit_records, credit_full_replacement)
                 .map_err(|error| CaptureError::Transient(error.to_string()))?;
+            state.pending_credit_replacement = false;
         }
         Ok(wrote)
     }

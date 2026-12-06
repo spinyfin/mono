@@ -391,7 +391,7 @@ impl WorkDb {
         let mut stmt = conn.prepare_cached(
             "UPDATE work_runs
              SET usage_unavailable = CASE
-                     WHEN ?12 = 1 AND ?4 IS NULL THEN COALESCE(?13, 'No provider token usage observed')
+                     WHEN ?12 = 1 AND ?4 IS NULL THEN COALESCE(?13, ?23)
                      WHEN ?4 IS NOT NULL THEN ?13
                      WHEN ?13 IS NOT NULL AND input_tokens IS NULL THEN ?13
                      ELSE usage_unavailable
@@ -458,6 +458,7 @@ impl WorkDb {
             assign_context_shape,
             snapshot.tool_calls_json,
             assign_tool_calls,
+            boss_protocol::DEFAULT_NO_TOKEN_USAGE_REASON,
         ])?;
         Ok(updated > 0 || attempt_updated > 0)
     }

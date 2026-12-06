@@ -252,6 +252,7 @@ pub fn build_usage_series_report(
     //    Credit-billed executions are left out so they never dilute token
     //    ratios (`tokens_per_completed_execution`, `tokens_per_pr`) as zero.
     let mut seen_executions: HashSet<&str> = HashSet::with_capacity(records.finished_executions.len());
+    let mut executions_excluded_credit_billed: u32 = 0;
     let finished_execs: Vec<ExecFact<'_>> = records
         .finished_executions
         .iter()
@@ -271,11 +272,6 @@ pub fn build_usage_series_report(
                 .get(exec.execution_id.as_str())
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            if is_credit_billed_driver(exec.driver.slug())
-                || (!exec_runs.is_empty() && exec_runs.iter().all(|facts| facts.is_credit_billed()))
-            {
-                return None;
-            }
             let fact = ExecFact::builder()
                 .experiment_arm(crate::dimensions::experiment_value(
                     exec.experiment_arms.as_deref(),
@@ -287,7 +283,16 @@ pub fn build_usage_series_report(
                 .is_completed(is_completed)
                 .maybe_pr_url(pr_url)
                 .build();
-            fact.passes_filters(&compiled_filters).then_some(fact)
+            if !fact.passes_filters(&compiled_filters) {
+                return None;
+            }
+            if is_credit_billed_driver(exec.driver.slug())
+                || (!exec_runs.is_empty() && exec_runs.iter().all(|facts| facts.is_credit_billed()))
+            {
+                executions_excluded_credit_billed += 1;
+                return None;
+            }
+            Some(fact)
         })
         .collect();
 
@@ -295,6 +300,7 @@ pub fn build_usage_series_report(
     //    attributed all-time inclusive chain runs. Tasks with credit-billed
     //    runs are left out of token-per-completed-task series.
     let mut seen_tasks: HashSet<&str> = HashSet::new();
+    let mut tasks_excluded_credit_billed: u32 = 0;
     let completed_tasks: Vec<CompletedTaskFact<'_>> = records
         .tasks
         .iter()
@@ -316,18 +322,22 @@ pub fn build_usage_series_report(
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             let representative = representative_run_for_task(task.task_id.as_str(), chain_runs);
-            if representative.is_some_and(|facts| facts.is_credit_billed())
-                || chain_runs.iter().any(|facts| facts.is_credit_billed())
-            {
-                return None;
-            }
             let fact = CompletedTaskFact {
                 task,
                 completed_at_epoch_s: completed_at,
                 chain_runs,
                 representative,
             };
-            fact.passes_filters(&compiled_filters).then_some(fact)
+            if !fact.passes_filters(&compiled_filters) {
+                return None;
+            }
+            if representative.is_some_and(|facts| facts.is_credit_billed())
+                || chain_runs.iter().any(|facts| facts.is_credit_billed())
+            {
+                tasks_excluded_credit_billed += 1;
+                return None;
+            }
+            Some(fact)
         })
         .collect();
 
@@ -440,6 +450,8 @@ pub fn build_usage_series_report(
             completed_tasks: &completed_tasks,
             gaps: &gaps,
             runs_excluded_credit_billed,
+            executions_excluded_credit_billed,
+            tasks_excluded_credit_billed,
             excluded_credit_totals: &excluded_credit_totals,
         },
     );
@@ -843,6 +855,8 @@ struct CoverageFacts<'a> {
     completed_tasks: &'a [CompletedTaskFact<'a>],
     gaps: &'a BTreeSet<String>,
     runs_excluded_credit_billed: u32,
+    executions_excluded_credit_billed: u32,
+    tasks_excluded_credit_billed: u32,
     excluded_credit_totals: &'a [ProviderCreditTotals],
 }
 
@@ -860,6 +874,8 @@ fn build_coverage(
         completed_tasks,
         gaps,
         runs_excluded_credit_billed,
+        executions_excluded_credit_billed,
+        tasks_excluded_credit_billed,
         excluded_credit_totals,
     } = facts;
     let earliest_fact = window_runs
@@ -984,12 +1000,23 @@ fn build_coverage(
             ),
         });
     }
-    if runs_excluded_credit_billed > 0 {
+    if runs_excluded_credit_billed > 0 || executions_excluded_credit_billed > 0 || tasks_excluded_credit_billed > 0 {
+        let mut parts = Vec::new();
+        if runs_excluded_credit_billed > 0 {
+            parts.push(format!("{runs_excluded_credit_billed} run(s)"));
+        }
+        if executions_excluded_credit_billed > 0 {
+            parts.push(format!("{executions_excluded_credit_billed} execution(s)"));
+        }
+        if tasks_excluded_credit_billed > 0 {
+            parts.push(format!("{tasks_excluded_credit_billed} task(s)"));
+        }
         notes.push(UsageSeriesNote {
             code: note::CREDIT_BILLED_EXCLUDED.to_owned(),
             epoch_s: None,
             detail: format!(
-                "{runs_excluded_credit_billed} credit-billed run(s) (for example Kiro) are left out of token series buckets, shares and ratios rather than counted as zero tokens"
+                "{} touched by credit-billed drivers (for example Kiro) are left out of token series buckets, shares and ratios rather than counted as zero tokens",
+                parts.join(", ")
             ),
         });
     }
@@ -1054,6 +1081,8 @@ fn build_coverage(
         .notes(notes)
         .runs_excluded_from_active_hour(runs_excluded_from_active_hour)
         .runs_excluded_credit_billed(runs_excluded_credit_billed)
+        .executions_excluded_credit_billed(executions_excluded_credit_billed)
+        .tasks_excluded_credit_billed(tasks_excluded_credit_billed)
         .excluded_credit_totals(excluded_credit_totals.to_vec())
         .maybe_data_from_epoch_s(data_from_epoch_s)
         .maybe_dimension_from_epoch_s(dimension_from_epoch_s)

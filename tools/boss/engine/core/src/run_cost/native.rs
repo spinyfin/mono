@@ -522,7 +522,6 @@ fn extract_turn_id(body: &Map<String, Value>, root: &Map<String, Value>) -> Opti
         "execution_id",
         "promptId",
         "prompt_id",
-        "id",
     ] {
         if let Some(id) = opt_str(root, key) {
             return Some(id.to_owned());
@@ -554,16 +553,13 @@ fn nonnegative_f64(value: &Value) -> Option<f64> {
 }
 
 fn is_credit_unit(unit: &str) -> bool {
-    matches!(
-        unit.trim().to_ascii_lowercase().as_str(),
-        "credit" | "credits" | "kiro_credit" | "kiro_credits"
-    )
+    matches!(unit.trim().to_ascii_lowercase().as_str(), "credit" | "credits")
 }
 
 fn parse_portion_name(raw: &str) -> Option<ProviderCreditPortion> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "main" => Some(ProviderCreditPortion::Main),
-        "auxiliary" | "aux" => Some(ProviderCreditPortion::Auxiliary),
+        "auxiliary" => Some(ProviderCreditPortion::Auxiliary),
         "delegated" => Some(ProviderCreditPortion::Delegated),
         _ => None,
     }
@@ -584,136 +580,58 @@ fn extract_split_portions(obj: &Map<String, Value>) -> Vec<(ProviderCreditPortio
 }
 
 fn extract_usage_summary_credits(body: &Map<String, Value>) -> Option<f64> {
-    if let Some(items) = body.get("promptTurnSummaries").and_then(Value::as_array) {
-        let mut total = 0.0;
-        let mut saw_credit = false;
-        for item in items {
-            let Some(obj) = item.as_object() else {
-                continue;
-            };
-            if opt_str(obj, "unit").is_some_and(is_credit_unit)
-                && let Some(amount) = obj
-                    .get("usage")
-                    .or_else(|| obj.get("amount"))
-                    .or_else(|| obj.get("value"))
-                    .and_then(nonnegative_f64)
-            {
-                total += amount;
-                saw_credit = true;
-            }
+    let items = body.get("promptTurnSummaries").and_then(Value::as_array)?;
+    let mut total = 0.0;
+    let mut saw_credit = false;
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if opt_str(obj, "unit").is_some_and(is_credit_unit)
+            && let Some(amount) = obj.get("usage").and_then(nonnegative_f64)
+        {
+            total += amount;
+            saw_credit = true;
         }
-        return saw_credit.then_some(total);
     }
-    body.get("credits").and_then(nonnegative_f64).or_else(|| {
-        body.get("usage")
-            .and_then(nonnegative_f64)
-            .filter(|_| opt_str(body, "unit").is_none_or(is_credit_unit))
-    })
+    saw_credit.then_some(total)
 }
 
 fn extract_metering_usage(value: &Value) -> Vec<(ProviderCreditPortion, f64)> {
-    match value {
-        Value::Array(items) => {
-            let mut totals: BTreeMap<ProviderCreditPortion, f64> = BTreeMap::new();
-            for item in items {
-                let Some(obj) = item.as_object() else {
-                    continue;
-                };
-                if !opt_str(obj, "unit").is_some_and(is_credit_unit) {
-                    continue;
-                }
-                let Some(amount) = obj
-                    .get("usage")
-                    .or_else(|| obj.get("amount"))
-                    .or_else(|| obj.get("value"))
-                    .or_else(|| obj.get("credits"))
-                    .and_then(nonnegative_f64)
-                else {
-                    continue;
-                };
-                let portion = opt_str(obj, "portion")
-                    .or_else(|| opt_str(obj, "category"))
-                    .and_then(parse_portion_name)
-                    .unwrap_or(ProviderCreditPortion::Main);
-                *totals.entry(portion).or_insert(0.0) += amount;
-            }
-            totals.into_iter().collect()
+    let Value::Array(items) = value else {
+        return Vec::new();
+    };
+    let mut totals: BTreeMap<ProviderCreditPortion, f64> = BTreeMap::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if !opt_str(obj, "unit").is_some_and(is_credit_unit) {
+            continue;
         }
-        Value::Object(obj) => {
-            let split = extract_split_portions(obj);
-            if !split.is_empty() {
-                return split;
-            }
-            if let Some(amount) = obj.get("credits").and_then(nonnegative_f64) {
-                return vec![(ProviderCreditPortion::Main, amount)];
-            }
-            if opt_str(obj, "unit").is_some_and(is_credit_unit)
-                && let Some(amount) = obj
-                    .get("usage")
-                    .or_else(|| obj.get("amount"))
-                    .or_else(|| obj.get("value"))
-                    .and_then(nonnegative_f64)
-            {
-                let portion = opt_str(obj, "portion")
-                    .or_else(|| opt_str(obj, "category"))
-                    .and_then(parse_portion_name)
-                    .unwrap_or(ProviderCreditPortion::Main);
-                return vec![(portion, amount)];
-            }
-            Vec::new()
-        }
-        _ => Vec::new(),
+        let Some(amount) = obj.get("usage").and_then(nonnegative_f64) else {
+            continue;
+        };
+        let portion = opt_str(obj, "portion")
+            .and_then(parse_portion_name)
+            .unwrap_or(ProviderCreditPortion::Main);
+        *totals.entry(portion).or_insert(0.0) += amount;
     }
+    totals.into_iter().collect()
 }
 
 fn extract_credit_amounts_from_object(body: &Map<String, Value>) -> Vec<(ProviderCreditPortion, f64)> {
-    if let Some(split) = body
-        .get("creditSplit")
-        .or_else(|| body.get("credit_split"))
-        .or_else(|| body.get("split"))
-        .and_then(Value::as_object)
-    {
+    if let Some(split) = body.get("creditSplit").and_then(Value::as_object) {
         let portions = extract_split_portions(split);
         if !portions.is_empty() {
             return portions;
         }
     }
-    if let Some(credits) = body.get("credits") {
-        if let Some(amount) = nonnegative_f64(credits) {
-            return vec![(ProviderCreditPortion::Main, amount)];
-        }
-        if let Some(obj) = credits.as_object() {
-            let portions = extract_split_portions(obj);
-            if !portions.is_empty() {
-                return portions;
-            }
-            if let Some(amount) = obj
-                .get("amount")
-                .or_else(|| obj.get("usage"))
-                .or_else(|| obj.get("value"))
-                .and_then(nonnegative_f64)
-                && opt_str(obj, "unit").is_none_or(is_credit_unit)
-            {
-                return vec![(ProviderCreditPortion::Main, amount)];
-            }
-        }
-    }
-    for key in ["totalCredits", "total_credits"] {
-        if let Some(amount) = body.get(key).and_then(nonnegative_f64) {
-            return vec![(ProviderCreditPortion::Main, amount)];
-        }
+    if let Some(amount) = body.get("credits").and_then(nonnegative_f64) {
+        return vec![(ProviderCreditPortion::Main, amount)];
     }
     if let Some(metering) = body.get("meteringUsage") {
         let amounts = extract_metering_usage(metering);
-        if !amounts.is_empty() {
-            return amounts;
-        }
-    }
-    if let Some(amount) = extract_usage_summary_credits(body) {
-        return vec![(ProviderCreditPortion::Main, amount)];
-    }
-    if let Some(usage) = body.get("usage").and_then(Value::as_object) {
-        let amounts = extract_metering_usage(&Value::Object(usage.clone()));
         if !amounts.is_empty() {
             return amounts;
         }

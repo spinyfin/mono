@@ -1,0 +1,2 @@
+{"id":"usage-read","timestamp":"2026-12-03T06:50:00.000Z","payload":{"type":"usage_summary","promptTurnSummaries":[{"unit":"credit","unitPlural":"credits","usage":0.05240020187396351,"usedTools":["read_file"]}],"elapsedTime":2332,"status":"success","executionId":"turn-read","turnId":"turn-read","requestIds":["request-first","request-second"]}}
+{"id":"credit-split","timestamp":"2026-12-03T06:51:00.000Z","payload":{"type":"session_metadata","key":"creditSplit","value":{"main":0.0891193294527363,"delegated":0,"auxiliary":0.0058450264013267},"executionId":""}}

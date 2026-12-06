@@ -81,10 +81,7 @@ pub mod cause {
     pub const UNKNOWN_MODEL: &str = "unknown_model";
 }
 
-/// Default `work_runs.usage_unavailable` text set before any token usage is
-/// observed. Suppressed on credit-billed runs (which legitimately report
-/// credits rather than tokens) while preserving genuine capture failures.
-pub const DEFAULT_NO_TOKEN_USAGE_REASON: &str = "No provider token usage observed";
+pub use boss_protocol::DEFAULT_NO_TOKEN_USAGE_REASON;
 
 /// Whether `driver` is billed in provider credits rather than provider tokens.
 pub fn is_credit_billed_driver(driver: Option<&str>) -> bool {

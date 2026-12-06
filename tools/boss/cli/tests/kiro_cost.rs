@@ -340,6 +340,14 @@ async fn kiro_credits_capture_replay_and_report_across_boss_cost_commands() -> R
         "{series_json}"
     );
     assert_eq!(
+        series_json["coverage"]["executions_excluded_credit_billed"], 2,
+        "{series_json}"
+    );
+    assert_eq!(
+        series_json["coverage"]["tasks_excluded_credit_billed"], 2,
+        "{series_json}"
+    );
+    assert_eq!(
         series_json["coverage"]["excluded_credit_totals"][0]["unit"],
         PROVIDER_CREDIT_UNIT_KIRO
     );
@@ -349,7 +357,7 @@ async fn kiro_credits_capture_replay_and_report_across_boss_cost_commands() -> R
         &["cost", "series", "--since", "1d", "--bucket", "day", "--usd"],
     )?;
     assert!(
-        series_human.contains("Left out of token series: 2 credit-billed"),
+        series_human.contains("Left out of token series: 2 run(s), 2 execution(s), 2 task(s) credit-billed"),
         "{series_human}"
     );
     assert!(series_human.contains("kiro_credit"), "{series_human}");

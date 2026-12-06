@@ -2522,6 +2522,8 @@ fn series_excludes_kiro_from_buckets_shares_and_ratios_and_reports_excluded_coun
     assert_eq!(cell.ratios.tokens_per_pr, Some(1_200.0));
 
     assert_eq!(report.coverage.runs_excluded_credit_billed, 1);
+    assert_eq!(report.coverage.executions_excluded_credit_billed, 1);
+    assert_eq!(report.coverage.tasks_excluded_credit_billed, 1);
     assert!(
         report
             .coverage

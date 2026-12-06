@@ -42,6 +42,12 @@ fn is_zero_u32(value: &u32) -> bool {
 
 use super::{CostBucket, CostMeasurement, default_true};
 
+/// Default `work_runs.usage_unavailable` text set before any provider token
+/// usage is observed. Shared across `work-db` (column default and snapshot
+/// fallback) and `usage-report` (suppressing the token-absence sentinel on
+/// credit-billed runs while preserving genuine capture failures).
+pub const DEFAULT_NO_TOKEN_USAGE_REASON: &str = "No provider token usage observed";
+
 /// Machine execution-kind value for Boss coordinator session usage rows,
 /// series cells, and `boss cost` reports. Coordinator sessions are not
 /// `work_executions` rows, so this lives here rather than on `ExecutionKind`.
@@ -1502,6 +1508,16 @@ pub struct UsageSeriesCoverage {
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     #[builder(default)]
     pub runs_excluded_credit_billed: u32,
+    /// Credit-billed finished executions left out of `executions_completed`
+    /// and `distinct_prs` (and their token ratios).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[builder(default)]
+    pub executions_excluded_credit_billed: u32,
+    /// Completed chain-root tasks whose chain includes a credit-billed run,
+    /// left out of `tasks_completed` and `tokens_per_completed_task`.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[builder(default)]
+    pub tasks_excluded_credit_billed: u32,
     /// Credit-only totals of the left-out credit-billed runs in the window,
     /// grouped by provider credit unit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

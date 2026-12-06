@@ -586,10 +586,6 @@ fn format_top_row_usd(row: &boss_protocol::CostTopRow) -> String {
     }
 }
 
-fn print_measurement_summary(m: &CostMeasurement) {
-    credits::print_measurement_summary(m);
-}
-
 fn print_pricing_gaps(gaps: &[String]) {
     if gaps.is_empty() {
         return;
@@ -599,14 +595,6 @@ fn print_pricing_gaps(gaps: &[String]) {
         "  USD estimate excludes these models (unverified rates or incomplete usage): {}",
         gaps.join(", ")
     );
-}
-
-fn print_task_cost_report(report: &TaskCostReport, tz: &DisplayTz) {
-    credits::print_task_cost_report(report, tz);
-}
-
-fn print_window_cost_report(report: &WindowCostReport, tz: &DisplayTz) {
-    credits::print_window_cost_report(report, tz);
 }
 
 fn format_unmeasured_coordinators(report: &TopCostReport) -> String {
@@ -2050,10 +2038,26 @@ fn print_usage_series_report(report: &boss_protocol::TokenUsageSeriesReport, usd
             println!("  NOTE ({}): {}", note.code, note.detail);
         }
     }
-    if report.coverage.runs_excluded_credit_billed > 0 {
+    if report.coverage.runs_excluded_credit_billed > 0
+        || report.coverage.executions_excluded_credit_billed > 0
+        || report.coverage.tasks_excluded_credit_billed > 0
+    {
+        let mut parts = Vec::new();
+        if report.coverage.runs_excluded_credit_billed > 0 {
+            parts.push(format!("{} run(s)", report.coverage.runs_excluded_credit_billed));
+        }
+        if report.coverage.executions_excluded_credit_billed > 0 {
+            parts.push(format!(
+                "{} execution(s)",
+                report.coverage.executions_excluded_credit_billed
+            ));
+        }
+        if report.coverage.tasks_excluded_credit_billed > 0 {
+            parts.push(format!("{} task(s)", report.coverage.tasks_excluded_credit_billed));
+        }
         println!(
-            "  Left out of token series: {} credit-billed run(s) (not counted as zero tokens)",
-            report.coverage.runs_excluded_credit_billed,
+            "  Left out of token series: {} credit-billed (not counted as zero tokens)",
+            parts.join(", "),
         );
         for totals in &report.coverage.excluded_credit_totals {
             println!("    Credits: {}", credits::format_credit_totals_line(totals));
@@ -2876,6 +2880,11 @@ mod duration_tests;
 
 #[path = "cost_credits.rs"]
 mod credits;
+
+#[path = "cost_reports.rs"]
+mod reports;
+
+use reports::{print_measurement_summary, print_task_cost_report, print_window_cost_report};
 
 #[path = "cost_experiment_health.rs"]
 mod experiment_health;
