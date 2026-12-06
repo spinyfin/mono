@@ -633,8 +633,14 @@ async fn loader_routes_metadata_and_compare_failures_without_model_calls() {
 #[test]
 fn normalization_preserves_content_carriage_returns() {
     assert_ne!(
-        patch::normalize("@@ -0,0 +1 @@\n+foo\n", 1, 0).unwrap(),
-        patch::normalize("@@ -0,0 +1 @@\n+foo\r\n", 1, 0).unwrap(),
+        source::parse_diff(&diff("base", "@@ -0,0 +1 @@\n+foo\n"), "head")
+            .unwrap()
+            .files[0]
+            .patch,
+        source::parse_diff(&diff("base", "@@ -0,0 +1 @@\n+foo\r\n"), "head")
+            .unwrap()
+            .files[0]
+            .patch,
     );
 }
 

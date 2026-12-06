@@ -198,7 +198,14 @@ pub(super) fn parse_diff(value: &Value, head: &str) -> Result<PrDiff, SourceErro
         };
         let patch = match file.patch {
             None if file.status == "renamed" && file.additions == 0 && file.deletions == 0 => String::new(),
-            Some(patch) => crate::patch::normalize(&patch, file.additions, file.deletions)?,
+            Some(patch) => boss_engine_unified_patch::normalize(
+                &patch,
+                Some(boss_engine_unified_patch::ExpectedCounts {
+                    additions: file.additions,
+                    deletions: file.deletions,
+                }),
+            )
+            .map_err(SourceError::incomplete)?,
             None => {
                 return Err(SourceError::incomplete(format!(
                     "no complete text patch for {}",

@@ -14,6 +14,7 @@ rust_library(
     deps = [
         "//tools/boss/claude_client",
         "//tools/boss/engine/structured-call",
+        "//tools/boss/engine/unified-patch",
         "//tools/boss/engine/utility-model",
         "//tools/boss/github",
     ] + all_crate_deps(normal = True),
@@ -32,6 +33,7 @@ rust_test(
     deps = [
         "//tools/boss/claude_client",
         "//tools/boss/engine/structured-call",
+        "//tools/boss/engine/unified-patch",
         "//tools/boss/engine/utility-model",
         "//tools/boss/github",
     ] + all_crate_deps(

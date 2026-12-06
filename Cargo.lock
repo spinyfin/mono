@@ -1136,6 +1136,7 @@ dependencies = [
  "async-trait",
  "boss-claude-client",
  "boss-engine-structured-call",
+ "boss-engine-unified-patch",
  "boss-engine-utility-model",
  "boss-github",
  "serde",
@@ -1436,6 +1437,10 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
 ]
+
+[[package]]
+name = "boss-engine-unified-patch"
+version = "0.1.0"
 
 [[package]]
 name = "boss-engine-utility-model"
