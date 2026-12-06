@@ -6,7 +6,7 @@
 //! sources an `export PATH=...` snapshot after startup (Claude Code's Bash tool)
 //! cannot demote the launcher directory.
 
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use crate::{sh_quote, write_launcher};
@@ -140,8 +140,12 @@ fn host_has_repobin_default_shim(
 ///   `repobin_defaults::load_defaults_for_exe_or_env`.
 /// - Only replaces a regular file (never overwrites or replaces a symlink,
 ///   which may point at a developer checkout or `repobin-shim.sh`).
-/// - Only upgrades when the peer binary's mtime is strictly older than the
-///   bundled binary's mtime (never downgrades a newer local build).
+/// - Eligibility is content, not mtime: a previous copy stamps "now", so a
+///   peer can look newer than a later release that was built earlier. Equal
+///   bytes are left alone. Different bytes replace the peer (a local build
+///   that must survive is a symlink).
+/// - The copy preserves the bundled binary's mtime so the on-disk peer
+///   carries build identity, not install time.
 /// - Uses copy-to-temp + `rename` in the peer directory so concurrent readers
 ///   never observe a truncated binary.
 pub fn refresh_stale_host_repobin(
@@ -173,25 +177,48 @@ pub fn refresh_stale_host_repobin(
     if !bundled_meta.is_file() {
         return Ok(None);
     }
-    let peer_is_older = match (peer_symlink_meta.modified().ok(), bundled_meta.modified().ok()) {
-        (Some(peer_mtime), Some(bundled_mtime)) => peer_mtime < bundled_mtime,
-        _ => false,
-    };
-    if !peer_is_older {
+    if files_have_identical_contents(&peer_canon, &bundled_canon)? {
         return Ok(None);
     }
 
     let tmp_path = peer_dir.join(format!(".repobin.boss-refresh.{}", std::process::id()));
     std::fs::copy(&bundled_canon, &tmp_path)?;
-    if let Err(err) = std::fs::set_permissions(&tmp_path, bundled_meta.permissions()) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    if let Err(err) = std::fs::rename(&tmp_path, &peer) {
+    let copy_result = (|| {
+        std::fs::set_permissions(&tmp_path, bundled_meta.permissions())?;
+        if let Ok(mtime) = bundled_meta.modified() {
+            std::fs::File::options()
+                .write(true)
+                .open(&tmp_path)?
+                .set_modified(mtime)?;
+        }
+        std::fs::rename(&tmp_path, &peer)?;
+        Ok(())
+    })();
+    if let Err(err) = copy_result {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
     Ok(Some(peer))
+}
+
+fn files_have_identical_contents(left: &Path, right: &Path) -> io::Result<bool> {
+    let mut left_file = std::fs::File::open(left)?;
+    let mut right_file = std::fs::File::open(right)?;
+    if left_file.metadata()?.len() != right_file.metadata()?.len() {
+        return Ok(false);
+    }
+    let mut left_buf = [0u8; 8192];
+    let mut right_buf = [0u8; 8192];
+    loop {
+        let n = left_file.read(&mut left_buf)?;
+        let m = right_file.read(&mut right_buf)?;
+        if n != m || left_buf[..n] != right_buf[..m] {
+            return Ok(false);
+        }
+        if n == 0 {
+            return Ok(true);
+        }
+    }
 }
 
 /// True when `<workspace>/REPOBIN.toml` declares `name` under `[tools]` or

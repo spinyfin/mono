@@ -48,21 +48,9 @@ Manual uninstall (if the CLI is unavailable):
   # Optional: rm -rf ~/Library/Application\ Support/Boss
 EOF
 
-# Refresh any stale regular-file host repobin installed beside repobin.yaml
-# (never touch symlinks, never downgrade a newer local build).
-BUNDLED_REPOBIN="$RESOURCES/bin/repobin"
-if [ -f "$BUNDLED_REPOBIN" ] && [ -x "$BUNDLED_REPOBIN" ]; then
-  for peer_dir in "$HOME/bin" "$HOME/.local/bin"; do
-    peer="$peer_dir/repobin"
-    if [ -f "$peer" ] && [ ! -L "$peer" ] && [ -f "$peer_dir/repobin.yaml" ] && [ "$BUNDLED_REPOBIN" -nt "$peer" ]; then
-      tmp="$peer_dir/.repobin.boss-install.$$"
-      if cp -p "$BUNDLED_REPOBIN" "$tmp" && mv -f "$tmp" "$peer"; then
-        :
-      else
-        rm -f "$tmp"
-      fi
-    fi
-  done
-fi
+# Host `repobin` refresh lives in the engine (`refresh_stale_host_repobin`):
+# the same selection and freshness rules as worker-bin. This script must not
+# write outside the bundle; the engine starts after install/update and
+# refreshes the PATH-selected peer then.
 
 exit 0

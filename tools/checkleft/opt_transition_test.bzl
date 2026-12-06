@@ -148,11 +148,14 @@ symlink_fixture_binary = rule(
 def _runfiles_symlinks_impl(ctx):
     env = analysistest.begin(ctx)
     target = analysistest.target_under_test(env)
+    executable = target[DefaultInfo].files_to_run.executable
     rf = target[DefaultInfo].default_runfiles
-    symlink_paths = sorted([s.path for s in rf.symlinks.to_list()])
-    root_symlink_paths = sorted([s.path for s in rf.root_symlinks.to_list()])
-    asserts.equals(env, ["linked/data"], symlink_paths)
-    asserts.equals(env, ["root_linked/data"], root_symlink_paths)
+    symlinks = {s.path: s.target_file for s in rf.symlinks.to_list()}
+    root_symlinks = {s.path: s.target_file for s in rf.root_symlinks.to_list()}
+    asserts.equals(env, ["linked/data", "linked/self"], sorted(symlinks.keys()))
+    asserts.equals(env, ["root_linked/data", "root_linked/self"], sorted(root_symlinks.keys()))
+    asserts.equals(env, executable, symlinks["linked/self"])
+    asserts.equals(env, executable, root_symlinks["root_linked/self"])
     return analysistest.end(env)
 
 opt_binary_runfiles_symlinks_test = analysistest.make(_runfiles_symlinks_impl)

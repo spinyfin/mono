@@ -709,6 +709,45 @@ fn push_guard_blocks_declared_repobin_checkleft_when_workspace_entry_is_missing(
 }
 
 #[test]
+fn push_guard_surfaces_repobin_probe_failure_when_declared_workspace_entry_is_missing() {
+    // REPOBIN.toml declares checkleft, <root>/bin/checkleft is absent, and
+    // the bundled/workspace repobin probe fails. Keep `repobin exec checkleft`
+    // so the gate blocks with the underlying build error instead of a generic
+    // "bin/checkleft missing" message.
+    let dir = TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("REPOBIN.toml"),
+        "[tools.checkleft]\ntarget = \"//tools/checkleft:checkleft\"\n",
+    )
+    .unwrap();
+    let bin_dir = dir.path().join("bin");
+    let argv_out = dir.path().join("argv.txt");
+    write_fake_repobin_failing(&bin_dir, &argv_out);
+
+    let decision = run_push_guard_resolving("jj git push -b boss/foo --allow-new", dir.path(), &[]);
+    assert_eq!(
+        decision["decision"], "block",
+        "a failed repobin probe in a declaring repo must still block: {decision}"
+    );
+    let reason = decision["reason"].as_str().unwrap_or("");
+    assert!(
+        reason.contains("repobin: bazel build failed"),
+        "block reason must surface the repobin build error: {reason}"
+    );
+    assert!(
+        !reason.contains("bin/checkleft"),
+        "must not hide the probe failure behind a missing-shim message: {reason}"
+    );
+    let argv = std::fs::read_to_string(&argv_out).expect("fake repobin must have recorded its argv");
+    let args: Vec<&str> = argv.lines().collect();
+    assert_eq!(
+        args,
+        vec!["exec", "checkleft", "--version", "exec", "checkleft", "run"],
+        "guard must probe then run through the failing repobin: {argv:?}"
+    );
+}
+
+#[test]
 fn push_guard_blocks_jj_git_push_when_checkleft_fails() {
     let dir = TempDir::new().unwrap();
     let checkleft = write_fake_checkleft(dir.path(), "checkleft", 1, "error[rustfmt]: needs formatting");

@@ -45,15 +45,17 @@ def _opt_binary_impl(ctx):
         for f in orig_runfiles.files.to_list()
         if f != src
     ]
+
+    # Keep runfiles paths that alias the wrapped executable, but point them
+    # at the copied output. Dropping those entries would hide names such as
+    # `linked/self` from the opt binary's runfiles.
     symlinks = {
-        s.path: s.target_file
+        s.path: (out if s.target_file == src else s.target_file)
         for s in orig_runfiles.symlinks.to_list()
-        if s.target_file != src
     }
     root_symlinks = {
-        s.path: s.target_file
+        s.path: (out if s.target_file == src else s.target_file)
         for s in orig_runfiles.root_symlinks.to_list()
-        if s.target_file != src
     }
     return [
         DefaultInfo(

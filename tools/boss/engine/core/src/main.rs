@@ -290,7 +290,7 @@ async fn run_engine() -> Result<()> {
 }
 
 /// When running as the production bundled engine (`BOSS_BIN_DIR` set and not a
-/// test fixture), refresh any older regular-file host `repobin` (e.g.
+/// test fixture), refresh a stale regular-file host `repobin` (e.g.
 /// `~/bin/repobin` beside `~/bin/repobin.yaml`) from the bundled binary so
 /// non-Boss shells also pick up repobin fixes after a Boss update.
 fn refresh_stale_host_repobin_from_bundle(isolation: &IsolationPaths) {
