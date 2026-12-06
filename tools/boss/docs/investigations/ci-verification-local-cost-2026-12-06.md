@@ -97,28 +97,13 @@ returned exit 0.
 
 ## Changes
 
-Bound both `dev-remote` analysis pools to two threads each instead of the
-host-sized automatic pools. Bazel 9's CPU-heavy pool defaults to `HOST_CPUS`
-independently of `--loading_phase_threads` (see the pinned version's
-[AnalysisOptions](https://github.com/bazelbuild/bazel/blob/9.3.3/src/main/java/com/google/devtools/build/lib/analysis/AnalysisOptions.java#L113-L132)).
-Setting only `--loading_phase_threads=2` was insufficient: the validation
-build's profile still recorded eight CPU-heavy evaluator threads running
-Starlark and an eight-core Bazel CPU peak. The additional
-`--experimental_skyframe_cpu_heavy_skykeys_thread_pool_size=2` controls that
-pool. This targets the largest measured local CPU phase and reduces
-competition among concurrent workspaces. It does not cap total
-JVM CPU or heap, serialize all workspaces, or promise a particular host load.
-Remote action concurrency remains controlled by `--jobs=200`. CI uses its own
-remote configuration and retains its existing analysis parallelism.
-An individual workspace's analysis can take longer under the cap. A concurrent
-thirty-workspace load test was not performed on the owner's laptop.
-
-Add `--build_tests_only` to the three worker test commands. Their target
-patterns and every test dependency remain in scope; the separate build
-commands still build the full original target sets. In particular, the
-installer payload-layout test continues to build the payload it inspects.
-This avoids independently selecting unrelated application/package targets in
-the test phase, matching the macOS CI script's existing use of that flag.
+Add `--build_tests_only` to the three worker test commands in
+`BOSS_CI_VERIFICATION.json`. Their target patterns and every test dependency
+remain in scope; the separate build commands still build the full original
+target sets. In particular, the installer payload-layout test continues to build
+the payload it inspects. This avoids independently selecting unrelated
+application/package targets in the test phase, matching the macOS CI script's
+existing use of that flag.
 
 The prompt renderer in `execution-runner/src/runner/prompt/ci_fix_detailed.rs`
 prints captured `RequiredRun.command` values. The declaration reader is in
@@ -128,33 +113,48 @@ mono test command strings to update. Generic Bazel examples in the prompts
 inherit the developer remote configuration as before. Already captured
 verification declarations retain their original command strings.
 
-The developer-remote source policy test guards the bounded analysis pool;
-the CI step flags test parses every declared Bazel test command and requires
+The CI step flags test parses every declared Bazel test command and requires
 `--build_tests_only` before any `--` separator.
 
+### Dropped analysis-thread caps
+
+An earlier revision of this change added `--loading_phase_threads=2` and
+`--experimental_skyframe_cpu_heavy_skykeys_thread_pool_size=2` to
+`build:dev-remote` in `.bazelrc` (along with source-policy checks in
+`tools/test-sandbox/dev_remote_source_test.sh`) to cap local Bazel analysis
+concurrency. Those thread caps were dropped without substituting any other
+global throughput or concurrency reduction (jobs, analysis or loading threads,
+local resources, or remote connection limits):
+
+- **Permanent throughput penalty for a transient incident:** Capping
+  `dev-remote` analysis pools at two threads permanently slows every
+  developer-remote build and test for all workers to guard against a one-off
+  incident in which an infrastructure failure (remote executor disk full)
+  caused roughly 30 CI-fix workers to run full verification sweeps
+  simultaneously. That incident is being addressed separately by classifying
+  infrastructure failures and retrying them rather than dispatching fix
+  workers.
+- **No local fallback observed in measurements:** The measured verification
+  runs above showed zero local build or test subprocesses (no local fallback),
+  so the incident's host load cannot be attributed from these runs.
+
 ## Validation of the final configuration
-
-The full non-app build with the Clippy aspect passed with both limits active:
-
-```sh
-bazel build --remote_download_outputs=minimal --config=ci-strip --compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect --output_groups=+clippy_checks -- //... -//tools/boss/app-macos/... -//tools/boss/installer/...
-```
-
-Its profile recorded Starlark work on exactly
-`skyframe-evaluator-cpu-heavy-0` and `skyframe-evaluator-cpu-heavy-1`, compared
-with eight distinct CPU-heavy threads in the earlier build with only the
-loading-thread limit. The final command's canonical BEP options recorded both
-pool limits as 2 and `jobs` as 200. Its one-second Bazel CPU gauge peaked at
-3.59 cores (the whole JVM, including other pools and GC); BEP recorded 28.980
-CPU seconds and 33.778 analysis seconds. These incremental builds have different
-cache histories and are not a controlled wall-time speedup comparison. The
-final profile separately recorded 126.577 seconds waiting for the preceding
-installer command; that is not analysis time.
 
 Both revised macOS commands returned exit 0. Comparing BEP test-summary labels
 before and after showed identical sets: 17 app tests and ten installer tests.
 The app command no longer selected application bundling/signing. The installer
 command still built and tested its required payload but did not select the
 unsigned package. These are coverage/action-selection checks, not timing
-benchmarks: caches and provenance changed between runs. The full mono test
-sweep was not repeated.
+benchmarks: caches and provenance changed between runs.
+
+Note: the earlier full non-app build with the Clippy aspect and its
+two-thread CPU-heavy pool profile observation (`skyframe-evaluator-cpu-heavy-0`
+and `skyframe-evaluator-cpu-heavy-1`) were recorded while the now-dropped
+`.bazelrc` thread caps were active.
+
+After dropping the `.bazelrc` thread caps and their source-policy checks and
+rebasing onto `main`, the affected Bazel configuration/verification test targets
+(`//tools/remote-execution/...`, `//.buildkite/steps/tests:bazel_step_flags_test`,
+`//tools/test-sandbox:dev_remote_source_test`, and
+`//tools/test-sandbox:linux_policy_source_test`) and `bin/checkleft run` were
+re-verified.

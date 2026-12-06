@@ -197,15 +197,6 @@ build:dev-remote-endpoint --remote_cache=
 # remotely restarts once and re-runs that action. The first remote build in a
 # checkout that has built locally also restarts once.
 build:dev-remote --disk_cache=~/.cache/bazelcache-remote
-# Remote execution does not offload loading or analysis. Each concurrent
-# workspace has its own Bazel server; letting each use the whole laptop for
-# analysis oversubscribes the host even when every spawn runs remotely.
-# Bound both pools: Bazel 9 runs CPU-heavy analysis in a separate host-sized
-# pool, independently of loading_phase_threads. These limits do not change
-# action keys, discard analysis, or limit remote execution (--jobs). CI selects
-# its own configs.
-build:dev-remote --loading_phase_threads=2
-build:dev-remote --experimental_skyframe_cpu_heavy_skykeys_thread_pool_size=2
 # Fail fast. If the endpoint cannot be reached the build fails with
 # "Failed to query remote execution capabilities" naming the endpoint; it does
 # NOT run the actions on this machine. Agents run many builds at once, and when
