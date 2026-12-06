@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import stat
 import subprocess
@@ -18,8 +19,11 @@ import time
 TOKEN = Path(".gemini/antigravity-cli/antigravity-oauth-token")
 KEYCHAIN = Path("Library/Keychains/login.keychain-db")
 FILE_MODE = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
+KEYCHAIN_TIMEOUT_S = 10
 VENDOR_TIMEOUT_S = 30
-LOCK_WAIT_S = 20
+STOP_WAIT_S = 5
+# Holder: keychain read + vendor + kill wait + publish read, plus slack.
+LOCK_WAIT_S = KEYCHAIN_TIMEOUT_S + VENDOR_TIMEOUT_S + STOP_WAIT_S + KEYCHAIN_TIMEOUT_S + 5
 REFRESH_MARGIN_S = 10 * 60
 # Secret-free stage codes for credentials.rs. Never put exception text on stderr.
 VENDOR = 3
@@ -72,6 +76,38 @@ def token_payload(raw):
     return token if isinstance(token, dict) else {}
 
 
+def parse_expiry(expiry):
+    """Parse Go RFC3339Nano timestamps on Python versions before 3.11."""
+    text = expiry.strip()
+    if not text or text.startswith("0001-"):
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    zone_at = None
+    for index in range(len(text) - 1, 9, -1):
+        if text[index] in "+-":
+            zone_at = index
+            break
+    if zone_at is None:
+        body, zone = text, "+00:00"
+    else:
+        body, zone = text[:zone_at], text[zone_at:]
+    if len(zone) == 5 and zone[0] in "+-" and zone[1:].isdigit():
+        zone = f"{zone[:3]}:{zone[3:]}"
+    if "." in body:
+        head, fraction = body.split(".", 1)
+        if not fraction.isdigit():
+            return None
+        body = f"{head}.{(fraction + '000000')[:6]}"
+    try:
+        parsed = datetime.datetime.fromisoformat(body + zone)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+    return parsed
+
+
 def needs_refresh(raw):
     token = token_payload(raw)
     expiry = token.get("expiry", token.get("Expiry"))
@@ -82,15 +118,11 @@ def needs_refresh(raw):
         if seconds > 1e12:
             seconds /= 1000.0
         return seconds <= time.time() + REFRESH_MARGIN_S
-    if not isinstance(expiry, str) or not expiry or expiry.startswith("0001-"):
+    if not isinstance(expiry, str):
         return True
-    text = expiry.replace("Z", "+00:00")
-    try:
-        parsed = datetime.datetime.fromisoformat(text)
-    except ValueError:
+    parsed = parse_expiry(expiry)
+    if parsed is None:
         return True
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=datetime.timezone.utc)
     return parsed.timestamp() <= time.time() + REFRESH_MARGIN_S
 
 
@@ -98,7 +130,7 @@ def read_keychain(source):
     result = subprocess.run(
         ["/usr/bin/security", "find-generic-password", "-s", "gemini", "-a", "antigravity", "-w", str(source)],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        check=True, timeout=10,
+        check=True, timeout=KEYCHAIN_TIMEOUT_S,
     )
     return validate_token(decode_keyring(result.stdout))
 
@@ -112,18 +144,23 @@ def try_read_keychain(source):
 
 
 def atomic_seed(destination, raw):
-    private_path(destination)
-    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    descriptor, staging = tempfile.mkstemp(prefix=".token-", dir=destination.parent)
     try:
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(raw)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(staging, destination)
-    finally:
-        if os.path.exists(staging):
-            os.unlink(staging)
+        private_path(destination)
+        destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        descriptor, staging = tempfile.mkstemp(prefix=".token-", dir=destination.parent)
+        try:
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(raw)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(staging, destination)
+        finally:
+            if os.path.exists(staging):
+                os.unlink(staging)
+    except OwnerError:
+        raise
+    except (PermissionError, OSError):
+        raise OwnerError(OWNER_DIR) from None
 
 
 def discard_fallback(fallback):
@@ -132,6 +169,8 @@ def discard_fallback(fallback):
         fallback.unlink()
     except FileNotFoundError:
         return
+    except (PermissionError, OSError):
+        raise OwnerError(OWNER_DIR) from None
 
 
 def lock_exclusive(lock):
@@ -146,41 +185,124 @@ def lock_exclusive(lock):
             time.sleep(0.05)
 
 
-def stop_process_group(proc):
+def close_fd(fd):
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def reap_pid(pid):
+    try:
+        return os.waitpid(pid, 0)
+    except ChildProcessError:
+        return pid, 0
+
+
+def stop_supervised_vendor(pid):
+    deadline = time.monotonic() + STOP_WAIT_S
+    while time.monotonic() < deadline:
+        try:
+            ended, _ = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if ended:
+            return
+        time.sleep(0.05)
+    try:
+        os.killpg(pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+    reap_pid(pid)
+
+
+def supervise_vendor(binary, env, reader):
+    # Own session so an engine SIGKILL of the helper group cannot drop the
+    # lock while the vendor tree is still writing. The vendor then starts
+    # another session so timeout/EOF can kill its /usr/bin/security
+    # grandchild without killing this supervisor first.
+    os.setsid()
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, signal.SIG_IGN)
+    vendor = os.fork()
+    if vendor == 0:
+        os.close(reader)
+        for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(signum, signal.SIG_DFL)
+        os.setsid()
+        null = os.open(os.devnull, os.O_RDWR)
+        os.dup2(null, 0)
+        os.dup2(null, 1)
+        os.dup2(null, 2)
+        if null > 2:
+            os.close(null)
+        os.execve(str(binary), [str(binary), "--log-file", "/dev/null", "models"], env)
+        os._exit(127)
+    while True:
+        ended, status = os.waitpid(vendor, os.WNOHANG)
+        if ended:
+            if os.WIFEXITED(status):
+                os._exit(os.WEXITSTATUS(status))
+            os._exit(128 + (os.WTERMSIG(status) or 1))
+        readable, _, _ = select.select([reader], [], [], 0.05)
+        if readable and not os.read(reader, 1):
+            try:
+                os.killpg(vendor, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            reap_pid(vendor)
+            os._exit(1)
+
+
+def wait_supervised_vendor(pid, writer):
+    closed = False
+
+    def shutdown():
+        nonlocal closed
+        if not closed:
+            close_fd(writer)
+            closed = True
+        stop_supervised_vendor(pid)
+
     try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        proc.wait()
+        deadline = time.monotonic() + VENDOR_TIMEOUT_S
+        while True:
+            ended, status = os.waitpid(pid, os.WNOHANG)
+            if ended:
+                if os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0:
+                    return
+                raise OwnerError(VENDOR)
+            if time.monotonic() >= deadline:
+                shutdown()
+                raise OwnerError(VENDOR)
+            time.sleep(0.05)
+    except OwnerError:
+        if not closed:
+            shutdown()
+        raise
+    except Exception:
+        shutdown()
+        raise
+    finally:
+        if not closed:
+            close_fd(writer)
 
 
 def run_vendor(binary, env, lock_fd):
-    proc = subprocess.Popen(
-        [str(binary), "--log-file", "/dev/null", "models"], env=env,
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        start_new_session=True, pass_fds=(lock_fd,),
-    )
-    try:
+    # Keep the lock across vendor exec, matching pass_fds, so a writer
+    # that outlives an abrupt supervisor death still excludes a second owner.
+    os.set_inheritable(lock_fd, True)
+    reader, writer = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(writer)
         try:
-            code = proc.wait(timeout=VENDOR_TIMEOUT_S)
-        except subprocess.TimeoutExpired:
-            stop_process_group(proc)
-            raise OwnerError(VENDOR)
-        if code != 0:
-            stop_process_group(proc)
-            raise OwnerError(VENDOR)
-    except OwnerError:
-        raise
-    except Exception:
-        stop_process_group(proc)
-        raise
+            supervise_vendor(binary, env, reader)
+        except Exception:
+            os._exit(1)
+        os._exit(1)
+    os.close(reader)
+    wait_supervised_vendor(pid, writer)
 
 
 def prepare_owner_home(owner, source):
@@ -188,25 +310,25 @@ def prepare_owner_home(owner, source):
         private_path(owner)
         owner.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(owner, 0o700)
+        owner_home = owner / "home"
+        private_path(owner_home)
+        owner_home.mkdir(mode=0o700, exist_ok=True)
+        bridge = owner_home / KEYCHAIN
+        private_path(bridge.parent)
+        bridge.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if bridge.is_symlink():
+            if bridge.readlink() != source:
+                raise OwnerError(ALIASED)
+        elif bridge.exists():
+            raise OwnerError(ALIASED)
+        else:
+            bridge.symlink_to(source)
+        private_path(owner_home / TOKEN)
+        return owner_home
     except OwnerError:
         raise
     except (PermissionError, OSError):
         raise OwnerError(OWNER_DIR) from None
-    owner_home = owner / "home"
-    private_path(owner_home)
-    owner_home.mkdir(mode=0o700, exist_ok=True)
-    bridge = owner_home / KEYCHAIN
-    private_path(bridge.parent)
-    bridge.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if bridge.is_symlink():
-        if bridge.readlink() != source:
-            raise OwnerError(ALIASED)
-    elif bridge.exists():
-        raise OwnerError(ALIASED)
-    else:
-        bridge.symlink_to(source)
-    private_path(owner_home / TOKEN)
-    return owner_home
 
 
 def publish(destination, source, fallback):
@@ -261,7 +383,8 @@ def seed(binary, owner, source, home):
             return
         fallback = owner / "home" / TOKEN
         stored = try_read_keychain(source)
-        if stored is not None and not needs_refresh(stored):
+        had_item = stored is not None
+        if had_item and not needs_refresh(stored):
             if fallback.exists():
                 discard_fallback(fallback)
             atomic_seed(destination, stored)
@@ -269,10 +392,15 @@ def seed(binary, owner, source, home):
         owner_home = prepare_owner_home(owner, source)
         env = dict(os.environ, HOME=str(owner_home), AGY_CLI_DISABLE_AUTO_UPDATE="true", AGY_CLI_HIDE_ACCOUNT_INFO="true")
         env.pop(FILE_MODE, None)
-        # Vendor runs in its own session so timeout/failure can kill the whole
-        # tree, including a go-keyring /usr/bin/security grandchild, before
-        # this process closes the lock.
-        run_vendor(binary, env, lock.fileno())
+        # Supervisor inherits the lock fd and a lifetime pipe. Helper death
+        # closes the pipe; the supervisor then kills the vendor session
+        # before it exits and drops the lock.
+        try:
+            run_vendor(binary, env, lock.fileno())
+        except OwnerError as error:
+            if error.code == VENDOR and not had_item:
+                raise OwnerError(KEYCHAIN_ITEM) from None
+            raise
         publish(destination, source, fallback)
 
 

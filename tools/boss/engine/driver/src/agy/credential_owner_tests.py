@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -318,6 +319,171 @@ time.sleep(30)
             self.assertEqual(result.returncode, owner.ALIASED)
             self.assertEqual(result.stdout, b'')
             self.assertEqual(result.stderr, b'')
+
+    def test_parses_go_shaped_expiry_and_skips_vendor(self):
+        far = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=2)
+        stamp = far.strftime('%Y-%m-%dT%H:%M:%S')
+        for expiry in [stamp + '.123456789+00:00', stamp + '.1Z', stamp + '.123456789+0000']:
+            raw = json.dumps({"Token": {"access_token": "a", "refresh_token": "b", "expiry": expiry}}).encode()
+            self.assertFalse(owner.needs_refresh(raw), expiry)
+        zero = json.dumps({"Token": {"access_token": "a", "refresh_token": "b",
+                                     "expiry": "0001-01-01T00:00:00Z"}}).encode()
+        self.assertTrue(owner.needs_refresh(zero))
+        far_raw = json.dumps({"Token": {"access_token": "a", "refresh_token": "b",
+                                        "expiry": stamp + '.123456789+00:00'}}).encode()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'keychain'
+            source.write_bytes(far_raw)
+            binary = root / 'agy'
+            binary.write_text('#!/bin/sh\necho ran > "$HOME/vendor-ran"\nexit 0\n')
+            binary.chmod(0o700)
+            with patch.object(owner, 'read_keychain',
+                              side_effect=lambda source: owner.validate_token(source.read_bytes())):
+                owner.seed(binary, root / 'owner', source, root / 'worker')
+            self.assertEqual((root / 'worker' / owner.TOKEN).read_bytes(), far_raw)
+            self.assertFalse((root / 'owner' / 'home' / 'vendor-ran').exists())
+
+    def test_missing_host_item_and_failed_vendor_is_keychain_item(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'keychain'
+            source.write_bytes(b'absent item')
+            binary = root / 'agy'
+            binary.write_text('#!/bin/sh\nexit 45\n')
+            binary.chmod(0o700)
+            with self.assertRaises(owner.OwnerError) as raised:
+                owner.seed(binary, root / 'owner', source, root / 'worker')
+            self.assertEqual(raised.exception.code, owner.KEYCHAIN_ITEM)
+            self.assertFalse((root / 'worker' / owner.TOKEN).exists())
+            with patch.object(os, 'replace', side_effect=OSError('denied')):
+                with self.assertRaises(owner.OwnerError) as raised:
+                    owner.atomic_seed(root / 'worker' / owner.TOKEN, RAW)
+            self.assertEqual(raised.exception.code, owner.OWNER_DIR)
+
+    def test_queued_owner_waits_out_a_slow_vendor(self):
+        slow = r'''#!/usr/bin/env python3
+import json, os, pathlib, time
+shared = pathlib.Path(os.environ["HOME"]) / "Library/Keychains/login.keychain-db"
+marker = pathlib.Path(os.environ["SLOW_MARKER"])
+try:
+    fd = os.open(str(marker), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    os.close(fd)
+    time.sleep(22)
+except FileExistsError:
+    pass
+target = shared.resolve()
+stored = json.loads(target.read_bytes())
+stored["generation"] = stored.get("generation", 0) + 1
+target.write_text(json.dumps(stored))
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'keychain'
+            source.write_bytes(RAW)
+            binary = root / 'agy'
+            binary.write_text(slow)
+            binary.chmod(0o700)
+            marker = root / 'slow-first'
+            os.environ['SLOW_MARKER'] = str(marker)
+
+            def seed(home):
+                subprocess.run([sys.executable, '-c', SEED, str(HELPER), str(binary),
+                                str(root / 'owner'), str(source), str(home)], check=True,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+            try:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    first = pool.submit(seed, root / 'worker-one')
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline and not marker.exists():
+                        time.sleep(0.05)
+                    self.assertTrue(marker.exists())
+                    second = pool.submit(seed, root / 'worker-two')
+                    first.result()
+                    second.result()
+            finally:
+                os.environ.pop('SLOW_MARKER', None)
+            self.assertEqual(json.loads(source.read_bytes())['generation'], 2)
+            for name in ('worker-one', 'worker-two'):
+                self.assertTrue((root / name / owner.TOKEN).exists())
+
+    def test_sigkill_helper_reaps_vendor_and_releases_lock(self):
+        grandchild = r'''#!/usr/bin/env python3
+import os, pathlib, time
+marker = pathlib.Path(os.environ["VENDOR_PID"])
+child_marker = pathlib.Path(os.environ["VENDOR_CHILD"])
+late = pathlib.Path(os.environ["LATE_WRITE"])
+target = pathlib.Path(os.environ["HOME"]) / "Library/Keychains/login.keychain-db"
+marker.write_text(str(os.getpid()))
+child = os.fork()
+if child == 0:
+    time.sleep(1.0)
+    target.resolve().write_bytes(b"late-overwrite")
+    late.write_text("wrote")
+    os._exit(0)
+child_marker.write_text(str(child))
+time.sleep(30)
+'''
+
+        def pid_alive(pid):
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return False
+            return True
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'keychain'
+            source.write_bytes(RAW)
+            binary = root / 'agy'
+            binary.write_text(grandchild)
+            binary.chmod(0o700)
+            vendor_pid_path = root / 'vendor.pid'
+            vendor_child_path = root / 'vendor.child'
+            late = root / 'late-write'
+            os.environ['VENDOR_PID'] = str(vendor_pid_path)
+            os.environ['VENDOR_CHILD'] = str(vendor_child_path)
+            os.environ['LATE_WRITE'] = str(late)
+            try:
+                proc = subprocess.Popen(
+                    [sys.executable, '-c', SEED, str(HELPER), str(binary),
+                     str(root / 'owner'), str(source), str(root / 'worker')],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+                )
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if vendor_pid_path.exists() and vendor_child_path.exists():
+                        break
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(vendor_pid_path.exists(), proc.stderr.read() if proc.poll() is not None else b'')
+                vendor_pid = int(vendor_pid_path.read_text())
+                child_pid = int(vendor_child_path.read_text())
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=5)
+                proc.stdout.close()
+                proc.stderr.close()
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline and (pid_alive(vendor_pid) or pid_alive(child_pid)):
+                    time.sleep(0.05)
+                self.assertFalse(pid_alive(vendor_pid))
+                self.assertFalse(pid_alive(child_pid))
+                time.sleep(1.2)
+                self.assertFalse(late.exists())
+                self.assertEqual(source.read_bytes(), RAW)
+                binary.write_text('#!/bin/sh\nexit 0\n')
+                binary.chmod(0o700)
+                with patch.object(owner, 'read_keychain',
+                                  side_effect=lambda source: owner.validate_token(source.read_bytes())):
+                    owner.seed(binary, root / 'owner', source, root / 'worker-two')
+                self.assertTrue((root / 'worker-two' / owner.TOKEN).exists())
+            finally:
+                os.environ.pop('VENDOR_PID', None)
+                os.environ.pop('VENDOR_CHILD', None)
+                os.environ.pop('LATE_WRITE', None)
 
 
 if __name__ == '__main__':

@@ -22,6 +22,10 @@ const OWNER_PYTHON_CASES: &[&str] = &[
     "CredentialOwnerTests.test_skips_vendor_when_expiry_is_far",
     "CredentialOwnerTests.test_runs_vendor_when_expiry_is_near",
     "CredentialOwnerTests.test_exit_codes_name_stages_without_secrets",
+    "CredentialOwnerTests.test_parses_go_shaped_expiry_and_skips_vendor",
+    "CredentialOwnerTests.test_missing_host_item_and_failed_vendor_is_keychain_item",
+    "CredentialOwnerTests.test_queued_owner_waits_out_a_slow_vendor",
+    "CredentialOwnerTests.test_sigkill_helper_reaps_vendor_and_releases_lock",
 ];
 
 #[test]

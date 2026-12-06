@@ -20,9 +20,11 @@ While holding the lock, the owner reads the host keychain item first. When
 that item has a valid refresh token whose expiry is more than ten minutes
 away, it publishes the seed and skips the vendor. Otherwise it runs the
 pinned vendor's `agy models` with file-only mode unset and its own private
-HOME bridged to the host keychain. The vendor process is started in its own
-session; timeout or failure kills that process group, including a
-`/usr/bin/security` grandchild, before the lock is released. This is the
+HOME bridged to the host keychain. A lock-holding supervisor starts the
+vendor in its own session and watches a lifetime pipe from the helper. If
+the helper is killed, the supervisor kills and reaps the vendor group,
+including a `/usr/bin/security` grandchild, before it exits and drops the
+lock. Helper timeout or vendor failure take the same path. This is the
 only Boss-managed agy process allowed to refresh and save the shared item.
 After a vendor run exits successfully, the owner reads the item with
 `security find-generic-password` (read only), decodes the vendor's
@@ -30,8 +32,9 @@ go-keyring envelope and atomically publishes a private seed. A leftover
 owner fallback is used only when that keychain read fails, and is removed
 when the keychain item is healthy. An existing run keeps its own refreshed
 credential on reprovision. Worker execution and hourly refreshes do not
-hold the owner lock. Lock wait is bounded separately from the vendor
-timeout.
+hold the owner lock. Lock wait covers a holder's worst-case keychain
+read, vendor run and publish, so a queued admission can still take the
+seed after a slow refresh.
 
 The engine never receives credential bytes. A Python subprocess holds them
 only while transferring the seed; its stdout and errors never contain

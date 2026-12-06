@@ -57,10 +57,10 @@ pub(super) fn seed(home: &Path, source: Option<&Path>, binary: &Path) -> anyhow:
         return crate::initial_prompt::write_private(&home.join(TOKEN_LEAF), br#"{"refresh_token":"fixture-only"}"#);
     }
     let mut command = owner_command(home, source, binary)?;
-    // Helper lifetime cap. Lock wait and vendor each have their own shorter
-    // bounds inside the helper; this does not wait on the vendor network for
-    // every admission when the stored token is still far from expiry.
-    let output = super::environment::run_agy_bounded(&mut command, std::time::Duration::from_secs(120))?;
+    // Helper lifetime cap. Must cover a queued lock wait plus the caller's
+    // own keychain read, vendor run, kill wait and publish. The helper skips
+    // the vendor when the stored token is still far from expiry.
+    let output = super::environment::run_agy_bounded(&mut command, std::time::Duration::from_secs(180))?;
     if !output.status.success() {
         bail!("{}", owner_failure(output.status));
     }
