@@ -91,8 +91,8 @@ pub fn worker_verb_decision(request: &FrontendRequest) -> WorkerVerbDecision {
 /// never reads a tier out of the RPC payload.
 pub fn verb_decision(tier: RpcTier, request: &FrontendRequest) -> WorkerVerbDecision {
     match tier {
-        RpcTier::User | RpcTier::AppOrBoss => WorkerVerbDecision::Allow,
-        RpcTier::BossOnly => coordinator_from_contract(request),
+        RpcTier::User | RpcTier::AppOrBoss | RpcTier::BossOnly => WorkerVerbDecision::Allow,
+        RpcTier::Coordinator => coordinator_from_contract(request),
         RpcTier::Worker => worker_from_contract(request),
         RpcTier::Progression => progression_from_contract(request),
     }

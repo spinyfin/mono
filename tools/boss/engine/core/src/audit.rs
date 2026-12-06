@@ -193,22 +193,10 @@ fn parse_alive_app_pid(raw: Option<&str>) -> Option<u32> {
         return None;
     }
     let os_pid = libc::pid_t::try_from(pid).ok()?;
-    pid_is_alive(os_pid).then_some(pid)
-}
-
-#[cfg(unix)]
-fn pid_is_alive(pid: libc::pid_t) -> bool {
-    if pid <= 0 {
-        return false;
+    match crate::dead_pid_sweep::probe_pid(os_pid) {
+        crate::dead_pid_sweep::PidStatus::Alive | crate::dead_pid_sweep::PidStatus::PermissionDenied => Some(pid),
+        crate::dead_pid_sweep::PidStatus::Dead | crate::dead_pid_sweep::PidStatus::Unknown(_) => None,
     }
-    // SAFETY: `kill(pid, 0)` sends no signal and probes process existence only.
-    let rc = unsafe { libc::kill(pid, 0) };
-    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-#[cfg(not(unix))]
-fn pid_is_alive(pid: libc::pid_t) -> bool {
-    pid > 0
 }
 
 /// Record that this process lost the pid-file instance lock. Emitted

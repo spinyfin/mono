@@ -356,23 +356,38 @@ async fn start_private_server_scrubs_per_launch_boss_env_from_global_table() {
     tmux.start_private_server().await.unwrap();
     let calls = runner.calls();
     assert_eq!(calls.len(), 1);
-    assert!(
-        calls[0]
-            .windows(4)
-            .any(|w| w == ["set-environment", "-gu", "BOSS_APP_PID", ";"]
-                || calls[0].ends_with(&[
-                    "set-environment".to_owned(),
-                    "-gu".to_owned(),
-                    "BOSS_APP_PID".to_owned()
-                ]))
-    );
+    let mut expected: Vec<String> = [
+        "-S",
+        TEST_SOCKET_PATH,
+        "start-server",
+        ";",
+        "set-option",
+        "-s",
+        "exit-empty",
+        "off",
+        ";",
+        "set-option",
+        "-g",
+        "history-limit",
+        PRIVATE_SERVER_HISTORY_LIMIT,
+        ";",
+        "set-option",
+        "-g",
+        "remain-on-exit",
+        "on",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
     for name in PER_LAUNCH_GLOBAL_ENV_UNSETS {
-        assert!(
-            calls[0].windows(3).any(|w| w == ["set-environment", "-gu", name]),
-            "missing global unset for {name} in {:?}",
-            calls[0]
-        );
+        expected.extend([
+            ";".to_owned(),
+            "set-environment".to_owned(),
+            "-gu".to_owned(),
+            name.to_owned(),
+        ]);
     }
+    assert_eq!(calls[0], expected);
 }
 
 #[tokio::test]

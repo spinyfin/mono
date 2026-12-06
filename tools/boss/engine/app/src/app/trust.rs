@@ -70,6 +70,11 @@ impl PeerClass {
         matches!(self, PeerClass::Coordinator)
     }
 
+    /// Interactive Boss pane or engine-owned unattended coordinator.
+    pub fn is_coordinator(&self) -> bool {
+        matches!(self, PeerClass::Coordinator | PeerClass::BackgroundCoordinator)
+    }
+
     /// Any agent session the engine spawned and confines: an ordinary
     /// worker or a progression session. Use this, not [`Self::is_worker`],
     /// for guards that must hold for every autonomous writer.
@@ -182,6 +187,9 @@ impl ServerState {
         if matches!(tier, RpcTier::Progression) {
             return self.classify_peer(peer_pid).is_progression();
         }
+        if matches!(tier, RpcTier::Coordinator) {
+            return self.classify_peer(peer_pid).is_coordinator();
+        }
         let app_pid = self.current_app_pid();
         let boss_pid = self.current_boss_pid();
         if app_pid.is_none() && boss_pid.is_none() {
@@ -195,7 +203,7 @@ impl ServerState {
         match tier {
             // Both handled above; repeated here only to keep the match
             // exhaustive without a wildcard arm.
-            RpcTier::User | RpcTier::Worker | RpcTier::Progression => true,
+            RpcTier::User | RpcTier::Worker | RpcTier::Progression | RpcTier::Coordinator => true,
             RpcTier::AppOrBoss => {
                 // Fast path: peer descends from a known trust root. Common
                 // case is the human running bossctl from the Boss pane
@@ -289,9 +297,10 @@ impl ServerState {
     /// 1. **The flag.** While `worker_rpc_tier` is off, ordinary workers
     ///    keep the historical unconditional `RpcTier::User` behaviour, so a
     ///    rollback is a flag flip rather than a redeploy.
-    /// 2. **The classification.** Progression and coordinator (`RpcTier::BossOnly`)
+    /// 2. **The classification.** Progression and coordinator (`RpcTier::Coordinator`)
     ///    always enforce [`boss_protocol::request_contract`]; the macOS app and
-    ///    plain human terminals (`PeerClass::Other`) are untouched.
+    ///    plain human terminals (`PeerClass::Other`) are untouched until the
+    ///    HumanOnly ancestry fallback in [`Self::worker_tier_denial_for_peer`].
     pub(super) fn worker_tier_denial(
         &self,
         peer_class: &PeerClass,
@@ -300,7 +309,7 @@ impl ServerState {
         let tier = match peer_class {
             PeerClass::Progression { .. } => RpcTier::Progression,
             PeerClass::Worker { .. } if self.feature_flags.is_enabled("worker_rpc_tier") => RpcTier::Worker,
-            PeerClass::Coordinator | PeerClass::BackgroundCoordinator => RpcTier::BossOnly,
+            PeerClass::Coordinator | PeerClass::BackgroundCoordinator => RpcTier::Coordinator,
             PeerClass::Worker { .. } | PeerClass::Other => return None,
         };
         boss_engine_worker_policy::verb_decision(tier, request)
@@ -327,11 +336,21 @@ impl ServerState {
     }
 
     /// Per-request tier check on a socket connection, extending
-    /// [`Self::worker_tier_denial`] with two `PeerClass::Other` fallbacks:
-    /// a connection with no kernel peer pid while a background coordinator is
-    /// live, and a connection opened before [`Self::set_boss_pid`] registered
-    /// the coordinator root (checked only on `CoordinatorAccess::HumanOnly`
-    /// verbs so ordinary macOS app traffic pays zero ancestry syscalls).
+    /// [`Self::worker_tier_denial`] with two fallbacks after any worker or
+    /// progression denial:
+    ///
+    /// 1. A connection with no kernel peer pid while a background coordinator
+    ///    is live (`PeerClass::Other` only — classification without a pid
+    ///    cannot be Worker or Progression).
+    /// 2. The contract-backed `CoordinatorAccess::HumanOnly` ancestry fallback
+    ///    for any otherwise-allowed peer that is not already Coordinator or
+    ///    BackgroundCoordinator, including a registered Worker beneath
+    ///    [`Self::current_boss_pid`]. When `worker_rpc_tier` is on, the
+    ///    worker/progression denial from step 1 takes precedence
+    ///    (`WorkerAccess::Runtime`).
+    ///
+    /// Peer classification walks ancestry once per connection. This per-request
+    /// fallback adds no ancestry syscalls for verbs that are not HumanOnly.
     pub(super) fn worker_tier_denial_for_peer(
         &self,
         peer_class: &PeerClass,
@@ -341,17 +360,16 @@ impl ServerState {
         if let Some(denial) = self.worker_tier_denial(peer_class, request) {
             return Some(denial);
         }
-        if matches!(peer_class, PeerClass::Other) {
-            let unverified_bg = peer_pid.is_none() && self.current_bg_coordinator_pid().is_some();
-            let late_bound_coordinator = boss_protocol::request_contract(request).coordinator
-                == boss_protocol::CoordinatorAccess::HumanOnly
-                && self
-                    .current_boss_pid()
-                    .zip(peer_pid)
-                    .is_some_and(|(root, pid)| is_descendant_of_any(pid, &[root]));
-            if unverified_bg || late_bound_coordinator {
-                return self.worker_tier_denial(&PeerClass::Coordinator, request);
-            }
+        let unverified_bg =
+            matches!(peer_class, PeerClass::Other) && peer_pid.is_none() && self.current_bg_coordinator_pid().is_some();
+        let human_only_under_coordinator = !peer_class.is_coordinator()
+            && boss_protocol::request_contract(request).coordinator == boss_protocol::CoordinatorAccess::HumanOnly
+            && self
+                .current_boss_pid()
+                .zip(peer_pid)
+                .is_some_and(|(root, pid)| is_descendant_of_any(pid, &[root]));
+        if unverified_bg || human_only_under_coordinator {
+            return self.worker_tier_denial(&PeerClass::Coordinator, request);
         }
         None
     }

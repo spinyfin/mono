@@ -38,9 +38,6 @@ impl ServerState {
         if !background {
             return None;
         }
-        if boss_protocol::request_contract(request).coordinator == boss_protocol::CoordinatorAccess::HumanOnly {
-            return Some(WorkerTierDenial::human_only(variant_name(request)));
-        }
         if matches!(request, R::ReadCiJobLog { .. } | R::RetryCiJob { .. })
             && !self
                 .feature_flags
