@@ -6,6 +6,78 @@ import XCTest
 
 @MainActor
 final class RefreshBannerGateTests: XCTestCase {
+
+    private final class LayoutState: ObservableObject {
+        @Published var refreshing = false
+        var frame: CGRect?
+        var bannerSize: CGSize = .zero
+    }
+
+    func testRefreshOverlayKeepsContentFrameWhenIndicatorToggles() throws {
+        let state = LayoutState()
+        let window = NSWindow(
+            contentRect: CGRect(x: 0, y: 0, width: 900, height: 600),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = NSHostingView(rootView: LayoutProbe(state: state))
+        defer { window.contentView = nil }
+        func settle() {
+            for _ in 0..<12 {
+                window.contentView?.layoutSubtreeIfNeeded()
+                RunLoop.current.run(until: Date().addingTimeInterval(0.03))
+            }
+        }
+        settle()
+        let initial = try XCTUnwrap(state.frame)
+        XCTAssertGreaterThan(initial.width, 0)
+        XCTAssertGreaterThan(initial.height, 0)
+        XCTAssertEqual(state.bannerSize, .zero, "indicator must start hidden")
+        for refreshing in [true, false, true, false] {
+            state.refreshing = refreshing
+            settle()
+            XCTAssertEqual(try XCTUnwrap(state.frame), initial)
+            if refreshing {
+                XCTAssertGreaterThan(state.bannerSize.height, 0, "indicator must appear while refreshing")
+                XCTAssertGreaterThan(state.bannerSize.width, 0, "indicator must appear while refreshing")
+                XCTAssertLessThan(
+                    state.bannerSize.width, initial.width,
+                    "indicator must size to its content instead of spanning the board")
+            } else {
+                XCTAssertEqual(state.bannerSize.height, 0, "indicator must hide when refresh ends")
+            }
+        }
+        XCTAssertFalse(window.isVisible)
+    }
+
+    private struct LayoutProbe: View {
+        @ObservedObject var state: LayoutState
+
+        var body: some View {
+            BoardRefreshOverlay {
+                Color.blue.background {
+                    GeometryReader { proxy in
+                        Color.clear.onAppear { state.frame = proxy.frame(in: .global) }
+                            .onChange(of: proxy.frame(in: .global)) { _, frame in
+                                state.frame = frame
+                            }
+                    }
+                }
+            } banner: {
+                DelayedBoardRefreshBanner(
+                    isRefreshing: state.refreshing,
+                    since: Date(timeIntervalSinceNow: -10),
+                    progress: nil, failed: false, isConnected: true, retry: {})
+                    .background {
+                        GeometryReader { proxy in
+                            Color.clear.onAppear { state.bannerSize = proxy.size }
+                                .onChange(of: proxy.size) { _, size in
+                                    state.bannerSize = size
+                                }
+                        }
+                    }
+            }
+        }
+    }
+
     /// A sleep that suspends until the test releases it, or throws on cancel.
     /// State is lock-protected because the injected sleep runs off the main
     /// actor while the test reads it on the main actor.

@@ -737,28 +737,31 @@ struct ContentView: View {
                     }
                     switch boardMainPresentation(isBoardLoaded: model.isBoardLoaded(product.id)) {
                     case .loaded:
-                        DelayedBoardRefreshBanner(
-                            isRefreshing: model.boardLoad.isRefreshing(product.id),
-                            since: model.boardLoad.waitingSince(product.id),
-                            progress: model.boardLoad.progress(for: product.id),
-                            failed: model.boardLoad.hasFailed(product.id),
-                            isConnected: model.isConnected,
-                            retry: { model.refetchBoard(productID: product.id) }
-                        )
-                        .id(product.id)
-                        ZStack {
-                            workBoard()
-                                .opacity(model.navigator.mode == .kanban ? 1 : 0)
-                                .allowsHitTesting(model.navigator.mode == .kanban)
-                                .disabled(model.navigator.mode != .kanban)
-                                .accessibilityHidden(model.navigator.mode != .kanban)
-                            if model.navigator.mode == .navigator {
-                                #if canImport(GhosttyKit)
-                                WorkNavigatorView(model: model, workspace: workersWorkspace).equatable()
-                                #else
-                                WorkNavigatorView(model: model).equatable()
-                                #endif
+                        BoardRefreshOverlay {
+                            ZStack {
+                                workBoard()
+                                    .opacity(model.navigator.mode == .kanban ? 1 : 0)
+                                    .allowsHitTesting(model.navigator.mode == .kanban)
+                                    .disabled(model.navigator.mode != .kanban)
+                                    .accessibilityHidden(model.navigator.mode != .kanban)
+                                if model.navigator.mode == .navigator {
+                                    #if canImport(GhosttyKit)
+                                    WorkNavigatorView(model: model, workspace: workersWorkspace).equatable()
+                                    #else
+                                    WorkNavigatorView(model: model).equatable()
+                                    #endif
+                                }
                             }
+                        } banner: {
+                            DelayedBoardRefreshBanner(
+                                isRefreshing: model.boardLoad.isRefreshing(product.id),
+                                since: model.boardLoad.waitingSince(product.id),
+                                progress: model.boardLoad.progress(for: product.id),
+                                failed: model.boardLoad.hasFailed(product.id),
+                                isConnected: model.isConnected,
+                                retry: { model.refetchBoard(productID: product.id) }
+                            )
+                            .id(product.id)
                         }
                     case .loading:
                         BoardLoadingView(
