@@ -1406,7 +1406,7 @@ async fn coordinator_reattach_and_reset_after_app_restart_propagate_current_app_
     let expected_pid_str = current_app_pid.to_string();
     let stale_pid_str = stale_app_pid.to_string();
     wait_until(
-        "re-registration must refresh BOSS_APP_PID on surviving coordinator session",
+        "re-registration must refresh session-scoped BOSS_APP_PID for new coordinator panes",
         || {
             f.runner.calls().iter().any(|call| {
                 call.get(2..)

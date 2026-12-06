@@ -141,10 +141,11 @@ pub(super) fn current_parent_pid() -> Option<libc::pid_t> {
     // coordinator tmux pane becomes the real trust root once created.
     // Production is unaffected: the app always sets BOSS_APP_PID via
     // `EngineProcessController`.
-    std::env::var("BOSS_APP_PID")
-        .ok()
-        .and_then(|raw| raw.parse::<libc::pid_t>().ok())
-        .filter(|&pid| pid > 1)
+    //
+    // Liveness matches `audit::app_pid_from_env`: an inherited PID from an
+    // exited app is dropped so the trust root stays unset until
+    // `RegisterAppSession` pins the live app.
+    boss_engine_runtime::audit::app_pid_from_env().and_then(|pid| libc::pid_t::try_from(pid).ok())
 }
 
 /// Await cleanup of the execution's registered and inherited process identities.

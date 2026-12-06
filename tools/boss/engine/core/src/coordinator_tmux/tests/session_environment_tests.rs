@@ -115,7 +115,7 @@ async fn coordinator_spawn_passes_current_app_pid_and_refreshes_on_reattach() {
                     ][..],
                 )
         }),
-        "re-attach after app restart must refresh BOSS_APP_PID on surviving session: {:?}",
+        "re-attach after app restart must refresh session-scoped BOSS_APP_PID for new panes: {:?}",
         reattach_server.calls()
     );
 }

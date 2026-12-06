@@ -111,9 +111,11 @@ pub struct CoordinatorSpawn<'a> {
     pub(crate) backend: CoordinatorBackend,
     /// Chat backend configuration and optional live [`ChatService`] handle.
     pub(crate) chat: Option<&'a chat_backend::ChatLaunchContext>,
-    /// Live macOS app PID (`ServerState::current_app_pid`), exported per spawn
-    /// and refreshed on re-attach so coordinator sessions never inherit a stale
-    /// PID from the long-lived tmux server.
+    /// Live macOS app PID (`ServerState::current_app_pid`). Passed via
+    /// `new-session -e` on create. On re-attach, `tmux set-environment -t`
+    /// updates the session table for newly created panes and windows; the
+    /// already-running coordinator process keeps its launch-time value until
+    /// reset or respawn.
     pub(crate) app_pid: Option<libc::pid_t>,
 }
 
@@ -833,6 +835,9 @@ async fn reconcile_existing(
         record.spawn_state = "created".to_owned();
     }
     if let Some(app_pid) = spawn.app_pid {
+        // Session-scoped only: future panes inherit this value. The live
+        // coordinator process still has its original `BOSS_APP_PID` until a
+        // reset or respawn starts a new process.
         spawn
             .tmux
             .set_environment(&record.session_name, APP_PID_ENV, Some(&app_pid.to_string()))

@@ -1786,9 +1786,9 @@ async fn tail_transcript_resolver_surfaces_path_via_both_namespaces() {
 /// Production sets `BOSS_APP_PID`, so the env-set branch is
 /// unaffected; this guards both branches.
 ///
-/// All four cases live in one test so the env mutations stay
-/// serialised — sibling tests racing on the same key would flake
-/// under cargo's parallel runner.
+/// All cases live in one test so the env mutations stay serialised —
+/// sibling tests racing on the same key would flake under cargo's
+/// parallel runner.
 #[test]
 fn current_parent_pid_only_trusts_env_var() {
     let original = std::env::var_os("BOSS_APP_PID");
@@ -1802,10 +1802,11 @@ fn current_parent_pid_only_trusts_env_var() {
         "unset BOSS_APP_PID must yield None — no getppid() fallback",
     );
 
+    let live_pid = std::process::id() as libc::pid_t;
     unsafe {
-        std::env::set_var("BOSS_APP_PID", "4242");
+        std::env::set_var("BOSS_APP_PID", live_pid.to_string());
     }
-    assert_eq!(super::current_parent_pid(), Some(4242));
+    assert_eq!(super::current_parent_pid(), Some(live_pid));
 
     unsafe {
         std::env::set_var("BOSS_APP_PID", "1");
@@ -1814,6 +1815,20 @@ fn current_parent_pid_only_trusts_env_var() {
         super::current_parent_pid(),
         None,
         "pids <= 1 are launchd / unset sentinels and must not be trusted",
+    );
+
+    let mut exited = std::process::Command::new("/usr/bin/true")
+        .spawn()
+        .expect("spawn /usr/bin/true");
+    let dead_pid = exited.id() as libc::pid_t;
+    let _ = exited.wait();
+    unsafe {
+        std::env::set_var("BOSS_APP_PID", dead_pid.to_string());
+    }
+    assert_eq!(
+        super::current_parent_pid(),
+        None,
+        "exited BOSS_APP_PID must not seed the app trust root",
     );
 
     unsafe {

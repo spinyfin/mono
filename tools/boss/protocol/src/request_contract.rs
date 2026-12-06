@@ -183,7 +183,7 @@ pub enum ProgressionAccess {
     Deny,
 }
 
-/// Whether a coordinator session (`RpcTier::BossOnly`, descendants of
+/// Whether a coordinator session (`RpcTier::Coordinator`, descendants of
 /// `current_boss_pid` or `current_bg_coordinator_pid`) may execute a request,
 /// or whether the action requires the human directly. Independent of worker
 /// and progression access.
