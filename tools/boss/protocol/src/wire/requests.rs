@@ -1157,6 +1157,9 @@ pub enum FrontendRequest {
         reasoning: Option<crate::ReasoningMode>,
     },
 
+    /// Grant one extra CI-fix attempt after automatic repair is exhausted.
+    GrantCiFixAttempt(crate::GrantCiFixAttempt),
+
     /// Boss-tier RPC: place an explicit hold on the live run
     /// `run_id`, exempting it from the idle-park
     /// ([`crate::LiveWorkerState`]'s owning

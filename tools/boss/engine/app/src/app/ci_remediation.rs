@@ -881,6 +881,67 @@ pub(super) async fn handle_retry_ci_remediation(ctx: Dispatch, req: FrontendRequ
     }
 }
 
+pub(super) async fn handle_grant_ci_fix_attempt(ctx: Dispatch, req: FrontendRequest) {
+    let Dispatch {
+        server_state,
+        work_db,
+        sink,
+        request_id,
+        ..
+    } = ctx;
+    let FrontendRequest::GrantCiFixAttempt(grant) = req else {
+        unreachable!()
+    };
+    let work_item_id = grant.work_item_id;
+    let note = grant.note;
+    match boss_engine_merge_poller::ci_watch::grant_ci_fix_attempt(
+        work_db.as_ref(),
+        server_state.publisher.as_ref(),
+        server_state.pr_state_checker.as_ref(),
+        &work_item_id,
+        note.as_deref(),
+    )
+    .await
+    {
+        Ok(granted) => {
+            let budget = match work_db.ci_budget_snapshot(&work_item_id) {
+                Ok(Some(budget)) => budget,
+                Ok(None) => {
+                    send_response(
+                        &sink,
+                        &request_id,
+                        FrontendEvent::WorkError {
+                            message: format!("work item {work_item_id:?} is unknown"),
+                        },
+                    );
+                    return;
+                }
+                Err(err) => {
+                    send_work_error(&sink, &request_id, &err);
+                    return;
+                }
+            };
+            if let Ok(item) = work_db.get_work_item(&work_item_id) {
+                server_state
+                    .publisher
+                    .publish_work_item_changed(item.product_id(), &work_item_id, "ci_fix_attempt_granted")
+                    .await;
+            }
+            send_response(
+                &sink,
+                &request_id,
+                FrontendEvent::CiFixAttemptGranted {
+                    work_item_id,
+                    attempt: granted.attempt,
+                    revision_task_id: granted.revision_task_id,
+                    budget,
+                },
+            );
+        }
+        Err(err) => send_work_error(&sink, &request_id, &err),
+    }
+}
+
 pub(super) async fn handle_abandon_ci_remediation(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
         server_state,

@@ -153,9 +153,30 @@ final class WorkCardStatusTests: XCTestCase {
         let result = status(task, .ci)
         XCTAssertEqual(result.tone, .attention)
         XCTAssertTrue(result.summary.contains("exhausted"))
+        XCTAssertEqual(result.grantCiFixWorkItemID, task.id)
+        XCTAssertEqual(result.grantCiFixDisabledReason, "A CI-fix revision is already queued or running")
+        XCTAssertEqual(result.ciFixRevisionStatus, "CI-fix revision is queued")
         task.blockedReason = nil
         task.reviewBlockedCategory = "ci_fix_exhausted"
         XCTAssertEqual(status(task, .ci).tone, .attention)
+    }
+
+    func testExhaustedPopoverOffersTryAgainUntilClosedOrMerged() {
+        var task = task()
+        task.ciRequiredState = "fail"
+        task.blockedReason = "ci_failure_exhausted"
+        let enabled = status(task, .ci)
+        XCTAssertEqual(enabled.grantCiFixWorkItemID, task.id)
+        XCTAssertNil(enabled.grantCiFixDisabledReason)
+        XCTAssertNil(enabled.ciFixRevisionStatus)
+
+        task.status = "done"
+        let merged = status(task, .ci)
+        XCTAssertEqual(merged.grantCiFixDisabledReason, "This pull request has merged")
+
+        task.status = "cancelled"
+        let closed = status(task, .ci)
+        XCTAssertEqual(closed.grantCiFixDisabledReason, "This pull request is closed")
     }
 
     func testWireParserReadsHasInProgressCiFixRevision() {

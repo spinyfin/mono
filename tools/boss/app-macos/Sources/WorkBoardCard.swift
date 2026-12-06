@@ -179,6 +179,9 @@ struct WorkBoardCardItem: View {
                         model.workErrorMessage = "Couldn't reveal the in-progress revision for \(task.name): \(reason)"
                     }
                 },
+                onGrantCiFixAttempt: { workItemID, note in
+                    model.grantCiFixAttempt(workItemID: workItemID, note: note)
+                },
                 onOpenTerminal: onOpenTerminal,
                 onPresentMergeConfirmation: { model.presentInitialMergeConfirmation(for: task.id) },
                 onMergeWhenReady: onMergeWhenReady,
@@ -476,6 +479,8 @@ struct WorkBoardCardView: View, @MainActor Equatable {
     /// Invoked when the user taps the "In revision" badge — reveals the
     /// revision task the badge is reporting on.
     var onRevisionBadgeTap: (() -> Void)? = nil
+    /// Grant one extra CI-fix attempt from the exhausted CI popover.
+    var onGrantCiFixAttempt: ((String, String?) -> Void)? = nil
     /// Invoked when the user taps the terminal icon. `nil` hides the
     /// button (also gated by `snapshot.showsTerminalButton`).
     var onOpenTerminal: (() -> Void)? = nil
@@ -589,7 +594,8 @@ struct WorkBoardCardView: View, @MainActor Equatable {
                 onFocusAgent: onFocusAgent,
                 onRevealFindings: onRevealAIReviewFindings,
                 onRevealRevision: onRevisionBadgeTap,
-                onRevisionHover: onRevisionBadgeHover
+                onRevisionHover: onRevisionBadgeHover,
+                onGrantCiFixAttempt: onGrantCiFixAttempt
             )
             .equatable()
             if !footerSlice.isEmpty || footerActions.hasActions {

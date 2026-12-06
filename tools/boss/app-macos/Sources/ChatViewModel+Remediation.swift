@@ -101,7 +101,8 @@ extension ChatViewModel {
         let badge = CiFailureBadge(
             state: row.status == "exhausted" ? .exhausted : .inFlight,
             attemptsUsed: Int(row.extra["attempts_used"] ?? "") ?? 0,
-            budget: Int(row.extra["budget"] ?? "") ?? 0
+            budget: Int(row.extra["budget"] ?? "") ?? 0,
+            attemptsGranted: Int(row.extra["attempts_granted"] ?? "") ?? 0
         )
         if row.kind == "ci_state" {
             if row.status == "clear" {
@@ -126,7 +127,8 @@ extension ChatViewModel {
             recentlyClearedCIPRs.removeValue(forKey: row.prURL)
             switch row.extra["card_state"] {
             case "exhausted": ciFailureBadges[row.prURL] = CiFailureBadge(
-                state: .exhausted, attemptsUsed: badge.attemptsUsed, budget: badge.budget)
+                state: .exhausted, attemptsUsed: badge.attemptsUsed, budget: badge.budget,
+                attemptsGranted: badge.attemptsGranted)
             case "in_flight": ciFailureBadges[row.prURL] = badge
             case "clear": ciFailureBadges.removeValue(forKey: row.prURL)
             default: break
@@ -143,5 +145,9 @@ extension ChatViewModel {
         recentlyClearedConflictPRs.removeAll()
         for row in rows { reconcileRemediationBadge(row) }
         replayRemediationEvents(for: requestID)
+    }
+
+    func grantCiFixAttempt(workItemID: String, note: String?) {
+        engine.sendGrantCiFixAttempt(workItemID: workItemID, note: note)
     }
 }

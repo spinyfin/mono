@@ -179,6 +179,16 @@ impl CiFailureClassification {
     }
 }
 
+/// Payload for [`crate::FrontendRequest::GrantCiFixAttempt`]: grant one extra
+/// CI-fix attempt after automatic repair is exhausted. `note` is copied
+/// verbatim into the revision brief when present.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GrantCiFixAttempt {
+    pub work_item_id: String,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
 /// One engine attempt to clear a CI failure on an `in_review` PR —
 /// the wire shape of a `ci_remediations` row. Sibling of
 /// [`ConflictResolution`]; the side-table-not-tasks-row rationale is

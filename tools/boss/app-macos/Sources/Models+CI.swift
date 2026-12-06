@@ -61,6 +61,8 @@ struct CiFailureBadge: Equatable, Hashable {
     var state: State
     var attemptsUsed: Int
     var budget: Int
+    /// Human-granted extra attempts that spawned a revision. Zero when none.
+    var attemptsGranted: Int = 0
 }
 
 /// Swift mirror of `boss_protocol::CiRemediation`. One engine attempt

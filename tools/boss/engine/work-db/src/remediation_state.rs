@@ -28,6 +28,12 @@ impl WorkDb {
                 Ok(Some(budget)) => {
                     row.extra.insert("attempts_used".into(), budget.used.to_string());
                     row.extra.insert("budget".into(), budget.effective.to_string());
+                    match self.count_granted_ci_attempts(id) {
+                        Ok(granted) => {
+                            row.extra.insert("attempts_granted".into(), granted.to_string());
+                        }
+                        Err(err) => tracing::warn!(%err, "could not project granted CI attempts"),
+                    }
                     if row.kind == "ci" {
                         // The uncleared blocked signals are the authoritative
                         // card state (the same source as the open-PR

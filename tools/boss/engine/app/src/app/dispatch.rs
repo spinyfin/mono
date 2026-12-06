@@ -221,6 +221,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::GitHubAuthStart => on_heap(|| github_auth::handle_git_hub_auth_start(ctx, r)),
         r @ FrontendRequest::GitHubAuthStatus => on_heap(|| github_auth::handle_git_hub_auth_status(ctx, r)),
         r @ FrontendRequest::GraduateIdea { .. } => on_heap(|| ideas::handle_graduate_idea(ctx, r)),
+        r @ FrontendRequest::GrantCiFixAttempt(_) => on_heap(|| ci_remediation::handle_grant_ci_fix_attempt(ctx, r)),
         r @ FrontendRequest::HoldRun { .. } => on_heap(|| executions::handle_hold_run(ctx, r)),
         r @ FrontendRequest::InterruptWorkerPane { .. } => on_heap(|| panes::handle_interrupt_worker_pane(ctx, r)),
         r @ FrontendRequest::KickPrReconcilers => on_heap(|| engine_meta::handle_kick_pr_reconcilers(ctx, r)),

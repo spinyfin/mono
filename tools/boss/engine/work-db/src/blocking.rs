@@ -1193,6 +1193,87 @@ impl WorkDb {
         Ok(Some(inserted))
     }
 
+    /// Insert a human-granted extra `fix` attempt after automatic repair is
+    /// exhausted. Uses a distinct `failure_check` (`human-granted:<n>`) so the
+    /// unique key does not collide with the last automatic attempt on the same
+    /// head. The automatic budget is unchanged; charging still happens when
+    /// [`Self::set_ci_remediation_revision_task_id`] stamps the revision.
+    pub fn insert_granted_ci_remediation(
+        &self,
+        input: CiRemediationInsertInput,
+        operator_note: Option<&str>,
+    ) -> Result<CiRemediation> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let prior_granted: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM ci_remediations WHERE work_item_id = ?1 AND human_granted = 1",
+            params![input.work_item_id],
+            |row| row.get(0),
+        )?;
+        let failure_check = format!("human-granted:{}", prior_granted + 1);
+        let id = next_id("cir");
+        let now = now_string();
+        tx.execute(
+            "INSERT INTO ci_remediations
+                (id, product_id, work_item_id, pr_url, pr_number,
+                 head_branch, head_sha_at_trigger, attempt_kind,
+                 consumes_budget, failed_checks, status, created_at,
+                 failure_kind, before_commit_sha, failure_check, failure_detail,
+                 human_granted, operator_note)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14,
+                '{\"ok\":false,\"reason\":\"not_gathered_on_path\"}', 1, ?15)",
+            params![
+                id,
+                input.product_id,
+                input.work_item_id,
+                input.pr_url,
+                input.pr_number,
+                input.head_branch,
+                input.head_sha_at_trigger,
+                input.attempt_kind,
+                input.consumes_budget,
+                input.failed_checks,
+                now,
+                input.failure_kind,
+                input.before_commit_sha,
+                failure_check,
+                operator_note,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE task_blocked_signals
+                SET cleared_at = ?2
+              WHERE work_item_id = ?1
+                AND reason = ?3
+                AND cleared_at IS NULL",
+            params![
+                input.work_item_id,
+                now,
+                boss_protocol::BLOCKED_REASON_CI_FLAKY_RETRIGGERED
+            ],
+        )?;
+        let inserted =
+            query_ci_remediation(&tx, &id)?.with_context(|| format!("unknown ci_remediation after insert: {id}"))?;
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    /// Human-granted CI-fix attempts that actually spawned a revision.
+    /// Abandoned grant rows (spawn refused) are excluded so the chip does
+    /// not count a grant that never ran.
+    pub fn count_granted_ci_attempts(&self, work_item_id: &str) -> Result<i64> {
+        let conn = self.connect()?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM ci_remediations
+              WHERE work_item_id = ?1
+                AND human_granted = 1
+                AND revision_task_id IS NOT NULL",
+            params![work_item_id],
+            |row| row.get(0),
+        )?;
+        Ok(count)
+    }
+
     /// Whether a `ci_remediations` row already exists for this
     /// `(work_item_id, head_sha_at_trigger)` pair, terminal or not. The
     /// per-episode dedup check a queue-side failure detector (merge-queue

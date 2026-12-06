@@ -70,6 +70,11 @@ enum BossCardStatusCapture {
             projectName: "Boss", liveState: worker, liveStatus: worker?.liveStatus,
             showsTerminalButton: index > 0, showsMergeWhenReady: index > 0 && index != 6
         )
+        if index == 2 {
+            context.ciFailureBadge = CiFailureBadge(
+                state: .exhausted, attemptsUsed: 4, budget: 3, attemptsGranted: 1
+            )
+        }
         if index == 10 {
             task.name = "Ready with every footer action"
             task.mergeBlockingState = nil
@@ -602,6 +607,112 @@ enum BossCardStatusCapture {
                 NSApp.terminate(nil)
             } catch {
                 fputs("Wait reasons capture failed: \(error)\n", stderr)
+                exit(1)
+            }
+        }
+    }
+
+    static func startCiExhaustedPopover(path: String) {
+        guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
+
+        func exhaustedTask(
+            id: String, name: String, status: String, liveFix: Bool, revisionSummary: String?
+        ) -> WorkTask {
+            var task = WorkTask(
+                id: id, productID: "fixture", projectID: "project", kind: "chore",
+                name: name, description: "", status: status,
+                priority: "medium", ordinal: 1,
+                prURL: "https://github.com/spinyfin/mono/pull/4299",
+                deletedAt: nil, createdAt: "2026-12-05T12:00:00Z", updatedAt: "2026-12-05T12:00:00Z"
+            )
+            task.shortID = 4299
+            task.blockedReason = "ci_failure_exhausted"
+            task.ciRequiredState = "fail"
+            task.ciRequiredDetail = #"[{"name":"buildkite/mono/bazel-build-test","conclusion":"FAILURE","target_url":"https://buildkite.com/spinyfin/mono/builds/42"}]"#
+            task.hasInProgressCiFixRevision = liveFix
+            task.hasInProgressRevision = liveFix
+            if let revisionSummary {
+                task.inProgressRevisionStatus = StatusReasonSummary(tone: "progress", summary: revisionSummary)
+            }
+            return task
+        }
+
+        let badge = CiFailureBadge(state: .exhausted, attemptsUsed: 3, budget: 3)
+        let grantedBadge = CiFailureBadge(state: .exhausted, attemptsUsed: 4, budget: 3, attemptsGranted: 1)
+        var context = WorkCardSnapshotContext(
+            column: .review, projectName: "Boss", showsTerminalButton: true
+        )
+        context.ciFailureBadge = badge
+        var grantedContext = WorkCardSnapshotContext(
+            column: .review, projectName: "Boss", showsTerminalButton: true
+        )
+        grantedContext.ciFailureBadge = grantedBadge
+
+        let enabled = WorkCardSnapshot.build(
+            task: exhaustedTask(id: "ci-try-enabled", name: "CI repair exhausted", status: "blocked", liveFix: false, revisionSummary: nil),
+            context: context
+        )
+        let live = WorkCardSnapshot.build(
+            task: exhaustedTask(
+                id: "ci-try-live", name: "Granted extra attempt running", status: "in_review",
+                liveFix: true, revisionSummary: "CI-fix revision is queued"
+            ),
+            context: grantedContext
+        )
+        let merged = WorkCardSnapshot.build(
+            task: exhaustedTask(id: "ci-try-merged", name: "PR already merged", status: "done", liveFix: false, revisionSummary: nil),
+            context: context
+        )
+
+        func popoverBox(_ status: WorkCardStatus) -> some View {
+            WorkCardStatusPopoverContent(status: status)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color(nsColor: .controlBackgroundColor))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                        )
+                )
+        }
+
+        let items: [(String, WorkCardSnapshot)] = [
+            ("1. Try again (automatic repair exhausted)", enabled),
+            ("2. Disabled: CI-fix revision already queued", live),
+            ("3. Disabled: pull request has merged", merged),
+        ]
+        let view = VStack(alignment: .leading, spacing: 18) {
+            Text("CI popover — Try again after automatic repair is exhausted").font(.title2.bold())
+            ForEach(Array(items.enumerated()), id: \.offset) { _, pair in
+                let (heading, snap) = pair
+                let ciStatus = snap.statuses.first { $0.id == .ci }!
+                HStack(alignment: .top, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(heading).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        WorkBoardCardView(snapshot: snap, onOpenTerminal: {})
+                            .frame(width: 310)
+                    }
+                    popoverBox(ciStatus)
+                        .padding(.top, 20)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(24)
+        .frame(width: 1140, height: 920, alignment: .topLeading)
+        .background(Color(nsColor: .windowBackgroundColor))
+        let captureWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1140, height: 920),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        captureWindow.contentView = NSHostingView(rootView: view)
+        window = captureWindow
+        DispatchQueue.main.asyncAfter(deadline: .now() + BossCaptureArgs.shared.captureAfter) {
+            do {
+                try BossWindowCapture.captureWindow(captureWindow, to: path)
+                NSApp.terminate(nil)
+            } catch {
+                fputs("CI exhausted popover capture failed: \(error)\n", stderr)
                 exit(1)
             }
         }

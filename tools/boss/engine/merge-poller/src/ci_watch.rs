@@ -34,6 +34,7 @@
 //! mechanical rung) is actually running it. A leftover `pending`
 //! conflict row on a mergeable PR does not suppress CI remediation.
 
+use anyhow::Result;
 #[cfg(test)]
 use boss_protocol::TaskKind;
 use boss_protocol::{
@@ -916,7 +917,9 @@ pub async fn on_ci_failure_detected(
         && a.attempt_kind == "fix"
         && a.status == "pending"
         && a.revision_task_id.is_none()
-        && maybe_spawn_ci_revision(work_db, publisher, pr_checker, candidate, failures, a).await
+        && maybe_spawn_ci_revision(work_db, publisher, pr_checker, candidate, failures, a, None)
+            .await
+            .is_ok()
     {
         task_unblocked_for_revision =
             blocking_signal::unblock_for_revision(work_db, SignalKind::CiFailure, candidate, &a.id);
@@ -1044,8 +1047,10 @@ async fn maybe_spawn_ci_revision(
     candidate: &PendingMergeCheck,
     failures: &[RequiredCheckFailure],
     attempt: &CiRemediation,
-) -> bool {
-    let description = ci_revision_description(failures, attempt.failure_kind.as_deref());
+    description_override: Option<String>,
+) -> Result<boss_protocol::Task> {
+    let description =
+        description_override.unwrap_or_else(|| ci_revision_description(failures, attempt.failure_kind.as_deref()));
     let created_via = format!("{CREATED_VIA_CI_FIX_PREFIX}{}", attempt.id);
 
     let reasoning = if failures.is_empty() {
@@ -1140,7 +1145,7 @@ async fn maybe_spawn_ci_revision(
             }
             // Spawn refused (parent no longer revisable). Parent stays
             // `blocked: ci_failure` — the human-attention terminal.
-            return false;
+            return Err(err);
         }
     };
 
@@ -1188,8 +1193,12 @@ async fn maybe_spawn_ci_revision(
     // Nudge the scheduler so the reconcile loop dispatches the revision's
     // `revision_implementation` execution promptly.
     publisher.kick_scheduler();
-    true
+    Ok(revision)
 }
+
+#[path = "ci_watch_grant.rs"]
+mod grant;
+pub use grant::{GrantedCiFixAttempt, grant_ci_fix_attempt};
 
 /// Resolve the [`crate::ci_log_reader::CiLogReaderFactory`] used by the
 /// pre-spawn log-excerpt path.
@@ -1750,8 +1759,10 @@ async fn on_queue_side_failure_detected(
             candidate,
             failures,
             &attempt,
+            None,
         )
         .await
+        .is_ok()
     {
         task_unblocked_for_revision =
             blocking_signal::unblock_for_revision(work_db, SignalKind::CiFailure, candidate, &attempt.id);

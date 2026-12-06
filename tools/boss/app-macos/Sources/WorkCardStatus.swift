@@ -153,6 +153,12 @@ struct WorkCardStatus: Equatable, Identifiable {
     var secondaryLink: URL? = nil
     var secondaryLinkTitle: String? = nil
     var workerPersona: String? = nil
+    /// When set, the CI popover offers Try again for this work item.
+    var grantCiFixWorkItemID: String? = nil
+    /// Why Try again is disabled (live revision, closed, or merged).
+    var grantCiFixDisabledReason: String? = nil
+    /// Live CI-fix revision status shown after a grant (or while one is queued).
+    var ciFixRevisionStatus: String? = nil
 
     private struct ResolvedReview {
         let status: WorkCardStatus
@@ -197,6 +203,20 @@ struct WorkCardStatus: Equatable, Identifiable {
                 let needsAttention = exhausted || stopped || (queueFailure && !repairing)
                 result = Self(id: .ci, tone: needsAttention ? .attention : .pending, symbol: "xmark.circle.fill",
                               summary: repairing ? "CI: failed, repair in progress" : stopped ? "CI: failed, automatic repair stopped" : exhausted ? "CI: failed, automatic repair exhausted" : queueFailure ? "CI: failed, needs attention" : "CI: failed, repair eligibility unknown; awaiting diagnosis")
+                if exhausted {
+                    result.grantCiFixWorkItemID = task.id
+                    if task.status == "done" {
+                        result.grantCiFixDisabledReason = "This pull request has merged"
+                    } else if task.status == "cancelled" {
+                        result.grantCiFixDisabledReason = "This pull request is closed"
+                    } else if ciFixRevisionRunning {
+                        result.grantCiFixDisabledReason = "A CI-fix revision is already queued or running"
+                    }
+                }
+                if ciFixRevisionRunning {
+                    result.ciFixRevisionStatus = task.inProgressRevisionStatus?.summary
+                        ?? "CI-fix revision is queued"
+                }
             case "in_progress": result = Self(id: .ci, tone: .progress, symbol: "clock", summary: "CI: checks running")
             default: break
             }

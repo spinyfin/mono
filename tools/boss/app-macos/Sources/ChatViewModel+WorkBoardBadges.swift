@@ -37,6 +37,9 @@ extension ChatViewModel {
             if let state {
                 var badge = ciFailureBadges[prURL] ?? CiFailureBadge(state: state, attemptsUsed: 0, budget: 0)
                 badge.state = state
+                if let latest, let granted = Int(latest.extra["attempts_granted"] ?? "") {
+                    badge.attemptsGranted = granted
+                }
                 ciFailureBadges[prURL] = badge
                 if latest?.status == "pending" || latest?.status == "running" || !blocked.isEmpty {
                     recentlyClearedCIPRs.removeValue(forKey: prURL)
