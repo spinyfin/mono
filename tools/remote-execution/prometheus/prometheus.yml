@@ -39,11 +39,14 @@ scrape_configs:
     static_configs:
       - targets: ["127.0.0.1:9108"]
   # Host CPU, memory, load and swap per RBE worker host, from node_exporter.
-  # Every worker of the one hub, macOS and Linux. The macOS workers run
-  # Homebrew's node_exporter bound to their Tailscale address. This host runs
-  # Ubuntu's package on loopback. The other Linux workers run a copy of that
-  # binary as a user unit (node-exporter.service) on their Tailscale address.
-  # worker_id is the prefix of the worker's id on the hub.
+  # Every worker of the one hub, macOS and Linux. macOS workers run
+  # com.brianduff.node_exporter (setup-macos.sh) bound to their Tailscale
+  # address. This host runs Ubuntu's prometheus-node-exporter on loopback
+  # (setup-ubuntu.sh --mode hub). The other Linux workers run the same package
+  # as a system unit bound to their Tailscale address (setup-ubuntu.sh --mode
+  # worker). Disable any leftover user-unit node-exporter.service first, or
+  # setup-ubuntu.sh refuses to start: the user unit holds :9100 and the system
+  # unit crash-loops. worker_id is the prefix of the worker's id on the hub.
   - job_name: node
     static_configs:
       - targets: ["127.0.0.1:9100"]
@@ -66,3 +69,44 @@ scrape_configs:
         labels: { instance: skaffen, platform: macos, worker_id: skaffen, pool: macos }
       - targets: ["100.97.39.14:9100"]
         labels: { instance: zakalwe, platform: macos, worker_id: zakalwe, pool: macos }
+  # Mac volume probe on each worker (port 9111). Inventory follows the node
+  # job's macOS targets; add a Mac there and here in the same change.
+  - job_name: nativelink-volume
+    scrape_interval: 15s
+    scrape_timeout: 5s
+    static_configs:
+      - targets: ["100.96.159.44:9111"]
+        labels: { instance: anaplian }
+      - targets: ["100.116.216.85:9111"]
+        labels: { instance: arbitrary }
+      - targets: ["100.88.42.77:9111"]
+        labels: { instance: determinist }
+      - targets: ["100.92.8.18:9111"]
+        labels: { instance: rascal }
+      - targets: ["100.88.131.33:9111"]
+        labels: { instance: skaffen }
+      - targets: ["100.97.39.14:9111"]
+        labels: { instance: zakalwe }
+  # fseventsd exporter on each Mac (port 9112). Inventory follows the node
+  # job's macOS targets; add a Mac there and here in the same change.
+  - job_name: fseventsd
+    scrape_interval: 30s
+    scrape_timeout: 10s
+    static_configs:
+      - targets: ["100.96.159.44:9112"]
+        labels: { instance: anaplian }
+      - targets: ["100.116.216.85:9112"]
+        labels: { instance: arbitrary }
+      - targets: ["100.88.42.77:9112"]
+        labels: { instance: determinist }
+      - targets: ["100.92.8.18:9112"]
+        labels: { instance: rascal }
+      - targets: ["100.88.131.33:9112"]
+        labels: { instance: skaffen }
+      - targets: ["100.97.39.14:9112"]
+        labels: { instance: zakalwe }
+  # Note: the live `buildkite` and `buildkite-agents` scrape jobs on headcrash
+  # (used by grafana/dashboards/buildkite-pipelines.json) are not yet checked
+  # into this file because their targets/intervals live only on headcrash.
+  # Diff against /etc/prometheus/prometheus.yml and add them here (and to
+  # REQUIRED_JOBS in validate.py) before enabling the Prometheus helper.

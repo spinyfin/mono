@@ -30,19 +30,24 @@
 steps:
   # Evaluate changes against the main commit's first parent, not origin/main
   # (which already contains this commit). Explicitly enable agent filtering.
-  # Set NATIVELINK_GRAFANA_PUBLISH=1 on a main build to force a catch-up publish.
+  # A webhook main build publishes after bazel-build-test, mac-app-build and
+  # checks succeed. Catch-up is a separate trigger: create a main build with
+  # NATIVELINK_GRAFANA_PUBLISH=1 (`bk build create -p mono -b main -e
+  # NATIVELINK_GRAFANA_PUBLISH=1`). That skips boss-release-decide and does
+  # not wait for the three verification steps.
   - label: ":grafana: select NativeLink publication"
-    if: build.branch == "main" && build.pull_request.id == null
-    command: |
-      if [[ "${NATIVELINK_GRAFANA_PUBLISH:-}" == "1" ]]; then
-        buildkite-agent pipeline upload tools/remote-execution/grafana/pipeline-force.yml
-      else
-        buildkite-agent pipeline upload --apply-if-changed --git-diff-base=HEAD^ tools/remote-execution/grafana/pipeline.yml
-      fi
+    if: build.branch == "main" && build.pull_request.id == null && build.env("NATIVELINK_GRAFANA_PUBLISH") != "1"
+    command: buildkite-agent pipeline upload --apply-if-changed --git-diff-base=HEAD^ tools/remote-execution/grafana/pipeline.yml
     depends_on:
       - "bazel-build-test"
       - "mac-app-build"
       - "checks"
+    agents:
+      queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"
+
+  - label: ":grafana: select NativeLink catch-up publication"
+    if: build.branch == "main" && build.pull_request.id == null && build.env("NATIVELINK_GRAFANA_PUBLISH") == "1"
+    command: buildkite-agent pipeline upload tools/remote-execution/grafana/pipeline-force.yml
     agents:
       queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"
 
@@ -178,7 +183,7 @@ steps:
 
   - label: ":mag: boss-release-decide"
     key: "boss-release-decide"
-    if: build.branch == "main" && (build.source == "schedule" || build.source == "ui" || build.source == "api") && build.env("BOSS_SIGNING_PREFLIGHT") != "1"
+    if: build.branch == "main" && (build.source == "schedule" || build.source == "ui" || build.source == "api") && build.env("BOSS_SIGNING_PREFLIGHT") != "1" && build.env("NATIVELINK_GRAFANA_PUBLISH") != "1"
     command: ".buildkite/steps/boss-release-decide.sh"
     agents:
       queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"

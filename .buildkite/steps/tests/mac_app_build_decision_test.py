@@ -638,15 +638,27 @@ class PipelineTest(unittest.TestCase):
         'build.source == "ui" || build.source == "api") && '
         'build.env("BOSS_SIGNING_PREFLIGHT") != "1"'
     )
+    DECIDE = RELEASE + ' && build.env("NATIVELINK_GRAFANA_PUBLISH") != "1"'
 
     def test_release_upload_and_verification_gates(self):
         bootstrap = steps('pipeline.yml')
-        self.assertEqual(len(bootstrap), 8)
+        self.assertEqual(len(bootstrap), 9)
         self.assertTrue(
             any(':grafana: select NativeLink publication' in line for line in bootstrap[0]),
             bootstrap[0][:3],
         )
+        self.assertTrue(
+            any(':grafana: select NativeLink catch-up publication' in line for line in bootstrap[1]),
+            bootstrap[1][:3],
+        )
         self.assertFalse(any(line.startswith('    key: ') for line in bootstrap[0]))
+        self.assertFalse(any(line.startswith('    key: ') for line in bootstrap[1]))
+        self.assertIn('    depends_on:', bootstrap[0])
+        self.assertNotIn('    depends_on:', bootstrap[1])
+        self.assertIn('NATIVELINK_GRAFANA_PUBLISH") != "1"', condition(bootstrap[0]))
+        self.assertIn('NATIVELINK_GRAFANA_PUBLISH") == "1"', condition(bootstrap[1]))
+        self.assertIn('pipeline-force.yml', '\n'.join(bootstrap[1]))
+        self.assertNotIn('pipeline-force.yml', '\n'.join(bootstrap[0]))
         self.assertEqual([key for lines in bootstrap for line in lines
                           if line.startswith('    key: ')
                           for key in [line.split('"')[1]]],
@@ -658,12 +670,12 @@ class PipelineTest(unittest.TestCase):
         self.assertIn('pipeline upload .buildkite/pipeline-verify.yml',
                       (BUILDKITE / 'steps' / 'boss-release-decide.sh').read_text())
         self.assertIn('    retry:\n      automatic:\n        - exit_status: "*"\n          limit: 2\n        - signal_reason: agent_stop\n          limit: 2', decide_text)
-        self.assertEqual(condition(decide), self.RELEASE)
+        self.assertEqual(condition(decide), self.DECIDE)
         self.assertEqual(condition(step('pipeline.yml', 'bazel-build-test')), self.ORDINARY)
         self.assertEqual(condition(step('pipeline.yml', 'checks')), self.ORDINARY)
         release = step('pipeline-verify.yml', 'boss-release')
         warm = step('pipeline-verify.yml', 'boss-release-warm')
-        self.assertEqual(condition(decide), condition(release))
+        self.assertEqual(condition(release), self.RELEASE)
         self.assertEqual(condition(warm), condition(release))
         release_text = '\n'.join(release)
         for key in ['bazel-build-test-release', 'mac-app-build-release',
@@ -719,6 +731,13 @@ class PipelineTest(unittest.TestCase):
         self.assertFalse(
             evaluate(condition(step('pipeline.yml', 'boss-release-decide')),
                      branch='main', tag=None, source='schedule', env=preflight))
+        grafana_publish = {'NATIVELINK_GRAFANA_PUBLISH': '1'}
+        self.assertFalse(
+            evaluate(condition(step('pipeline.yml', 'boss-release-decide')),
+                     branch='main', tag=None, source='ui', env=grafana_publish))
+        self.assertFalse(
+            evaluate(condition(step('pipeline.yml', 'bazel-build-test')),
+                     branch='main', tag=None, source='ui', env=grafana_publish))
 
     def test_uploaded_step_is_the_static_step_under_another_key(self):
         static = [line.replace('key: "mac-app-build"', 'key: "mac-app-build-branch"')

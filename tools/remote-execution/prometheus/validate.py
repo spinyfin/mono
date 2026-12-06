@@ -9,9 +9,21 @@ import sys
 
 CONFIG_NAME = "prometheus.yml"
 CONFIG_PATH = Path("/etc/prometheus/prometheus.yml")
-REQUIRED_JOBS = ("prometheus", "nativelink", "nativelink-pool", "node")
+REQUIRED_JOBS = (
+    "prometheus",
+    "nativelink",
+    "nativelink-pool",
+    "node",
+    "nativelink-volume",
+    "fseventsd",
+)
 LOOPBACK_ONLY_JOBS = {"prometheus", "nativelink", "nativelink-pool"}
 TAILSCALE_NET = ipaddress.IPv4Network("100.64.0.0/10")
+# Mac exporter jobs: inventory must match the node job's macOS targets.
+MAC_EXPORTER_JOBS = {
+    "nativelink-volume": {"port": 9111, "scrape_interval": "15s", "scrape_timeout": "5s"},
+    "fseventsd": {"port": 9112, "scrape_interval": "30s", "scrape_timeout": "10s"},
+}
 
 
 def _strip_comment(line):
@@ -287,7 +299,43 @@ def validate_config(text):
             elif host != "127.0.0.1" and addr not in TAILSCALE_NET:
                 raise ValueError(f"Linux node {instance!r}: {host} must be 127.0.0.1 or Tailscale IPv4")
 
+    macos_inventory = []
+    for sc in jobs["node"]["static_configs"]:
+        labels = sc["labels"]
+        if labels.get("platform") != "macos":
+            continue
+        host, _ = _split_host_port(sc["targets"][0])
+        macos_inventory.append((labels["instance"], host))
+
+    for name, spec in MAC_EXPORTER_JOBS.items():
+        _validate_mac_exporter_job(jobs[name], name, spec, macos_inventory)
+
     return config
+
+
+def _validate_mac_exporter_job(job, name, spec, inventory):
+    if job.get("scrape_interval") != spec["scrape_interval"]:
+        raise ValueError(f"{name}: expected scrape_interval {spec['scrape_interval']}")
+    if job.get("scrape_timeout") != spec["scrape_timeout"]:
+        raise ValueError(f"{name}: expected scrape_timeout {spec['scrape_timeout']}")
+    seen = []
+    for sc in job["static_configs"]:
+        labels = sc.get("labels")
+        if not isinstance(labels, dict) or not isinstance(labels.get("instance"), str):
+            raise ValueError(f"{name}: entry missing instance label")
+        instance = labels["instance"]
+        if set(labels) != {"instance"}:
+            raise ValueError(f"{name} {instance!r}: only the instance label is allowed")
+        if len(sc["targets"]) != 1:
+            raise ValueError(f"{name} {instance!r}: expected exactly one target")
+        host, port = _split_host_port(sc["targets"][0])
+        if port != spec["port"]:
+            raise ValueError(f"{name} {instance!r}: expected port {spec['port']}, got {port}")
+        if ipaddress.IPv4Address(host) not in TAILSCALE_NET:
+            raise ValueError(f"{name} {instance!r}: {host} must be a Tailscale IPv4")
+        seen.append((instance, host))
+    if seen != inventory:
+        raise ValueError(f"{name}: Mac targets must match the node job's macOS inventory")
 
 
 def run_promtool(config_file, promtool_bin=None, syntax_only=False):

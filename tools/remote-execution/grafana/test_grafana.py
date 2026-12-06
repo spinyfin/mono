@@ -14,7 +14,17 @@ HERE = Path(__file__).resolve().parent
 sys.path.append(str(HERE.parent))
 
 import install
-from validate import DASHBOARDS, PROVIDER, canonical, load_bundle, parse, resolve_normalize_target, validate_bundle
+from validate import (
+    DASHBOARDS,
+    PROVIDER,
+    assert_sorted_keys,
+    canonical,
+    load_bundle,
+    normalize_dashboard,
+    parse,
+    resolve_normalize_target,
+    validate_bundle,
+)
 
 
 class DashboardsTest(unittest.TestCase):
@@ -105,6 +115,24 @@ class DashboardsTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     validate_bundle(bundle)
 
+    def test_committed_dashboards_are_normalised(self):
+        for name in DASHBOARDS:
+            with self.subTest(name=name):
+                text = (HERE / "dashboards" / name).read_text()
+                parsed = parse(text)
+                self.assertNotIn("id", parsed)
+                self.assertNotIn("version", parsed)
+                self.assertNotIn("iteration", parsed)
+                self.assertNotIn("pluginVersion", parsed)
+                assert_sorted_keys(parsed, name)
+                normalised = parse(normalize_dashboard(copy.deepcopy(parsed), Path(name).stem))
+                self.assertEqual(normalised, parsed)
+
+    def test_unsorted_keys_are_rejected(self):
+        with self.assertRaisesRegex(ValueError, "not sorted"):
+            assert_sorted_keys({"b": 1, "a": 1}, "bad.json")
+        assert_sorted_keys({"a": 1, "b": {"c": 1, "d": 1}}, "ok.json")
+
     def test_json_and_canonical_format(self):
         for text in ('{"broken":', '{"a": 1, "a": 2}'):
             with self.assertRaises(ValueError):
@@ -139,6 +167,14 @@ class DashboardsTest(unittest.TestCase):
                     "id": 3,
                     "datasource": {"type": "prometheus", "uid": "PBFA97CFB590B2093"},
                     "gridPos": {"x": 0, "y": 3, "w": 12, "h": 8},
+                    "pluginVersion": "10.3.0",
+                    "targets": [
+                        {
+                            "refId": "A",
+                            "expr": "up",
+                            "datasource": {"type": "prometheus", "uid": "PBFA97CFB590B2093"},
+                        }
+                    ],
                 },
             ],
         }
@@ -162,7 +198,31 @@ class DashboardsTest(unittest.TestCase):
             expected.pop("version")
             expected["panels"][0]["datasource"] = builtin
             expected["panels"][0]["panels"][0]["datasource"] = builtin
+            expected["panels"][1].pop("pluginVersion")
+            expected["panels"][1]["targets"][0].pop("datasource")
             self.assertEqual(expected, normalized)
+            self.assertNotIn("datasource", normalized["panels"][1]["targets"][0])
+            self.assertNotIn("pluginVersion", normalized["panels"][1])
+
+            noisy = copy.deepcopy(raw)
+            noisy["uid"] = "buildkite-pipelines"
+            noisy["panels"][0]["collapsed"] = False
+            noisy["panels"][0]["panels"] = []
+            noisy["panels"][1]["legendFormat"] = ""
+            noisy["panels"][1]["fieldConfig"] = {"defaults": {}, "overrides": []}
+            noisy_target = Path(tmp) / "buildkite-pipelines.json"
+            noisy_result = subprocess.run(
+                [sys.executable, str(HERE / "validate.py"), "--normalize", str(noisy_target)],
+                input=json.dumps(noisy),
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(0, noisy_result.returncode, noisy_result.stderr)
+            cleaned = parse(noisy_target.read_text())
+            self.assertNotIn("collapsed", cleaned["panels"][0])
+            self.assertNotIn("panels", cleaned["panels"][0])
+            self.assertNotIn("legendFormat", cleaned["panels"][1])
+            self.assertNotIn("fieldConfig", cleaned["panels"][1])
 
             # Metric panels without a datasource must still fail without writing.
             bad = copy.deepcopy(raw)
@@ -176,6 +236,45 @@ class DashboardsTest(unittest.TestCase):
             )
             self.assertNotEqual(0, bad_result.returncode)
             self.assertFalse(bad_target.exists())
+
+    def test_normalize_preserves_semantic_empty_values(self):
+        dashboard = {
+            "title": "Semantic Empty",
+            "uid": "nativelink-overview",
+            "panels": [
+                {
+                    "type": "row",
+                    "title": "Collapsed empty row",
+                    "id": 1,
+                    "collapsed": True,
+                    "panels": [],
+                    "gridPos": {"x": 0, "y": 0, "w": 24, "h": 1},
+                },
+                {
+                    "type": "stat",
+                    "title": "Stat",
+                    "id": 2,
+                    "datasource": {"type": "prometheus", "uid": "PBFA97CFB590B2093"},
+                    "gridPos": {"x": 0, "y": 1, "w": 12, "h": 4},
+                    "options": {
+                        "legend": {"calcs": []},
+                        "reduceOptions": {"calcs": [], "fields": ""},
+                    },
+                    "targets": [{"refId": "A", "expr": "", "legendFormat": ""}],
+                },
+            ],
+        }
+        normalised = parse(normalize_dashboard(copy.deepcopy(dashboard), "nativelink-overview"))
+        row, stat = normalised["panels"]
+        # Collapsed rows keep their explicit panels array.
+        self.assertEqual([], row["panels"])
+        # reduceOptions.calcs: [] and expr: "" are meaningful and must survive.
+        self.assertEqual([], stat["options"]["reduceOptions"]["calcs"])
+        self.assertEqual("", stat["targets"][0]["expr"])
+        # Known-default empty keys are still pruned.
+        self.assertNotIn("calcs", stat["options"]["legend"])
+        self.assertNotIn("fields", stat["options"]["reduceOptions"])
+        self.assertNotIn("legendFormat", stat["targets"][0])
 
     def test_normalize_target_resolution(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -315,6 +414,13 @@ class PublisherTest(unittest.TestCase):
         result = run({})
         self.assertNotEqual(0, result.returncode)
         self.assertNotIn("sudo called", result.stdout)
+
+        stub("sudo", 'cat >/dev/null; echo "sudo called"; exit 0')
+        stub("git", "exit 0")
+        result = run({})
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("sudo called", result.stdout)
+        self.assertIn("skipping Prometheus publication", result.stderr)
 
 
 if __name__ == "__main__":

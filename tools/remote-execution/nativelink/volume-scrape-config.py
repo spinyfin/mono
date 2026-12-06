@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Prepare Prometheus config using its existing Mac node-exporter inventory.
+"""Prepare a Prometheus scrape job using the existing Mac node-exporter inventory.
 
-Run on the Prometheus host (Python 3 + PyYAML). Validate the output with
-promtool before installing it and reloading Prometheus; this script does
-not install files or signal services.
+This is a local review helper. Add the resulting job to prometheus/prometheus.yml
+and merge; Buildkite publishes. Do not install the output onto headcrash: the
+publisher overwrites /etc/prometheus/prometheus.yml from the versioned file.
 
 Without options it prepares the volume probe's job. --job and --port prepare
 the job of another exporter that runs on every Mac (the fseventsd exporter:

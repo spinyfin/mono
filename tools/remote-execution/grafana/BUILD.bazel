@@ -17,7 +17,10 @@ exports_files(
         "preview-volume-alerts.py",
         "provisioning/nativelink.yaml",
     ],
-    visibility = ["//tools/remote-execution:__pkg__"],
+    visibility = [
+        "//tools/remote-execution:__pkg__",
+        "//tools/remote-execution/prometheus:__pkg__",
+    ],
 )
 
 sh_test(

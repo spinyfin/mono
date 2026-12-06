@@ -67,6 +67,16 @@ RestartSec=10"
   fi
 fi
 
+if ! systemctl is-active --quiet prometheus-node-exporter.service; then
+  if ss -ltn 'sport = :9100' | awk 'NR > 1 { found = 1 } END { exit !found }'; then
+    echo "Port 9100 is already in use by something other than prometheus-node-exporter.service." >&2
+    echo "If a leftover user unit holds it, run:" >&2
+    echo "  systemctl --user disable --now node-exporter.service" >&2
+    echo "then re-run this script." >&2
+    exit 1
+  fi
+fi
+
 sudo systemctl enable --now prometheus-node-exporter.service
 if ((changed == 1)); then
   sudo systemctl restart prometheus-node-exporter.service
