@@ -4,9 +4,10 @@ use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// How long a timed-out child has after SIGTERM before the group is SIGKILL'd.
-/// git removes lockfiles from SIGTERM handlers, not SIGKILL.
-const TERM_GRACE: Duration = Duration::from_secs(5);
+/// How long a timed-out child has after SIGTERM before the group is SIGKILL'd
+/// when a caller opts in. git removes lockfiles from SIGTERM handlers, not
+/// SIGKILL. Existing callers default to immediate SIGKILL.
+pub const TERM_GRACE: Duration = Duration::from_secs(5);
 
 /// Run a prepared command, capturing its output, and kill it if it does not
 /// exit before `timeout`.
@@ -40,19 +41,41 @@ pub fn output_blocking_timeout_in_group(
     output_bounded(command, timeout, true, on_spawn, |_| {})
 }
 
-/// Like [`output_blocking_timeout_in_group`], plus an optional stall deadline.
+struct Lifecycle {
+    timeout: Duration,
+    stall: Option<Duration>,
+    term_grace: Option<Duration>,
+    kill_group: bool,
+}
+
+/// Like [`output_blocking_timeout_in_group`], plus optional stall and SIGTERM grace.
 ///
 /// `stall` is inactivity on stdout/stderr: a child that produces no output for
 /// that long is killed even if the overall timeout has not expired. `None`
 /// disables stall detection.
+///
+/// `term_grace` is how long to wait after SIGTERM before SIGKILL. `None`
+/// SIGKILL's immediately, matching [`output_blocking_timeout_in_group`].
 #[cfg(unix)]
 pub fn output_blocking_timeout_in_group_with_stall(
     command: &mut Command,
     timeout: Duration,
     stall: Option<Duration>,
+    term_grace: Option<Duration>,
     on_spawn: impl FnOnce(u32),
 ) -> std::io::Result<Output> {
-    output_with_lifecycle(command, timeout, stall, true, on_spawn, |_| {}, || {})
+    output_with_lifecycle(
+        command,
+        Lifecycle {
+            timeout,
+            stall,
+            term_grace,
+            kill_group: true,
+        },
+        on_spawn,
+        |_| {},
+        || {},
+    )
 }
 
 /// Like the group runner, but invalidates cancellation handles before any reap.
@@ -63,7 +86,18 @@ pub fn output_blocking_timeout_in_group_with_lifecycle(
     on_spawn: impl FnOnce(u32),
     before_reap: impl FnOnce(),
 ) -> std::io::Result<Output> {
-    output_with_lifecycle(command, timeout, None, true, on_spawn, |_| {}, before_reap)
+    output_with_lifecycle(
+        command,
+        Lifecycle {
+            timeout,
+            stall: None,
+            term_grace: None,
+            kill_group: true,
+        },
+        on_spawn,
+        |_| {},
+        before_reap,
+    )
 }
 
 /// SIGKILL every process in the group led by `pgid`. Best-effort: a group that
@@ -105,18 +139,33 @@ pub fn output_bounded(
     on_spawn: impl FnOnce(u32),
     on_poll: impl FnMut(Duration),
 ) -> std::io::Result<Output> {
-    output_with_lifecycle(command, timeout, None, kill_group, on_spawn, on_poll, || {})
+    output_with_lifecycle(
+        command,
+        Lifecycle {
+            timeout,
+            stall: None,
+            term_grace: None,
+            kill_group,
+        },
+        on_spawn,
+        on_poll,
+        || {},
+    )
 }
 
 fn output_with_lifecycle(
     command: &mut Command,
-    timeout: Duration,
-    stall: Option<Duration>,
-    kill_group: bool,
+    lifecycle: Lifecycle,
     on_spawn: impl FnOnce(u32),
     mut on_poll: impl FnMut(Duration),
     before_reap: impl FnOnce(),
 ) -> std::io::Result<Output> {
+    let Lifecycle {
+        timeout,
+        stall,
+        term_grace,
+        kill_group,
+    } = lifecycle;
     #[cfg(unix)]
     if kill_group {
         use std::os::unix::process::CommandExt;
@@ -130,7 +179,7 @@ fn output_with_lifecycle(
         if let Some(callback) = before_reap.take() {
             callback();
         }
-        reap_with_term_then_kill(child, kill_group);
+        reap_with_term_then_kill(child, kill_group, term_grace);
     };
     let timed_out = |reason: &str| std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{program} {reason}"));
     let stdout = child.stdout.take().expect("stdout piped");
@@ -229,23 +278,25 @@ fn stall_reason(stall: Option<Duration>) -> String {
     format!("stalled after {:?} with no output", stall.unwrap_or_default())
 }
 
-fn reap_with_term_then_kill(child: &mut std::process::Child, kill_group: bool) {
+fn reap_with_term_then_kill(child: &mut std::process::Child, kill_group: bool, term_grace: Option<Duration>) {
     #[cfg(unix)]
     {
         let pid = child.id();
-        if kill_group {
-            signal_group(pid, libc::SIGTERM);
-        } else {
-            signal_pid(pid, libc::SIGTERM);
-        }
-        let grace_deadline = Instant::now() + TERM_GRACE;
-        loop {
-            match exited_without_reaping(child) {
-                Ok(true) => break,
-                Ok(false) if Instant::now() < grace_deadline => {
-                    std::thread::sleep(Duration::from_millis(20));
+        if let Some(grace) = term_grace {
+            if kill_group {
+                signal_group(pid, libc::SIGTERM);
+            } else {
+                signal_pid(pid, libc::SIGTERM);
+            }
+            let grace_deadline = Instant::now() + grace;
+            loop {
+                match exited_without_reaping(child) {
+                    Ok(true) => break,
+                    Ok(false) if Instant::now() < grace_deadline => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    _ => break,
                 }
-                _ => break,
             }
         }
         if kill_group {
@@ -314,6 +365,7 @@ mod tests {
             &mut command,
             Duration::from_secs(30),
             Some(Duration::from_millis(200)),
+            None,
             |_| {},
         )
         .unwrap_err();
@@ -322,6 +374,58 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(8),
             "stall waited for the overall timeout: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn silent_child_succeeds_when_stall_is_disabled() {
+        let mut command = Command::new("sleep");
+        command.arg("0.4");
+        let output =
+            output_blocking_timeout_in_group_with_stall(&mut command, Duration::from_secs(5), None, None, |_| {})
+                .expect("silent sleep must succeed when stall is disabled");
+        assert!(output.status.success());
+    }
+
+    #[test]
+    fn timeout_without_term_grace_sigkills_a_term_ignoring_child_promptly() {
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg("trap '' TERM; sleep 30");
+        let started = Instant::now();
+        let err =
+            output_blocking_timeout_in_group_with_stall(&mut command, Duration::from_millis(200), None, None, |_| {})
+                .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "immediate SIGKILL waited on SIGTERM grace: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn timeout_with_term_grace_waits_before_killing_a_term_ignoring_child() {
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg("trap '' TERM; sleep 30");
+        let started = Instant::now();
+        let err = output_blocking_timeout_in_group_with_stall(
+            &mut command,
+            Duration::from_millis(200),
+            None,
+            Some(Duration::from_millis(400)),
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        assert!(
+            started.elapsed() >= Duration::from_millis(400),
+            "SIGTERM grace was skipped: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "SIGTERM grace hung: {:?}",
             started.elapsed()
         );
     }

@@ -2,12 +2,19 @@ use std::time::Duration;
 
 use crate::http_download::{DownloadRequest, download_with_retry};
 
-/// SSH options that bound connect time and detect a stalled connection.
-/// `http.lowSpeed*` only applies to HTTP remotes; Buildkite checkouts use SSH.
-const GIT_SSH_COMMAND: &str =
-    "ssh -o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=2";
+/// SSH keepalive and connect-timeout options appended to an existing ssh
+/// command. `http.lowSpeed*` only applies to HTTP remotes; Buildkite checkouts
+/// use SSH.
+const SSH_KEEPALIVE_OPTIONS: &[&str] = &[
+    "BatchMode=yes",
+    "ConnectTimeout=30",
+    "ServerAliveInterval=15",
+    "ServerAliveCountMax=2",
+];
 
 /// Inactivity on stdout/stderr after which a still-running child is treated as stalled.
+/// Applied only to commands that stream output; silent transfers (gh release
+/// upload) use the overall timeout alone.
 pub const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// One subprocess invocation, represented as data so tests can inject a
@@ -118,7 +125,7 @@ impl CommandRunner for ProcessCommandRunner {
         command: &Command,
         timeout: Duration,
     ) -> std::result::Result<CommandOutput, RunnerError> {
-        self.run_with_timeouts(command, timeout, Some(STALL_TIMEOUT))
+        self.run_with_timeouts(command, timeout, stall_timeout_for(command))
     }
 
     fn run_with_timeouts(
@@ -144,7 +151,7 @@ fn std_command(command: &Command) -> std::process::Command {
         cmd.arg(arg);
     }
     if command.program == "git" && is_git_network_subcommand(&command.args) {
-        cmd.env("GIT_SSH_COMMAND", GIT_SSH_COMMAND);
+        cmd.env("GIT_SSH_COMMAND", resolved_git_ssh_command());
     }
     cmd
 }
@@ -156,7 +163,13 @@ fn run_bounded(
 ) -> std::io::Result<std::process::Output> {
     #[cfg(unix)]
     {
-        process_runner::output_blocking_timeout_in_group_with_stall(cmd, timeout, stall, |_| {})
+        process_runner::output_blocking_timeout_in_group_with_stall(
+            cmd,
+            timeout,
+            stall,
+            Some(process_runner::TERM_GRACE),
+            |_| {},
+        )
     }
     #[cfg(not(unix))]
     {
@@ -167,15 +180,23 @@ fn run_bounded(
 
 fn effective_args(command: &Command) -> Vec<String> {
     if command.program == "git" && is_git_network_subcommand(&command.args) {
+        let ssh = resolved_git_ssh_command();
         let mut args = vec![
             "-c".to_owned(),
             "http.lowSpeedLimit=1".to_owned(),
             "-c".to_owned(),
             "http.lowSpeedTime=30".to_owned(),
             "-c".to_owned(),
-            format!("core.sshCommand={GIT_SSH_COMMAND}"),
+            format!("core.sshCommand={ssh}"),
         ];
-        args.extend(command.args.iter().cloned());
+        let mut rest = command.args.iter().cloned();
+        if let Some(sub) = rest.next() {
+            args.push(sub);
+            if !command.args.iter().any(|arg| arg == "--progress") {
+                args.push("--progress".to_owned());
+            }
+            args.extend(rest);
+        }
         args
     } else {
         command.args.clone()
@@ -185,6 +206,86 @@ fn effective_args(command: &Command) -> Vec<String> {
 fn is_git_network_subcommand(args: &[String]) -> bool {
     args.first()
         .is_some_and(|sub| matches!(sub.as_str(), "fetch" | "ls-remote" | "push" | "clone"))
+}
+
+fn is_gh_release_upload(command: &Command) -> bool {
+    command.program == "gh"
+        && command
+            .args
+            .windows(2)
+            .any(|window| window[0] == "release" && window[1] == "upload")
+}
+
+/// Output-inactivity stall is only a progress signal when the child writes
+/// stdout/stderr. `gh release upload` is silent with piped stdio, so it uses
+/// the overall timeout alone. Git fetch/push/clone/ls-remote get `--progress`
+/// (forced onto stderr even without a TTY) and SSH keepalives.
+fn stall_timeout_for(command: &Command) -> Option<Duration> {
+    if is_gh_release_upload(command) {
+        None
+    } else {
+        Some(STALL_TIMEOUT)
+    }
+}
+
+fn resolved_git_ssh_command() -> String {
+    let env_command = std::env::var("GIT_SSH_COMMAND").ok();
+    let core_command = if env_command.as_ref().is_none_or(|value| value.trim().is_empty()) {
+        core_ssh_command()
+    } else {
+        None
+    };
+    merge_git_ssh_command(env_command.as_deref(), core_command.as_deref())
+}
+
+fn core_ssh_command() -> Option<String> {
+    let output = std::process::Command::new("git")
+        .args(["config", "--get", "core.sshCommand"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value = String::from_utf8_lossy(&output.stdout);
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn merge_git_ssh_command(env_command: Option<&str>, core_command: Option<&str>) -> String {
+    let base = env_command
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| core_command.map(str::trim).filter(|value| !value.is_empty()))
+        .unwrap_or("ssh");
+    append_ssh_keepalive_options(base)
+}
+
+fn append_ssh_keepalive_options(base: &str) -> String {
+    let mut command = base.to_owned();
+    for option in SSH_KEEPALIVE_OPTIONS {
+        if !ssh_option_present(&command, option) {
+            command.push_str(" -o ");
+            command.push_str(option);
+        }
+    }
+    command
+}
+
+fn ssh_option_present(command: &str, option: &str) -> bool {
+    let name = option.split('=').next().unwrap_or(option);
+    let prefixed = format!("-o {option}");
+    let prefixed_name = format!("-o {name}=");
+    let glued = format!("-o{option}");
+    let glued_name = format!("-o{name}=");
+    command
+        .split_whitespace()
+        .any(|part| part == option || part == glued || part.starts_with(&glued_name))
+        || command.contains(&prefixed)
+        || command.contains(&prefixed_name)
 }
 
 /// Runs `command` with `timeout` up to `attempts` times, sleeping
@@ -202,7 +303,7 @@ pub fn retry_command(
         label,
         command,
         timeout,
-        Some(STALL_TIMEOUT),
+        stall_timeout_for(command),
         attempts,
         base_backoff,
     )
@@ -324,11 +425,76 @@ mod tests {
         assert!(args.windows(2).any(|w| w[0] == "-c" && w[1] == "http.lowSpeedLimit=1"));
         assert!(args.windows(2).any(|w| w[0] == "-c" && w[1] == "http.lowSpeedTime=30"));
         assert!(
-            args.windows(2).any(|w| w[0] == "-c"
-                && w[1].starts_with("core.sshCommand=ssh ")
-                && w[1].contains("ConnectTimeout=30")),
+            args.windows(2)
+                .any(|w| w[0] == "-c" && w[1].starts_with("core.sshCommand=") && w[1].contains("ConnectTimeout=30")),
             "{args:?}"
         );
-        assert_eq!(&args[args.len() - 3..], ["fetch", "--unshallow", "origin"]);
+        assert_eq!(
+            &args[args.len() - 4..],
+            ["fetch", "--progress", "--unshallow", "origin"]
+        );
+    }
+
+    #[test]
+    fn silent_child_succeeds_when_stall_is_disabled() {
+        let runner = ProcessCommandRunner;
+        let cmd = Command::new("sleep", ["0.4"]);
+        let out = runner
+            .run_with_timeouts(&cmd, Duration::from_secs(5), None)
+            .expect("silent sleep must succeed when stall is disabled");
+        assert!(out.success);
+    }
+
+    #[test]
+    fn gh_release_upload_does_not_use_output_inactivity_stall() {
+        let upload = Command::new("gh", ["release", "upload", "tag", "asset", "--clobber"]);
+        assert_eq!(stall_timeout_for(&upload), None);
+        let view = Command::new("gh", ["release", "view", "tag"]);
+        assert_eq!(stall_timeout_for(&view), Some(STALL_TIMEOUT));
+        let fetch = Command::new("git", ["fetch", "--tags", "origin"]);
+        assert_eq!(stall_timeout_for(&fetch), Some(STALL_TIMEOUT));
+    }
+
+    #[test]
+    fn git_ssh_command_appends_keepalives_to_existing_value() {
+        let merged = merge_git_ssh_command(
+            Some("ssh -i /tmp/deploy-key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"),
+            None,
+        );
+        assert!(merged.starts_with("ssh -i /tmp/deploy-key"), "{merged}");
+        assert!(merged.contains("IdentitiesOnly=yes"), "{merged}");
+        assert!(merged.contains("StrictHostKeyChecking=yes"), "{merged}");
+        assert!(merged.contains("ServerAliveInterval=15"), "{merged}");
+        assert!(merged.contains("ConnectTimeout=30"), "{merged}");
+        assert!(merged.contains("BatchMode=yes"), "{merged}");
+        assert!(merged.contains("ServerAliveCountMax=2"), "{merged}");
+    }
+
+    #[test]
+    fn git_ssh_command_does_not_duplicate_existing_options() {
+        let merged = merge_git_ssh_command(Some("ssh -o ConnectTimeout=10 -o ServerAliveInterval=5"), None);
+        assert_eq!(merged.matches("ConnectTimeout=").count(), 1, "{merged}");
+        assert!(merged.contains("ConnectTimeout=10"), "{merged}");
+        assert_eq!(merged.matches("ServerAliveInterval=").count(), 1, "{merged}");
+    }
+
+    #[test]
+    fn git_ssh_command_uses_core_when_env_is_unset() {
+        let merged = merge_git_ssh_command(None, Some("ssh -i /tmp/from-config"));
+        assert!(merged.starts_with("ssh -i /tmp/from-config"), "{merged}");
+        assert!(merged.contains("ServerAliveInterval=15"), "{merged}");
+    }
+
+    #[test]
+    fn git_network_child_environment_includes_merged_ssh_command() {
+        let cmd = std_command(&Command::new("git", ["fetch", "origin"]));
+        let ssh = cmd
+            .get_envs()
+            .find(|(name, _)| *name == "GIT_SSH_COMMAND")
+            .and_then(|(_, value)| value)
+            .expect("GIT_SSH_COMMAND must be set on git fetch");
+        let ssh = ssh.to_string_lossy();
+        assert!(ssh.contains("ServerAliveInterval=15"), "{ssh}");
+        assert!(ssh.contains("ConnectTimeout=30"), "{ssh}");
     }
 }

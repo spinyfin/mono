@@ -14,7 +14,8 @@ fail() {
   failures=$((failures + 1))
 }
 
-python3 -m py_compile "${wrapper}" || fail "exec_with_timeout.py has a syntax error"
+python3 -B -c 'import ast,sys; ast.parse(open(sys.argv[1], encoding="utf-8").read())' "${wrapper}" \
+  || fail "exec_with_timeout.py has a syntax error"
 
 out="$(python3 "${wrapper}" 5 echo ok)"
 if [[ "${out}" != "ok" ]]; then

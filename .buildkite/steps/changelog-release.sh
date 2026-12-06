@@ -111,7 +111,14 @@ CHANGE_PATHS_RE='^(tools/changelog/|\.buildkite/steps/changelog-release\.sh|\.bu
 # Match `bazel build -c opt` below. Override ci-env.sh's default fastbuild so
 # tool-install does not discard the analysis cache when the product build starts.
 CI_BAZEL_STEP_FLAGS="--compilation_mode=opt"
-source "$(dirname "${BASH_SOURCE[0]}")/ci-env.sh"
+# Sourced by tests: skip ci-env and main so helpers can be exercised with stubs.
+CHANGELOG_RELEASE_SOURCED=0
+if [[ "${BASH_SOURCE[0]}" != "${0}" ]]; then
+  CHANGELOG_RELEASE_SOURCED=1
+fi
+if [[ "${CHANGELOG_RELEASE_SOURCED}" -eq 0 ]]; then
+  source "$(dirname "${BASH_SOURCE[0]}")/ci-env.sh"
+fi
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 log() { echo "--- $*"; }
@@ -170,17 +177,44 @@ _capture_with_timeout_and_retry() {
 }
 
 # SSH keepalives bound a stalled git-over-SSH connection. http.lowSpeed* only
-# applies to HTTP remotes; Buildkite checkouts use SSH.
-_GIT_SSH_COMMAND='ssh -o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=2'
+# applies to HTTP remotes; Buildkite checkouts use SSH. Preserve an existing
+# GIT_SSH_COMMAND or core.sshCommand (deploy key, IdentitiesOnly, ProxyCommand)
+# and append keepalives only when they are not already set.
+_ssh_option_present() {
+  local command="$1" option="$2"
+  local name="${option%%=*}"
+  [[ "${command}" == *"-o ${option}"* || "${command}" == *"-o${option}"* \
+    || "${command}" == *"-o ${name}="* || "${command}" == *"-o${name}="* ]]
+}
+
+_git_ssh_command() {
+  local base="${GIT_SSH_COMMAND:-}"
+  if [[ -z "${base}" ]]; then
+    base="$(git config --get core.sshCommand 2>/dev/null || true)"
+  fi
+  if [[ -z "${base}" ]]; then
+    base="ssh"
+  fi
+  local opt
+  for opt in BatchMode=yes ConnectTimeout=30 ServerAliveInterval=15 ServerAliveCountMax=2; do
+    if ! _ssh_option_present "${base}" "${opt}"; then
+      base="${base} -o ${opt}"
+    fi
+  done
+  printf '%s' "${base}"
+}
 
 # _git_net TIMEOUT_SECS ATTEMPTS BACKOFF_SECS LABEL GIT_ARGS...
 _git_net() {
   local timeout_secs="$1" attempts="$2" backoff_secs="$3" label="$4"
   shift 4
-  GIT_SSH_COMMAND="${_GIT_SSH_COMMAND}" \
+  local ssh_cmd sub="$1"
+  shift
+  ssh_cmd="$(_git_ssh_command)"
+  GIT_SSH_COMMAND="${ssh_cmd}" \
     _run_with_timeout_and_retry "${timeout_secs}" "${attempts}" "${backoff_secs}" "${label}" \
       git -c http.lowSpeedLimit=1 -c http.lowSpeedTime=30 \
-        -c "core.sshCommand=${_GIT_SSH_COMMAND}" "$@"
+        -c "core.sshCommand=${ssh_cmd}" "${sub}" --progress "$@"
 }
 
 # _git_unshallow — bounded unshallow with a shallow-repo check before each retry.
@@ -346,7 +380,7 @@ _resolve_tag_sha() {
   _git_net 60 3 5 "git fetch tag ${tag}" fetch origin "refs/tags/${tag}:refs/tags/${tag}" || true
   sha="$(git rev-list -n 1 "${tag}" 2>/dev/null || true)"
   if [[ -z "${sha}" ]]; then
-    sha="$(_gh_commit_sha "${tag}")"
+    sha="$(_gh_commit_sha "${tag}")" || return 1
   fi
   echo "${sha}"
 }
@@ -401,8 +435,10 @@ resolve_last_release() {
   LAST_TAG="$(jq -r '[.[] | select(.isDraft == false)][0].tagName // empty' <<<"${releases_json}")"
   LAST_DRAFT_TAG="$(jq -r '[.[] | select(.isDraft == true)][0].tagName // empty' <<<"${releases_json}")"
 
-  LAST_SHA="$(_resolve_tag_sha "${LAST_TAG}")"
-  LAST_DRAFT_SHA="$(_resolve_tag_sha "${LAST_DRAFT_TAG}")"
+  LAST_SHA="$(_resolve_tag_sha "${LAST_TAG}")" \
+    || die "could not resolve SHA for ${LAST_TAG}; aborting rather than treating a lookup failure as no prior release"
+  LAST_DRAFT_SHA="$(_resolve_tag_sha "${LAST_DRAFT_TAG}")" \
+    || die "could not resolve SHA for ${LAST_DRAFT_TAG}; aborting rather than treating a lookup failure as no prior draft"
 }
 
 # should_skip — echoes a skip reason and returns 0 when this run is a no-op.
@@ -430,8 +466,6 @@ should_skip() {
     echo ""  # could not resolve tag SHA; proceed rather than silently stall
     return 1
   fi
-
-  _git_unshallow || die "could not unshallow checkout before release change detection"
 
   local touched changelog_touched
   touched="$(git diff --name-only "${LAST_SHA}..HEAD" 2>/dev/null || true)"
@@ -532,6 +566,10 @@ phase_prepare() {
     log "[changelog-release] prepare done — resumed draft ${NEW_TAG}; build phases will attach remaining assets"
     return 0
   fi
+
+  # Unshallow before skip detection so a failed unshallow is not swallowed by
+  # `skip_reason="$(should_skip)"` (should_skip returns 1 to mean "do not skip").
+  _git_unshallow || die "could not unshallow checkout before release change detection"
 
   local skip_reason
   skip_reason="$(should_skip)" || true
@@ -835,4 +873,6 @@ main() {
   esac
 }
 
-main "$@"
+if [[ "${CHANGELOG_RELEASE_SOURCED}" -eq 0 ]]; then
+  main "$@"
+fi

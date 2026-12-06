@@ -12,6 +12,11 @@ target/
 # Node
 node_modules/
 
+# Python bytecode (tests must not write these into the tree)
+__pycache__/
+*.pyc
+*.pyo
+
 # Swift
 .build/
 
