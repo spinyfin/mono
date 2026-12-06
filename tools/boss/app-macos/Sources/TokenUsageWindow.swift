@@ -93,7 +93,7 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
 
     var isOverTime: Bool {
         switch self {
-        case .overTime, .overTimeGrouped, .overTimeByKind, .overTimeByArm, .overTimeAll, .overTimeHover: return true
+        case .overTime, .overTimeGrouped, .overTimeByKind, .overTimeByArm, .overTimeAll, .overTimeHover, .overTimeAgy3p: return true
         default: return false
         }
     }

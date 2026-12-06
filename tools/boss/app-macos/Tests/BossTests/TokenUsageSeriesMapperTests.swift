@@ -723,7 +723,7 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
     }
 
     func testOverTimeCaptureScenesParse() {
-        for scene in ["over-time", "over-time-grouped", "over-time-all", "over-time-hover"] {
+        for scene in ["over-time", "over-time-grouped", "over-time-all", "over-time-hover", "over-time-agy-3p"] {
             let parsed = TokenUsageCapture.parseScene(from: ["Boss", "--capture-token-usage-scene=\(scene)"])
             XCTAssertEqual(parsed?.rawValue, scene)
             XCTAssertEqual(parsed?.isOverTime, true)
