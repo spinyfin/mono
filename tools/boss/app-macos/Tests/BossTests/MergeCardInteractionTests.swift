@@ -68,7 +68,7 @@ final class MergeCardInteractionTests: XCTestCase {
             RunLoop.current.run(until: Date().addingTimeInterval(0.05))
             host.layoutSubtreeIfNeeded()
             model.presentationUpdates.flush()
-            XCTAssertTrue(try XCTUnwrap(model.mergeFeedbackNotice?.message).contains("Confirm Merge When Ready"), "state=\(state)")
+            XCTAssertNil(model.mergeFeedbackNotice, "state=\(state)")
             XCTAssertTrue(model.mergingWhenReadyIDs.isEmpty, "consent must precede the RPC")
             XCTAssertNil(model.selectedWorkCardID, "Merge must not select the containing card")
         }
