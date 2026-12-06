@@ -277,59 +277,27 @@ impl ServerState {
     /// foreground process buffers stdin is interrupted and brought back to
     /// its prompt before submission, using the shared probe delivery path.
     /// When the guard passes it also verifies the write actually became a queued
-    /// prompt. This is the chore-update auto-notice path implicated
-    /// in the probe-6 incident.
+    /// prompt. This is the path for explicit input and recovery messages;
+    /// the engine's own messages (auto-nudges and task-update notices)
+    /// travel the run's probe queue (see [`super::task_update_notice`]).
     ///
-    /// The corrected understanding of that incident (2026-07-13) is
-    /// that an unconfirmed write is *not* proof of loss — the text may
-    /// still have reached the worker through a channel this engine
-    /// can't yet observe. So on
-    /// [`PaneInjectOutcome::Unconfirmed`] and
-    /// [`PaneInjectOutcome::PaneEcho`] this does **not** fall back
-    /// to `queue_probe`: doing so risks delivering the same notice to
-    /// the worker a second time at its next `Stop` boundary, which is
-    /// exactly the duplicate-delivery outcome the corrected spec warns
-    /// against. Pane echo is only the engine's own paste on screen, not
-    /// consumption; it is logged as such and treated with the same
-    /// do-not-redeliver rule. Instead this returns success (the write
-    /// did reach the pane) and leaves the unverified state observable
-    /// via the probe/lifecycle machinery rather than silently retrying.
+    /// An unconfirmed write is not proof of loss: the text may still have
+    /// reached the worker through a channel this engine can't yet observe.
+    /// On [`PaneInjectOutcome::Unconfirmed`] and
+    /// [`PaneInjectOutcome::PaneEcho`] this therefore does **not** fall
+    /// back to `queue_probe`, because that risks delivering the same text
+    /// twice at the worker's next `Stop` boundary (see "One ordered path
+    /// for the engine's own messages" in
+    /// `tools/boss/docs/worker-liveness-contract.md`). Pane echo is only
+    /// the engine's own paste on screen, not consumption; it is logged as
+    /// such and treated with the same do-not-redeliver rule. Instead this
+    /// returns success (the write did reach the pane) and leaves the
+    /// unverified state observable via the probe/lifecycle machinery rather
+    /// than silently retrying.
     pub async fn send_input_to_worker(&self, run_id: &str, text: String) -> Result<u8, SendInputError> {
         self.send_input_to_worker_with_receipt(run_id, text)
             .await
             .map(|(slot, _)| slot)
-    }
-
-    /// Deliver a `[task-update]` notice without sending `Escape` to cut short
-    /// an in-flight tool call (`bazel build`, `rg`, `jj`, …).
-    ///
-    /// Routes through the non-interrupting probe queue + immediate dispatcher:
-    /// - Parked panes take the notice immediately.
-    /// - Drivers that buffer mid-turn input (`MidTurnBuffered`: Codex, Claude,
-    ///   Antigravity) receive the notice in their composer buffer — folded at
-    ///   the next tool boundary on Codex, or delivered at the next turn
-    ///   boundary on deferring drivers — without aborting running commands.
-    /// - Drivers or spoke workers that refuse mid-turn input keep the notice
-    ///   durably queued in `pending_probes` for `dispatch_probe_on_stop`.
-    pub async fn notify_chore_update(self: &Arc<Self>, run_id: &str, text: String) -> Option<String> {
-        let has_local_slot = self.worker_registry.slot_for_run(run_id).is_some();
-        let has_spoke_worker = matches!(self.spoke_worker_adapter(run_id).await, Ok(Some(_)));
-        if !has_local_slot && !has_spoke_worker {
-            tracing::warn!(
-                %run_id,
-                "chore-update: no live worker slot or spoke adapter; skipping notice",
-            );
-            return None;
-        }
-        let probe_id = self.queue_probe(run_id.to_owned(), text, /*urgent=*/ false);
-        let outcome = super::worker_events::dispatch_probe_now(self, run_id).await;
-        tracing::info!(
-            %run_id,
-            %probe_id,
-            outcome = outcome.as_str(),
-            "chore-update: queued non-interrupting task-update notice",
-        );
-        Some(probe_id)
     }
 
     /// Preserve the probe id for callers that expose delivery verification.

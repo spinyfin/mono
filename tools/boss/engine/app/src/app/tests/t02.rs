@@ -2510,16 +2510,18 @@ async fn chore_update_notify_sends_message_to_live_worker() {
         WorkItem::Task(t) | WorkItem::Chore(t) => (t.name.clone(), t.description.clone()),
         _ => panic!("expected task/chore"),
     };
-    let msg = build_chore_update_message(&old_name, &new_name, &old_description, &new_description)
-        .expect("name changed — message should be produced");
+    let edit = crate::app::task_update_notice::TaskEdit {
+        from: crate::app::task_update_notice::TaskSpec::new(old_name, old_description),
+        to: crate::app::task_update_notice::TaskSpec::new(new_name, new_description),
+    };
 
     let resolved_run = active_chore_run_id(&server_state, &updated_item)
         .expect("active chore with live worker should resolve a run_id");
 
-    server_state
-        .send_input_to_worker(&resolved_run, msg.clone())
-        .await
-        .expect("send ok");
+    let probe_id = server_state
+        .queue_task_update_notice(&resolved_run, edit)
+        .expect("name changed — a notice should be queued");
+    server_state.deliver_task_update_notice(&resolved_run, &probe_id).await;
 
     let pasted = String::from_utf8(runner.stdin().last().cloned().unwrap_or_default()).unwrap();
     assert!(

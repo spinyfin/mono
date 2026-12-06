@@ -1944,20 +1944,14 @@ async fn deliver_probe_via_pane_write(
             // settles the probe as `Abandoned` instead of requeuing it
             // against a dead run.
             server_state.set_probe_lifecycle(&probe_id, ProbeDeliveryState::Queued);
-            if server_state.release_probe_reservation(run_id, probe) {
-                ProbeDispatchOutcome::RequeuedAfterFailure
-            } else {
-                server_state
-                    .surface_undelivered_probe(
-                        run_id,
-                        &probe_id,
-                        ProbeDeliveryState::Abandoned,
-                        "the pane write failed and the run had already been released, so there was \
-                         nothing left to retry against",
-                    )
-                    .await;
-                ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Abandoned)
-            }
+            settle_released_probe_for_dispatch(
+                server_state,
+                run_id,
+                probe,
+                "the pane write failed and the run had already been released, so there was \
+                 nothing left to retry against",
+            )
+            .await
         }
     }
 }
@@ -2076,6 +2070,25 @@ pub(super) async fn record_pane_write_outcome(
     state
 }
 
+async fn settle_released_probe_for_dispatch(
+    server_state: &ServerState,
+    run_id: &str,
+    probe: super::probes::PendingProbe,
+    abandoned_detail: &str,
+) -> ProbeDispatchOutcome {
+    let probe_id = probe.probe_id.clone();
+    match server_state.release_probe_reservation(run_id, probe).outcome {
+        super::probes::ProbeRequeueOutcome::Requeued => ProbeDispatchOutcome::RequeuedAfterFailure,
+        super::probes::ProbeRequeueOutcome::Withdrawn => ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Dropped),
+        super::probes::ProbeRequeueOutcome::Abandoned => {
+            server_state
+                .surface_undelivered_probe(run_id, &probe_id, ProbeDeliveryState::Abandoned, abandoned_detail)
+                .await;
+            ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Abandoned)
+        }
+    }
+}
+
 /// How long a mid-turn probe's pane write waits for a `UserPromptSubmit`
 /// hook to confirm the CLI actually enqueued it, before treating the
 /// write as unverified and escalating to Stop-boundary delivery. This
@@ -2092,7 +2105,7 @@ const MID_TURN_PROBE_VERIFY_TIMEOUT: Duration = Duration::from_secs(6);
 /// **This is where a probe's transport is selected.** Transport follows the
 /// worker's *posture*, not the caller's flag: a probe queued against a
 /// mid-turn worker whose driver buffers pane input is delivered here, into
-/// the agent's composer, exactly as the chore-update path
+/// the agent's composer, exactly as an explicit input request
 /// ([`ServerState::send_input_to_worker`]) already does. Only a posture that
 /// forbids a mid-turn write falls through to [`dispatch_probe_on_stop`].
 /// `urgent` no longer selects a transport — it is queue *priority* alone
@@ -2109,10 +2122,17 @@ const MID_TURN_PROBE_VERIFY_TIMEOUT: Duration = Duration::from_secs(6);
 /// in [`dispatch_probe_reply_on_stop`] so the queue drains from there. Probes
 /// therefore arrive in queue order, one per reply cycle, never two at once.
 ///
-/// A chore-update written by [`ServerState::send_input_to_worker`] shares the
-/// composer with probes but not this queue, so the two are not serialized
-/// against each other: the agent consumes whichever text reached the composer
-/// first. That is the same ordering a human typing into the pane would get.
+/// The engine's own messages — the completion ladder's auto-nudges and the
+/// `[task-update]` notice a work-item edit produces — all travel this queue,
+/// so they are serialized against each other: one is delivered, the worker
+/// answers it, and the boundary that ends that reply turn delivers the next.
+/// None of them interrupts another's reply turn (see
+/// [`super::probes::ProbeOrigin`] and "One ordered path for the engine's own
+/// messages" in `tools/boss/docs/worker-liveness-contract.md`). Explicit
+/// input sent to a *parked* worker with
+/// [`ServerState::send_input_to_worker`] is written directly and shares the
+/// composer but not this queue — the ordering a human typing into the pane
+/// would get.
 ///
 /// **Posture short-circuit (before pop):** the ordering in
 /// [`dispatch_worker_event_fanout`] is load-bearing. `dispatch_live_worker_state`
@@ -2400,20 +2420,14 @@ async fn inject_probe_mid_turn(
                 "probe refused after claim (activity race); re-queuing for a later boundary",
             );
             server_state.set_probe_lifecycle(&probe_id, ProbeDeliveryState::Queued);
-            if server_state.release_probe_reservation(run_id, probe) {
-                ProbeDispatchOutcome::RequeuedAfterFailure
-            } else {
-                server_state
-                    .surface_undelivered_probe(
-                        run_id,
-                        &probe_id,
-                        ProbeDeliveryState::Abandoned,
-                        "the worker's posture flipped after the claim and the run had already been \
-                         released, so there was no later boundary to re-queue against",
-                    )
-                    .await;
-                ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Abandoned)
-            }
+            settle_released_probe_for_dispatch(
+                server_state,
+                run_id,
+                probe,
+                "the worker's posture flipped after the claim and the run had already been \
+                 released, so there was no later boundary to re-queue against",
+            )
+            .await
         }
         PaneInjectOutcome::SendFailed(PaneSendFailure::Tmux(error))
             if error.is::<boss_tmux::BlockingDialogOnScreen>() =>
@@ -2450,20 +2464,14 @@ async fn inject_probe_mid_turn(
                 "mid-turn probe injection failed; pushing back onto queue",
             );
             server_state.set_probe_lifecycle(&probe_id, ProbeDeliveryState::Queued);
-            if server_state.release_probe_reservation(run_id, probe) {
-                ProbeDispatchOutcome::RequeuedAfterFailure
-            } else {
-                server_state
-                    .surface_undelivered_probe(
-                        run_id,
-                        &probe_id,
-                        ProbeDeliveryState::Abandoned,
-                        "the mid-turn pane write failed and the run had already been released, so \
-                         there was nothing left to retry against",
-                    )
-                    .await;
-                ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Abandoned)
-            }
+            settle_released_probe_for_dispatch(
+                server_state,
+                run_id,
+                probe,
+                "the mid-turn pane write failed and the run had already been released, so \
+                 there was nothing left to retry against",
+            )
+            .await
         }
     }
 }
@@ -2484,7 +2492,7 @@ async fn inject_probe_mid_turn(
 /// * [`PaneInputPosture::MidTurnBuffered`] — the worker is mid-turn on a
 ///   driver that buffers pane input, so the write lands in the agent's
 ///   composer and it picks the text up as it works. This is the same
-///   transport the chore-update notice already uses via
+///   transport an explicit input request already uses via
 ///   [`ServerState::send_input_to_worker`], and it is why a probe no longer
 ///   has to wait out a long autonomous turn — or even a single long tool
 ///   call, which a `PostToolUse`-only design would still stall behind.

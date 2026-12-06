@@ -57,7 +57,7 @@ use super::*;
 use boss_protocol::{ProbeInterruptOutcome, WorkerActivity};
 
 use crate::app::pane_delivery::{PaneInjectOutcome, PaneInjectRequest, PaneInputPosture};
-use crate::app::probes::PendingProbe;
+use crate::app::probes::{PendingProbe, ProbeOrigin};
 use boss_engine_driver::InterruptPlan;
 
 /// How often the confirmation wait re-reads the slot's live activity.
@@ -820,38 +820,55 @@ pub(super) async fn requeue_after_write_declined(
 ) -> InterruptingDelivery {
     let probe_id = probe.probe_id.clone();
     server_state.set_probe_lifecycle(&probe_id, ProbeDeliveryState::Queued);
-    let deferred_completion = server_state
-        .take_in_flight_probe_if(run_id, &probe_id, |_| true)
-        .is_some_and(|claim| claim.deferred_completion);
-    let requeued = server_state.requeue_probe_front(run_id.to_owned(), probe);
-    if deferred_completion {
+    let released = server_state.release_probe_reservation(run_id, probe);
+    if released.deferred_completion {
         server_state.completion_handler.on_stop(run_id).await;
     }
-    if requeued {
-        tracing::warn!(
-            run_id,
-            probe_id = %probe_id,
-            reason,
-            "interrupting probe delivery could not write; re-queued for a later boundary",
-        );
-        InterruptingDelivery {
-            state: ProbeDeliveryState::Queued,
-            interrupt,
-            attempts,
-            detail: Some(format!(
-                "{reason}; the probe was re-queued for the worker's next boundary"
-            )),
+    match released.outcome {
+        super::probes::ProbeRequeueOutcome::Requeued => {
+            tracing::warn!(
+                run_id,
+                probe_id = %probe_id,
+                reason,
+                "interrupting probe delivery could not write; re-queued for a later boundary",
+            );
+            InterruptingDelivery {
+                state: ProbeDeliveryState::Queued,
+                interrupt,
+                attempts,
+                detail: Some(format!(
+                    "{reason}; the probe was re-queued for the worker's next boundary"
+                )),
+            }
         }
-    } else {
-        let detail = format!("{reason}, and the run had already been released, so there was nothing to retry against");
-        server_state
-            .surface_undelivered_probe(run_id, &probe_id, ProbeDeliveryState::Abandoned, &detail)
-            .await;
-        InterruptingDelivery {
-            state: ProbeDeliveryState::Abandoned,
-            interrupt,
-            attempts,
-            detail: Some(detail),
+        super::probes::ProbeRequeueOutcome::Withdrawn => {
+            tracing::info!(
+                run_id,
+                probe_id = %probe_id,
+                reason,
+                "interrupting probe delivery could not write; the notice cancelled out with a later edit",
+            );
+            InterruptingDelivery {
+                state: ProbeDeliveryState::Dropped,
+                interrupt,
+                attempts,
+                detail: Some(format!(
+                    "{reason}; a later edit put the task back as the worker last saw it, so there was nothing left to tell it"
+                )),
+            }
+        }
+        super::probes::ProbeRequeueOutcome::Abandoned => {
+            let detail =
+                format!("{reason}, and the run had already been released, so there was nothing to retry against");
+            server_state
+                .surface_undelivered_probe(run_id, &probe_id, ProbeDeliveryState::Abandoned, &detail)
+                .await;
+            InterruptingDelivery {
+                state: ProbeDeliveryState::Abandoned,
+                interrupt,
+                attempts,
+                detail: Some(detail),
+            }
         }
     }
 }
@@ -865,16 +882,25 @@ async fn settle_interrupt_failure(
     failure: InterruptFailure,
 ) -> InterruptingDelivery {
     let probe_id = probe.probe_id.clone();
-    // Drop the claim without re-queuing: the probe is settled terminally, and
-    // leaving it in the pending queue would have a later boundary deliver
-    // text the caller has already been told did not arrive.
-    let deferred_completion = server_state
-        .take_in_flight_probe_if(run_id, &probe_id, |_| true)
-        .is_some_and(|claim| claim.deferred_completion);
+    // Drop the claim without re-queuing the same probe: it is settled
+    // terminally, and leaving it in the pending queue would have a later
+    // boundary deliver text the caller has already been told did not arrive.
+    // A `[task-update]` notice still has to reach the worker, so the edit
+    // goes back on the queue in the same critical section as the claim
+    // release — then async notification runs.
     let state = if failure.worker_gone {
         ProbeDeliveryState::Abandoned
     } else {
         ProbeDeliveryState::InterruptFailed
+    };
+    let deferred_completion = if let ProbeOrigin::TaskUpdate(edit) = probe.origin
+        && crate::app::task_update_notice::goes_back_on_the_queue_after(state)
+    {
+        server_state.release_claim_and_requeue_task_update(run_id, &probe_id, edit)
+    } else {
+        server_state
+            .take_in_flight_probe_if(run_id, &probe_id, |_| true)
+            .is_some_and(|claim| claim.deferred_completion)
     };
     tracing::warn!(
         run_id,

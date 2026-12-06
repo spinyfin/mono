@@ -710,11 +710,15 @@ async fn chore_update_notify_buffers_without_interrupting_mid_turn_tool_call() {
     let (server_state, _dir) = test_server_state();
     let run_id = register_working_worker_with_driver(&server_state, 9, None);
     let runner = install_live_tmux_delivery(&server_state, &run_id, 9, "boss-9");
-    let msg = build_chore_update_message("old", "new", "old desc", "new desc").expect("message");
+    let edit = crate::app::task_update_notice::TaskEdit {
+        from: crate::app::task_update_notice::TaskSpec::new("old", "old desc"),
+        to: crate::app::task_update_notice::TaskSpec::new("new", "new desc"),
+    };
+    let msg = edit.notice_text().expect("message");
     let probe_id = server_state
-        .notify_chore_update(&run_id, msg.clone())
-        .await
+        .queue_task_update_notice(&run_id, edit)
         .expect("probe queued");
+    server_state.deliver_task_update_notice(&run_id, &probe_id).await;
     let pasted = String::from_utf8(runner.stdin().last().cloned().unwrap_or_default()).unwrap();
     // Pane submission strips trailing line endings before pressing Enter.
     assert!(pasted.ends_with(msg.trim_end_matches(['\r', '\n'])));
@@ -845,7 +849,7 @@ async fn send_input_fails_visibly_when_the_long_tool_call_does_not_stop() {
 
 /// Put a parked worker back mid-turn, the way a long tool call does: a
 /// `PreToolUse` with no balancing `Stop`.
-fn resume_into_long_tool_call(server_state: &ServerState, slot_id: u8) {
+pub(super) fn resume_into_long_tool_call(server_state: &ServerState, slot_id: u8) {
     use boss_protocol::{WorkerActivity, WorkerEvent};
     server_state.live_worker_states.apply_event(
         slot_id,
