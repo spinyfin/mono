@@ -36,8 +36,8 @@ pub(crate) const MIGRATION_ID: &str = "20261130_1900_finding_disposition_confirm
 /// The rejection choices, in the order the card shows them. Running revisions
 /// resume with the recorded answer; confirming a recovered delivered revision
 /// restores it to review.
-pub const CONFIRM_REJECTIONS: &str = "Confirm: the rejections stand";
-pub const OVERTURN_REJECTIONS: &str = "Overturn: fix the rejected findings";
+pub const CONFIRM_REJECTIONS: &str = "Leave the code as it is";
+pub const OVERTURN_REJECTIONS: &str = "Make the requested changes in this PR";
 /// Per-finding choices for a `scope_disposition` decision card.
 pub const SCOPE_ACCEPT: &str = "Accept: leave out of this PR";
 /// Per-finding accept choice when a card mixes scope dispositions and rejections.
@@ -51,6 +51,18 @@ const LEGACY_CONFIRM_SCOPE: &str = "Confirm: accept the scope disposition";
 const LEGACY_REJECT_SCOPE: &str = "Reject: fix the finding in this PR";
 const CONFIRM_MIXED: &str = "Confirm: accept the scope dispositions and rejections";
 const REJECT_MIXED: &str = "Reject: fix the scoped and rejected findings";
+// Questions already stored in the database must remain answerable.
+const LEGACY_CHOICES: [(&str, &str); 3] = [
+    ("Confirm: the rejections stand", "Overturn: fix the rejected findings"),
+    (
+        "Confirm: accept the scope disposition",
+        "Reject: fix the finding in this PR",
+    ),
+    (
+        "Confirm: accept the scope dispositions and rejections",
+        "Reject: fix the scoped and rejected findings",
+    ),
+];
 pub(crate) const RECOVERED_REVIEW_PROPOSAL: &str = "engine:finding_confirmation:in_review";
 
 /// What the owner's answer is stored as on the rejections.
@@ -133,8 +145,7 @@ const OWED: &str = "triggered_confirmation = 1 AND owner_answer IS NULL";
 
 /// Wording for the decision card and the refusal template: does not presume
 /// Confirm, and is correct for every rejection disposition.
-const DECISION_RECOMMENDATION: &str =
-    "I recommend checking each rejection's evidence below: Confirm if it holds, Overturn otherwise.";
+const DECISION_RECOMMENDATION: &str = "Leave the code as it is only if the evidence shows the requested changes are unnecessary; otherwise make them here.";
 
 /// A rejection the owner still has to rule on. Title is looked up from the
 /// revision description at format time so this stays a five-field row.
@@ -223,6 +234,7 @@ pub(crate) fn is_confirmation_decision(question: &OperatorQuestion) -> bool {
             (CONFIRM_MIXED, REJECT_MIXED),
         ]
         .into_iter()
+        .chain(LEGACY_CHOICES)
         .any(|pair| matches_choices(question, pair))
 }
 
@@ -767,6 +779,27 @@ fn build_decision_question(
     if has_scope(owed) {
         return build_scope_decision_question(owed, titles, subject);
     }
+    let (confirm, reject) = (CONFIRM_REJECTIONS, OVERTURN_REJECTIONS);
+    let work = owed
+        .iter()
+        .map(|row| {
+            titles
+                .get(&row.finding_id)
+                .map_or("the requested change", |finding| finding.title.as_str())
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    // Keep the headline within the question limit even for large batches.
+    // The complete list remains available in the explanation.
+    let work = if work.chars().count() > 400 {
+        format!(
+            "{}… (full list under Details)",
+            work.chars().take(400).collect::<String>()
+        )
+    } else {
+        work
+    };
+    let text = format!("Leave the code as it is instead of making these changes: {work}?");
     OperatorQuestion {
         text: "Confirm that these review findings were wrongly raised?".into(),
         answer_type: OperatorAnswerType::multiple_choice(vec![
@@ -1034,6 +1067,7 @@ pub(crate) fn is_confirm_answer(choice: &str) -> bool {
         choice,
         SCOPE_ACCEPT | MIXED_ACCEPT | LEGACY_CONFIRM_SCOPE | CONFIRM_REJECTIONS | CONFIRM_MIXED
     )
+        || LEGACY_CHOICES.iter().any(|pair| pair.0 == choice)
 }
 
 /// Store the owner's answer on every disposition the decision covers.
@@ -1041,6 +1075,8 @@ pub(crate) fn record_answer(tx: &Connection, question_id: &str, choice: &str, no
     let answer = match choice {
         CONFIRM_REJECTIONS | SCOPE_ACCEPT | MIXED_ACCEPT | LEGACY_CONFIRM_SCOPE | CONFIRM_MIXED => ANSWER_CONFIRMED,
         OVERTURN_REJECTIONS | SCOPE_FIX | LEGACY_REJECT_SCOPE | REJECT_MIXED => ANSWER_OVERTURNED,
+        _ if LEGACY_CHOICES.iter().any(|pair| pair.0 == choice) => ANSWER_CONFIRMED,
+        _ if LEGACY_CHOICES.iter().any(|pair| pair.1 == choice) => ANSWER_OVERTURNED,
         _ => return Ok(()),
     };
     tx.execute(
@@ -2335,7 +2371,7 @@ mod tests {
         assert_eq!(task.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
         assert_eq!(
             task.blocked_detail.as_deref(),
-            Some("Confirm that these review findings were wrongly raised?"),
+            Some("Leave the code as it is instead of making these changes: Missing null guard?"),
             "raising the decision already parks; the worker-failure path must not fold the explanation into blocked_detail"
         );
 

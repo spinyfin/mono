@@ -856,3 +856,55 @@ fn evidence_lookup_error_rolls_back_owner_answer() {
             .is_empty()
     );
 }
+
+#[test]
+fn stored_legacy_confirmation_choices_remain_answerable() {
+    for (confirm, reject) in LEGACY_CHOICES {
+        let question = OperatorQuestion {
+            text: String::new(),
+            explanation: String::new(),
+            answer_type: OperatorAnswerType::multiple_choice(vec![
+                OperatorChoiceOption::resume(confirm),
+                OperatorChoiceOption::resume(reject),
+            ]),
+        };
+        assert!(is_confirmation_decision(&question));
+        assert!(is_confirm_answer(confirm));
+        assert!(!is_confirm_answer(reject));
+    }
+}
+
+#[test]
+fn every_confirmation_kind_names_the_work_in_plain_words() {
+    let titles = parse_revision_findings("### [high] Require fresh CI before automatic merges\n**Finding id:** `C1`\n**File:** `merge.rs`\n\nRequire fresh results.").into_iter().map(|f| (f.id.clone(), f)).collect();
+    for kinds in [
+        vec!["scope_disposition"],
+        vec!["rejected_premise"],
+        vec!["not_reproducible"],
+        vec!["already_handled"],
+        vec!["scope_disposition", "rejected_premise"],
+    ] {
+        let owed = kinds
+            .into_iter()
+            .map(|kind| OwedRejection {
+                finding_id: "C1".into(),
+                severity: "high".into(),
+                disposition: kind.into(),
+                evidence: "Existing checks cover this.".into(),
+                review_round: 1,
+            })
+            .collect::<Vec<_>>();
+        let question = build_decision_question(&owed, &titles, None);
+        let (work, choices) = match question.answer_type {
+            OperatorAnswerType::MultipleChoice { choices, .. } => (question.text, choices),
+            OperatorAnswerType::PerItemChoice { items, choices, .. } => (items[0].label.clone(), choices),
+            other => panic!("unexpected decision: {other:?}"),
+        };
+        assert!(work.contains("Require fresh CI before automatic merges"));
+        for text in std::iter::once(work).chain(choices) {
+            for jargon in ["disposition", "finding id", "rejected_premise", "leaf", "C1"] {
+                assert!(!text.contains(jargon), "{text}");
+            }
+        }
+    }
+}

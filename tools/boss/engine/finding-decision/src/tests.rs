@@ -98,12 +98,12 @@ async fn invalid_recommendation_exhausts_retries_without_mutating_original() {
 fn confirmation_preserves_options_and_keeps_evidence_in_details() {
     let mut original = question();
     original.answer_type = OperatorAnswerType::multiple_choice(vec![
-        boss_protocol::OperatorChoiceOption::resume("Confirm: the rejections stand"),
-        boss_protocol::OperatorChoiceOption::resume("Overturn: fix the rejected findings"),
+        boss_protocol::OperatorChoiceOption::resume("Leave the code as it is"),
+        boss_protocol::OperatorChoiceOption::resume("Make the requested changes in this PR"),
     ]);
     let mut value = output();
     value["decisions"][0]["id"] = json!("confirmation");
-    value["decisions"][0]["choice"] = json!("Overturn: fix the rejected findings");
+    value["decisions"][0]["choice"] = json!("Make the requested changes in this PR");
     let result = apply(&original, value).unwrap();
     assert_eq!(result.answer_type, original.answer_type);
     assert!(result.explanation.ends_with(&original.explanation));
@@ -121,5 +121,24 @@ fn prompt_supplies_structure_and_real_style_reference() {
         "exactly one",
     ] {
         assert!(PROMPT.contains(expected), "{expected}");
+    }
+}
+
+#[test]
+fn internal_review_vocabulary_is_rejected_in_every_prose_field() {
+    for field in ["title", "asking", "wants", "increase", "drop", "reason"] {
+        for jargon in [
+            "scope disposition",
+            "disposition",
+            "finding id",
+            "rejected_premise",
+            "scope_disposition",
+            "leaf",
+            "C1",
+        ] {
+            let mut value = output();
+            value["decisions"][0][field] = json!(jargon);
+            assert!(apply(&question(), value).is_err(), "{field}: {jargon}");
+        }
     }
 }

@@ -786,8 +786,8 @@ fn insert_scope_question(
             now,
         ],
     )?;
-            question_json,
-            now,
+    super::finding_decision::enqueue(conn, &question_id, question)?;
+    Ok(preserved)
 }
 
 fn park_decision_chore(conn: &Connection, item_id: &str, question: &str) -> Result<()> {

@@ -67,6 +67,19 @@ fn apply(original: &OperatorQuestion, output: Value) -> Result<OperatorQuestion>
             ("reason", &entry.reason),
         ] {
             ensure!(!text.trim().is_empty(), "{name} must be non-empty");
+            let lower = text.to_ascii_lowercase();
+            ensure!(
+                !["disposition", "finding id", "rejected_premise", "scope_disposition"]
+                    .iter()
+                    .any(|term| lower.contains(term))
+                    && !text.split(|c: char| !c.is_alphanumeric()).any(|word| {
+                        word.eq_ignore_ascii_case("leaf")
+                            || word
+                                .strip_prefix('C')
+                                .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+                    }),
+                "internal review vocabulary in {name}"
+            );
             ensure!(
                 !text.lines().any(|line| [
                     "What this question is asking:",
