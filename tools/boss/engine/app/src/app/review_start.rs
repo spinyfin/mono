@@ -3,24 +3,18 @@
 use super::*;
 
 /// `bossctl review start --pr <n>`: re-enqueue the automated review
-/// pipeline on demand, using the same batch admission as automatic review
-/// when fanout is enabled, and the unchanged legacy path otherwise.
+/// pipeline on demand, using the same batch admission as automatic review.
 pub(super) async fn handle_trigger_pr_review(ctx: Dispatch, req: FrontendRequest) {
     handle_trigger_pr_review_with(
         ctx,
         req,
-        &GhPrStateChecker,
         boss_engine_completion::review_admission::fetch_review_admission_metadata,
     )
     .await;
 }
 
-async fn handle_trigger_pr_review_with<F, Fut>(
-    ctx: Dispatch,
-    req: FrontendRequest,
-    pr_checker: &dyn boss_work_db::PrStateChecker,
-    fetch_metadata: F,
-) where
+async fn handle_trigger_pr_review_with<F, Fut>(ctx: Dispatch, req: FrontendRequest, fetch_metadata: F)
+where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<serde_json::Value>>,
 {
@@ -104,36 +98,23 @@ async fn handle_trigger_pr_review_with<F, Fut>(
                 return;
             }
         };
-        let pool = server_state
-            .feature_flags
-            .is_enabled("review_batch_fanout")
-            .then_some(usize::from(server_state.review_pool_size));
         let result = boss_engine_completion::review_admission::admit_review(
             &work_db,
             &owner.id,
             owner.pr_url.as_deref(),
-            pool,
-            pr_checker,
+            usize::from(server_state.review_pool_size),
             fetch_metadata,
         )
         .await
-        .and_then(|admission| {
-            use boss_engine_completion::review_admission::ReviewAdmission;
-            match admission {
-                ReviewAdmission::Legacy(execution) => Ok(ReviewStartOutcome::Legacy(execution)),
-                ReviewAdmission::Batch(dispatch) => match *dispatch {
-                    boss_work_db::ReviewBatchDispatch::Created { batch, executions } => {
-                        BatchOutcome::new(batch, executions, false)
-                            .map(|outcome| ReviewStartOutcome::Batch(Box::new(outcome)))
-                    }
-                    boss_work_db::ReviewBatchDispatch::ExistingBatch { batch, executions } => {
-                        BatchOutcome::new(batch, executions, true)
-                            .map(|outcome| ReviewStartOutcome::Batch(Box::new(outcome)))
-                    }
-                    other => {
-                        anyhow::bail!("cannot start review batch: unexpected admission outcome {other:?}")
-                    }
-                },
+        .and_then(|dispatch| match dispatch {
+            boss_work_db::ReviewBatchDispatch::Created { batch, executions } => {
+                BatchOutcome::new(batch, executions, false)
+            }
+            boss_work_db::ReviewBatchDispatch::ExistingBatch { batch, executions } => {
+                BatchOutcome::new(batch, executions, true)
+            }
+            other => {
+                anyhow::bail!("cannot start review batch: unexpected admission outcome {other:?}")
             }
         });
         match result {
@@ -226,42 +207,19 @@ impl BatchOutcome {
             already_active,
         })
     }
-}
-
-/// The two shapes `handle_trigger_pr_review_with` can report: a batch
-/// admission (`review_batch_fanout` on) or the unchanged legacy single
-/// execution (flag off).
-enum ReviewStartOutcome {
-    Batch(Box<BatchOutcome>),
-    Legacy(Box<boss_work_db::WorkExecution>),
-}
-
-impl ReviewStartOutcome {
-    /// The single execution reported in the legacy-shaped `execution` field:
-    /// the whole result for `Legacy`, or an arbitrary (first) leaf for
-    /// `Batch` — kept for callers that only care whether *something* is
-    /// running, not full fan-out membership.
+    /// An arbitrary (first) leaf execution — kept for callers that only care
+    /// whether *something* is running, not full fan-out membership.
     fn execution(&self) -> boss_work_db::WorkExecution {
-        match self {
-            Self::Batch(outcome) => outcome.executions[0].clone(),
-            Self::Legacy(execution) => (**execution).clone(),
-        }
+        self.executions[0].clone()
     }
 
     fn batch_fields(&self) -> (Option<String>, Option<i64>, Vec<String>, bool) {
-        match self {
-            Self::Batch(outcome) => (
-                Some(outcome.batch.id.clone()),
-                Some(outcome.batch.generation),
-                outcome
-                    .executions
-                    .iter()
-                    .map(|execution| execution.id.clone())
-                    .collect(),
-                outcome.already_active,
-            ),
-            Self::Legacy(_) => (None, None, Vec::new(), false),
-        }
+        (
+            Some(self.batch.id.clone()),
+            Some(self.batch.generation),
+            self.executions.iter().map(|execution| execution.id.clone()).collect(),
+            self.already_active,
+        )
     }
 }
 

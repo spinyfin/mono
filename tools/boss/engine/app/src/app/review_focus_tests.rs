@@ -2,7 +2,7 @@
 use super::*;
 use boss_protocol::{DispatchFocus, DispatchFocusTargetKind};
 
-fn focused_state(fanout: bool) -> (Arc<ServerState>, tempfile::TempDir) {
+fn focused_state() -> (Arc<ServerState>, tempfile::TempDir) {
     let (dir, db) = boss_work_db::test_support::open_db();
     for driver in ["claude", "codex"] {
         boss_engine_runtime::test_support::insert_host_capability(&db, "local", &format!("driver={driver}"), "auto");
@@ -29,7 +29,6 @@ fn focused_state(fanout: bool) -> (Arc<ServerState>, tempfile::TempDir) {
         },
     )
     .unwrap();
-    state.feature_flags.set("review_batch_fanout", fanout).unwrap();
     let mut focus = DispatchFocus::default();
     focus.insert(DispatchFocusTargetKind::Project, "proj_elsewhere".into());
     state.work_db.save_dispatch_focus(&focus).unwrap();
@@ -52,57 +51,55 @@ async fn wait_running(state: &ServerState, id: &str) {
 
 #[tokio::test]
 async fn explicit_review_start_dispatches_every_member_outside_focus() {
-    for fanout in [false, true] {
-        let (state, _dir) = focused_state(fanout);
-        let root = seed(&state, "example/repo", 42);
-        let sibling = seed(&state, "example/repo", 43);
-        let held = state
-            .work_db
-            .create_execution(
-                CreateExecutionInput::builder()
-                    .work_item_id(&sibling)
-                    .kind(ExecutionKind::PrReview)
-                    .status(ExecutionStatus::Ready)
-                    .build(),
-            )
-            .unwrap();
-        triggered(request(&state, 42, None, Ok(metadata("head"))).await);
-        let focus = state.work_db.load_dispatch_focus().unwrap();
-        assert!(
-            state
-                .work_db
-                .executions_outside_dispatch_focus(&state.work_db.list_executions(Some(&root)).unwrap(), &focus)
-                .unwrap()
-                .is_empty()
-        );
-        // A second explicit request must also release an existing batch.
+    let (state, _dir) = focused_state();
+    let root = seed(&state, "example/repo", 42);
+    let sibling = seed(&state, "example/repo", 43);
+    let held = state
+        .work_db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&sibling)
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    triggered(request(&state, 42, None, Ok(metadata("head"))).await);
+    let focus = state.work_db.load_dispatch_focus().unwrap();
+    assert!(
         state
             .work_db
-            .connect()
+            .executions_outside_dispatch_focus(&state.work_db.list_executions(Some(&root)).unwrap(), &focus)
             .unwrap()
-            .execute("UPDATE tasks SET explicitly_launched = 0 WHERE id = ?1", [&root])
-            .unwrap();
-        triggered(request(&state, 42, None, Ok(metadata("head"))).await);
-        let executions = state.work_db.list_executions(Some(&root)).unwrap();
-        assert_eq!(executions.len(), if fanout { 2 } else { 1 });
-        state.execution_coordinator.drain_ready_queue_for_test().await;
-        for execution in executions {
-            wait_running(&state, &execution.id).await;
-        }
-        assert_eq!(
-            state.work_db.get_execution(&held.id).unwrap().status,
-            ExecutionStatus::Ready
-        );
-        assert_eq!(
-            state
-                .work_db
-                .get_execution(&held.id)
-                .unwrap()
-                .dispatch_wait_reason
-                .as_deref(),
-            Some("focus_mode")
-        );
+            .is_empty()
+    );
+    // A second explicit request must also release an existing batch.
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute("UPDATE tasks SET explicitly_launched = 0 WHERE id = ?1", [&root])
+        .unwrap();
+    triggered(request(&state, 42, None, Ok(metadata("head"))).await);
+    let executions = state.work_db.list_executions(Some(&root)).unwrap();
+    assert_eq!(executions.len(), 2);
+    state.execution_coordinator.drain_ready_queue_for_test().await;
+    for execution in executions {
+        wait_running(&state, &execution.id).await;
     }
+    assert_eq!(
+        state.work_db.get_execution(&held.id).unwrap().status,
+        ExecutionStatus::Ready
+    );
+    assert_eq!(
+        state
+            .work_db
+            .get_execution(&held.id)
+            .unwrap()
+            .dispatch_wait_reason
+            .as_deref(),
+        Some("focus_mode")
+    );
 }
 
 async fn cli(args: &[&str]) -> std::process::Output {
@@ -121,7 +118,7 @@ async fn cli(args: &[&str]) -> std::process::Output {
 #[tokio::test]
 async fn diagnosed_bypass_and_guide_refusal_commands_pass_cli_and_engine() {
     for diagnose_guide in [true, false] {
-        let (state, dir) = focused_state(true);
+        let (state, dir) = focused_state();
         let root = seed(&state, "example/repo", 42);
         let (_, comparison) = boss_work_db::test_support::seed_review_guide_series_for_pr(
             &state.work_db,
@@ -204,7 +201,7 @@ async fn diagnosed_bypass_and_guide_refusal_commands_pass_cli_and_engine() {
 /// the engine prints for it must start both reviewers when run.
 #[tokio::test]
 async fn never_admitted_review_recovery_command_starts_both_reviewers() {
-    let (state, dir) = focused_state(true);
+    let (state, dir) = focused_state();
     let root = seed(&state, "example/repo", 42);
     let pr_url = "https://github.com/example/repo/pull/42";
     let (_, comparison) =
@@ -305,7 +302,7 @@ async fn never_admitted_review_recovery_command_starts_both_reviewers() {
 /// `WorkComment` / `WorkExecution` values.
 #[inline(never)]
 fn held_answer_agent_fixture() -> (Arc<ServerState>, tempfile::TempDir, String, String) {
-    let (state, dir) = focused_state(true);
+    let (state, dir) = focused_state();
     let (_, series) = boss_work_db::test_support::seed_published_guide(&state.work_db, 42);
     let comment = boss_work_db::test_support::add_guide_comment(&state.work_db, &series, "why?");
     let execution = state

@@ -364,7 +364,6 @@ async fn declared_delivery_enqueues(changed_lines: u64) -> usize {
         verifier.set_head_oid(Ok("sha_new".to_owned())).await;
         verifier.set_diff_line_count(Ok(changed_lines)).await;
         let flags = skip_flags(dir.path());
-        flags.set("review_batch_fanout", true).unwrap();
         let enqueuer = CountingEnqueuer(std::sync::atomic::AtomicUsize::new(0));
         let publisher = Arc::new(RecordingPublisher::default());
         let execution = db.get_execution(&execution_id).unwrap();

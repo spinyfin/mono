@@ -27,10 +27,8 @@ impl PrStateChecker for OpenPr {
     }
 }
 
-fn state(fanout: bool) -> (Arc<ServerState>, tempfile::TempDir) {
-    let (state, dir) = super::super::tests::test_server_state_with_fakes();
-    state.feature_flags.set("review_batch_fanout", fanout).unwrap();
-    (state, dir)
+fn state() -> (Arc<ServerState>, tempfile::TempDir) {
+    super::super::tests::test_server_state_with_fakes()
 }
 
 fn seed(state: &ServerState, repo: &str, number: i64) -> String {
@@ -83,7 +81,6 @@ async fn request(
             pr_number: number,
             repo: repo.map(str::to_owned),
         },
-        &OpenPr,
         |_| async move { metadata },
     )
     .await;
@@ -174,7 +171,7 @@ fn record_review(state: &ServerState, id: &str, head: &str) {
 
 #[tokio::test]
 async fn flag_on_creates_heterogeneous_batch_and_supervisor() {
-    let (state, _dir) = state(true);
+    let (state, _dir) = state();
     let id = seed(&state, "example/repo", 42);
     let event = request(&state, 42, None, Ok(metadata("head"))).await;
     let batch = batch(&state, &id, "head");
@@ -242,7 +239,7 @@ async fn flag_on_creates_heterogeneous_batch_and_supervisor() {
 #[tokio::test]
 async fn explicit_start_ignores_prior_head_noop_and_cycle_limit() {
     for reviewed_head in ["earlier-head", "head"] {
-        let (state, _dir) = state(true);
+        let (state, _dir) = state();
         let id = seed(&state, "example/repo", 42);
         record_review(&state, &id, reviewed_head);
         // Zero changed lines and an exhausted cycle count must not suppress an explicit request.
@@ -326,7 +323,7 @@ fn stage_high_severity_supervisor_verdict(db: &WorkDb, id: &str, batch: &ReviewB
 
 #[tokio::test]
 async fn explicit_generation_two_verdict_materialises_findings_instead_of_dropping_them_as_duplicate() {
-    let (state, _dir) = state(true);
+    let (state, _dir) = state();
     let db = &state.work_db;
     let id = seed(&state, "example/repo", 42);
     // A completed generation-1 batch has already stamped `last_reviewed_sha`
@@ -403,7 +400,7 @@ async fn explicit_generation_two_verdict_materialises_findings_instead_of_droppi
 
 #[tokio::test]
 async fn completed_head_gets_new_generation_but_automatic_and_live_replays_do_not() {
-    let (state, _dir) = state(true);
+    let (state, _dir) = state();
     let id = seed(&state, "example/repo", 42);
     let first_execution = triggered(request(&state, 42, None, Ok(metadata("head"))).await);
     let first = batch(&state, &id, "head");
@@ -477,7 +474,7 @@ async fn completed_head_gets_new_generation_but_automatic_and_live_replays_do_no
 /// leaving the prior batch and its members intact.
 #[tokio::test]
 async fn failed_head_also_gets_a_new_generation_on_explicit_retry() {
-    let (state, _dir) = state(true);
+    let (state, _dir) = state();
     let id = seed(&state, "example/repo", 42);
     triggered(request(&state, 42, None, Ok(metadata("head"))).await);
     let first = batch(&state, &id, "head");
@@ -531,7 +528,7 @@ async fn failed_head_also_gets_a_new_generation_on_explicit_retry() {
 
 #[tokio::test]
 async fn capacity_failure_returns_work_error_without_any_execution() {
-    let (state, _dir) = state(true);
+    let (state, _dir) = state();
     // The shared fixture configures one physical slot; admission reserves at
     // least four units so even a small pool can schedule a complete batch.
     let capacity = i64::from(state.review_pool_size).max(4);
@@ -551,7 +548,7 @@ async fn capacity_failure_returns_work_error_without_any_execution() {
 
 #[tokio::test]
 async fn missing_metadata_and_closed_pr_never_fall_back() {
-    let (state, _dir) = state(true);
+    let (state, _dir) = state();
     let id = seed(&state, "example/repo", 42);
     rejected(
         request(&state, 42, None, Err(anyhow::anyhow!("GitHub unavailable"))).await,
@@ -570,15 +567,14 @@ async fn missing_metadata_and_closed_pr_never_fall_back() {
 
 #[tokio::test]
 async fn parking_during_metadata_fetch_prevents_review_admission() {
-    let (state, _dir) = state(true);
+    let (state, _dir) = state();
     let id = seed(&state, "example/repo", 42);
     let db = &state.work_db;
     let result = boss_engine_completion::review_admission::admit_review(
         db,
         &id,
         Some("https://github.com/example/repo/pull/42"),
-        Some(16),
-        &OpenPr,
+        16,
         |_| async {
             db.park_work_item_as_actor(&id, true, None, "human").unwrap();
             Ok(metadata("head"))
@@ -598,40 +594,29 @@ async fn parking_during_metadata_fetch_prevents_review_admission() {
 /// refusal names the way back, and the same request works once un-parked.
 #[tokio::test]
 async fn a_parked_row_refuses_an_explicit_review_until_it_is_unparked() {
-    for fanout in [true, false] {
-        let (state, _dir) = state(fanout);
-        let id = seed(&state, "example/repo", 42);
-        state
-            .work_db
-            .park_work_item_as_actor(&id, true, Some("not now"), "human")
-            .unwrap();
+    let (state, _dir) = state();
+    let id = seed(&state, "example/repo", 42);
+    state
+        .work_db
+        .park_work_item_as_actor(&id, true, Some("not now"), "human")
+        .unwrap();
 
-        rejected(request(&state, 42, None, Ok(metadata("head"))).await, "unpark");
-        assert!(state.work_db.list_executions(Some(&id)).unwrap().is_empty());
-        assert!(state.work_db.review_batches_for_cycle_root(&id).unwrap().is_empty());
+    rejected(request(&state, 42, None, Ok(metadata("head"))).await, "unpark");
+    assert!(state.work_db.list_executions(Some(&id)).unwrap().is_empty());
+    assert!(state.work_db.review_batches_for_cycle_root(&id).unwrap().is_empty());
 
-        state
-            .work_db
-            .park_work_item_as_actor(&id, false, None, "human")
-            .unwrap();
-        triggered(request(&state, 42, None, Ok(metadata("head"))).await);
-    }
+    state
+        .work_db
+        .park_work_item_as_actor(&id, false, None, "human")
+        .unwrap();
+    triggered(request(&state, 42, None, Ok(metadata("head"))).await);
 }
 
 #[tokio::test]
-async fn flag_off_keeps_legacy_row_and_does_not_fetch_batch_metadata() {
-    let (state, _dir) = state(false);
+async fn active_legacy_reviewer_rejects_batch_review_start() {
+    let (state, _dir) = state();
     let id = seed(&state, "example/repo", 42);
-    let execution = triggered_with_batch(
-        request(&state, 42, None, Err(anyhow::anyhow!("must not fetch"))).await,
-        None,
-        &[],
-        false,
-    );
-    assert_eq!(
-        serde_json::to_value(&execution).unwrap(),
-        serde_json::to_value(state.work_db.request_pr_review(&id, &OpenPr).unwrap()).unwrap()
-    );
+    let execution = state.work_db.request_pr_review(&id, &OpenPr).unwrap();
     assert_eq!(execution.kind, ExecutionKind::PrReview);
     assert_eq!(execution.status, ExecutionStatus::Ready);
     assert_eq!(state.work_db.list_executions(Some(&id)).unwrap().len(), 1);
@@ -643,14 +628,13 @@ async fn flag_off_keeps_legacy_row_and_does_not_fetch_batch_metadata() {
             .unwrap()
             .is_none()
     );
-    state.feature_flags.set("review_batch_fanout", true).unwrap();
     rejected(request(&state, 42, None, Ok(metadata("head"))).await, "legacy reviewer");
     assert_eq!(state.work_db.list_executions(Some(&id)).unwrap().len(), 1);
 }
 
 #[tokio::test]
 async fn repo_substring_disambiguates_identical_pr_numbers() {
-    let (state, _dir) = state(true);
+    let (state, _dir) = state();
     let first = seed(&state, "example/first", 42);
     let second = seed(&state, "example/second", 42);
     rejected(
@@ -665,7 +649,7 @@ async fn repo_substring_disambiguates_identical_pr_numbers() {
 
 #[tokio::test]
 async fn pr_shared_by_task_and_revision_resolves_to_cycle_root() {
-    let (state, _dir) = state(true);
+    let (state, _dir) = state();
     let root = seed(&state, "example/repo", 42);
     let pr_url = "https://github.com/example/repo/pull/42";
     {
@@ -690,7 +674,7 @@ async fn pr_shared_by_task_and_revision_resolves_to_cycle_root() {
 #[tokio::test]
 async fn terminal_batch_with_unsettled_member_rejects_next_generation() {
     for status in ["completed", "failed"] {
-        let (state, _dir) = state(true);
+        let (state, _dir) = state();
         let id = seed(&state, "example/repo", 42);
         let execution = triggered(request(&state, 42, None, Ok(metadata("head"))).await);
         let first = batch(&state, &id, "head");
@@ -727,7 +711,7 @@ async fn terminal_batch_with_unsettled_member_rejects_next_generation() {
 
 #[tokio::test]
 async fn explicit_admission_returns_the_persisted_batch() {
-    let (state, _dir) = state(true);
+    let (state, _dir) = state();
     let id = seed(&state, "example/repo", 42);
     let db = &state.work_db;
     let input = boss_engine_completion::review_batch_input_from_metadata(
@@ -748,7 +732,7 @@ async fn explicit_admission_returns_the_persisted_batch() {
 
 #[tokio::test]
 async fn member_insert_failure_rolls_back_batch_and_all_executions() {
-    let (state, _dir) = state(true);
+    let (state, _dir) = state();
     let id = seed(&state, "example/repo", 42);
     // Fail the second member insert, after all three executions, the batch,
     // and its first member have been inserted into the transaction.

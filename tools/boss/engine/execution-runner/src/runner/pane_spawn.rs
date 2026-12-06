@@ -1178,7 +1178,6 @@ impl ExecutionRunner for PaneSpawnRunner {
         // disagree about which decision-declaration mechanism is live.
         let automation_outcome_proposals_seam_enabled = self.feature_flags.is_enabled("worker_proposals")
             && self.feature_flags.is_enabled("automation_outcome_proposals_seam");
-        let review_batch_fanout_enabled = self.feature_flags.is_enabled("review_batch_fanout");
         // Mirrors `worker_signal_proposals_seam_enabled` above. This one is
         // the seam where the two halves moving together matters most: gating
         // the engine's completion path on a declaration the worker was never
@@ -1211,7 +1210,6 @@ impl ExecutionRunner for PaneSpawnRunner {
                 .deferred_scope_proposals_seam_enabled(deferred_scope_proposals_seam_enabled)
                 .followup_proposals_seam_enabled(followup_proposals_seam_enabled)
                 .automation_outcome_proposals_seam_enabled(automation_outcome_proposals_seam_enabled)
-                .review_batch_fanout_enabled(review_batch_fanout_enabled)
                 .run_done_proposals_seam_enabled(run_done_proposals_seam_enabled)
                 .maybe_repo_guidance(spawner.repo_guidance())
                 .feature_flags(self.feature_flags.clone())

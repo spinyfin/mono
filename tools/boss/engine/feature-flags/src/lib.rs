@@ -535,9 +535,8 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    /// Debug-pane order of flags with ranks 10–200; their relative order must stay fixed.
-    const BASELINE_ORDER_HEAD: [&str; 18] = [
-        "review_batch_fanout",
+    /// Debug-pane order of flags with ranks 20–200; their relative order must stay fixed.
+    const BASELINE_ORDER_HEAD: [&str; 17] = [
         "detect_pr_cold_fallback",
         "run_budget_alarm",
         "editorial_controls",
@@ -938,19 +937,21 @@ mod tests {
     }
 
     #[test]
-    fn persisted_overrides_for_removed_review_guide_flags_load_quietly() {
+    fn persisted_overrides_for_removed_review_flags_load_quietly() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("feature-flags.toml");
         std::fs::write(
             &path,
-            "review_guide_source_capture = true\nreview_guide_generation = false\ndelta_rereview = true\ndelta_rereview_ab_split = false\ncodex_review_sol = true\ncodex_review_sol_ab_split = false\ndetect_pr_cold_fallback = false\n",
+            "review_guide_source_capture = true\nreview_guide_generation = false\nreview_batch_fanout = true\ndelta_rereview = true\ndelta_rereview_ab_split = false\ncodex_review_sol = true\ncodex_review_sol_ab_split = false\ndetect_pr_cold_fallback = false\n",
         )
         .unwrap();
         let store = FeatureFlagsStore::new(path.clone());
         store.load().expect("stale override entries must not fail load");
         assert!(store.get("review_guide_source_capture").is_none());
         assert!(store.get("review_guide_generation").is_none());
+        assert!(store.get("review_batch_fanout").is_none());
         assert!(!store.is_enabled("review_guide_source_capture"));
+        assert!(!store.is_enabled("review_batch_fanout"));
         assert!(!store.is_enabled("detect_pr_cold_fallback"));
         // The next write drops the stale entries from disk.
         store.set("detect_pr_cold_fallback", true).unwrap();
@@ -958,6 +959,7 @@ mod tests {
         assert!(!rewritten.contains("review_guide"), "{rewritten}");
         assert!(!rewritten.contains("delta_rereview"), "{rewritten}");
         assert!(!rewritten.contains("codex_review_sol"), "{rewritten}");
+        assert!(!rewritten.contains("review_batch_fanout"), "{rewritten}");
     }
 
     #[test]

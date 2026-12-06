@@ -306,9 +306,6 @@ pub struct ReviewFacts {
     pub generation_cap: i64,
     /// `tasks.review_required_state` (`required`, `approved`, …).
     pub review_required_state: Option<String>,
-    /// Automated (batch) review is turned on for this engine, so a failed
-    /// batch is replaced by admission.
-    pub fanout_enabled: bool,
     /// The admission path owes this card a pre-merge review right now: it is
     /// a candidate of `list_tasks_awaiting_pre_merge_review_admission` (held
     /// in PendingReview, an admission deferral on file, or a reaped batch).
@@ -785,17 +782,10 @@ fn diagnose_review(f: &BlockedFacts) -> Option<Diagnosis> {
             return None;
         }
         if r.admission_owed {
-            return Some(if r.fanout_enabled {
-                Diagnosis::waiting(
-                    Category::ReviewNotAdmitted,
-                    "checks pass but no automated review has been admitted for this head yet",
-                )
-            } else {
-                Diagnosis::human(
-                    Category::ReviewNotAdmitted,
-                    "checks pass but no automated review has run on this head and batch review is turned off; start a review by hand",
-                )
-            });
+            return Some(Diagnosis::waiting(
+                Category::ReviewNotAdmitted,
+                "checks pass but no automated review has been admitted for this head yet",
+            ));
         }
         return (r.review_required_state.as_deref() == Some("required")).then(|| {
             Diagnosis::human(
@@ -813,15 +803,6 @@ fn diagnose_review(f: &BlockedFacts) -> Option<Diagnosis> {
             format!(
                 "not reviewed: the automated review failed {} times on this head; start one by hand",
                 batch.generation
-            ),
-        ));
-    }
-    if !r.fanout_enabled {
-        return Some(Diagnosis::human(
-            Category::ReviewUnreviewedAfterReap,
-            format!(
-                "not reviewed: the automated review failed (generation {}/{}) and batch review is turned off, so no replacement will start; start one by hand",
-                batch.generation, r.generation_cap
             ),
         ));
     }
@@ -1313,7 +1294,6 @@ mod tests {
     fn review_ready() -> BlockedFacts {
         let mut f = in_review();
         f.review.head_known = true;
-        f.review.fanout_enabled = true;
         f
     }
 
@@ -1341,17 +1321,6 @@ mod tests {
         let d = diagnose(&f).unwrap();
         assert_eq!(d.category, Category::ReviewUnreviewedAfterReap);
         assert_eq!(d.action, Action::NeedsHuman);
-    }
-
-    #[test]
-    fn failed_review_batch_with_fanout_off_is_not_reported_as_readmitting() {
-        let mut f = review_ready();
-        f.review.fanout_enabled = false;
-        f.review.latest_pre_merge_batch = failed_batch(1);
-        let d = diagnose(&f).unwrap();
-        assert_eq!(d.category, Category::ReviewUnreviewedAfterReap);
-        assert_eq!(d.action, Action::NeedsHuman);
-        assert!(!d.reason.contains("re-admitted"), "{}", d.reason);
     }
 
     #[test]
@@ -1391,15 +1360,6 @@ mod tests {
             assert_eq!(d.category, Category::ReviewNotAdmitted, "{human:?}");
             assert_eq!(d.action, Action::None, "{human:?}");
         }
-        // Batch review off: nobody will admit it.
-        let mut f = review_ready();
-        f.review.admission_owed = true;
-        f.review.fanout_enabled = false;
-        let d = diagnose(&f).unwrap();
-        assert_eq!(
-            (d.category, d.action),
-            (Category::ReviewNotAdmitted, Action::NeedsHuman)
-        );
         // Not green yet: CI is the thing being waited on, not the review.
         let mut f = review_ready();
         f.review.admission_owed = true;
@@ -1419,9 +1379,6 @@ mod tests {
         let d = diagnose(&f).unwrap();
         assert_eq!(d.category, Category::ReviewAwaitingApproval);
         assert_eq!(d.action, Action::NeedsHuman);
-        // Same with automated review turned off.
-        f.review.fanout_enabled = false;
-        assert_eq!(diagnose(&f).unwrap().category, Category::ReviewAwaitingApproval);
     }
 
     #[test]

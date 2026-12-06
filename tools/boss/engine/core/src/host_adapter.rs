@@ -1122,11 +1122,8 @@ impl HostAdapter for SshHostAdapter {
             // an exit criterion. Wire feature flags into the remote path
             // alongside the cross-host config work (PR3/PR4).
             //
-            // The spawn-builder field `review_batch_fanout_enabled` likewise
-            // defaults `false` here: the remote path cannot read the flag, so
-            // a remote-spawned `pr_review` execution does not get the
-            // fail-closed check. Automatic batch admission itself is
-            // unconditional and unaffected.
+            // Review-batch fan-out and its live-batch fail-closed guard on
+            // spawn are unconditional and unaffected.
             //
             // `run_done_proposals_seam` is the one seam where this hardcode
             // is not merely a lost optimisation. The others degrade to "the

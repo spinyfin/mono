@@ -1,5 +1,5 @@
 //! Shared explicit and un-park review admission.
-use boss_work_db::{PrStateChecker, ReviewBatchDispatch, WorkDb, WorkExecution};
+use boss_work_db::{ReviewBatchDispatch, WorkDb};
 
 /// The `gh pr view` fields admission reads: `state` for the open check, and the
 /// rest as the input of `review_batch_input_from_metadata`. Every caller of
@@ -11,23 +11,15 @@ pub async fn fetch_review_admission_metadata(url: String) -> anyhow::Result<serd
     boss_github::pr_files::fetch_pr_view_json(&url, REVIEW_ADMISSION_FIELDS).await
 }
 
-/// Admission preserves the batch outcome so each caller can report it in its
-/// own interface. Database admission rechecks parking in its write transaction.
-pub enum ReviewAdmission {
-    Legacy(Box<WorkExecution>),
-    Batch(Box<ReviewBatchDispatch>),
-}
-
-/// Start a review using the configured pipeline and a shared parking guard.
+/// Start a review batch with a shared parking guard.
 /// The metadata callback keeps GitHub access injectable for callers' tests.
 pub async fn admit_review<F, Fut>(
     db: &WorkDb,
     work_item_id: &str,
     pr_url: Option<&str>,
-    pool: Option<usize>,
-    pr_checker: &dyn PrStateChecker,
+    pool: usize,
     fetch_metadata: F,
-) -> anyhow::Result<ReviewAdmission>
+) -> anyhow::Result<ReviewBatchDispatch>
 where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<serde_json::Value>>,
@@ -38,33 +30,27 @@ where
         pr_url,
         pool,
         boss_observation_contracts::DeltaRereviewDecision::default(),
-        pr_checker,
         fetch_metadata,
     )
     .await
 }
 
-/// Start a review using the configured pipeline, carrying the admission-time
-/// `delta_rereview` decision (single-reviewer vs. full batch).
+/// Start a review batch, carrying the admission-time `delta_rereview` decision
+/// (single-reviewer vs. full batch). Database admission rechecks parking in its
+/// write transaction.
 pub async fn admit_review_with_mode<F, Fut>(
     db: &WorkDb,
     work_item_id: &str,
     pr_url: Option<&str>,
-    pool: Option<usize>,
+    pool: usize,
     decision: boss_observation_contracts::DeltaRereviewDecision,
-    pr_checker: &dyn PrStateChecker,
     fetch_metadata: F,
-) -> anyhow::Result<ReviewAdmission>
+) -> anyhow::Result<ReviewBatchDispatch>
 where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<serde_json::Value>>,
 {
     db.refuse_if_parked(work_item_id)?;
-    let Some(pool) = pool else {
-        return db
-            .request_explicit_pr_review(work_item_id, pr_checker)
-            .map(|execution| ReviewAdmission::Legacy(Box::new(execution)));
-    };
     let pr_url = pr_url.ok_or_else(|| anyhow::anyhow!("task has no PR URL"))?;
     let metadata = fetch_metadata(pr_url.to_owned())
         .await
@@ -77,5 +63,4 @@ where
     let mut input = crate::review_batch_input_from_metadata(db, work_item_id, pr_url, metadata)?;
     input.single_reviewer_light = decision.single_reviewer_light;
     db.request_pre_merge_review_batch_for_pool(input, pool)
-        .map(|dispatch| ReviewAdmission::Batch(Box::new(dispatch)))
 }

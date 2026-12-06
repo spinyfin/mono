@@ -417,37 +417,15 @@ impl WorkDb {
     /// currently-open PR by enqueuing a fresh `pr_review` execution.
     ///
     /// Accepts a friendly short id or a primary `task_…` id. The single
-    /// dispatch path shared by the dead-review auto-recovery sweep
-    /// (`boss_engine::pr_review_recovery`) and the operator-facing `bossctl
-    /// review start --pr <n>` verb — see
+    /// dispatch path used by the dead-review auto-recovery sweep
+    /// (`boss_engine::pr_review_recovery`) and repair sweeps — see
     /// [`dispatch_helpers::request_pr_review_in_tx`] for the full refusal
     /// conditions and idempotency contract.
     pub fn request_pr_review(&self, work_item_id: &str, pr_checker: &dyn PrStateChecker) -> Result<WorkExecution> {
-        self.request_pr_review_with_launch_intent(work_item_id, pr_checker, false)
-    }
-
-    /// Explicit review admission also releases the item's follow-ups from focus.
-    pub fn request_explicit_pr_review(
-        &self,
-        work_item_id: &str,
-        pr_checker: &dyn PrStateChecker,
-    ) -> Result<WorkExecution> {
-        self.request_pr_review_with_launch_intent(work_item_id, pr_checker, true)
-    }
-
-    fn request_pr_review_with_launch_intent(
-        &self,
-        work_item_id: &str,
-        pr_checker: &dyn PrStateChecker,
-        explicit: bool,
-    ) -> Result<WorkExecution> {
         let mut conn = self.connect()?;
         let resolved = resolve_friendly_work_item_id(&conn, work_item_id)?.unwrap_or_else(|| work_item_id.to_owned());
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let execution = request_pr_review_in_tx(&tx, &resolved, pr_checker)?;
-        if explicit {
-            super::dispatch_focus::record_explicit_launch_on(&tx, &resolved)?;
-        }
         tx.commit()?;
         Ok(execution)
     }

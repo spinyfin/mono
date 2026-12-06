@@ -98,13 +98,6 @@ pub struct WorkerSpawnOpts {
     pub followup_proposals_seam_enabled: bool,
     #[builder(default)]
     pub automation_outcome_proposals_seam_enabled: bool,
-    /// Mirrors `pr_transition.rs`'s own `review_batch_fanout` read. When on,
-    /// a `pr_review` execution with no persisted batch-member row must fail
-    /// closed rather than silently falling back to the legacy Claude pool —
-    /// see `docs/designs/multi-agent-code-review.md`, "Dispatch three
-    /// executions, not one execution with subagents".
-    #[builder(default)]
-    pub review_batch_fanout_enabled: bool,
     #[builder(default)]
     pub run_done_proposals_seam_enabled: bool,
     /// Override for whether the execution workspace is a Bazel workspace.
@@ -975,7 +968,6 @@ pub async fn compose_worker_spawn(
         deferred_scope_proposals_seam_enabled,
         followup_proposals_seam_enabled,
         automation_outcome_proposals_seam_enabled,
-        review_batch_fanout_enabled,
         run_done_proposals_seam_enabled,
         bazel_workspace,
         repo_guidance,
@@ -1130,7 +1122,7 @@ pub async fn compose_worker_spawn(
     // last safety check for older inconsistent rows or another producer that
     // violates that contract. Genuine legacy reviews without a live batch
     // still resolve their pool policy below.
-    if review_batch_fanout_enabled && execution.kind == ExecutionKind::PrReview && batch_member.is_none() {
+    if execution.kind == ExecutionKind::PrReview && batch_member.is_none() {
         let live_batch_exists = work_db
             .review_batches_for_cycle_root(&execution.work_item_id)
             .map_err(|error| anyhow::anyhow!("checking for a live review batch before spawn: {error}"))?
@@ -1141,7 +1133,7 @@ pub async fn compose_worker_spawn(
             });
         if live_batch_exists {
             anyhow::bail!(
-                "review_batch_fanout is enabled and a live pre_merge batch already exists for work item {} \
+                "a live pre_merge batch already exists for work item {} \
                  but execution {} (pr_review) has no review batch member row; refusing to spawn rather than \
                  silently falling back to the legacy Claude pool",
                 execution.work_item_id,
