@@ -1,6 +1,7 @@
 use super::*;
 mod blocking_dialog;
 mod frontend_metrics;
+mod guardrail_events;
 mod mismatch_answer_dispatch;
 mod read_freshness;
 mod server_fixture;

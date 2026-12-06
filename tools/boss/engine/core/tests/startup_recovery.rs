@@ -474,3 +474,129 @@ async fn serve_finishes_a_review_guide_attempt_whose_execution_vanished_before_r
     join.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn serve_reconciles_overdue_durable_waits_once_across_engine_restarts() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db_path = temp.path().join("state.db");
+    let db = WorkDb::open(db_path.clone())?;
+    let product = db.create_product(
+        CreateProductInput::builder()
+            .name("Guardrail startup recovery")
+            .repo_remote_url("https://example.invalid/guardrail.git")
+            .build(),
+    )?;
+
+    let live_chore = db.create_chore(
+        CreateChoreInput::builder()
+            .product_id(product.id.clone())
+            .name("live overdue wait")
+            .build(),
+    )?;
+    let live_exec = db.request_execution(RequestExecutionInput::builder().work_item_id(live_chore.id).build())?;
+    db.start_execution_run(
+        &live_exec.id,
+        "worker-1",
+        "guardrail-repo",
+        "lease-live",
+        "ws-live",
+        temp.path().to_str().unwrap(),
+    )?;
+    db.set_run_shell_pid_for_execution(&live_exec.id, i64::from(std::process::id()))?;
+
+    let dead_chore = db.create_chore(
+        CreateChoreInput::builder()
+            .product_id(product.id.clone())
+            .name("dead unexpired wait")
+            .build(),
+    )?;
+    let dead_exec = db.request_execution(RequestExecutionInput::builder().work_item_id(dead_chore.id).build())?;
+    db.start_execution_run(
+        &dead_exec.id,
+        "worker-2",
+        "guardrail-repo",
+        "lease-dead",
+        "ws-dead",
+        temp.path().to_str().unwrap(),
+    )?;
+    db.set_run_shell_pid_for_execution(&dead_exec.id, i64::from(i32::MAX))?;
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let overdue_deadline = now - 30;
+    let overdue_wait = db.record_declared_wait(
+        boss_engine::work::DeclareDurableWaitInput::builder()
+            .execution_id(&live_exec.id)
+            .reason("overdue across restart")
+            .declared_at_epoch(overdue_deadline - 60)
+            .expires_at_epoch(overdue_deadline)
+            .granted_secs(60)
+            .build(),
+    )?;
+    let _dead_unexpired_wait = db.record_declared_wait(
+        boss_engine::work::DeclareDurableWaitInput::builder()
+            .execution_id(&dead_exec.id)
+            .reason("cancelled by startup orphan reap")
+            .declared_at_epoch(now)
+            .expires_at_epoch(now + 3_600)
+            .granted_secs(3_600)
+            .build(),
+    )?;
+
+    // Boot real `serve()` twice on the same DB to verify startup reconciliation and idempotence.
+    for boot in 0..2 {
+        let socket_path = temp.path().join(format!("engine-{boot}.sock"));
+        let work = WorkConfig::builder()
+            .cwd(temp.path().to_path_buf())
+            .db_path(db_path.clone())
+            .build();
+        let cfg = Arc::new(RuntimeConfig::from_parts(work, None));
+        let bound_socket = socket_path.clone();
+        let join = tokio::spawn(async move { serve(cfg, bound_socket, None, None, None, None).await });
+
+        let reconciled = async {
+            if !wait_for_socket(socket_path.to_str().unwrap(), STARTUP_TIMEOUT).await {
+                return Err(anyhow!("engine boot {boot} never bound its isolated frontend socket"));
+            }
+            let deadline = Instant::now() + STARTUP_TIMEOUT;
+            loop {
+                let events = db.list_execution_guardrail_events(&live_exec.id)?;
+                let dead_row = db.get_execution(&dead_exec.id)?;
+                if !events.is_empty() && dead_row.status == ExecutionStatus::Orphaned {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(anyhow!(
+                        "startup boot {boot} did not reconcile overdue wait and dead execution"
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Ok(())
+        }
+        .await;
+        join.abort();
+        let _ = join.await;
+        reconciled?;
+    }
+
+    let live_events = db.list_execution_guardrail_events(&live_exec.id)?;
+    assert_eq!(live_events.len(), 1, "two engine boots must record exactly one expiry");
+    assert_eq!(
+        live_events[0].event_kind,
+        boss_engine::work::ExecutionGuardrailEventKind::WaitExpired
+    );
+    assert_eq!(live_events[0].wait_id.as_deref(), Some(overdue_wait.wait_id.as_str()));
+    assert_eq!(live_events[0].occurred_at, overdue_deadline);
+    assert!(live_events[0].observed_at >= now);
+
+    assert!(
+        db.list_execution_guardrail_events(&dead_exec.id)?.is_empty(),
+        "dead execution orphaned before wait deadline must not emit wait_expired"
+    );
+    let dead_waits = db.list_durable_waits_for_execution(&dead_exec.id)?;
+    assert_eq!(dead_waits[0].state, boss_engine::work::DurableWaitState::Cancelled);
+    Ok(())
+}

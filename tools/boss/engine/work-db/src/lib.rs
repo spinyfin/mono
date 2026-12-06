@@ -947,8 +947,18 @@ mod exec_status_helpers;
 mod exec_tail;
 mod execution_bookmarks;
 mod execution_experiments;
+mod execution_guardrails;
+#[cfg(test)]
+mod execution_guardrails_tests;
 mod execution_launch_config;
 pub use execution_experiments::LaunchPromptView;
+pub use execution_guardrails::{
+    DeclareDurableWaitInput, DurableWaitRow, DurableWaitState, EXECUTION_GUARDRAILS_SINCE_METADATA_KEY,
+    ExecutionGuardrailEvent, ExecutionGuardrailEventKind, ExecutionGuardrailSummary, GuardrailWaitReconcileOutcome,
+    RecordedDurableWait, StaleReapCleanupFailureInput, StaleReapCleanupStage, StaleReapGuardrailInput, StaleReapPath,
+    WaitExpiryTransition, WaitSettleOutcome, stale_reap_cleanup_failed_event_key, stale_reap_event_key,
+    wait_expired_event_key,
+};
 mod launch_evidence;
 pub use launch_evidence::{
     LAUNCH_PROMPT_RETENTION_SECS, LaunchEvidenceInput, LaunchEvidenceSummary, LaunchPrompt, StoredLaunchEvidence,
