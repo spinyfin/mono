@@ -126,8 +126,19 @@ struct WorkCardStatus: Equatable, Identifiable {
     var popoverTitle: String? = nil
     var iconDescription: String? = nil
     var iconLabel: String { iconDescription ?? summary }
+    /// Merge-queue position, or the attached-worker count when more than one.
+    var iconBadgeText: String? {
+        if let position { return String(position) }
+        if let workerCount, workerCount > 1 {
+            return workerCount > 9 ? "9+" : String(workerCount)
+        }
+        return nil
+    }
     var workerRunID: String? = nil
     var workerCheck: LiveWorkerStateStore.CheckState? = nil
+    var attachedWorkers: [WorkCardAttachedWorker] = []
+    /// Count badge on the worker icon when more than one worker is attached.
+    var workerCount: Int? = nil
     var position: Int? = nil
     var detail: String = ""
     var findingSummary: String? = nil
@@ -159,7 +170,7 @@ struct WorkCardStatus: Equatable, Identifiable {
                 .joined(separator: "\n")
             merging.builds = checks.builds
         }
-        return [checks, aiReview.status, merging, worker(context), revision(task, context: context, pr: pr)]
+        return [checks, aiReview.status, merging, worker(task, context), revision(task, context: context, pr: pr)]
     }
 
     private static func ci(_ task: WorkTask, context: WorkCardSnapshotContext, pr: URL?) -> Self {
@@ -636,17 +647,38 @@ struct WorkCardStatus: Equatable, Identifiable {
         return (presentation.headline, presentation.details)
     }
 
-    private static func worker(_ context: WorkCardSnapshotContext) -> Self {
-        guard let live = context.liveState else {
+    private static func worker(_ task: WorkTask, _ context: WorkCardSnapshotContext) -> Self {
+        let attached = context.attachedWorkers.isEmpty
+            ? context.liveState.map { [$0] } ?? []
+            : context.attachedWorkers
+        let running = attached.filter { $0.activity != .terminated }
+        if running.isEmpty {
             if context.runtime?.executionStatus == "running" {
-                return Self(id: .worker, tone: .progress, symbol: "person.crop.circle.fill",
-                            summary: "Worker: running; identity not yet reported")
+                var unknown = Self(id: .worker, tone: .progress, symbol: "person.crop.circle.fill",
+                                   summary: "Worker: running; identity not yet reported")
+                unknown.workerRunID = context.runtime?.executionID
+                return unknown
             }
             return Self(id: .worker, tone: .neutral, symbol: "person.crop.circle", summary: "Worker: none running")
         }
-        guard live.activity != .terminated else {
-            return Self(id: .worker, tone: .neutral, symbol: "person.crop.circle", summary: "Worker: none running")
+        let now = context.now ?? Date()
+        let resolving = context.column == .doing
+            && task.status == "blocked"
+            && task.blockedReason == "merge_conflict"
+        let presented = running.map {
+            WorkCardAttachedWorkers.present($0, resolvingConflict: resolving, now: now)
         }
+        if running.count == 1, let live = running.first {
+            return singleWorker(live, presented: presented, context: context)
+        }
+        return multipleWorkers(running, presented: presented, context: context)
+    }
+
+    private static func singleWorker(
+        _ live: WorkerLiveState,
+        presented: [WorkCardAttachedWorker],
+        context: WorkCardSnapshotContext
+    ) -> Self {
         let needsAttention = live.needsAttention
         let activity = AgentActivityState(runtime: nil, liveState: live).tooltip
         let progress = live.recoveryStatus ?? live.liveStatus ?? live.currentTool
@@ -661,6 +693,31 @@ struct WorkCardStatus: Equatable, Identifiable {
             .compactMap { $0 }.filter { !$0.isEmpty }).joined(separator: " — ")
         result.workerRunID = live.runId
         result.workerCheck = needsAttention ? context.workerCheck : nil
+        result.attachedWorkers = presented
+        return result
+    }
+
+    private static func multipleWorkers(
+        _ running: [WorkerLiveState],
+        presented: [WorkCardAttachedWorker],
+        context: WorkCardSnapshotContext
+    ) -> Self {
+        let attention = running.first(where: \.needsAttention)
+        let needsAttention = attention != nil
+        let names = presented.map(\.displayName)
+        let summary = "Workers: \(names.joined(separator: ", "))"
+        var result = Self(
+            id: .worker,
+            tone: needsAttention ? (attention?.recoveryStatus == nil ? .attention : .pending) : .progress,
+            symbol: "person.crop.circle.fill",
+            summary: summary,
+            popoverTitle: "Workers"
+        )
+        result.iconDescription = summary
+        result.workerRunID = attention?.runId ?? running.first?.runId
+        result.workerCheck = needsAttention ? context.workerCheck : nil
+        result.attachedWorkers = presented
+        result.workerCount = running.count
         return result
     }
 

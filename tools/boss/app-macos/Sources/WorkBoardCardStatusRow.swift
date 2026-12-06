@@ -18,7 +18,7 @@ extension WorkCardStatus.Tone {
 struct WorkBoardCardStatusRow: View, @MainActor Equatable {
     let statuses: [WorkCardStatus]
     var onCheckWorker: ((WorkCardStatus) -> Void)? = nil
-    var onFocusAgent: (() -> Void)? = nil
+    var onFocusAgent: ((String) -> Void)? = nil
     var onRevealFindings: (() -> Void)? = nil
     var onRevealRevision: (() -> Void)? = nil
     var onRevisionHover: ((Bool) -> Void)? = nil
@@ -53,7 +53,7 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
     let isPresented: Bool
     @Binding var presented: WorkCardStatus.Kind?
     let onCheckWorker: ((WorkCardStatus) -> Void)?
-    let onFocusAgent: (() -> Void)?
+    let onFocusAgent: ((String) -> Void)?
     let onRevealFindings: (() -> Void)?
     let onRevealRevision: (() -> Void)?
     let onRevisionHover: ((Bool) -> Void)?
@@ -77,8 +77,8 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
                 // Pulse the whole symbol consistently for every progress status.
                 .symbolEffect(.pulse.wholeSymbol, options: .repeating, isActive: status.tone == .progress && !reduceMotion)
                 .overlay(alignment: .topTrailing) {
-                    if let position = status.position {
-                        Text(String(position)).font(.system(size: 8, weight: .bold))
+                    if let badge = status.iconBadgeText {
+                        Text(badge).font(.system(size: 8, weight: .bold))
                             .padding(2).background(.background, in: Circle()).offset(x: 5, y: -5)
                     }
                 }
@@ -95,7 +95,7 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
         )) {
             WorkCardStatusPopoverContent(
                 status: status,
-                onFocusAgent: onFocusAgent.map { action in { presented = nil; action() } },
+                onFocusAgent: onFocusAgent.map { action in { runId in presented = nil; action(runId) } },
                 onRevealFindings: onRevealFindings.map { action in { presented = nil; action() } },
                 onRevealRevision: onRevealRevision.map { action in { presented = nil; action() } }
             )
@@ -109,13 +109,18 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
 struct WorkCardStatusPopoverContent: View {
     let status: WorkCardStatus
     var detailsExpanded: Bool = false
-    var onFocusAgent: (() -> Void)? = nil
+    var onFocusAgent: ((String) -> Void)? = nil
     var onRevealFindings: (() -> Void)? = nil
     var onRevealRevision: (() -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             WorkCardStatusDetail(status: status, detailsExpanded: detailsExpanded)
+            if status.id == .worker, status.attachedWorkers.count > 1 {
+                ForEach(status.attachedWorkers) { worker in
+                    attachedWorkerEntry(worker)
+                }
+            }
             ForEach(status.blockerLinks, id: \.url) { blocker in
                 Link(blocker.name, destination: blocker.url)
             }
@@ -125,8 +130,9 @@ struct WorkCardStatusPopoverContent: View {
             if let url = status.link {
                 Link(status.linkTitle, destination: url)
             }
-            if status.id == .worker, status.tone != .neutral, let onFocusAgent {
-                Button("View agent", action: onFocusAgent)
+            if status.id == .worker, status.attachedWorkers.count <= 1, status.tone != .neutral,
+               let onFocusAgent, let runId = status.workerRunID ?? status.attachedWorkers.first?.runId {
+                Button("View agent") { onFocusAgent(runId) }
             }
             if status.id == .aiReview, let onRevealFindings {
                 Button("Read findings", action: onRevealFindings)
@@ -137,6 +143,70 @@ struct WorkCardStatusPopoverContent: View {
         }
         .padding(14)
         .frame(width: status.findingDetails.isEmpty ? 320 : 360, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func attachedWorkerEntry(_ worker: WorkCardAttachedWorker) -> some View {
+        if let onFocusAgent {
+            Button { onFocusAgent(worker.runId) } label: {
+                WorkCardAttachedWorkerRow(worker: worker)
+            }
+            .buttonStyle(.plain)
+            .help("Show \(worker.displayName) in Agents")
+        } else {
+            WorkCardAttachedWorkerRow(worker: worker)
+        }
+    }
+}
+
+struct WorkCardAttachedWorkerRow: View {
+    let worker: WorkCardAttachedWorker
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 8) {
+            if let persona = worker.persona, let nsImage = TrekIconAssets.portrait(forPersona: persona) {
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .interpolation(.none)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 24, height: 24)
+                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    .accessibilityHidden(true)
+            } else {
+                Image(systemName: "person.crop.circle.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(worker.needsAttention ? Color.red : Color.blue)
+                    .frame(width: 24, height: 24)
+                    .accessibilityHidden(true)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(worker.displayName) — \(worker.role)")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.primary)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if let progress = worker.progress, !progress.isEmpty, progress != worker.activity {
+                    Text(progress)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .contentShape(Rectangle())
+    }
+
+    private var subtitle: String? {
+        let parts = [
+            worker.model,
+            worker.runningFor.map { "running \($0)" },
+            worker.activity == "Agent is actively working" ? nil : worker.activity,
+        ].compactMap { $0 }.filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 }
 

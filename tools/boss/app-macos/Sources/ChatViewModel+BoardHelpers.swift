@@ -409,9 +409,10 @@ extension ChatViewModel {
     /// `invalidateWorkCache`), or cards go stale. Add new card-feeding
     /// `@Published` state there, and to the guard test.
     ///
-    /// `liveState` is resolved per card via `workerLiveState(forTaskID:)`
-    /// (Doing column only). `now` is injectable for tests of time-relative
-    /// live-status phrasing.
+    /// `liveState` is resolved per card via `workerLiveState(forTaskID:)`.
+    /// `attachedWorkers` is the unified worker list for the icon and popover
+    /// (row execution, revision workers, review-batch members). `now` is
+    /// injectable for tests of time-relative live-status phrasing.
     func workCardSnapshot(
         for task: WorkTask,
         column: WorkBoardColumnKey,
@@ -419,6 +420,7 @@ extension ChatViewModel {
         isFrontierHighlighted: Bool,
         boardStyle: KanbanBoardStyle,
         liveState: WorkerLiveState?,
+        attachedWorkers: [WorkerLiveState] = [],
         now: Date = Date()
     ) -> WorkCardSnapshot {
         UIUpdateCounters.shared.recordCardSnapshotBuild()
@@ -497,7 +499,12 @@ extension ChatViewModel {
                 isSelected: isSelected,
                 runtime: runtime,
                 liveState: liveState,
-                workerCheck: liveState.flatMap { liveWorkerStates.checksByRunID[$0.runId] },
+                attachedWorkers: attachedWorkers,
+                workerCheck: (attachedWorkers.first(where: \.needsAttention)
+                    ?? attachedWorkers.first
+                    ?? liveState)
+                    .flatMap { liveWorkerStates.checksByRunID[$0.runId] },
+                now: now,
                 dispatchWaitBlocker: WorkCardLiveStatus.isQueued(task: task, runtime: runtime)
                     && WorkCardLiveStatus.isPendingExecution(runtime)
                     ? runtime?.dispatchWaitBlocker : nil,

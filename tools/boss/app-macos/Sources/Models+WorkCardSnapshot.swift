@@ -55,7 +55,13 @@ struct WorkCardSnapshotContext: Equatable {
     var isSelected: Bool = false
     var runtime: WorkTaskRuntime? = nil
     var liveState: WorkerLiveState? = nil
+    /// Unified attached workers for the worker icon and popover: the row's
+    /// own execution, in-progress revision workers, and review-batch members.
+    /// When empty, `WorkCardStatus` falls back to `liveState` alone.
+    var attachedWorkers: [WorkerLiveState] = []
     var workerCheck: LiveWorkerStateStore.CheckState? = nil
+    /// Clock used for "running for" elapsed text on attached workers.
+    var now: Date? = nil
     var dispatchWaitBlocker: DispatchWaitBlocker? = nil
     var dispatchFailures: [DispatchFailureAttempt] = []
     /// Pre-resolved free-text live-status subtitle. Callers compute any

@@ -1,0 +1,69 @@
+import Foundation
+
+/// One worker shown in the card worker popover: name, role, model, and
+/// how long the run has been up. Clicking focuses that run in Agents.
+struct WorkCardAttachedWorker: Equatable, Identifiable {
+    var id: String { runId }
+    let runId: String
+    let displayName: String
+    let persona: String?
+    let role: String
+    let activity: String
+    let model: String?
+    let progress: String?
+    let runningFor: String?
+    let needsAttention: Bool
+}
+
+/// The workers a kanban card treats as attached: the row's own execution,
+/// in-progress revision workers, and review-batch members for the same PR.
+enum WorkCardAttachedWorkers {
+    static func merge(
+        liveState: WorkerLiveState?,
+        reviewers: [WorkerLiveState],
+        revisionWorkers: [WorkerLiveState] = []
+    ) -> [WorkerLiveState] {
+        var seen = Set<String>()
+        var result: [WorkerLiveState] = []
+        func add(_ state: WorkerLiveState) {
+            guard state.activity != .terminated else { return }
+            guard seen.insert(state.runId).inserted else { return }
+            result.append(state)
+        }
+        if let liveState { add(liveState) }
+        for worker in revisionWorkers { add(worker) }
+        for worker in reviewers { add(worker) }
+        result.sort { $0.slotId < $1.slotId }
+        return result
+    }
+
+    static func present(
+        _ live: WorkerLiveState,
+        resolvingConflict: Bool,
+        now: Date
+    ) -> WorkCardAttachedWorker {
+        WorkCardAttachedWorker(
+            runId: live.runId,
+            displayName: live.displayName,
+            persona: live.name.flatMap { $0.isEmpty ? nil : $0 },
+            role: role(for: live, resolvingConflict: resolvingConflict),
+            activity: AgentActivityState(runtime: nil, liveState: live).tooltip,
+            model: live.model.isEmpty ? nil : live.model,
+            progress: [live.recoveryStatus, live.liveStatus, live.currentTool]
+                .compactMap { $0 }
+                .first { !$0.isEmpty },
+            runningFor: WorkerStaleness.elapsedShort(since: live.startedAt, now: now),
+            needsAttention: live.needsAttention
+        )
+    }
+
+    static func role(for live: WorkerLiveState, resolvingConflict: Bool) -> String {
+        if resolvingConflict && live.executionKind != "pr_review" {
+            return "Resolving conflict"
+        }
+        if live.badgeType != .unknown {
+            return live.badgeLabel
+        }
+        return live.activity.label
+    }
+}

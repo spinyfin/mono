@@ -119,6 +119,10 @@ enum BossRevealCapture {
             BossCardStatusCapture.startMergePopover(path: path)
             return
         }
+        if state == "worker-popover" {
+            BossCardStatusCapture.startWorkerPopover(path: path)
+            return
+        }
         if state == "wait-reasons" {
             BossCardStatusCapture.startWaitReasons(path: path)
             return

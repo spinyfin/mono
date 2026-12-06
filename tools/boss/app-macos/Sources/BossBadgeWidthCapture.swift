@@ -29,7 +29,7 @@ enum BossBadgeWidthCapture {
             ForEach([CGFloat(280), 340], id: \.self) { width in
                 VStack(alignment: .leading, spacing: 12) {
                     Text("Lane: \(Int(width)) pt").font(.headline)
-                    WorkBoardCardView(snapshot: snapshot, onFocusAgent: {})
+                    WorkBoardCardView(snapshot: snapshot, onFocusAgent: { _ in })
                     Spacer(minLength: 0)
                 }
                 .padding(14)
