@@ -740,6 +740,7 @@ pub(super) async fn submit_for_caller(
             staged_followup,
             review_batch_quorum_outcome,
             signal_retirement,
+            preserved_attentions,
         })) => {
             record_proposal_submitted(&server_state.metrics, kind);
             if kind.is_progression_verb() && !already_submitted {
@@ -821,6 +822,16 @@ pub(super) async fn submit_for_caller(
             // waiting for an unrelated refresh. Design: "no gated kind is
             // invisible while pending".
             if let Some((attention, group)) = staged_followup {
+                let product_id = group.product_id.clone();
+                server_state
+                    .publisher
+                    .publish_frontend_event_on_product(
+                        &product_id,
+                        FrontendEvent::AttentionCreated { attention, group },
+                    )
+                    .await;
+            }
+            for (attention, group) in preserved_attentions {
                 let product_id = group.product_id.clone();
                 server_state
                     .publisher

@@ -17,6 +17,31 @@ pub fn create_in_tx(
     execution_id: &str,
     question: &OperatorQuestion,
 ) -> Result<(Attention, AttentionGroup)> {
+    create_with_key(conn, task, question, format!("worker_question|{execution_id}"))
+}
+
+/// Bind retained questions to their row, so later declarations cannot replace the answer contract.
+pub(crate) fn create_for_question_in_tx(
+    conn: &Connection,
+    task: &Task,
+    execution_id: &str,
+    question_id: &str,
+    question: &OperatorQuestion,
+) -> Result<(Attention, AttentionGroup)> {
+    create_with_key(
+        conn,
+        task,
+        question,
+        format!("worker_question|{execution_id}|{question_id}"),
+    )
+}
+
+fn create_with_key(
+    conn: &Connection,
+    task: &Task,
+    question: &OperatorQuestion,
+    grouping_key: String,
+) -> Result<(Attention, AttentionGroup)> {
     let mut prompt = format!(
         "Question from {} {}\n\n{}\n\n{}",
         task.short_label(),
@@ -89,7 +114,7 @@ pub fn create_in_tx(
         conn,
         CreateAttentionInput::builder()
             .kind("question")
-            .group_key(format!("worker_question|{execution_id}"))
+            .group_key(grouping_key)
             .maybe_association_project_id(task.project_id.clone())
             .maybe_association_task_id(task.project_id.is_none().then(|| task.id.clone()))
             .source_task_id(&task.id)
@@ -148,12 +173,15 @@ pub(super) fn stored_question(conn: &Connection, group: &AttentionGroup) -> Resu
     let Some(execution_id) = group.grouping_key.strip_prefix("worker_question|") else {
         return Ok(None);
     };
+    let (column, id) = execution_id
+        .split_once('|')
+        .map_or(("execution_id", execution_id), |(_, question_id)| ("id", question_id));
     conn.query_row(
         &format!(
-            "{} WHERE execution_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 1",
+            "{} WHERE {column} = ?1 ORDER BY created_at DESC, id DESC LIMIT 1",
             super::super::pr_flow::OPERATOR_QUESTION_RECORD_SELECT
         ),
-        [execution_id],
+        [id],
         super::super::pr_flow::map_question,
     )
     .optional()

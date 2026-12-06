@@ -187,6 +187,7 @@ pub(crate) struct ApplyTransactionContext<'a> {
     pub question_worker: Option<&'a super::stuck_report::QuestionWorkerObservation>,
     pub pr_created_proposals_seam_enabled: bool,
     pub background_coordinator_enabled: bool,
+    pub preserved_attentions: &'a mut Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>,
 }
 
 /// Auto-apply `kind` inside `tx` — the same transaction
@@ -247,6 +248,7 @@ pub(super) fn apply_in_transaction(
             proposal_id,
             ctx.question_worker,
             ctx.background_coordinator_enabled,
+            ctx.preserved_attentions,
         ),
         ProposalKind::Wait => apply_wait(payload_json).map(ApplyDecision::Applied),
         ProposalKind::ReviewVerdict => apply_review_verdict(tx, execution_id, payload_json, proposal_id),
@@ -1242,6 +1244,7 @@ fn apply_run_done(
     proposal_id: &str,
     question_worker: Option<&super::stuck_report::QuestionWorkerObservation>,
     background_coordinator_enabled: bool,
+    preserved_attentions: &mut Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>,
 ) -> Result<ApplyDecision> {
     let payload: RunDoneProposalPayload =
         serde_json::from_str(payload_json).context("run_done proposal payload_json did not deserialize")?;
@@ -1336,6 +1339,7 @@ fn apply_run_done(
     }
     supersede_prior_run_done_declarations(tx, execution_id, proposal_id)?;
     super::queue_ci_evidence::record_delivery(tx, execution_id, &payload)?;
+    let mut pending_events = PendingEvents::new();
     if let Some(question) = &stored_question {
         // Over-limit splits are applied after the execution becomes terminal; storing an
         // open question here would offer a file-count bypass, which is not a real choice.
@@ -1348,15 +1352,20 @@ fn apply_run_done(
                 && let Some(task) = query_task(tx, &execution.work_item_id)?
             {
                 let parkable = super::pr_flow::question_parkable(&task, execution.kind);
-                super::pr_flow::try_link_to_canonical_question(
+                if let Some(linked) = super::question_dedup::try_link_to_canonical_question(
                     tx,
+                    Some(&mut pending_events),
                     &task,
                     parkable,
-                    execution_id,
-                    proposal_id,
+                    (execution_id, proposal_id),
                     question,
                     &dedup_payload,
-                )?
+                )? {
+                    preserved_attentions.extend(linked.preserved_attentions);
+                    Some(linked.canonical_id)
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -1374,6 +1383,10 @@ fn apply_run_done(
                     question,
                     payload_json,
                     question_worker,
+                    &mut crate::gatekeeper::GatekeeperTxSinks {
+                        pending: &mut pending_events,
+                        preserved_attentions,
+                    },
                 )?;
                 tracing::debug!(?ingress, execution_id, "gatekeeper ingress decision");
             } else {
@@ -1385,6 +1398,7 @@ fn apply_run_done(
                     question,
                     question_worker,
                     allow_dedup.then_some(&dedup_payload),
+                    preserved_attentions,
                 )? {
                     super::pr_flow::QuestionInsertOutcome::Opened(question_id) => {
                         super::finding_confirmation::link_question(tx, execution_id, &question_id, question)?;
@@ -1396,7 +1410,7 @@ fn apply_run_done(
                             "deduplicated operator question onto existing canonical question",
                         );
                     }
-                    super::pr_flow::QuestionInsertOutcome::NotParkable(_) => {}
+                    super::pr_flow::QuestionInsertOutcome::NotParkable => {}
                 }
             }
         }
@@ -1410,7 +1424,15 @@ fn apply_run_done(
         // Shared parkability: a task already blocked awaiting this answer
         // can still park; any other status, a deleted task, or a changed
         // blocked reason withdraws the row as `task_not_parkable`.
-        let _ = super::pr_flow::insert_question_with_liveness(tx, execution_id, proposal_id, &question, None, None)?;
+        let _ = super::pr_flow::insert_question_with_liveness(
+            tx,
+            execution_id,
+            proposal_id,
+            &question,
+            None,
+            None,
+            preserved_attentions,
+        )?;
         super::conflict_mismatch::link_question(tx, execution_id, proposal_id, &attempt_id)?;
     }
 
@@ -1420,7 +1442,7 @@ fn apply_run_done(
         applied_ref: Some(execution_id.to_owned()),
         post_commit_audit_line: None,
         review_batch_quorum_outcome: None,
-        pending_events: PendingEvents::new(),
+        pending_events,
     }))
 }
 
@@ -2073,6 +2095,7 @@ mod tests {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .unwrap();
 
+        let mut preserved_attentions = Vec::new();
         let err = apply_in_transaction(
             &tx,
             "exec_missing",
@@ -2084,6 +2107,7 @@ mod tests {
                 question_worker: None,
                 pr_created_proposals_seam_enabled: false,
                 background_coordinator_enabled: false,
+                preserved_attentions: &mut preserved_attentions,
             },
         )
         .expect_err("no applier exists for FollowupTask; this must be an error, not a panic");

@@ -752,11 +752,14 @@ fn insert_scope_question(
     execution_id: &str,
     proposal_id: &str,
     question: &OperatorQuestion,
-) -> Result<()> {
+) -> Result<Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>> {
     question
         .answer_type
         .validate_for_creation()
         .map_err(anyhow::Error::msg)?;
+    let now = now_string();
+    let preserved =
+        crate::gatekeeper::clear_pending_gatekeeper_for_item_in_tx(conn, work_item_id, Some(execution_id), &now)?;
     conn.execute(
         "INSERT INTO operator_questions
          (id, work_item_id, execution_id, proposal_id, question_json, status, withdrawn_reason, created_at, stuck_classification)
@@ -767,10 +770,10 @@ fn insert_scope_question(
             execution_id,
             proposal_id,
             serde_json::to_string(question)?,
-            now_string(),
+            now,
         ],
     )?;
-    Ok(())
+    Ok(preserved)
 }
 
 fn park_decision_chore(conn: &Connection, item_id: &str, question: &str) -> Result<()> {
@@ -1175,11 +1178,11 @@ impl WorkDb {
             ),
             explanation: question_explanation(findings.len()),
         };
-        insert_scope_question(&tx, &chore.id, &execution.id, proposal_id, &question)?;
+        let attentions = insert_scope_question(&tx, &chore.id, &execution.id, proposal_id, &question)?;
         park_decision_chore(&tx, &chore.id, &question_text)?;
         let parked = query_task(&tx, &chore.id)?.context("missing scope-gate chore after park")?;
         tx.commit()?;
-        Ok((parked, Vec::new()))
+        Ok((parked, attentions))
     }
 
     #[cfg(any(test, feature = "test-support"))]

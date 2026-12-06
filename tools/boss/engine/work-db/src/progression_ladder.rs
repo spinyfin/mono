@@ -1000,6 +1000,8 @@ pub(crate) fn file_question_with_details(
     let prior = capture_prior(conn, item_id)?;
     let question_id = next_id("oq");
     let now = now_string();
+    let attentions =
+        crate::gatekeeper::clear_pending_gatekeeper_for_item_in_tx(conn, item_id, Some(&execution_id), &now)?;
     conn.execute(
         "INSERT INTO operator_questions
          (id, work_item_id, execution_id, proposal_id, question_json, status, created_at, stuck_classification)
@@ -1038,7 +1040,7 @@ pub(crate) fn file_question_with_details(
         "progression ladder: filed a question for the owner",
     );
     Ok(LadderQuestion {
-        attentions: Vec::new(),
+        attentions,
         work_item_id: item_id.to_owned(),
         reason,
         question_id,
