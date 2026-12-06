@@ -4,18 +4,40 @@
 /// where a fenced code block starts and ends. One helper keeps indentation
 /// limits, `~~~` info strings, and closing-fence length in lockstep.
 enum CoordinatorChatMarkdownFence {
-    /// Opening fence plus the container depth used to strip content lines.
+    /// One container prefix to strip from each fenced content line, in the
+    /// order they appeared on the opening fence line.
+    enum ContainerStrip: Equatable, Sendable {
+        /// Leading spaces/tabs, including list-marker width.
+        case indent(Int)
+        /// A blockquote marker: up to three spaces, `>`, optional space.
+        case quote
+    }
+
+    /// Opening fence plus the container prefixes used to strip content lines.
     struct Opening: Equatable, Sendable {
         let char: Character
         let length: Int
-        /// Blockquote markers on the opening line. Content lines drop this many
-        /// `>` prefixes; extra `>` characters stay in the copied text.
-        let quoteDepth: Int
-        /// Spaces (and list-marker width) after quote prefixes, before the fence
-        /// characters. Stripped from content after quote prefixes.
-        let contentIndent: Int
-        /// First word of the info string, or `nil` when the fence has no language.
-        let language: String?
+        /// List indentation, quote markers, and inner list indentation in
+        /// source order. Content lines replay this stack so a quote nested
+        /// in a list keeps the list's continuation indent.
+        let containers: [ContainerStrip]
+
+        /// Blockquote markers on the opening line.
+        var quoteDepth: Int {
+            containers.reduce(0) { count, item in
+                if case .quote = item { return count + 1 }
+                return count
+            }
+        }
+
+        /// Sum of indent widths. Tests and top-level split use this when the
+        /// opening line has no quotes.
+        var contentIndent: Int {
+            containers.reduce(0) { count, item in
+                if case .indent(let width) = item { return count + width }
+                return count
+            }
+        }
     }
 
     /// Drop leading spaces, tabs, and blockquote markers so a closing fence
@@ -35,8 +57,8 @@ enum CoordinatorChatMarkdownFence {
 
     static func parseOpening(_ line: Substring) -> Opening? {
         var rest = line
-        var quoteDepth = 0
-        var contentIndent = 0
+        var containers: [ContainerStrip] = []
+        var pendingIndent = 0
 
         // Walk quote and list containers, then the remaining indent before the
         // fence. Nested list-item fences are often indented 4+ spaces
@@ -46,20 +68,27 @@ enum CoordinatorChatMarkdownFence {
         // block, and Copy still binds to the source slice.
         while true {
             let spaces = skipSpacesAndTabs(&rest)
+            pendingIndent += spaces
             guard let first = rest.first else { return nil }
             if first == ">" {
+                if pendingIndent > 0 {
+                    containers.append(.indent(pendingIndent))
+                    pendingIndent = 0
+                }
                 rest = rest.dropFirst()
                 if rest.first == " " || rest.first == "\t" { rest = rest.dropFirst() }
-                quoteDepth += 1
-                contentIndent = 0
+                containers.append(.quote)
                 continue
             }
             if first == "`" || first == "~" {
-                contentIndent += spaces
+                if pendingIndent > 0 {
+                    containers.append(.indent(pendingIndent))
+                }
                 break
             }
             if let markerWidth = skipListMarker(&rest) {
-                contentIndent += spaces + markerWidth
+                containers.append(.indent(pendingIndent + markerWidth))
+                pendingIndent = 0
                 continue
             }
             return nil
@@ -76,16 +105,7 @@ enum CoordinatorChatMarkdownFence {
         if ch == "`", rest[idx...].contains("`") {
             return nil
         }
-        let info = rest[idx...].drop(while: { $0 == " " || $0 == "\t" })
-        let word = info.split(whereSeparator: { $0 == " " || $0 == "\t" }).first
-        let language = word.map(String.init).flatMap { $0.isEmpty ? nil : $0 }
-        return Opening(
-            char: ch,
-            length: count,
-            quoteDepth: quoteDepth,
-            contentIndent: contentIndent,
-            language: language
-        )
+        return Opening(char: ch, length: count, containers: containers)
     }
 
     /// Closing fence: at least `minLength` of the opening character, then only
@@ -102,26 +122,28 @@ enum CoordinatorChatMarkdownFence {
         return content[idx...].allSatisfy { $0 == " " || $0 == "\t" }
     }
 
-    /// Remove `quoteDepth` blockquote prefixes, then `contentIndent` leading
-    /// spaces, leaving literal `>` in the code intact.
+    /// Replay the opening line's container stack: list continuation indent,
+    /// then each quote marker, then inner list indent. Literal `>` past the
+    /// recorded quote depth stays in the copied text.
     static func stripContentPrefix(
         _ line: Substring,
-        quoteDepth: Int,
-        contentIndent: Int
+        containers: [ContainerStrip]
     ) -> Substring {
         var rest = line
-        var depth = 0
-        while depth < quoteDepth {
-            _ = skipUpToThreeSpaces(&rest)
-            guard rest.first == ">" else { break }
-            rest = rest.dropFirst()
-            if rest.first == " " { rest = rest.dropFirst() }
-            depth += 1
-        }
-        var remaining = contentIndent
-        while remaining > 0, rest.first == " " || rest.first == "\t" {
-            rest = rest.dropFirst()
-            remaining -= 1
+        for container in containers {
+            switch container {
+            case .quote:
+                _ = skipUpToThreeSpaces(&rest)
+                guard rest.first == ">" else { return rest }
+                rest = rest.dropFirst()
+                if rest.first == " " { rest = rest.dropFirst() }
+            case .indent(let width):
+                var remaining = width
+                while remaining > 0, rest.first == " " || rest.first == "\t" {
+                    rest = rest.dropFirst()
+                    remaining -= 1
+                }
+            }
         }
         return rest
     }

@@ -127,7 +127,6 @@ final class CoordinatorChatCodeBlockCopyTests: XCTestCase {
         XCTAssertEqual(segments, [.markdown(markdown)])
         let sources = CoordinatorChatMarkdownSegments.fencedSources(in: markdown)
         XCTAssertEqual(sources.map(\.rawCode), ["echo hi"])
-        XCTAssertEqual(sources.first?.language, "sh")
     }
 
     func testOrderedListFenceAtContentColumnStaysInMarkdownSegment() {
@@ -221,13 +220,13 @@ final class CoordinatorChatCodeBlockCopyTests: XCTestCase {
             .map { "> \($0)" }
             .joined(separator: "\n")
         let quotedMarkdown = "> ```bash\n\(quotedBody)\n> ```"
-        assertExactCopy(of: expectedSource, in: quotedMarkdown, language: "bash")
+        assertExactCopy(of: expectedSource, in: quotedMarkdown)
 
         let listBody = expectedSource.split(separator: "\n", omittingEmptySubsequences: false)
             .map { "  \($0)" }
             .joined(separator: "\n")
         let listMarkdown = "- Item:\n  ```bash\n\(listBody)\n  ```"
-        assertExactCopy(of: expectedSource, in: listMarkdown, language: "bash")
+        assertExactCopy(of: expectedSource, in: listMarkdown)
     }
 
     @MainActor
@@ -299,7 +298,6 @@ final class CoordinatorChatCodeBlockCopyTests: XCTestCase {
         XCTAssertEqual(
             CoordinatorChatMarkdownSegments.resolvedRawCode(
                 parsedCode: "echo second\n",
-                languageHint: "sh",
                 sources: sources
             ),
             "echo second"
@@ -307,7 +305,6 @@ final class CoordinatorChatCodeBlockCopyTests: XCTestCase {
         XCTAssertEqual(
             CoordinatorChatMarkdownSegments.resolvedRawCode(
                 parsedCode: "echo first",
-                languageHint: "sh",
                 sources: sources
             ),
             "echo first"
@@ -315,10 +312,188 @@ final class CoordinatorChatCodeBlockCopyTests: XCTestCase {
         XCTAssertNil(
             CoordinatorChatMarkdownSegments.resolvedRawCode(
                 parsedCode: "echo missing",
-                languageHint: "sh",
                 sources: sources
             )
         )
+    }
+
+    func testNewlineDistinctQuotedFencesKeepSeparateSlices() {
+        let markdown = "> ```sh\n> echo hi\n> ```\n>\n> ```sh\n> echo hi\n>\n> ```"
+        let sources = CoordinatorChatMarkdownSegments.fencedSources(in: markdown)
+        XCTAssertEqual(sources.map(\.rawCode), ["echo hi", "echo hi\n"])
+        XCTAssertEqual(
+            CoordinatorChatMarkdownSegments.resolvedRawCode(
+                parsedCode: "echo hi",
+                sourceStartLine: sources[0].openingLine + 1,
+                sources: sources
+            ),
+            "echo hi"
+        )
+        XCTAssertEqual(
+            CoordinatorChatMarkdownSegments.resolvedRawCode(
+                parsedCode: "echo hi",
+                sourceStartLine: sources[1].openingLine + 1,
+                sources: sources
+            ),
+            "echo hi\n"
+        )
+        XCTAssertEqual(
+            CoordinatorChatMarkdownSegments.resolvedRawCode(
+                parsedCode: "echo hi",
+                sources: sources
+            ),
+            "echo hi"
+        )
+        XCTAssertEqual(
+            CoordinatorChatMarkdownSegments.resolvedRawCode(
+                parsedCode: "echo hi\n",
+                sources: sources
+            ),
+            "echo hi\n"
+        )
+    }
+
+    func testNormalizeCopyTextDropsOneNewlineCharacterIncludingCRLF() {
+        XCTAssertEqual(
+            CoordinatorChatMarkdownSegments.normalizeCopyText("echo hi\r\n"),
+            "echo hi"
+        )
+        XCTAssertEqual(
+            CoordinatorChatMarkdownSegments.normalizeCopyText("echo hi\n"),
+            "echo hi"
+        )
+        XCTAssertEqual(
+            CoordinatorChatMarkdownSegments.normalizeCopyText("echo hi\r"),
+            "echo hi"
+        )
+        XCTAssertEqual(
+            CoordinatorChatMarkdownSegments.normalizeCopyText("echo hi"),
+            "echo hi"
+        )
+        XCTAssertEqual(
+            CoordinatorChatMarkdownSegments.normalizeCopyText("echo hi\r\n\r\n"),
+            "echo hi\n"
+        )
+        XCTAssertEqual(
+            CoordinatorChatMarkdownSegments.normalizeCopyText("echo\r\nhi\n"),
+            "echo\nhi"
+        )
+    }
+
+    func testOrderedListThenQuoteFenceExtractsPayload() {
+        let markdown = "10. > ```sh\n    > echo hi\n    > ```"
+        XCTAssertEqual(
+            CoordinatorChatMarkdownSegments.fencedSources(in: markdown).map(\.rawCode),
+            ["echo hi"]
+        )
+        XCTAssertEqual(
+            CoordinatorChatMarkdownFence.parseOpening("10. > ```sh")?.quoteDepth,
+            1
+        )
+        XCTAssertEqual(
+            CoordinatorChatMarkdownFence.parseOpening("10. > ```sh")?.contentIndent,
+            4
+        )
+    }
+
+    func testQuoteThenListFenceExtractsPayload() {
+        let markdown = "> - ```sh\n>   echo nested\n>   ```"
+        XCTAssertEqual(
+            CoordinatorChatMarkdownSegments.fencedSources(in: markdown).map(\.rawCode),
+            ["echo nested"]
+        )
+    }
+
+    func testReferenceCollectorStopsBeforeFollowingProse() {
+        let markdown = """
+        See [guide][setup].
+
+        ```sh
+        echo hi
+        ```
+
+        [setup]: https://example.com/setup
+        Run this next.
+        """
+        let segments = CoordinatorChatMarkdownSegments.split(markdown)
+        guard segments.count == 3,
+              case .markdown(let lead) = segments[0],
+              case .codeBlock = segments[1],
+              case .markdown(let tail) = segments[2]
+        else {
+            XCTFail("Expected [.markdown, .codeBlock, .markdown], got \(segments)")
+            return
+        }
+        let definitions = CoordinatorChatMarkdownSegments.linkReferenceDefinitions(in: markdown)
+        XCTAssertTrue(definitions.contains("https://example.com/setup"))
+        XCTAssertFalse(definitions.contains("Run this next."))
+        let prepended = CoordinatorChatMarkdownSegments.proseByInsertingReferenceDefinitions(
+            lead,
+            definitions: definitions
+        )
+        XCTAssertFalse(prepended.contains("Run this next."))
+        XCTAssertEqual(tail.components(separatedBy: "Run this next.").count - 1, 1)
+        let combined = prepended + tail
+        XCTAssertEqual(combined.components(separatedBy: "Run this next.").count - 1, 1)
+    }
+
+    func testLogStyleBracketLineIsNotCollectedAsReferenceDefinition() {
+        let markdown = """
+        Intro.
+
+        ```sh
+        echo hi
+        ```
+
+        [ERROR]: build failed on step 3
+        Retrying now.
+        """
+        let definitions = CoordinatorChatMarkdownSegments.linkReferenceDefinitions(in: markdown)
+        XCTAssertFalse(definitions.contains("[ERROR]"))
+        XCTAssertFalse(definitions.contains("build failed"))
+        let segments = CoordinatorChatMarkdownSegments.split(markdown)
+        guard case .markdown(let lead) = segments.first else {
+            XCTFail("Expected a leading markdown segment, got \(segments)")
+            return
+        }
+        let prepended = CoordinatorChatMarkdownSegments.proseByInsertingReferenceDefinitions(
+            lead,
+            definitions: definitions
+        )
+        XCTAssertFalse(prepended.contains("[ERROR]: build failed"))
+        XCTAssertFalse(prepended.contains("Retrying now."))
+    }
+
+    func testThanksAfterDefinitionIsNotPrependedOntoOtherSegments() {
+        let markdown = """
+        See [a][a].
+
+        ```sh
+        echo hi
+        ```
+
+        [a]: https://a.com
+        Thanks.
+        """
+        let segments = CoordinatorChatMarkdownSegments.split(markdown)
+        guard segments.count == 3,
+              case .markdown(let lead) = segments[0],
+              case .markdown(let tail) = segments[2]
+        else {
+            XCTFail("Expected [.markdown, .codeBlock, .markdown], got \(segments)")
+            return
+        }
+        let definitions = CoordinatorChatMarkdownSegments.linkReferenceDefinitions(in: markdown)
+        XCTAssertTrue(definitions.contains("https://a.com"))
+        XCTAssertFalse(definitions.contains("Thanks."))
+        let prepended = CoordinatorChatMarkdownSegments.proseByInsertingReferenceDefinitions(
+            lead,
+            definitions: definitions
+        )
+        XCTAssertFalse(prepended.contains("Thanks."))
+        XCTAssertEqual(tail.components(separatedBy: "Thanks.").count - 1, 1)
+        let combined = prepended + tail
+        XCTAssertEqual(combined.components(separatedBy: "Thanks.").count - 1, 1)
     }
 
     @MainActor
@@ -364,6 +539,64 @@ final class CoordinatorChatCodeBlockCopyTests: XCTestCase {
         }
         XCTAssertEqual(Set(bareCopied), Set(["echo a", "echo b"]))
         hostedBare.window.orderOut(nil)
+    }
+
+    @MainActor
+    func testCopyButtonsPasteExactTextForNewlineDistinctQuotedFences() {
+        let markdown = "> ```sh\n> echo hi\n> ```\n>\n> ```sh\n> echo hi\n>\n> ```"
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let hosted = hostedMarkdown(markdown, pasteboard: pasteboard)
+        let buttons = findCopyButtons(in: hosted.hosting)
+        XCTAssertEqual(buttons.count, 2, dumpViewTree(hosted.hosting))
+        let copied = buttons.map { button -> String in
+            pasteboard.clearContents()
+            clickCopy(button)
+            return pasteboard.string(forType: .string) ?? ""
+        }
+        XCTAssertEqual(copied, ["echo hi", "echo hi\n"])
+        hosted.window.orderOut(nil)
+    }
+
+    @MainActor
+    func testCopyButtonsPasteExactTextForListThenQuoteAndQuoteThenList() {
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+
+        let listThenQuote = "10. > ```sh\n    > echo hi\n    > ```"
+        let hostedListQuote = hostedMarkdown(listThenQuote, pasteboard: pasteboard)
+        let listQuoteButtons = findCopyButtons(in: hostedListQuote.hosting)
+        XCTAssertEqual(listQuoteButtons.count, 1, dumpViewTree(hostedListQuote.hosting))
+        clickCopy(listQuoteButtons[0])
+        XCTAssertEqual(pasteboard.string(forType: .string), "echo hi")
+        hostedListQuote.window.orderOut(nil)
+
+        let quoteThenList = "> - ```sh\n>   echo nested\n>   ```"
+        let hostedQuoteList = hostedMarkdown(quoteThenList, pasteboard: pasteboard)
+        let quoteListButtons = findCopyButtons(in: hostedQuoteList.hosting)
+        XCTAssertEqual(quoteListButtons.count, 1, dumpViewTree(hostedQuoteList.hosting))
+        clickCopy(quoteListButtons[0])
+        XCTAssertEqual(pasteboard.string(forType: .string), "echo nested")
+        hostedQuoteList.window.orderOut(nil)
+    }
+
+    @MainActor
+    func testNestedCRLFFenceCopyKeepsInternalCRLFAndTrailingBlankLine() {
+        let expectedSource = "echo one\r\necho two\r\n"
+        let markdown = ["> ```sh", "> echo one", "> echo two", "> ", "> ```"]
+            .joined(separator: "\r\n")
+        XCTAssertEqual(
+            CoordinatorChatMarkdownSegments.fencedSources(in: markdown).map(\.rawCode),
+            [expectedSource]
+        )
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let hosted = hostedMarkdown(markdown, pasteboard: pasteboard)
+        let buttons = findCopyButtons(in: hosted.hosting)
+        XCTAssertEqual(buttons.count, 1, dumpViewTree(hosted.hosting))
+        clickCopy(buttons[0])
+        XCTAssertEqual(pasteboard.string(forType: .string), expectedSource)
+        hosted.window.orderOut(nil)
     }
 
     @MainActor
@@ -427,10 +660,9 @@ final class CoordinatorChatCodeBlockCopyTests: XCTestCase {
         hosted.window.orderOut(nil)
     }
 
-    private func assertExactCopy(of expectedSource: String, in markdown: String, language: String) {
+    private func assertExactCopy(of expectedSource: String, in markdown: String) {
         let sources = CoordinatorChatMarkdownSegments.fencedSources(in: markdown)
         XCTAssertEqual(sources.count, 1, "markdown: \(markdown)")
-        XCTAssertEqual(sources.first?.language, language)
         XCTAssertEqual(sources.first?.rawCode, expectedSource)
 
         let pasteboard = NSPasteboard.withUniqueName()

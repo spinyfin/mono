@@ -27,10 +27,14 @@ struct CoordinatorChatFencedCodeBlock: Equatable, Sendable {
 /// One fenced block's copy payload, in document order, including nested fences.
 struct CoordinatorChatFencedSource: Equatable, Sendable {
     let rawCode: String
-    /// First word of the info string, or `nil` when the fence has no language.
-    let language: String?
-    /// Parser-normalized code text used to bind a rendered block to this source.
-    let parsedCode: String
+    /// 1-based line of the opening fence in the scanned markdown.
+    let openingLine: Int
+    /// 1-based line of the closing fence, or the last scanned line when unclosed.
+    let closingLine: Int
+
+    func contains(sourceLine line: Int) -> Bool {
+        openingLine <= line && line <= closingLine
+    }
 }
 
 enum CoordinatorChatCodeBlockCopy {
@@ -60,8 +64,7 @@ enum CoordinatorChatMarkdownSegments {
                         in: markdown,
                         from: rawStart,
                         beforeClosingLineAt: lineStart,
-                        quoteDepth: 0,
-                        contentIndent: fence.indent
+                        containers: [.indent(fence.indent)]
                     )
                     let fenceMarkdown = String(markdown[fenceStart..<lineStart])
                         + String(markdown[lineStart..<nextLineStart]).trimmingCharacters(in: NewlineCharacters.only)
@@ -100,8 +103,7 @@ enum CoordinatorChatMarkdownSegments {
         if let fence = openFence {
             let rawCode = stripFenceContent(
                 String(markdown[rawStart...]),
-                quoteDepth: 0,
-                contentIndent: fence.indent
+                containers: [.indent(fence.indent)]
             )
             let fenceMarkdown = String(markdown[fenceStart...])
             segments.append(.codeBlock(CoordinatorChatFencedCodeBlock(
@@ -126,25 +128,31 @@ enum CoordinatorChatMarkdownSegments {
     static func fencedSources(in markdown: String) -> [CoordinatorChatFencedSource] {
         guard !markdown.isEmpty else { return [] }
 
-        var scanned: [(rawCode: String, language: String?)] = []
-        var open: (opening: CoordinatorChatMarkdownFence.Opening, rawStart: String.Index)?
+        var scanned: [CoordinatorChatFencedSource] = []
+        var open: (
+            opening: CoordinatorChatMarkdownFence.Opening,
+            rawStart: String.Index,
+            openingLine: Int
+        )?
+        var lineNumber = 0
 
         forEachLine(in: markdown) { line, lineStart, nextLineStart in
+            lineNumber += 1
             if let current = open {
                 if CoordinatorChatMarkdownFence.isClosing(
                     line,
                     char: current.opening.char,
                     minLength: current.opening.length
                 ) {
-                    scanned.append((
-                        sliceRawCode(
+                    scanned.append(CoordinatorChatFencedSource(
+                        rawCode: sliceRawCode(
                             in: markdown,
                             from: current.rawStart,
                             beforeClosingLineAt: lineStart,
-                            quoteDepth: current.opening.quoteDepth,
-                            contentIndent: current.opening.contentIndent
+                            containers: current.opening.containers
                         ),
-                        current.opening.language
+                        openingLine: current.openingLine,
+                        closingLine: lineNumber
                     ))
                     open = nil
                 }
@@ -152,63 +160,70 @@ enum CoordinatorChatMarkdownSegments {
             }
 
             if let parsed = CoordinatorChatMarkdownFence.parseOpening(line) {
-                open = (parsed, nextLineStart)
+                open = (parsed, nextLineStart, lineNumber)
             }
+        }
+
+        if scanned.isEmpty, open == nil {
+            return []
         }
 
         if let current = open {
-            scanned.append((
-                stripFenceContent(
+            scanned.append(CoordinatorChatFencedSource(
+                rawCode: stripFenceContent(
                     String(markdown[current.rawStart...]),
-                    quoteDepth: current.opening.quoteDepth,
-                    contentIndent: current.opening.contentIndent
+                    containers: current.opening.containers
                 ),
-                current.opening.language
+                openingLine: current.openingLine,
+                closingLine: max(lineNumber, current.openingLine)
             ))
         }
-
-        let parsedBlocks = parsedCodeBlocks(in: markdown)
-        var parsedIndex = 0
-        return scanned.map { item in
-            let needle = normalizeCopyText(item.rawCode)
-            var parsedCode = item.rawCode
-            while parsedIndex < parsedBlocks.count {
-                let parsed = parsedBlocks[parsedIndex]
-                parsedIndex += 1
-                if normalizeCopyText(parsed.text) == needle {
-                    parsedCode = parsed.text
-                    break
-                }
-            }
-            return CoordinatorChatFencedSource(
-                rawCode: item.rawCode,
-                language: item.language,
-                parsedCode: parsedCode
-            )
-        }
+        return scanned
     }
 
-    /// Bind a rendered code block to the message-model slice whose parsed or
-    /// raw text matches after trailing-newline normalization.
+    /// Bind a rendered code block to the message-model slice. Source line
+    /// range is the identity: payloads that differ only by a trailing newline
+    /// stay distinct. Content matching is the fallback when the parser did
+    /// not attach a source position.
     static func resolvedRawCode(
         parsedCode: String,
-        languageHint _: String?,
+        sourceStartLine: Int? = nil,
         sources: [CoordinatorChatFencedSource]
     ) -> String? {
-        let needle = normalizeCopyText(parsedCode)
-        let matches = sources.filter { source in
-            normalizeCopyText(source.rawCode) == needle
-                || normalizeCopyText(source.parsedCode) == needle
+        if let line = sourceStartLine {
+            let covering = sources.filter { $0.contains(sourceLine: line) }
+            if covering.count == 1 { return covering[0].rawCode }
+            if covering.count > 1 {
+                return covering.min { lhs, rhs in
+                    (lhs.closingLine - lhs.openingLine) < (rhs.closingLine - rhs.openingLine)
+                }?.rawCode
+            }
+            return nil
         }
+        let exact = sources.filter { $0.rawCode == parsedCode }
+        if exact.count == 1 { return exact[0].rawCode }
+        let needle = normalizeCopyText(parsedCode)
+        let matches = sources.filter { normalizeCopyText($0.rawCode) == needle }
         let unique = Set(matches.map(\.rawCode))
         guard unique.count == 1 else { return nil }
         return matches[0].rawCode
     }
 
+    /// Comparison key: drop exactly one terminal newline Character (CRLF, LF,
+    /// or CR are each one Character) and fold remaining CR/CRLF to LF. Folding
+    /// uses UTF-16 replacement because a CRLF grapheme cluster does not contain
+    /// a searchable `"\r"` substring in Swift's Character view.
     static func normalizeCopyText(_ text: String) -> String {
-        if text.hasSuffix("\r\n") { return String(text.dropLast(2)) }
-        if text.hasSuffix("\n") || text.hasSuffix("\r") { return String(text.dropLast()) }
-        return text
+        var result = text
+        if let last = result.last, last.isNewline {
+            result.removeLast()
+        }
+        if result.unicodeScalars.contains(where: { $0 == "\r" }) {
+            result = (result as NSString)
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+        }
+        return result
     }
 
     /// Link-reference definitions outside fences, including destination and
@@ -238,18 +253,43 @@ enum CoordinatorChatMarkdownSegments {
                 continue
             }
             if isLinkReferenceDefinition(line) {
-                var parts = [String(line)]
-                index += 1
-                while index < lines.count {
-                    let next = lines[index].text
-                    if isDefinitionContinuation(next) {
-                        parts.append(String(next))
-                        index += 1
-                    } else {
+                var trial = String(line)
+                var lastSilent: String?
+                var lastSilentIndex = index
+                if isSilentReferenceDefinition(trial) {
+                    lastSilent = trial
+                }
+                let destinationOnSameLine = linkDefinitionHasSameLineDestination(line)
+                var look = index + 1
+                while look < lines.count {
+                    let next = String(lines[look].text)
+                    let extended = trial + "\n" + next
+                    if isSilentReferenceDefinition(extended) {
+                        lastSilent = extended
+                        lastSilentIndex = look
+                        trial = extended
+                        look += 1
+                        continue
+                    }
+                    if lastSilent != nil {
                         break
                     }
+                    if destinationOnSameLine {
+                        break
+                    }
+                    if next.isEmpty || next.allSatisfy({ $0 == " " || $0 == "\t" }) {
+                        break
+                    }
+                    trial = extended
+                    look += 1
+                    if look - index > 8 { break }
                 }
-                defs.append(parts.joined(separator: "\n"))
+                if let lastSilent {
+                    defs.append(lastSilent)
+                    index = lastSilentIndex + 1
+                } else {
+                    index += 1
+                }
                 continue
             }
             index += 1
@@ -260,7 +300,10 @@ enum CoordinatorChatMarkdownSegments {
     static func proseByInsertingReferenceDefinitions(_ prose: String, definitions: String) -> String {
         guard !definitions.isEmpty else { return prose }
         if prose.contains(definitions) { return prose }
-        return definitions + "\n\n" + prose
+        let groups = splitDefinitionGroups(definitions)
+        let absent = groups.filter { !prose.contains($0) }
+        guard !absent.isEmpty else { return prose }
+        return absent.joined(separator: "\n") + "\n\n" + prose
     }
 
     // MARK: - Line scan (LF, CRLF, CR)
@@ -292,25 +335,26 @@ enum CoordinatorChatMarkdownSegments {
         in markdown: String,
         from rawStart: String.Index,
         beforeClosingLineAt closingLineStart: String.Index,
-        quoteDepth: Int,
-        contentIndent: Int
+        containers: [CoordinatorChatMarkdownFence.ContainerStrip]
     ) -> String {
         guard closingLineStart > rawStart else { return "" }
         let rawEnd = markdown.index(before: closingLineStart)
         let raw = String(markdown[rawStart..<rawEnd])
-        return stripFenceContent(raw, quoteDepth: quoteDepth, contentIndent: contentIndent)
+        return stripFenceContent(raw, containers: containers)
     }
 
-    static func stripFenceContent(_ text: String, quoteDepth: Int, contentIndent: Int) -> String {
+    static func stripFenceContent(
+        _ text: String,
+        containers: [CoordinatorChatMarkdownFence.ContainerStrip]
+    ) -> String {
         guard !text.isEmpty else { return text }
-        guard quoteDepth > 0 || contentIndent > 0 else { return text }
+        guard !containers.isEmpty else { return text }
         var output = ""
         output.reserveCapacity(text.utf8.count)
         forEachLine(in: text) { line, _, _ in
             let stripped = CoordinatorChatMarkdownFence.stripContentPrefix(
                 line,
-                quoteDepth: quoteDepth,
-                contentIndent: contentIndent
+                containers: containers
             )
             output.append(contentsOf: stripped)
             if line.endIndex < text.endIndex {
@@ -318,23 +362,6 @@ enum CoordinatorChatMarkdownSegments {
             }
         }
         return output
-    }
-
-    // MARK: - Parsed pairing
-
-    private static func parsedCodeBlocks(in markdown: String) -> [(text: String, language: String?)] {
-        guard let document = try? AttributedString(
-            markdown: markdown,
-            options: .init(appliesSourcePositionAttributes: true)
-        ) else { return [] }
-        var blocks: [(text: String, language: String?)] = []
-        for (intent, range) in document.runs[\.presentationIntent] {
-            guard let intent, let last = intent.components.last else { continue }
-            guard case .codeBlock(let language) = last.kind else { continue }
-            if language?.lowercased() == "math" { continue }
-            blocks.append((String(document[range].characters), language))
-        }
-        return blocks
     }
 
     // MARK: - Fence classification
@@ -424,17 +451,40 @@ enum CoordinatorChatMarkdownSegments {
         return false
     }
 
-    private static func isDefinitionContinuation(_ line: Substring) -> Bool {
-        if line.allSatisfy({ $0 == " " || $0 == "\t" }) { return false }
-        if isLinkReferenceDefinition(line) { return false }
-        if CoordinatorChatMarkdownFence.parseOpening(line) != nil { return false }
-        if startsListItem(line) { return false }
-        let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
-        if trimmed.first == "#" { return false }
-        if trimmed.hasPrefix("---") || trimmed.hasPrefix("***") || trimmed.hasPrefix("___") {
-            return false
+    /// A real CommonMark reference definition contributes no rendered characters.
+    private static func isSilentReferenceDefinition(_ markdown: String) -> Bool {
+        guard let parsed = try? AttributedString(markdown: markdown) else { return false }
+        return parsed.characters.isEmpty
+    }
+
+    /// True when `[label]:` is followed by a same-line destination. Those
+    /// candidates must not swallow the next paragraph when the line is not a
+    /// real definition (`[ERROR]: build failed`).
+    private static func linkDefinitionHasSameLineDestination(_ line: Substring) -> Bool {
+        var idx = line.startIndex
+        while idx < line.endIndex, line[idx] == " " {
+            idx = line.index(after: idx)
         }
-        return true
+        guard idx < line.endIndex, line[idx] == "[" else { return false }
+        while idx < line.endIndex, line[idx] != "]" {
+            idx = line.index(after: idx)
+        }
+        guard idx < line.endIndex else { return false }
+        idx = line.index(after: idx)
+        guard idx < line.endIndex, line[idx] == ":" else { return false }
+        idx = line.index(after: idx)
+        while idx < line.endIndex, line[idx] == " " || line[idx] == "\t" {
+            idx = line.index(after: idx)
+        }
+        return idx < line.endIndex
+    }
+
+    /// Split collected definitions into groups so a segment that already
+    /// contains one definition does not get the others prepended as well.
+    private static func splitDefinitionGroups(_ definitions: String) -> [String] {
+        definitions.split(whereSeparator: \.isNewline)
+            .map(String.init)
+            .filter { !$0.isEmpty }
     }
 }
 

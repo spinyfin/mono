@@ -39,7 +39,7 @@ private struct CodeBlockRawTextKey: EnvironmentKey {
 }
 
 /// Nested fenced-block source slices for a markdown segment. Each rendered
-/// compact code block binds itself by matching its parsed text to a source.
+/// compact code block binds itself by source line range, then by unique text.
 private struct CodeBlockFencedSourcesKey: EnvironmentKey {
     static let defaultValue: [CoordinatorChatFencedSource] = []
 }
@@ -632,17 +632,18 @@ private struct BossCompactCodeBlockView: View {
     /// viewport is not reported as overflowing because of the gutter.
     private static let copyButtonGutter: CGFloat = 56
 
-    /// Resolve from the current environment at evaluation time so a streaming
-    /// tail that grows in place copies the latest source, not a stale claim.
+    /// Resolved from the current environment on every evaluation (not cached
+    /// in view state), so a streaming tail that grows in place copies its
+    /// latest source.
     private var resolvedRawText: String? {
         if let rawText { return rawText }
         guard !fencedSources.isEmpty else { return nil }
-        guard let parsed = CoordinatorChatCodeBlockProxyText.parsedCode(from: configuration.codeBlock) else {
+        guard let parsed = CoordinatorChatCodeBlockProxyText.parsed(from: configuration.codeBlock) else {
             return nil
         }
         return CoordinatorChatMarkdownSegments.resolvedRawCode(
-            parsedCode: parsed,
-            languageHint: configuration.languageHint,
+            parsedCode: parsed.text,
+            sourceStartLine: parsed.startLine,
             sources: fencedSources
         )
     }
@@ -807,13 +808,20 @@ extension StructuredText.CodeBlockStyle where Self == BossCodeBlockStyle {
 
 /// Reads the parsed code string Textual stores on `CodeBlockProxy`. The proxy
 /// does not expose that text, so Copy matches against `Mirror` of the stored
-/// `AttributedSubstring`.
+/// `AttributedSubstring`. Source positions, when present, bind the block to
+/// its originating fence.
 enum CoordinatorChatCodeBlockProxyText {
-    static func parsedCode(from proxy: StructuredText.CodeBlockProxy) -> String? {
+    struct Parsed {
+        let text: String
+        let startLine: Int?
+    }
+
+    static func parsed(from proxy: StructuredText.CodeBlockProxy) -> Parsed? {
         let mirror = Mirror(reflecting: proxy)
         for child in mirror.children {
             if let substring = child.value as? AttributedSubstring {
-                return String(substring.characters)
+                let startLine = substring.runs.compactMap(\.markdownSourcePosition).first?.startLine
+                return Parsed(text: String(substring.characters), startLine: startLine)
             }
         }
         return nil
