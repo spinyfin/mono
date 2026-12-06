@@ -121,10 +121,46 @@ pub fn load_defaults_for_exe_or_env(
         }
         let path_candidate = dir.join(DEFAULTS_FILE_NAME);
         if let Some(loaded) = load_defaults_at(&path_candidate)? {
+            if let Some(warning) = stale_peer_repobin_warning(repobin_exe, &dir) {
+                eprintln!("{warning}");
+            }
             return Ok(Some(loaded));
         }
     }
     Ok(None)
+}
+
+/// When default-mode yaml is loaded from a peer install directory whose
+/// `repobin` binary is a different or older build than the running
+/// executable, return a stderr warning that names the stale path and the
+/// copy that repairs it. Same-file installs (canonical path match) and
+/// peer binaries that are newer with the same size are left quiet.
+pub(crate) fn stale_peer_repobin_warning(running_exe: &Path, peer_dir: &Path) -> Option<String> {
+    let peer = peer_dir.join("repobin");
+    let running_canon = std::fs::canonicalize(running_exe).ok()?;
+    let peer_canon = std::fs::canonicalize(&peer).ok()?;
+    if running_canon == peer_canon {
+        return None;
+    }
+    let running_meta = std::fs::metadata(&running_canon).ok()?;
+    let peer_meta = std::fs::metadata(&peer_canon).ok()?;
+    let peer_is_older = match (peer_meta.modified().ok(), running_meta.modified().ok()) {
+        (Some(peer_mtime), Some(running_mtime)) => peer_mtime < running_mtime,
+        _ => false,
+    };
+    if peer_meta.len() == running_meta.len() && !peer_is_older {
+        return None;
+    }
+    Some(format!(
+        "repobin: `{}` is a different or older build than this binary (`{}`). \
+         Default-mode config is loaded from `{}`, but shells that resolve `checkleft` \
+         from PATH still execute the stale peer. Replace it with: cp \"{}\" \"{}\"",
+        peer.display(),
+        running_exe.display(),
+        peer_dir.join(DEFAULTS_FILE_NAME).display(),
+        running_exe.display(),
+        peer.display(),
+    ))
 }
 
 pub fn write_defaults(path: &Path, config: &DefaultsConfig) -> Result<(), RepobinError> {
@@ -303,5 +339,32 @@ mod tests {
                 .unwrap()
                 .expect("must discover ~/bin/repobin.yaml via home_dir when PATH is minimal");
         assert_eq!(via_home.path, user_bin.join(DEFAULTS_FILE_NAME));
+    }
+
+    #[test]
+    fn warns_when_peer_repobin_is_a_different_or_older_build() {
+        let temp = TempDir::new().unwrap();
+        let bundle = temp.path().join("bundle");
+        let peer = temp.path().join("home/bin");
+        fs::create_dir_all(&bundle).unwrap();
+        fs::create_dir_all(&peer).unwrap();
+        let running = bundle.join("repobin");
+        let stale = peer.join("repobin");
+        fs::write(&running, b"bundled-repobin-newer-build").unwrap();
+        fs::write(&stale, b"old").unwrap();
+
+        let warning = super::stale_peer_repobin_warning(&running, &peer).expect("must warn");
+        assert!(
+            warning.contains(&stale.display().to_string()),
+            "warning must name the stale path: {warning}"
+        );
+        assert!(
+            warning.contains(&format!("cp \"{}\" \"{}\"", running.display(), stale.display())),
+            "warning must name the repair copy: {warning}"
+        );
+        assert!(
+            super::stale_peer_repobin_warning(&running, bundle.as_path()).is_none(),
+            "same-directory install must stay quiet"
+        );
     }
 }

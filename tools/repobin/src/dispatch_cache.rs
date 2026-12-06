@@ -116,14 +116,6 @@ pub enum LookupOutcome {
     Miss,
 }
 
-#[cfg(test)]
-pub fn lookup_in(cache_root: &Path, repo_root: &Path, target: &str, env_key: &str) -> Option<PathBuf> {
-    match lookup_outcome_in(cache_root, repo_root, target, env_key) {
-        LookupOutcome::Hit(bin) => Some(bin),
-        LookupOutcome::MissingCachedBinary { .. } | LookupOutcome::Miss => None,
-    }
-}
-
 pub fn lookup_outcome_in(cache_root: &Path, repo_root: &Path, target: &str, env_key: &str) -> LookupOutcome {
     let manifest_file_path = manifest_path(cache_root, target);
     let Ok(raw) = fs::read(&manifest_file_path) else {
@@ -944,14 +936,24 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), RepobinError> {
 mod tests {
     use std::collections::BTreeMap;
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime};
 
     use tempfile::TempDir;
 
     use crate::build_env::compute_env_key;
 
-    use super::{CACHE_VERSION, ManifestEntry, ManifestFile, lookup_in, manifest_path, package_dir_for, record_in};
+    use super::{
+        CACHE_VERSION, LookupOutcome, ManifestEntry, ManifestFile, lookup_outcome_in, manifest_path, package_dir_for,
+        record_in,
+    };
+
+    fn lookup_in(cache_root: &Path, repo_root: &Path, target: &str, env_key: &str) -> Option<PathBuf> {
+        match lookup_outcome_in(cache_root, repo_root, target, env_key) {
+            LookupOutcome::Hit(bin) => Some(bin),
+            LookupOutcome::MissingCachedBinary { .. } | LookupOutcome::Miss => None,
+        }
+    }
 
     fn touch(path: &Path, contents: &str) {
         if let Some(parent) = path.parent() {

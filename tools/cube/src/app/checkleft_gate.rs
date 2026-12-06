@@ -220,16 +220,19 @@ pub(super) fn run_checkleft_gate_impl(
 /// no-ops with a warning).
 ///
 /// Resolution order matches the Claude Code `PreToolUse` push-guard script
-/// (`resolve_checkleft_command` in `tools/boss/engine/core/src/worker_setup.rs`)
-/// — the other checkleft push gate in the repo, which runs for interactive
-/// worker pushes rather than the rung-0/`cube pr` pushes this gate covers:
+/// (`resolve_checkleft_command` in
+/// `tools/boss/engine/driver/src/checkleft_push_guard.py`) — the other
+/// checkleft push gate in the repo, which runs for interactive worker
+/// pushes rather than the rung-0/`cube pr` pushes this gate covers:
 ///   1. `CUBE_CHECKLEFT_BIN` env override (explicit path, used as-is)
-///   2. `repobin exec checkleft` via a `repobin` found at `<cwd>/bin/repobin`,
-///      `$BOSS_BIN_DIR/repobin`, or on `PATH`, gated on a
-///      `repobin exec checkleft --version` probe succeeding first (see
-///      [`probe_repobin_checkleft`]) — a bare `checkleft` on `PATH` can
-///      silently resolve to an unrelated, stale build (e.g. an old `cargo
-///      install checkleft` or a stale `~/bin/repobin` copy)
+///   2. `repobin exec checkleft` via a `repobin` found at
+///      `$BOSS_BIN_DIR/repobin`, then `<cwd>/bin/repobin`, then on `PATH`
+///      (the push guard does not search PATH for `repobin`; cube still
+///      does as a last resort because it is also invoked outside Boss),
+///      gated on a `repobin exec checkleft --version` probe succeeding
+///      first (see [`probe_repobin_checkleft`]) — a bare `checkleft` on
+///      `PATH` can silently resolve to an unrelated, stale build (e.g. an
+///      old `cargo install checkleft` or a stale `~/bin/repobin` copy)
 ///   3. `<cwd>/bin/checkleft` (repobin-installed artifact or shim)
 ///   4. `checkleft` on PATH (standalone binary, or PATH-based repobin only
 ///      when step 2 did not already resolve an authoritative repobin)
@@ -243,15 +246,6 @@ pub(super) fn resolve_checkleft_bin(cwd: &Path) -> Option<Vec<PathBuf>> {
         boss_bin_dir.as_deref(),
         std::env::var_os("PATH"),
     )
-}
-
-#[cfg(test)]
-pub(super) fn resolve_checkleft_bin_with_env(
-    cwd: &Path,
-    override_path: Option<std::ffi::OsString>,
-    search_path: Option<std::ffi::OsString>,
-) -> Option<Vec<PathBuf>> {
-    resolve_checkleft_bin_with_boss_dir(cwd, override_path, None, search_path)
 }
 
 pub(super) fn resolve_checkleft_bin_with_boss_dir(
@@ -297,26 +291,36 @@ pub(super) fn resolve_checkleft_bin_with_boss_dir(
     None
 }
 
-/// Resolve the `repobin` binary: `<cwd>/bin/repobin`, `$BOSS_BIN_DIR/repobin`
-/// (the copy shipped with Boss.app), then a PATH search.
+/// Resolve the `repobin` binary: `$BOSS_BIN_DIR/repobin` (the copy shipped
+/// with Boss.app) first, then `<cwd>/bin/repobin`, then a PATH search.
+/// Matches `resolve_repobin` in `checkleft_push_guard.py` for the first two
+/// steps; PATH is cube-only so a non-Boss `cube pr` still finds an installed
+/// `repobin`.
 fn resolve_repobin(
     cwd: &Path,
     boss_bin_dir: Option<&Path>,
     search_path: Option<&std::ffi::OsString>,
 ) -> Option<PathBuf> {
-    let candidate = cwd.join("bin").join("repobin");
-    if candidate.is_file() {
-        return Some(candidate);
-    }
     if let Some(bundle_dir) = boss_bin_dir {
         let bundled = bundle_dir.join("repobin");
         if bundled.is_file() {
             return Some(bundled);
         }
     }
+    let candidate = cwd.join("bin").join("repobin");
+    if candidate.is_file() {
+        return Some(candidate);
+    }
     which::which_in("repobin", search_path, cwd).ok()
 }
 
+/// Whether `path` is a `repobin` multiplexer (basename `repobin` or
+/// `repobin-shim.sh`, including a symlink whose target has that name).
+///
+/// Body-identical to `is_build_from_source_shim` in
+/// `tools/boss/engine/worker-bin/src/lib.rs`. Cube cannot depend on that
+/// engine crate (it is a standalone CLI with a tighter dependency set), so
+/// keep the two predicates in lockstep when the shim names change.
 fn is_repobin_multiplexer(path: &Path) -> bool {
     if path
         .file_name()
@@ -338,12 +342,17 @@ fn is_repobin_multiplexer(path: &Path) -> bool {
 enum RepobinProbe {
     /// `repobin exec checkleft --version` succeeded.
     Ready,
-    /// `repobin` exited 2 (`ConfigNotFound` / `ToolNotConfiguredAnywhere`):
-    /// checkleft is not configured via repobin for this repository.
+    /// `repobin` exited [`REPOBIN_NOT_CONFIGURED_EXIT`] (`ConfigNotFound` /
+    /// `ToolNotConfigured` / `ToolNotConfiguredAnywhere`): checkleft is not
+    /// configured via repobin for this repository.
     NotConfigured,
     /// `repobin` failed to build, materialize, or execute a configured checkleft.
     Failed,
 }
+
+/// Keep in lockstep with `repobin::app::EXIT_NOT_CONFIGURED`. Parse / pin /
+/// lock errors use exit 2 and must be treated as [`RepobinProbe::Failed`].
+const REPOBIN_NOT_CONFIGURED_EXIT: i32 = 3;
 
 /// Confirm `repobin exec checkleft` can actually dispatch before the gate
 /// trusts it for the real `run` invocation.
@@ -356,7 +365,7 @@ fn probe_repobin_checkleft(repobin: &Path, cwd: &Path) -> RepobinProbe {
     };
     match RealCommandRunner.run_with_timeout_capturing_output(&invocation, &[], CHECKLEFT_PROBE_TIMEOUT) {
         Ok(Some(output)) if output.status.success() => RepobinProbe::Ready,
-        Ok(Some(output)) if output.status.code() == Some(2) => RepobinProbe::NotConfigured,
+        Ok(Some(output)) if output.status.code() == Some(REPOBIN_NOT_CONFIGURED_EXIT) => RepobinProbe::NotConfigured,
         Ok(Some(_)) | Ok(None) | Err(_) => RepobinProbe::Failed,
     }
 }

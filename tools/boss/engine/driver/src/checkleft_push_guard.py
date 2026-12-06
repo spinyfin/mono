@@ -54,6 +54,13 @@ except ImportError:
 # blocks if no runnable binary remains.
 CHECKLEFT_PROBE_TIMEOUT_SECONDS = 7200
 
+# Keep in lockstep with `repobin::app::EXIT_NOT_CONFIGURED`. Only
+# ConfigNotFound / ToolNotConfigured / ToolNotConfiguredAnywhere use this
+# code. Parse, version, pin, and lock errors stay on exit 2 and must be
+# treated as probe failure so the gate cannot skip checkleft on a broken
+# `repobin.yaml`.
+REPOBIN_NOT_CONFIGURED_EXIT = 3
+
 # Once the probe above has (if needed) warmed the dispatch cache, `checkleft
 # run` can still wait on Bazel (content-hash cache miss, lock contention,
 # a slow compile sharing the machine). Two hours is the floor so a still-
@@ -159,9 +166,11 @@ def probe_repobin_checkleft(repobin):
     """Confirm `repobin exec checkleft` can actually dispatch before the
     gate trusts it for the real `run` invocation.
 
-    Returns `"ready"` on exit 0, `"not_configured"` on exit 2 (repobin's
-    `ConfigNotFound` / `ToolNotConfiguredAnywhere` code), and `"failed"` on
-    any build/materialization/exec failure or timeout.
+    Returns `"ready"` on exit 0, `"not_configured"` on
+    `REPOBIN_NOT_CONFIGURED_EXIT` (repobin's `ConfigNotFound` /
+    `ToolNotConfigured` / `ToolNotConfiguredAnywhere` code), and `"failed"`
+    on any other non-zero exit, including parse/pin/lock errors (exit 2),
+    build/materialization/exec failure, or timeout.
     """
     try:
         proc = subprocess.run(
@@ -173,7 +182,7 @@ def probe_repobin_checkleft(repobin):
         )
         if proc.returncode == 0:
             return "ready"
-        if proc.returncode == 2:
+        if proc.returncode == REPOBIN_NOT_CONFIGURED_EXIT:
             return "not_configured"
         return "failed"
     except Exception:

@@ -473,17 +473,91 @@ fn push_guard_prefers_the_bundled_repobin_over_a_decoy_earlier_on_path() {
     assert!(!decoy_argv.exists(), "the decoy repobin on PATH must never be executed");
 }
 
+#[test]
+fn push_guard_blocks_when_repobin_exits_2_on_a_config_error() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new().unwrap();
+    let bundle = TempDir::new().unwrap();
+    let stale = TempDir::new().unwrap();
+    let bundled_argv = dir.path().join("bundled-argv.txt");
+    let stale_argv = dir.path().join("stale-argv.txt");
+    write_fake_repobin_exiting(
+        bundle.path(),
+        &bundled_argv,
+        2,
+        "failed to parse defaults file: invalid yaml",
+    );
+    write_fake_repobin_recording_argv(stale.path(), &stale_argv);
+    symlink("repobin", stale.path().join("checkleft")).unwrap();
+
+    let decision = run_push_guard_resolving_with_env(
+        "jj git push -b boss/foo --allow-new",
+        dir.path(),
+        &[stale.path()],
+        &[("BOSS_BIN_DIR", bundle.path())],
+    );
+    assert_eq!(
+        decision["decision"], "block",
+        "a parse/pin error (exit 2) must block rather than skip as not-configured: {decision}"
+    );
+    let reason = decision["reason"].as_str().unwrap_or("");
+    assert!(
+        reason.contains("failed to parse defaults file"),
+        "block reason must surface the parse error: {reason}"
+    );
+    assert!(
+        !stale_argv.exists(),
+        "PATH checkleft -> repobin multiplexer must never run"
+    );
+}
+
+#[test]
+fn push_guard_skips_when_repobin_is_genuinely_unconfigured() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new().unwrap();
+    let bundle = TempDir::new().unwrap();
+    let stale = TempDir::new().unwrap();
+    let bundled_argv = dir.path().join("bundled-argv.txt");
+    let stale_argv = dir.path().join("stale-argv.txt");
+    write_fake_repobin_exiting(bundle.path(), &bundled_argv, 3, "tool `checkleft` is not configured");
+    write_fake_repobin_recording_argv(stale.path(), &stale_argv);
+    symlink("repobin", stale.path().join("checkleft")).unwrap();
+
+    let decision = run_push_guard_resolving_with_env(
+        "jj git push -b boss/foo --allow-new",
+        dir.path(),
+        &[stale.path()],
+        &[("BOSS_BIN_DIR", bundle.path())],
+    );
+    assert_eq!(
+        decision["decision"], "approve",
+        "exit 3 (not configured) with a PATH multiplexer must skip: {decision}"
+    );
+    assert!(
+        !stale_argv.exists(),
+        "PATH checkleft -> repobin multiplexer must never run when not configured"
+    );
+}
+
 /// Write an executable fake `repobin` that always exits non-zero and
 /// records its argv (one arg per line) into `argv_out`, modelling a
 /// dispatch/build failure (e.g. a broken bazel target) for every
 /// subcommand, including the `--version` probe.
 fn write_fake_repobin_failing(bin_dir: &Path, argv_out: &Path) -> PathBuf {
+    write_fake_repobin_exiting(bin_dir, argv_out, 1, "repobin: bazel build failed")
+}
+
+fn write_fake_repobin_exiting(bin_dir: &Path, argv_out: &Path, exit_code: i32, stderr_msg: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(bin_dir).unwrap();
     let path = bin_dir.join("repobin");
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" >> {}\nexit 1\n",
-        shell_quote(&argv_out.display().to_string())
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" >> {}\necho '{}' >&2\nexit {}\n",
+        shell_quote(&argv_out.display().to_string()),
+        stderr_msg.replace('\'', "'\\''"),
+        exit_code
     );
     std::fs::write(&path, script).unwrap();
     let mut perms = std::fs::metadata(&path).unwrap().permissions();

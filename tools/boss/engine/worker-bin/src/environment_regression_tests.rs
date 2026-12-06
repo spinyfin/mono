@@ -273,3 +273,40 @@ fn undeclared_workspace_routes_host_repobin_shim_checkleft_to_bundled_repobin() 
         );
     }
 }
+
+#[test]
+fn default_checkleft_launcher_requires_a_repobin_entry_beside_yaml() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let bin = root.path().join("worker-bin");
+    let bundle = root.path().join("bundle");
+    let host_home = root.path().join("host-home");
+    let host_bin = host_home.join("bin");
+    std::fs::create_dir_all(&host_bin).unwrap();
+    let bundled_repobin = write_launcher(&bundle, "repobin", "#!/bin/sh\nexit 0\n").unwrap();
+    write_launcher(&host_bin, "repobin-shim.sh", "#!/bin/sh\nexit 0\n").unwrap();
+    symlink("repobin-shim.sh", host_bin.join("checkleft")).unwrap();
+    std::fs::write(
+        host_bin.join("repobin.yaml"),
+        "version: 1\ntools:\n  checkleft:\n    repo: git@github.com:spinyfin/mono.git\n",
+    )
+    .unwrap();
+
+    sync_default_checkleft_launcher(
+        &bin,
+        &workspace,
+        Some(&bundled_repobin),
+        Some(std::ffi::OsStr::new("/usr/bin:/bin")),
+        Some(&host_home),
+    )
+    .unwrap();
+    let mut defaults = bin.as_os_str().to_os_string();
+    defaults.push(".defaults");
+    assert!(
+        !std::path::PathBuf::from(defaults).join("checkleft").exists(),
+        "yaml without a `repobin` entry must not count as a default-mode install"
+    );
+}
