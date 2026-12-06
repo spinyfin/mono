@@ -60,14 +60,39 @@ impl OperatorAnswerType {
         }
     }
 
-    /// Fold an answer given by option name into the stored Yes/No form.
+    /// Fold an answer given by option name into its canonical stored form.
     ///
-    /// A labelled question is answered by naming an option (`boss task answer
-    /// --choice "Bypass limit"`) or, as before, with Yes/No; both record the
-    /// same [`OperatorAnswer::YesNo`], so the stored answer is idempotent under
-    /// either spelling and downstream consumers never see a label. Any other
-    /// answer is returned unchanged for `check_answer` to judge.
+    /// A labelled yes/no question is answered by naming an option (`boss task
+    /// answer --choice "Bypass limit"`) or with Yes/No; both record the same
+    /// [`OperatorAnswer::YesNo`]. A per-item question with `bulk_labels` also
+    /// folds a single [`OperatorAnswer::MultipleChoice`] matching either a bulk
+    /// label (e.g. `"Accept all"`) or an offered per-item choice into a
+    /// [`OperatorAnswer::PerItemChoice`] applying that choice to every item.
+    /// Any other answer is returned unchanged for `check_answer` to judge.
     pub fn canonical_answer(&self, answer: OperatorAnswer) -> OperatorAnswer {
+        if let (
+            Self::PerItemChoice {
+                items,
+                choices,
+                bulk_labels,
+                ..
+            },
+            OperatorAnswer::MultipleChoice { value },
+        ) = (self, &answer)
+            && !bulk_labels.is_empty()
+            && bulk_labels.len() == choices.len()
+        {
+            let resolved = bulk_labels
+                .iter()
+                .position(|label| label == value)
+                .map(|index| &choices[index])
+                .or_else(|| choices.iter().find(|choice| *choice == value));
+            if let Some(choice) = resolved {
+                return OperatorAnswer::PerItemChoice {
+                    choices: items.iter().map(|item| (item.id.clone(), choice.clone())).collect(),
+                };
+            }
+        }
         match (self.option_labels(), answer) {
             (Some(labels), OperatorAnswer::MultipleChoice { value }) if value == labels.yes => {
                 OperatorAnswer::YesNo { value: true }
@@ -203,5 +228,55 @@ mod tests {
             AnswerOptionLabels::split_or_bypass().headings(),
             ("Split:".to_owned(), "Bypass limit:".to_owned())
         );
+    }
+
+    #[test]
+    fn per_item_bulk_labels_and_uniform_choices_fold_into_per_item_answer() {
+        use crate::types::OperatorChoiceItem;
+        use std::collections::BTreeMap;
+
+        let question = OperatorAnswerType::PerItemChoice {
+            items: vec![
+                OperatorChoiceItem::plain("C2", "First finding"),
+                OperatorChoiceItem::plain("C3", "Second finding"),
+            ],
+            choices: vec!["Accept: leave out of this PR".into(), "Fix in this PR".into()],
+            bulk_labels: vec!["Accept all".into(), "Fix all".into()],
+            subject: None,
+        };
+        let all_accept = OperatorAnswer::PerItemChoice {
+            choices: BTreeMap::from([
+                ("C2".into(), "Accept: leave out of this PR".into()),
+                ("C3".into(), "Accept: leave out of this PR".into()),
+            ]),
+        };
+        let all_fix = OperatorAnswer::PerItemChoice {
+            choices: BTreeMap::from([
+                ("C2".into(), "Fix in this PR".into()),
+                ("C3".into(), "Fix in this PR".into()),
+            ]),
+        };
+        assert_eq!(question.canonical_answer(choose("Accept all")), all_accept);
+        assert_eq!(
+            question.canonical_answer(choose("Accept: leave out of this PR")),
+            all_accept
+        );
+        assert_eq!(question.canonical_answer(choose("Fix all")), all_fix);
+        assert_eq!(question.canonical_answer(choose("Fix in this PR")), all_fix);
+        assert!(
+            question
+                .check_answer(&question.canonical_answer(choose("Unknown")))
+                .is_err()
+        );
+
+        // Without bulk_labels, a bare MultipleChoice stays untouched and is rejected.
+        let no_bulk = OperatorAnswerType::PerItemChoice {
+            items: vec![OperatorChoiceItem::plain("C2", "First finding")],
+            choices: vec!["In".into(), "Out".into()],
+            bulk_labels: vec![],
+            subject: None,
+        };
+        assert_eq!(no_bulk.canonical_answer(choose("In")), choose("In"));
+        assert!(no_bulk.check_answer(&no_bulk.canonical_answer(choose("In"))).is_err());
     }
 }

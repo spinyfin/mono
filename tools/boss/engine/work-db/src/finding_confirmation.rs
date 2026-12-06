@@ -22,10 +22,13 @@
 //! is written back onto the rejections ([`record_answer`]), where
 //! `boss report findings` reads it.
 
+use std::collections::BTreeMap;
+
 use super::*;
-use boss_pr_review::{ReviewFindingSeverity, parse_revision_findings};
+use boss_pr_review::{ParsedRevisionFinding, ReviewFindingSeverity, parse_revision_findings};
 use boss_protocol::{
-    ExecutionKind, FindingDisposition, OperatorAnswerType, OperatorChoiceOption, OperatorQuestion, RunDoneOutcome,
+    ExecutionKind, FindingDisposition, OperatorAnswerType, OperatorChoiceItem, OperatorChoiceOption, OperatorQuestion,
+    OperatorQuestionSubject, OperatorQuestionView, RunDoneOutcome,
 };
 
 pub(crate) const MIGRATION_ID: &str = "20261130_1900_finding_disposition_confirmation_question";
@@ -35,8 +38,15 @@ pub(crate) const MIGRATION_ID: &str = "20261130_1900_finding_disposition_confirm
 /// restores it to review.
 pub const CONFIRM_REJECTIONS: &str = "Confirm: the rejections stand";
 pub const OVERTURN_REJECTIONS: &str = "Overturn: fix the rejected findings";
-const CONFIRM_SCOPE: &str = "Confirm: accept the scope disposition";
-const REJECT_SCOPE: &str = "Reject: fix the finding in this PR";
+/// Per-finding choices for a `scope_disposition` decision card.
+pub const SCOPE_ACCEPT: &str = "Accept: leave out of this PR";
+pub const SCOPE_FIX: &str = "Fix in this PR";
+pub const SCOPE_BULK_ACCEPT_ALL: &str = "Accept all";
+pub const SCOPE_BULK_FIX_ALL: &str = "Fix all";
+/// Legacy multiple-choice labels retained so already-open cards stored before
+/// per-finding scope decisions still record answers cleanly.
+const LEGACY_CONFIRM_SCOPE: &str = "Confirm: accept the scope disposition";
+const LEGACY_REJECT_SCOPE: &str = "Reject: fix the finding in this PR";
 const CONFIRM_MIXED: &str = "Confirm: accept the scope dispositions and rejections";
 const REJECT_MIXED: &str = "Reject: fix the scoped and rejected findings";
 pub(crate) const RECOVERED_REVIEW_PROPOSAL: &str = "engine:finding_confirmation:in_review";
@@ -169,16 +179,29 @@ fn owed_rejections(
     Ok((rows, titles))
 }
 
-/// Whether `question` is the recognised confirm/overturn multiple-choice
-/// decision whose answers [`record_answer`] can map back onto rejections.
+/// Whether `answer_type` is an engine-owned per-finding scope-disposition
+/// decision whose answers map onto `pr_review_finding_dispositions` per finding.
+pub(crate) fn is_per_item_scope_decision(answer_type: &OperatorAnswerType) -> bool {
+    let OperatorAnswerType::PerItemChoice { choices, .. } = answer_type else {
+        return false;
+    };
+    choices.len() == 2 && choices.iter().any(|c| c == SCOPE_ACCEPT) && choices.iter().any(|c| c == SCOPE_FIX)
+}
+
+/// Whether `question` is the recognised confirm/overturn decision (either
+/// per-finding `PerItemChoice` for scope dispositions or `MultipleChoice`)
+/// whose answers [`record_answer`] / [`record_per_item_answer`] map back onto
+/// `pr_review_finding_dispositions`.
 pub(crate) fn is_confirmation_decision(question: &OperatorQuestion) -> bool {
-    [
-        (CONFIRM_REJECTIONS, OVERTURN_REJECTIONS),
-        (CONFIRM_SCOPE, REJECT_SCOPE),
-        (CONFIRM_MIXED, REJECT_MIXED),
-    ]
-    .into_iter()
-    .any(|pair| matches_choices(question, pair))
+    is_per_item_scope_decision(&question.answer_type)
+        || [
+            (CONFIRM_REJECTIONS, OVERTURN_REJECTIONS),
+            (SCOPE_ACCEPT, SCOPE_FIX),
+            (LEGACY_CONFIRM_SCOPE, LEGACY_REJECT_SCOPE),
+            (CONFIRM_MIXED, REJECT_MIXED),
+        ]
+        .into_iter()
+        .any(|pair| matches_choices(question, pair))
 }
 
 fn matches_choices(question: &OperatorQuestion, pair: (&str, &str)) -> bool {
@@ -186,6 +209,21 @@ fn matches_choices(question: &OperatorQuestion, pair: (&str, &str)) -> bool {
         return false;
     };
     choices.len() == 2 && choices.iter().any(|c| c == pair.0) && choices.iter().any(|c| c == pair.1)
+}
+
+fn is_pure_scope(owed: &[OwedRejection]) -> bool {
+    !owed.is_empty() && owed.iter().all(|r| r.disposition == boss_protocol::SCOPE_DISPOSITION)
+}
+
+fn matches_scope_confirmation(question: &OperatorQuestion, owed: &[OwedRejection]) -> bool {
+    if let OperatorAnswerType::PerItemChoice { items, choices, .. } = &question.answer_type {
+        return choices.len() == 2
+            && choices.iter().any(|c| c == SCOPE_ACCEPT)
+            && choices.iter().any(|c| c == SCOPE_FIX)
+            && owed.iter().all(|r| items.iter().any(|item| item.id == r.finding_id));
+    }
+    matches_choices(question, (SCOPE_ACCEPT, SCOPE_FIX))
+        || matches_choices(question, (LEGACY_CONFIRM_SCOPE, LEGACY_REJECT_SCOPE))
 }
 
 fn decision_choices(owed: &[OwedRejection]) -> (&'static str, &'static str) {
@@ -196,13 +234,304 @@ fn decision_choices(owed: &[OwedRejection]) -> (&'static str, &'static str) {
     if scopes == 0 {
         (CONFIRM_REJECTIONS, OVERTURN_REJECTIONS)
     } else if scopes == owed.len() {
-        (CONFIRM_SCOPE, REJECT_SCOPE)
+        (SCOPE_ACCEPT, SCOPE_FIX)
     } else {
         (CONFIRM_MIXED, REJECT_MIXED)
     }
 }
 
-fn format_owed_list(owed: &[OwedRejection], titles: &HashMap<String, boss_pr_review::ParsedRevisionFinding>) -> String {
+fn non_empty_trimmed(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Condense a finding's body into a single concise summary line.
+fn one_line_finding_summary(detail: &str) -> Option<String> {
+    let collapsed = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let first_sentence = trimmed.find(". ").map(|idx| &trimmed[..=idx]).unwrap_or(trimmed);
+    const MAX_CHARS: usize = 180;
+    if first_sentence.chars().count() <= MAX_CHARS {
+        return Some(first_sentence.to_owned());
+    }
+    let mut cut = String::new();
+    for word in first_sentence.split_whitespace() {
+        if !cut.is_empty() && cut.chars().count() + 1 + word.chars().count() + 1 > MAX_CHARS {
+            break;
+        }
+        if !cut.is_empty() {
+            cut.push(' ');
+        }
+        cut.push_str(word);
+    }
+    if cut.is_empty() {
+        let prefix: String = first_sentence.chars().take(MAX_CHARS - 1).collect();
+        Some(format!("{prefix}…"))
+    } else {
+        Some(format!("{cut}…"))
+    }
+}
+
+/// Extract the first GitHub PR review-comment or issue-comment URL from `texts`.
+fn extract_review_comment_url(texts: &[&str]) -> Option<String> {
+    for text in texts {
+        let mut cursor = *text;
+        while let Some(pos) = cursor.find("https://github.com/") {
+            let candidate = &cursor[pos..];
+            let end = candidate
+                .find(|ch: char| ch.is_whitespace() || matches!(ch, ')' | ']' | '>' | '"' | '\'' | ',' | ';'))
+                .unwrap_or(candidate.len());
+            let url = candidate[..end].trim_end_matches('.');
+            if let Some((_, fragment)) = url.split_once('#')
+                && url.contains("/pull/")
+                && (fragment.starts_with("discussion_r")
+                    || fragment.starts_with("pullrequestreview-")
+                    || fragment.starts_with("issuecomment-"))
+            {
+                return Some(url.to_owned());
+            }
+            cursor = &candidate[end..];
+        }
+    }
+    None
+}
+
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| haystack.contains(needle))
+}
+
+fn cites_separate_pr(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let has_pr_ref = text.contains("/pull/")
+        || lower.contains("mono#")
+        || text
+            .as_bytes()
+            .windows(2)
+            .any(|w| w[0] == b'#' && w[1].is_ascii_digit());
+    let has_separate_wording = contains_any(
+        &lower,
+        &[
+            "handled separately",
+            "tracked in",
+            "separate pr",
+            "follow-up pr",
+            "followup pr",
+            "landed in",
+            "already handled in",
+        ],
+    );
+    has_pr_ref && has_separate_wording
+}
+
+/// Per-finding recommendation grounded in concrete signals from the finding and
+/// worker evidence. Returns an explicit `"No recommendation."` (and `None`
+/// choice) whenever the engine has no clear basis rather than a generic prompt.
+fn scope_finding_recommendation(
+    finding: Option<&ParsedRevisionFinding>,
+    evidence: &str,
+) -> (String, Option<&'static str>) {
+    let title = finding.map_or("", |f| f.title.as_str());
+    let detail = finding.map_or("", |f| f.detail.as_str());
+    let rationale = finding.and_then(|f| f.resolution_rationale.as_deref()).unwrap_or("");
+    let combined = format!("{title}\n{detail}\n{rationale}\n{evidence}").to_ascii_lowercase();
+
+    let needs_production_data = contains_any(
+        &combined,
+        &[
+            "production calibration",
+            "production data",
+            "production snapshot",
+            "production database",
+            "production db",
+            "live production",
+            "prod data",
+            "prod snapshot",
+        ],
+    );
+    if needs_production_data {
+        return (
+            "Worker cannot do this: requires production data.".into(),
+            Some(SCOPE_ACCEPT),
+        );
+    }
+
+    let needs_external_access = contains_any(
+        &combined,
+        &[
+            "requires credentials",
+            "live credentials",
+            "external credentials",
+            "production credentials",
+            "requires human",
+            "requires operator",
+            "manual operator",
+            "cannot be run in this environment",
+            "cannot run in sandbox",
+            "sandbox prevents",
+        ],
+    );
+    if needs_external_access {
+        return (
+            "Worker cannot do this: requires external credentials or manual access.".into(),
+            Some(SCOPE_ACCEPT),
+        );
+    }
+
+    if cites_separate_pr(evidence) {
+        return (
+            "Tracked in a separate PR cited in the evidence.".into(),
+            Some(SCOPE_ACCEPT),
+        );
+    }
+
+    let finding_text = format!("{title}\n{detail}").to_ascii_lowercase();
+    let looks_automatable = contains_any(
+        &finding_text,
+        &[
+            "add a test",
+            "missing test",
+            "unit test",
+            "integration test",
+            "empty-input",
+            "described only in prose",
+            "rpc routing",
+            "end-to-end test",
+            "test coverage",
+            "missing coverage",
+        ],
+    );
+    if looks_automatable {
+        return ("Automatable in this PR.".into(), Some(SCOPE_FIX));
+    }
+
+    ("No recommendation.".into(), None)
+}
+
+fn resolve_question_subject(conn: &Connection, work_item_id: &str) -> Result<Option<OperatorQuestionSubject>> {
+    let task = query_task(conn, work_item_id)?;
+    let root_id = chain_helpers::chain_root(conn, work_item_id)?;
+    let root_task = if root_id == work_item_id {
+        None
+    } else {
+        query_task(conn, &root_id)?
+    };
+    let disposition_pr_url: Option<String> = conn
+        .query_row(
+            "SELECT pr_url FROM pr_review_finding_dispositions
+             WHERE work_item_id = ?1 AND pr_url IS NOT NULL AND TRIM(pr_url) <> ''
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+            [work_item_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let verdict_pr_url: Option<String> = conn
+        .query_row(
+            "SELECT b.pr_url
+             FROM pr_review_verdicts v
+             JOIN pr_review_batches b ON b.id = v.batch_id
+             WHERE v.revision_task_id = ?1 AND b.pr_url IS NOT NULL AND TRIM(b.pr_url) <> ''
+             ORDER BY v.created_at DESC LIMIT 1",
+            [work_item_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let pr_url = disposition_pr_url
+        .or_else(|| root_task.as_ref().and_then(|t| t.pr_url.clone()))
+        .or_else(|| task.as_ref().and_then(|t| t.pr_url.clone()))
+        .or(verdict_pr_url)
+        .and_then(|url| non_empty_trimmed(&url));
+    let pr_number = pr_url
+        .as_deref()
+        .and_then(boss_github::pr_url::pr_number_from_url)
+        .map(|n| n as i64);
+    let work_item_name = task
+        .as_ref()
+        .and_then(|t| non_empty_trimmed(&t.name))
+        .or_else(|| root_task.as_ref().and_then(|t| non_empty_trimmed(&t.name)));
+    let subject = OperatorQuestionSubject {
+        pr_number,
+        pr_url,
+        work_item_id: task.as_ref().map(|t| t.id.clone()),
+        work_item_name,
+    };
+    Ok((subject != OperatorQuestionSubject::default()).then_some(subject))
+}
+
+fn build_scope_decision_question(
+    owed: &[OwedRejection],
+    titles: &HashMap<String, ParsedRevisionFinding>,
+    subject: Option<OperatorQuestionSubject>,
+) -> OperatorQuestion {
+    let pr_url = subject.as_ref().and_then(|s| s.pr_url.as_deref());
+    let pr_number = subject.as_ref().and_then(|s| s.pr_number);
+    let items: Vec<OperatorChoiceItem> = owed
+        .iter()
+        .map(|r| {
+            let finding = titles.get(&r.finding_id);
+            let title = finding
+                .and_then(|f| non_empty_trimmed(&f.title))
+                .unwrap_or_else(|| r.finding_id.clone());
+            let detail = finding.map_or("", |f| f.detail.as_str());
+            let rationale = finding.and_then(|f| f.resolution_rationale.as_deref()).unwrap_or("");
+            let summary = one_line_finding_summary(detail);
+            let file = finding.and_then(|f| non_empty_trimmed(&f.file));
+            let evidence = non_empty_trimmed(&r.evidence);
+            let (recommendation, recommended_choice) = scope_finding_recommendation(finding, &r.evidence);
+            let comment_url = extract_review_comment_url(&[detail, rationale, &r.evidence]);
+            let (source_url, source_label) = if let Some(url) = comment_url {
+                (Some(url), Some("Review comment".to_owned()))
+            } else if let Some(url) = pr_url {
+                let label = pr_number.map_or_else(|| "PR review".to_owned(), |n| format!("PR #{n} review"));
+                (Some(url.to_owned()), Some(label))
+            } else {
+                (None, None)
+            };
+            OperatorChoiceItem::builder()
+                .id(r.finding_id.clone())
+                .label(title)
+                .severity(r.severity.clone())
+                .maybe_summary(summary)
+                .maybe_file(file)
+                .maybe_evidence(evidence)
+                .recommendation(recommendation)
+                .maybe_recommended_choice(recommended_choice.map(str::to_owned))
+                .maybe_source_url(source_url)
+                .maybe_source_label(source_label)
+                .build()
+        })
+        .collect();
+    let text = if items.len() == 1 {
+        let first = &owed[0];
+        format!(
+            "Decide whether to leave finding {} ({}) out of this PR?",
+            first.finding_id, first.severity
+        )
+    } else {
+        format!(
+            "Decide whether to leave {} review findings out of this PR?",
+            items.len()
+        )
+    };
+    let explanation = "The revision proposes leaving the listed review findings out of this PR. \
+                       Accepting a finding records it as deferred scope with the worker's evidence; \
+                       requiring a fix resumes this revision with only the rejected findings in scope."
+        .to_owned();
+    OperatorQuestion {
+        text,
+        answer_type: OperatorAnswerType::PerItemChoice {
+            items,
+            choices: vec![SCOPE_ACCEPT.to_owned(), SCOPE_FIX.to_owned()],
+            bulk_labels: vec![SCOPE_BULK_ACCEPT_ALL.to_owned(), SCOPE_BULK_FIX_ALL.to_owned()],
+            subject,
+        },
+        explanation,
+    }
+}
+
+fn format_owed_list(owed: &[OwedRejection], titles: &HashMap<String, ParsedRevisionFinding>) -> String {
     owed.iter()
         .map(|r| {
             let finding = titles.get(&r.finding_id);
@@ -221,10 +550,7 @@ fn format_owed_list(owed: &[OwedRejection], titles: &HashMap<String, boss_pr_rev
         .join("\n")
 }
 
-fn decision_explanation(
-    owed: &[OwedRejection],
-    titles: &HashMap<String, boss_pr_review::ParsedRevisionFinding>,
-) -> String {
+fn decision_explanation(owed: &[OwedRejection], titles: &HashMap<String, ParsedRevisionFinding>) -> String {
     let list = format_owed_list(owed, titles);
     let (confirm, reject) = decision_choices(owed);
     if confirm == CONFIRM_MIXED {
@@ -244,12 +570,11 @@ fn decision_explanation(
             format_owed_list(&rejections, titles)
         );
     }
-    if confirm == CONFIRM_SCOPE {
+    if confirm == SCOPE_ACCEPT {
         return format!(
-            "Context:\nThe revision proposes leaving review findings out of this PR. Check the finding and evidence before deciding.\n\
-             {CONFIRM_SCOPE}: accept the recorded dispositions and allow the PR to proceed.\n\
-             {REJECT_SCOPE}: resume the revision to fix these findings in this PR.\n\
-             Recommendation:\nConfirm if the evidence justifies the scope; reject if the finding must be fixed here.\n\
+            "Context:\nThe revision proposes leaving review findings out of this PR.\n\
+             {SCOPE_ACCEPT}: record the accepted finding as deferred scope with its evidence.\n\
+             {SCOPE_FIX}: resume the revision to fix the rejected finding in this PR.\n\
              Details:\n{list}"
         );
     }
@@ -266,25 +591,15 @@ fn decision_explanation(
 /// Build the engine-owned confirm/overturn decision covering `owed`.
 fn build_decision_question(
     owed: &[OwedRejection],
-    titles: &HashMap<String, boss_pr_review::ParsedRevisionFinding>,
+    titles: &HashMap<String, ParsedRevisionFinding>,
+    subject: Option<OperatorQuestionSubject>,
 ) -> OperatorQuestion {
+    if is_pure_scope(owed) {
+        return build_scope_decision_question(owed, titles, subject);
+    }
     let (confirm, reject) = decision_choices(owed);
     let text = if confirm == CONFIRM_MIXED {
         "Accept the scope dispositions and confirm the other findings were wrongly raised?".into()
-    } else if confirm == CONFIRM_SCOPE {
-        let first = owed
-            .iter()
-            .find(|r| r.disposition == boss_protocol::SCOPE_DISPOSITION)
-            .unwrap_or(&owed[0]);
-        let rest = if owed.len() > 1 {
-            format!(" and {} more", owed.len() - 1)
-        } else {
-            String::new()
-        };
-        format!(
-            "Accept leaving finding {} ({}){rest} out of this PR?",
-            first.finding_id, first.severity
-        )
     } else {
         "Confirm that these review findings were wrongly raised?".into()
     };
@@ -296,6 +611,29 @@ fn build_decision_question(
         ]),
         explanation: decision_explanation(owed, titles),
     }
+}
+
+/// Replace a worker-submitted scope-disposition confirmation question with the
+/// canonical engine-owned structured `PerItemChoice` question so the card
+/// always carries every finding's id, severity, title, summary, evidence,
+/// source link, and per-finding recommendation.
+pub(crate) fn resolve_stored_question(
+    conn: &Connection,
+    execution_id: &str,
+    question: &OperatorQuestion,
+) -> Result<OperatorQuestion> {
+    let Some(execution) = query_execution(conn, execution_id)? else {
+        return Ok(question.clone());
+    };
+    if execution.kind != ExecutionKind::RevisionImplementation {
+        return Ok(question.clone());
+    }
+    let (owed, titles) = owed_rejections(conn, &execution.work_item_id)?;
+    if is_pure_scope(&owed) && matches_scope_confirmation(question, &owed) {
+        let subject = resolve_question_subject(conn, &execution.work_item_id)?;
+        return Ok(build_scope_decision_question(&owed, &titles, subject));
+    }
+    Ok(question.clone())
 }
 
 /// The refusal for a revision run that declares itself done or blocked without
@@ -321,15 +659,19 @@ pub(crate) fn refuse_unconfirmed_finish(
         }
         return Ok(None);
     }
-    let decision = build_decision_question(&owed, &titles);
+    let subject = resolve_question_subject(conn, &execution.work_item_id)?;
+    let decision = build_decision_question(&owed, &titles, subject);
     let (confirm, reject) = decision_choices(&owed);
-    let explanation = decision.explanation;
-    let question_text = decision.text;
-    if outcome == RunDoneOutcome::Blocked
-        && question.is_some_and(|question| matches_choices(question, (confirm, reject)))
-    {
+    let matches_required = if is_pure_scope(&owed) {
+        question.is_some_and(|q| matches_scope_confirmation(q, &owed))
+    } else {
+        question.is_some_and(|q| matches_choices(q, (confirm, reject)))
+    };
+    if outcome == RunDoneOutcome::Blocked && matches_required {
         return Ok(None);
     }
+    let explanation = decision_explanation(&owed, &titles);
+    let question_text = decision.text;
     let lead = match (outcome, question) {
         (RunDoneOutcome::Blocked, Some(_)) => {
             "the blocked question's choices do not match the required confirm/overturn decision \
@@ -451,7 +793,8 @@ pub(crate) fn raise_engine_decision_in_tx(
     {
         return Ok(None);
     }
-    let question = build_decision_question(&owed, &titles);
+    let subject = resolve_question_subject(tx, &execution.work_item_id)?;
+    let question = build_decision_question(&owed, &titles, subject);
     // A historical completed revision must park before insertion: the
     // ordinary question writer deliberately refuses in-review items.
     if recovering_scope {
@@ -513,14 +856,17 @@ pub(crate) fn raise_engine_decision_in_tx(
 
 /// Whether the choice accepts all dispositions covered by the decision.
 pub(crate) fn is_confirm_answer(choice: &str) -> bool {
-    matches!(choice, CONFIRM_SCOPE | CONFIRM_REJECTIONS | CONFIRM_MIXED)
+    matches!(
+        choice,
+        SCOPE_ACCEPT | LEGACY_CONFIRM_SCOPE | CONFIRM_REJECTIONS | CONFIRM_MIXED
+    )
 }
 
 /// Store the owner's answer on every disposition the decision covers.
 pub(crate) fn record_answer(tx: &Connection, question_id: &str, choice: &str, now: &str) -> Result<()> {
     let answer = match choice {
-        CONFIRM_REJECTIONS | CONFIRM_SCOPE | CONFIRM_MIXED => ANSWER_CONFIRMED,
-        OVERTURN_REJECTIONS | REJECT_SCOPE | REJECT_MIXED => ANSWER_OVERTURNED,
+        CONFIRM_REJECTIONS | SCOPE_ACCEPT | LEGACY_CONFIRM_SCOPE | CONFIRM_MIXED => ANSWER_CONFIRMED,
+        OVERTURN_REJECTIONS | SCOPE_FIX | LEGACY_REJECT_SCOPE | REJECT_MIXED => ANSWER_OVERTURNED,
         _ => return Ok(()),
     };
     tx.execute(
@@ -530,6 +876,238 @@ pub(crate) fn record_answer(tx: &Connection, question_id: &str, choice: &str, no
         params![question_id, answer, now],
     )?;
     Ok(())
+}
+
+/// Store the owner's per-finding answers on `pr_review_finding_dispositions`.
+pub(crate) fn record_per_item_answer(
+    tx: &Connection,
+    question_id: &str,
+    choices: &BTreeMap<String, String>,
+    now: &str,
+) -> Result<()> {
+    for (finding_id, choice) in choices {
+        let answer = match choice.as_str() {
+            SCOPE_ACCEPT | LEGACY_CONFIRM_SCOPE => ANSWER_CONFIRMED,
+            SCOPE_FIX | LEGACY_REJECT_SCOPE => ANSWER_OVERTURNED,
+            _ => continue,
+        };
+        tx.execute(
+            "UPDATE pr_review_finding_dispositions
+             SET owner_answer = ?2, owner_answered_at = ?3, updated_at = ?3
+             WHERE confirmation_question_id = ?1 AND finding_id = ?4 AND owner_answer IS NULL",
+            params![question_id, answer, now, finding_id],
+        )?;
+    }
+    Ok(())
+}
+
+fn sanitize_marker_field(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ").replace('"', "'")
+}
+
+/// Outcome of applying a per-finding scope-disposition answer to a revision task.
+pub(crate) struct PerItemScopeAnswerOutcome {
+    pub minted_execution: bool,
+    pub dispatch_work_item_id: Option<String>,
+    pub touched_work_item_ids: Vec<String>,
+}
+
+/// Inputs for [`apply_per_item_answer_in_tx`].
+#[derive(bon::Builder)]
+pub(crate) struct PerItemScopeAnswerInput<'a> {
+    pub task: &'a Task,
+    pub question: &'a OperatorQuestionView,
+    pub proposal_id: &'a str,
+    pub selected: &'a BTreeMap<String, String>,
+    pub timestamp: &'a str,
+    pub options: crate::prerequisite_question::RestartOptions<'a>,
+    pub attribution: crate::task_status_audit::WriteAttribution<'a>,
+}
+
+/// Apply a per-finding scope-disposition answer inside the answer transaction:
+/// - Accepted findings are recorded as deferred scope (`work_attention_items` of
+///   kind `deferred_scope` + `[deferred-scope]` audit line with the worker's evidence).
+/// - If any finding was rejected (`Fix in this PR`), resumes the revision with
+///   **only the rejected findings in scope** in the recorded answer block.
+/// - If all findings were accepted: restores a recovered `in_review` revision to
+///   `in_review`, or resumes a running revision with all deferrals recorded.
+pub(crate) fn apply_per_item_answer_in_tx(
+    pending: &mut crate::event_publish::PendingEvents,
+    tx: &rusqlite::Transaction<'_>,
+    input: PerItemScopeAnswerInput<'_>,
+) -> Result<PerItemScopeAnswerOutcome> {
+    let PerItemScopeAnswerInput {
+        task,
+        question,
+        proposal_id,
+        selected,
+        timestamp,
+        options,
+        attribution,
+    } = input;
+    let OperatorAnswerType::PerItemChoice { items, .. } = &question.answer_type else {
+        anyhow::bail!("apply_per_item_answer_in_tx called for non-per-item question");
+    };
+    let mut accepted: Vec<&OperatorChoiceItem> = Vec::new();
+    let mut rejected: Vec<&OperatorChoiceItem> = Vec::new();
+    for item in items {
+        match selected.get(&item.id).map(String::as_str) {
+            Some(SCOPE_ACCEPT | LEGACY_CONFIRM_SCOPE) => accepted.push(item),
+            Some(SCOPE_FIX | LEGACY_REJECT_SCOPE) => rejected.push(item),
+            _ => {}
+        }
+    }
+
+    let epoch = options
+        .now
+        .parse::<i64>()
+        .unwrap_or_else(|_| boss_engine_utils::epoch_time::now_epoch_secs());
+    let deferred_execution_id: Option<String> =
+        if !question.execution_id.is_empty() && query_execution(tx, &question.execution_id)?.is_some() {
+            Some(question.execution_id.clone())
+        } else {
+            tx.query_row(
+                "SELECT id FROM work_executions WHERE work_item_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 1",
+                [&task.id],
+                |row| row.get(0),
+            )
+            .optional()?
+        };
+
+    let mut audit_lines = Vec::new();
+    for item in &accepted {
+        let evidence_raw = item
+            .evidence
+            .clone()
+            .or_else(|| {
+                tx.query_row(
+                    "SELECT evidence FROM pr_review_finding_dispositions
+                     WHERE confirmation_question_id = ?1 AND finding_id = ?2
+                     ORDER BY created_at DESC, id DESC LIMIT 1",
+                    params![&question.id, &item.id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+            })
+            .unwrap_or_else(|| "Accepted as deferred scope by the repo owner.".to_owned());
+        let severity = item.severity.as_deref().unwrap_or("review");
+        let summary_field = sanitize_marker_field(&format!("{} [{severity}] {}", item.id, item.label));
+        let reason_field = sanitize_marker_field(&evidence_raw);
+        let marker_line = format!(
+            "{} summary=\"{summary_field}\" reason=\"{reason_field}\"",
+            crate::deferred_scope::DEFERRED_SCOPE_MARKER
+        );
+        if let Some(exec_id) = deferred_execution_id.as_deref() {
+            let body = format!(
+                "Repo owner accepted leaving finding `{}` ([{severity}] {}) out of this PR.\n\n\
+                 - finding: `{}` — {}\n\
+                 - evidence: {}\n\
+                 - execution: `{exec_id}`\n\n\
+                 Marker (verbatim):\n\n```\n{marker_line}\n```\n\n\
+                 Decide whether to create a followup task for this deferred finding, or close \
+                 the item once no further tracking is needed.",
+                item.id,
+                item.label,
+                item.id,
+                item.label,
+                evidence_raw.trim(),
+            );
+            let input = CreateAttentionItemInput::builder()
+                .execution_id(exec_id.to_owned())
+                .kind(crate::deferred_scope::DEFERRED_SCOPE_ATTENTION_KIND.to_owned())
+                .title(format!("Deferred scope: {} — {}", item.id, item.label))
+                .body_markdown(body)
+                .build();
+            let _ = crate::workitems::insert_attention_item_row(tx, &input)?;
+        }
+        audit_lines.push(crate::deferred_scope::render_audit_line(
+            epoch,
+            &crate::deferred_scope::DeferredScopeItem {
+                marker_line,
+                parse_warning: None,
+            },
+        ));
+    }
+
+    let mut block = format!(
+        "\n\n---\n\n## Recorded answer ({timestamp})\n\n\
+         - **Question:** {}\n\
+         - **Asked by run:** `{}`\n\n\
+         ### Per-finding decisions\n\n",
+        question.text, question.execution_id
+    );
+    for item in items {
+        let choice = selected.get(&item.id).map(String::as_str).unwrap_or("");
+        let severity = item.severity.as_deref().unwrap_or("review");
+        block.push_str(&format!("- **{} [{}] {}:** {choice}\n", item.id, severity, item.label));
+    }
+    if !rejected.is_empty() {
+        block.push_str("\n### Required to fix in this PR (in scope)\n\n");
+        for item in &rejected {
+            let severity = item.severity.as_deref().unwrap_or("review");
+            let summary_suffix = item.summary.as_deref().map(|s| format!(" — {s}")).unwrap_or_default();
+            block.push_str(&format!(
+                "- **{} [{}] {}**{summary_suffix}\n",
+                item.id, severity, item.label
+            ));
+        }
+        if !accepted.is_empty() {
+            block.push_str("\n### Accepted as deferred scope (out of scope — do not fix)\n\n");
+            for item in &accepted {
+                let severity = item.severity.as_deref().unwrap_or("review");
+                let ev = item.evidence.as_deref().unwrap_or("");
+                block.push_str(&format!(
+                    "- **{} [{}] {}** (recorded as deferred scope; evidence: {ev})\n",
+                    item.id, severity, item.label
+                ));
+            }
+        }
+        block.push_str(
+            "\nFix ONLY the findings listed under **Required to fix in this PR (in scope)** above. \
+             Do not re-propose a disposition for rejected findings, and do not modify code for findings \
+             accepted as deferred scope.\n",
+        );
+    } else {
+        block.push_str(
+            "\nAll listed scope dispositions were accepted by the repo owner and recorded as deferred scope \
+             with their evidence. Do not modify code for them or re-ask about them.\n",
+        );
+    }
+    for line in &audit_lines {
+        block.push_str(line);
+    }
+    if !audit_lines.is_empty() {
+        block.push('\n');
+    }
+
+    if rejected.is_empty() && proposal_id == RECOVERED_REVIEW_PROPOSAL {
+        crate::task_status_audit::execute(
+            tx,
+            "finding_confirmation",
+            attribution.actor,
+            "UPDATE tasks SET status = 'in_review', blocked_reason = NULL, blocked_detail = NULL,
+             description = description || ?2, updated_at = ?3, last_status_actor = ?4 WHERE id = ?1",
+            params![task.id, block, options.now, attribution.actor],
+        )?;
+        cascade_dependents_after_prereq_status_change(pending, tx, &task.id, "in_review", options.now)?;
+        stage_task_board_change(pending, tx, &task.id)?;
+        let root = chain_helpers::chain_root(tx, &task.id)?;
+        stage_task_board_change(pending, tx, &root)?;
+        return Ok(PerItemScopeAnswerOutcome {
+            minted_execution: false,
+            dispatch_work_item_id: None,
+            touched_work_item_ids: vec![task.id.clone()],
+        });
+    }
+
+    let restart = crate::pr_flow::restart_after_answer_from(pending, tx, task, question, &block, options, attribution)?;
+    Ok(PerItemScopeAnswerOutcome {
+        minted_execution: restart.minted,
+        dispatch_work_item_id: restart.dispatch_work_item_id,
+        touched_work_item_ids: Vec::new(),
+    })
 }
 
 #[cfg(test)]
@@ -699,7 +1277,7 @@ mod tests {
 
     #[test]
     fn scope_disposition_requires_owner_confirmation() {
-        for choice in [CONFIRM_SCOPE, REJECT_SCOPE] {
+        for choice in [SCOPE_ACCEPT, SCOPE_FIX] {
             let mut review = high_deferred_scope(true);
             review.findings[0].severity = ReviewFindingSeverity::Medium;
             let (db, revision_id, execution_id, _) = fixture_for_review("scope-owner", &review);
@@ -715,7 +1293,7 @@ mod tests {
             let refusal = run_done(&db, &revision_id, &execution_id, RunDoneOutcome::Delivered, None)
                 .expect_err("scope decisions cannot bypass the owner");
             assert!(
-                refusal.contains(CONFIRM_SCOPE) && refusal.contains(REJECT_SCOPE),
+                refusal.contains(SCOPE_ACCEPT) && refusal.contains(SCOPE_FIX),
                 "{refusal}"
             );
 
@@ -728,7 +1306,7 @@ mod tests {
                 "scope-wrong-question",
             )
             .expect_err("scope confirmation must ask about scope, not claim the finding is wrong");
-            assert!(wrong_question.contains(CONFIRM_SCOPE), "{wrong_question}");
+            assert!(wrong_question.contains(SCOPE_ACCEPT), "{wrong_question}");
 
             // Reproduce rows left by an older engine: review finished, scope
             // recorded without a confirmation, no question or attention.
@@ -752,8 +1330,33 @@ mod tests {
             assert_eq!(questions.len(), 1, "reconciliation is idempotent");
             let question = &questions[0].question;
             assert!(question.text.contains("C1 (medium)"), "{}", question.text);
-            assert!(question.explanation.contains("Evidence:"));
-            assert!(question.explanation.contains(&review.findings[0].detail));
+            let OperatorAnswerType::PerItemChoice {
+                items,
+                choices,
+                bulk_labels,
+                subject,
+            } = &question.answer_type
+            else {
+                panic!("scope confirmation must be a structured PerItemChoice");
+            };
+            assert_eq!(choices, &[SCOPE_ACCEPT, SCOPE_FIX]);
+            assert_eq!(bulk_labels, &[SCOPE_BULK_ACCEPT_ALL, SCOPE_BULK_FIX_ALL]);
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].id, "C1");
+            assert_eq!(items[0].severity.as_deref(), Some("medium"));
+            assert_eq!(items[0].label, review.findings[0].title);
+            assert!(items[0].summary.as_deref().is_some_and(|s| !s.is_empty()));
+            assert!(
+                items[0]
+                    .evidence
+                    .as_deref()
+                    .is_some_and(|e| e.contains("src/lib.rs:42"))
+            );
+            assert_eq!(
+                items[0].source_url.as_deref(),
+                Some("https://github.com/org/repo/pull/42")
+            );
+            assert_eq!(subject.as_ref().and_then(|s| s.pr_number), Some(42));
             let task = query_task(&db.connect().unwrap(), &revision_id).unwrap().unwrap();
             let tree = db.get_work_tree(&task.product_id).unwrap();
             let root = tree
@@ -771,12 +1374,17 @@ mod tests {
             );
             assert_ne!(root.review_section, Some(boss_protocol::ReviewSection::AiReview));
 
-            db.answer_operator_question(&question.id, OperatorAnswer::MultipleChoice { value: choice.into() })
-                .unwrap();
+            db.answer_operator_question(
+                &question.id,
+                OperatorAnswer::PerItemChoice {
+                    choices: BTreeMap::from([("C1".into(), choice.into())]),
+                },
+            )
+            .unwrap();
             let row = &db.list_finding_dispositions_for_work_item(&revision_id).unwrap()[0];
             assert_eq!(
                 row.owner_answer.as_deref(),
-                Some(if choice == CONFIRM_SCOPE {
+                Some(if choice == SCOPE_ACCEPT {
                     ANSWER_CONFIRMED
                 } else {
                     ANSWER_OVERTURNED
@@ -785,7 +1393,7 @@ mod tests {
             let task = query_task(&db.connect().unwrap(), &revision_id).unwrap().unwrap();
             assert_eq!(
                 task.status,
-                if choice == CONFIRM_SCOPE {
+                if choice == SCOPE_ACCEPT {
                     TaskStatus::InReview
                 } else {
                     TaskStatus::Todo
@@ -793,6 +1401,15 @@ mod tests {
                 "confirm restores a delivered revision; reject resumes the fix"
             );
             assert!(task.description.contains(choice));
+            let deferred = db
+                .list_open_deferred_scope_attentions_for_product(&task.product_id)
+                .unwrap();
+            if choice == SCOPE_ACCEPT {
+                assert_eq!(deferred.len(), 1, "accepted scope disposition records deferred scope");
+                assert!(task.description.contains(crate::deferred_scope::DEFERRED_SCOPE_MARKER));
+            } else {
+                assert!(deferred.is_empty(), "rejected scope disposition records no deferral");
+            }
             let tree = db.get_work_tree(&task.product_id).unwrap();
             let root = tree
                 .chores
@@ -805,6 +1422,295 @@ mod tests {
             );
             db.reconcile_stale_attention_signals().unwrap();
             assert_eq!(db.list_operator_questions(&revision_id).unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn two_finding_scope_decision_mixed_and_all_accept_answers() {
+        let two_scope_review = || {
+            ReviewResult {
+            pr_url: "https://github.com/spinyfin/mono/pull/4315".into(),
+            head_sha: "cafebabe".into(),
+            summary: "Two scope findings.".into(),
+            revision_warranted: true,
+            findings: vec![
+                ReviewFinding::builder()
+                    .id("C2")
+                    .sources(vec!["claude_reviewer".into()])
+                    .severity(ReviewFindingSeverity::High)
+                    .category(ReviewFindingCategory::DeferredScope)
+                    .file("tools/boss/engine/core/src/coordinator.rs")
+                    .title("Full-stack gaps (coordinator RPC routing, dispatcher/ACP turn, real-turn usage) described only in prose, no engine deferral")
+                    .detail("Integration tests skip coordinator RPC routing and ACP turn execution. Add an integration test or record a scope deferral.")
+                    .confidence(ReviewFindingConfidence::High)
+                    .required_resolution(ReviewFindingResolution::ScopeDisposition)
+                    .resolution_rationale("Cite src/coordinator.rs:42 and explain what remains deferred.")
+                    .build(),
+                ReviewFinding::builder()
+                    .id("C3")
+                    .sources(vec!["codex_reviewer".into()])
+                    .severity(ReviewFindingSeverity::High)
+                    .category(ReviewFindingCategory::DeferredScope)
+                    .file("tools/boss/docs/calibration.md")
+                    .title("Production calibration snapshot not performed and not recorded as an engine deferral")
+                    .detail("Production calibration snapshot requires live production database metrics. See https://github.com/spinyfin/mono/pull/4315#discussion_r987654.")
+                    .confidence(ReviewFindingConfidence::High)
+                    .required_resolution(ReviewFindingResolution::ScopeDisposition)
+                    .resolution_rationale("Cite src/coordinator.rs:42 if production calibration cannot run here.")
+                    .build(),
+            ],
+            regression_check: RegressionCheck {
+                performed: true,
+                suspected_deletions: vec![],
+            },
+        }
+        };
+
+        // Case 1: Mixed answer — reject C2 (fix in PR), accept C3 (leave out -> deferred scope).
+        {
+            let review = two_scope_review();
+            let (db, revision_id, execution_id, _) = fixture_for_review("mixed-per-finding", &review);
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE tasks SET pr_url = 'https://github.com/spinyfin/mono/pull/4315' WHERE pr_url IS NOT NULL",
+                    [],
+                )
+                .unwrap();
+            for (finding_id, evidence) in [
+                (
+                    "C2",
+                    "Coordinator RPC routing harness is partial at src/coordinator.rs:42; left as prose in PR body.",
+                ),
+                (
+                    "C3",
+                    "Production calibration snapshot needs live production data unavailable in sandbox; src/coordinator.rs:42.",
+                ),
+            ] {
+                let payload = serde_json::to_string(&FindingDispositionProposalPayload {
+                    finding_id: finding_id.into(),
+                    disposition: FindingDisposition::ScopeDisposition,
+                    evidence: evidence.into(),
+                })
+                .unwrap();
+                db.submit_worker_proposal(SubmitWorkerProposalInput {
+                    execution_id: &execution_id,
+                    work_item_id: &revision_id,
+                    kind: ProposalKind::FindingDisposition,
+                    payload_json: &payload,
+                    idempotency_key: &format!("disp-{finding_id}"),
+                })
+                .unwrap()
+                .unwrap();
+            }
+
+            // Worker submits blocked with the refusal's multiple-choice labels; engine upgrades it
+            // to the canonical structured PerItemChoice question.
+            let worker_q = OperatorQuestion {
+                text: "Decide whether to leave 2 review findings out of this PR?".into(),
+                answer_type: OperatorAnswerType::multiple_choice(vec![
+                    OperatorChoiceOption::resume(SCOPE_ACCEPT),
+                    OperatorChoiceOption::resume(SCOPE_FIX),
+                ]),
+                explanation: "Context:\nScope dispositions owed.".into(),
+            };
+            run_done(
+                &db,
+                &revision_id,
+                &execution_id,
+                RunDoneOutcome::Blocked,
+                Some(worker_q.clone()),
+            )
+            .unwrap();
+            db.record_worker_awaiting_operator_answer(&execution_id, "needs owner", &worker_q)
+                .unwrap();
+
+            let stored = &db.list_operator_questions(&revision_id).unwrap()[0].question;
+            assert!(
+                !stored.text.contains("and 1 more"),
+                "must never hide findings behind 'and N more': {}",
+                stored.text
+            );
+            assert!(
+                !stored.explanation.contains("Confirm if the evidence justifies"),
+                "generic recommendation must be removed: {}",
+                stored.explanation
+            );
+            let OperatorAnswerType::PerItemChoice {
+                items,
+                choices,
+                bulk_labels,
+                subject,
+            } = &stored.answer_type
+            else {
+                panic!("expected canonical PerItemChoice, got {:?}", stored.answer_type);
+            };
+            assert_eq!(choices, &[SCOPE_ACCEPT, SCOPE_FIX]);
+            assert_eq!(bulk_labels, &[SCOPE_BULK_ACCEPT_ALL, SCOPE_BULK_FIX_ALL]);
+            assert_eq!(subject.as_ref().and_then(|s| s.pr_number), Some(4315));
+            assert_eq!(items.len(), 2);
+
+            // C2: high, automatable locally -> recommends Fix in this PR; links to PR #4315 review.
+            assert_eq!(items[0].id, "C2");
+            assert_eq!(items[0].severity.as_deref(), Some("high"));
+            assert!(items[0].label.contains("Full-stack gaps"));
+            assert!(items[0].summary.as_deref().unwrap().contains("Integration tests skip"));
+            assert!(items[0].evidence.as_deref().unwrap().contains("src/coordinator.rs:42"));
+            assert_eq!(items[0].recommended_choice.as_deref(), Some(SCOPE_FIX));
+            assert!(items[0].recommendation.as_deref().unwrap().contains("Automatable"));
+            assert_eq!(
+                items[0].source_url.as_deref(),
+                Some("https://github.com/spinyfin/mono/pull/4315")
+            );
+
+            // C3: high, production calibration -> recommends Accept; links directly to review comment URL.
+            assert_eq!(items[1].id, "C3");
+            assert_eq!(items[1].severity.as_deref(), Some("high"));
+            assert!(items[1].label.contains("Production calibration snapshot"));
+            assert!(
+                items[1]
+                    .summary
+                    .as_deref()
+                    .unwrap()
+                    .contains("live production database")
+            );
+            assert!(items[1].evidence.as_deref().unwrap().contains("live production data"));
+            assert_eq!(items[1].recommended_choice.as_deref(), Some(SCOPE_ACCEPT));
+            assert!(
+                items[1]
+                    .recommendation
+                    .as_deref()
+                    .unwrap()
+                    .contains("requires production data")
+            );
+            assert_eq!(
+                items[1].source_url.as_deref(),
+                Some("https://github.com/spinyfin/mono/pull/4315#discussion_r987654")
+            );
+            assert_eq!(items[1].source_label.as_deref(), Some("Review comment"));
+
+            // Answer: fix C2 in PR, accept leaving C3 out.
+            db.answer_operator_question(
+                &stored.id,
+                OperatorAnswer::PerItemChoice {
+                    choices: BTreeMap::from([("C2".into(), SCOPE_FIX.into()), ("C3".into(), SCOPE_ACCEPT.into())]),
+                },
+            )
+            .unwrap();
+
+            let rows = db.list_finding_dispositions_for_work_item(&revision_id).unwrap();
+            let c2 = rows.iter().find(|r| r.finding_id == "C2").unwrap();
+            let c3 = rows.iter().find(|r| r.finding_id == "C3").unwrap();
+            assert_eq!(c2.owner_answer.as_deref(), Some(ANSWER_OVERTURNED));
+            assert_eq!(c3.owner_answer.as_deref(), Some(ANSWER_CONFIRMED));
+
+            // Revision resumed into Todo with ONLY C2 under Required to fix, and C3 recorded as deferred scope.
+            let task = query_task(&db.connect().unwrap(), &revision_id).unwrap().unwrap();
+            assert_eq!(task.status, TaskStatus::Todo);
+            let (_, required_section) = task
+                .description
+                .split_once("### Required to fix in this PR (in scope)")
+                .expect("required-to-fix section missing");
+            let (only_required, accepted_section) = required_section
+                .split_once("### Accepted as deferred scope")
+                .expect("accepted-deferred section missing");
+            assert!(
+                only_required.contains("C2"),
+                "rejected C2 must be in scope: {only_required}"
+            );
+            assert!(
+                !only_required.contains("C3"),
+                "accepted C3 must NOT be in fix scope: {only_required}"
+            );
+            assert!(accepted_section.contains("C3"), "{accepted_section}");
+            assert!(accepted_section.contains("live production data"), "{accepted_section}");
+
+            let deferred = db
+                .list_open_deferred_scope_attentions_for_product(&task.product_id)
+                .unwrap();
+            assert_eq!(deferred.len(), 1, "only accepted C3 should become deferred scope");
+            assert!(deferred[0].item.title.contains("C3"));
+            assert!(deferred[0].item.body_markdown.contains("live production data"));
+        }
+
+        // Case 2: All-accept via bulk convenience label `"Accept all"` on a recovered in_review revision.
+        {
+            let review = two_scope_review();
+            let (db, revision_id, execution_id, _) = fixture_for_review("all-accept-bulk", &review);
+            for (finding_id, evidence) in [
+                ("C2", "Tracked separately at src/coordinator.rs:42."),
+                ("C3", "Production data unavailable at src/coordinator.rs:42."),
+            ] {
+                let payload = serde_json::to_string(&FindingDispositionProposalPayload {
+                    finding_id: finding_id.into(),
+                    disposition: FindingDisposition::ScopeDisposition,
+                    evidence: evidence.into(),
+                })
+                .unwrap();
+                db.submit_worker_proposal(SubmitWorkerProposalInput {
+                    execution_id: &execution_id,
+                    work_item_id: &revision_id,
+                    kind: ProposalKind::FindingDisposition,
+                    payload_json: &payload,
+                    idempotency_key: &format!("disp-{finding_id}"),
+                })
+                .unwrap()
+                .unwrap();
+            }
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+                [&execution_id],
+            )
+            .unwrap();
+            conn.execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&revision_id])
+                .unwrap();
+            drop(conn);
+            db.reconcile_stale_attention_signals().unwrap();
+            let stored = &db.list_operator_questions(&revision_id).unwrap()[0].question;
+
+            // Existing single-choice bulk CLI path folds `"Accept all"` into per-item accept for both.
+            db.answer_operator_question(
+                &stored.id,
+                OperatorAnswer::MultipleChoice {
+                    value: SCOPE_BULK_ACCEPT_ALL.into(),
+                },
+            )
+            .unwrap();
+
+            let rows = db.list_finding_dispositions_for_work_item(&revision_id).unwrap();
+            assert!(rows.iter().all(|r| r.owner_answer.as_deref() == Some(ANSWER_CONFIRMED)));
+            let task = query_task(&db.connect().unwrap(), &revision_id).unwrap().unwrap();
+            assert_eq!(task.status, TaskStatus::InReview);
+            let deferred = db
+                .list_open_deferred_scope_attentions_for_product(&task.product_id)
+                .unwrap();
+            assert_eq!(
+                deferred.len(),
+                2,
+                "both accepted findings must be recorded as deferred scope"
+            );
+            assert!(deferred.iter().any(|d| d.item.title.contains("C2")));
+            assert!(deferred.iter().any(|d| d.item.title.contains("C3")));
+        }
+
+        // Case 3: Ambiguous finding with no basis gets explicit "No recommendation." and no recommended_choice.
+        {
+            let (rec, choice) = scope_finding_recommendation(
+                Some(
+                    &ParsedRevisionFinding::builder()
+                        .id("C9")
+                        .severity(ReviewFindingSeverity::Medium)
+                        .sources(vec!["claude_reviewer".into()])
+                        .title("Rename helper module")
+                        .detail("Consider renaming the helper module for clarity.")
+                        .file("src/helper.rs")
+                        .build(),
+                ),
+                "src/helper.rs:10 keeps the existing module name.",
+            );
+            assert_eq!(rec, "No recommendation.");
+            assert_eq!(choice, None);
         }
     }
 

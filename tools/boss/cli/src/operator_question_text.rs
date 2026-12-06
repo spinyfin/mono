@@ -82,6 +82,7 @@ pub(crate) fn operator_question_lines(record: &OperatorQuestionRecord) -> Vec<St
     if let OperatorAnswerType::PerItemChoice {
         items,
         choices,
+        bulk_labels,
         subject,
     } = &q.answer_type
     {
@@ -103,9 +104,40 @@ pub(crate) fn operator_question_lines(record: &OperatorQuestionRecord) -> Vec<St
             }
         }
         lines.push("  Items:".into());
-        lines.extend(items.iter().map(|item| format!("    {}: {}", item.id, item.label)));
+        for item in items {
+            if let Some(severity) = item.severity.as_deref().filter(|s| !s.is_empty()) {
+                lines.push(format!("    {} [{severity}] {}", item.id, item.label));
+            } else {
+                lines.push(format!("    {}: {}", item.id, item.label));
+            }
+            if let Some(summary) = item.summary.as_deref().filter(|s| !s.is_empty()) {
+                lines.push(format!("      Summary: {summary}"));
+            }
+            if let Some(recommendation) = item.recommendation.as_deref().filter(|s| !s.is_empty()) {
+                lines.push(format!("      Recommendation: {recommendation}"));
+            }
+            if let Some(evidence) = item.evidence.as_deref().filter(|s| !s.is_empty()) {
+                lines.push(format!("      Evidence: {evidence}"));
+            }
+            if let Some(url) = item.source_url.as_deref().filter(|s| !s.is_empty()) {
+                let label = item
+                    .source_label
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Source");
+                lines.push(format!("      {label}: {url}"));
+            }
+        }
         lines.push("  Options per item:".into());
         lines.extend(choices.iter().map(|choice| format!("    {choice}")));
+        if !bulk_labels.is_empty() {
+            lines.push("  Bulk options:".into());
+            lines.extend(
+                bulk_labels
+                    .iter()
+                    .map(|label| format!("    {label} (--choice \"{label}\")")),
+            );
+        }
         lines.push("  Answer with: --choice \"<id>=<option>;<id>=<option>\" (or JSON object)".into());
     }
     if let Some(answer) = &record.answer {
@@ -269,16 +301,16 @@ mod tests {
 
     #[test]
     fn a_per_item_question_renders_subject_pr_and_work_item() {
-        let item = OperatorChoiceItem {
-            id: "f1".into(),
-            label: "Handle missing config key".into(),
-            file: Some("src/config.rs".into()),
-            detail: None,
-        };
+        let item = OperatorChoiceItem::builder()
+            .id("f1")
+            .label("Handle missing config key")
+            .file("src/config.rs")
+            .build();
         let full = operator_question_lines(&record(
             OperatorAnswerType::PerItemChoice {
                 items: vec![item.clone()],
                 choices: vec!["Add to PR".into(), "Drop".into()],
+                bulk_labels: Vec::new(),
                 subject: Some(OperatorQuestionSubject {
                     pr_number: Some(42),
                     pr_url: Some("https://github.com/example/repo/pull/42".into()),
@@ -300,6 +332,7 @@ mod tests {
             OperatorAnswerType::PerItemChoice {
                 items: vec![item],
                 choices: vec!["Add to PR".into()],
+                bulk_labels: Vec::new(),
                 subject: Some(OperatorQuestionSubject {
                     pr_number: Some(42),
                     pr_url: Some(String::new()),
@@ -312,5 +345,49 @@ mod tests {
         .join("\n");
         assert!(partial.contains("  PR: #42\n"), "{partial}");
         assert!(partial.contains("  Work item: task_owner\n"), "{partial}");
+
+        let finding_item = OperatorChoiceItem::builder()
+            .id("C3")
+            .label("Production calibration snapshot not performed")
+            .severity("high")
+            .summary("Requires live production metrics.")
+            .evidence("Sandbox cannot reach production DB.")
+            .recommendation("Worker cannot do this: requires production data.")
+            .recommended_choice("Accept: leave out of this PR")
+            .source_url("https://github.com/spinyfin/mono/pull/4315#discussion_r1")
+            .source_label("Review comment")
+            .build();
+        let scope = operator_question_lines(&record(
+            OperatorAnswerType::PerItemChoice {
+                items: vec![finding_item],
+                choices: vec!["Accept: leave out of this PR".into(), "Fix in this PR".into()],
+                bulk_labels: vec!["Accept all".into(), "Fix all".into()],
+                subject: None,
+            },
+            None,
+        ))
+        .join("\n");
+        assert!(
+            scope.contains("    C3 [high] Production calibration snapshot not performed"),
+            "{scope}"
+        );
+        assert!(
+            scope.contains("      Summary: Requires live production metrics."),
+            "{scope}"
+        );
+        assert!(
+            scope.contains("      Recommendation: Worker cannot do this: requires production data."),
+            "{scope}"
+        );
+        assert!(
+            scope.contains("      Evidence: Sandbox cannot reach production DB."),
+            "{scope}"
+        );
+        assert!(
+            scope.contains("      Review comment: https://github.com/spinyfin/mono/pull/4315#discussion_r1"),
+            "{scope}"
+        );
+        assert!(scope.contains("    Accept all (--choice \"Accept all\")"), "{scope}");
+        assert!(scope.contains("    Fix all (--choice \"Fix all\")"), "{scope}");
     }
 }

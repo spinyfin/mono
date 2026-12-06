@@ -114,7 +114,8 @@ fn answered_scope_and_mixed_findings_survive_redispatch_and_repeated_proposals()
         }
         let conn = db.connect().unwrap();
         let (owed, titles) = owed_rejections(&conn, &task).unwrap();
-        let question = build_decision_question(&owed, &titles);
+        let subject = resolve_question_subject(&conn, &task).unwrap();
+        let question = build_decision_question(&owed, &titles, subject);
         drop(conn);
         run_done(&db, &task, &execution, RunDoneOutcome::Blocked, Some(question.clone())).unwrap();
         db.record_worker_awaiting_operator_answer(&execution, "needs owner", &question)
@@ -122,8 +123,14 @@ fn answered_scope_and_mixed_findings_survive_redispatch_and_repeated_proposals()
         let question_id = db.list_operator_questions(&task).unwrap()[0].question.id.clone();
         db.answer_operator_question(
             &question_id,
-            OperatorAnswer::MultipleChoice {
-                value: if count == 1 { CONFIRM_SCOPE } else { CONFIRM_MIXED }.into(),
+            if count == 1 {
+                OperatorAnswer::PerItemChoice {
+                    choices: BTreeMap::from([("f_1".into(), SCOPE_ACCEPT.into())]),
+                }
+            } else {
+                OperatorAnswer::MultipleChoice {
+                    value: CONFIRM_MIXED.into(),
+                }
             },
         )
         .unwrap();
@@ -221,7 +228,8 @@ fn pending_scope_does_not_trigger_a_below_majority_rejection_in_either_order() {
         assert_eq!(flags, vec![("f_1".into(), true), ("f_2".into(), false)]);
         let conn = db.connect().unwrap();
         let (owed, titles) = owed_rejections(&conn, &task).unwrap();
-        let question = build_decision_question(&owed, &titles);
+        let subject = resolve_question_subject(&conn, &task).unwrap();
+        let question = build_decision_question(&owed, &titles, subject);
         drop(conn);
         run_done(&db, &task, &execution, RunDoneOutcome::Blocked, Some(question.clone())).unwrap();
         db.record_worker_awaiting_operator_answer(&execution, "needs owner", &question)
@@ -229,8 +237,8 @@ fn pending_scope_does_not_trigger_a_below_majority_rejection_in_either_order() {
         let question = &db.list_operator_questions(&task).unwrap()[0].question;
         db.answer_operator_question(
             &question.id,
-            OperatorAnswer::MultipleChoice {
-                value: CONFIRM_SCOPE.into(),
+            OperatorAnswer::PerItemChoice {
+                choices: BTreeMap::from([("f_1".into(), SCOPE_ACCEPT.into())]),
             },
         )
         .unwrap();
@@ -254,7 +262,8 @@ fn mixed_decision_names_scope_and_rejections_and_renders_clean_details() {
     dispose(&db, &task, &execution, "f_2", FindingDisposition::RejectedPremise).unwrap();
     let conn = db.connect().unwrap();
     let (owed, titles) = owed_rejections(&conn, &task).unwrap();
-    let question = build_decision_question(&owed, &titles);
+    let subject = resolve_question_subject(&conn, &task).unwrap();
+    let question = build_decision_question(&owed, &titles, subject);
     assert!(question.text.contains("scope dispositions") && question.text.contains("wrongly raised"));
     assert!(matches_choices(&question, (CONFIRM_MIXED, REJECT_MIXED)));
     assert!(question.explanation.contains("Scope dispositions:\n- f_1 [medium] Finding 1 (scope_disposition, round 2)\n  Finding: Detail.\n  Evidence:"), "{}", question.explanation);
@@ -308,8 +317,41 @@ fn scope_capture_fixture_is_generated_from_the_decision() {
         "### [medium] Missing empty-input coverage\n**Finding id:** `C2`\n**File:** `src/parser.rs`\n\nAdd a test for the empty-input branch in src/parser.rs.\n\n**Review summary:** Summary must not appear.",
     );
     let titles = findings.into_iter().map(|f| (f.id.clone(), f)).collect();
-    let decision = build_decision_question(&owed, &titles);
-    assert!(decision.explanation.ends_with("- C2 [medium] Missing empty-input coverage (scope_disposition, round 1)\n  Finding: Add a test for the empty-input branch in src/parser.rs.\n  Evidence: The parser changes are handled separately in mono#4200, src/parser.rs:42."));
+    let decision = build_decision_question(
+        &owed,
+        &titles,
+        Some(OperatorQuestionSubject {
+            pr_number: Some(4200),
+            pr_url: Some("https://github.com/spinyfin/mono/pull/4200".into()),
+            work_item_id: Some("rev_1".into()),
+            work_item_name: Some("PR review revision".into()),
+        }),
+    );
+    let OperatorAnswerType::PerItemChoice {
+        items,
+        choices,
+        bulk_labels,
+        ..
+    } = &decision.answer_type
+    else {
+        panic!("expected structured per-item scope decision");
+    };
+    assert_eq!(choices, &[SCOPE_ACCEPT, SCOPE_FIX]);
+    assert_eq!(bulk_labels, &[SCOPE_BULK_ACCEPT_ALL, SCOPE_BULK_FIX_ALL]);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].id, "C2");
+    assert_eq!(items[0].severity.as_deref(), Some("medium"));
+    assert_eq!(items[0].label, "Missing empty-input coverage");
+    assert_eq!(
+        items[0].summary.as_deref(),
+        Some("Add a test for the empty-input branch in src/parser.rs.")
+    );
+    assert_eq!(
+        items[0].evidence.as_deref(),
+        Some("The parser changes are handled separately in mono#4200, src/parser.rs:42.")
+    );
+    assert_eq!(items[0].recommended_choice.as_deref(), Some(SCOPE_ACCEPT));
+    assert!(!decision.explanation.contains("Summary must not appear"));
     if let Ok(dir) = std::env::var("TEST_UNDECLARED_OUTPUTS_DIR") {
         std::fs::write(
             std::path::Path::new(&dir).join("scope-decision.json"),
@@ -422,7 +464,7 @@ fn owner_decisions_refuse_overturned_and_different_dispositions_on_retry() {
             dispose(&db, &task, &execution, "f_1", FindingDisposition::AlreadyHandled).unwrap();
             let conn = db.connect().unwrap();
             let (owed, titles) = owed_rejections(&conn, &task).unwrap();
-            let question = build_decision_question(&owed, &titles);
+            let question = build_decision_question(&owed, &titles, None);
             drop(conn);
             run_done(&db, &task, &execution, RunDoneOutcome::Blocked, Some(question.clone())).unwrap();
             db.record_worker_awaiting_operator_answer(&execution, "needs owner", &question)

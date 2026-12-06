@@ -2556,6 +2556,7 @@ mod scope_choice_tests {
                 OperatorChoiceItem::plain("C2", "C2 finding"),
             ],
             choices: vec!["In scope".into(), "Out of scope".into()],
+            bulk_labels: Vec::new(),
             subject: None,
         }
     }
@@ -2687,6 +2688,52 @@ mod scope_choice_tests {
             answer,
             OperatorAnswer::MultipleChoice {
                 value: "C1=In scope;C2=Out of scope".into()
+            }
+        );
+
+        // 6. Scope-disposition PerItemChoice accepts both per-finding maps and bulk convenience labels
+        let scope_record = question_record(
+            "oq_scope",
+            "rev_1",
+            OperatorQuestionStatus::Open,
+            "300",
+            OperatorAnswerType::PerItemChoice {
+                items: vec![
+                    OperatorChoiceItem::plain("C2", "Full-stack gaps"),
+                    OperatorChoiceItem::plain("C3", "Production calibration"),
+                ],
+                choices: vec!["Accept: leave out of this PR".into(), "Fix in this PR".into()],
+                bulk_labels: vec!["Accept all".into(), "Fix all".into()],
+                subject: None,
+            },
+        );
+        let FrontendRequest::AnswerOperatorQuestion { answer: mixed, .. } = answer_for_questions(
+            choice_args("rev_1", "C2=Fix in this PR;C3=Accept: leave out of this PR"),
+            std::slice::from_ref(&scope_record),
+            false,
+        ) else {
+            panic!("expected per-finding answer");
+        };
+        assert_eq!(
+            mixed,
+            OperatorAnswer::PerItemChoice {
+                choices: BTreeMap::from([
+                    ("C2".into(), "Fix in this PR".into()),
+                    ("C3".into(), "Accept: leave out of this PR".into()),
+                ])
+            }
+        );
+        let FrontendRequest::AnswerOperatorQuestion { answer: bulk, .. } = answer_for_questions(
+            choice_args("rev_1", "Accept all"),
+            std::slice::from_ref(&scope_record),
+            false,
+        ) else {
+            panic!("expected bulk answer");
+        };
+        assert_eq!(
+            bulk,
+            OperatorAnswer::MultipleChoice {
+                value: "Accept all".into()
             }
         );
     }

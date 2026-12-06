@@ -48,6 +48,9 @@ struct OperatorQuestion: Hashable {
     /// Items on a `.perItemChoice` question, each independently choosing one
     /// of `choices`; empty for every other answer type.
     var choiceItems: [OperatorChoiceItem] = []
+    /// Optional one-click bulk labels aligned 1:1 with `choices` (for example
+    /// `"Accept all"` / `"Fix all"`) on a multi-item `.perItemChoice` card.
+    var bulkLabels: [String] = []
     /// What the engine calls the two answers of a prerequisite question whose
     /// answers are distinct actions (Split / Bypass limit). `nil` for a genuine
     /// Yes/No question and for any question stored before options were named,
@@ -105,6 +108,7 @@ struct OperatorQuestion: Hashable {
         }
         var choices: [String] = []
         var choiceItems: [OperatorChoiceItem] = []
+        var bulkLabels: [String] = []
         if answerType == .multipleChoice || answerType == .perItemChoice {
             // Options the card cannot render as distinct buttons make a
             // question nobody can answer; fall back to the plain blocked card.
@@ -122,6 +126,11 @@ struct OperatorQuestion: Hashable {
             guard let wireItems = answerTypeDict["items"] as? [[String: Any]], !wireItems.isEmpty else {
                 return nil
             }
+            if let wireBulk = answerTypeDict["bulk_labels"] as? [String],
+               wireBulk.count == choices.count,
+               !wireBulk.contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+                bulkLabels = wireBulk
+            }
             var parsedItems: [OperatorChoiceItem] = []
             var seenIds = Set<String>()
             for item in wireItems {
@@ -129,12 +138,22 @@ struct OperatorQuestion: Hashable {
                       let label = item["label"] as? String, !label.isEmpty,
                       seenIds.insert(itemId).inserted
                 else { return nil }
+                let recommended = Self.nonEmpty(item["recommended_choice"]).flatMap {
+                    choices.contains($0) ? $0 : nil
+                }
                 parsedItems.append(
                     OperatorChoiceItem(
                         id: itemId,
                         label: label,
+                        severity: Self.nonEmpty(item["severity"]),
+                        summary: Self.nonEmpty(item["summary"]),
                         file: Self.nonEmpty(item["file"]),
-                        detail: Self.nonEmpty(item["detail"])
+                        detail: Self.nonEmpty(item["detail"]),
+                        evidence: Self.nonEmpty(item["evidence"]),
+                        recommendation: Self.nonEmpty(item["recommendation"]),
+                        recommendedChoice: recommended,
+                        sourceURL: Self.nonEmpty(item["source_url"]),
+                        sourceLabel: Self.nonEmpty(item["source_label"])
                     )
                 )
             }
@@ -151,6 +170,7 @@ struct OperatorQuestion: Hashable {
             prerequisiteTask: prerequisiteTask,
             choices: choices,
             choiceItems: choiceItems,
+            bulkLabels: bulkLabels,
             optionLabels: optionLabels,
             subject: OperatorQuestionSubject.parse(answerTypeDict["subject"]),
             provenance: OperatorQuestionProvenance.parse(dict["provenance"]),
@@ -217,10 +237,25 @@ struct OperatorQuestionSubject: Hashable {
 struct OperatorChoiceItem: Hashable {
     let id: String
     let label: String
+    /// Finding severity (e.g. `critical`, `high`, `medium`, `low`). When set,
+    /// the card shows the finding id, severity badge, and title.
+    var severity: String? = nil
+    /// Concise one-line summary of the finding.
+    var summary: String? = nil
     /// File the item concerns; rendered as a link when the card has a PR.
     var file: String? = nil
     /// Longer explanation, shown expandable under the label.
     var detail: String? = nil
+    /// Worker's checkable evidence, collapsed by default and expandable.
+    var evidence: String? = nil
+    /// Per-finding recommendation text, or `"No recommendation."`.
+    var recommendation: String? = nil
+    /// Exact choice string when the engine has a directional recommendation.
+    var recommendedChoice: String? = nil
+    /// Link to the PR's review comment or review report for this finding.
+    var sourceURL: String? = nil
+    /// Display text for `sourceURL`.
+    var sourceLabel: String? = nil
 }
 
 /// What the engine calls the two answers of a two-path question
@@ -298,6 +333,8 @@ struct OperatorQuestionPresentation: Equatable {
     var choices: [String] = []
     /// Items on a per-item choice question; empty for other question types.
     var choiceItems: [OperatorChoiceItem] = []
+    /// Optional one-click bulk labels aligned with `choices` for multi-item cards.
+    var bulkLabels: [String] = []
     /// Names for the two buttons of a prerequisite question whose answers are
     /// distinct actions; `nil` keeps Yes / No.
     var optionLabels: AnswerOptionLabels? = nil
@@ -326,6 +363,7 @@ extension OperatorQuestionPresentation {
             prerequisiteTask: question.prerequisiteTask,
             choices: question.choices,
             choiceItems: question.choiceItems,
+            bulkLabels: question.bulkLabels,
             optionLabels: question.optionLabels,
             subject: question.subject,
             provenance: question.provenance,

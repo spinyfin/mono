@@ -361,6 +361,98 @@ final class OperatorQuestionCardRenderTests: XCTestCase {
         ])])
     }
 
+    func testBulkSelectAllAnswersEveryFindingImmediately() {
+        let choices = ["Accept: leave out of this PR", "Fix in this PR"]
+        let question = OperatorQuestionPresentation(
+            questionID: "oq_scope_disp",
+            text: "Decide whether to leave 2 review findings out of this PR?",
+            explanation: "Review each finding before deciding.",
+            askedAt: "1790000000",
+            answerInFlight: false,
+            errorMessage: nil,
+            choices: choices,
+            choiceItems: [
+                OperatorChoiceItem(
+                    id: "C2",
+                    label: "Full-stack gaps described only in prose",
+                    severity: "high",
+                    summary: "Integration tests skip coordinator RPC routing.",
+                    file: "tools/boss/engine/core/src/coordinator.rs",
+                    evidence: "Partial harness at src/coordinator.rs:42.",
+                    recommendation: "Automatable in this PR.",
+                    recommendedChoice: choices[1],
+                    sourceURL: "https://github.com/spinyfin/mono/pull/4315",
+                    sourceLabel: "PR #4315 review"
+                ),
+                OperatorChoiceItem(
+                    id: "C3",
+                    label: "Production calibration snapshot not performed",
+                    severity: "high",
+                    summary: "Requires live production database metrics.",
+                    evidence: "Sandbox has no production DB access.",
+                    recommendation: "Worker cannot do this: requires production data.",
+                    recommendedChoice: choices[0],
+                    sourceURL: "https://github.com/spinyfin/mono/pull/4315#discussion_r987654",
+                    sourceLabel: "Review comment"
+                ),
+            ],
+            bulkLabels: ["Accept all", "Fix all"]
+        )
+        var state = OperatorItemAnswerState()
+        var answers: [OperatorAnswer] = []
+        state.selectAll(choices[0], question: question) { answers.append($0) }
+        XCTAssertEqual(answers, [.perItemChoice(["C2": choices[0], "C3": choices[0]])])
+        state.selectAll(choices[1], question: question) { answers.append($0) }
+        XCTAssertEqual(answers.last, .perItemChoice(["C2": choices[1], "C3": choices[1]]))
+    }
+
+    func testTwoFindingScopeDispositionCardRendersNonBlank() throws {
+        let choices = ["Accept: leave out of this PR", "Fix in this PR"]
+        let question = OperatorQuestionPresentation(
+            questionID: "oq_scope_disp_render",
+            text: "Decide whether to leave 2 review findings out of this PR?",
+            explanation: "Review each finding before deciding.",
+            askedAt: "1790000000",
+            answerInFlight: false,
+            errorMessage: nil,
+            choices: choices,
+            choiceItems: [
+                OperatorChoiceItem(
+                    id: "C2",
+                    label: "Full-stack gaps described only in prose",
+                    severity: "high",
+                    summary: "Integration tests skip coordinator RPC routing.",
+                    file: "tools/boss/engine/core/src/coordinator.rs",
+                    evidence: "Partial harness at src/coordinator.rs:42.",
+                    recommendation: "Automatable in this PR.",
+                    recommendedChoice: choices[1],
+                    sourceURL: "https://github.com/spinyfin/mono/pull/4315",
+                    sourceLabel: "PR #4315 review"
+                ),
+                OperatorChoiceItem(
+                    id: "C3",
+                    label: "Production calibration snapshot not performed",
+                    severity: "high",
+                    summary: "Requires live production database metrics.",
+                    evidence: "Sandbox has no production DB access.",
+                    recommendation: "Worker cannot do this: requires production data.",
+                    recommendedChoice: choices[0],
+                    sourceURL: "https://github.com/spinyfin/mono/pull/4315#discussion_r987654",
+                    sourceLabel: "Review comment"
+                ),
+            ],
+            bulkLabels: ["Accept all", "Fix all"],
+            subject: OperatorQuestionSubject(
+                prNumber: 4315,
+                prURL: "https://github.com/spinyfin/mono/pull/4315",
+                workItemID: "rev_1",
+                workItemName: "PR #4315 review findings"
+            )
+        )
+        let rep = try render(question)
+        XCTAssertFalse(isUniformlyBlank(rep), "two-finding scope-disposition card must paint content")
+    }
+
     private func presentation(
         text: String = "Approve bypass of the 30 max file limit (48 needed)?",
         explanation: String = "Sweeps 48 files.",

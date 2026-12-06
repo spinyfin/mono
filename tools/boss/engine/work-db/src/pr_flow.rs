@@ -2866,8 +2866,14 @@ impl WorkDb {
             params![question.question.id, serde_json::to_string(&answer)?, now, actor],
         )?;
         anyhow::ensure!(changed == 1, "question transition lost inside its transaction");
-        if let OperatorAnswer::MultipleChoice { value } = &answer {
-            super::finding_confirmation::record_answer(&tx, &question.question.id, value, &now)?;
+        match &answer {
+            OperatorAnswer::MultipleChoice { value } => {
+                super::finding_confirmation::record_answer(&tx, &question.question.id, value, &now)?;
+            }
+            OperatorAnswer::PerItemChoice { choices } => {
+                super::finding_confirmation::record_per_item_answer(&tx, &question.question.id, choices, &now)?;
+            }
+            OperatorAnswer::YesNo { .. } => {}
         }
         let canonical_proposal_id: String = tx
             .query_row(

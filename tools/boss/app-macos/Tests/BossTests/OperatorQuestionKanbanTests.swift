@@ -82,6 +82,70 @@ final class OperatorQuestionKanbanTests: XCTestCase {
         XCTAssertEqual(subject.prLabel, "PR #42")
     }
 
+    func testParseScopeDispositionPerFindingItemsAndBulkLabels() throws {
+        let client = EngineClient(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        var payload = basePayload()
+        payload["status"] = "blocked"
+        payload["blocked_reason"] = "awaiting_operator_answer"
+        payload["operator_question"] = [
+            "id": "oq_scope_disp",
+            "text": "Decide whether to leave 2 review findings out of this PR?",
+            "answer_type": [
+                "kind": "per_item_choice",
+                "items": [
+                    [
+                        "id": "C2",
+                        "label": "Full-stack gaps described only in prose",
+                        "severity": "high",
+                        "summary": "Integration tests skip coordinator RPC routing.",
+                        "file": "tools/boss/engine/core/src/coordinator.rs",
+                        "evidence": "Partial harness at src/coordinator.rs:42.",
+                        "recommendation": "Automatable in this PR.",
+                        "recommended_choice": "Fix in this PR",
+                        "source_url": "https://github.com/spinyfin/mono/pull/4315",
+                        "source_label": "PR #4315 review",
+                    ],
+                    [
+                        "id": "C3",
+                        "label": "Production calibration snapshot not performed",
+                        "severity": "high",
+                        "summary": "Requires live production database metrics.",
+                        "evidence": "Sandbox has no production DB access.",
+                        "recommendation": "Worker cannot do this: requires production data.",
+                        "recommended_choice": "Accept: leave out of this PR",
+                        "source_url": "https://github.com/spinyfin/mono/pull/4315#discussion_r987654",
+                        "source_label": "Review comment",
+                    ],
+                ],
+                "choices": ["Accept: leave out of this PR", "Fix in this PR"],
+                "bulk_labels": ["Accept all", "Fix all"],
+                "subject": [
+                    "pr_number": 4315,
+                    "pr_url": "https://github.com/spinyfin/mono/pull/4315",
+                    "work_item_id": "rev_1",
+                    "work_item_name": "PR #4315 review findings",
+                ],
+            ] as [String: Any],
+            "explanation": "Review each finding before deciding.",
+            "asked_at": "1790000000",
+            "execution_id": "exec_1",
+        ] as [String: Any]
+
+        let question = try XCTUnwrap(client.parseTask(payload)?.operatorQuestion)
+        XCTAssertEqual(question.bulkLabels, ["Accept all", "Fix all"])
+        XCTAssertEqual(question.choiceItems.count, 2)
+        XCTAssertEqual(question.choiceItems[0].id, "C2")
+        XCTAssertEqual(question.choiceItems[0].severity, "high")
+        XCTAssertEqual(question.choiceItems[0].summary, "Integration tests skip coordinator RPC routing.")
+        XCTAssertEqual(question.choiceItems[0].evidence, "Partial harness at src/coordinator.rs:42.")
+        XCTAssertEqual(question.choiceItems[0].recommendation, "Automatable in this PR.")
+        XCTAssertEqual(question.choiceItems[0].recommendedChoice, "Fix in this PR")
+        XCTAssertEqual(question.choiceItems[0].sourceURL, "https://github.com/spinyfin/mono/pull/4315")
+        XCTAssertEqual(question.choiceItems[0].sourceLabel, "PR #4315 review")
+        XCTAssertEqual(question.choiceItems[1].sourceLabel, "Review comment")
+        XCTAssertEqual(question.choiceItems[1].recommendedChoice, "Accept: leave out of this PR")
+    }
+
     func testParsePerItemQuestionStoredWithoutSubjectOrDetailsStillParses() throws {
         let client = EngineClient(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
         var payload = basePayload()
