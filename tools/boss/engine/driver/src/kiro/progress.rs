@@ -14,6 +14,7 @@ use super::{
     home, integrity,
     turn_boundary::{TurnLedger, is_parent_record, record_key},
 };
+use crate::transcript_store::persistable_transcript_path;
 use crate::{ProgressFileBinding, ProgressSessionConfig, ProgressSessionNormalizer, ProgressStreamSource};
 
 #[derive(Debug, Clone)]
@@ -39,7 +40,8 @@ impl KiroBinding {
                 "invalid Kiro bound session component"
             );
         }
-        let root = home::kiro_home_for_run(&self.0)?.join("sessions");
+        let kiro_home = home::kiro_home_for_run(&self.0)?;
+        let root = home::verified_sessions_dir(&kiro_home, &self.0)?;
         let messages = root
             .join(&bound.workspace_key)
             .join(&bound.session_id)
@@ -288,7 +290,8 @@ impl ProgressSessionNormalizer for KiroProgress {
             .map_err(|err| NormalizeError::Malformed(format!("{err:#}")))
     }
     fn transcript_path_for_session(&mut self, _: &Value) -> Option<String> {
-        None
+        let (_, messages) = KiroBinding(self.state.run_id.clone()).bound().ok().flatten()?;
+        Some(persistable_transcript_path(&messages).to_string_lossy().into_owned())
     }
     fn resume_state(&self) -> Option<Value> {
         Some(serde_json::to_value(&self.state).expect("serializable state"))

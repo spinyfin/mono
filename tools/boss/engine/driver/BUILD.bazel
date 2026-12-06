@@ -283,3 +283,9 @@ rust_binary(
     visibility = ["//tools/boss/docs/investigations/kiro-driver-artifacts:__pkg__"],
     deps = [":driver"] + all_crate_deps(normal = True),
 )
+
+filegroup(
+    name = "kiro_transcript_fixture",
+    srcs = ["src/kiro/testdata/transcript.jsonl"],
+    visibility = ["//tools/boss/engine/core:__pkg__"],
+)

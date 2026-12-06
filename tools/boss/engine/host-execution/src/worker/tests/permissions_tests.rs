@@ -207,6 +207,7 @@ async fn kiro_rechecks_integrity_and_blocks_approval_dialogs_while_unregistered(
         let _lock = KIRO_HOMES_ENV_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _store = boss_engine_driver::test_support::transcript_store_override(&homes_root.join("transcripts"));
         let saved = [
             ("HOME", std::env::var_os("HOME")),
             (KIRO_HOMES_ROOT_ENV, std::env::var_os(KIRO_HOMES_ROOT_ENV)),
@@ -250,6 +251,9 @@ async fn kiro_rechecks_integrity_and_blocks_approval_dialogs_while_unregistered(
         }
         provisioned
     };
+    // Integrity rechecks resolve the same store as provisioning, including
+    // after the temporary host HOME has been restored.
+    let _store = boss_engine_driver::test_support::transcript_store_override(&homes_root.join("transcripts"));
     let _ = driver.descriptor();
 
     let fake = Arc::new(FakeTmux::default());
@@ -284,7 +288,7 @@ async fn kiro_rechecks_integrity_and_blocks_approval_dialogs_while_unregistered(
     .unwrap();
     let log_dir = state.kiro_home.join("logs/20261204T000000-1");
     std::fs::create_dir_all(&log_dir).unwrap();
-    let sessions_canon = std::fs::canonicalize(&state.kiro_home).unwrap().join("sessions");
+    let sessions_canon = std::fs::canonicalize(state.kiro_home.join("sessions")).unwrap();
     std::fs::write(
         log_dir.join("kiro.log"),
         format!(

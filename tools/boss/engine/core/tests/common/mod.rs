@@ -20,7 +20,7 @@
 // noise rather than gate individual items per crate.
 #![allow(dead_code)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -86,16 +86,7 @@ impl TestEngine {
             .with_control_token
             .then(|| temp.path().join("engine-control.token"));
 
-        let work_config = WorkConfig::builder()
-            .cwd(temp.path().to_path_buf())
-            .db_path(db_path.clone())
-            // `db_path` is `:memory:` by default (no parent directory), so
-            // `resolved_tmux_socket_path`'s beside-the-db fallback can't
-            // derive one — give this test engine its own private socket
-            // explicitly, in the same tempdir as everything else here.
-            .tmux_socket_path(temp.path().join("tmux.sock"))
-            .build();
-        let cfg = Arc::new(RuntimeConfig::from_parts(work_config, None));
+        let cfg = Self::runtime_config(temp.path(), db_path.clone());
 
         let socket_for_serve = socket_path.clone();
         let token_for_serve = token_path.clone();
@@ -115,6 +106,35 @@ impl TestEngine {
             _temp: temp,
             join,
         })
+    }
+
+    fn runtime_config(root: &Path, db_path: PathBuf) -> Arc<RuntimeConfig> {
+        let work_config = WorkConfig::builder()
+            .cwd(root.to_path_buf())
+            .db_path(db_path)
+            // Even an in-memory DB needs a private tmux socket beside the
+            // frontend socket rather than the production default.
+            .tmux_socket_path(root.join("tmux.sock"))
+            .build();
+        Arc::new(RuntimeConfig::from_parts(work_config, None))
+    }
+
+    /// Restart the server over the same on-disk DB, with the default merge
+    /// probe and fresh in-memory state. Existing client connections are closed.
+    pub async fn restart(&mut self) -> Result<()> {
+        assert_ne!(self.db_path, PathBuf::from(":memory:"));
+        self.join.abort();
+        let _ = (&mut self.join).await;
+        std::fs::remove_file(&self.socket_path)?;
+        let config = Self::runtime_config(self._temp.path(), self.db_path.clone());
+        let socket = self.socket_path.clone();
+        let token = self.token_path.clone();
+        self.join =
+            tokio::spawn(async move { serve_with_merge_probe(config, socket, None, None, token, None, None).await });
+        if !wait_for_socket(self.socket_str(), STARTUP_TIMEOUT).await {
+            return Err(anyhow!("engine did not restart"));
+        }
+        Ok(())
     }
 
     pub fn socket_str(&self) -> &str {

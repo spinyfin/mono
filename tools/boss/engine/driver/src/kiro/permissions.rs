@@ -362,7 +362,7 @@ pub fn install_kiro_permissions(input: &PermissionInput) -> anyhow::Result<Permi
         );
     }
 
-    home::validate_private_layout(&container, &process_home, &kiro_home)?;
+    home::validate_private_layout(&container, &process_home, &kiro_home, &input.run_id)?;
     let existing = integrity::read_manifest(&control_dir.join(INTEGRITY_MANIFEST_FILENAME))?;
 
     if !input.boss_event_path.is_file() {

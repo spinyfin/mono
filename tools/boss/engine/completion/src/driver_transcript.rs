@@ -769,4 +769,48 @@ mod tests {
             vec!["still readable".to_owned()],
         );
     }
+
+    #[test]
+    fn unregistered_kiro_normalizes_through_the_transcript_lookup() {
+        assert!(DriverRegistry::shared().require("kiro").is_err());
+        let driver = DriverRegistry::shared()
+            .require_for_transcript("kiro")
+            .expect("guard-only kiro must resolve for retained transcript parsing");
+        let jsonl = concat!(
+            r#"{"id":"u","timestamp":"2026-12-03T17:31:13.158Z","payload":{"type":"user","content":[{"type":"text","text":"do the work"}]}}"#,
+            "\n",
+            r#"{"id":"a","timestamp":"2026-12-03T17:31:21.609Z","payload":{"type":"assistant","content":[{"type":"text","text":"[blocked] reason=\"needs a coordinator decision\""}]}}"#,
+            "\n",
+        );
+        let texts = assistant_texts(&parse_transcript_with_driver(Some(driver.as_ref()), jsonl));
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("[blocked] reason=\"needs a coordinator decision\"")),
+            "kiro native dialect must surface through require_for_transcript; got {texts:?}",
+        );
+    }
+
+    #[test]
+    fn launched_kiro_slug_resolves_for_retained_transcript_reads() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let chore = create_test_chore(&db, &product.id, "kiro chore");
+        let execution = create_ready_chore_execution(&db, &chore.id);
+        db.start_execution_run(&execution.id, "worker-1", "mono", "lease-1", "ws-1", "/tmp/ws-1")
+            .unwrap();
+        db.record_execution_launch_config(&execution.id, "kiro", "claude-sonnet-5.5", None)
+            .unwrap();
+
+        let spawned = driver_for_spawned_execution(&db, &execution.id).expect("launched kiro");
+        assert_eq!(spawned.descriptor().name, "kiro");
+        let jsonl = concat!(
+            r#"{"id":"a","timestamp":"2026-12-03T17:31:21.609Z","payload":{"type":"assistant","content":[{"type":"text","text":"retained after teardown"}]}}"#,
+            "\n",
+        );
+        assert_eq!(
+            assistant_texts(&parse_transcript_with_driver(Some(spawned.as_ref()), jsonl)),
+            vec!["retained after teardown".to_owned()],
+        );
+    }
 }

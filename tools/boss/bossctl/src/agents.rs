@@ -1736,8 +1736,11 @@ fn parse_transcript_tail_events(
     match boss_engine::transcript_markdown::parse_transcript_checked(joined) {
         Ok(events) => Ok(events),
         Err(err) => {
-            let normalizer =
-                driver_slug.and_then(|slug| boss_engine::driver::DriverRegistry::default().require(slug).ok());
+            let normalizer = driver_slug.and_then(|slug| {
+                boss_engine::driver::DriverRegistry::default()
+                    .require_for_transcript(slug)
+                    .ok()
+            });
             match normalizer {
                 Some(driver) => {
                     let events =

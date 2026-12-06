@@ -60,6 +60,7 @@ impl KiroNativeFixture {
         ] {
             std::fs::create_dir_all(dir).unwrap();
         }
+        boss_engine_driver::transcript_store::provision_durable_sessions(&kiro, "kiro", run).unwrap();
         let hook = control.join(integrity::HOOK_SCRIPT_FILENAME);
         std::fs::write(&hook, integrity::render_hook_script(&control, "check", None)).unwrap();
         std::fs::write(
@@ -174,13 +175,19 @@ async fn kiro_native_ingress_restores_sqlite_checkpoint_and_drains_final_parent_
     fixture.append("turn_end", "first", None);
     fixture.append("turn_start", "second", None);
     let driver = Arc::new(boss_engine_driver::kiro::KiroDriver::default());
-    let ingress = boss_engine_driver::AgentJsonlFileIngress {
-        directory: boss_engine_driver::kiro::home::kiro_home_for_run(&run)
-            .unwrap()
-            .join("sessions"),
-        filename_prefix: "messages".into(),
-        filename_suffix: ".jsonl".into(),
-        workspace_path: dir.path().to_path_buf(),
+    let boss_engine_driver::ProgressIngress::AgentJsonlFile(ingress) =
+        boss_engine_driver::AgentDriver::progress_observation_wiring(
+            driver.as_ref(),
+            &boss_engine_driver::ProgressObservationConfig {
+                events_socket_path: dir.path().join("events.sock"),
+                lease_id: "fixture-lease".into(),
+                run_id: run.clone(),
+                workspace_path: dir.path().to_path_buf(),
+                forwarder_binary: dir.path().join("unused-forwarder"),
+            },
+        )
+    else {
+        panic!("Kiro must observe its verified durable directory")
     };
     let before = AgentJsonlProgressManager::new();
     let before_sink = NativeProgressSink {
