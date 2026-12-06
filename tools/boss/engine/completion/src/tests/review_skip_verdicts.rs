@@ -1,6 +1,169 @@
 use super::*;
 
 #[tokio::test]
+async fn settled_cycle_skip_releases_primary_hold_without_a_reviewer_result() {
+    let workspace = tempdir().unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/7371";
+    let (_dir, db, _, revision, _) = revision_fixture(workspace.path(), pr, "old");
+    let root = db.review_cycle_root_id(&revision);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'active', review_cycle = 3, last_reviewed_sha = NULL WHERE id = ?1",
+            [&root],
+        )
+        .unwrap();
+    let execution = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&root)
+                .kind(ExecutionKind::ChoreImplementation)
+                .status(ExecutionStatus::Completed)
+                .build(),
+        )
+        .unwrap();
+    let flags = declared_delivery_flags(workspace.path());
+    let verifier = StubBranchVerifier::ok("branch");
+    crate::run_done_declaration::maybe_enqueue_declared_delivery_reviewer(
+        &db,
+        &RecordingPublisher::default(),
+        verifier.as_ref(),
+        &PanicsIfCalledEnqueuer,
+        &flags,
+        3,
+        0,
+        1,
+        &execution,
+        &root,
+        "https://github.com/spinyfin/mono",
+        pr,
+    )
+    .await;
+    let status: String = db
+        .connect()
+        .unwrap()
+        .query_row("SELECT status FROM tasks WHERE id = ?1", [&root], |row| row.get(0))
+        .unwrap();
+    assert_eq!(status, "in_review");
+    assert!(db.list_tasks_awaiting_pre_merge_review_admission().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn clean_noop_settlement_is_shared_by_delivery_paths_and_runtime_switchable() {
+    for declared in [false, true] {
+        for enabled in [false, true] {
+            let workspace = tempdir().unwrap();
+            let pr = "https://github.com/spinyfin/mono/pull/7371";
+            let (_dir, db, product, revision, execution_id) = revision_fixture(workspace.path(), pr, "old");
+            let root = db.review_cycle_root_id(&revision);
+            let review = db
+                .create_execution(
+                    CreateExecutionInput::builder()
+                        .work_item_id(&root)
+                        .kind(ExecutionKind::PrReview)
+                        .status(ExecutionStatus::Completed)
+                        .build(),
+                )
+                .unwrap();
+            let mut conn = db.connect().unwrap();
+            let tx = conn.transaction().unwrap();
+            WorkDb::insert_review_verdict_in_tx(
+                &tx,
+                &review.id,
+                &root,
+                &crate::work::ReviewVerdictInput {
+                    head_sha: Some("old".into()),
+                    findings_count: 0,
+                    revision_warranted: false,
+                    gate_outcome: crate::work::REVIEW_GATE_OUTCOME_COMPLETED_CLEAN,
+                },
+            )
+            .unwrap();
+            tx.execute("UPDATE tasks SET status = 'in_review', review_cycle = 3, last_reviewed_sha = 'old', pr_head_sha = 'new' WHERE id = ?1", [&root]).unwrap();
+            tx.execute(
+                "UPDATE work_executions SET pr_head_after = 'new' WHERE id = ?1",
+                [&execution_id],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            drop(conn);
+            db.file_admission_deferred_attention(&root, pr).unwrap();
+            let flags = declared_delivery_flags(workspace.path());
+            flags.set("review_skip_settlement", enabled).unwrap();
+            let verifier = StubBranchVerifier::ok("boss/exec_parent");
+            verifier.set_head_oid(Ok("new".into())).await;
+            verifier.set_diff_line_count(Ok(0)).await;
+            verifier.set_base_ref(Ok("main".into())).await;
+            verifier
+                .set_diff_signature("main", "old", Ok("authored patch".into()))
+                .await;
+            verifier
+                .set_diff_signature("main", "new", Ok("authored patch".into()))
+                .await;
+            if declared {
+                let execution = db.get_execution(&execution_id).unwrap();
+                crate::run_done_declaration::maybe_enqueue_declared_delivery_reviewer(
+                    &db,
+                    &RecordingPublisher::default(),
+                    verifier.as_ref(),
+                    &PanicsIfCalledEnqueuer,
+                    &flags,
+                    3,
+                    0,
+                    1,
+                    &execution,
+                    &revision,
+                    &execution.repo_remote_url,
+                    pr,
+                )
+                .await;
+            } else {
+                let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+                    .handler
+                    .with_feature_flags(flags)
+                    .with_branch_verifier(verifier)
+                    .with_pr_state_checker(open_pr_checker())
+                    .with_max_review_cycles(3)
+                    .with_enable_revision_triggered_reviews(true)
+                    .with_review_batch_enqueuer(Arc::new(PanicsIfCalledEnqueuer));
+                assert!(matches!(
+                    handler
+                        .finalize_pr_transition(
+                            &execution_id,
+                            pr.to_owned(),
+                            WorkerPrCompletionTarget::InReview,
+                            "metadata_only_fix",
+                        )
+                        .await,
+                    StopOutcome::PrDetected { .. }
+                ));
+            }
+            let verdicts = db.review_verdicts_for_work_item(&root).unwrap();
+            let expected = if enabled { "skipped_noop_clean" } else { "skipped_noop" };
+            assert!(
+                verdicts
+                    .iter()
+                    .any(|v| v.head_sha.as_deref() == Some("new") && v.gate_outcome == expected),
+                "declared={declared}, enabled={enabled}: {verdicts:?}"
+            );
+            if enabled {
+                let tree = db.get_work_tree(&product).unwrap();
+                let card = tree.tasks.iter().chain(&tree.chores).find(|t| t.id == root).unwrap();
+                assert!(matches!(
+                    card.ai_review_state.as_deref(),
+                    Some("reviewed_all_clear" | "reviewed_clean_pending")
+                ));
+                assert_ne!(
+                    db.get_task_runtime(&root).unwrap().dispatch_wait_reason.as_deref(),
+                    Some("review_reservation")
+                );
+            }
+            assert_eq!(db.get_task_review_cycle_state(&root).unwrap(), (3, Some("old".into())));
+        }
+    }
+}
+
+#[tokio::test]
 async fn revision_child_hitting_cycle_cap_records_per_head_verdict_on_chain_root_without_moving_baseline() {
     let workspace = tempdir().unwrap();
     let parent_pr_url = "https://github.com/spinyfin/mono/pull/7370";

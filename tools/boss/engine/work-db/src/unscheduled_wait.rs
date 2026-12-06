@@ -887,13 +887,6 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
     // The PR owner is the chain root; a human may be asked for on either row.
     let roots = chain_roots(conn, &ids_of(&rest))?;
     let (human, pool_full) = review_attention_holds_among(conn, &ids_of(&rest), &roots)?;
-    rest.retain(|task| {
-        let human = human.contains(&task.id);
-        if human {
-            name(waits, task, HUMAN_REVIEW);
-        }
-        !human
-    });
 
     // A live family `pr_review` (queued / ready / claimed / running) of the
     // owner's current head names the wait before the current-head batch
@@ -1000,6 +993,7 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
     let mut undecided = Vec::new();
     for task in rest {
         let review = reviews.get(&roots[&task.id]);
+        let outcome = review.and_then(|review| review.gate_outcome.as_deref());
         let revision_pending = review
             .and_then(|review| review.findings_revision_id.as_deref())
             .and_then(|id| others.get(id))
@@ -1010,7 +1004,19 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
                         TaskStatus::Todo | TaskStatus::Active | TaskStatus::Blocked
                     )
             });
-        if revision_pending {
+        if let Some(label) = match outcome {
+            Some(crate::REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP) => {
+                Some("AI review skipped: cycle limit reached; start a review explicitly")
+            }
+            Some(crate::REVIEW_GATE_OUTCOME_SKIPPED_NOOP) => {
+                Some("AI review skipped: no-op without clean clearance; start a review explicitly")
+            }
+            _ => None,
+        } {
+            name_composed(waits, task, HUMAN_REVIEW, label.to_owned(), true);
+        } else if human.contains(&task.id) {
+            name(waits, task, HUMAN_REVIEW);
+        } else if revision_pending {
             name(waits, task, DISPATCH_WAIT_REASON_REVISION_PENDING);
         } else if task.review_required_state.as_deref() == Some("changes_requested")
             || review.is_some_and(|review| review.state == AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS)

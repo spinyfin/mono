@@ -1806,6 +1806,22 @@ final class WorkCardStatusTests: XCTestCase {
         assertNoBodyLineRepeatsTitle(rev)
     }
 
+    func testSkippedReviewSummariesUseTheEngineDecision() {
+        for (state, label, expected) in [
+            ("reviewed_all_clear", "AI review: clean (unchanged)", "AI review: clean (unchanged from reviewed head)"),
+            ("review_not_required", "AI review: cycle limit reached", "AI review: cycle limit reached"),
+            ("review_not_required", "AI review: skipped no-op", "AI review: skipped no-op"),
+        ] {
+            var card = task()
+            card.aiReviewState = state
+            card.aiReviewBadge = .init(label: label, systemImage: "minus.circle",
+                                      tooltip: "No automatic review is queued.")
+            let ai = status(card, .aiReview, context: .init(column: .review))
+            XCTAssertEqual(ai.summary, expected)
+            XCTAssertFalse(ai.summary.contains("pool full"))
+        }
+    }
+
     func testReviewReservationWaitPropagatesToCardAIReviewAndMergePopovers() {
         var card = task()
         card.aiReviewState = "not_reviewed"
@@ -1818,19 +1834,19 @@ final class WorkCardStatusTests: XCTestCase {
             dispatchRetryAt: nil,
             dispatchWaitReason: "review_reservation",
             dispatchWaitSince: nil,
-            dispatchWaitLabel: "waiting for a review reservation (review pool full)"
+            dispatchWaitLabel: "waiting for a review reservation (last admission attempt: review pool full)"
         )
         let liveLine = WorkCardLiveStatus.resolve(task: card, column: .review, runtime: runtime, liveState: nil)
-        XCTAssertEqual(liveLine, "Waiting — waiting for a review reservation (review pool full)")
+        XCTAssertEqual(liveLine, "Waiting — waiting for a review reservation (last admission attempt: review pool full)")
 
         let context = WorkCardSnapshotContext(column: .review, runtime: runtime, liveStatus: liveLine)
         let ai = status(card, .aiReview, context: context)
         XCTAssertEqual(ai.tone, .progress)
-        XCTAssertEqual(ai.summary, "AI review: waiting for a review reservation (review pool full)")
+        XCTAssertEqual(ai.summary, "AI review: waiting for a review reservation (last admission attempt: review pool full)")
         assertNoBodyLineRepeatsTitle(ai)
 
         let merge = status(card, .merge, context: context)
-        XCTAssertTrue(merge.detail.contains("AI review: waiting for a review reservation (review pool full)"), merge.detail)
+        XCTAssertTrue(merge.detail.contains("AI review: waiting for a review reservation (last admission attempt: review pool full)"), merge.detail)
         XCTAssertFalse(merge.detail.contains("Review state unknown"), merge.detail)
     }
 

@@ -18,6 +18,7 @@ pub(super) enum ReviewKey {
 /// filter: a revision never links to itself as its own findings revision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CurrentHeadReview {
+    pub gate_outcome: Option<String>,
     /// The verdict-derived state. When [`Self::due_dependent`] is set this is
     /// a placeholder; read [`Self::state_when`].
     pub state: &'static str,
@@ -123,7 +124,7 @@ pub(super) fn fetch_verdict_heads(
             Some(REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS | REVIEW_GATE_OUTCOME_REVISION_CREATION_FAILED) => {
                 (AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS, revision)
             }
-            Some(REVIEW_GATE_OUTCOME_COMPLETED_CLEAN) => {
+            Some(REVIEW_GATE_OUTCOME_COMPLETED_CLEAN | REVIEW_GATE_OUTCOME_SKIPPED_NOOP_CLEAN) => {
                 let state =
                     if pending_work || ci.as_deref() != Some("success") || mergeable.as_deref() != Some("mergeable") {
                         AI_REVIEW_STATE_REVIEWED_CLEAN_PENDING
@@ -144,6 +145,7 @@ pub(super) fn fetch_verdict_heads(
         result.insert(
             id,
             CurrentHeadReview {
+                gate_outcome: outcome,
                 state,
                 findings_revision_id,
                 due_dependent,
@@ -204,6 +206,7 @@ pub(super) fn fetch_badge_histories(
                     .map(|name| Ok::<_, rusqlite::Error>((name, row.get::<_, String>(7)?, row.get::<_, bool>(8)?)))
                     .transpose()?,
                 failed_to_start: None,
+                current_outcome: row.get(12)?,
             },
         ))
     })?;
@@ -399,6 +402,7 @@ fn findings_markdown(history: &ReviewBadgeHistory, state: &str) -> Result<Option
 #[derive(bon::Builder, Clone, Debug)]
 #[builder(on(String, into))]
 pub struct ReviewBadgeHistory {
+    current_outcome: Option<String>,
     verdict_payload: Option<String>,
     revision_description: Option<String>,
     /// `tasks.id` of the findings revision the ranked verdict names, when
@@ -483,6 +487,7 @@ fn badge_presentation(
     let findings = history.and_then(|h| h.verdict.as_ref()).map(|v| v.2);
     let consolidating = stage.and_then(|stage| stage.parse().ok()) == Some(ReviewStage::Consolidation);
     let failed_to_start = history.and_then(|h| h.failed_to_start.as_ref());
+    let skip = history.and_then(|h| h.current_outcome.as_deref());
     let (label, icon, explanation): (String, &str, String) = match state {
         AI_REVIEW_STATE_REVIEWING if consolidating => (
             "Consolidating review findings".into(),
@@ -501,6 +506,12 @@ fn badge_presentation(
             "exclamationmark.circle.fill",
             "AI review found issues on the current PR head.".into(),
         ),
+        AI_REVIEW_STATE_REVIEWED_ALL_CLEAR | AI_REVIEW_STATE_REVIEWED_CLEAN_PENDING
+            if skip == Some(REVIEW_GATE_OUTCOME_SKIPPED_NOOP_CLEAN) => (
+            "AI review: clean (unchanged)".into(),
+            "checkmark.seal.fill",
+            "No authored change from a clean-reviewed head. Clean clearance carries forward for merge purposes; no additional review was run.".into(),
+        ),
         AI_REVIEW_STATE_REVIEWED_ALL_CLEAR => (
             "AI review: clean".into(),
             "checkmark.seal.fill",
@@ -511,6 +522,18 @@ fn badge_presentation(
             "checkmark.seal.fill",
             "AI review passed for the current PR head. CI, mergeability, or work in progress still prevent readiness."
                 .into(),
+        ),
+        AI_REVIEW_STATE_NOT_REVIEWED | AI_REVIEW_STATE_REVIEW_NOT_REQUIRED
+            if skip == Some(REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP) => (
+            "AI review: cycle limit reached".into(),
+            "exclamationmark.circle",
+            "Automatic review stopped at the cycle limit. This head is not cleared by AI review. Start a review explicitly to review this head; no automatic review is queued.".into(),
+        ),
+        AI_REVIEW_STATE_NOT_REVIEWED | AI_REVIEW_STATE_REVIEW_NOT_REQUIRED
+            if skip == Some(REVIEW_GATE_OUTCOME_SKIPPED_NOOP) => (
+            "AI review: skipped no-op".into(),
+            "minus.circle",
+            "Review was skipped as a no-op or small change, but clean equivalence was not established. Start a review explicitly to clear this head; no automatic review is queued.".into(),
         ),
         // The head is unreviewed and will stay so: the reviewers could not
         // start and the automatic generations are spent. Distinct from both
@@ -871,6 +894,7 @@ pub(super) fn gate_outcome_at_head(conn: &Connection, owner_id: &str, head_sha: 
 /// can `EXPLAIN` the same statement the board runs.
 pub(crate) fn badge_histories_sql(placeholders: &str, key: ReviewKey) -> String {
     let outcomes = informative_gate_outcomes_sql();
+    let current_verdict = current_head_verdict_id_sql();
     let family = review_family_cte(placeholders, key);
     format!(
         "{family}, ranked AS (
@@ -889,7 +913,8 @@ pub(crate) fn badge_histories_sql(placeholders: &str, key: ReviewKey) -> String 
                 r.status IN ('in_review', 'done') AND r.deleted_at IS NULL AND EXISTS(
                     SELECT 1 FROM work_executions e WHERE e.work_item_id = r.id
                     AND e.kind = 'revision_implementation' AND e.status = 'completed'),
-                r.id, p.payload_json, r.description
+                r.id, p.payload_json, r.description,
+                (SELECT current.gate_outcome FROM pr_review_verdicts current WHERE current.id = {current_verdict})
          FROM owners o JOIN tasks root ON root.id = o.id
          LEFT JOIN ranked v ON v.card = o.card AND v.rank = 1
          LEFT JOIN tasks r ON r.id = v.revision_task_id

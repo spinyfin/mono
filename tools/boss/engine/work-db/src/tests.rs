@@ -581,6 +581,7 @@ mod predecessor_lease_hold_tests;
 mod queued_display_tests;
 mod queued_wait_tests;
 mod review_head_wait_tests;
+mod review_skip_settlement_tests;
 mod startup_wait_tests;
 mod t01;
 mod t02;

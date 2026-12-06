@@ -978,7 +978,7 @@ fn record_awaited_review_head_in_tx(tx: &Transaction<'_>, revision_id: &str, tar
 /// revision with no recorded head is resolved too: an explicit
 /// `bossctl review start` is admitted against the root while the marker sits
 /// on a revision admission never got to stamp.
-fn resolve_admission_deferred_attention_for_cycle_in_tx(
+pub(super) fn resolve_admission_deferred_attention_for_cycle_in_tx(
     tx: &Transaction<'_>,
     cycle_root_id: &str,
     target_sha: &str,

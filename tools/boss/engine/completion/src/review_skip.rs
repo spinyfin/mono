@@ -1,0 +1,120 @@
+//! Skip settlement shared by both delivery paths.
+
+use crate::{BranchVerifier, work::WorkDb};
+
+/// A pure rebase proves equivalence to its immediate predecessor, which may
+/// itself be unreviewed. Compare to the reviewed baseline before inheriting
+/// clearance. Small nonempty diffs never count as clean equivalence.
+pub(super) async fn clean_skip_baseline(
+    verifier: &dyn BranchVerifier,
+    repo: &str,
+    pr_url: &str,
+    reason: &str,
+    baseline: Option<&str>,
+    head: Option<&str>,
+) -> Option<String> {
+    let (Some(baseline), Some(head)) = (baseline.filter(|s| !s.is_empty()), head.filter(|s| !s.is_empty())) else {
+        return None;
+    };
+    match reason {
+        "sha_unchanged" => (baseline == head).then(|| baseline.to_owned()),
+        // Zero changed lines can still hide a binary or rename-only change.
+        // The signature reader rejects missing patches and truncated compares.
+        "pure_rebase" | "empty_diff" => {
+            let repo = crate::parse_repo_slug(repo).ok()?;
+            let number = pr_url.rsplit('/').next()?.parse().ok()?;
+            let base = verifier.fetch_pr_base_ref(&repo, number).await.ok()?;
+            let before = verifier.fetch_diff_signature(&repo, &base, baseline).await.ok()?;
+            let after = verifier.fetch_diff_signature(&repo, &base, head).await.ok()?;
+            (before == after).then(|| baseline.to_owned())
+        }
+        _ => None,
+    }
+}
+
+/// The DB checks the baseline's verdict atomically with recording the skip.
+pub(super) fn record_skip(
+    db: &WorkDb,
+    enabled: bool,
+    execution: &str,
+    root: &str,
+    head: Option<&str>,
+    outcome: &'static str,
+    clean_baseline: Option<&str>,
+) -> anyhow::Result<()> {
+    if enabled {
+        db.record_settled_review_skip(execution, root, head, outcome, clean_baseline)
+    } else {
+        db.record_skip_review_verdict(execution, root, head, outcome)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::StubBranchVerifier;
+
+    #[tokio::test]
+    async fn pure_rebase_compares_to_reviewed_head_not_only_immediate_predecessor() {
+        let verifier = StubBranchVerifier::ok("branch");
+        verifier.set_base_ref(Ok("main".into())).await;
+        verifier
+            .set_diff_signature("main", "old", Ok("reviewed diff".into()))
+            .await;
+        verifier
+            .set_diff_signature("main", "new", Ok("unreviewed diff".into()))
+            .await;
+        let check = || {
+            clean_skip_baseline(
+                verifier.as_ref(),
+                "https://github.com/test/repo",
+                "https://github.com/test/repo/pull/7",
+                "pure_rebase",
+                Some("old"),
+                Some("new"),
+            )
+        };
+        assert_eq!(check().await, None);
+        verifier
+            .set_diff_signature("main", "new", Ok("reviewed diff".into()))
+            .await;
+        assert_eq!(check().await.as_deref(), Some("old"));
+        verifier
+            .set_diff_signature("main", "new", Err("unavailable".into()))
+            .await;
+        assert_eq!(check().await, None);
+    }
+
+    #[tokio::test]
+    async fn only_verified_empty_changes_can_inherit_clearance() {
+        let verifier = StubBranchVerifier::ok("branch");
+        for reason in ["sha_unchanged", "empty_diff", "trivial_diff"] {
+            let expected = (reason == "sha_unchanged").then_some("old");
+            assert_eq!(
+                clean_skip_baseline(
+                    verifier.as_ref(),
+                    "https://github.com/test/repo",
+                    "https://github.com/test/repo/pull/7",
+                    reason,
+                    Some("old"),
+                    Some("old")
+                )
+                .await
+                .as_deref(),
+                expected
+            );
+            assert_eq!(
+                clean_skip_baseline(
+                    verifier.as_ref(),
+                    "https://github.com/test/repo",
+                    "https://github.com/test/repo/pull/7",
+                    reason,
+                    None,
+                    Some("new")
+                )
+                .await,
+                None
+            );
+        }
+    }
+}

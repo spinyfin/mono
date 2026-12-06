@@ -1068,6 +1068,7 @@ impl WorkDb {
         let outcome = crate::review_badge::current_head_gate_outcome(&conn, work_item_id)?;
         Ok(match outcome.as_deref() {
             Some(crate::REVIEW_GATE_OUTCOME_COMPLETED_CLEAN) => MergeIntentReviewClearance::ReviewedClean,
+            Some(crate::REVIEW_GATE_OUTCOME_SKIPPED_NOOP_CLEAN) => MergeIntentReviewClearance::NothingToReview,
             Some(crate::REVIEW_GATE_OUTCOME_SKIPPED_NOOP) => {
                 let Some(chain) = chain else {
                     return Ok(MergeIntentReviewClearance::NotCleared);
