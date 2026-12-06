@@ -11,6 +11,7 @@ POLLER_DEPS = [
     "//tools/boss/engine/ci-log-reader",
     "//tools/boss/engine/event-bus",
     "//tools/boss/engine/execution-contracts",
+    "//tools/boss/engine/feature-flags",
     "//tools/boss/engine/gh-invocation",
     "//tools/boss/engine/metrics",
     "//tools/boss/engine/observation-contracts",

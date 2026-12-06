@@ -101,6 +101,9 @@ struct WorkTask: Identifiable, Hashable {
     /// Each object has `"name"` and `"conclusion"` keys. `nil` unless
     /// `ciRequiredState == "fail"`.
     var ciRequiredDetail: String? = nil
+    /// Pre-dispatch CI failure classifications recorded for the current PR head
+    /// (freshest first). Populated by the engine; rendered in the CI popover.
+    var ciFailureClassifications: [WorkCiFailureClassification] = []
     /// Review-gating state at last merge-poller probe. One of:
     /// `"required"`, `"approved"`, `"changes_requested"`, `"unknown"`. `nil`
     /// until the first probe completes. Only rendered when `status == "in_review"`
@@ -985,5 +988,65 @@ struct WorkMergeBlockingState: Hashable {
             statusLine: statusLine,
             tooltip: tooltip
         )
+    }
+}
+
+/// Recorded pre-dispatch CI failure classification (`Task.ci_failure_classifications`).
+struct WorkCiFailureClassification: Hashable, Identifiable {
+    var id: String
+    var checkName: String
+    var buildId: String?
+    var jobId: String
+    var host: String?
+    var retryHost: String? = nil
+    var verdict: String
+    var decision: String
+    var matchedSignature: String?
+    var signalLabel: String?
+    var sameHostRetry: Bool
+    var refundedAttemptId: String?
+    var displaySummary: String?
+
+    var isAutoRetry: Bool {
+        decision == "pending_retry" || decision == "retried" || decision == "retried_and_refunded"
+    }
+
+    var summaryLine: String {
+        if let displaySummary, !displaySummary.isEmpty {
+            return displaySummary
+        }
+        // Older engines omit `display_summary`; keep a short fallback rather
+        // than mirroring the Rust formatter.
+        let hostPart = host.flatMap { $0.isEmpty ? nil : " on \($0)" } ?? ""
+        return "Failure\(hostPart) (\(verdict)/\(decision))"
+    }
+
+    static func parseList(_ payload: Any?) -> [WorkCiFailureClassification] {
+        guard let list = payload as? [[String: Any]] else { return [] }
+        return list.compactMap { obj in
+            guard let id = obj["id"] as? String,
+                  let checkName = obj["check_name"] as? String,
+                  let jobId = obj["job_id"] as? String,
+                  let verdict = obj["verdict"] as? String,
+                  let decision = obj["decision"] as? String
+            else {
+                return nil
+            }
+            return WorkCiFailureClassification(
+                id: id,
+                checkName: checkName,
+                buildId: obj["build_id"] as? String,
+                jobId: jobId,
+                host: obj["host"] as? String,
+                retryHost: obj["retry_host"] as? String,
+                verdict: verdict,
+                decision: decision,
+                matchedSignature: obj["matched_signature"] as? String,
+                signalLabel: obj["signal_label"] as? String,
+                sameHostRetry: obj["same_host_retry"] as? Bool ?? false,
+                refundedAttemptId: obj["refunded_attempt_id"] as? String,
+                displaySummary: obj["display_summary"] as? String
+            )
+        }
     }
 }

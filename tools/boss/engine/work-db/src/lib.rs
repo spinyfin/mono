@@ -913,6 +913,8 @@ pub mod board_runtime_cache;
 mod boothby;
 mod cached_task_runtimes;
 mod chain_helpers;
+mod ci_failure_classifications;
+pub use ci_failure_classifications::{CiFailureClassificationInsertInput, CiFailureClassificationPatch};
 mod ci_failure_identity;
 mod ci_merge_rebase;
 mod ci_repair_outcomes;

@@ -1068,6 +1068,40 @@ pub(crate) fn print_ci_budget_snapshot(snapshot: &CiBudgetSnapshot) {
         .row("used", snapshot.used.to_string())
         .row("blocked_reason", blocked)
         .print();
+    if !snapshot.recent_classifications.is_empty() {
+        println!();
+        println!("Recent CI failure classifications:");
+        for entry in &snapshot.recent_classifications {
+            let mut meta = vec![format!("check={}", entry.check_name), format!("job={}", entry.job_id)];
+            if let Some(ref b) = entry.build_id {
+                meta.push(format!("build={b}"));
+            }
+            if let Some(ref h) = entry.host {
+                meta.push(format!("host={h}"));
+            }
+            if let Some(ref rh) = entry.retry_host {
+                meta.push(format!("retry_host={rh}"));
+            }
+            meta.push(format!("verdict={}", entry.verdict));
+            meta.push(format!("decision={}", entry.decision));
+            if let Some(ref sig) = entry.matched_signature {
+                meta.push(format!("signature={sig}"));
+            }
+            if entry.same_host_retry {
+                meta.push("same_host_retry=true".to_owned());
+            }
+            if let Some(ref refunded) = entry.refunded_attempt_id {
+                meta.push(format!("refunded={refunded}"));
+            }
+            println!("  - {}", entry.summary_line());
+            println!("    {}", meta.join("  "));
+            if let Some(ref excerpt) = entry.log_excerpt
+                && let Some(first_line) = excerpt.lines().next()
+            {
+                println!("    excerpt: {first_line}");
+            }
+        }
+    }
 }
 
 pub(crate) fn print_ci_budget_after_retry(work_item_id: &str, budget: &CiBudgetSnapshot, was_exhausted: bool) {

@@ -81,6 +81,7 @@ final class WorkCardSnapshotTests: XCTestCase {
         "lastReviewedSha",
         "ciRequiredState",
         "ciRequiredDetail",
+        "ciFailureClassifications",
         "reviewRequiredState",
         "reviewRequiredDetail",
         "mergeQueueState",
@@ -851,6 +852,39 @@ final class WorkCardSnapshotTests: XCTestCase {
                 mutate: {
                     var t = $0
                     t.ciRequiredDetail = "[{\"name\":\"test\",\"conclusion\":\"failure\"}]"
+                    return t
+                }
+            ),
+            Case(
+                name: "ciFailureClassifications",
+                context: review,
+                base: {
+                    var t = Self.makeTask(
+                        id: "task_1",
+                        status: "in_review",
+                        prURL: "https://github.com/x/y/pull/3"
+                    )
+                    t.ciRequiredState = "fail"
+                    return t
+                },
+                mutate: {
+                    var t = $0
+                    t.ciFailureClassifications = [
+                        WorkCiFailureClassification(
+                            id: "cfc_1",
+                            checkName: "bazel-build-test",
+                            buildId: "1",
+                            jobId: "job-1",
+                            host: "rascal",
+                            verdict: "infra",
+                            decision: "retried",
+                            matchedSignature: "disk_full",
+                            signalLabel: "disk full",
+                            sameHostRetry: false,
+                            refundedAttemptId: nil,
+                            displaySummary: "Infrastructure failure on rascal (disk full): retried, no attempt used"
+                        ),
+                    ]
                     return t
                 }
             ),

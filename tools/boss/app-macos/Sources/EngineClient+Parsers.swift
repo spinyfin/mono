@@ -236,6 +236,7 @@ extension EngineClient {
             completionSummary: payload["completion_summary"] as? String,
             ciRequiredState: payload["ci_required_state"] as? String,
             ciRequiredDetail: payload["ci_required_detail"] as? String,
+            ciFailureClassifications: WorkCiFailureClassification.parseList(payload["ci_failure_classifications"]),
             reviewRequiredState: payload["review_required_state"] as? String,
             reviewRequiredDetail: payload["review_required_detail"] as? String,
             prStatePolledAt: payload["pr_state_polled_at"] as? String,

@@ -2,6 +2,7 @@
 //! runtime projection, and the inputs used to create tasks and chores.
 
 use super::attention::BlockedSignal;
+use super::ci::CiFailureClassification;
 use super::common::{
     EffortLevel, ReasoningMode, default_human_actor, default_priority, default_true, default_unknown_created_via,
     is_false, short_id_label,
@@ -1374,6 +1375,13 @@ pub struct Task {
     /// `review_blocked_reason`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_blocked_category: Option<String>,
+
+    /// Pre-dispatch CI failure classifications recorded for this work item's
+    /// current PR head (or most recent failing head), freshest first.
+    /// Derived on read; never stored on `tasks`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub ci_failure_classifications: Vec<CiFailureClassification>,
 
     /// Engine-derived merge-blocking state for a PR card (conflicts, merge-queue
     /// rejection/eviction, or blocked merge intent). `None` when no

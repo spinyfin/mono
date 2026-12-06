@@ -1441,6 +1441,12 @@ impl WorkDb {
                 |r| r.get::<_, Option<String>>(0),
             )
             .unwrap_or(None);
+        let recent_classifications = crate::ci_failure_classifications::list_for_work_item_in_conn(
+            &tx,
+            work_item_id,
+            crate::ci_failure_classifications::MAX_BUDGET_SNAPSHOT_CLASSIFICATIONS,
+        )
+        .unwrap_or_default();
         tx.commit()?;
         let effective = per_pr_override.unwrap_or(product_default).clamp(0, 10);
         Ok(Some((
@@ -1451,6 +1457,7 @@ impl WorkDb {
                 effective,
                 used,
                 blocked_reason: post_blocked_reason,
+                recent_classifications,
             },
             was_exhausted,
         )))
@@ -1493,6 +1500,12 @@ impl WorkDb {
             Some("blocked") => blocked_reason,
             _ => None,
         };
+        let recent_classifications = crate::ci_failure_classifications::list_for_work_item_in_conn(
+            &conn,
+            work_item_id,
+            crate::ci_failure_classifications::MAX_BUDGET_SNAPSHOT_CLASSIFICATIONS,
+        )
+        .unwrap_or_default();
         Ok(Some(CiBudgetSnapshot {
             work_item_id: work_item_id.to_owned(),
             per_pr_override,
@@ -1500,6 +1513,7 @@ impl WorkDb {
             effective,
             used,
             blocked_reason,
+            recent_classifications,
         }))
     }
 

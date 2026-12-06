@@ -141,6 +141,7 @@ pub(super) fn attach_board_derivations(
     crate::merge_blocking::attach(conn, &mut tasks, chores, caller);
     crate::github_dequeue_identity::attach_in_progress_ci_fix_revision_flag(conn, &mut tasks, chores, caller);
     super::auto_stop_notice::attach(conn, &mut tasks, chores, caller);
+    super::ci_failure_classifications::attach(conn, &mut tasks, chores, caller);
     // Compute ready_for_review for every Review-lane task that is
     // waiting on the operator and nothing else (no block, no
     // in-progress revision, CI green, no merge conflict). Must run

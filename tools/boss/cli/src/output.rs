@@ -1275,6 +1275,36 @@ pub(crate) fn print_task_details(title: &str, task: &Task, parent_product: Optio
     for line in task_reference_detail_lines(task) {
         println!("{line}");
     }
+    if let Some(ci_state) = task.ci_required_state.as_deref() {
+        println!("CI state: {ci_state}");
+    }
+    if !task.ci_failure_classifications.is_empty() {
+        println!("CI failure classifications:");
+        for entry in &task.ci_failure_classifications {
+            let mut meta = Vec::new();
+            if let Some(ref b) = entry.build_id {
+                meta.push(format!("build={b}"));
+            }
+            meta.push(format!("job={}", entry.job_id));
+            if let Some(ref h) = entry.host {
+                meta.push(format!("host={h}"));
+            }
+            if let Some(ref rh) = entry.retry_host {
+                meta.push(format!("retry_host={rh}"));
+            }
+            meta.push(format!("decision={}", entry.decision));
+            if let Some(ref sig) = entry.matched_signature {
+                meta.push(format!("signature={sig}"));
+            }
+            if entry.same_host_retry {
+                meta.push("same_host_retry=true".to_owned());
+            }
+            if let Some(ref refunded) = entry.refunded_attempt_id {
+                meta.push(format!("refunded={refunded}"));
+            }
+            println!("  - {} ({})", entry.summary_line(), meta.join(", "));
+        }
+    }
     if let Some(intent) = &task.merge_intent {
         for line in merge_intent_lines(intent) {
             println!("{line}");

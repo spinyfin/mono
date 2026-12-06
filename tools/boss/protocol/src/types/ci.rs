@@ -29,6 +29,154 @@ pub struct CiBudgetSnapshot {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub per_pr_override: Option<i64>,
+
+    /// Recent pre-dispatch CI failure classifications recorded for this work item
+    /// (freshest first).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub recent_classifications: Vec<CiFailureClassification>,
+}
+
+/// Recorded pre-dispatch classification of one failing CI job (infrastructure
+/// vs deterministic/indeterminate), its retry/fallback decision, host metadata,
+/// same-host retry flag, and any refunded CI-fix attempt.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CiFailureClassification {
+    pub id: String,
+    pub work_item_id: String,
+    pub pr_url: String,
+    pub head_sha: String,
+    pub check_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
+    pub job_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// `"infra"`, `"deterministic"`, or `"indeterminate"`.
+    pub verdict: String,
+    /// `"pending_retry"`, `"retried"`, `"retried_and_refunded"`,
+    /// `"fallback_retry_limit"`, `"fallback_retry_failed"`, or `"dispatch_fix"`.
+    pub decision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_signature: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_excerpt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_source_job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_host: Option<String>,
+    /// Assigned Buildkite agent host observed on the retry job, once known.
+    /// `None` means the retry job's host has not yet been observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_host: Option<String>,
+    #[serde(default)]
+    #[builder(default)]
+    pub same_host_retry: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refunded_attempt_id: Option<String>,
+    /// Engine-formatted one-line summary for the CI popover and CLI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_summary: Option<String>,
+    pub created_at: String,
+}
+
+impl CiFailureClassification {
+    /// Whether this decision represents an automatic infrastructure retry that
+    /// avoided spending a CI-fix attempt.
+    pub fn is_auto_retry(&self) -> bool {
+        matches!(
+            self.decision.as_str(),
+            "pending_retry" | "retried" | "retried_and_refunded"
+        )
+    }
+
+    /// Canonical one-line human description of this classification decision.
+    pub fn summary_line(&self) -> String {
+        if let Some(ref s) = self.display_summary
+            && !s.is_empty()
+        {
+            return s.clone();
+        }
+        self.format_summary()
+    }
+
+    /// Compute the canonical one-line human description from the structured fields.
+    pub fn format_summary(&self) -> String {
+        let host_part = self
+            .host
+            .as_deref()
+            .filter(|h| !h.is_empty())
+            .map(|h| format!(" on {h}"))
+            .unwrap_or_default();
+        let label = self
+            .signal_label
+            .as_deref()
+            .or(self.matched_signature.as_deref())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.verdict.as_str());
+        let retry_host_note = self
+            .retry_host
+            .as_deref()
+            .or(self.host.as_deref())
+            .filter(|h| !h.is_empty())
+            .map(|h| format!(" ({h})"))
+            .unwrap_or_default();
+        match self.decision.as_str() {
+            "pending_retry" => {
+                if self.same_host_retry {
+                    format!(
+                        "Infrastructure failure{host_part} ({label}): retry requested on same host{retry_host_note}, no attempt used"
+                    )
+                } else {
+                    format!("Infrastructure failure{host_part} ({label}): retry requested, no attempt used")
+                }
+            }
+            "retried" => {
+                if self.same_host_retry {
+                    format!(
+                        "Infrastructure failure{host_part} ({label}): retried on same host{retry_host_note}, no attempt used"
+                    )
+                } else {
+                    format!("Infrastructure failure{host_part} ({label}): retried, no attempt used")
+                }
+            }
+            "retried_and_refunded" => {
+                if self.same_host_retry {
+                    format!(
+                        "Infrastructure failure{host_part} ({label}): retried on same host{retry_host_note}, prior attempt refunded"
+                    )
+                } else {
+                    format!("Infrastructure failure{host_part} ({label}): retried, prior attempt refunded")
+                }
+            }
+            "fallback_retry_limit" => {
+                if self.same_host_retry {
+                    if self.verdict == "infra" {
+                        format!(
+                            "Infrastructure failure{host_part} ({label}): retry landed on same host; falling back to CI repair"
+                        )
+                    } else {
+                        format!("Retry on same host{host_part} failed ({label}); falling back to CI repair")
+                    }
+                } else if self.verdict == "infra" {
+                    format!(
+                        "Infrastructure failure{host_part} ({label}): retry limit reached; falling back to CI repair"
+                    )
+                } else {
+                    format!("Retry{host_part} failed ({label}); falling back to CI repair")
+                }
+            }
+            "fallback_retry_failed" => {
+                format!("Infrastructure failure{host_part} ({label}): retry API call failed; falling back to CI repair")
+            }
+            _ => format!("Failure{host_part} ({label}): dispatching CI repair"),
+        }
+    }
 }
 
 /// One engine attempt to clear a CI failure on an `in_review` PR —
@@ -463,5 +611,69 @@ impl CiRemediation {
             finished_at: self.finished_at.clone(),
             extra,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_classification(
+        decision: &str,
+        same_host_retry: bool,
+        retry_host: Option<&str>,
+    ) -> CiFailureClassification {
+        CiFailureClassification::builder()
+            .id("cfc_1")
+            .work_item_id("task_1")
+            .pr_url("https://github.com/spinyfin/mono/pull/1")
+            .head_sha("sha-1")
+            .check_name("buildkite/mono/bazel-build-test")
+            .job_id("job-1")
+            .host("rascal")
+            .verdict("infra")
+            .decision(decision)
+            .matched_signature("disk_full")
+            .signal_label("disk full")
+            .maybe_retry_host(retry_host.map(str::to_owned))
+            .same_host_retry(same_host_retry)
+            .created_at("1700000000")
+            .build()
+    }
+
+    #[test]
+    fn format_summary_renders_same_host_for_auto_retry_decisions() {
+        assert_eq!(
+            sample_classification("pending_retry", false, None).format_summary(),
+            "Infrastructure failure on rascal (disk full): retry requested, no attempt used"
+        );
+        assert_eq!(
+            sample_classification("pending_retry", true, Some("rascal")).format_summary(),
+            "Infrastructure failure on rascal (disk full): retry requested on same host (rascal), no attempt used"
+        );
+        assert_eq!(
+            sample_classification("retried", false, Some("empiricist")).format_summary(),
+            "Infrastructure failure on rascal (disk full): retried, no attempt used"
+        );
+        assert_eq!(
+            sample_classification("retried", true, Some("rascal")).format_summary(),
+            "Infrastructure failure on rascal (disk full): retried on same host (rascal), no attempt used"
+        );
+        assert_eq!(
+            sample_classification("retried_and_refunded", false, Some("empiricist")).format_summary(),
+            "Infrastructure failure on rascal (disk full): retried, prior attempt refunded"
+        );
+        assert_eq!(
+            sample_classification("retried_and_refunded", true, Some("rascal")).format_summary(),
+            "Infrastructure failure on rascal (disk full): retried on same host (rascal), prior attempt refunded"
+        );
+        assert_eq!(
+            sample_classification("fallback_retry_limit", true, None).format_summary(),
+            "Infrastructure failure on rascal (disk full): retry landed on same host; falling back to CI repair"
+        );
+        assert_eq!(
+            sample_classification("fallback_retry_failed", false, None).format_summary(),
+            "Infrastructure failure on rascal (disk full): retry API call failed; falling back to CI repair"
+        );
     }
 }

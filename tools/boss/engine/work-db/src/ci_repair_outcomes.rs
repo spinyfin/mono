@@ -52,6 +52,9 @@ pub enum CiRepairExclusion {
     Retrigger,
     Rebase,
     NoPush,
+    /// Follow-up CI on this attempt failed purely due to host infrastructure;
+    /// the attempt was refunded and must not count as a failed repair.
+    InfraRefund,
 }
 
 impl CiRepairExclusion {
@@ -60,6 +63,7 @@ impl CiRepairExclusion {
             Self::Retrigger => "retrigger",
             Self::Rebase => "rebase",
             Self::NoPush => "no_push",
+            Self::InfraRefund => "infra_refund",
         }
     }
 
@@ -68,6 +72,7 @@ impl CiRepairExclusion {
             Some("retrigger") => Some(Self::Retrigger),
             Some("rebase") => Some(Self::Rebase),
             Some("no_push") => Some(Self::NoPush),
+            Some("infra_refund") => Some(Self::InfraRefund),
             _ => None,
         }
     }
@@ -160,6 +165,10 @@ pub struct CiRepairOutcomeTotals {
     /// Completions that finished without advancing the PR head.
     #[builder(default)]
     pub excluded_no_push: u64,
+    /// Attempts whose follow-up CI failed only on host infrastructure and
+    /// were refunded.
+    #[builder(default)]
+    pub excluded_infra_refund: u64,
     #[builder(default)]
     pub next_ci_green: u64,
     #[builder(default)]
@@ -703,6 +712,7 @@ fn add_to_totals(totals: &mut CiRepairOutcomeTotals, outcome: &CiRepairOutcome) 
         Some(CiRepairExclusion::Retrigger) => totals.excluded_retrigger += 1,
         Some(CiRepairExclusion::Rebase) => totals.excluded_rebase += 1,
         Some(CiRepairExclusion::NoPush) => totals.excluded_no_push += 1,
+        Some(CiRepairExclusion::InfraRefund) => totals.excluded_infra_refund += 1,
         None => {
             totals.countable += 1;
             match outcome.ci_result {
@@ -1241,6 +1251,34 @@ mod tests {
         assert_eq!(row.next_ci_green, 1);
         assert_eq!(row.next_ci_observed(), 1);
         assert_eq!(row.next_ci_unobserved, 0);
+    }
+
+    #[test]
+    fn infra_refund_excludes_attempt_from_countable_rates() {
+        let (_dir, db) = open_db();
+        let (chore, _, attempt) = fixture(&db);
+        push(&db, &attempt, "repair", None);
+        poll(&db, &chore, "repair", "fail");
+        db.mark_ci_remediation_abandoned_with_head(&attempt.id, "new_head_sha_inflight", Some("repair"))
+            .unwrap();
+        {
+            let conn = db.connect().unwrap();
+            conn.execute("UPDATE tasks SET ci_attempts_used = 1 WHERE id = ?1", [&chore])
+                .unwrap();
+        }
+        let refunded = db
+            .refund_ci_attempt_for_infra_failure(&chore, "repair")
+            .unwrap()
+            .expect("refunded attempt id");
+        assert_eq!(refunded, attempt.id);
+        let outcome = db.ci_repair_outcome(&attempt.id).unwrap().unwrap();
+        assert_eq!(outcome.exclusion, Some(CiRepairExclusion::InfraRefund));
+        assert_eq!(outcome.ci_result, Some(CiRepairCiResult::Fail));
+        let totals = db.ci_repair_outcome_totals_for_roots(&[&chore]).unwrap();
+        let row = totals.get(&chore).unwrap();
+        assert_eq!(row.countable, 0);
+        assert_eq!(row.excluded_infra_refund, 1);
+        assert_eq!(row.next_ci_red, 0);
     }
 
     #[test]
