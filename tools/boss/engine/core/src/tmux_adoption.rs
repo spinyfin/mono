@@ -51,8 +51,11 @@
 //!    [`crate::worker_readoption`] exists to resolve — so it is handed off
 //!    to that policy unchanged, via
 //!    [`LiveWorkerConvergence::converge_live_worker`], unless the worker
-//!    pane is dead (that must not disprove an inferred death). A token that
-//!    resolves to nothing at all is left for the husk sweep.
+//!    pane is dead (that must not disprove an inferred death). A token with no
+//!    `work_runs` row is checked against the active background coordinator
+//!    record ([`crate::work::WorkDb::bg_coordinator_spawn_token_ownership`]):
+//!    an active owned token is left untouched, while a retired or unowned token
+//!    is treated as a leak and left for the husk sweep.
 //!
 //! Best-effort throughout, matching every other startup reconciler in this
 //! crate: a DB read that fails, or a single session's `show-environment` or
@@ -989,7 +992,10 @@ async fn adopt_one<S>(
 
 /// Classify a session that missed the normal non-terminal adoption set.
 ///
-/// A missing DB row is a leak. A terminal row is a contradiction for
+/// A token with no `work_runs` row is a leak only if it is also not the active
+/// background coordinator's token
+/// ([`crate::work::WorkDb::bg_coordinator_spawn_token_ownership`]). A terminal
+/// row is a contradiction for
 /// `worker_readoption` — but only once `schema_check` clears the same guard
 /// [`adopt_one`]'s callers apply, exactly as on the direct-match branch: a
 /// version-skewed session is exactly as unsafe to re-adopt via

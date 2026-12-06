@@ -72,9 +72,15 @@ pub struct CoordinatorUsageContext {
     /// When set, the same transcript pass also captures that directory as
     /// `"bg_coordinator"`.
     pub bg_working_directory: Option<PathBuf>,
-    /// Durable background coordinator record, mapped into the same live-session
-    /// shape the interactive capture uses.
+    /// Active durable background coordinator record, mapped into the same
+    /// live-session shape the interactive capture uses.
     pub bg_live_record: Option<CoordinatorTmuxRecord>,
+    /// Retired durable background coordinator record, when the stored
+    /// generation has been retired. Keeps spawn-token attribution, launch-model
+    /// fallback, and unmeasured placeholders working if the first usage sync
+    /// happens after retirement, while reporting the session as `"completed"`
+    /// rather than `"active"`.
+    pub bg_retired_record: Option<CoordinatorTmuxRecord>,
     /// Durable gatekeeper resolutions keyed by `coordinator_spawn_token`.
     /// Populated by [`CoordinatorUsageRecorder`] from `WorkDb` when `None`.
     /// Remains `None` if unavailable so background resolved counts stay unknown
@@ -225,7 +231,11 @@ impl CoordinatorUsageRecorder {
         let enriched;
         let effective_context = if context.bg_working_directory.is_some() && context.bg_resolved_events.is_none() {
             let db = work_db.clone();
-            let live_token = context.bg_live_record.as_ref().map(|r| r.spawn_token.clone());
+            let live_token = context
+                .bg_live_record
+                .as_ref()
+                .or(context.bg_retired_record.as_ref())
+                .map(|r| r.spawn_token.clone());
             let caller_tokens = context.bg_session_spawn_tokens.clone();
             let loaded = crate::work::db_diagnostics::spawn_blocking(move || -> Result<_> {
                 let mut session_tokens = db.bg_coordinator_session_spawn_tokens()?;
@@ -718,6 +728,7 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
                     COORDINATOR_USAGE_KIND,
                     working_dir,
                     context.live_record.as_ref(),
+                    true,
                     context,
                 )
                 .await;
@@ -728,11 +739,18 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
             collection.covered_spawn_tokens.extend(interactive.covered_spawn_tokens);
         }
         if let Some(bg_dir) = &context.bg_working_directory {
+            let (bg_record, bg_record_is_active) =
+                match (context.bg_live_record.as_ref(), context.bg_retired_record.as_ref()) {
+                    (Some(record), _) => (Some(record), true),
+                    (None, Some(record)) => (Some(record), false),
+                    (None, None) => (None, false),
+                };
             let bg = self
                 .collect_lane(
                     BG_COORDINATOR_USAGE_KIND,
                     bg_dir,
-                    context.bg_live_record.as_ref(),
+                    bg_record,
+                    bg_record_is_active,
                     context,
                 )
                 .await;
@@ -754,22 +772,24 @@ impl ClaudeTranscriptCoordinatorUsageSource {
         &self,
         kind: &str,
         working_directory: &Path,
-        live_record: Option<&CoordinatorTmuxRecord>,
+        record: Option<&CoordinatorTmuxRecord>,
+        record_is_active: bool,
         context: &CoordinatorUsageContext,
     ) -> CoordinatorUsageCollection {
         let mut collection = CoordinatorUsageCollection::default();
-        let launched_model = live_record
+        let launched_model = record
             .map(|r| r.model.trim())
             .filter(|m| !m.is_empty())
             .map(str::to_owned);
 
         let Some(config_dir) = context.resolved_claude_config_dir() else {
-            if let Some(rec) = live_record {
+            if let Some(rec) = record {
                 emit_unmeasured_spawn_placeholder(
                     &mut collection,
                     rec,
                     kind,
                     launched_model.as_deref(),
+                    record_is_active,
                     context.now_epoch_s,
                     "Claude config directory is unavailable".to_owned(),
                 );
@@ -781,12 +801,13 @@ impl ClaudeTranscriptCoordinatorUsageSource {
         let session_files = match list_session_transcripts(&projects_dir).await {
             Ok(files) => files,
             Err(ListSessionsError::NotFound) => {
-                if let Some(rec) = live_record {
+                if let Some(rec) = record {
                     emit_unmeasured_spawn_placeholder(
                         &mut collection,
                         rec,
                         kind,
                         launched_model.as_deref(),
+                        record_is_active,
                         context.now_epoch_s,
                         format!(
                             "Coordinator transcript directory not found ({})",
@@ -797,12 +818,13 @@ impl ClaudeTranscriptCoordinatorUsageSource {
                 return collection;
             }
             Err(ListSessionsError::Unreadable(reason)) => {
-                if let Some(rec) = live_record {
+                if let Some(rec) = record {
                     emit_unmeasured_spawn_placeholder(
                         &mut collection,
                         rec,
                         kind,
                         launched_model.as_deref(),
+                        record_is_active,
                         context.now_epoch_s,
                         reason,
                     );
@@ -811,12 +833,12 @@ impl ClaudeTranscriptCoordinatorUsageSource {
             }
         };
 
-        // Pick which transcript (if any) belongs to the currently live
-        // coordinator session: the newest one created at or after the live
+        // Pick which transcript (if any) belongs to the stored coordinator
+        // generation: the newest one created at or after that generation's
         // launch. Creation time, not modification time, so the outgoing
         // session of a handoff (which can still be flushing its last lines
         // when the replacement is spawned) is never mistaken for the new one.
-        let active_transcript_path = live_record.and_then(|rec| {
+        let matched_transcript_path = record.and_then(|rec| {
             let spawned_at = rec.spawned_at.unwrap_or(0);
             session_files
                 .iter()
@@ -839,7 +861,7 @@ impl ClaudeTranscriptCoordinatorUsageSource {
             key.strip_prefix(&kind_prefix)
                 .is_none_or(|session_id| present.contains(session_id))
         });
-        let mut live_covered = false;
+        let mut record_covered = false;
 
         let is_bg_lane = kind == BG_COORDINATOR_USAGE_KIND;
         for entry in &session_files {
@@ -852,23 +874,28 @@ impl ClaudeTranscriptCoordinatorUsageSource {
                 continue;
             };
             let capture_key = session_capture_key(kind, session_id);
-            let is_active = active_transcript_path.as_deref() == Some(entry.path.as_path());
+            let is_matched_record = matched_transcript_path.as_deref() == Some(entry.path.as_path());
+            let is_active = is_matched_record && record_is_active;
             let status = if is_active { "active" } else { "completed" }.to_owned();
-            let spawn_token = is_active
-                .then(|| live_record.map(|r| r.spawn_token.clone()))
+            let spawn_token = is_matched_record
+                .then(|| record.map(|r| r.spawn_token.clone()))
                 .flatten()
                 .or_else(|| {
                     is_bg_lane
                         .then(|| context.bg_session_spawn_tokens.get(session_id).cloned())
                         .flatten()
                 });
-            let session_launched_model = if is_active { launched_model.clone() } else { None };
+            let session_launched_model = if is_matched_record {
+                launched_model.clone()
+            } else {
+                None
+            };
             if is_active {
                 collection.active_session_ids.push(session_id.to_owned());
-                if let Some(token) = &spawn_token {
-                    collection.covered_spawn_tokens.push(token.clone());
-                    live_covered = true;
-                }
+            }
+            if is_matched_record && let Some(token) = &spawn_token {
+                collection.covered_spawn_tokens.push(token.clone());
+                record_covered = true;
             }
 
             let (subagent_paths, subagent_dir_error) = match enumerate_subagent_transcripts(&entry.path).await {
@@ -926,8 +953,8 @@ impl ClaudeTranscriptCoordinatorUsageSource {
                         .fallback_ts(fallback_ts)
                         .maybe_gap(gap.as_deref())
                         .maybe_experiment_arms(
-                            is_active
-                                .then(|| live_record.and_then(|r| r.experiment_arms.clone()))
+                            is_matched_record
+                                .then(|| record.and_then(|r| r.experiment_arms.clone()))
                                 .flatten(),
                         )
                         .inbound_turns_measured(inbound_turns_measured)
@@ -943,14 +970,15 @@ impl ClaudeTranscriptCoordinatorUsageSource {
             state.sessions.insert(capture_key, capture);
         }
 
-        if let Some(rec) = live_record
-            && !live_covered
+        if let Some(rec) = record
+            && !record_covered
         {
             emit_unmeasured_spawn_placeholder(
                 &mut collection,
                 rec,
                 kind,
                 launched_model.as_deref(),
+                record_is_active,
                 context.now_epoch_s,
                 format!("Coordinator transcript not found in {}", projects_dir.display()),
             );
@@ -978,12 +1006,16 @@ fn emit_unmeasured_spawn_placeholder(
     rec: &CoordinatorTmuxRecord,
     kind: &str,
     launched_model: Option<&str>,
+    is_active: bool,
     now_epoch_s: i64,
     reason: String,
 ) {
     let session_id = format!("{COORDINATOR_UNREADABLE_SPAWN_PREFIX}{}", rec.spawn_token);
     let ts = rec.spawned_at.unwrap_or(now_epoch_s);
-    collection.active_session_ids.push(session_id.clone());
+    let status = if is_active { "active" } else { "completed" };
+    if is_active {
+        collection.active_session_ids.push(session_id.clone());
+    }
     collection.snapshots.push(
         CoordinatorSessionSnapshot::builder()
             .session_id(session_id.clone())
@@ -998,7 +1030,7 @@ fn emit_unmeasured_spawn_placeholder(
                     .source(CLAUDE_TRANSCRIPT_SOURCE)
                     .driver(DRIVER_SLUG_CLAUDE)
                     .maybe_launched_model(launched_model.map(str::to_owned))
-                    .status("active")
+                    .status(status)
                     .bucket_start_epoch_s(hour_bucket(ts))
                     .first_event_at(ts)
                     .last_event_at(ts)
@@ -1926,6 +1958,88 @@ mod tests {
             orphan_slice.inbound_turns, None,
             "background session without a spawn_token must report unknown (None), never 0"
         );
+    }
+
+    #[tokio::test]
+    async fn first_sync_after_bg_retirement_preserves_token_attribution_and_marks_completed() {
+        let (_db_dir, db) = crate::test_support::open_db();
+        let dir = TempDir::new().unwrap();
+        let claude_config = dir.path().join("claude-config");
+        let bg_working_dir = dir.path().join("bg-coordinator");
+        let bg_projects_dir = transcript_projects_dir_in_config(&claude_config, &bg_working_dir);
+        std::fs::create_dir_all(&bg_working_dir).unwrap();
+        std::fs::create_dir_all(&bg_projects_dir).unwrap();
+
+        // Assistant record omits `model` so launch-model fallback is exercised too.
+        let transcript = concat!(
+            r#"{"type":"assistant","timestamp":"2026-11-25T10:05:00Z","message":{"id":"m-ret-1","usage":{"input_tokens":80,"output_tokens":20,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+            "\n",
+        );
+        std::fs::write(bg_projects_dir.join("sess-bg-retired.jsonl"), transcript).unwrap();
+        insert_gatekeeper_event(
+            &db,
+            "gk-ret-1",
+            "resolved",
+            Some("answered"),
+            Some("1795601100"),
+            "tok-bg-retired",
+        );
+        insert_gatekeeper_event(
+            &db,
+            "gk-ret-2",
+            "resolved",
+            Some("forwarded"),
+            Some("1795601200"),
+            "tok-bg-retired",
+        );
+
+        let recorder = CoordinatorUsageRecorder::for_claude_transcripts();
+        let ctx = CoordinatorUsageContext::builder()
+            .claude_config_dir(claude_config.clone())
+            .bg_working_directory(bg_working_dir)
+            .bg_retired_record(live_record("tok-bg-retired", "claude-opus-4-6", 1_795_514_000))
+            .now_epoch_s(1_795_602_000)
+            .build();
+        recorder.sync(&db, &ctx).await.unwrap();
+
+        let session_tokens = db.bg_coordinator_session_spawn_tokens().unwrap();
+        assert_eq!(
+            session_tokens.get("sess-bg-retired").map(String::as_str),
+            Some("tok-bg-retired"),
+            "retired generation's session must be associated with its spawn_token"
+        );
+
+        let usage = db.usage_records_for_window(0, i64::MAX).unwrap();
+        let retired_run = usage
+            .runs
+            .iter()
+            .find(|r| r.execution_id.ends_with("sess-bg-retired"))
+            .expect("retired background slice must be captured");
+        assert_eq!(retired_run.run_status, "completed");
+        assert_eq!(retired_run.execution_status, "completed");
+        assert_eq!(retired_run.inbound_turns, Some(2));
+        assert_eq!(retired_run.execution_model.as_deref(), Some("claude-opus-4-6"));
+
+        // When a generation is retired before any transcript is written, an
+        // unmeasured placeholder is still emitted as `completed`.
+        let missing_bg_dir = dir.path().join("bg-coordinator-missing");
+        let missing_ctx = CoordinatorUsageContext::builder()
+            .claude_config_dir(claude_config)
+            .bg_working_directory(missing_bg_dir)
+            .bg_retired_record(live_record("tok-bg-no-transcript", "claude-opus-4-6", 1_795_601_000))
+            .now_epoch_s(1_795_602_000)
+            .build();
+        let placeholder_recorder = CoordinatorUsageRecorder::for_claude_transcripts();
+        placeholder_recorder.sync(&db, &missing_ctx).await.unwrap();
+
+        let usage_after_placeholder = db.usage_records_for_window(0, i64::MAX).unwrap();
+        let placeholder = usage_after_placeholder
+            .runs
+            .iter()
+            .find(|r| r.execution_id.contains("tok-bg-no-transcript"))
+            .expect("retired generation without transcript must emit a placeholder");
+        assert_eq!(placeholder.run_status, "completed");
+        assert_eq!(placeholder.execution_model.as_deref(), Some("claude-opus-4-6"));
     }
 
     #[tokio::test]

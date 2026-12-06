@@ -1,6 +1,7 @@
-//! Periodic reconciler that retires leaked tmux sessions — worker panes the
+//! Periodic reconciler that retires leaked tmux sessions — sessions the
 //! private `boss` tmux server is still hosting under a spawn token that has
-//! no durable row in this engine's DB at all.
+//! no durable `work_runs` row and is not the active background coordinator's
+//! token.
 //!
 //! ## The gap this closes
 //!
@@ -11,10 +12,13 @@
 //! [`crate::work::WorkDb::execution_id_for_tmux_spawn_token`]: a match
 //! re-adopts the session (non-terminal execution) or hands it to
 //! [`crate::worker_readoption`] (terminal execution, a live-vs-terminal
-//! contradiction). A session whose token matches **no row at all** is
-//! neither — it is a [`crate::tmux_adoption::UntrackedTmuxSession`], pushed
-//! onto [`crate::tmux_adoption::TmuxAdoptionOutcome::untracked_sessions`],
-//! and this sweep is what confirms and reaps those.
+//! contradiction). A session whose token has no `work_runs` row is then
+//! checked via [`crate::work::WorkDb::bg_coordinator_spawn_token_ownership`]:
+//! an active owned background coordinator token is left untouched, while a
+//! retired or unowned token is a leak — an
+//! [`crate::tmux_adoption::UntrackedTmuxSession`], pushed onto
+//! [`crate::tmux_adoption::TmuxAdoptionOutcome::untracked_sessions`], and this
+//! sweep is what confirms and reaps those.
 //!
 //! Historically the same shape (a pane the app still hosts that the
 //! engine's own bookkeeping no longer references) was reached from the
@@ -91,7 +95,8 @@
 //! reason: a session only reaches it as an
 //! [`crate::tmux_adoption::UntrackedTmuxSession`]
 //! after [`crate::tmux_adoption::classify_untracked_session`] has already
-//! failed to resolve its token to ANY execution, live or dead — there is no
+//! failed to resolve its token to ANY execution, live or dead, or to the
+//! active background coordinator — there is no
 //! `LiveWorkerState` for it to corroborate against in the first place.
 //!
 //! ## Corroboration when there is NO live-state entry at all
@@ -592,10 +597,11 @@ pub async fn run_one_pass(
         }
     };
 
-    // Production `list_husk_candidates` runs `tmux_adoption::run_adoption_pass`,
-    // which already excludes the active background coordinator's spawn token.
-    // Re-checking here keeps direct callers and races between candidate listing
-    // and a fresh launch from flagging or retiring an owned generation.
+    // Defence in depth behind `tmux_adoption::run_adoption_pass`: production
+    // `list_husk_candidates` already excludes the active background
+    // coordinator's spawn token, and filtering here keeps direct callers that
+    // feed raw session inventories into `run_one_pass` from flagging or
+    // retiring an owned generation.
     let candidates: Vec<_> = candidates
         .into_iter()
         .filter(|session| {
@@ -638,10 +644,6 @@ pub async fn run_one_pass(
     let mut unconfirmed: Vec<(crate::tmux_adoption::UntrackedTmuxSession, HuskDeathEvidence)> = Vec::new();
     for pane in confirmed {
         let evidence = death_evidence_from_db(work_db, &pane.spawn_token);
-        if evidence == HuskDeathEvidence::BgCoordinatorOwnedActive {
-            seen_husks.remove(&(pane.session_name, pane.spawn_token));
-            continue;
-        }
         if evidence.is_independently_confirmed() {
             independently_dead.push((pane, evidence));
         } else {
