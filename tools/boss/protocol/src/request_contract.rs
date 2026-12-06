@@ -187,14 +187,20 @@ pub enum ProgressionAccess {
 
 /// Whether a coordinator session (`RpcTier::Coordinator`, descendants of
 /// `current_boss_pid` or `current_bg_coordinator_pid`) may execute a request,
-/// or whether the action requires the human directly. Independent of worker
-/// and progression access.
+/// or whether the action requires the human directly. Independent of worker,
+/// progression, and background-coordinator event-mutation confinement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoordinatorAccess {
+    /// Allowed for interactive coordinator callers (background coordinator
+    /// still enforces its own read/event-mutation confinement).
     Allow,
+    /// Allowed for interactive coordinator callers only when the named feature
+    /// flag is a token-experiment flag and the coordinator permission flag is
+    /// enabled; background coordinator is denied.
+    TokenExperimentFlagOnly,
+    /// Human-only: interactive and background coordinator callers are denied.
     HumanOnly,
 }
-
 /// Everything the client and the engine need to know about a request before
 /// they handle it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,6 +227,11 @@ impl RequestContract {
             progression,
             coordinator,
         }
+    }
+
+    const fn with_coordinator(mut self, coordinator: CoordinatorAccess) -> Self {
+        self.coordinator = coordinator;
+        self
     }
 }
 
@@ -752,7 +763,8 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
             ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny)
         }
         R::SetExperimentState { .. } => ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny),
-        R::SetFeatureFlag { .. } => ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny),
+        R::SetFeatureFlag { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
+            .with_coordinator(CoordinatorAccess::TokenExperimentFlagOnly),
         R::SetHostEnabled { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::SetLiveStatusEnabled { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::SetOffsiteBackup { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
@@ -791,7 +803,8 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         R::TrunkStatus => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::UnlinkWorkItemExternalRef { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
         R::UnpopulateProject { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        R::UnsetFeatureFlag { .. } => ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny),
+        R::UnsetFeatureFlag { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
+            .with_coordinator(CoordinatorAccess::TokenExperimentFlagOnly),
         R::Unsubscribe { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::UpdateAutomation { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::UpdateDispatchFocus { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),

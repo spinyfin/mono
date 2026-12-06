@@ -100,7 +100,9 @@ pub fn verb_decision(tier: RpcTier, request: &FrontendRequest) -> WorkerVerbDeci
 
 fn coordinator_from_contract(request: &FrontendRequest) -> WorkerVerbDecision {
     match request_contract(request).coordinator {
-        CoordinatorAccess::Allow => WorkerVerbDecision::Allow,
+        // `TokenExperimentFlagOnly` is gated at runtime on `ServerState::coordinator_denial`
+        // (kill switch + `is_token_experiment_flag`), which requires `FeatureFlagsStore`.
+        CoordinatorAccess::Allow | CoordinatorAccess::TokenExperimentFlagOnly => WorkerVerbDecision::Allow,
         CoordinatorAccess::HumanOnly => {
             WorkerVerbDecision::Deny(Box::new(WorkerTierDenial::human_only(variant_name(request))))
         }

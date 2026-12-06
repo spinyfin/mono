@@ -954,7 +954,7 @@ R::SetDriverTrafficSplit { .. } => {
     ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny)
 }
 R::SetExperimentState { .. } => ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny),
-R::SetFeatureFlag { .. } => ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::SetFeatureFlag { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny).with_coordinator(CoordinatorAccess::TokenExperimentFlagOnly),
 R::SetHostEnabled { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::SetLiveStatusEnabled { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::SetOffsiteBackup { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
@@ -985,7 +985,7 @@ R::TrunkSetToken { .. } => ordered_unreplayable(WorkerAccess::Coordinator, Progr
 R::TrunkStatus => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::UnlinkWorkItemExternalRef { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
 R::UnpopulateProject { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-R::UnsetFeatureFlag { .. } => ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::UnsetFeatureFlag { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny).with_coordinator(CoordinatorAccess::TokenExperimentFlagOnly),
 R::Unsubscribe { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::UpdateAutomation { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::UpdateDispatchFocus { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
@@ -1004,17 +1004,8 @@ R::WriteGatekeeperNotes { .. } => ordered_unreplayable(WorkerAccess::Coordinator
 "#;
 
 #[test]
-fn human_only_coordinator_policy_covers_flag_and_traffic_split_mutations() {
+fn human_only_coordinator_policy_covers_traffic_split_mutations() {
     for request in [
-        FrontendRequest::SetFeatureFlag {
-            name: "ci_fix_standard_tier".into(),
-            enabled: false,
-            source: Some("bossctl".into()),
-        },
-        FrontendRequest::UnsetFeatureFlag {
-            name: "ci_fix_standard_tier_ab_split".into(),
-            source: Some("bossctl".into()),
-        },
         FrontendRequest::SetDriverTrafficSplit {
             split: crate::DriverTrafficSplit {
                 claude: 25,
@@ -1039,6 +1030,44 @@ fn human_only_coordinator_policy_covers_flag_and_traffic_split_mutations() {
     );
     assert_eq!(
         request_contract(&FrontendRequest::GetDriverTrafficSplit).coordinator,
+        CoordinatorAccess::Allow
+    );
+}
+
+#[test]
+fn coordinator_access_classifies_flag_and_allocation_rpcs() {
+    use crate::CoordinatorAccess;
+
+    assert_eq!(
+        request_contract(&FrontendRequest::SetFeatureFlag {
+            name: "blocking_waits".into(),
+            enabled: true,
+            source: None,
+        })
+        .coordinator,
+        CoordinatorAccess::TokenExperimentFlagOnly
+    );
+    assert_eq!(
+        request_contract(&FrontendRequest::UnsetFeatureFlag {
+            name: "blocking_waits".into(),
+            source: None,
+        })
+        .coordinator,
+        CoordinatorAccess::TokenExperimentFlagOnly
+    );
+    assert_eq!(
+        request_contract(&FrontendRequest::SetDriverTrafficSplit {
+            split: crate::DriverTrafficSplit::default(),
+        })
+        .coordinator,
+        CoordinatorAccess::HumanOnly
+    );
+    assert_eq!(
+        request_contract(&FrontendRequest::SetCodexSolPercentage { percentage: 50 }).coordinator,
+        CoordinatorAccess::HumanOnly
+    );
+    assert_eq!(
+        request_contract(&FrontendRequest::ListFeatureFlags).coordinator,
         CoordinatorAccess::Allow
     );
 }

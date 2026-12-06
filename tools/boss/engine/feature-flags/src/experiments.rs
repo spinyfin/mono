@@ -272,6 +272,18 @@ pub fn ab_split_flag_name(key: &str) -> String {
     format!("{key}_ab_split")
 }
 
+/// Whether `flag_name` is a token-experiment flag: either an active
+/// experiment's own key or its `_ab_split` companion.
+///
+/// Derived from [`EXPERIMENT_REGISTRY`] so new experiments are covered
+/// automatically and non-experiment flags (including `token_experiments`)
+/// return `false`.
+pub fn is_token_experiment_flag(flag_name: &str) -> bool {
+    EXPERIMENT_REGISTRY
+        .iter()
+        .any(|spec| spec.key == flag_name || (spec.splits && ab_split_flag_name(spec.key) == flag_name))
+}
+
 /// Retired first window; preserves the historical Claude-only read filter.
 pub(crate) const RETIRED_CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT: &str = "claude_lean_environment";
 
