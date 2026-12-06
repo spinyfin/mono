@@ -1930,6 +1930,35 @@ pub(super) async fn handle_reveal_work_item(ctx: Dispatch, req: FrontendRequest)
                     );
                     send_response(&sink, &request_id, FrontendEvent::WorkItemRevealed { id: canonical_id });
                 }
+                Err(super::pane_ops::RevealItemError::Ambiguous {
+                    selector,
+                    message,
+                    candidates,
+                }) => {
+                    tracing::info!(
+                        id = %id,
+                        selector = %selector,
+                        candidates = candidates.len(),
+                        "reveal_work_item: offering picker"
+                    );
+                    send_response(
+                        &sink,
+                        &request_id,
+                        FrontendEvent::WorkItemRevealAmbiguous {
+                            selector,
+                            message,
+                            candidates: candidates
+                                .into_iter()
+                                .map(|c| boss_protocol::WorkItemRevealChoice {
+                                    id: c.id,
+                                    name: c.name,
+                                    product_name: c.product_name,
+                                    status: c.status,
+                                })
+                                .collect(),
+                        },
+                    );
+                }
                 Err(err) => {
                     tracing::warn!(?err, id = %id, "reveal_work_item failed");
                     send_response(

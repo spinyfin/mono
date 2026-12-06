@@ -20,6 +20,9 @@ import SwiftUI
 /// Add `--capture-background-agents` to capture agent lifecycle rows; the
 /// activity scenario expands their nested tools and the conversation scenario
 /// keeps them collapsed.
+/// - `--capture-reveal-state=coordinator-chat-reveal-picker --capture-to <png>`:
+///   renders the short-id picker banner when a `T<n>` link matches more than
+///   one product.
 /// Add `--capture-composer-draft=wrapped|newlines|overflow` to inspect composer
 /// growth at the normal pane width, including its internal scrolling cap.
 @MainActor
@@ -27,11 +30,13 @@ enum BossCoordinatorChatCapture {
     static let conversationStateName = "coordinator-chat"
     static let failedStateName = "coordinator-chat-failed"
     static let activityStateName = "coordinator-chat-activity"
+    static let revealPickerStateName = "coordinator-chat-reveal-picker"
 
     enum Scenario {
         case conversation
         case failed
         case activity
+        case revealPicker
     }
 
     private static var window: NSWindow?
@@ -82,6 +87,50 @@ enum BossCoordinatorChatCapture {
             )
         } else if scenario == .activity {
             BossCoordinatorChatActivityFixtures.load(into: model)
+        } else if scenario == .revealPicker {
+            model.loadFixture(
+                items: [
+                    CoordinatorChatItem(
+                        id: "msg-coord-1",
+                        seq: 1,
+                        updatedSeq: 1,
+                        tsMs: 1_700_000_000_000,
+                        kind: .message(CoordinatorChatMessageItem(
+                            role: .coordinator,
+                            text: "Filed T42 for the digest fix.",
+                            clientMessageId: nil,
+                            messageId: "m-coord-1",
+                            sender: nil
+                        ))
+                    )
+                ],
+                inProgress: nil,
+                failureReason: nil
+            )
+            model.noteRevealAmbiguous(
+                message: "T42 exists in Flunge, Boss and isse — which one?",
+                candidates: [
+                    WorkItemRevealChoice(
+                        id: "task_flunge",
+                        name: "Automated PR review found 5 finding(s) requiring attention.",
+                        productName: "Flunge",
+                        status: "done"
+                    ),
+                    WorkItemRevealChoice(
+                        id: "task_boss",
+                        name: "Native chat: short id links across products",
+                        productName: "Boss",
+                        status: "done"
+                    ),
+                    WorkItemRevealChoice(
+                        id: "task_isse",
+                        name: "Fix stale content manifest digest on main that fails the release build",
+                        productName: "isse",
+                        status: "active"
+                    )
+                ],
+                requestId: nil
+            )
         } else if scenario == .failed {
             model.loadFixture(
                 items: [],
@@ -212,6 +261,7 @@ enum BossCoordinatorChatCapture {
             case .failed: NSSize(width: 420, height: 420)
             case .conversation: NSSize(width: 420, height: 1020)
             case .activity: NSSize(width: 420, height: 2000)
+            case .revealPicker: NSSize(width: 420, height: 560)
             }
         }
         if CommandLine.arguments.contains("--capture-api-retry") {

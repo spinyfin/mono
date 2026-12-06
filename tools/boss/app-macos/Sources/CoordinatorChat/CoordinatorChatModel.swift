@@ -633,6 +633,8 @@ final class CoordinatorChatModel: ObservableObject {
     @Published private(set) var isLoadingBacklog = false
     @Published private(set) var lastSeq: UInt64 = 0
     @Published private(set) var revealErrorMessage: String?
+    /// Product + title actions when a short id still matches more than one row.
+    @Published private(set) var revealChoices: [WorkItemRevealChoice] = []
 
     /// The composer's text. Held here rather than in the view so it survives
     /// the panel being unmounted while collapsed and app-side reconnects.
@@ -790,6 +792,7 @@ final class CoordinatorChatModel: ObservableObject {
             isBackendActive = false
             failureReason = nil
             revealErrorMessage = nil
+            revealChoices = []
             awaitingPostReconnectFetch = false
             failUndeliveredSends(reason: "The coordinator is using the terminal backend, so this message was not sent.")
             permissionAnswers = [:]
@@ -870,6 +873,7 @@ final class CoordinatorChatModel: ObservableObject {
     /// coordinator text.
     func requestRevealWorkItem(_ id: String) {
         revealErrorMessage = nil
+        revealChoices = []
         if let reqId = revealWorkItem(id) {
             pendingRevealRequestIds.insert(reqId)
         }
@@ -877,6 +881,7 @@ final class CoordinatorChatModel: ObservableObject {
 
     func dismissRevealError() {
         revealErrorMessage = nil
+        revealChoices = []
     }
 
     // MARK: - Sending
@@ -1312,6 +1317,15 @@ final class CoordinatorChatModel: ObservableObject {
             pendingRevealRequestIds.remove(requestId)
         }
         revealErrorMessage = nil
+        revealChoices = []
+    }
+
+    func noteRevealAmbiguous(message: String, candidates: [WorkItemRevealChoice], requestId: String?) {
+        if let requestId {
+            pendingRevealRequestIds.remove(requestId)
+        }
+        revealErrorMessage = message
+        revealChoices = candidates
     }
 
     /// Claims errors belonging to this model's own reveal or chat fetch requests.
@@ -1335,6 +1349,7 @@ final class CoordinatorChatModel: ObservableObject {
         }
         if let requestId, pendingRevealRequestIds.remove(requestId) != nil {
             revealErrorMessage = Self.cleanRevealError(message)
+            revealChoices = []
             return true
         }
         if let requestId, supersededFetchRequestIds.remove(requestId) != nil {

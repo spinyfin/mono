@@ -27,7 +27,7 @@ use crate::{
     BoardRefusalAction, BoardRefusalCode, COORDINATOR_GUIDANCE_PATH, CoordinatorGuidanceState,
     CoordinatorHandoffAuthorizationDelivery, DesignDocEntry, DesignDocTree, DispatchAdmissionBlocker,
     DispatchPauseSnapshot, LaunchPromptState, ListHostedPanesInput, ProjectDesignDocState, ProposalFieldError,
-    WorkerTierDenialReason,
+    WorkItemRevealChoice, WorkerTierDenialReason,
 };
 
 /// One representative event paired with the exact `"type"` tag it must
@@ -1608,6 +1608,20 @@ fn tag_cases() -> Vec<TagCase> {
             expected_tag: "work_item_revealed",
         },
         TagCase {
+            label: "WorkItemRevealAmbiguous",
+            event: FrontendEvent::WorkItemRevealAmbiguous {
+                selector: "T1".into(),
+                message: "T1 exists in Boss and isse — which one?".into(),
+                candidates: vec![WorkItemRevealChoice {
+                    id: "task_1".into(),
+                    name: "Boss row".into(),
+                    product_name: "Boss".into(),
+                    status: "done".into(),
+                }],
+            },
+            expected_tag: "work_item_reveal_ambiguous",
+        },
+        TagCase {
             label: "DocumentOpened",
             event: FrontendEvent::DocumentOpened {
                 path: "/tmp/design.md".into(),
@@ -2277,6 +2291,7 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::CiBudgetUpdated { .. }
         | FrontendEvent::EngineAttemptsList { .. }
         | FrontendEvent::WorkItemRevealed { .. }
+        | FrontendEvent::WorkItemRevealAmbiguous { .. }
         | FrontendEvent::DocumentOpened { .. }
         | FrontendEvent::ShutdownAccepted
         | FrontendEvent::CoordinatorRecreated

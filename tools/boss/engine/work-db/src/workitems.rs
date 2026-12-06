@@ -1666,6 +1666,14 @@ impl WorkDb {
         }
     }
 
+    /// Live (and inspectable-archive) rows sharing `short_id` across every
+    /// product. Used by chat reveal so it can apply product/live-row
+    /// preference instead of the CLI's all-or-nothing ambiguity error.
+    pub fn list_short_id_candidates(&self, short_id: i64) -> Result<Vec<ShortIdCandidate>> {
+        let conn = self.connect()?;
+        lookup_short_id_candidates(&conn, short_id, None, false)
+    }
+
     /// Shared id-resolution choke point for every surface that accepts
     /// a work-item id: bare long ids, `T<n>` / `P<n>` / `#n` / bare `n`
     /// short ids, and product-scoped `slug/n` forms.

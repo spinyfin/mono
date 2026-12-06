@@ -427,3 +427,83 @@ fn resolve_work_item_ref_product_scoped_slug_form() {
     assert_eq!(primary, b.id);
     let _ = std::fs::remove_file(path);
 }
+
+fn cand(id: &str, product_id: &str, product_name: &str, name: &str, status: &str) -> ShortIdCandidate {
+    ShortIdCandidate {
+        id: id.into(),
+        product_id: product_id.into(),
+        product_name: product_name.into(),
+        name: name.into(),
+        status: status.into(),
+    }
+}
+
+#[test]
+fn chat_short_id_selected_product_wins() {
+    let candidates = vec![
+        cand("task_flunge", "prod_flunge", "Flunge", "done in Flunge", "done"),
+        cand("task_boss", "prod_boss", "Boss", "done in Boss", "done"),
+        cand("task_isse", "prod_isse", "isse", "live in isse", "active"),
+    ];
+    match resolve_short_id_in_context("T42", candidates, None, Some("prod_boss")) {
+        ContextualShortIdResolution::Resolved(id) => assert_eq!(id, "task_boss"),
+        other => panic!("selected product must win, got {other:?}"),
+    }
+}
+
+#[test]
+fn chat_short_id_conversation_product_beats_selected_product() {
+    let candidates = vec![
+        cand("task_boss", "prod_boss", "Boss", "Boss row", "active"),
+        cand("task_isse", "prod_isse", "isse", "isse row", "active"),
+    ];
+    match resolve_short_id_in_context("T1", candidates, Some("prod_isse"), Some("prod_boss")) {
+        ContextualShortIdResolution::Resolved(id) => assert_eq!(id, "task_isse"),
+        other => panic!("conversation product must win, got {other:?}"),
+    }
+}
+
+#[test]
+fn chat_short_id_single_non_terminal_wins() {
+    let candidates = vec![
+        cand("task_flunge", "prod_flunge", "Flunge", "done in Flunge", "done"),
+        cand("task_boss", "prod_boss", "Boss", "done in Boss", "done"),
+        cand("task_isse", "prod_isse", "isse", "live in isse", "active"),
+    ];
+    match resolve_short_id_in_context("T42", candidates, None, None) {
+        ContextualShortIdResolution::Resolved(id) => assert_eq!(id, "task_isse"),
+        other => panic!("single live candidate must win, got {other:?}"),
+    }
+}
+
+#[test]
+fn chat_short_id_true_ambiguity_keeps_picker_candidates() {
+    let candidates = vec![
+        cand("task_boss", "prod_boss", "Boss", "Boss row", "active"),
+        cand("task_isse", "prod_isse", "isse", "isse row", "todo"),
+    ];
+    match resolve_short_id_in_context("T1", candidates, None, None) {
+        ContextualShortIdResolution::Ambiguous { selector, candidates } => {
+            assert_eq!(selector, "T1");
+            assert_eq!(candidates.len(), 2);
+            let message = format_short_id_ambiguous_user_message(&selector, &candidates);
+            assert_eq!(message, "T1 exists in Boss and isse — which one?");
+            assert!(!message.contains("task_"));
+            assert!(!message.contains("prod_"));
+            assert!(!message.contains("--product"));
+            assert!(!message.to_lowercase().contains("friendly"));
+        }
+        other => panic!("true ambiguity must keep the picker, got {other:?}"),
+    }
+}
+
+#[test]
+fn chat_short_id_user_message_joins_three_products() {
+    let candidates = vec![
+        cand("task_a", "prod_a", "Flunge", "a", "active"),
+        cand("task_b", "prod_b", "Boss", "b", "active"),
+        cand("task_c", "prod_c", "isse", "c", "active"),
+    ];
+    let message = format_short_id_ambiguous_user_message("T42", &candidates);
+    assert_eq!(message, "T42 exists in Flunge, Boss and isse — which one?");
+}

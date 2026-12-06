@@ -567,6 +567,47 @@ final class CoordinatorChatModelTests: XCTestCase {
 
         model.dismissRevealError()
         XCTAssertNil(model.revealErrorMessage)
+        XCTAssertTrue(model.revealChoices.isEmpty)
+    }
+
+    @MainActor
+    func testRevealAmbiguousPickerShowsChoicesAndClickRevealsCanonicalId() {
+        let model = CoordinatorChatModel()
+        var revealedIDs: [String] = []
+        model.revealWorkItem = { id in
+            revealedIDs.append(id)
+            return "rev-\(revealedIDs.count)"
+        }
+
+        let choices = [
+            WorkItemRevealChoice(id: "task_boss", name: "Boss row", productName: "Boss", status: "active"),
+            WorkItemRevealChoice(id: "task_isse", name: "isse row", productName: "isse", status: "todo")
+        ]
+        model.requestRevealWorkItem("T42")
+        XCTAssertEqual(revealedIDs, ["T42"])
+        model.noteRevealAmbiguous(
+            message: "T42 exists in Boss and isse — which one?",
+            candidates: choices,
+            requestId: "rev-1"
+        )
+        XCTAssertEqual(model.revealErrorMessage, "T42 exists in Boss and isse — which one?")
+        XCTAssertEqual(model.revealChoices, choices)
+        XCTAssertFalse(model.revealErrorMessage?.contains("task_") ?? true)
+        XCTAssertFalse(model.revealErrorMessage?.contains("--product") ?? true)
+
+        model.requestRevealWorkItem(choices[1].id)
+        XCTAssertEqual(revealedIDs, ["T42", "task_isse"])
+        XCTAssertNil(model.revealErrorMessage)
+        XCTAssertTrue(model.revealChoices.isEmpty)
+
+        model.noteRevealAmbiguous(
+            message: "T42 exists in Boss and isse — which one?",
+            candidates: choices,
+            requestId: "rev-2"
+        )
+        model.dismissRevealError()
+        XCTAssertNil(model.revealErrorMessage)
+        XCTAssertTrue(model.revealChoices.isEmpty)
     }
 
     @MainActor

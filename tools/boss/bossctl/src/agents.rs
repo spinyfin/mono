@@ -1154,6 +1154,29 @@ pub(crate) async fn reveal_work_item(socket_path: &Option<String>, json: bool, i
             }
             Ok(())
         }
+        FrontendEvent::WorkItemRevealAmbiguous {
+            selector,
+            message,
+            candidates,
+        } => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "ambiguous",
+                        "selector": selector,
+                        "message": message,
+                        "candidates": candidates,
+                    })
+                );
+            } else {
+                eprintln!("{message}");
+                for c in candidates {
+                    eprintln!("  {} — {}", c.product_name, c.name);
+                }
+            }
+            bail!("{message}")
+        }
         FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
             bail!("engine rejected reveal: {message}")
         }

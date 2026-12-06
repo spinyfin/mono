@@ -92,11 +92,12 @@ final class CoordinatorChatDecodingTests: XCTestCase {
         let client = EngineClient(socketPath: "/tmp/unused-coordinator-chat-decoding-2.sock")
         var outcomes: [(CoordinatorChatOutcome, String?)] = []
         var revealed: [(String, String?)] = []
+        var ambiguous: [(String, String, [WorkItemRevealChoice], String?)] = []
         var errors: [(String, String?)] = []
-        let expectation = XCTestExpectation(description: "decoded chat results, reveal reply, and invalid error")
+        let expectation = XCTestExpectation(description: "decoded chat results, reveal reply, picker, and invalid error")
 
         func maybeFulfill() {
-            if outcomes.count == 6 && revealed.count == 1 && errors.count == 1 {
+            if outcomes.count == 6 && revealed.count == 1 && ambiguous.count == 1 && errors.count == 1 {
                 expectation.fulfill()
             }
         }
@@ -108,6 +109,9 @@ final class CoordinatorChatDecodingTests: XCTestCase {
                 maybeFulfill()
             case let .workItemRevealed(id, requestId):
                 revealed.append((id, requestId))
+                maybeFulfill()
+            case let .workItemRevealAmbiguous(selector, message, candidates, requestId):
+                ambiguous.append((selector, message, candidates, requestId))
                 maybeFulfill()
             case let .error(message, requestId):
                 errors.append((message, requestId))
@@ -141,6 +145,9 @@ final class CoordinatorChatDecodingTests: XCTestCase {
             """,
             """
             {"request_id":"req-reveal","payload":{"type":"work_item_revealed","id":"task_canonical_1"}}
+            """,
+            """
+            {"request_id":"req-picker","payload":{"type":"work_item_reveal_ambiguous","selector":"T42","message":"T42 exists in Boss and isse — which one?","candidates":[{"id":"task_boss","name":"Boss row","product_name":"Boss","status":"active"},{"id":"task_isse","name":"isse row","product_name":"isse","status":"todo"}]}}
             """,
         ]
         for line in lines {
@@ -189,6 +196,17 @@ final class CoordinatorChatDecodingTests: XCTestCase {
 
         XCTAssertEqual(revealed.first?.0, "task_canonical_1")
         XCTAssertEqual(revealed.first?.1, "req-reveal")
+
+        XCTAssertEqual(ambiguous.first?.0, "T42")
+        XCTAssertEqual(ambiguous.first?.1, "T42 exists in Boss and isse — which one?")
+        XCTAssertEqual(ambiguous.first?.3, "req-picker")
+        XCTAssertEqual(
+            ambiguous.first?.2,
+            [
+                WorkItemRevealChoice(id: "task_boss", name: "Boss row", productName: "Boss", status: "active"),
+                WorkItemRevealChoice(id: "task_isse", name: "isse row", productName: "isse", status: "todo")
+            ]
+        )
 
         XCTAssertEqual(errors.first?.1, "req-bad")
         XCTAssertTrue(errors.first?.0.contains("invalid coordinator_chat_result") ?? false)

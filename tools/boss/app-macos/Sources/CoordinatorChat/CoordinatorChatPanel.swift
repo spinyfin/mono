@@ -22,8 +22,8 @@ struct CoordinatorChatPanel: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let revealError = model.revealErrorMessage {
-                revealErrorBanner(revealError)
+            if model.revealErrorMessage != nil || !model.revealChoices.isEmpty {
+                revealErrorBanner
                 Divider()
             }
 
@@ -291,29 +291,59 @@ struct CoordinatorChatPanel: View {
 
     // MARK: - Inline Reveal Error Banner
 
-    private func revealErrorBanner(_ message: String) -> some View {
-        HStack(alignment: .top, spacing: 6) {
-            Image(systemName: "exclamationmark.circle.fill")
-                .font(.caption)
-                .foregroundStyle(.orange)
-                .padding(.top, 1)
-            Text(message)
-                .font(.caption)
-                .foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 4)
-            Button {
-                model.dismissRevealError()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
+    private var revealErrorBanner: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .padding(.top, 1)
+                Text(model.revealErrorMessage ?? "This id exists in more than one product — which one?")
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("coordinator-chat-reveal-error")
+                Spacer(minLength: 4)
+                Button {
+                    model.dismissRevealError()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Dismiss")
             }
-            .buttonStyle(.plain)
-            .help("Dismiss")
+            if !model.revealChoices.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(model.revealChoices) { choice in
+                        Button {
+                            model.requestRevealWorkItem(choice.id)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(choice.productName)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Text(choice.name)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+                        .accessibilityIdentifier("coordinator-chat-reveal-choice-\(choice.id)")
+                    }
+                }
+            }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .background(Color.orange.opacity(0.10))
+        .accessibilityIdentifier("coordinator-chat-reveal-banner")
     }
 }

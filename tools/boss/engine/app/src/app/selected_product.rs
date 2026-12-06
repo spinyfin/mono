@@ -105,9 +105,95 @@ fn resolve_with_selection(
 }
 
 impl ServerState {
+    /// Product the coordinator is currently focused on, when that set
+    /// names exactly one product. Used as the conversation/turn hint for
+    /// chat short-id clicks.
+    async fn conversation_product_id(&self) -> Option<String> {
+        let focus = self.execution_coordinator.dispatch_focus();
+        if !focus.is_active() {
+            return None;
+        }
+        let mut products = focus.product_ids.clone();
+        for project_id in &focus.project_ids {
+            match self.work_db.get_project(project_id) {
+                Ok(project) => {
+                    products.insert(project.product_id);
+                }
+                Err(err) => tracing::debug!(
+                    ?err,
+                    project_id,
+                    "reveal: focused project missing; not used as conversation product"
+                ),
+            }
+        }
+        if products.len() == 1 {
+            products.into_iter().next()
+        } else {
+            None
+        }
+    }
+
+    /// Chat/reveal resolution for a work-item selector. Bare short ids
+    /// prefer the conversation product, then the app's selected product,
+    /// then a single non-terminal candidate. Remaining ties are
+    /// [`RevealItemError::Ambiguous`] so the app can show a picker.
+    /// Canonical and product-qualified selectors still go through
+    /// [`Self::resolve_work_item_id`].
+    pub(super) async fn resolve_work_item_id_for_reveal(
+        &self,
+        id: &str,
+    ) -> Result<String, super::pane_ops::RevealItemError> {
+        use super::pane_ops::RevealItemError;
+        use boss_work_db::{
+            ContextualShortIdResolution, format_short_id_ambiguous, format_short_id_ambiguous_user_message,
+            resolve_short_id_in_context,
+        };
+        if !matches!(
+            boss_protocol::parse_work_item_selector(id),
+            boss_protocol::WorkItemSelector::ShortId(_)
+        ) {
+            return self
+                .resolve_work_item_id(id)
+                .await
+                .map_err(|err| RevealItemError::Resolution(err.to_string()));
+        }
+        let Some(short_id) = boss_protocol::parse_short_id_number(id) else {
+            return self
+                .resolve_work_item_id(id)
+                .await
+                .map_err(|err| RevealItemError::Resolution(err.to_string()));
+        };
+        let candidates = self
+            .work_db
+            .list_short_id_candidates(short_id)
+            .map_err(|err| RevealItemError::Resolution(err.to_string()))?;
+        let conversation = self.conversation_product_id().await;
+        let selected = match self.selected_product_state().await {
+            SelectedProductState::Selected { product_id, .. } => Some(product_id),
+            _ => None,
+        };
+        match resolve_short_id_in_context(id, candidates, conversation.as_deref(), selected.as_deref()) {
+            ContextualShortIdResolution::Resolved(primary) => Ok(primary),
+            ContextualShortIdResolution::NotFound { selector } => Err(RevealItemError::NotFound(selector)),
+            ContextualShortIdResolution::Ambiguous { selector, candidates } => {
+                tracing::info!(
+                    selector = %selector,
+                    raw = %format_short_id_ambiguous(&selector, &candidates),
+                    "reveal_work_item: short id is still ambiguous after chat resolution"
+                );
+                Err(RevealItemError::Ambiguous {
+                    message: format_short_id_ambiguous_user_message(&selector, &candidates),
+                    selector,
+                    candidates,
+                })
+            }
+        }
+    }
+
     /// Canonical and product-qualified selectors are explicit. Unqualified
     /// short ids must be globally unambiguous, even with an app selection.
     /// A miss in the app's selected product suggests qualified alternatives.
+    /// Chat clicks use [`Self::resolve_work_item_id_for_reveal`] instead.
     pub(super) async fn resolve_work_item_id(&self, id: &str) -> anyhow::Result<String> {
         self.resolve_work_item_id_with_db(&self.work_db, id).await
     }

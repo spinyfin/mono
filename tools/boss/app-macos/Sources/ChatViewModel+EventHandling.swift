@@ -58,6 +58,8 @@ extension ChatViewModel {
             coordinatorChat.apply(outcome, requestId: requestId)
         case .workItemRevealed(let id, let requestId):
             coordinatorChat.noteRevealSucceeded(id: id, requestId: requestId)
+        case .workItemRevealAmbiguous(_, let message, let candidates, let requestId):
+            coordinatorChat.noteRevealAmbiguous(message: message, candidates: candidates, requestId: requestId)
         case .resyncRequired:
             handleResyncRequired() // socket never went down; see ChatViewModel+ResyncRefetch.swift
         case .appSessionRegistered:
