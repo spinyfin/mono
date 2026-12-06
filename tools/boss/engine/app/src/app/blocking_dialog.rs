@@ -24,6 +24,12 @@ impl ServerState {
     }
 
     pub(super) fn pane_input_driver(&self, run_id: &str) -> anyhow::Result<Arc<dyn boss_engine_driver::AgentDriver>> {
+        if let Some(slug) = self.work_db.launched_driver_slug(run_id)?
+            && let Some(driver) = boss_engine_driver::DriverRegistry::shared().get_for_guard(&slug)
+            && driver.boundary_control(run_id).is_some()
+        {
+            return Ok(driver.clone());
+        }
         boss_engine_completion::driver_transcript::driver_for_spawned_execution(&self.work_db, run_id)
             .context("no spawned driver recorded for pane input")
     }

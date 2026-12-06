@@ -245,16 +245,23 @@ fn matching_file_shows_progress(prepared: &PreparedSource, paths: &HashSet<PathB
     false
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, bon::Builder)]
+#[builder(on(String, into), builder_type(vis = "pub(self)"), start_fn(vis = "pub(self)"))]
 pub struct PreparedSource {
     pub ingress: crate::AgentJsonlFileIngress,
     pub root: VerifiedRoot,
     pub canonical_workspace: PathBuf,
     pub baseline: HashSet<PathBuf>,
     baseline_progress: HashMap<PathBuf, FileProgress>,
+    binding: Option<std::sync::Arc<dyn crate::ProgressFileBinding>>,
 }
 
 impl PreparedSource {
+    pub fn with_binding(mut self, binding: Option<std::sync::Arc<dyn crate::ProgressFileBinding>>) -> Self {
+        self.binding = binding;
+        self
+    }
+
     pub fn new(ingress: crate::AgentJsonlFileIngress) -> Result<Self, String> {
         let root = VerifiedRoot::new(&ingress.directory)?;
         let baseline = scan_matching_paths(&root, &ingress)?;
@@ -290,6 +297,7 @@ impl PreparedSource {
             canonical_workspace,
             baseline,
             baseline_progress,
+            binding: None,
         })
     }
 }
@@ -305,6 +313,8 @@ pub enum StreamHalt {
     Running,
     /// Tear down now. Anything unread is dropped.
     Cancel,
+    /// Read all remaining native records on the owned descriptor, then close.
+    Drain,
 }
 
 #[derive(Debug)]
@@ -334,6 +344,9 @@ pub enum RolloutProbeTarget {
 /// progress module's store so this module never imports from it.
 pub trait RolloutProbeSource {
     fn load_rollout_probe_target(&self, run_id: &str) -> Result<Option<RolloutProbeTarget>, String>;
+    fn progress_file_binding(&self, _run_id: &str) -> Result<Option<Arc<dyn crate::ProgressFileBinding>>, String> {
+        Ok(None)
+    }
 }
 
 /// Why a file under the watched root, with the right name shape, was not
@@ -589,6 +602,23 @@ fn session_meta_verdict(
     file: &mut std::fs::File,
     expected_session_id: Option<&str>,
 ) -> Result<Result<String, CandidateRejection>, ScanFailure> {
+    if let Some(binding) = &prepared.binding {
+        return match binding.session_for_file(path) {
+            Ok(Some(session_id)) => {
+                if let Some(expected) = expected_session_id
+                    && expected != session_id
+                {
+                    return Ok(Err(CandidateRejection::SessionIdMismatch {
+                        found: session_id,
+                        expected: expected.to_owned(),
+                    }));
+                }
+                Ok(Ok(session_id))
+            }
+            Ok(None) => Ok(Err(CandidateRejection::MissingSessionId)),
+            Err(err) => Err(ScanFailure::Permanent(format!("native session binding: {err:#}"))),
+        };
+    }
     file.seek(SeekFrom::Start(0))
         .map_err(|err| io_failure(format!("seek session_meta {}", path.display()), &err))?;
     let result = (|| {
@@ -830,7 +860,7 @@ pub fn scan_once_classified(prepared: &PreparedSource) -> Result<DiscoveryScan, 
         ..DiscoveryScan::default()
     };
     for path in paths {
-        if prepared.baseline.contains(&path) {
+        if prepared.binding.is_none() && prepared.baseline.contains(&path) {
             scan.rejected.push((path, CandidateRejection::InBaseline));
             continue;
         }
@@ -1373,6 +1403,10 @@ pub fn probe_correlated_rollout(store: &dyn RolloutProbeSource, run_id: &str, no
             }
         }
     };
+    let prepared = match store.progress_file_binding(run_id) {
+        Ok(binding) => prepared.with_binding(binding),
+        Err(error) => return RolloutLiveness::Undeterminable(error),
+    };
     let scan = match scan_once(&prepared) {
         Ok(scan) => scan,
         Err(err) => {
@@ -1390,7 +1424,7 @@ pub fn probe_correlated_rollout(store: &dyn RolloutProbeSource, run_id: &str, no
     for (path, rejection) in scan.rejected {
         if rejection == CandidateRejection::InBaseline {
             baseline_files += 1;
-        } else {
+        } else if prepared.binding.is_none() {
             new_files.push((path, Err(rejection)));
         }
     }

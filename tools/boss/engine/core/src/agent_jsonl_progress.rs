@@ -254,6 +254,18 @@ pub enum CheckpointTarget {
 }
 
 impl RolloutProbeSource for crate::work::WorkDb {
+    fn progress_file_binding(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<Arc<dyn boss_engine_driver::ProgressFileBinding>>, String> {
+        let slug = self.launched_driver_slug(run_id).map_err(|error| error.to_string())?;
+        Ok(slug.and_then(|slug| {
+            crate::driver::DriverRegistry::shared()
+                .get_for_guard(&slug)
+                .and_then(|driver| driver.progress_file_binding(run_id))
+        }))
+    }
+
     fn load_rollout_probe_target(&self, run_id: &str) -> Result<Option<RolloutProbeTarget>, String> {
         Ok(match self.load_ingress_checkpoint(run_id)? {
             None => None,
@@ -577,7 +589,7 @@ impl AgentJsonlProgressManager {
     where
         S: WorkerEventSink + Send + Sync + 'static,
     {
-        let prepared = PreparedSource::new(ingress)?;
+        let prepared = PreparedSource::new(ingress)?.with_binding(driver.progress_file_binding(run_id));
         let armed = IngressCheckpoint::Armed {
             ingress: prepared.ingress.clone(),
             baseline: prepared.baseline.iter().cloned().collect(),
@@ -613,7 +625,8 @@ impl AgentJsonlProgressManager {
             // fresh engine gets a fresh attempt, and a rollout that appeared
             // after the old engine went down is exactly what it will find.
             IngressCheckpoint::Armed { ingress, baseline, .. } => {
-                let prepared = PreparedSource::with_baseline(ingress, baseline.into_iter().collect())?;
+                let prepared = PreparedSource::with_baseline(ingress, baseline.into_iter().collect())?
+                    .with_binding(driver.progress_file_binding(run_id));
                 (prepared, IngressStart::Discover)
             }
             IngressCheckpoint::Attached {
@@ -624,7 +637,8 @@ impl AgentJsonlProgressManager {
                 identity,
                 session_state,
             } => {
-                let prepared = PreparedSource::with_baseline(ingress, HashSet::new())?;
+                let prepared = PreparedSource::with_baseline(ingress, HashSet::new())?
+                    .with_binding(driver.progress_file_binding(run_id));
                 let mut candidate = validate_candidate(&prepared, &path)?
                     .ok_or_else(|| format!("recorded rollout {} is no longer attachable", path.display()))?;
                 if candidate.session_id != session_id {
@@ -780,12 +794,22 @@ impl AgentJsonlProgressManager {
     ///
     /// Teardown, not completion: bytes the tail had not read yet are dropped.
     pub fn stop_run(&self, run_id: &str) {
+        self.halt_run(run_id, StreamHalt::Cancel);
+    }
+
+    /// Close after draining the final native records. Dispatch stays ordered;
+    /// callers may themselves be inside that stream's current boundary fanout.
+    pub fn drain_run(&self, run_id: &str) {
+        self.halt_run(run_id, StreamHalt::Drain);
+    }
+
+    fn halt_run(&self, run_id: &str, halt: StreamHalt) {
         let Ok(mut runs) = self.runs.lock() else {
             tracing::warn!(run_id, "agent JSONL progress: manager mutex poisoned during stop");
             return;
         };
         if let Some(handle) = runs.remove(run_id) {
-            let _ = handle.halt.send(StreamHalt::Cancel);
+            let _ = handle.halt.send(halt);
             drop(handle.activate);
         }
     }
@@ -1432,6 +1456,9 @@ where
             }
         }
 
+        if *halt.borrow() == StreamHalt::Drain {
+            return Ok(());
+        }
         let path_metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {

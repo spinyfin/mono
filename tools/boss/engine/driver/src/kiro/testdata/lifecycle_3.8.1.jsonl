@@ -1,0 +1,40 @@
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:13.014Z", "type": "ContextualHookInvoked", "status": "completed", "name": "UserPromptSubmit", "exitCode": 0, "executionId": "identity-2"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:13.017Z", "type": "user", "markers": ["KIRO_TERMINAL_FIRST"]}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:13.035Z", "type": "turn_start", "boundarySource": "observed", "turnId": "identity-3", "executionId": "identity-3"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:14.009Z", "type": "assistant", "turnId": "identity-3", "executionId": "identity-3", "markers": ["KIRO_TERMINAL_FIRST"]}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:14.033Z", "type": "ContextualHookInvoked", "status": "completed", "name": "Stop", "turnId": "identity-3", "executionId": "identity-3"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:14.035Z", "type": "turn_end", "stopReason": "end_turn", "boundarySource": "observed", "turnId": "identity-3", "executionId": "identity-3"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:14.601Z", "type": "ContextualHookInvoked", "status": "completed", "name": "UserPromptSubmit", "exitCode": 0, "executionId": "identity-3"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:14.601Z", "type": "user", "markers": []}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:14.605Z", "type": "turn_start", "boundarySource": "observed", "turnId": "identity-4", "executionId": "identity-4"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:16.824Z", "type": "turn_end", "stopReason": "cancelled", "boundarySource": "observed", "turnId": "identity-4", "executionId": "identity-4"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:16.850Z", "type": "ContextualHookInvoked", "status": "completed", "name": "UserPromptSubmit", "exitCode": 0, "executionId": "identity-4"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:16.850Z", "type": "user", "markers": ["KIRO_TERMINAL_QUEUED"]}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:16.853Z", "type": "turn_start", "boundarySource": "observed", "turnId": "identity-5", "executionId": "identity-5"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:17.788Z", "type": "assistant", "turnId": "identity-5", "executionId": "identity-5", "markers": ["KIRO_TERMINAL_QUEUED"]}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:17.826Z", "type": "ContextualHookInvoked", "status": "completed", "name": "Stop", "turnId": "identity-5", "executionId": "identity-5"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:17.829Z", "type": "turn_end", "stopReason": "end_turn", "boundarySource": "observed", "turnId": "identity-5", "executionId": "identity-5"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:23.540Z", "type": "ContextualHookInvoked", "status": "completed", "name": "UserPromptSubmit", "exitCode": 0, "executionId": "identity-5"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:23.540Z", "type": "user", "markers": ["KIRO_TERMINAL_FRESH"]}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:23.544Z", "type": "turn_start", "boundarySource": "observed", "turnId": "identity-6", "executionId": "identity-6"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:24.563Z", "type": "assistant", "turnId": "identity-6", "executionId": "identity-6", "markers": ["KIRO_TERMINAL_FRESH"]}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:24.579Z", "type": "ContextualHookInvoked", "status": "completed", "name": "Stop", "turnId": "identity-6", "executionId": "identity-6"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:24.581Z", "type": "turn_end", "stopReason": "end_turn", "boundarySource": "observed", "turnId": "identity-6", "executionId": "identity-6"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:33.477Z", "type": "ContextualHookInvoked", "status": "completed", "name": "UserPromptSubmit", "exitCode": 0, "executionId": "identity-7"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:33.479Z", "type": "user", "markers": []}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:33.488Z", "type": "turn_start", "boundarySource": "observed", "turnId": "identity-8", "executionId": "identity-8"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:34.858Z", "type": "assistant", "turnId": "identity-8", "executionId": "identity-8", "markers": ["KIRO_TERMINAL_FIRST"]}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:34.889Z", "type": "ContextualHookInvoked", "status": "completed", "name": "Stop", "turnId": "identity-8", "executionId": "identity-8"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:34.892Z", "type": "turn_end", "stopReason": "end_turn", "boundarySource": "observed", "turnId": "identity-8", "executionId": "identity-8"}
+{"case": "lifecycle", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "session_id"], "hook_event_name": "SessionStart"}
+{"case": "lifecycle", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "prompt", "session_id"], "hook_event_name": "UserPromptSubmit"}
+{"case": "lifecycle", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "prompt", "session_id"], "hook_event_name": "UserPromptSubmit"}
+{"case": "lifecycle", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "prompt", "session_id"], "hook_event_name": "UserPromptSubmit"}
+{"case": "lifecycle", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "prompt", "session_id"], "hook_event_name": "UserPromptSubmit"}
+{"case": "lifecycle", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "prompt", "session_id"], "hook_event_name": "UserPromptSubmit"}
+{"case": "lifecycle", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "session_id"], "hook_event_name": "Stop"}
+{"case": "lifecycle", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "session_id"], "hook_event_name": "Stop"}
+{"case": "lifecycle", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "session_id"], "hook_event_name": "Stop"}
+{"case": "lifecycle", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "session_id"], "hook_event_name": "Stop"}
+{"case": "lifecycle", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "reason", "session_id"], "hook_event_name": "SessionEnd", "reason": "other"}
+{"case": "lifecycle", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "reason", "session_id"], "hook_event_name": "SessionEnd", "reason": "other"}

@@ -1017,6 +1017,7 @@ dependencies = [
  "boss-protocol",
  "boss-ssh-transport",
  "boss-transcript-tail",
+ "chrono",
  "libc",
  "serde",
  "serde_json",
