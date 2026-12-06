@@ -698,11 +698,32 @@ pub(super) fn try_link_to_canonical_question(
         return Ok(None);
     };
     let (_link_id, preserved_attentions) =
-        link_to_existing_question(conn, pending, &canonical_id, &task.id, ids.0, ids.1, question)?;
+        link_to_existing_question_with_pending(conn, pending, &canonical_id, &task.id, ids.0, ids.1, question)?;
     Ok(Some(LinkedCanonicalQuestion {
         canonical_id,
         preserved_attentions,
     }))
+}
+
+/// Record a dedup link without an active `PendingEvents` sink.
+#[cfg(test)]
+pub(super) fn link_to_existing_question(
+    conn: &Connection,
+    canonical_question_id: &str,
+    work_item_id: &str,
+    execution_id: &str,
+    proposal_id: &str,
+    question: &OperatorQuestion,
+) -> Result<(String, Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>)> {
+    link_to_existing_question_with_pending(
+        conn,
+        None,
+        canonical_question_id,
+        work_item_id,
+        execution_id,
+        proposal_id,
+        question,
+    )
 }
 
 /// Record a dedup link from `work_item_id` (and `execution_id`/`proposal_id`)
@@ -710,7 +731,7 @@ pub(super) fn try_link_to_canonical_question(
 /// question from another execution on the Kanban card surface (promoting it to
 /// `open` if the slot is free, or leaving it queued behind an existing `open`
 /// card) rather than demoting it to Notifications.
-pub(super) fn link_to_existing_question(
+pub(super) fn link_to_existing_question_with_pending(
     conn: &Connection,
     pending: Option<&mut PendingEvents>,
     canonical_question_id: &str,

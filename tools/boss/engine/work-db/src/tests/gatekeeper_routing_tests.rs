@@ -547,7 +547,6 @@ fn coordinator_raised_card_supports_null_execution_and_proposal_ids() {
     // Existing persisted links must remain safe even though new action-bearing cards cannot share.
     crate::question_dedup::link_to_existing_question(
         &db.connect().unwrap(),
-        None,
         "oq_raised_1",
         &linked.id,
         &linked_exec,
