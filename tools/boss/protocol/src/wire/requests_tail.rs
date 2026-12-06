@@ -988,6 +988,9 @@ macro_rules! remaining_requests {
                 event_id: String,
                 spawn_token: String,
                 body: String,
+                /// Explicitly opt into cross-cutting session state.
+                #[serde(default)]
+                session: bool,
             },
         }
     };
