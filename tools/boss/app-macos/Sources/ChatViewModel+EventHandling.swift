@@ -697,7 +697,6 @@ extension ChatViewModel {
             var exhausted = CiFailureBadge(state: .exhausted, attemptsUsed: used, budget: budget)
             if let prior = ciFailureBadges[prURL] {
                 exhausted.grantWorkItemID = prior.grantWorkItemID
-                exhausted.grantNote = prior.grantNote
                 exhausted.grantError = prior.grantError
             }
             ciFailureBadges[prURL] = exhausted

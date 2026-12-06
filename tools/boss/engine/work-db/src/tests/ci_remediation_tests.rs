@@ -696,10 +696,10 @@ fn merge_conflict_block_mark_clear_rearm_lifecycle() {
 }
 
 /// Human-granted extra attempts use a distinct `failure_check` so they do not
-/// collide with the last automatic attempt on the same head, store the owner
-/// note, and only count toward the chip once a revision is stamped.
+/// collide with the last automatic attempt on the same head, and only count
+/// toward the chip once a revision is stamped.
 #[test]
-fn insert_granted_ci_remediation_records_note_and_distinct_failure_check() {
+fn insert_granted_ci_remediation_records_distinct_failure_check() {
     let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_with_repo(&db, "P-grant", Some("git@github.com:foo/bar.git"));
     let chore = create_test_chore_manual(&db, product.id.clone(), "chore-grant");
@@ -719,10 +719,9 @@ fn insert_granted_ci_remediation_records_note_and_distinct_failure_check() {
     db.insert_ci_remediation(input.clone())
         .unwrap()
         .expect("automatic insert");
-    let note = "  linux panic, try again  ";
-    let granted = db.insert_granted_ci_remediation(input.clone(), Some(note)).unwrap();
+    let granted = db.insert_granted_ci_remediation(input.clone()).unwrap();
     let refused = db
-        .insert_granted_ci_remediation(input.clone(), Some("second grant"))
+        .insert_granted_ci_remediation(input.clone())
         .expect_err("pending unstamped grant must refuse a second insert");
     assert!(
         refused.to_string().contains("already queued or running"),
@@ -731,15 +730,14 @@ fn insert_granted_ci_remediation_records_note_and_distinct_failure_check() {
 
     {
         let conn = db.connect().unwrap();
-        let (human_granted, stored_note, failure_check): (i64, Option<String>, String) = conn
+        let (human_granted, failure_check): (i64, String) = conn
             .query_row(
-                "SELECT human_granted, operator_note, failure_check FROM ci_remediations WHERE id = ?1",
+                "SELECT human_granted, failure_check FROM ci_remediations WHERE id = ?1",
                 rusqlite::params![granted.id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
         assert_eq!(human_granted, 1);
-        assert_eq!(stored_note.as_deref(), Some(note), "owner note is stored verbatim");
         assert_eq!(failure_check, "human-granted:1");
     }
     assert_eq!(
@@ -754,7 +752,7 @@ fn insert_granted_ci_remediation_records_note_and_distinct_failure_check() {
     assert_eq!(db.count_granted_ci_attempts(&chore.id).unwrap(), 1);
 
     let second = db
-        .insert_granted_ci_remediation(input, Some("second grant"))
+        .insert_granted_ci_remediation(input)
         .expect("a later grant is allowed after the first revision is stamped");
     let second_check: String = db
         .connect()
@@ -786,7 +784,7 @@ fn insert_granted_ci_remediation_abandons_stale_unstamped_grant() {
         failure_kind: "pr_branch_ci".into(),
         before_commit_sha: None,
     };
-    let first = db.insert_granted_ci_remediation(input.clone(), Some("first")).unwrap();
+    let first = db.insert_granted_ci_remediation(input.clone()).unwrap();
     db.connect()
         .unwrap()
         .execute(
@@ -795,7 +793,7 @@ fn insert_granted_ci_remediation_abandons_stale_unstamped_grant() {
         )
         .unwrap();
     let second = db
-        .insert_granted_ci_remediation(input, Some("after stale"))
+        .insert_granted_ci_remediation(input)
         .expect("stale unstamped grant must be abandoned so a new grant can insert");
     let first_status: String = db
         .connect()

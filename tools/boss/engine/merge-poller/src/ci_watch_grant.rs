@@ -34,15 +34,14 @@ pub struct GrantedCiFixAttempt {
 ///
 /// Records the attempt as human-granted (the automatic budget is unchanged),
 /// seeds the attempt from the PR's current head and failing checks, copies
-/// previous-attempt outcomes and the owner's note into the revision brief,
-/// and reuses [`maybe_spawn_ci_revision`]. Refuses when a CI-fix revision is
-/// already live, the parent is not exhausted, or the PR is no longer revisable.
+/// previous-attempt outcomes into the revision brief, and reuses
+/// [`maybe_spawn_ci_revision`]. Refuses when a CI-fix revision is already live,
+/// the parent is not exhausted, or the PR is no longer revisable.
 pub async fn grant_ci_fix_attempt(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
     pr_checker: &dyn PrStateChecker,
     work_item_id: &str,
-    note: Option<&str>,
 ) -> Result<GrantedCiFixAttempt> {
     let item = work_db.get_work_item(work_item_id)?;
     let task = match &item {
@@ -118,7 +117,7 @@ pub async fn grant_ci_fix_attempt(
             .unwrap_or_else(|| "pr_branch_ci".into()),
         before_commit_sha: latest.and_then(|row| row.before_commit_sha.clone()),
     };
-    let mut attempt = work_db.insert_granted_ci_remediation(input, note)?;
+    let mut attempt = work_db.insert_granted_ci_remediation(input)?;
     let mut spawn_guard = AbandonUnstampedGrantOnDrop {
         work_db: work_db.clone(),
         attempt_id: attempt.id.clone(),
@@ -147,7 +146,7 @@ pub async fn grant_ci_fix_attempt(
         }
     }
 
-    let description = granted_ci_revision_description(&failures, &previous, attempt.log_excerpt.as_deref(), note);
+    let description = granted_ci_revision_description(&failures, &previous, attempt.log_excerpt.as_deref());
     let candidate = PendingMergeCheck {
         work_item_id: work_item_id.to_owned(),
         product_id: task.product_id.clone(),
@@ -321,15 +320,9 @@ fn granted_ci_revision_description(
     failures: &[RequiredCheckFailure],
     previous: &[CiRemediation],
     log_excerpt: Option<&str>,
-    note: Option<&str>,
 ) -> String {
     let mut out = ci_revision_description(failures, None);
     out.push_str("\n\nThis is a human-granted extra CI-fix attempt after automatic repair was exhausted.\n");
-    if let Some(note) = note.filter(|s| !s.trim().is_empty()) {
-        out.push_str("\nOwner note:\n");
-        out.push_str(note);
-        out.push('\n');
-    }
     if !previous.is_empty() {
         out.push_str("\nPrevious attempts:\n");
         for (idx, attempt) in previous.iter().rev().enumerate() {

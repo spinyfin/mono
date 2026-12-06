@@ -332,9 +332,6 @@ pub(super) fn all() -> Vec<Migration> {
                         "ALTER TABLE ci_remediations ADD COLUMN human_granted INTEGER NOT NULL DEFAULT 0",
                     )?;
                 }
-                if !table_has_column(conn, "ci_remediations", "operator_note")? {
-                    conn.execute_batch("ALTER TABLE ci_remediations ADD COLUMN operator_note TEXT")?;
-                }
                 Ok(())
             },
         },

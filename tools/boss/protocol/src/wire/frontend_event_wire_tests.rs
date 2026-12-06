@@ -2409,12 +2409,11 @@ fn variants_round_trip_structurally() {
 fn grant_ci_fix_attempt_request_inlines_fields() {
     let req = FrontendRequest::GrantCiFixAttempt(crate::GrantCiFixAttempt {
         work_item_id: "task_1".into(),
-        note: Some("linux panic".into()),
     });
     let v = serde_json::to_value(&req).unwrap();
     assert_eq!(v["type"], "grant_ci_fix_attempt");
     assert_eq!(v["work_item_id"], "task_1");
-    assert_eq!(v["note"], "linux panic");
+    assert!(v.get("note").is_none());
     assert!(v.get("GrantCiFixAttempt").is_none());
 
     let omitted: FrontendRequest =
@@ -2422,7 +2421,6 @@ fn grant_ci_fix_attempt_request_inlines_fields() {
     match omitted {
         FrontendRequest::GrantCiFixAttempt(grant) => {
             assert_eq!(grant.work_item_id, "task_1");
-            assert!(grant.note.is_none());
         }
         other => panic!("expected GrantCiFixAttempt, got {other:?}"),
     }

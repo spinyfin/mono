@@ -2138,13 +2138,12 @@ final class WorkCardStatusTests: XCTestCase {
         var sent: [[String: Any]] = []
         model.engine.outboundRecorder = { sent.append($0) }
 
-        model.grantCiFixAttempt(workItemID: "task_grant", note: "please retry linux")
+        model.grantCiFixAttempt(workItemID: "task_grant")
         XCTAssertEqual(sent.count, 1)
         XCTAssertEqual(sent[0]["type"] as? String, "grant_ci_fix_attempt")
-        XCTAssertEqual(sent[0]["note"] as? String, "please retry linux")
+        XCTAssertNil(sent[0]["note"])
         let pending = try XCTUnwrap(model.ciFailureBadges["task_grant"])
         XCTAssertTrue(pending.grantIsPending)
-        XCTAssertEqual(pending.grantNote, "please retry linux")
         XCTAssertNil(pending.grantError)
         let requestID = try XCTUnwrap(pending.grantRequestID)
 
@@ -2154,31 +2153,29 @@ final class WorkCardStatusTests: XCTestCase {
         ))
         let failed = try XCTUnwrap(model.ciFailureBadges["task_grant"])
         XCTAssertFalse(failed.grantIsPending)
-        XCTAssertEqual(failed.grantNote, "please retry linux")
         XCTAssertEqual(
             failed.grantError,
             "a CI-fix revision is already queued or running for this pull request"
         )
         XCTAssertNil(model.workErrorMessage, "grant refusals stay inline on the CI popover")
 
-        model.grantCiFixAttempt(workItemID: "task_grant", note: "please retry linux")
+        model.grantCiFixAttempt(workItemID: "task_grant")
         let retry = try XCTUnwrap(model.ciFailureBadges["task_grant"])
         XCTAssertTrue(retry.grantIsPending)
         XCTAssertEqual(sent.count, 2)
         XCTAssertNil(retry.grantError)
     }
 
-    func testFailedGrantSendLeavesNoteAndAllowsRetry() throws {
+    func testFailedGrantSendAllowsRetry() throws {
         let model = ChatViewModel(socketPath: "/tmp/boss-grant-ci-\(UUID().uuidString).sock")
         model.engine.simulateConnectedForTesting = false
-        model.grantCiFixAttempt(workItemID: "task_grant", note: "keep this")
+        model.grantCiFixAttempt(workItemID: "task_grant")
         let failed = try XCTUnwrap(model.ciFailureBadges["task_grant"])
         XCTAssertFalse(failed.grantIsPending)
-        XCTAssertEqual(failed.grantNote, "keep this")
         XCTAssertEqual(failed.grantError, "Could not send the extra CI-fix attempt. Reconnect and try again.")
 
         model.engine.simulateConnectedForTesting = true
-        model.grantCiFixAttempt(workItemID: "task_grant", note: "keep this")
+        model.grantCiFixAttempt(workItemID: "task_grant")
         XCTAssertTrue(try XCTUnwrap(model.ciFailureBadges["task_grant"]).grantIsPending)
     }
 
@@ -2188,18 +2185,14 @@ final class WorkCardStatusTests: XCTestCase {
         task.blockedReason = "ci_failure_exhausted"
         var pendingBadge = CiFailureBadge(state: .exhausted, attemptsUsed: 3, budget: 3)
         pendingBadge.grantRequestID = "req"
-        pendingBadge.grantNote = "retry note"
         let pending = status(task, .ci, context: .init(column: .review, ciFailureBadge: pendingBadge))
         XCTAssertTrue(pending.grantCiFixPending)
-        XCTAssertEqual(pending.grantCiFixNote, "retry note")
         XCTAssertNil(pending.grantCiFixError)
 
         var failedBadge = CiFailureBadge(state: .exhausted, attemptsUsed: 3, budget: 3)
-        failedBadge.grantNote = "retry note"
         failedBadge.grantError = "already queued or running"
         let failed = status(task, .ci, context: .init(column: .review, ciFailureBadge: failedBadge))
         XCTAssertFalse(failed.grantCiFixPending)
         XCTAssertEqual(failed.grantCiFixError, "already queued or running")
-        XCTAssertEqual(failed.grantCiFixNote, "retry note")
     }
 }

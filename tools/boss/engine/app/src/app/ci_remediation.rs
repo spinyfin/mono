@@ -893,13 +893,11 @@ pub(super) async fn handle_grant_ci_fix_attempt(ctx: Dispatch, req: FrontendRequ
         unreachable!()
     };
     let work_item_id = grant.work_item_id;
-    let note = grant.note;
     match boss_engine_merge_poller::ci_watch::grant_ci_fix_attempt(
         work_db.as_ref(),
         server_state.publisher.as_ref(),
         server_state.pr_state_checker.as_ref(),
         &work_item_id,
-        note.as_deref(),
     )
     .await
     {

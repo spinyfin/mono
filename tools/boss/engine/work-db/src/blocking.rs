@@ -1179,11 +1179,7 @@ impl WorkDb {
     /// this work item is still pending without a revision, or a live CI-fix
     /// revision already exists, so two concurrent grants cannot both queue.
     /// Stale unstamped granted rows are retired first (`grant_interrupted`).
-    pub fn insert_granted_ci_remediation(
-        &self,
-        input: CiRemediationInsertInput,
-        operator_note: Option<&str>,
-    ) -> Result<CiRemediation> {
+    pub fn insert_granted_ci_remediation(&self, input: CiRemediationInsertInput) -> Result<CiRemediation> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         abandon_stale_unstamped_granted_in_tx(&tx, Some(&input.work_item_id))?;
@@ -1227,7 +1223,6 @@ impl WorkDb {
             None,
             CiRemediationInsertKind::Granted {
                 failure_check: &failure_check,
-                operator_note,
             },
         )?
         .context("granted ci_remediation insert returned no row")?;

@@ -147,12 +147,11 @@ extension ChatViewModel {
         replayRemediationEvents(for: requestID)
     }
 
-    func grantCiFixAttempt(workItemID: String, note: String?) {
+    func grantCiFixAttempt(workItemID: String) {
         let prURL = grantBadgeKey(forWorkItemID: workItemID)
         var badge = ciFailureBadges[prURL] ?? CiFailureBadge(state: .exhausted, attemptsUsed: 0, budget: 0)
         badge.grantWorkItemID = workItemID
-        badge.grantNote = note
-        if let requestID = engine.sendGrantCiFixAttempt(workItemID: workItemID, note: note) {
+        if let requestID = engine.sendGrantCiFixAttempt(workItemID: workItemID) {
             badge.grantRequestID = requestID
             badge.grantError = nil
         } else {

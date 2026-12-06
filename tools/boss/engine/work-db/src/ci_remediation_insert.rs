@@ -2,10 +2,7 @@ use super::*;
 
 pub(crate) enum CiRemediationInsertKind<'a> {
     Automatic,
-    Granted {
-        failure_check: &'a str,
-        operator_note: Option<&'a str>,
-    },
+    Granted { failure_check: &'a str },
 }
 
 fn automatic_failure_check(failure_kind: &str, attempt_kind: &str, failed_checks: &str) -> String {
@@ -34,12 +31,9 @@ pub(crate) fn insert_ci_remediation_row(
     let id = next_id("cir");
     let now = now_string();
     let automatic_check = automatic_failure_check(&input.failure_kind, &input.attempt_kind, &input.failed_checks);
-    let (or_ignore, failure_check, human_granted, operator_note): (&str, &str, i64, Option<&str>) = match &kind {
-        CiRemediationInsertKind::Automatic => ("OR IGNORE", automatic_check.as_str(), 0, None),
-        CiRemediationInsertKind::Granted {
-            failure_check,
-            operator_note,
-        } => ("", failure_check, 1, *operator_note),
+    let (or_ignore, failure_check, human_granted): (&str, &str, i64) = match &kind {
+        CiRemediationInsertKind::Automatic => ("OR IGNORE", automatic_check.as_str(), 0),
+        CiRemediationInsertKind::Granted { failure_check } => ("", failure_check, 1),
     };
     let sql = format!(
         "INSERT {or_ignore} INTO ci_remediations
@@ -47,9 +41,9 @@ pub(crate) fn insert_ci_remediation_row(
              head_branch, head_sha_at_trigger, attempt_kind,
              consumes_budget, failed_checks, status, created_at,
              failure_kind, before_commit_sha, queue_base_sha, failure_check, failure_detail,
-             human_granted, operator_note)
+             human_granted)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14, ?15,
-            '{{\"ok\":false,\"reason\":\"not_gathered_on_path\"}}', ?16, ?17)"
+            '{{\"ok\":false,\"reason\":\"not_gathered_on_path\"}}', ?16)"
     );
     let rows = tx.execute(
         &sql,
@@ -70,7 +64,6 @@ pub(crate) fn insert_ci_remediation_row(
             queue_base_sha,
             failure_check,
             human_granted,
-            operator_note,
         ],
     )?;
     if rows == 0 {

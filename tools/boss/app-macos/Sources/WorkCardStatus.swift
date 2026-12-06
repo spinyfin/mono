@@ -163,8 +163,6 @@ struct WorkCardStatus: Equatable, Identifiable {
     var grantCiFixPending: Bool = false
     /// Engine or send failure for the last Try again press; shown inline.
     var grantCiFixError: String? = nil
-    /// Note the owner typed, restored after a refused grant.
-    var grantCiFixNote: String? = nil
 
     private struct ResolvedReview {
         let status: WorkCardStatus
@@ -264,7 +262,6 @@ struct WorkCardStatus: Equatable, Identifiable {
         if let badge = context.ciFailureBadge {
             result.grantCiFixPending = badge.grantIsPending
             result.grantCiFixError = badge.grantError
-            result.grantCiFixNote = badge.grantNote
         }
         return result
     }

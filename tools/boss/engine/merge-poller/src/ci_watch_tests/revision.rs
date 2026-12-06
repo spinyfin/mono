@@ -539,9 +539,8 @@ async fn grant_ci_fix_attempt_records_extra_attempt_and_seeds_brief() {
     let (product, chore) = make_in_review(&db, "C-grant-extra", pr);
     seed_exhausted_ci(&db, &product, &chore, pr);
     let pub_ = Arc::new(RecordingPublisher::default());
-    let note = "  Linux-only panic; none of the automatic attempts diagnosed it.  ";
 
-    let granted = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore, Some(note))
+    let granted = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore)
         .await
         .expect("grant");
 
@@ -557,25 +556,6 @@ async fn grant_ci_fix_attempt_records_extra_attempt_and_seeds_brief() {
         other => panic!("expected revision task, got {other:?}"),
     };
     assert_eq!(revision.kind, TaskKind::Revision);
-    assert!(
-        revision.description.contains(note),
-        "brief must contain the owner note verbatim, including surrounding whitespace: {}",
-        revision.description
-    );
-    let stored_note: Option<String> = db
-        .connect()
-        .unwrap()
-        .query_row(
-            "SELECT operator_note FROM ci_remediations WHERE id = ?1",
-            rusqlite::params![&granted.attempt.id],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(
-        stored_note.as_deref(),
-        Some(note),
-        "grant request stores the owner note unchanged"
-    );
     assert!(
         revision.description.contains(GRANTED_LOG_EXCERPT),
         "brief must contain the latest failure excerpt: {}",
@@ -607,10 +587,10 @@ async fn grant_ci_fix_attempt_refuses_when_ci_fix_revision_is_live() {
     seed_exhausted_ci(&db, &product, &chore, pr);
     let pub_ = Arc::new(RecordingPublisher::default());
 
-    grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore, None)
+    grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore)
         .await
         .expect("first grant");
-    let err = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore, None)
+    let err = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore)
         .await
         .expect_err("second grant while live");
     assert!(
@@ -644,7 +624,7 @@ async fn grant_ci_fix_attempt_refuses_when_not_exhausted() {
     .expect("insert");
     db.increment_ci_attempts_used(&chore).unwrap();
     let pub_ = Arc::new(RecordingPublisher::default());
-    let err = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore, None)
+    let err = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore)
         .await
         .expect_err("grant before exhaustion");
     assert!(
@@ -663,7 +643,7 @@ async fn grant_ci_fix_attempt_refuses_when_pr_is_closed() {
     seed_exhausted_ci(&db, &product, &chore, pr);
     let pub_ = Arc::new(RecordingPublisher::default());
     let checker = crate::work::FakePrStateChecker::always(crate::work::PrOpenState::ClosedUnmerged);
-    let err = grant_ci_fix_attempt(&db, pub_.as_ref(), &checker, &chore, None)
+    let err = grant_ci_fix_attempt(&db, pub_.as_ref(), &checker, &chore)
         .await
         .expect_err("grant on closed PR");
     assert!(
@@ -713,7 +693,7 @@ async fn grant_ci_fix_attempt_targets_current_head_not_last_recorded_attempt() {
     crate::ci_watch::ci_log_reader_hooks::set_factory(Some(head_b_log_reader));
     let pub_ = Arc::new(RecordingPublisher::default());
 
-    let granted = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore, None)
+    let granted = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore)
         .await
         .expect("grant on current head");
     crate::ci_watch::failing_checks_hooks::reset();
@@ -799,7 +779,7 @@ async fn grant_ci_fix_attempt_refuses_second_grant_while_first_is_gathering() {
         let db = db.clone();
         let pub_ = Arc::clone(&pub_);
         let chore = chore.clone();
-        async move { grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore, None).await }
+        async move { grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore).await }
     });
     let mut inserted = false;
     for _ in 0..10_000 {
@@ -814,7 +794,7 @@ async fn grant_ci_fix_attempt_refuses_second_grant_while_first_is_gathering() {
         inserted,
         "first grant must insert a pending row before hanging on log fetch"
     );
-    let err = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore, Some("second"))
+    let err = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore)
         .await
         .expect_err("second grant while the first is gathering");
     assert!(
@@ -824,7 +804,7 @@ async fn grant_ci_fix_attempt_refuses_second_grant_while_first_is_gathering() {
     grant1.abort();
     let _ = grant1.await;
     crate::ci_watch::ci_log_reader_hooks::reset();
-    let recovered = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore, Some("after interrupt"))
+    let recovered = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore)
         .await
         .expect("grant after the interrupted gather is abandoned");
     assert!(
@@ -876,7 +856,7 @@ async fn grant_ci_fix_attempt_enriches_required_failures_without_optional_checks
     crate::ci_watch::ci_log_reader_hooks::set_factory(Some(head_b_log_reader));
     let pub_ = Arc::new(RecordingPublisher::default());
 
-    let granted = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore, None)
+    let granted = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore)
         .await
         .expect("grant");
     crate::ci_watch::failing_checks_hooks::reset();
@@ -917,7 +897,7 @@ async fn grant_ci_fix_attempt_falls_back_to_ledger_identity_when_fetch_is_empty(
     crate::ci_watch::failing_checks_hooks::set_commit_failures(Some(Vec::new()));
     let pub_ = Arc::new(RecordingPublisher::default());
 
-    let granted = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore, None)
+    let granted = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore)
         .await
         .expect("grant");
     crate::ci_watch::failing_checks_hooks::reset();
@@ -955,7 +935,7 @@ async fn grant_ci_fix_attempt_works_with_zero_automatic_budget_and_no_prior_row(
     crate::ci_watch::ci_log_reader_hooks::set_factory(Some(head_b_log_reader));
     let pub_ = Arc::new(RecordingPublisher::default());
 
-    let granted = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore, None)
+    let granted = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore)
         .await
         .expect("grant with zero automatic budget");
     crate::ci_watch::failing_checks_hooks::reset();

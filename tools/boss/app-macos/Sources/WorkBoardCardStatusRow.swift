@@ -22,8 +22,8 @@ struct WorkBoardCardStatusRow: View, @MainActor Equatable {
     var onRevealFindings: (() -> Void)? = nil
     var onRevealRevision: (() -> Void)? = nil
     var onRevisionHover: ((Bool) -> Void)? = nil
-    /// Grant one extra CI-fix attempt from the exhausted popover. `(workItemID, note)`.
-    var onGrantCiFixAttempt: ((String, String?) -> Void)? = nil
+    /// Grant one extra CI-fix attempt from the exhausted popover.
+    var onGrantCiFixAttempt: ((String) -> Void)? = nil
     /// Optional counter for tooltip-bearing button body evaluations.
     var didEvaluateStatus: ((WorkCardStatus.Kind) -> Void)? = nil
     @State private var presented: WorkCardStatus.Kind?
@@ -60,7 +60,7 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
     let onRevealFindings: (() -> Void)?
     let onRevealRevision: (() -> Void)?
     let onRevisionHover: ((Bool) -> Void)?
-    let onGrantCiFixAttempt: ((String, String?) -> Void)?
+    let onGrantCiFixAttempt: ((String) -> Void)?
     let didEvaluateStatus: ((WorkCardStatus.Kind) -> Void)?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -117,8 +117,7 @@ struct WorkCardStatusPopoverContent: View {
     var onFocusAgent: ((String) -> Void)? = nil
     var onRevealFindings: (() -> Void)? = nil
     var onRevealRevision: (() -> Void)? = nil
-    var onGrantCiFixAttempt: ((String, String?) -> Void)? = nil
-    @State private var grantNote = ""
+    var onGrantCiFixAttempt: ((String) -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -185,11 +184,8 @@ struct WorkCardStatusPopoverContent: View {
                     Button("Starting…") {}
                         .disabled(true)
                 } else {
-                    TextField("Optional note", text: $grantNote)
-                        .textFieldStyle(.roundedBorder)
                     Button("Try again") {
-                        let trimmed = grantNote.trimmingCharacters(in: .whitespacesAndNewlines)
-                        onGrantCiFixAttempt?(workItemID, trimmed.isEmpty ? nil : grantNote)
+                        onGrantCiFixAttempt?(workItemID)
                     }
                 }
             } else if let revisionStatus = status.ciFixRevisionStatus, !revisionStatus.isEmpty {
@@ -201,16 +197,6 @@ struct WorkCardStatusPopoverContent: View {
         }
         .padding(14)
         .frame(width: status.findingDetails.isEmpty ? 320 : 420, alignment: .leading)
-        .onAppear {
-            if grantNote.isEmpty, let note = status.grantCiFixNote {
-                grantNote = note
-            }
-        }
-        .onChange(of: status.grantCiFixNote) { _, note in
-            if grantNote.isEmpty, let note {
-                grantNote = note
-            }
-        }
     }
 }
 
