@@ -593,14 +593,13 @@ fn apply_guards(
     ci_remediation_brief: bool,
     applications: &mut TreatmentApplications,
 ) -> LaunchOptions {
-    let options = with_tool_guard_experiments(
+    let options = super::resolve_tool_guard_experiments(
         LaunchOptions::default(),
         driver,
         &treated_tool_guards(),
         is_standard,
-        ci_remediation_brief
-            || crate::runner::prompt::ci_as_build::applied(applications)
-            || crate::runner::prompt::ci_as_checkleft::applied(applications),
+        ci_remediation_brief,
+        applications,
     );
     record_tool_guard_application(applications, driver, is_standard, ci_remediation_brief, &options);
     options

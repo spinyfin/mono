@@ -479,6 +479,8 @@ fn substitutions_that_really_run_are_still_denied() {
     // Removing a redirection does not hide a command that opens a stdin channel.
     for command in [
         "bash 2>/dev/null",
+        "bash scripts/check.sh",
+        "bash -x src/run.sh",
         "python3 - </dev/tty",
         "python3 - < //dev/tty",
         "python3 - < /./dev/tty",

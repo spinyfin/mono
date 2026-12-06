@@ -514,6 +514,30 @@ fn runs_ci_remediation_brief(execution_kind: &ExecutionKind, created_via: Option
             && created_via.is_some_and(|via| via.starts_with("ci-fix:")))
 }
 
+fn ci_watch_guard_exempt(ci_remediation_brief: bool, applications: &crate::work::TreatmentApplications) -> bool {
+    ci_remediation_brief
+        || super::prompt::ci_as_build::applied(applications)
+        || super::prompt::ci_as_checkleft::applied(applications)
+}
+
+/// Resolve tool guards using the decisions recorded during prompt composition.
+pub fn resolve_tool_guard_experiments(
+    options: crate::driver::LaunchOptions,
+    driver: &str,
+    arms: &crate::feature_flags::ExperimentArmSet,
+    is_standard_worker: bool,
+    ci_remediation_brief: bool,
+    applications: &crate::work::TreatmentApplications,
+) -> crate::driver::LaunchOptions {
+    with_tool_guard_experiments(
+        options,
+        driver,
+        arms,
+        is_standard_worker,
+        ci_watch_guard_exempt(ci_remediation_brief, applications),
+    )
+}
+
 /// The tool-guard experiments, layered onto `options`. Only a treated Claude
 /// Standard worker is armed: reviewers, triage and the other worker kinds are
 /// never treated. A CI-remediation brief, and a run whose prompt composition
@@ -1450,14 +1474,13 @@ impl ExecutionRunner for PaneSpawnRunner {
         let slim_worker_brief = experiment_arms.is_treated(crate::feature_flags::SLIM_WORKER_BRIEF_EXPERIMENT);
         let is_standard_worker = matches!(worker_kind, crate::worker_setup::WorkerKind::Standard);
         let ci_remediation_brief = runs_ci_remediation_brief(&execution.kind, work_item_created_via(work_item));
-        let launch_options = with_tool_guard_experiments(
+        let launch_options = resolve_tool_guard_experiments(
             launch_options,
             &spawn_config.driver,
             &experiment_arms,
             is_standard_worker,
-            ci_remediation_brief
-                || super::prompt::ci_as_build::applied(&applications)
-                || super::prompt::ci_as_checkleft::applied(&applications),
+            ci_remediation_brief,
+            &applications,
         );
         super::worker_spawn::application::decision(
             &mut applications,

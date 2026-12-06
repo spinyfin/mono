@@ -47,6 +47,8 @@ fn a_watch_hidden_in_a_compound_or_wrapped_command_is_still_refused() {
         "bash -c 'gh pr checks --watch'",
         "sh -lc \"gh run watch 9\"",
         "dash -c 'gh run watch'",
+        "bash -ce 'gh run watch'",
+        "bash -cl 'gh pr checks --watch'",
         "ksh -c 'gh pr checks --watch'",
         "bash -c'gh pr checks --watch'",
         "bash --command 'gh run watch'",
@@ -238,4 +240,94 @@ fn a_missing_ci_watch_script_fails_open_instead_of_exit_2() {
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+fn assert_ci_experiment_settings(experiment: &str, mechanism: &'static str) {
+    use crate::feature_flags::{CI_WATCH_GUARD_EXPERIMENT, ExperimentArm, ExperimentArmSet, RANGED_READS_EXPERIMENT};
+    use crate::work::{TreatmentApplication, TreatmentApplications};
+    use std::io::Write as _;
+
+    let _shared = lock_shared_settings_dir();
+    let _home = ClaudeConfigGuard::new();
+    let dir = TempDir::new().unwrap();
+    let input = WorkerSetupInput {
+        workspace_path: dir.path().to_path_buf(),
+        ..sample_input()
+    };
+    let mut arms = ExperimentArmSet::new();
+    arms.insert(RANGED_READS_EXPERIMENT, ExperimentArm::Treatment);
+    arms.insert(CI_WATCH_GUARD_EXPERIMENT, ExperimentArm::Treatment);
+    let mut control_hooks = None;
+    // Exercise the same recorded prompt decisions and option resolver used by spawn.
+    for applied in [false, true] {
+        arms.insert(
+            experiment,
+            if applied {
+                ExperimentArm::Treatment
+            } else {
+                ExperimentArm::Control
+            },
+        );
+        let applications: TreatmentApplications = [(
+            experiment.to_owned(),
+            if applied {
+                TreatmentApplication::applied(Some(mechanism))
+            } else {
+                TreatmentApplication::not_applied("control")
+            },
+        )]
+        .into();
+        let options = crate::runner::pane_spawn::resolve_tool_guard_experiments(
+            LaunchOptions::default(),
+            "claude",
+            &arms,
+            true,
+            false,
+            &applications,
+        );
+        write_workspace_files_with_options(&input, &ClaudeDriver, &options).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&render_settings_json_with_options(&input, &ClaudeDriver, &options)).unwrap();
+        let mut hooks = parsed["hooks"]["PreToolUse"].as_array().unwrap().clone();
+        assert!(
+            hooks
+                .iter()
+                .any(|hook| hook.to_string().contains("boss-read-range-guard.py"))
+        );
+        if applied {
+            assert!(ci_watch_command(&parsed).is_none());
+            assert_eq!(Some(hooks), control_hooks, "all other hooks remain installed");
+        } else {
+            let (_, command) = ci_watch_command(&parsed).expect("control installs the CI-watch hook");
+            let mut child = std::process::Command::new("sh")
+                .args(["-c", &command])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(br#"{"tool_name":"Bash","tool_input":{"command":"gh pr checks --watch"}}"#)
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let decision: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(decision["decision"], "block");
+            hooks.retain(|hook| !hook.to_string().contains(CI_WATCH_GUARD_SCRIPT_NAME));
+            control_hooks = Some(hooks);
+        }
+    }
+}
+
+#[test]
+fn ci_as_build_settings_exempt_only_the_ci_watch_hook() {
+    assert_ci_experiment_settings("ci_as_build", "prompt");
+}
+
+#[test]
+fn ci_as_checkleft_settings_exempt_only_the_ci_watch_hook() {
+    assert_ci_experiment_settings("ci_as_checkleft", "prompt_and_launch_option");
 }
