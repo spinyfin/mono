@@ -2,7 +2,7 @@
 
 Boss measures host suspension time using paired monotonic OS clocks rather than inferring sleep from wall-clock gaps or requiring an app-side power-management hook.
 
-> **Current status:** Collection and diagnostic logging only. The sampler runs inside the engine lifecycle (`startup`, periodic ticks, orderly `shutdown`), logs structured diagnostics, and does **not** yet persist brackets to `work-db`, adjust reported execution durations, flag turn overlaps, or modify any operational worker/sweep horizon.
+> **Current status:** Collection, diagnostic logging, and durable capture. The sampler runs inside the engine lifecycle (`startup`, periodic ticks, execution start/end, orderly `shutdown`), logs structured diagnostics, and persists sessions, samples, suspension brackets, and engine-availability bounds to `work-db`. Reports do **not** yet project those rows onto execution durations, flag turn overlaps, or change operational worker/sweep horizons. Coverage starts at `metadata.host_timing_since`; history before that stamp is unknown, not zero.
 
 ## Architecture and crate boundary
 
@@ -14,10 +14,31 @@ Boss measures host suspension time using paired monotonic OS clocks rather than 
   - `bounded_suspension_overlap` and `SuspensionOverlap` / `SleepOverlapTruth`
   - `HostClockSampler` (pure state machine tracking consecutive brackets and diagnostics)
 - **`tools/boss/engine/spoke/src/main.rs` (`boss-spoke`)** — reuses `boss-host-suspension` via `platform_clock_for_host` for its boot identity and paired-clock `Stamp` readings.
-- **`tools/boss/engine/core/src/host_timing.rs` (`boss_engine_runtime::host_timing`)** — engine diagnostic caller wired into `tools/boss/engine/app/src/app/server.rs`:
-  - Captures an initial sample synchronously on startup.
-  - Runs a periodic diagnostic loop via `boss_task_scope::spawn` (default 15 s; optional `BOSS_HOST_TIMING_INTERVAL_SECONDS` override clamped to `1..=3600`, `MissedTickBehavior::Skip`).
-  - Captures one final sample on orderly shutdown (`SIGTERM`/`SIGINT`, `Shutdown` RPC, or orphan exit) after `boss_task_scope::shutdown().await` drains the periodic loop.
+- **`tools/boss/engine/work-db/src/host_timing.rs` (`boss_work_db`)** — additive ledger (`engine_host_sessions`, `host_clock_samples`, `host_suspension_brackets`, `engine_availability_intervals`) with bounded indexed window reads (hard cap 10,000 rows). Independent UTC migration `20261206_0408_host_timing`. Persist never fabricates crash or sleep edges that were not observed.
+- **`tools/boss/engine/core/src/host_timing.rs` (`boss_engine_runtime::host_timing`)** — engine caller wired into `tools/boss/engine/app/src/app/server.rs`:
+  - Captures an initial sample synchronously on startup and opens a live `engine_host_sessions` row.
+  - Runs a periodic loop via `boss_task_scope::spawn` (default 15 s; optional `BOSS_HOST_TIMING_INTERVAL_SECONDS` override clamped to `1..=3600`, `MissedTickBehavior::Skip`).
+  - Samples on `ExecutionStatusChanged { status: "running" }` and `ExecutionTerminal`.
+  - Captures one final sample on orderly shutdown (`SIGTERM`/`SIGINT`, `Shutdown` RPC, or orphan exit) after `boss_task_scope::shutdown().await` drains the periodic loop, then marks the session `orderly_shutdown`.
+  - Persist failures log at `warn` and leave diagnostic sampling running.
+
+## Durable ledger
+
+| Table                           | What it stores                                                                                                                                                                                                                                                                                     | What it does not store                                        |
+| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| `engine_host_sessions`          | One engine process lifetime on one host (`live` / `orderly_shutdown` / `uncertain_exit`), last-observed clocks, optional orderly shutdown clocks. Partial unique index: at most one live session per `host_id`.                                                                                    | A precise crash timestamp.                                    |
+| `host_clock_samples`            | Paired-clock readings with trigger (`startup`, `periodic`, `shutdown`, `execution_start`, `execution_end`, `recovery`) and optional `execution_id`.                                                                                                                                                | Inferred samples in coverage gaps.                            |
+| `host_suspension_brackets`      | Measured suspension _quantity_ inside `[start_wall, end_wall]`, or an explicit discontinuity (`BootChanged`, clock reset, host mismatch, …). Epoch discontinuities keep the monotonic quantity and set `epoch_discontinuity`.                                                                      | `sleep_start` / `sleep_end` edges.                            |
+| `engine_availability_intervals` | Bounds between consecutive sessions. Orderly shutdown → next startup is `orderly_unavailable` with `confirmed=1`. A leftover live session is `uncertain_exit` with `confirmed=0`, bounded last-observed → next startup. Unique on `previous_session_id` so a recovered crash is not counted twice. | Treating the wall-clock gap as engine downtime or host sleep. |
+| `metadata.host_timing_since`    | Unix epoch seconds when the tables were created (fresh DB or upgrade).                                                                                                                                                                                                                             | Backfilled historical coverage.                               |
+
+### Restart recovery
+
+- **Orderly shutdown then start:** previous session stays `orderly_shutdown`; the new session records a confirmed unavailability interval from `shutdown_wall_unix_ms` (falling back to last-observed) to the new startup wall. Same-boot recovery may store a measured suspension quantity across that window.
+- **Crash / abort then start:** the leftover `live` row is closed as `uncertain_exit`. Availability is bounded by last-observed → startup and is unconfirmed. Same-boot recovery may still measure host suspension from the copied last-observed sample; a reboot stores `BootChanged` rather than sleep.
+- **Already-recovered `uncertain_exit`:** opening another session does not insert a second availability interval for the same previous session.
+
+Window queries (`list_host_clock_samples`, `list_host_suspension_brackets`, `list_engine_availability_intervals`) are indexed by host and wall window, ordered oldest-first, and clamp `limit` to `1..=10000`.
 
 ## Platform clock semantics
 
@@ -97,14 +118,16 @@ When wall time steps backwards (`wall_delta_ms < 0`) or diverges from `continuou
 
 ## Diagnostic log surface
 
-| Event                                                                 | Level                                | Key fields                                                                                                                                                                                                                           |
-| --------------------------------------------------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `host_timing: diagnostic sampler initialized`                         | `INFO`                               | `trigger="startup"`, `host_id`, `boot_id`, `machine_id`, `clock_pair`, `continuous_clock`, `awake_clock`, `units`, `wall_unix_ms`, `continuous_ns`, `awake_ns`, `suspended_since_boot_ms`, `read_uncertainty_ns`, `interval_seconds` |
-| `host_timing: awake bracket sampled`                                  | `DEBUG`                              | `trigger`, `host_id`, `boot_id`, `wall_delta_ms`, `continuous_delta_ms`, `awake_delta_ms`, `suspended_ns`, `read_uncertainty_ns`                                                                                                     |
-| `host_timing: host suspension measured across bracket`                | `INFO` (when `suspended_ms >= 1000`) | `start_wall_unix_ms`, `end_wall_unix_ms`, `wall_delta_ms`, `continuous_delta_ms`, `awake_delta_ms`, `suspended_ms`, `suspended_min_ms`, `suspended_max_ms`, `read_uncertainty_ns`, `session_suspended_total_ms`                      |
-| `host_timing: wall-clock epoch discontinuity observed across bracket` | `WARN`                               | `wall_delta_ms`, `continuous_delta_ms`, `epoch_skew_ms`, `suspended_ms`, `read_uncertainty_ns`                                                                                                                                       |
-| `host_timing: monotonic clock discontinuity detected; reset anchor`   | `WARN`                               | `discontinuity`, `discontinuities`                                                                                                                                                                                                   |
-| `host_timing: diagnostic sampler shutdown`                            | `INFO`                               | `reason`, `availability`, `samples_taken`, `brackets_measured`, `discontinuities`, `epoch_discontinuities`, `session_suspended_total_ms`, `last_*`                                                                                   |
+| Event                                                                   | Level                                | Key fields                                                                                                                                                                                                                           |
+| ----------------------------------------------------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `host_timing: diagnostic sampler initialized`                           | `INFO`                               | `trigger="startup"`, `host_id`, `boot_id`, `machine_id`, `clock_pair`, `continuous_clock`, `awake_clock`, `units`, `wall_unix_ms`, `continuous_ns`, `awake_ns`, `suspended_since_boot_ms`, `read_uncertainty_ns`, `interval_seconds` |
+| `host_timing: awake bracket sampled`                                    | `DEBUG`                              | `trigger`, `host_id`, `boot_id`, `wall_delta_ms`, `continuous_delta_ms`, `awake_delta_ms`, `suspended_ns`, `read_uncertainty_ns`                                                                                                     |
+| `host_timing: host suspension measured across bracket`                  | `INFO` (when `suspended_ms >= 1000`) | `start_wall_unix_ms`, `end_wall_unix_ms`, `wall_delta_ms`, `continuous_delta_ms`, `awake_delta_ms`, `suspended_ms`, `suspended_min_ms`, `suspended_max_ms`, `read_uncertainty_ns`, `session_suspended_total_ms`                      |
+| `host_timing: wall-clock epoch discontinuity observed across bracket`   | `WARN`                               | `wall_delta_ms`, `continuous_delta_ms`, `epoch_skew_ms`, `suspended_ms`, `read_uncertainty_ns`                                                                                                                                       |
+| `host_timing: monotonic clock discontinuity detected; reset anchor`     | `WARN`                               | `discontinuity`, `discontinuities`                                                                                                                                                                                                   |
+| `host_timing: diagnostic sampler shutdown`                              | `INFO`                               | `reason`, `availability`, `samples_taken`, `brackets_measured`, `discontinuities`, `epoch_discontinuities`, `session_suspended_total_ms`, `last_*`                                                                                   |
+| `host_timing: recovered previous engine session`                        | `INFO`                               | `previous_session_id`, `previous_exit_kind`, `availability_kind`, `confirmed`, `lower_bound_wall_unix_ms`, `upper_bound_wall_unix_ms`                                                                                                |
+| `host_timing: failed to persist sample; continuing diagnostic sampling` | `WARN`                               | `trigger`, `execution_id`, `err`                                                                                                                                                                                                     |
 
 ## Validation results and isolated sleep acceptance procedure
 
@@ -125,7 +148,9 @@ When wall time steps backwards (`wall_delta_ms < 0`) or diverges from `continuou
 
 3. **Automated Bazel tests (observed):**
    - `bazel test //tools/boss/engine/host-suspension/...` exercises awake/asleep bracketing, read-bracket bounds, all 7 monotonic discontinuity classes, forward/backward wall-clock steps, 24 h crystal drift, full/partial/pigeonhole/uncovered/discontinuity overlaps, unsupported platforms, sampler error recovery, JSON roundtrips, and live platform clock reads.
-   - `bazel test //tools/boss/engine/core:engine_lib_test --test_filter=host_timing` exercises the engine `HostTimingMonitor` startup, periodic ticks, sleep accumulation, reboot/wall-step discontinuities, error recovery, unsupported platform shutdown, and live platform monitoring.
+   - `bazel test //tools/boss/engine/core:engine_lib_test --test_filter=host_timing` exercises the engine `HostTimingMonitor` startup, periodic ticks, sleep accumulation, reboot/wall-step discontinuities, error recovery, unsupported platform shutdown, live platform monitoring, and durable persist through `WorkDb` (orderly shutdown, crash recovery, execution-boundary samples, bounded window reads).
+   - `bazel test //tools/boss/engine/work-db:work_db_test --test_filter=host_timing` pins the additive migration, coverage stamp, crash/orderly/reboot recovery, and the unique live-session constraint.
+   - `bazel test //tools/boss/engine/core:host_timing_persist_test` starts an isolated `serve()` engine, asserts the ledger after orderly `Shutdown`, and recovers an unconfirmed availability interval after abort-and-restart.
 
 4. **Owner-controlled live sleep/wake transition (pending owner execution):**
    - Automated runs do not suspend the host machine autonomously. Complete the manual procedure below on a developer Mac to confirm one live sleep/wake cycle end-to-end before claiming live-sleep acceptance.

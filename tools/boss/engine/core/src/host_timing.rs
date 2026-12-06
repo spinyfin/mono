@@ -1,4 +1,4 @@
-//! Engine diagnostic caller for paired host-clock sampling.
+//! Engine caller for paired host-clock sampling and durable persistence.
 //!
 //! Wires [`boss_host_suspension`] into the engine lifecycle:
 //!
@@ -10,15 +10,19 @@
 //!   discontinuities and error transitions log at `warn`.
 //! - Takes one final sample on orderly shutdown so the final bracket is
 //!   evaluated and summarized before exit.
-//!
-//! Scope boundary: this module is purely diagnostic. It does not persist
-//! brackets to `work-db`, does not modify duration reports, and does not
-//! change any operational worker/sweep horizon.
+//! - When a [`WorkDb`] is supplied, persists sessions, samples, suspension
+//!   brackets, and engine-availability bounds. Persist failures log and
+//!   leave diagnostic sampling running. The ledger never fabricates crash
+//!   or sleep edges that were not observed.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::work::{
+    BeginEngineHostSessionOutcome, HostClockSampleTrigger, OpenEngineHostSession, PersistHostTimingStep, WorkDb,
+};
+use boss_event_bus::{Event, EventBus, EventKind, TopicFilter};
 use boss_host_suspension::{
     BracketConfig, BracketOutcome, ClockError, HostClock, HostClockSample, HostClockSampler, SampleStep,
     SamplerAvailability, SamplerDiagnostics, platform_clock,
@@ -65,15 +69,27 @@ impl HostTimingConfig {
     }
 }
 
+struct HostTimingStore {
+    work_db: Arc<WorkDb>,
+    event_bus: Arc<EventBus>,
+    session_id: Mutex<Option<String>>,
+    last_sample_id: Mutex<Option<String>>,
+}
+
 struct HostTimingState {
     sampler: Mutex<HostClockSampler>,
     config: HostTimingConfig,
     shutdown_recorded: AtomicBool,
     error_logged: AtomicBool,
+    store: Option<HostTimingStore>,
 }
 
 impl HostTimingState {
     fn poll_once(&self, trigger: &'static str) -> Result<SampleStep, ClockError> {
+        self.poll_once_for(trigger, None)
+    }
+
+    fn poll_once_for(&self, trigger: &'static str, execution_id: Option<&str>) -> Result<SampleStep, ClockError> {
         let mut sampler = self.sampler.lock().expect("host_timing sampler mutex poisoned");
         let step = sampler.poll();
         let diag = sampler.diagnostics();
@@ -130,7 +146,169 @@ impl HostTimingState {
                 }
             }
         }
+        if let Ok(SampleStep::Initial(sample)) = &step {
+            let needs_session = self.store.as_ref().is_some_and(|store| {
+                store
+                    .session_id
+                    .lock()
+                    .expect("host_timing session mutex poisoned")
+                    .is_none()
+            });
+            if needs_session {
+                // First successful sample opens the durable session and
+                // writes the startup row. Skip persist_sample_step so the
+                // same Initial is not stored twice.
+                self.begin_stored_session(sample);
+                return step;
+            }
+        }
+        if let Ok(step) = &step {
+            self.persist_sample_step(trigger, execution_id, step);
+        }
         step
+    }
+
+    fn persist_sample_step(&self, trigger: &'static str, execution_id: Option<&str>, step: &SampleStep) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let Some(session_id) = store
+            .session_id
+            .lock()
+            .expect("host_timing session mutex poisoned")
+            .clone()
+        else {
+            return;
+        };
+        let start_sample_id = store
+            .last_sample_id
+            .lock()
+            .expect("host_timing sample id mutex poisoned")
+            .clone();
+        let persist_trigger = persist_trigger(trigger);
+        let result = match step {
+            SampleStep::Initial(sample) => store.work_db.persist_host_timing_step(
+                PersistHostTimingStep::builder()
+                    .session_id(session_id)
+                    .sample(sample.clone())
+                    .trigger(persist_trigger)
+                    .maybe_execution_id(execution_id.map(str::to_owned))
+                    .maybe_start_sample_id(start_sample_id)
+                    .build(),
+            ),
+            SampleStep::Transition { sample, outcome } => store.work_db.persist_host_timing_step(
+                PersistHostTimingStep::builder()
+                    .session_id(session_id)
+                    .sample(sample.clone())
+                    .trigger(persist_trigger)
+                    .maybe_execution_id(execution_id.map(str::to_owned))
+                    .maybe_start_sample_id(start_sample_id)
+                    .outcome(outcome.clone())
+                    .build(),
+            ),
+        };
+        match result {
+            Ok(persisted) => {
+                *store
+                    .last_sample_id
+                    .lock()
+                    .expect("host_timing sample id mutex poisoned") = Some(persisted.sample_id);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    trigger,
+                    execution_id,
+                    %err,
+                    "host_timing: failed to persist sample; continuing diagnostic sampling",
+                );
+            }
+        }
+    }
+
+    fn begin_stored_session(&self, sample: &HostClockSample) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        match store.work_db.begin_engine_host_session(
+            OpenEngineHostSession::builder()
+                .sample(sample.clone())
+                .bracket(self.config.bracket)
+                .build(),
+        ) {
+            Ok(BeginEngineHostSessionOutcome {
+                session,
+                startup_sample_id,
+                recovered,
+            }) => {
+                *store.session_id.lock().expect("host_timing session mutex poisoned") = Some(session.id.clone());
+                *store
+                    .last_sample_id
+                    .lock()
+                    .expect("host_timing sample id mutex poisoned") = Some(startup_sample_id);
+                if let Some(recovered) = recovered {
+                    tracing::info!(
+                        previous_session_id = %recovered.previous_session_id,
+                        previous_exit_kind = recovered.previous_exit_kind.as_str(),
+                        availability_kind = recovered.availability.kind.as_str(),
+                        confirmed = recovered.availability.confirmed,
+                        lower_bound_wall_unix_ms = recovered.availability.lower_bound_wall_unix_ms,
+                        upper_bound_wall_unix_ms = recovered.availability.upper_bound_wall_unix_ms,
+                        "host_timing: recovered previous engine session",
+                    );
+                }
+                match store.work_db.live_execution_ids_for_host(&sample.identity.host_id) {
+                    Ok(ids) => {
+                        for execution_id in ids {
+                            let _ = self.poll_once_for("recovery", Some(&execution_id));
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            %err,
+                            "host_timing: failed to list live executions for recovery samples",
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    "host_timing: failed to open engine host session; continuing diagnostic sampling",
+                );
+            }
+        }
+    }
+
+    fn persist_orderly_shutdown(&self) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let Some(session_id) = store
+            .session_id
+            .lock()
+            .expect("host_timing session mutex poisoned")
+            .clone()
+        else {
+            return;
+        };
+        if let Err(err) = store.work_db.record_orderly_engine_shutdown(&session_id) {
+            tracing::warn!(
+                session_id,
+                %err,
+                "host_timing: failed to record orderly engine shutdown",
+            );
+        }
+    }
+}
+
+fn persist_trigger(trigger: &str) -> HostClockSampleTrigger {
+    match trigger {
+        "startup" => HostClockSampleTrigger::Startup,
+        "shutdown" => HostClockSampleTrigger::Shutdown,
+        "execution_start" => HostClockSampleTrigger::ExecutionStart,
+        "execution_end" => HostClockSampleTrigger::ExecutionEnd,
+        "recovery" => HostClockSampleTrigger::Recovery,
+        _ => HostClockSampleTrigger::Periodic,
     }
 }
 
@@ -215,6 +393,7 @@ fn log_transition(
 pub struct HostTimingMonitor {
     state: Arc<HostTimingState>,
     handle: Option<JoinHandle<()>>,
+    event_handle: Option<JoinHandle<()>>,
 }
 
 impl HostTimingMonitor {
@@ -243,6 +422,7 @@ impl HostTimingMonitor {
         if !matches!(current.availability, SamplerAvailability::Unsupported { .. }) {
             let _ = self.state.poll_once("shutdown");
         }
+        self.state.persist_orderly_shutdown();
         let summary = self.diagnostics();
         let last = summary.last_sample.as_ref();
         tracing::info!(
@@ -270,28 +450,64 @@ impl HostTimingMonitor {
         if let Some(handle) = &self.handle {
             handle.abort();
         }
+        if let Some(handle) = &self.event_handle {
+            handle.abort();
+        }
     }
 }
 
-/// Start the diagnostic host-timing sampler using the production platform
-/// clock and environment-backed configuration.
-pub fn spawn_default() -> HostTimingMonitor {
-    spawn_with_clock(platform_clock(), HostTimingConfig::from_env())
+/// Start the host-timing sampler using the production platform clock,
+/// environment-backed configuration, and durable work-db persistence.
+pub fn spawn_default(work_db: Arc<WorkDb>, event_bus: Arc<EventBus>) -> HostTimingMonitor {
+    spawn_with_store(platform_clock(), HostTimingConfig::from_env(), work_db, event_bus)
 }
 
 /// Start the diagnostic host-timing sampler with an injected [`HostClock`] and
-/// explicit [`HostTimingConfig`].
+/// explicit [`HostTimingConfig`], without persisting to work-db.
 pub fn spawn_with_clock(clock: Box<dyn HostClock>, config: HostTimingConfig) -> HostTimingMonitor {
+    spawn_inner(clock, config, None)
+}
+
+/// Start the host-timing sampler with an injected clock and persist every
+/// sample, bracket, and session boundary to `work_db`.
+pub fn spawn_with_store(
+    clock: Box<dyn HostClock>,
+    config: HostTimingConfig,
+    work_db: Arc<WorkDb>,
+    event_bus: Arc<EventBus>,
+) -> HostTimingMonitor {
+    spawn_inner(
+        clock,
+        config,
+        Some(HostTimingStore {
+            work_db,
+            event_bus,
+            session_id: Mutex::new(None),
+            last_sample_id: Mutex::new(None),
+        }),
+    )
+}
+
+fn spawn_inner(
+    clock: Box<dyn HostClock>,
+    config: HostTimingConfig,
+    store: Option<HostTimingStore>,
+) -> HostTimingMonitor {
     let state = Arc::new(HostTimingState {
         sampler: Mutex::new(HostClockSampler::new(clock, config.bracket)),
         config,
         shutdown_recorded: AtomicBool::new(false),
         error_logged: AtomicBool::new(false),
+        store,
     });
 
     let initial = state.poll_once("startup");
     if matches!(initial, Err(ClockError::UnsupportedPlatform { .. })) {
-        return HostTimingMonitor { state, handle: None };
+        return HostTimingMonitor {
+            state,
+            handle: None,
+            event_handle: None,
+        };
     }
 
     let loop_state = Arc::clone(&state);
@@ -318,9 +534,38 @@ pub fn spawn_with_clock(clock: Box<dyn HostClock>, config: HostTimingConfig) -> 
         }
     });
 
+    let event_handle = state
+        .store
+        .as_ref()
+        .map(|store| Arc::clone(&store.event_bus))
+        .map(|event_bus| {
+            let event_state = Arc::clone(&state);
+            let mut events = event_bus.subscribe(TopicFilter::kinds([
+                EventKind::ExecutionTerminal,
+                EventKind::ExecutionStatusChanged,
+            ]));
+            boss_task_scope::spawn(async move {
+                loop {
+                    match events.recv().await {
+                        Some(Event::ExecutionTerminal { execution_id, .. }) => {
+                            let _ = event_state.poll_once_for("execution_end", Some(&execution_id));
+                        }
+                        Some(Event::ExecutionStatusChanged {
+                            execution_id, status, ..
+                        }) if status == "running" => {
+                            let _ = event_state.poll_once_for("execution_start", Some(&execution_id));
+                        }
+                        Some(_) => {}
+                        None => break,
+                    }
+                }
+            })
+        });
+
     HostTimingMonitor {
         state,
         handle: Some(handle),
+        event_handle,
     }
 }
 

@@ -2653,10 +2653,12 @@ async fn serve_scoped(
         &server_state.settings,
     );
 
-    // Diagnostic paired-clock sampler: tracks host suspension via OS
-    // monotonic/awake counters and logs startup, suspension brackets, and
-    // orderly shutdown without altering operational horizons or persistence.
-    let host_timing_monitor = boss_engine_runtime::host_timing::spawn_default();
+    // Paired-clock sampler: tracks host suspension via OS monotonic/awake
+    // counters, logs startup/suspension/shutdown, and persists session
+    // bounds, samples, and brackets to work-db. Persist failures stay
+    // diagnostic-only and never change operational horizons.
+    let host_timing_monitor =
+        boss_engine_runtime::host_timing::spawn_default(server_state.work_db.clone(), server_state.event_bus.clone());
 
     // Periodic stalled-spawn + stale-activity honesty timers. Two complementary
     // Spawning-lie fixes share one 10s tick so agents-list activity stays

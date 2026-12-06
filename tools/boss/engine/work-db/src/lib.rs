@@ -1051,6 +1051,13 @@ mod description_guard;
 mod guide_comments;
 mod guide_feedback;
 mod host_load_db;
+mod host_timing;
+pub use host_timing::{
+    BeginEngineHostSessionOutcome, EngineAvailabilityInterval, EngineAvailabilityKind, EngineHostSession,
+    EngineHostSessionExitKind, HOST_TIMING_SINCE_METADATA_KEY, HOST_TIMING_WINDOW_QUERY_MAX, HostClockSampleTrigger,
+    HostTimingWindowQuery, OpenEngineHostSession, PersistHostTimingStep, PersistedHostTimingStep, RecoveredEngineGap,
+    StoredHostClockSample, StoredHostTimingBracket, StoredHostTimingBracketOutcome,
+};
 mod host_reconcile_queries;
 mod host_storage;
 mod unverified_local_workers;

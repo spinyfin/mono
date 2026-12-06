@@ -24,6 +24,7 @@ mod automation_triage_context;
 mod board_notification_bridge;
 mod cost_report;
 mod experiment_outcomes;
+mod host_timing;
 mod persona_live_state;
 mod project_postmortem;
 mod queue_ci_evidence;
