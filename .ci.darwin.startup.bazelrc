@@ -14,5 +14,8 @@
 #
 # Only the OUTPUT BASE (where the sandbox and runnable .xctest bundles live) needs
 # to move; the large disk_cache / repository_cache stay on /Volumes/ssd (see
-# .ci.bazelrc build:ci-darwin).
+# .ci.bazelrc build:ci-darwin). The disk-cache GC size cap is a build flag,
+# not a startup flag, so it is not set here: ci-env.sh computes it per host
+# as 10% of the APFS container and passes --experimental_disk_cache_gc_max_size
+# after --config=ci-darwin.
 startup --output_user_root=/private/var/tmp/bazel_darwin_ci_output_base
