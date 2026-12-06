@@ -40,12 +40,14 @@ fn outcome_metrics(families: u64, merged: u64, tokens: Option<f64>) -> boss_prot
         .stage_tokens(
             tokens
                 .map(|tokens| {
-                    vec![boss_protocol::StageTokens {
-                        stage: "filed_work".to_owned(),
-                        total_tokens: tokens as u64,
-                        mean_tokens_per_merged_family: Some(tokens),
-                        median_tokens_per_merged_family: Some(tokens / 2.0),
-                    }]
+                    vec![
+                        boss_protocol::StageTokens::builder()
+                            .stage("filed_work")
+                            .total_tokens(tokens as u64)
+                            .mean_tokens_per_merged_family(tokens)
+                            .median_tokens_per_merged_family(tokens / 2.0)
+                            .build(),
+                    ]
                 })
                 .unwrap_or_default(),
         )
@@ -216,16 +218,22 @@ fn a_comparable_experiment_prints_window_and_treatment_minus_control_deltas() {
             .trimmed_mean_tokens_per_merged_family(-280_000.0)
             .output_tokens_per_merged_family(-15_000.0)
             .cache_read_tokens_per_merged_family(-210_000.0)
+            .estimated_usd_per_merged_family(4.0)
+            .median_estimated_usd_per_merged_family(3.5)
             .stage_tokens(vec![
                 boss_protocol::StageTokensDelta {
                     stage: "filed_work".to_owned(),
                     mean_tokens_per_merged_family: Some(-200_000.0),
                     median_tokens_per_merged_family: Some(-250_000.0),
+                    mean_estimated_usd_per_merged_family: Some(-2.0),
+                    median_estimated_usd_per_merged_family: Some(-1.5),
                 },
                 boss_protocol::StageTokensDelta {
                     stage: "pre_merge_review".to_owned(),
                     mean_tokens_per_merged_family: Some(-50_000.0),
                     median_tokens_per_merged_family: None,
+                    mean_estimated_usd_per_merged_family: Some(6.0),
+                    median_estimated_usd_per_merged_family: None,
                 },
             ])
             .build(),
@@ -258,7 +266,7 @@ fn a_comparable_experiment_prints_window_and_treatment_minus_control_deltas() {
     assert!(text.contains("Window:"), "{text}");
     assert!(
         text.contains(
-            "Delta (treatment - control): estimated cost/merged family unknown (median unknown, trimmed mean unknown); merge rate +12.5pp; first CI -5.0pp; CI-fix loops/family -0.50 (median -1.00); median time to merge -6m 40s; median time to ready -5m; revisions/family -0.25; revisions/merged PR -0.50; review batches/PR +0.00; findings/PR -1.25; post-merge follow-ups/merged PR -0.10"
+            "Delta (treatment - control): estimated cost/merged family +$4.00 (median +$3.50, trimmed mean unknown); merge rate +12.5pp; first CI -5.0pp; CI-fix loops/family -0.50 (median -1.00); median time to merge -6m 40s; median time to ready -5m; revisions/family -0.25; revisions/merged PR -0.50; review batches/PR +0.00; findings/PR -1.25; post-merge follow-ups/merged PR -0.10"
         ),
         "{text}"
     );
@@ -268,9 +276,11 @@ fn a_comparable_experiment_prints_window_and_treatment_minus_control_deltas() {
         ),
         "{text}"
     );
-    // The experiment's own stage leads, ahead of the whole-family deltas.
+    // The experiment's own stage leads, ahead of the whole-family deltas, and
+    // prints its own stage-scoped cost delta (-$2.00) rather than the
+    // whole-family delta (+$4.00).
     let primary = text
-        .find("Primary stage filed_work (treatment - control): estimated cost/merged family unknown (median unknown); tokens/merged family -200,000 (median -250,000)")
+        .find("Primary stage filed_work (treatment - control): estimated cost/merged family -$2.00 (median -$1.50); tokens/merged family -200,000 (median -250,000)")
         .unwrap_or_else(|| panic!("{text}"));
     assert!(primary < text.find("Delta (treatment - control)").unwrap(), "{text}");
     assert!(
@@ -440,11 +450,11 @@ fn family_outcome_line_labels_ci_fix_rates_and_counters_distinctly() {
     );
 }
 
-/// Recorded class counts for `terse_worker_output_instructions` (since
-/// 2026-12-04T17:02Z). Raw totals are ~95% cache-read; estimated USD is the
-/// Sonnet list-price fold of those classes against the engine table.
+/// Synthetic rendering-order fixture using illustrative cost and token
+/// figures (not recorded production rows; real per-run pricing and outcome
+/// folding are verified in `boss_engine_core::cost_report::outcomes`).
 #[test]
-fn recorded_terse_worker_readout_leads_with_estimated_cost_not_raw_tokens() {
+fn cost_first_readout_leads_with_estimated_cost_before_tokens() {
     let mut treatment = outcome_metrics(20, 16, Some(20_600_000.0));
     treatment.output_tokens_per_merged_family = Some(110_000.0);
     treatment.cache_read_tokens_per_merged_family = Some(19_500_000.0);
@@ -531,6 +541,34 @@ fn cost_delta_not_comparable_is_printed_when_unpriced_share_is_high() {
     assert!(
         text.contains(
             "Cost delta not comparable: treatment has 2/20 unpriced runs (10%); need at most 5% unpriced per arm."
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn affected_stage_cost_delta_not_comparable_is_printed_separately() {
+    let mut report = experiment_report(Some("post_merge_review_slim"), true);
+    report.outcomes.primary_stage = Some("post_merge_review".to_owned());
+    report.outcomes.comparable = true;
+    report.outcomes.not_comparable_reason = None;
+    report.outcomes.deltas = Some(
+        boss_protocol::ExperimentOutcomeDeltas::builder()
+            .estimated_usd_per_merged_family(-0.50)
+            .affected_stage_runs(
+                boss_protocol::AffectedStageRunDeltas::builder()
+                    .mean_tokens_per_run(-100_000.0)
+                    .estimated_usd_not_comparable_reason(
+                        "treatment has 9/10 unpriced affected-stage runs (90%); need at most 5% unpriced per arm",
+                    )
+                    .build(),
+            )
+            .build(),
+    );
+    let text = experiment_outcome_lines(&report, &resolve_display_tz(true)).join("\n");
+    assert!(
+        text.contains(
+            "Affected stage post_merge_review cost delta not comparable: treatment has 9/10 unpriced affected-stage runs (90%); need at most 5% unpriced per arm."
         ),
         "{text}"
     );

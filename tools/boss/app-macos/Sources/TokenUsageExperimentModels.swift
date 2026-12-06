@@ -126,19 +126,22 @@ struct AffectedStageRunDeltas: Codable, Equatable, Hashable, Sendable {
     var runsPerQualifyingFamily: Double?
     var meanEstimatedUsdPerRun: Double?
     var medianEstimatedUsdPerRun: Double?
+    var estimatedUsdNotComparableReason: String? = nil
 
     init(
         meanTokensPerRun: Double? = nil,
         medianTokensPerRun: Double? = nil,
         runsPerQualifyingFamily: Double? = nil,
         meanEstimatedUsdPerRun: Double? = nil,
-        medianEstimatedUsdPerRun: Double? = nil
+        medianEstimatedUsdPerRun: Double? = nil,
+        estimatedUsdNotComparableReason: String? = nil
     ) {
         self.meanTokensPerRun = meanTokensPerRun
         self.medianTokensPerRun = medianTokensPerRun
         self.runsPerQualifyingFamily = runsPerQualifyingFamily
         self.meanEstimatedUsdPerRun = meanEstimatedUsdPerRun
         self.medianEstimatedUsdPerRun = medianEstimatedUsdPerRun
+        self.estimatedUsdNotComparableReason = estimatedUsdNotComparableReason
     }
 }
 
@@ -147,6 +150,8 @@ struct StageTokens: Codable, Equatable, Hashable, Sendable {
     var totalTokens: UInt64?
     var meanTokensPerMergedFamily: Double?
     var medianTokensPerMergedFamily: Double?
+    var meanEstimatedUsdPerMergedFamily: Double? = nil
+    var medianEstimatedUsdPerMergedFamily: Double? = nil
 }
 
 struct FamilyOutcomeMetrics: Codable, Equatable, Hashable, Sendable {

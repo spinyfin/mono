@@ -295,6 +295,23 @@ struct TokenUsageExperimentsView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
+                        if let reason = snapshot.affectedStageRunCostNotComparableReason {
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.orange)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Affected stage cost delta not comparable")
+                                        .font(.callout.weight(.semibold))
+                                    Text(reason)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                            }
+                            .padding(10)
+                            .background(Color.orange.opacity(0.11), in: RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.orange.opacity(0.3)))
+                        }
                         comparisonTable(
                             rows: snapshot.affectedStageRunRows,
                             treatmentTitle: snapshot.treatmentColumnTitle,

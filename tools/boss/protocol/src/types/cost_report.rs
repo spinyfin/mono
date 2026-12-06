@@ -631,6 +631,7 @@ pub struct AffectedStageRunStats {
 
 /// Treatment-minus-control deltas for [`AffectedStageRunStats`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
 pub struct AffectedStageRunDeltas {
     #[serde(default)]
     pub mean_tokens_per_run: Option<f64>,
@@ -642,12 +643,19 @@ pub struct AffectedStageRunDeltas {
     pub mean_estimated_usd_per_run: Option<f64>,
     #[serde(default)]
     pub median_estimated_usd_per_run: Option<f64>,
+    /// Why the affected-stage estimated-cost deltas are withheld even when
+    /// the family-count gate passed (too many unpriced affected-stage runs,
+    /// or an arm has no priced affected-stage run).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_usd_not_comparable_reason: Option<String>,
 }
 
-/// Tokens one pipeline stage spent over the merged families of a set, up to
-/// their merge. The stages of a [`FamilyOutcomeMetrics`] partition the same
-/// runs `tokens_per_merged_family` averages, so their means sum to it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Tokens and estimated cost one pipeline stage spent over the merged families
+/// of a set, up to their merge. The stages of a [`FamilyOutcomeMetrics`]
+/// partition the same runs `tokens_per_merged_family` (and
+/// `estimated_usd_per_merged_family`) averages, so their means sum to it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
 pub struct StageTokens {
     /// A `pipeline_stage` usage dimension value (`filed_work`,
     /// `pre_merge_review`, `review_supervisor`, `ci_fix_revision`, ...).
@@ -661,6 +669,16 @@ pub struct StageTokens {
     /// Median of the stage's tokens over the same families, zero for a family
     /// that ran nothing in the stage. Medians do not add up across stages.
     pub median_tokens_per_merged_family: Option<f64>,
+    /// Mean estimated USD of the stage's runs over fully priced merged
+    /// families, counting a fully priced family that ran nothing in this
+    /// stage as zero. Sums over the stages to
+    /// [`FamilyOutcomeMetrics::estimated_usd_per_merged_family`].
+    #[serde(default)]
+    pub mean_estimated_usd_per_merged_family: Option<f64>,
+    /// Median of the stage's estimated USD over the same fully priced merged
+    /// families, zero for a family that ran nothing in the stage.
+    #[serde(default)]
+    pub median_estimated_usd_per_merged_family: Option<f64>,
 }
 /// Outcome figures for one set of PR families: one arm, or one driver within
 /// an arm. Every ratio and median is `None` when its denominator or sample is
@@ -962,14 +980,19 @@ pub struct ExperimentOutcomeDeltas {
     pub ci_fix_bandaid_rate: Option<f64>,
 }
 
-/// Treatment-minus-control tokens per merged family for one pipeline stage.
-/// A stage one arm never ran counts as zero in that arm; each figure is `None`
-/// when an arm has no fully measured merged family.
+/// Treatment-minus-control tokens and estimated cost per merged family for one
+/// pipeline stage. A stage one arm never ran counts as zero in that arm; each
+/// figure is `None` when an arm has no fully measured (or fully priced) merged
+/// family, or when estimated cost is withheld as not comparable.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StageTokensDelta {
     pub stage: String,
     pub mean_tokens_per_merged_family: Option<f64>,
     pub median_tokens_per_merged_family: Option<f64>,
+    #[serde(default)]
+    pub mean_estimated_usd_per_merged_family: Option<f64>,
+    #[serde(default)]
+    pub median_estimated_usd_per_merged_family: Option<f64>,
 }
 
 /// [`FamilyOutcomeMetrics`] for the families whose first launched execution
@@ -1110,9 +1133,10 @@ pub struct ExperimentOutcomes {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing_table_as_of: Option<String>,
     /// Why the estimated-cost delta is withheld even when the family-count
-    /// gate passed: an arm's unpriced-run share is above the small-share
-    /// limit, or an arm has no fully priced merged family. `None` when the
-    /// cost delta is comparable or when [`Self::comparable`] is `false`.
+    /// gate passed: an arm's unpriced-run share or excluded merged-family
+    /// share is above the small-share limit, or an arm has no fully priced
+    /// merged family. `None` when the cost delta is comparable or when
+    /// [`Self::comparable`] is `false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_usd_not_comparable_reason: Option<String>,
     /// Per-driver comparability and deltas, sorted by driver slug. Empty when

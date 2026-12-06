@@ -394,23 +394,28 @@ fn compute_deltas(
 ) -> ExperimentOutcomeDeltas {
     let cost_comparable = cost::cost_delta_shortfall(treatment, control).is_none();
     let affected_stage_runs = match (&treatment.affected_stage_runs, &control.affected_stage_runs) {
-        (Some(t), Some(c)) => Some(
-            AffectedStageRunDeltas::builder()
-                .maybe_mean_tokens_per_run(delta(t.mean_tokens_per_run, c.mean_tokens_per_run))
-                .maybe_median_tokens_per_run(delta(t.median_tokens_per_run, c.median_tokens_per_run))
-                .maybe_runs_per_qualifying_family(delta(t.runs_per_qualifying_family, c.runs_per_qualifying_family))
-                .maybe_mean_estimated_usd_per_run(comparable_delta(
-                    cost_comparable,
-                    t.mean_estimated_usd_per_run,
-                    c.mean_estimated_usd_per_run,
-                ))
-                .maybe_median_estimated_usd_per_run(comparable_delta(
-                    cost_comparable,
-                    t.median_estimated_usd_per_run,
-                    c.median_estimated_usd_per_run,
-                ))
-                .build(),
-        ),
+        (Some(t), Some(c)) => {
+            let stage_cost_reason = cost::affected_stage_cost_delta_shortfall(t, c);
+            let stage_cost_comparable = stage_cost_reason.is_none();
+            Some(
+                AffectedStageRunDeltas::builder()
+                    .maybe_mean_tokens_per_run(delta(t.mean_tokens_per_run, c.mean_tokens_per_run))
+                    .maybe_median_tokens_per_run(delta(t.median_tokens_per_run, c.median_tokens_per_run))
+                    .maybe_runs_per_qualifying_family(delta(t.runs_per_qualifying_family, c.runs_per_qualifying_family))
+                    .maybe_mean_estimated_usd_per_run(comparable_delta(
+                        stage_cost_comparable,
+                        t.mean_estimated_usd_per_run,
+                        c.mean_estimated_usd_per_run,
+                    ))
+                    .maybe_median_estimated_usd_per_run(comparable_delta(
+                        stage_cost_comparable,
+                        t.median_estimated_usd_per_run,
+                        c.median_estimated_usd_per_run,
+                    ))
+                    .maybe_estimated_usd_not_comparable_reason(stage_cost_reason)
+                    .build(),
+            )
+        }
         _ => None,
     };
     ExperimentOutcomeDeltas::builder()
@@ -422,7 +427,7 @@ fn compute_deltas(
             treatment.trimmed_mean_tokens_per_merged_family,
             control.trimmed_mean_tokens_per_merged_family,
         ))
-        .stage_tokens(stage_deltas(treatment, control, primary_stage))
+        .stage_tokens(stage_deltas(treatment, control, primary_stage, cost_comparable))
         .maybe_affected_stage_runs(affected_stage_runs)
         .maybe_merge_rate(delta(treatment.merge_rate, control.merge_rate))
         .maybe_first_attempt_ci_pass_rate(delta(
@@ -540,16 +545,19 @@ fn driver_comparisons(
         .collect()
 }
 
-/// Per-stage treatment-minus-control token deltas, the primary stage first and
-/// the rest in `pipeline_stage` order. Only stages either arm ran appear. A
-/// stage one arm never ran counts as zero there, provided that arm has a fully
-/// measured merged family at all; otherwise the figure is `None`.
+/// Per-stage treatment-minus-control token and estimated-cost deltas, the
+/// primary stage first and the rest in `pipeline_stage` order. Only stages
+/// either arm ran appear. A stage one arm never ran counts as zero there,
+/// provided that arm has a fully measured (or fully priced) merged family at
+/// all; otherwise the figure is `None`.
 fn stage_deltas(
     treatment: &FamilyOutcomeMetrics,
     control: &FamilyOutcomeMetrics,
     primary_stage: Option<&str>,
+    cost_comparable: bool,
 ) -> Vec<StageTokensDelta> {
     let measured = |metrics: &FamilyOutcomeMetrics| metrics.tokens_per_merged_family.is_some();
+    let priced = |metrics: &FamilyOutcomeMetrics| metrics.estimated_usd_per_merged_family.is_some();
     let figures = |metrics: &FamilyOutcomeMetrics, stage: &str| -> (Option<f64>, Option<f64>) {
         if !measured(metrics) {
             return (None, None);
@@ -558,6 +566,18 @@ fn stage_deltas(
             Some(entry) => (
                 entry.mean_tokens_per_merged_family,
                 entry.median_tokens_per_merged_family,
+            ),
+            None => (Some(0.0), Some(0.0)),
+        }
+    };
+    let usd_figures = |metrics: &FamilyOutcomeMetrics, stage: &str| -> (Option<f64>, Option<f64>) {
+        if !priced(metrics) {
+            return (None, None);
+        }
+        match metrics.stage_tokens.iter().find(|entry| entry.stage == stage) {
+            Some(entry) => (
+                entry.mean_estimated_usd_per_merged_family,
+                entry.median_estimated_usd_per_merged_family,
             ),
             None => (Some(0.0), Some(0.0)),
         }
@@ -579,10 +599,22 @@ fn stage_deltas(
         .map(|stage| {
             let (treatment_mean, treatment_median) = figures(treatment, stage);
             let (control_mean, control_median) = figures(control, stage);
+            let (treatment_mean_usd, treatment_median_usd) = usd_figures(treatment, stage);
+            let (control_mean_usd, control_median_usd) = usd_figures(control, stage);
             StageTokensDelta {
                 stage: stage.to_owned(),
                 mean_tokens_per_merged_family: delta(treatment_mean, control_mean),
                 median_tokens_per_merged_family: delta(treatment_median, control_median),
+                mean_estimated_usd_per_merged_family: comparable_delta(
+                    cost_comparable,
+                    treatment_mean_usd,
+                    control_mean_usd,
+                ),
+                median_estimated_usd_per_merged_family: comparable_delta(
+                    cost_comparable,
+                    treatment_median_usd,
+                    control_median_usd,
+                ),
             }
         })
         .collect()
@@ -734,8 +766,8 @@ fn metrics_scoped(
             family_stage_tokens.push(by_stage);
         }
     }
-    let stage_tokens = stage_token_rows(&family_stage_tokens);
     let arm_cost = cost::fold_arm_cost(cohort, &merged);
+    let stage_tokens = stage_token_rows(&family_stage_tokens, &arm_cost.family_stage_usd);
     let family_usd = arm_cost.family_usd;
     FamilyOutcomeMetrics::builder()
         .families(families)
@@ -780,7 +812,7 @@ fn metrics_scoped(
         ))
         .merged_families_cache_creation_tokens_unmeasured(merged_families - measured_cache_creation_families)
         .maybe_estimated_usd_per_merged_family(cost::mean(&family_usd))
-        .maybe_median_estimated_usd_per_merged_family(cost::median_f64(&mut family_usd.clone()))
+        .maybe_median_estimated_usd_per_merged_family(cost::median_f64(&family_usd))
         .maybe_trimmed_mean_estimated_usd_per_merged_family(cost::trimmed_mean_f64(&family_usd))
         .merged_families_cost_unpriced(arm_cost.merged_families_cost_unpriced)
         .priced_runs(arm_cost.priced_runs)
@@ -837,11 +869,14 @@ fn run_stage(run: &CostRunRecord) -> &'static str {
     }
 }
 
-/// Per-stage rows over the fully measured families, one map per family. A
-/// family that ran nothing in a stage counts as zero there, so the stage means
-/// add up to the family mean. Only stages some family ran appear, in
-/// `pipeline_stage` order.
-fn stage_token_rows(families: &[BTreeMap<&'static str, i64>]) -> Vec<StageTokens> {
+/// Per-stage rows over the fully measured (and fully priced) families, one map
+/// per family. A family that ran nothing in a stage counts as zero there, so
+/// the stage means add up to the family mean. Only stages some family ran
+/// appear, in `pipeline_stage` order.
+fn stage_token_rows(
+    families: &[BTreeMap<&'static str, i64>],
+    usd_families: &[BTreeMap<&'static str, f64>],
+) -> Vec<StageTokens> {
     PIPELINE_STAGES
         .iter()
         .filter(|stage| families.iter().any(|family| family.contains_key(*stage)))
@@ -851,12 +886,23 @@ fn stage_token_rows(families: &[BTreeMap<&'static str, i64>]) -> Vec<StageTokens
                 .map(|family| family.get(stage).copied().unwrap_or(0))
                 .collect();
             let total: i64 = per_family.iter().sum();
-            StageTokens {
-                stage: (*stage).to_owned(),
-                total_tokens: total as u64,
-                mean_tokens_per_merged_family: ratio(total as u64, per_family.len() as u64),
-                median_tokens_per_merged_family: median(&mut per_family),
-            }
+            let (mean_usd, median_usd) = if usd_families.is_empty() {
+                (None, None)
+            } else {
+                let per_family_usd: Vec<f64> = usd_families
+                    .iter()
+                    .map(|family| family.get(stage).copied().unwrap_or(0.0))
+                    .collect();
+                (cost::mean(&per_family_usd), cost::median_f64(&per_family_usd))
+            };
+            StageTokens::builder()
+                .stage(*stage)
+                .total_tokens(total as u64)
+                .maybe_mean_tokens_per_merged_family(ratio(total as u64, per_family.len() as u64))
+                .maybe_median_tokens_per_merged_family(median(&mut per_family))
+                .maybe_mean_estimated_usd_per_merged_family(mean_usd)
+                .maybe_median_estimated_usd_per_merged_family(median_usd)
+                .build()
         })
         .collect()
 }
@@ -896,7 +942,7 @@ fn affected_stage_run_stats(qualifying: &[&FamilyOutcomeRecord], scope: StageSco
     let mean_tokens_per_run = ratio(total_measured_tokens, runs_measured);
     let median_tokens_per_run = median(&mut measured_tokens);
     let run_costs = cost::fold_run_costs(qualifying.iter().flat_map(|family| scope.matching_runs(family)));
-    let mut priced_usd = run_costs.priced;
+    let priced_usd = run_costs.priced;
     let runs_per_qualifying_family = ratio(runs, qualifying.len() as u64);
     AffectedStageRunStats::builder()
         .stage(scope.primary_stage)
@@ -910,7 +956,7 @@ fn affected_stage_run_stats(qualifying: &[&FamilyOutcomeRecord], scope: StageSco
         .runs_unpriced(run_costs.unpriced)
         .runs_priced(priced_usd.len() as u64)
         .maybe_mean_estimated_usd_per_run(cost::mean(&priced_usd))
-        .maybe_median_estimated_usd_per_run(cost::median_f64(&mut priced_usd))
+        .maybe_median_estimated_usd_per_run(cost::median_f64(&priced_usd))
         .build()
 }
 
@@ -975,7 +1021,7 @@ fn notes(
         "First-attempt CI is the first terminal CI result on the first head published after the family's first launch. Unobserved families are left out of the rate, with the denominator shown. CI-fix loops count launched CI-fix revisions and `ci_remediation` executions per family, merged or not.".into(),
         "Revisions per family, review batches and review findings are over every family, merged or not. Revisions per merged PR, post-merge follow-ups and median time to merge (first launch to merge) are over merged families only. Median time to ready (first launch to the first poll that saw the family ready for review: green CI on a head the family published, root in review, no open revision, no block, mergeable PR) is over every family that reached it, merged or not; the review-ready flag is derived on read and never stored, so the ledger re-evaluates it at each PR poll.".into(),
         format!(
-            "Estimated cost per merged family is an API-equivalent list-price estimate from the engine pricing table (as of {}), not billing. Each run is priced from its model and four token classes (input, output, cache creation, cache read). A run whose model has no table entry is unpriced, never $0; a family with any unpriced run is left out of the cost mean. The cost delta is withheld when either arm's unpriced share of measured runs exceeds {:.0}%.",
+            "Estimated cost per merged family is an API-equivalent list-price estimate from the engine pricing table (as of {}), not billing. Each run is priced from its model and four token classes (input, output, cache creation, cache read). A run whose model has no table entry is unpriced, never $0; a family with any unpriced run is left out of the cost mean. The whole-family cost delta is withheld when either arm's unpriced share of measured runs or unpriced share of merged families exceeds {:.0}%; affected-stage per-run cost deltas are gated independently on that stage's own priced/unpriced runs.",
             crate::cost_pricing::PRICING_TABLE_AS_OF,
             cost::MAX_UNPRICED_SHARE_FOR_COST_DELTA * 100.0,
         ),
@@ -2485,5 +2531,231 @@ mod tests {
         let all = build_experiment_outcomes(None, &[kiro_t]);
         assert_eq!(all.arms[0].outcomes.tokens_per_merged_family, None);
         assert_eq!(all.arms[0].outcomes.merged_families_tokens_unmeasured, 1);
+    }
+
+    fn priced_staged_run(
+        stage: &str,
+        model: &str,
+        input: i64,
+        output: i64,
+        cache_creation: i64,
+        cache_read: i64,
+    ) -> CostRunRecord {
+        CostRunRecord::builder()
+            .run_id(format!("{stage}-{model}"))
+            .execution_id("execution")
+            .work_item_id("item")
+            .execution_kind("task_implementation")
+            .execution_status("completed")
+            .run_status("completed")
+            .created_at_epoch_s(1)
+            .driver("claude")
+            .model(model)
+            .pipeline_stage(stage)
+            .input_tokens(input)
+            .output_tokens(output)
+            .cache_creation_tokens(cache_creation)
+            .cache_read_tokens(cache_read)
+            .build()
+    }
+
+    /// Runs the real engine pricing and outcome fold on synthetic merged
+    /// families carrying the `terse_worker_output_instructions` aggregate
+    /// token mix (treatment: 20.6M total / 110k output / 19.5M cache-read;
+    /// control: 19.3M total / 104k output / 18.3M cache-read).
+    ///
+    /// Explicit assumption: because only total, output, and cache-read means
+    /// were recorded in the brief, remaining tokens are assigned to
+    /// `input_tokens` (990k treatment, 896k control) with
+    /// `cache_creation_tokens = 0` at Claude Sonnet list rates.
+    #[test]
+    fn terse_worker_token_mix_prices_through_real_outcome_fold() {
+        let mut families = Vec::new();
+        for _ in 0..MIN_COMPARABLE_FAMILIES_PER_ARM {
+            let mut t = family(&[arm_val(TREATMENT)]);
+            t.runs = vec![priced_staged_run(
+                "filed_work",
+                "claude-sonnet-5-5",
+                990_000,
+                110_000,
+                0,
+                19_500_000,
+            )];
+            families.push(t);
+
+            let mut c = family(&[arm_val(CONTROL)]);
+            c.runs = vec![priced_staged_run(
+                "filed_work",
+                "claude-sonnet-5-5",
+                896_000,
+                104_000,
+                0,
+                18_300_000,
+            )];
+            families.push(c);
+        }
+        let report = build_experiment_outcomes_with_options(
+            &families,
+            &ExperimentOutcomesOptions {
+                experiment: Some("terse_worker_output_instructions"),
+                primary_stage: Some("filed_work"),
+                ..Default::default()
+            },
+        );
+        assert!(report.comparable);
+        assert_eq!(report.estimated_usd_not_comparable_reason, None);
+        let t_out = &report.arms[0].outcomes;
+        let c_out = &report.arms[1].outcomes;
+        // Sonnet: $2/M input, $10/M output, $0.10/M cache-read.
+        // Treatment: 0.990*2 + 0.110*10 + 19.5*0.10 = 1.98 + 1.10 + 1.95 = $5.03.
+        // Control:   0.896*2 + 0.104*10 + 18.3*0.10 = 1.792 + 1.04 + 1.83 = $4.662.
+        assert!((t_out.estimated_usd_per_merged_family.unwrap() - 5.03).abs() < 1e-6);
+        assert!((c_out.estimated_usd_per_merged_family.unwrap() - 4.662).abs() < 1e-6);
+        assert_eq!(t_out.tokens_per_merged_family, Some(20_600_000.0));
+        assert_eq!(c_out.tokens_per_merged_family, Some(19_300_000.0));
+        let deltas = report.deltas.as_ref().unwrap();
+        assert!((deltas.estimated_usd_per_merged_family.unwrap() - 0.368).abs() < 1e-6);
+        assert_eq!(deltas.tokens_per_merged_family, Some(1_300_000.0));
+    }
+
+    #[test]
+    fn affected_stage_cost_delta_gates_on_stage_coverage_including_post_merge() {
+        // Case 1: post_merge_review runs are 100% priced, while every family's
+        // pre-merge runs are unpriced (no fully priced merged family).
+        // Whole-family cost delta must be withheld, but post_merge_review
+        // affected-stage cost delta must still be emitted.
+        let mut post_merge_priced = Vec::new();
+        for _ in 0..MIN_COMPARABLE_FAMILIES_PER_ARM {
+            let mut t = family(&[arm_val(TREATMENT)]);
+            t.runs = vec![priced_staged_run("filed_work", "mystery-model", 1_000_000, 0, 0, 0)];
+            t.post_merge_runs = vec![priced_staged_run(
+                "post_merge_review",
+                "claude-sonnet-5-5",
+                1_000_000,
+                0,
+                0,
+                0,
+            )]; // $2
+            post_merge_priced.push(t);
+
+            let mut c = family(&[arm_val(CONTROL)]);
+            c.runs = vec![priced_staged_run("filed_work", "mystery-model", 1_000_000, 0, 0, 0)];
+            c.post_merge_runs = vec![priced_staged_run(
+                "post_merge_review",
+                "claude-sonnet-5-5",
+                2_000_000,
+                0,
+                0,
+                0,
+            )]; // $4
+            post_merge_priced.push(c);
+        }
+        let report = build_experiment_outcomes_with_options(
+            &post_merge_priced,
+            &ExperimentOutcomesOptions {
+                experiment: Some("post_merge_review_slim"),
+                primary_stage: Some("post_merge_review"),
+                ..Default::default()
+            },
+        );
+        assert!(report.comparable);
+        assert!(report.estimated_usd_not_comparable_reason.is_some());
+        let deltas = report.deltas.as_ref().unwrap();
+        assert_eq!(deltas.estimated_usd_per_merged_family, None);
+        let stage_deltas = deltas.affected_stage_runs.as_ref().unwrap();
+        assert_eq!(stage_deltas.estimated_usd_not_comparable_reason, None);
+        assert!((stage_deltas.mean_estimated_usd_per_run.unwrap() - -2.0).abs() < 1e-6);
+        assert!((stage_deltas.median_estimated_usd_per_run.unwrap() - -2.0).abs() < 1e-6);
+
+        // Case 2: family pre-merge runs are 100% priced, while 90% of treatment
+        // post_merge_review runs are unpriced. Whole-family cost delta must be
+        // emitted, but affected-stage cost delta must be withheld with a
+        // stage-specific reason.
+        let mut post_merge_unpriced = Vec::new();
+        for i in 0..MIN_COMPARABLE_FAMILIES_PER_ARM {
+            let mut t = family(&[arm_val(TREATMENT)]);
+            t.runs = vec![priced_staged_run("filed_work", "claude-sonnet-5-5", 1_000_000, 0, 0, 0)];
+            let pm_model = if i == 0 { "claude-sonnet-5-5" } else { "mystery-model" };
+            t.post_merge_runs = vec![priced_staged_run("post_merge_review", pm_model, 1_000_000, 0, 0, 0)];
+            post_merge_unpriced.push(t);
+
+            let mut c = family(&[arm_val(CONTROL)]);
+            c.runs = vec![priced_staged_run("filed_work", "claude-sonnet-5-5", 2_000_000, 0, 0, 0)];
+            c.post_merge_runs = vec![priced_staged_run(
+                "post_merge_review",
+                "claude-sonnet-5-5",
+                2_000_000,
+                0,
+                0,
+                0,
+            )];
+            post_merge_unpriced.push(c);
+        }
+        let report2 = build_experiment_outcomes_with_options(
+            &post_merge_unpriced,
+            &ExperimentOutcomesOptions {
+                experiment: Some("post_merge_review_slim"),
+                primary_stage: Some("post_merge_review"),
+                ..Default::default()
+            },
+        );
+        assert!(report2.comparable);
+        assert_eq!(report2.estimated_usd_not_comparable_reason, None);
+        let deltas2 = report2.deltas.as_ref().unwrap();
+        assert!((deltas2.estimated_usd_per_merged_family.unwrap() - -2.0).abs() < 1e-6);
+        let stage_deltas2 = deltas2.affected_stage_runs.as_ref().unwrap();
+        assert_eq!(stage_deltas2.mean_estimated_usd_per_run, None);
+        assert_eq!(stage_deltas2.median_estimated_usd_per_run, None);
+        let reason = stage_deltas2
+            .estimated_usd_not_comparable_reason
+            .as_deref()
+            .expect("stage-specific not-comparable reason expected");
+        assert!(reason.contains("unpriced affected-stage runs"), "{reason}");
+    }
+
+    #[test]
+    fn stage_cost_deltas_isolate_primary_stage_from_whole_family_cost() {
+        let mut families = Vec::new();
+        for _ in 0..MIN_COMPARABLE_FAMILIES_PER_ARM {
+            // Treatment: filed_work = $2 (1M input), pre_merge_review = $8 (4M input) -> family $10.
+            let mut t = family(&[arm_val(TREATMENT)]);
+            t.runs = vec![
+                priced_staged_run("filed_work", "claude-sonnet-5-5", 1_000_000, 0, 0, 0),
+                priced_staged_run("pre_merge_review", "claude-sonnet-5-5", 4_000_000, 0, 0, 0),
+            ];
+            families.push(t);
+
+            // Control: filed_work = $4 (2M input), pre_merge_review = $2 (1M input) -> family $6.
+            let mut c = family(&[arm_val(CONTROL)]);
+            c.runs = vec![
+                priced_staged_run("filed_work", "claude-sonnet-5-5", 2_000_000, 0, 0, 0),
+                priced_staged_run("pre_merge_review", "claude-sonnet-5-5", 1_000_000, 0, 0, 0),
+            ];
+            families.push(c);
+        }
+        let report = build_experiment_outcomes_with_options(
+            &families,
+            &ExperimentOutcomesOptions {
+                experiment: Some("alpha"),
+                primary_stage: Some("filed_work"),
+                ..Default::default()
+            },
+        );
+        let deltas = report.deltas.as_ref().unwrap();
+        // Whole-family cost rose by +$4, while primary stage filed_work fell by -$2.
+        assert!((deltas.estimated_usd_per_merged_family.unwrap() - 4.0).abs() < 1e-6);
+        let filed = deltas
+            .stage_tokens
+            .iter()
+            .find(|entry| entry.stage == "filed_work")
+            .unwrap();
+        assert!((filed.mean_estimated_usd_per_merged_family.unwrap() - -2.0).abs() < 1e-6);
+        assert!((filed.median_estimated_usd_per_merged_family.unwrap() - -2.0).abs() < 1e-6);
+        let review = deltas
+            .stage_tokens
+            .iter()
+            .find(|entry| entry.stage == "pre_merge_review")
+            .unwrap();
+        assert!((review.mean_estimated_usd_per_merged_family.unwrap() - 6.0).abs() < 1e-6);
     }
 }

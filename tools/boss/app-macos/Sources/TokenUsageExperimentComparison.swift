@@ -106,6 +106,7 @@ struct ExperimentComparisonSnapshot: Equatable, Sendable {
     var usageRows: [ExperimentComparisonRow]
     var usageWarnings: [String]
     var affectedStageRunSubtitle: String? = nil
+    var affectedStageRunCostNotComparableReason: String? = nil
     var affectedStageRunRows: [ExperimentComparisonRow] = []
     var outcomeSubtitle: String
     var outcomeRows: [ExperimentComparisonRow]
@@ -278,24 +279,33 @@ extension TokenUsageFormatter {
         return .known("\(sign)\(grouped(magnitude))")
     }
 
-    /// List-price estimate per merged family. Unpriced runs are annotated,
-    /// never shown as `$0.00`.
+    /// List-price estimate per merged family (or per affected-stage run).
+    /// Unpriced counts are preserved both when an estimate is present and when
+    /// all runs are unpriced, never shown as `$0.00`.
     static func estimatedUsdPerFamily(
         _ value: Double?,
         unpricedRuns: UInt64 = 0,
         unpricedMerged: UInt64 = 0,
+        includeMergedUnpriced: Bool = true,
         unknownReason: String = "unknown"
     ) -> Figure {
+        let unpricedNote: String? = if unpricedRuns > 0 || (includeMergedUnpriced && unpricedMerged > 0) {
+            if includeMergedUnpriced {
+                "\(unpricedRuns) unpriced runs, \(unpricedMerged) merged unpriced"
+            } else {
+                "\(unpricedRuns) unpriced runs"
+            }
+        } else {
+            nil
+        }
         guard let value else {
-            if unpricedRuns > 0 || unpricedMerged > 0 {
-                return .unknown("unpriced")
+            if let unpricedNote {
+                return .unknown("unpriced (\(unpricedNote))")
             }
             return .unknown(unknownReason)
         }
         var figure = Figure.known(usdAmount(value))
-        if unpricedRuns > 0 || unpricedMerged > 0 {
-            figure.annotation = "\(unpricedRuns) unpriced runs, \(unpricedMerged) merged unpriced"
-        }
+        figure.annotation = unpricedNote
         return figure
     }
 
@@ -586,6 +596,7 @@ enum ExperimentComparisonBuilder {
             usageRows: usage.rows,
             usageWarnings: usage.warnings,
             affectedStageRunSubtitle: affectedStageRuns.subtitle,
+            affectedStageRunCostNotComparableReason: affectedStageRuns.costNotComparableReason,
             affectedStageRunRows: affectedStageRuns.rows,
             outcomeSubtitle: outcomeSubtitle,
             outcomeRows: outcomeRows,
@@ -1052,9 +1063,9 @@ enum ExperimentComparisonBuilder {
         control: AffectedStageRunStats?,
         deltas: AffectedStageRunDeltas?,
         hasDeltas: Bool
-    ) -> (subtitle: String?, rows: [ExperimentComparisonRow]) {
+    ) -> (subtitle: String?, costNotComparableReason: String?, rows: [ExperimentComparisonRow]) {
         guard let stage = treatment?.stage ?? control?.stage else {
-            return (nil, [])
+            return (nil, nil, [])
         }
         let predicate = treatment?.predicateLabel ?? control?.predicateLabel
         let subtitle = if let predicate {
@@ -1085,6 +1096,7 @@ enum ExperimentComparisonBuilder {
                 value,
                 unpricedRuns: stats?.runsUnpriced ?? 0,
                 unpricedMerged: 0,
+                includeMergedUnpriced: false,
                 unknownReason: "no priced runs"
             )
         }
@@ -1149,7 +1161,7 @@ enum ExperimentComparisonBuilder {
                 betterWhen: .lower
             ),
         ]
-        return (subtitle, rows)
+        return (subtitle, hasDeltas ? deltas?.estimatedUsdNotComparableReason : nil, rows)
     }
 
     // MARK: - Outcome section
@@ -1193,7 +1205,13 @@ enum ExperimentComparisonBuilder {
                 betterWhen: .lower
             )
         }
-        return stageRows + FamilyOutcomeMetric.allCases.map { metric in
+        let costMetrics: [FamilyOutcomeMetric] = [
+            .estimatedUsdPerFinishedFamily,
+            .medianEstimatedUsdPerFinishedFamily,
+            .trimmedMeanEstimatedUsdPerFinishedFamily,
+        ]
+        let otherMetrics = FamilyOutcomeMetric.allCases.filter { !costMetrics.contains($0) }
+        func makeRow(_ metric: FamilyOutcomeMetric) -> ExperimentComparisonRow {
             ExperimentComparisonRow(
                 id: metric.rowId,
                 metric: metric.title,
@@ -1204,6 +1222,7 @@ enum ExperimentComparisonBuilder {
                 betterWhen: metric.betterWhen
             )
         }
+        return costMetrics.map(makeRow) + stageRows + otherMetrics.map(makeRow)
     }
 
     private static func buildDriverBreakdowns(

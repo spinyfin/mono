@@ -144,6 +144,9 @@ pub(super) fn experiment_outcome_lines(
                 lines.push(format!("  {}", primary_stage_delta_line(stage, deltas)));
                 if let Some(run_deltas) = deltas.affected_stage_runs.as_ref() {
                     lines.push(format!("  {}", affected_stage_run_deltas_line(stage, run_deltas)));
+                    if let Some(reason) = &run_deltas.estimated_usd_not_comparable_reason {
+                        lines.push(format!("  Affected stage {stage} cost delta not comparable: {reason}."));
+                    }
                 }
             }
             lines.push(format!("  {}", experiment_delta_line(deltas)));
@@ -381,8 +384,8 @@ fn primary_stage_delta_line(stage: &str, deltas: &boss_protocol::ExperimentOutco
     match deltas.stage_tokens.iter().find(|entry| entry.stage == stage) {
         Some(entry) => format!(
             "Primary stage {stage} (treatment - control): estimated cost/merged family {} (median {}); tokens/merged family {} (median {})",
-            format_optional_signed_usd(deltas.estimated_usd_per_merged_family),
-            format_optional_signed_usd(deltas.median_estimated_usd_per_merged_family),
+            format_optional_signed_usd(entry.mean_estimated_usd_per_merged_family),
+            format_optional_signed_usd(entry.median_estimated_usd_per_merged_family),
             format_optional_signed_tokens(entry.mean_tokens_per_merged_family),
             format_optional_signed_tokens(entry.median_tokens_per_merged_family),
         ),
