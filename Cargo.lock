@@ -1157,6 +1157,7 @@ dependencies = [
  "boss-engine-utils",
  "boss-event-bus",
  "boss-execution-contracts",
+ "boss-feature-flags",
  "boss-gh-telemetry",
  "boss-github",
  "boss-metrics",

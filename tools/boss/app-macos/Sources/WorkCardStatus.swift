@@ -201,12 +201,13 @@ struct WorkCardStatus: Equatable, Identifiable {
             result.linkTitle = "Open checks and builds"
         }
         var detailLines: [String] = []
-        if task.ciRequiredState != "success" {
-            for classification in task.ciFailureClassifications {
-                let line = classification.summaryLine
-                if !line.isEmpty && !detailLines.contains(line) {
-                    detailLines.append(line)
-                }
+        let visibleClassifications = task.ciRequiredState == "success"
+            ? task.ciFailureClassifications.filter { $0.isAutoRetry || $0.sameHostRetry }
+            : task.ciFailureClassifications
+        for classification in visibleClassifications {
+            let line = classification.summaryLine
+            if !line.isEmpty && !detailLines.contains(line) {
+                detailLines.append(line)
             }
         }
         if let data = task.ciRequiredDetail?.data(using: .utf8),

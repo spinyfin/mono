@@ -998,6 +998,7 @@ struct WorkCiFailureClassification: Hashable, Identifiable {
     var buildId: String?
     var jobId: String
     var host: String?
+    var retryHost: String? = nil
     var verdict: String
     var decision: String
     var matchedSignature: String?
@@ -1037,6 +1038,7 @@ struct WorkCiFailureClassification: Hashable, Identifiable {
                 buildId: obj["build_id"] as? String,
                 jobId: jobId,
                 host: obj["host"] as? String,
+                retryHost: obj["retry_host"] as? String,
                 verdict: verdict,
                 decision: decision,
                 matchedSignature: obj["matched_signature"] as? String,

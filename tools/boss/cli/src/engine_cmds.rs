@@ -1079,6 +1079,9 @@ pub(crate) fn print_ci_budget_snapshot(snapshot: &CiBudgetSnapshot) {
             if let Some(ref h) = entry.host {
                 meta.push(format!("host={h}"));
             }
+            if let Some(ref rh) = entry.retry_host {
+                meta.push(format!("retry_host={rh}"));
+            }
             meta.push(format!("verdict={}", entry.verdict));
             meta.push(format!("decision={}", entry.decision));
             if let Some(ref sig) = entry.matched_signature {

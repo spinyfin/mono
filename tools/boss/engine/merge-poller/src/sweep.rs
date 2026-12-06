@@ -1634,7 +1634,6 @@ pub(crate) async fn dispatch_ci_axis(
             publisher,
             candidate,
             head_sha,
-            &[],
             ci_watch::resolve_ci_log_reader_factory(),
         )
         .await;

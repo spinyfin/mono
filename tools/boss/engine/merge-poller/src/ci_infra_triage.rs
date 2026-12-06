@@ -258,20 +258,19 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
             continue;
         }
 
-        // Look up a known job id before any provider call so a later sweep does
-        // not re-fetch the build/log for a job we already classified.
+        // Short-circuit terminal (non-auto-retry) or expired classifications
+        // before calling the provider. For fresh auto-retry rows, fall through
+        // to `read_build_record` + `follow_retry_chain` so a failed retry child
+        // is detected immediately instead of waiting RETRY_IN_FLIGHT_WAIT_SECS.
         if let Some(job_id) = failure.provider_job_id.as_deref() {
             match work_db.find_ci_failure_classification_by_job(&candidate.work_item_id, head_sha, job_id) {
                 Ok(Some(existing)) => {
-                    if existing.is_auto_retry() && is_fresh_epoch_secs(&existing.created_at) {
-                        in_flight_retry_count += 1;
-                        record_tally(&mut tallies, &failure.name).handled += 1;
-                    } else {
+                    if !existing.is_auto_retry() || !is_fresh_epoch_secs(&existing.created_at) {
                         unclassifiable_or_prior_fallback += 1;
                         record_tally(&mut tallies, &failure.name).needs_fix += 1;
+                        seen_job_ids.insert(job_id.to_owned());
+                        continue;
                     }
-                    seen_job_ids.insert(job_id.to_owned());
-                    continue;
                 }
                 Ok(None) => {}
                 Err(err) => {
@@ -347,11 +346,16 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
                 .collect();
             if !failed.is_empty() {
                 ResolvedJobs::Jobs(failed.into_iter().map(|j| (j.id.clone(), Some(j.clone()))).collect())
-            } else if let Some(tip) = matching
-                .iter()
-                .copied()
-                .find(|j| is_in_flight_or_passed_state(&j.outcome.state))
-            {
+            } else if let Some(tip) = matching.iter().copied().find(|j| {
+                is_in_flight_or_passed_state(&j.outcome.state)
+                    && j.retry.source_job_id.as_deref().is_some_and(|src| {
+                        work_db
+                            .find_ci_failure_classification_by_job(&candidate.work_item_id, head_sha, src)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|prior| prior.is_auto_retry() && is_fresh_epoch_secs(&prior.created_at))
+                    })
+            }) {
                 ResolvedJobs::InFlight {
                     tip: Some(tip.clone()),
                     source_id: tip.retry.source_job_id.clone().unwrap_or_else(|| tip.id.clone()),
@@ -436,11 +440,8 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
 
                     let prior_retry = match work_db.find_prior_infra_retry(
                         &candidate.work_item_id,
-                        head_sha,
                         &job_id,
                         source_job_id.as_deref(),
-                        build_id.as_deref(),
-                        &failure.name,
                     ) {
                         Ok(prior) => prior,
                         Err(err) => {
@@ -469,7 +470,6 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
                     };
 
                     if classified.prior_retry.is_none() && matches!(classified.verdict, Verdict::Transient { .. }) {
-                        record_tally(&mut tallies, &failure.name).handled += 1;
                         infra_retryable.push((classified, make_reader(failure.provider, &failure.target_url)));
                     } else {
                         record_tally(&mut tallies, &failure.name).needs_fix += 1;
@@ -519,6 +519,7 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
             .maybe_host(job.host.clone())
             .verdict("infra")
             .decision("pending_retry")
+            .retry_requested(true)
             .maybe_matched_signature(matched_signature.clone())
             .maybe_signal_label(signal_label.clone())
             .maybe_log_excerpt(job.log_excerpt.clone())
@@ -536,59 +537,90 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
                     "ci_infra_triage: failed to reserve retry; skipping API call"
                 );
                 any_retry_failed = true;
+                record_tally(&mut tallies, &job.check_name).needs_fix += 1;
                 continue;
             }
         };
         if reserved.decision != "pending_retry" {
             if reserved.is_auto_retry() {
                 recorded_any = true;
+                record_tally(&mut tallies, &job.check_name).handled += 1;
             } else {
                 any_retry_failed = true;
+                record_tally(&mut tallies, &job.check_name).needs_fix += 1;
             }
             continue;
         }
         recorded_any = true;
-        let (final_decision, retry_job_id) = match provider_call(sweep_deadline, || reader.retry_job(&job.job_id)).await
-        {
-            Some(Ok(retry_stdout)) => {
-                let retry_job_id = parse_retry_job_id(&retry_stdout);
-                tracing::info!(
-                    work_item_id = %candidate.work_item_id,
-                    pr_url = %candidate.pr_url,
-                    head_sha,
-                    job_id = %job.job_id,
-                    host = job.host.as_deref().unwrap_or(""),
-                    retry_job_id = retry_job_id.as_deref().unwrap_or(""),
-                    refunded_attempt_id = refunded_for_head.as_deref().unwrap_or(""),
-                    "ci_infra_triage: retried Buildkite job after infrastructure failure",
-                );
-                let decision = if refunded_for_head.is_some() {
-                    "retried_and_refunded"
-                } else {
-                    "retried"
-                };
-                (decision, retry_job_id)
-            }
-            Some(Err(err)) => {
-                any_retry_failed = true;
-                tracing::warn!(
-                    work_item_id = %candidate.work_item_id,
-                    job_id = %job.job_id,
-                    ?err,
-                    "ci_infra_triage: Buildkite job retry failed; falling back to CI-fix path",
-                );
-                ("fallback_retry_failed", None)
-            }
-            None => {
-                any_retry_failed = true;
-                tracing::warn!(
-                    work_item_id = %candidate.work_item_id,
-                    job_id = %job.job_id,
-                    "ci_infra_triage: Buildkite job retry timed out; falling back to CI-fix path",
-                );
-                ("fallback_retry_failed", None)
-            }
-        };
+        let (final_decision, retry_job_id, retry_host, same_host_patch) =
+            match provider_call(sweep_deadline, || reader.retry_job(&job.job_id)).await {
+                Some(Ok(retry_stdout)) => {
+                    let retry_job_id = parse_retry_job_id(&retry_stdout);
+                    record_tally(&mut tallies, &job.check_name).handled += 1;
+                    tracing::info!(
+                        work_item_id = %candidate.work_item_id,
+                        pr_url = %candidate.pr_url,
+                        head_sha,
+                        job_id = %job.job_id,
+                        host = job.host.as_deref().unwrap_or(""),
+                        retry_job_id = retry_job_id.as_deref().unwrap_or(""),
+                        refunded_attempt_id = refunded_for_head.as_deref().unwrap_or(""),
+                        "ci_infra_triage: retried Buildkite job after infrastructure failure",
+                    );
+                    let decision = if refunded_for_head.is_some() {
+                        "retried_and_refunded"
+                    } else {
+                        "retried"
+                    };
+                    (decision, retry_job_id, None, None)
+                }
+                Some(Err(err)) => {
+                    any_retry_failed = true;
+                    record_tally(&mut tallies, &job.check_name).needs_fix += 1;
+                    tracing::warn!(
+                        work_item_id = %candidate.work_item_id,
+                        job_id = %job.job_id,
+                        ?err,
+                        "ci_infra_triage: Buildkite job retry failed; falling back to CI-fix path",
+                    );
+                    ("fallback_retry_failed", None, None, None)
+                }
+                None => {
+                    // Before releasing the reservation on a timeout, reconcile
+                    // provider lineage in case Buildkite accepted the retry before
+                    // the response timed out. Even if no child is visible yet, the
+                    // row's immutable `retry_requested = 1` still counts against
+                    // the one-retry bound if a child appears and fails later.
+                    let reconciled_child = provider_call(sweep_deadline, || reader.read_build_record())
+                        .await
+                        .and_then(|res| res.ok())
+                        .flatten()
+                        .and_then(|b| follow_retry_chain(&b, &job.job_id).cloned())
+                        .filter(|tip| tip.id != job.job_id);
+                    if let Some(child) = reconciled_child {
+                        let observed_host = child.agent_name.clone().filter(|h| !h.is_empty());
+                        let same = observed_host
+                            .as_deref()
+                            .map(|rh| same_host(job.host.as_deref(), Some(rh)));
+                        record_tally(&mut tallies, &job.check_name).handled += 1;
+                        let decision = if refunded_for_head.is_some() {
+                            "retried_and_refunded"
+                        } else {
+                            "retried"
+                        };
+                        (decision, Some(child.id), observed_host, same)
+                    } else {
+                        any_retry_failed = true;
+                        record_tally(&mut tallies, &job.check_name).needs_fix += 1;
+                        tracing::warn!(
+                            work_item_id = %candidate.work_item_id,
+                            job_id = %job.job_id,
+                            "ci_infra_triage: Buildkite job retry timed out; falling back to CI-fix path",
+                        );
+                        ("fallback_retry_failed", None, None, None)
+                    }
+                }
+            };
         if work_db
             .update_ci_failure_classification(
                 &candidate.work_item_id,
@@ -597,6 +629,8 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
                 CiFailureClassificationPatch {
                     decision: Some(final_decision.to_owned()),
                     retry_job_id,
+                    retry_host,
+                    same_host_retry: same_host_patch,
                     refunded_attempt_id: refunded_for_head.clone(),
                     ..CiFailureClassificationPatch::default()
                 },
@@ -707,7 +741,10 @@ fn reconcile_same_host_from_tip(
         return;
     };
     let same = same_host(prior.host.as_deref(), Some(retry_host));
-    if same == prior.same_host_retry && prior.retry_job_id.as_deref() == Some(tip.id.as_str()) {
+    if prior.retry_host.as_deref() == Some(retry_host)
+        && same == prior.same_host_retry
+        && prior.retry_job_id.as_deref() == Some(tip.id.as_str())
+    {
         return;
     }
     let _ = work_db.update_ci_failure_classification(
@@ -716,6 +753,7 @@ fn reconcile_same_host_from_tip(
         source_job_id,
         CiFailureClassificationPatch {
             retry_job_id: Some(tip.id.clone()),
+            retry_host: Some(retry_host.to_owned()),
             same_host_retry: Some(same),
             ..CiFailureClassificationPatch::default()
         },
@@ -729,7 +767,6 @@ pub(crate) async fn reconcile_outstanding_infra_retries(
     publisher: &dyn ExecutionPublisher,
     candidate: &PendingMergeCheck,
     head_sha: &str,
-    urls: &[String],
     make_reader: CiLogReaderFactory,
 ) {
     if !publisher.feature_flag_enabled(CI_INFRA_FAILURE_RETRY_FLAG) {
@@ -744,20 +781,7 @@ pub(crate) async fn reconcile_outstanding_infra_retries(
     let sweep_deadline = Instant::now() + PROVIDER_SWEEP_BUDGET;
     let mut changed = false;
     for (row, stored_url) in rows {
-        let Some(retry_job_id) = row.retry_job_id.as_deref().filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let url = stored_url
-            .filter(|u| !u.is_empty())
-            .or_else(|| {
-                row.build_id.as_deref().and_then(|bid| {
-                    urls.iter()
-                        .find(|u| u.contains(bid) || u.contains(retry_job_id))
-                        .cloned()
-                })
-            })
-            .or_else(|| urls.first().cloned());
-        let Some(url) = url else {
+        let Some(url) = stored_url.filter(|u| !u.is_empty()) else {
             continue;
         };
         if remaining_timeout(sweep_deadline).is_none() {
@@ -771,7 +795,13 @@ pub(crate) async fn reconcile_outstanding_infra_retries(
         else {
             continue;
         };
-        let Some(job) = build.job(retry_job_id) else {
+        let job = row
+            .retry_job_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .and_then(|id| build.job(id))
+            .or_else(|| follow_retry_chain(&build, &row.job_id).filter(|tip| tip.id != row.job_id));
+        let Some(job) = job else {
             continue;
         };
         let retry_host = job.agent_name.as_deref().filter(|h| !h.is_empty());
@@ -779,15 +809,14 @@ pub(crate) async fn reconcile_outstanding_infra_retries(
             continue;
         };
         let same = same_host(row.host.as_deref(), Some(retry_host));
-        if same == row.same_host_retry {
-            continue;
-        }
         if work_db
             .update_ci_failure_classification(
                 &candidate.work_item_id,
                 head_sha,
                 &row.job_id,
                 CiFailureClassificationPatch {
+                    retry_job_id: Some(job.id.clone()),
+                    retry_host: Some(retry_host.to_owned()),
                     same_host_retry: Some(same),
                     ..CiFailureClassificationPatch::default()
                 },
@@ -847,6 +876,7 @@ mod tests {
         retried_jobs: Vec<String>,
         retry_response: Option<Result<String, String>>,
         build_reads: usize,
+        log_reads: usize,
         retry_hangs: bool,
     }
 
@@ -862,7 +892,8 @@ mod tests {
     #[async_trait]
     impl CiLogReader for MockBuildkiteReader {
         async fn read_log_tail(&self, job_id: &str, _n_lines: usize) -> anyhow::Result<String> {
-            let guard = self.state.lock().unwrap();
+            let mut guard = self.state.lock().unwrap();
+            guard.log_reads += 1;
             guard
                 .logs
                 .get(job_id)
@@ -1640,16 +1671,29 @@ FAILED: Build did NOT complete successfully
         crate::ci_watch::ci_log_reader_hooks::reset();
 
         assert_eq!(mock.lock().unwrap().retried_jobs, vec!["job-err"]);
-        assert_eq!(db.get_ci_attempts_used(&candidate.work_item_id).unwrap(), 2);
+        assert!(
+            flagged,
+            "retry API error must fall back and dispatch CI-fix immediately after refunding"
+        );
+        let prior = db.get_ci_remediation(&attempt_id).unwrap().unwrap();
+        assert_eq!(prior.consumes_budget, 0, "prior attempt must be refunded");
+        let remediations = db
+            .list_ci_remediations(None, &[], Some(&candidate.work_item_id), None)
+            .unwrap();
+        let new_fix = remediations
+            .iter()
+            .find(|r| r.id != attempt_id)
+            .expect("CI-fix remediation must be minted on retry API error");
+        assert!(
+            new_fix.failed_checks.contains("job-err"),
+            "failed_checks must name the job whose retry failed: {}",
+            new_fix.failed_checks
+        );
         let records = db
             .list_ci_failure_classifications_for_work_item(&candidate.work_item_id, 10)
             .unwrap();
         assert_eq!(records[0].decision, "fallback_retry_failed");
         assert_eq!(records[0].refunded_attempt_id.as_deref(), Some(attempt_id.as_str()));
-        assert!(
-            flagged || db.get_ci_attempts_used(&candidate.work_item_id).unwrap() < 3,
-            "refund must prevent exhaustion when the retry API errors"
-        );
     }
 
     #[tokio::test]
@@ -1688,13 +1732,29 @@ FAILED: Build did NOT complete successfully
         let flagged = detect.await;
         crate::ci_watch::ci_log_reader_hooks::reset();
 
-        assert_eq!(db.get_ci_attempts_used(&candidate.work_item_id).unwrap(), 2);
+        assert!(
+            flagged,
+            "retry timeout must fall back and dispatch CI-fix immediately after refunding"
+        );
+        let prior = db.get_ci_remediation(&attempt_id).unwrap().unwrap();
+        assert_eq!(prior.consumes_budget, 0, "prior attempt must be refunded");
+        let remediations = db
+            .list_ci_remediations(None, &[], Some(&candidate.work_item_id), None)
+            .unwrap();
+        let new_fix = remediations
+            .iter()
+            .find(|r| r.id != attempt_id)
+            .expect("CI-fix remediation must be minted on retry timeout");
+        assert!(
+            new_fix.failed_checks.contains("job-to"),
+            "failed_checks must name the job whose retry timed out: {}",
+            new_fix.failed_checks
+        );
         let records = db
             .list_ci_failure_classifications_for_work_item(&candidate.work_item_id, 10)
             .unwrap();
         assert_eq!(records[0].decision, "fallback_retry_failed");
         assert_eq!(records[0].refunded_attempt_id.as_deref(), Some(attempt_id.as_str()));
-        let _ = flagged;
     }
 
     #[tokio::test]
@@ -1839,15 +1899,7 @@ FAILED: Build did NOT complete successfully
             });
         }
 
-        reconcile_outstanding_infra_retries(
-            &db,
-            &pub_on,
-            &candidate,
-            "sha-host",
-            &["https://buildkite.com/spinyfin/mono/builds/40008#job-1".into()],
-            mock_factory,
-        )
-        .await;
+        reconcile_outstanding_infra_retries(&db, &pub_on, &candidate, "sha-host", mock_factory).await;
         let running = db
             .list_ci_failure_classifications_for_work_item(&candidate.work_item_id, 10)
             .unwrap()
@@ -1858,23 +1910,27 @@ FAILED: Build did NOT complete successfully
             running.same_host_retry,
             "running retry on the same host must be flagged"
         );
+        assert_eq!(running.retry_host.as_deref(), Some("rascal"));
+        assert_eq!(
+            running.summary_line(),
+            "Infrastructure failure on rascal (disk full): retried on same host (rascal), no attempt used"
+        );
 
+        // Once retry_host is persisted, subsequent sweeps must not re-read the build.
+        mock.lock().unwrap().build_reads = 0;
         {
             let mut guard = mock.lock().unwrap();
             if let Some(build) = guard.build.as_mut() {
                 build.jobs[1].outcome.state = "passed".into();
             }
         }
-        reconcile_outstanding_infra_retries(
-            &db,
-            &pub_on,
-            &candidate,
-            "sha-host",
-            &["https://buildkite.com/spinyfin/mono/builds/40008#job-1".into()],
-            mock_factory,
-        )
-        .await;
+        reconcile_outstanding_infra_retries(&db, &pub_on, &candidate, "sha-host", mock_factory).await;
         crate::ci_watch::ci_log_reader_hooks::reset();
+        assert_eq!(
+            mock.lock().unwrap().build_reads,
+            0,
+            "reconcile must stop reading the build once retry_host is recorded"
+        );
         let passed = db
             .list_ci_failure_classifications_for_work_item(&candidate.work_item_id, 10)
             .unwrap()
@@ -1885,6 +1941,85 @@ FAILED: Build did NOT complete successfully
             passed.same_host_retry,
             "successful retry on the same host must stay flagged"
         );
+        assert_eq!(passed.retry_host.as_deref(), Some("rascal"));
+    }
+
+    #[tokio::test]
+    async fn different_host_retry_persists_retry_host_and_stops_reconcile_reads() {
+        let (_dir, db) = open_temp_db();
+        let pr_url = "https://github.com/spinyfin/mono/pull/4299";
+        let candidate = setup_in_review_chore(&db, pr_url, "sha-diff-host");
+        let mock = install_mock(MockBuildkiteState {
+            build: Some(BuildkiteBuild {
+                number: 40010,
+                branch: "feature/test".into(),
+                state: "failed".into(),
+                web_url: "https://buildkite.com/spinyfin/mono/builds/40010".into(),
+                jobs: vec![failed_job("job-1", "bazel-build-test", "rascal")],
+            }),
+            logs: HashMap::from([("job-1".into(), DISK_FULL_LOG.into())]),
+            retry_response: Some(Ok(
+                "Retried job job-1 -> https://buildkite.com/spinyfin/mono/builds/40010#job-2".into(),
+            )),
+            ..Default::default()
+        });
+        let (probe, failures) = failing_probe(pr_url, "sha-diff-host", bk_failure(40010, "job-1"));
+        let pub_on = FlagPublisher {
+            infra_flag_enabled: true,
+        };
+        let checker = StaticPrStateChecker(PrOpenState::Open);
+        assert!(!on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe, &failures).await);
+
+        {
+            let mut guard = mock.lock().unwrap();
+            guard.build = Some(BuildkiteBuild {
+                number: 40010,
+                branch: "feature/test".into(),
+                state: "running".into(),
+                web_url: "https://buildkite.com/spinyfin/mono/builds/40010".into(),
+                jobs: vec![
+                    BuildkiteJob {
+                        retry: JobRetry {
+                            superseded: true,
+                            source_job_id: None,
+                        },
+                        ..failed_job("job-1", "bazel-build-test", "rascal")
+                    },
+                    BuildkiteJob {
+                        id: "job-2".into(),
+                        agent_name: Some("empiricist".into()),
+                        outcome: JobOutcome {
+                            state: "running".into(),
+                            exit_status: None,
+                            signal_reason: None,
+                        },
+                        retry: JobRetry {
+                            superseded: false,
+                            source_job_id: Some("job-1".into()),
+                        },
+                        ..Default::default()
+                    },
+                ],
+            });
+            guard.build_reads = 0;
+        }
+
+        reconcile_outstanding_infra_retries(&db, &pub_on, &candidate, "sha-diff-host", mock_factory).await;
+        assert_eq!(mock.lock().unwrap().build_reads, 1);
+        let rec = db
+            .list_ci_failure_classifications_for_work_item(&candidate.work_item_id, 10)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.job_id == "job-1")
+            .unwrap();
+        assert!(!rec.same_host_retry);
+        assert_eq!(rec.retry_host.as_deref(), Some("empiricist"));
+
+        // Subsequent non-failing sweep makes zero build reads because retry_host is persisted.
+        mock.lock().unwrap().build_reads = 0;
+        reconcile_outstanding_infra_retries(&db, &pub_on, &candidate, "sha-diff-host", mock_factory).await;
+        crate::ci_watch::ci_log_reader_hooks::reset();
+        assert_eq!(mock.lock().unwrap().build_reads, 0);
     }
 
     #[tokio::test]
@@ -1898,28 +2033,349 @@ FAILED: Build did NOT complete successfully
                 branch: "feature/test".into(),
                 state: "failed".into(),
                 web_url: "https://buildkite.com/spinyfin/mono/builds/40009".into(),
+                jobs: vec![failed_job("job-real", "bazel-build-test", "rascal")],
+            }),
+            logs: HashMap::from([("job-real".into(), ARG_TOO_LONG_LOG.into())]),
+            ..Default::default()
+        });
+        let (probe, failures) = failing_probe(pr_url, "sha-dedup", bk_failure(40009, "job-real"));
+        let pub_on = FlagPublisher {
+            infra_flag_enabled: true,
+        };
+        let checker = StaticPrStateChecker(PrOpenState::Open);
+        assert!(on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe, &failures).await);
+        assert!(mock.lock().unwrap().build_reads > 0);
+        mock.lock().unwrap().build_reads = 0;
+        mock.lock().unwrap().log_reads = 0;
+
+        // Second sweep on a terminal classification (dispatch_fix) skips provider calls entirely.
+        let outcome =
+            triage_infra_failures_before_dispatch(&db, &pub_on, &candidate, "sha-dedup", &failures, mock_factory).await;
+        crate::ci_watch::ci_log_reader_hooks::reset();
+        assert!(matches!(outcome, InfraTriageOutcome::FallbackToFix { .. }));
+        assert_eq!(
+            mock.lock().unwrap().build_reads,
+            0,
+            "second sweep must not re-read the build for a terminal classification"
+        );
+        assert_eq!(mock.lock().unwrap().log_reads, 0);
+    }
+
+    #[tokio::test]
+    async fn early_dedup_follows_retry_chain_and_dispatches_on_failed_child() {
+        let (_dir, db) = open_temp_db();
+        let pr_url = "https://github.com/spinyfin/mono/pull/4299";
+        let candidate = setup_in_review_chore(&db, pr_url, "sha-chain");
+        let mock = install_mock(MockBuildkiteState {
+            build: Some(BuildkiteBuild {
+                number: 40011,
+                branch: "feature/test".into(),
+                state: "failed".into(),
+                web_url: "https://buildkite.com/spinyfin/mono/builds/40011".into(),
                 jobs: vec![failed_job("job-1", "bazel-build-test", "rascal")],
             }),
             logs: HashMap::from([("job-1".into(), DISK_FULL_LOG.into())]),
+            retry_response: Some(Ok(
+                "Retried job job-1 -> https://buildkite.com/spinyfin/mono/builds/40011#job-2".into(),
+            )),
             ..Default::default()
         });
-        let (probe, failures) = failing_probe(pr_url, "sha-dedup", bk_failure(40009, "job-1"));
+        let (probe, failures) = failing_probe(pr_url, "sha-chain", bk_failure(40011, "job-1"));
         let pub_on = FlagPublisher {
             infra_flag_enabled: true,
         };
         let checker = StaticPrStateChecker(PrOpenState::Open);
         assert!(!on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe, &failures).await);
-        let reads_after_first = mock.lock().unwrap().build_reads;
-        assert!(reads_after_first > 0);
-        mock.lock().unwrap().build_reads = 0;
-        assert!(!on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe, &failures).await);
+        assert_eq!(mock.lock().unwrap().retried_jobs, vec!["job-1"]);
+
+        // Second probe STILL carries the original #job-1 fragment, while job-2 has already failed on rascal.
+        {
+            let mut guard = mock.lock().unwrap();
+            guard.build = Some(BuildkiteBuild {
+                number: 40011,
+                branch: "feature/test".into(),
+                state: "failed".into(),
+                web_url: "https://buildkite.com/spinyfin/mono/builds/40011".into(),
+                jobs: vec![
+                    BuildkiteJob {
+                        retry: JobRetry {
+                            superseded: true,
+                            source_job_id: None,
+                        },
+                        ..failed_job("job-1", "bazel-build-test", "rascal")
+                    },
+                    BuildkiteJob {
+                        retry: JobRetry {
+                            superseded: false,
+                            source_job_id: Some("job-1".into()),
+                        },
+                        ..failed_job("job-2", "bazel-build-test", "rascal")
+                    },
+                ],
+            });
+            guard.logs.insert("job-2".into(), DISK_FULL_LOG.into());
+        }
+
+        let flagged = on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe, &failures).await;
         crate::ci_watch::ci_log_reader_hooks::reset();
-        assert_eq!(
-            mock.lock().unwrap().build_reads,
-            0,
-            "second sweep must not re-read the build for an already classified job"
+
+        assert!(
+            flagged,
+            "failed retry child must dispatch CI-fix immediately even when check URL still has original job fragment"
         );
         assert_eq!(mock.lock().unwrap().retried_jobs, vec!["job-1"]);
+        let records = db
+            .list_ci_failure_classifications_for_work_item(&candidate.work_item_id, 10)
+            .unwrap();
+        let child = records.iter().find(|r| r.job_id == "job-2").expect("job-2 record");
+        assert_eq!(child.decision, "fallback_retry_limit");
+        assert!(child.same_host_retry);
+        assert_eq!(child.prior_host.as_deref(), Some("rascal"));
+    }
+
+    #[tokio::test]
+    async fn timed_out_retry_accepted_by_provider_never_triggers_second_retry() {
+        tokio::time::pause();
+        let (_dir, db) = open_temp_db();
+        let pr_url = "https://github.com/spinyfin/mono/pull/4299";
+        let candidate = setup_in_review_chore(&db, pr_url, "sha-to-accept");
+        let mock = install_mock(MockBuildkiteState {
+            build: Some(BuildkiteBuild {
+                number: 40012,
+                branch: "feature/test".into(),
+                state: "failed".into(),
+                web_url: "https://buildkite.com/spinyfin/mono/builds/40012".into(),
+                jobs: vec![failed_job("job-1", "bazel-build-test", "rascal")],
+            }),
+            logs: HashMap::from([("job-1".into(), DISK_FULL_LOG.into())]),
+            retry_hangs: true,
+            ..Default::default()
+        });
+        let (probe1, failures1) = failing_probe(pr_url, "sha-to-accept", bk_failure(40012, "job-1"));
+        let pub_on = FlagPublisher {
+            infra_flag_enabled: true,
+        };
+        let checker = StaticPrStateChecker(PrOpenState::Open);
+
+        let triage1 =
+            triage_infra_failures_before_dispatch(&db, &pub_on, &candidate, "sha-to-accept", &failures1, mock_factory);
+        tokio::pin!(triage1);
+        tokio::select! {
+            biased;
+            _ = &mut triage1 => panic!("timeout path completed before clock advanced"),
+            _ = tokio::task::yield_now() => {}
+        }
+        tokio::time::advance(std::time::Duration::from_secs(21)).await;
+        let outcome1 = triage1.await;
+        assert!(matches!(outcome1, InfraTriageOutcome::FallbackToFix { .. }));
+
+        // Buildkite actually accepted the retry before our response timed out, and job-2 later fails with infra.
+        {
+            let mut guard = mock.lock().unwrap();
+            guard.retry_hangs = false;
+            guard.build = Some(BuildkiteBuild {
+                number: 40012,
+                branch: "feature/test".into(),
+                state: "failed".into(),
+                web_url: "https://buildkite.com/spinyfin/mono/builds/40012".into(),
+                jobs: vec![
+                    BuildkiteJob {
+                        retry: JobRetry {
+                            superseded: true,
+                            source_job_id: None,
+                        },
+                        ..failed_job("job-1", "bazel-build-test", "rascal")
+                    },
+                    BuildkiteJob {
+                        retry: JobRetry {
+                            superseded: false,
+                            source_job_id: Some("job-1".into()),
+                        },
+                        ..failed_job("job-2", "bazel-build-test", "empiricist")
+                    },
+                ],
+            });
+            guard.logs.insert("job-2".into(), DISK_FULL_LOG.into());
+        }
+
+        let (probe2, failures2) = failing_probe(pr_url, "sha-to-accept", bk_failure(40012, "job-2"));
+        let _ = probe1;
+        let flagged = on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe2, &failures2).await;
+        crate::ci_watch::ci_log_reader_hooks::reset();
+
+        assert!(flagged, "child of timed-out retry must fall back to CI-fix");
+        assert!(
+            mock.lock().unwrap().retried_jobs.is_empty(),
+            "must never send a second automatic retry after a timed-out retry"
+        );
+        let records = db
+            .list_ci_failure_classifications_for_work_item(&candidate.work_item_id, 10)
+            .unwrap();
+        let child = records.iter().find(|r| r.job_id == "job-2").expect("job-2 record");
+        assert_eq!(child.decision, "fallback_retry_limit");
+        assert_eq!(child.retry_source_job_id.as_deref(), Some("job-1"));
+    }
+
+    #[tokio::test]
+    async fn reservation_insert_failure_dispatches_ci_fix_instead_of_stranding_check() {
+        let (_dir, db) = open_temp_db();
+        let pr_url = "https://github.com/spinyfin/mono/pull/4299";
+        let candidate = setup_in_review_chore(&db, pr_url, "sha-ins-err");
+        {
+            let conn = db.connect().unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_cfc_insert BEFORE INSERT ON ci_failure_classifications
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated insert failure');
+                 END;",
+            )
+            .unwrap();
+        }
+        let mock = install_mock(MockBuildkiteState {
+            build: Some(BuildkiteBuild {
+                number: 40013,
+                branch: "feature/test".into(),
+                state: "failed".into(),
+                web_url: "https://buildkite.com/spinyfin/mono/builds/40013".into(),
+                jobs: vec![failed_job("job-ins-err", "bazel-build-test", "rascal")],
+            }),
+            logs: HashMap::from([("job-ins-err".into(), DISK_FULL_LOG.into())]),
+            ..Default::default()
+        });
+
+        let (probe, failures) = failing_probe(pr_url, "sha-ins-err", bk_failure(40013, "job-ins-err"));
+        let pub_on = FlagPublisher {
+            infra_flag_enabled: true,
+        };
+        let checker = StaticPrStateChecker(PrOpenState::Open);
+        let flagged = on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe, &failures).await;
+        crate::ci_watch::ci_log_reader_hooks::reset();
+
+        assert!(flagged, "reservation insert failure must not strand the check");
+        assert!(mock.lock().unwrap().retried_jobs.is_empty());
+        let remediations = db
+            .list_ci_remediations(None, &[], Some(&candidate.work_item_id), None)
+            .unwrap();
+        assert_eq!(remediations.len(), 1);
+        assert!(remediations[0].failed_checks.contains("job-ins-err"));
+    }
+
+    #[tokio::test]
+    async fn reconcile_resolves_retry_via_chain_when_retry_stdout_has_no_url() {
+        let (_dir, db) = open_temp_db();
+        let pr_url = "https://github.com/spinyfin/mono/pull/4299";
+        let candidate = setup_in_review_chore(&db, pr_url, "sha-no-url");
+        let mock = install_mock(MockBuildkiteState {
+            build: Some(BuildkiteBuild {
+                number: 40014,
+                branch: "feature/test".into(),
+                state: "failed".into(),
+                web_url: "https://buildkite.com/spinyfin/mono/builds/40014".into(),
+                jobs: vec![failed_job("job-1", "bazel-build-test", "rascal")],
+            }),
+            logs: HashMap::from([("job-1".into(), DISK_FULL_LOG.into())]),
+            retry_response: Some(Ok(String::new())),
+            ..Default::default()
+        });
+        let (probe, failures) = failing_probe(pr_url, "sha-no-url", bk_failure(40014, "job-1"));
+        let pub_on = FlagPublisher {
+            infra_flag_enabled: true,
+        };
+        let checker = StaticPrStateChecker(PrOpenState::Open);
+        assert!(!on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe, &failures).await);
+
+        let before = db
+            .list_ci_failure_classifications_for_work_item(&candidate.work_item_id, 10)
+            .unwrap();
+        assert!(before[0].retry_job_id.is_none());
+
+        {
+            let mut guard = mock.lock().unwrap();
+            guard.build = Some(BuildkiteBuild {
+                number: 40014,
+                branch: "feature/test".into(),
+                state: "running".into(),
+                web_url: "https://buildkite.com/spinyfin/mono/builds/40014".into(),
+                jobs: vec![
+                    BuildkiteJob {
+                        retry: JobRetry {
+                            superseded: true,
+                            source_job_id: None,
+                        },
+                        ..failed_job("job-1", "bazel-build-test", "rascal")
+                    },
+                    BuildkiteJob {
+                        id: "job-2".into(),
+                        agent_name: Some("rascal".into()),
+                        outcome: JobOutcome {
+                            state: "running".into(),
+                            exit_status: None,
+                            signal_reason: None,
+                        },
+                        retry: JobRetry {
+                            superseded: false,
+                            source_job_id: Some("job-1".into()),
+                        },
+                        ..Default::default()
+                    },
+                ],
+            });
+        }
+
+        reconcile_outstanding_infra_retries(&db, &pub_on, &candidate, "sha-no-url", mock_factory).await;
+        crate::ci_watch::ci_log_reader_hooks::reset();
+
+        let after = db
+            .list_ci_failure_classifications_for_work_item(&candidate.work_item_id, 10)
+            .unwrap();
+        assert_eq!(after[0].retry_job_id.as_deref(), Some("job-2"));
+        assert_eq!(after[0].retry_host.as_deref(), Some("rascal"));
+        assert!(after[0].same_host_retry);
+    }
+
+    #[tokio::test]
+    async fn build_level_check_with_only_passed_steps_falls_back_to_ci_fix() {
+        let (_dir, db) = open_temp_db();
+        let pr_url = "https://github.com/spinyfin/mono/pull/4299";
+        let candidate = setup_in_review_chore(&db, pr_url, "sha-build-level");
+        let _mock = install_mock(MockBuildkiteState {
+            build: Some(BuildkiteBuild {
+                number: 40015,
+                branch: "feature/test".into(),
+                state: "failed".into(),
+                web_url: "https://buildkite.com/spinyfin/mono/builds/40015".into(),
+                jobs: vec![BuildkiteJob {
+                    id: "job-passed".into(),
+                    step_key: Some("bazel-build-test".into()),
+                    agent_name: Some("rascal".into()),
+                    outcome: JobOutcome {
+                        state: "passed".into(),
+                        exit_status: Some(0),
+                        signal_reason: None,
+                    },
+                    retry: JobRetry::default(),
+                    ..Default::default()
+                }],
+            }),
+            ..Default::default()
+        });
+
+        let (probe, failures) = failing_probe(
+            pr_url,
+            "sha-build-level",
+            bk_check_without_job(40015, "bazel-build-test"),
+        );
+        let pub_on = FlagPublisher {
+            infra_flag_enabled: true,
+        };
+        let checker = StaticPrStateChecker(PrOpenState::Open);
+        let flagged = on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe, &failures).await;
+        crate::ci_watch::ci_log_reader_hooks::reset();
+
+        assert!(
+            flagged,
+            "build-level check with no failed jobs and no active auto-retry must not stall as in-flight"
+        );
     }
 
     #[test]

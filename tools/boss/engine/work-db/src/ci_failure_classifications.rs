@@ -37,6 +37,8 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             retry_job_id        TEXT,
             retry_source_job_id TEXT,
             prior_host          TEXT,
+            retry_host          TEXT,
+            retry_requested     INTEGER NOT NULL DEFAULT 0,
             same_host_retry     INTEGER NOT NULL DEFAULT 0,
             refunded_attempt_id TEXT,
             provider_url        TEXT,
@@ -71,6 +73,9 @@ pub struct CiFailureClassificationInsertInput {
     pub retry_job_id: Option<String>,
     pub retry_source_job_id: Option<String>,
     pub prior_host: Option<String>,
+    pub retry_host: Option<String>,
+    #[builder(default)]
+    pub retry_requested: bool,
     #[builder(default)]
     pub same_host_retry: bool,
     pub refunded_attempt_id: Option<String>,
@@ -87,13 +92,14 @@ pub struct CiFailureClassificationPatch {
     pub retry_job_id: Option<String>,
     pub host: Option<String>,
     pub prior_host: Option<String>,
+    pub retry_host: Option<String>,
     pub same_host_retry: Option<bool>,
     pub refunded_attempt_id: Option<String>,
 }
 
 const SELECT_COLUMNS: &str = "id, work_item_id, pr_url, head_sha, check_name, build_id, job_id, host, \
     verdict, decision, matched_signature, signal_label, log_excerpt, retry_job_id, \
-    retry_source_job_id, prior_host, same_host_retry, refunded_attempt_id, created_at";
+    retry_source_job_id, prior_host, retry_host, same_host_retry, refunded_attempt_id, created_at";
 
 fn map_row(row: &Row<'_>) -> rusqlite::Result<CiFailureClassification> {
     let mut item = CiFailureClassification {
@@ -113,10 +119,11 @@ fn map_row(row: &Row<'_>) -> rusqlite::Result<CiFailureClassification> {
         retry_job_id: row.get(13)?,
         retry_source_job_id: row.get(14)?,
         prior_host: row.get(15)?,
-        same_host_retry: row.get::<_, i64>(16)? != 0,
-        refunded_attempt_id: row.get(17)?,
+        retry_host: row.get(16)?,
+        same_host_retry: row.get::<_, i64>(17)? != 0,
+        refunded_attempt_id: row.get(18)?,
         display_summary: None,
-        created_at: row.get(18)?,
+        created_at: row.get(19)?,
     };
     item.display_summary = Some(item.format_summary());
     Ok(item)
@@ -151,7 +158,7 @@ pub(super) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
     };
     const SQL: &str = "SELECT c.id, c.work_item_id, c.pr_url, c.head_sha, c.check_name, c.build_id, c.job_id, c.host,
                 c.verdict, c.decision, c.matched_signature, c.signal_label, c.log_excerpt, c.retry_job_id,
-                c.retry_source_job_id, c.prior_host, c.same_host_retry, c.refunded_attempt_id, c.created_at
+                c.retry_source_job_id, c.prior_host, c.retry_host, c.same_host_retry, c.refunded_attempt_id, c.created_at
            FROM (SELECT DISTINCT value AS id FROM json_each(?1)) r
            CROSS JOIN tasks t ON t.id = r.id
            CROSS JOIN ci_failure_classifications c ON c.work_item_id = t.id
@@ -194,13 +201,19 @@ impl WorkDb {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let id = next_id("cfc");
         let now = now_string();
+        let retry_requested = input.retry_requested
+            || matches!(
+                input.decision.as_str(),
+                "pending_retry" | "retried" | "retried_and_refunded"
+            );
         tx.execute(
             "INSERT OR IGNORE INTO ci_failure_classifications
                 (id, product_id, work_item_id, pr_url, head_sha, check_name,
                  build_id, job_id, host, verdict, decision, matched_signature,
                  signal_label, log_excerpt, retry_job_id, retry_source_job_id,
-                 prior_host, same_host_retry, refunded_attempt_id, provider_url, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+                 prior_host, retry_host, retry_requested, same_host_retry,
+                 refunded_attempt_id, provider_url, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 id,
                 input.product_id,
@@ -219,6 +232,8 @@ impl WorkDb {
                 input.retry_job_id,
                 input.retry_source_job_id,
                 input.prior_host,
+                input.retry_host,
+                i64::from(retry_requested),
                 i64::from(input.same_host_retry),
                 input.refunded_attempt_id,
                 input.provider_url,
@@ -264,17 +279,20 @@ impl WorkDb {
     /// equals the prior row's `job_id`, or the prior row's `retry_job_id`
     /// equals the current job. Sibling jobs that share a build and check
     /// name are not treated as the same retry.
+    ///
+    /// Includes any row with `retry_requested = 1` (even if a retry timeout or
+    /// error later rewrote `decision` to `fallback_retry_failed`), so an
+    /// ambiguous provider outcome cannot allow a second automatic retry along
+    /// the same lineage.
     pub fn find_prior_infra_retry(
         &self,
         work_item_id: &str,
-        _head_sha: &str,
         job_id: &str,
         source_job_id: Option<&str>,
-        _build_id: Option<&str>,
-        _check_name: &str,
     ) -> Result<Option<CiFailureClassification>> {
         let conn = self.connect()?;
-        const RETRY_DECISIONS: &str = "'pending_retry', 'retried', 'retried_and_refunded'";
+        const RETRY_MATCH: &str =
+            "(decision IN ('pending_retry', 'retried', 'retried_and_refunded') OR retry_requested = 1)";
         if let Some(source_id) = source_job_id.filter(|s| !s.is_empty())
             && let Some(row) = conn
                 .query_row(
@@ -283,7 +301,7 @@ impl WorkDb {
                            FROM ci_failure_classifications
                           WHERE work_item_id = ?1
                             AND job_id = ?2
-                            AND decision IN ({RETRY_DECISIONS})
+                            AND {RETRY_MATCH}
                           ORDER BY created_at DESC, id DESC
                           LIMIT 1"
                     ),
@@ -301,7 +319,7 @@ impl WorkDb {
                        FROM ci_failure_classifications
                       WHERE work_item_id = ?1
                         AND retry_job_id = ?2
-                        AND decision IN ({RETRY_DECISIONS})
+                        AND {RETRY_MATCH}
                       ORDER BY created_at DESC, id DESC
                       LIMIT 1"
                 ),
@@ -327,8 +345,9 @@ impl WorkDb {
                     retry_job_id = COALESCE(?5, retry_job_id),
                     host = COALESCE(?6, host),
                     prior_host = COALESCE(?7, prior_host),
-                    same_host_retry = COALESCE(?8, same_host_retry),
-                    refunded_attempt_id = COALESCE(?9, refunded_attempt_id)
+                    retry_host = COALESCE(?8, retry_host),
+                    same_host_retry = COALESCE(?9, same_host_retry),
+                    refunded_attempt_id = COALESCE(?10, refunded_attempt_id)
               WHERE work_item_id = ?1 AND head_sha = ?2 AND job_id = ?3",
             params![
                 work_item_id,
@@ -338,6 +357,7 @@ impl WorkDb {
                 patch.retry_job_id,
                 patch.host,
                 patch.prior_host,
+                patch.retry_host,
                 patch.same_host_retry.map(i64::from),
                 patch.refunded_attempt_id,
             ],
@@ -359,9 +379,10 @@ impl WorkDb {
         Ok(Some(stored))
     }
 
-    /// Outstanding automatic-retry rows for `(work_item_id, head_sha)`, with
-    /// the provider URL recorded at reservation time (for host reconciliation
-    /// on in-progress and green polls).
+    /// Outstanding automatic-retry rows for `(work_item_id, head_sha)` whose
+    /// retry job's assigned host has not yet been observed (`retry_host IS
+    /// NULL`), with the provider URL recorded at reservation time (for host
+    /// reconciliation on in-progress and green polls).
     pub fn list_outstanding_infra_retries(
         &self,
         work_item_id: &str,
@@ -374,11 +395,12 @@ impl WorkDb {
               WHERE work_item_id = ?1
                 AND head_sha = ?2
                 AND decision IN ('pending_retry', 'retried', 'retried_and_refunded')
+                AND retry_host IS NULL
               ORDER BY created_at DESC, id DESC"
         ))?;
         let rows = stmt.query_map(params![work_item_id, head_sha], |row| {
             let item = map_row(row)?;
-            let url: Option<String> = row.get(19)?;
+            let url: Option<String> = row.get(20)?;
             Ok((item, url))
         })?;
         collect_rows(rows)
@@ -507,55 +529,54 @@ mod tests {
         seed_row(&db, &chore.id, &product.id, "job-b", "retried", Some("job-b-retry"));
 
         let via_source = db
-            .find_prior_infra_retry(
-                &chore.id,
-                "sha",
-                "job-a-retry",
-                Some("job-a"),
-                Some("99"),
-                "buildkite/mono/bazel-build-test",
-            )
+            .find_prior_infra_retry(&chore.id, "job-a-retry", Some("job-a"))
             .unwrap()
             .expect("source_job_id lineage");
         assert_eq!(via_source.job_id, "job-a");
 
         let via_retry_id = db
-            .find_prior_infra_retry(
-                &chore.id,
-                "sha",
-                "job-b-retry",
-                None,
-                Some("99"),
-                "buildkite/mono/bazel-build-test",
-            )
+            .find_prior_infra_retry(&chore.id, "job-b-retry", None)
             .unwrap()
             .expect("retry_job_id lineage");
         assert_eq!(via_retry_id.job_id, "job-b");
 
-        let sibling = db
-            .find_prior_infra_retry(
-                &chore.id,
-                "sha",
-                "job-c",
-                None,
-                Some("99"),
-                "buildkite/mono/bazel-build-test",
-            )
-            .unwrap();
+        let sibling = db.find_prior_infra_retry(&chore.id, "job-c", None).unwrap();
         assert!(
             sibling.is_none(),
             "sharing a build and check name must not count as a prior retry"
         );
+
+        // An ambiguous timeout that rewrote pending_retry -> fallback_retry_failed
+        // still retains retry_requested = 1 and counts against the lineage limit.
+        seed_row(&db, &chore.id, &product.id, "job-timeout", "pending_retry", None);
+        db.update_ci_failure_classification(
+            &chore.id,
+            "sha",
+            "job-timeout",
+            CiFailureClassificationPatch {
+                decision: Some("fallback_retry_failed".into()),
+                ..CiFailureClassificationPatch::default()
+            },
+        )
+        .unwrap();
+        let via_timeout = db
+            .find_prior_infra_retry(&chore.id, "job-timeout-child", Some("job-timeout"))
+            .unwrap()
+            .expect("timed-out retry reservation must still count in lineage");
+        assert_eq!(via_timeout.job_id, "job-timeout");
     }
 
     #[test]
-    fn update_classification_reconciles_same_host_flag() {
+    fn update_classification_reconciles_retry_host_and_clears_outstanding_queue() {
         let dir = tempfile::tempdir().unwrap();
         let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
         let product = create_test_product_with_repo(&db, "mono", Some("git@github.com:spinyfin/mono.git"));
         let chore = create_test_chore_manual(&db, product.id.clone(), "PR chore");
         seed_row(&db, &chore.id, &product.id, "job-1", "retried", Some("job-2"));
-        let updated = db
+        seed_row(&db, &chore.id, &product.id, "job-3", "retried", Some("job-4"));
+        assert_eq!(db.list_outstanding_infra_retries(&chore.id, "sha").unwrap().len(), 2);
+
+        let same_host = db
             .update_ci_failure_classification(
                 &chore.id,
                 "sha",
@@ -563,15 +584,35 @@ mod tests {
                 CiFailureClassificationPatch {
                     same_host_retry: Some(true),
                     host: Some("rascal".into()),
+                    retry_host: Some("rascal".into()),
                     ..CiFailureClassificationPatch::default()
                 },
             )
             .unwrap()
             .unwrap();
-        assert!(updated.same_host_retry);
-        assert_eq!(updated.host.as_deref(), Some("rascal"));
+        assert!(same_host.same_host_retry);
+        assert_eq!(same_host.host.as_deref(), Some("rascal"));
+        assert_eq!(same_host.retry_host.as_deref(), Some("rascal"));
+
+        let diff_host = db
+            .update_ci_failure_classification(
+                &chore.id,
+                "sha",
+                "job-3",
+                CiFailureClassificationPatch {
+                    same_host_retry: Some(false),
+                    host: Some("rascal".into()),
+                    retry_host: Some("empiricist".into()),
+                    ..CiFailureClassificationPatch::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!diff_host.same_host_retry);
+        assert_eq!(diff_host.retry_host.as_deref(), Some("empiricist"));
+
+        // Once retry_host is persisted (same or different host), neither row is outstanding.
         let outstanding = db.list_outstanding_infra_retries(&chore.id, "sha").unwrap();
-        assert_eq!(outstanding.len(), 1);
-        assert!(outstanding[0].0.same_host_retry);
+        assert!(outstanding.is_empty());
     }
 }

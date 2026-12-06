@@ -1289,6 +1289,9 @@ pub(crate) fn print_task_details(title: &str, task: &Task, parent_product: Optio
             if let Some(ref h) = entry.host {
                 meta.push(format!("host={h}"));
             }
+            if let Some(ref rh) = entry.retry_host {
+                meta.push(format!("retry_host={rh}"));
+            }
             meta.push(format!("decision={}", entry.decision));
             if let Some(ref sig) = entry.matched_signature {
                 meta.push(format!("signature={sig}"));

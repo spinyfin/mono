@@ -625,6 +625,34 @@ final class WorkCardStatusTests: XCTestCase {
         let running = status(task, .ci)
         XCTAssertEqual(running.tone, .progress)
         XCTAssertTrue(running.detail.contains("Infrastructure failure on rascal (disk full): retried, no attempt used"))
+
+        // A running or successful retry that landed on the same host surfaces the same-host summary.
+        let sameHostSummary = "Infrastructure failure on rascal (disk full): retried on same host (rascal), no attempt used"
+        task.ciFailureClassifications = [
+            WorkCiFailureClassification(
+                id: "cfc_2",
+                checkName: "bazel-build-test",
+                buildId: "32156",
+                jobId: "job-1",
+                host: "rascal",
+                retryHost: "rascal",
+                verdict: "infra",
+                decision: "retried",
+                matchedSignature: "disk_full",
+                signalLabel: "disk full",
+                sameHostRetry: true,
+                refundedAttemptId: nil,
+                displaySummary: sameHostSummary
+            ),
+        ]
+        task.ciRequiredState = "in_progress"
+        XCTAssertTrue(status(task, .ci).detail.contains(sameHostSummary))
+
+        task.ciRequiredState = "success"
+        task.ciRequiredDetail = nil
+        let passed = status(task, .ci)
+        XCTAssertEqual(passed.tone, .good)
+        XCTAssertTrue(passed.detail.contains(sameHostSummary))
     }
 
     func testReviewDiagnosisAndStatePrecedence() {
