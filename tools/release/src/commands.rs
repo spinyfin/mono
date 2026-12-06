@@ -418,6 +418,11 @@ fn head_sha(runner: &impl CommandRunner) -> Result<String> {
     Ok(sha.to_owned())
 }
 
+fn is_commit_not_found(stderr: &str) -> bool {
+    git_utils::gh_cli::classify_failure(stderr) == git_utils::gh_cli::GhFailure::NotFound
+        || stderr.to_lowercase().contains("no commit found")
+}
+
 fn resolve_tag_sha(
     runner: &impl CommandRunner,
     config: &ReleaseConfig,
@@ -443,28 +448,34 @@ fn resolve_tag_sha(
             ".sha".to_owned(),
         ],
     );
-    match retry_command(
-        runner,
-        "gh api commit lookup",
-        &remote,
-        API_TIMEOUT,
-        NETWORK_ATTEMPTS,
-        DEFAULT_BACKOFF,
-    ) {
-        Ok(output) => {
-            let sha = output.stdout.trim();
-            if sha.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(sha.to_owned()))
+    let mut last_error = String::new();
+    for attempt in 1..=NETWORK_ATTEMPTS {
+        match runner.run_with_timeout(&remote, API_TIMEOUT) {
+            Ok(output) if output.success => {
+                let sha = output.stdout.trim();
+                return Ok((!sha.is_empty()).then(|| sha.to_owned()));
             }
+            Ok(output) => {
+                if is_commit_not_found(&output.stderr) {
+                    return Ok(None);
+                }
+                last_error = command_failure(&remote, &output);
+            }
+            Err(error) => last_error = error.to_string(),
         }
-        Err(error) if git_utils::gh_cli::classify_failure(&error) == git_utils::gh_cli::GhFailure::NotFound => Ok(None),
-        Err(error) => bail!(
-            "could not resolve SHA for {} after {NETWORK_ATTEMPTS} attempts: {error}",
-            release.tag_name
-        ),
+        if attempt < NETWORK_ATTEMPTS {
+            let delay = DEFAULT_BACKOFF.saturating_mul(attempt as u32);
+            eprintln!(
+                "gh api commit lookup attempt {attempt}/{NETWORK_ATTEMPTS} failed: {last_error}; retrying in {} seconds",
+                delay.as_secs()
+            );
+            runner.sleep(delay);
+        }
     }
+    bail!(
+        "could not resolve SHA for {} after {NETWORK_ATTEMPTS} attempts: {last_error}",
+        release.tag_name
+    )
 }
 
 fn ensure_unshallowed(runner: &impl CommandRunner, context_message: &'static str) -> Result<()> {
@@ -1239,6 +1250,51 @@ project = "tool/PROJECT.yaml"
             "must not create a tag after lookup failure: {:?}",
             runner.calls.borrow()
         );
+    }
+
+    #[test]
+    fn resolve_tag_sha_treats_github_422_no_commit_found_as_missing_without_retrying() {
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let release = GitHubRelease {
+            tag_name: "demo-v1.0.0".to_owned(),
+            draft: true,
+        };
+        let runner = FixtureRunner::new([
+            failure("fatal: ambiguous argument 'demo-v1.0.0': unknown revision"),
+            failure("gh: No commit found for SHA: demo-v1.0.0 (HTTP 422)"),
+        ]);
+
+        let sha = resolve_tag_sha(&runner, &config, Some(&release)).expect("422 missing commit should return Ok(None)");
+        assert_eq!(sha, None);
+        assert_eq!(
+            runner.calls.borrow().len(),
+            2,
+            "should only call local git rev-list and a single gh api attempt: {:?}",
+            runner.calls.borrow()
+        );
+        assert!(
+            runner.sleeps.borrow().is_empty(),
+            "confirmed-missing 422 must not retry or sleep: {:?}",
+            runner.sleeps.borrow()
+        );
+    }
+
+    #[test]
+    fn resolve_tag_sha_treats_http_404_as_missing_without_retrying() {
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let release = GitHubRelease {
+            tag_name: "demo-v1.0.0".to_owned(),
+            draft: false,
+        };
+        let runner = FixtureRunner::new([
+            failure("fatal: ambiguous argument 'demo-v1.0.0': unknown revision"),
+            failure("gh: Not Found (HTTP 404)"),
+        ]);
+
+        let sha = resolve_tag_sha(&runner, &config, Some(&release)).expect("404 missing commit should return Ok(None)");
+        assert_eq!(sha, None);
+        assert_eq!(runner.calls.borrow().len(), 2);
+        assert!(runner.sleeps.borrow().is_empty());
     }
 
     #[test]

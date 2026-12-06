@@ -32,7 +32,6 @@ rust_binary(
     proc_macro_deps = all_crate_deps(proc_macro = True),
     deps = [
         ":git_changelog_lib",
-        "//lib/rust/process_runner",
     ] + all_crate_deps(normal = True),
 )
 
