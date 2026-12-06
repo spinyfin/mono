@@ -105,9 +105,69 @@ fn resolve_with_selection(
 }
 
 impl ServerState {
+    /// Chat/reveal resolution for a work-item selector. Bare short ids
+    /// prefer the app's selected product, then a single non-terminal
+    /// candidate. Remaining ties are [`RevealItemError::Ambiguous`] so the
+    /// app can show a picker. Dispatch focus is a scheduling filter, not a
+    /// conversation signal, so it is intentionally not consulted here.
+    /// Canonical and product-qualified selectors still go through
+    /// [`Self::resolve_work_item_id`].
+    pub(super) async fn resolve_work_item_id_for_reveal(
+        &self,
+        id: &str,
+    ) -> Result<String, super::pane_ops::RevealItemError> {
+        use super::pane_ops::RevealItemError;
+        use boss_work_db::{
+            ContextualShortIdResolution, format_short_id_ambiguous, format_short_id_ambiguous_user_message,
+            resolve_short_id_in_context,
+        };
+        if !matches!(
+            boss_protocol::parse_work_item_selector(id),
+            boss_protocol::WorkItemSelector::ShortId(_)
+        ) {
+            return self
+                .resolve_work_item_id(id)
+                .await
+                .map_err(|err| RevealItemError::Resolution(err.to_string()));
+        }
+        let Some(short_id) = boss_protocol::parse_short_id_number(id) else {
+            return self
+                .resolve_work_item_id(id)
+                .await
+                .map_err(|err| RevealItemError::Resolution(err.to_string()));
+        };
+        let candidates = self
+            .work_db
+            .list_short_id_candidates(short_id)
+            .map_err(|err| RevealItemError::Resolution(err.to_string()))?;
+        let selected = match self.selected_product_state().await {
+            SelectedProductState::Selected { product_id, .. } => Some(product_id),
+            _ => None,
+        };
+        // No conversation/turn product signal exists yet; leave that tier
+        // unset so resolution falls through to the app's selected product.
+        match resolve_short_id_in_context(id, candidates, None, selected.as_deref()) {
+            ContextualShortIdResolution::Resolved(primary) => Ok(primary),
+            ContextualShortIdResolution::NotFound { selector } => Err(RevealItemError::NotFound(selector)),
+            ContextualShortIdResolution::Ambiguous { selector, candidates } => {
+                tracing::info!(
+                    selector = %selector,
+                    raw = %format_short_id_ambiguous(&selector, &candidates),
+                    "reveal_work_item: short id is still ambiguous after chat resolution"
+                );
+                Err(RevealItemError::Ambiguous {
+                    message: format_short_id_ambiguous_user_message(&selector, &candidates),
+                    selector,
+                    candidates,
+                })
+            }
+        }
+    }
+
     /// Canonical and product-qualified selectors are explicit. Unqualified
     /// short ids must be globally unambiguous, even with an app selection.
     /// A miss in the app's selected product suggests qualified alternatives.
+    /// Chat clicks use [`Self::resolve_work_item_id_for_reveal`] instead.
     pub(super) async fn resolve_work_item_id(&self, id: &str) -> anyhow::Result<String> {
         self.resolve_work_item_id_with_db(&self.work_db, id).await
     }

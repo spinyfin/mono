@@ -567,6 +567,125 @@ final class CoordinatorChatModelTests: XCTestCase {
 
         model.dismissRevealError()
         XCTAssertNil(model.revealErrorMessage)
+        XCTAssertTrue(model.revealChoices.isEmpty)
+    }
+
+    @MainActor
+    func testRevealAmbiguousPickerShowsChoicesAndClickRevealsCanonicalId() {
+        let model = CoordinatorChatModel()
+        var revealedIDs: [String] = []
+        model.revealWorkItem = { id in
+            revealedIDs.append(id)
+            return "rev-\(revealedIDs.count)"
+        }
+
+        let choices = [
+            WorkItemRevealChoice(id: "task_boss", name: "Boss row", productName: "Boss", status: "active"),
+            WorkItemRevealChoice(id: "task_isse", name: "isse row", productName: "isse", status: "todo")
+        ]
+        model.requestRevealWorkItem("T42")
+        XCTAssertEqual(revealedIDs, ["T42"])
+        model.noteRevealAmbiguous(
+            message: "T42 exists in Boss and isse — which one?",
+            candidates: choices,
+            requestId: "rev-1"
+        )
+        XCTAssertEqual(model.revealErrorMessage, "T42 exists in Boss and isse — which one?")
+        XCTAssertEqual(model.revealChoices, choices)
+        XCTAssertFalse(model.revealErrorMessage?.contains("task_") ?? true)
+        XCTAssertFalse(model.revealErrorMessage?.contains("--product") ?? true)
+
+        model.requestRevealWorkItem(choices[1].id)
+        XCTAssertEqual(revealedIDs, ["T42", "task_isse"])
+        XCTAssertNil(model.revealErrorMessage)
+        XCTAssertTrue(model.revealChoices.isEmpty)
+
+        model.noteRevealAmbiguous(
+            message: "T42 exists in Boss and isse — which one?",
+            candidates: choices,
+            requestId: "rev-2"
+        )
+        model.dismissRevealError()
+        XCTAssertNil(model.revealErrorMessage)
+        XCTAssertTrue(model.revealChoices.isEmpty)
+    }
+
+    @MainActor
+    func testRevealOutOfOrderSuccessDoesNotClearNewerPicker() {
+        let model = CoordinatorChatModel()
+        var reqCount = 0
+        model.revealWorkItem = { _ in
+            reqCount += 1
+            return "rev-\(reqCount)"
+        }
+
+        let choices = [
+            WorkItemRevealChoice(id: "task_boss", name: "Boss row", productName: "Boss", status: "active"),
+            WorkItemRevealChoice(id: "task_isse", name: "isse row", productName: "isse", status: "todo")
+        ]
+
+        // Click a resolvable link (rev-1), then an ambiguous link (rev-2).
+        model.requestRevealWorkItem("T7")
+        model.requestRevealWorkItem("T42")
+
+        // The newer ambiguity reply arrives first and opens the picker.
+        model.noteRevealAmbiguous(
+            message: "T42 exists in Boss and isse — which one?",
+            candidates: choices,
+            requestId: "rev-2"
+        )
+        XCTAssertEqual(model.revealErrorMessage, "T42 exists in Boss and isse — which one?")
+        XCTAssertEqual(model.revealChoices, choices)
+
+        // The older success reply arrives later and must not clear the picker.
+        model.noteRevealSucceeded(id: "task_seven", requestId: "rev-1")
+        XCTAssertEqual(model.revealErrorMessage, "T42 exists in Boss and isse — which one?")
+        XCTAssertEqual(model.revealChoices, choices)
+    }
+
+    @MainActor
+    func testRevealLateAmbiguousReplyForSupersededOrDismissedRequestIsIgnored() {
+        let model = CoordinatorChatModel()
+        var reqCount = 0
+        model.revealWorkItem = { _ in
+            reqCount += 1
+            return "rev-\(reqCount)"
+        }
+
+        let staleChoices = [
+            WorkItemRevealChoice(id: "task_boss", name: "Boss row", productName: "Boss", status: "active"),
+            WorkItemRevealChoice(id: "task_isse", name: "isse row", productName: "isse", status: "todo")
+        ]
+
+        // Click rev-1, then supersede with rev-2.
+        model.requestRevealWorkItem("T42")
+        model.requestRevealWorkItem("T9")
+        model.noteRevealSucceeded(id: "task_nine", requestId: "rev-2")
+
+        // Late ambiguity reply for rev-1 must not reopen the picker.
+        model.noteRevealAmbiguous(
+            message: "T42 exists in Boss and isse — which one?",
+            candidates: staleChoices,
+            requestId: "rev-1"
+        )
+        XCTAssertNil(model.revealErrorMessage)
+        XCTAssertTrue(model.revealChoices.isEmpty)
+
+        // Late error for a superseded request is still claimed, but must not overwrite banner.
+        model.requestRevealWorkItem("T42")
+        model.requestRevealWorkItem("T9")
+        XCTAssertTrue(model.handleRequestError("reveal_work_item: stale error", requestId: "rev-3"))
+        XCTAssertNil(model.revealErrorMessage)
+
+        // Dismissing invalidates the in-flight request so a delayed picker reply is ignored.
+        model.dismissRevealError()
+        model.noteRevealAmbiguous(
+            message: "T9 exists in Boss and isse — which one?",
+            candidates: staleChoices,
+            requestId: "rev-4"
+        )
+        XCTAssertNil(model.revealErrorMessage)
+        XCTAssertTrue(model.revealChoices.isEmpty)
     }
 
     @MainActor

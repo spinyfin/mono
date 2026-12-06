@@ -1139,20 +1139,65 @@ pub(crate) async fn reveal_work_item(socket_path: &Option<String>, json: bool, i
         .send_request(&FrontendRequest::RevealWorkItem { id: id.clone() })
         .await
         .context("sending RevealWorkItem")?;
+    let mut stdout = std::io::stdout().lock();
+    let mut stderr = std::io::stderr().lock();
+    handle_reveal_response(response, json, &mut stdout, &mut stderr)
+}
+
+fn handle_reveal_response(
+    response: FrontendEvent,
+    json: bool,
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> Result<()> {
     match response {
         FrontendEvent::WorkItemRevealed { id: canonical_id } => {
             if json {
-                println!(
+                writeln!(
+                    out,
                     "{}",
                     serde_json::json!({
                         "status": "revealed",
                         "id": canonical_id,
                     })
-                );
+                )?;
             } else {
-                println!("revealed {canonical_id}");
+                writeln!(out, "revealed {canonical_id}")?;
             }
             Ok(())
+        }
+        FrontendEvent::WorkItemRevealAmbiguous {
+            selector,
+            message,
+            candidates,
+        } => {
+            if json {
+                writeln!(
+                    out,
+                    "{}",
+                    serde_json::json!({
+                        "status": "ambiguous",
+                        "selector": selector,
+                        "message": message,
+                        "candidates": candidates,
+                    })
+                )?;
+            } else {
+                let short_id = boss_protocol::parse_short_id_number(&selector);
+                writeln!(err, "{message}")?;
+                for c in &candidates {
+                    if let (Some(n), false) = (short_id, c.product_slug.is_empty()) {
+                        writeln!(
+                            err,
+                            "  - {} ({}/{n})  {} — {} [{}]",
+                            c.id, c.product_slug, c.product_name, c.name, c.status
+                        )?;
+                    } else {
+                        writeln!(err, "  - {}  {} — {} [{}]", c.id, c.product_name, c.name, c.status)?;
+                    }
+                }
+            }
+            bail!("ambiguous selector {selector}; pass one of the ids above")
         }
         FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
             bail!("engine rejected reveal: {message}")

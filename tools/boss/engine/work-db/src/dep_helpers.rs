@@ -41,14 +41,31 @@ pub enum ItemKind {
     Comparison,
 }
 
+/// Owning product metadata for a [`ShortIdCandidate`]. Kept as a small nested
+/// struct so [`ShortIdCandidate`] stays within the 5-field threshold while
+/// preserving the product slug needed by CLI remediation messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortIdCandidateProduct {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+}
+
+impl ShortIdCandidateProduct {
+    /// Human-facing label for chat pickers: the product's name, falling back
+    /// to its slug if the name is blank.
+    pub fn display_name(&self) -> &str {
+        if self.name.is_empty() { &self.slug } else { &self.name }
+    }
+}
+
 /// One candidate from a short-id lookup. Listed in full when a short id
 /// is ambiguous across products so the caller can disambiguate.
-/// Keep field count ≤5 (repo giant-struct rule); product identity is one
-/// display string (`slug (name)`).
-#[derive(Debug, Clone)]
+/// Keep field count ≤5 (repo giant-struct rule).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShortIdCandidate {
     pub id: String,
-    pub product: String,
+    pub product: ShortIdCandidateProduct,
     pub name: String,
     pub status: String,
 }
@@ -56,12 +73,89 @@ pub struct ShortIdCandidate {
 impl ShortIdCandidate {
     fn display_line(&self) -> String {
         format!(
-            "  - {id}  product={product}  name={name:?}  status={status}",
+            "  - {id}  product={slug} ({product_name}, {product_id})  name={name:?}  status={status}",
             id = self.id,
-            product = self.product,
+            slug = self.product.slug,
+            product_name = self.product.name,
+            product_id = self.product.id,
             name = self.name,
             status = self.status,
         )
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(self.status.as_str(), "done" | "archived")
+    }
+}
+
+/// Result of resolving a bare short id with chat/UI context. CLI
+/// surfaces keep [`resolve_friendly_work_item_id`]'s hard error;
+/// user-facing surfaces use this so a person-meant click can pick
+/// a product, a single live row, or a picker rather than a flag list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContextualShortIdResolution {
+    Resolved(String),
+    Ambiguous {
+        selector: String,
+        candidates: Vec<ShortIdCandidate>,
+    },
+    NotFound {
+        selector: String,
+    },
+}
+
+/// Prefer the product a conversation is about, then the app's selected
+/// product, then a single non-terminal candidate. Remaining ties stay
+/// ambiguous so the caller can offer a picker.
+pub fn resolve_short_id_in_context(
+    selector: &str,
+    candidates: Vec<ShortIdCandidate>,
+    conversation_product_id: Option<&str>,
+    selected_product_id: Option<&str>,
+) -> ContextualShortIdResolution {
+    match candidates.len() {
+        0 => ContextualShortIdResolution::NotFound {
+            selector: selector.to_owned(),
+        },
+        1 => ContextualShortIdResolution::Resolved(candidates[0].id.clone()),
+        _ => {
+            if let Some(id) = unique_candidate_for_product(&candidates, conversation_product_id) {
+                return ContextualShortIdResolution::Resolved(id);
+            }
+            if let Some(id) = unique_candidate_for_product(&candidates, selected_product_id) {
+                return ContextualShortIdResolution::Resolved(id);
+            }
+            let live: Vec<&ShortIdCandidate> = candidates.iter().filter(|c| !c.is_terminal()).collect();
+            if live.len() == 1 {
+                return ContextualShortIdResolution::Resolved(live[0].id.clone());
+            }
+            ContextualShortIdResolution::Ambiguous {
+                selector: selector.to_owned(),
+                candidates,
+            }
+        }
+    }
+}
+
+fn unique_candidate_for_product(candidates: &[ShortIdCandidate], product_id: Option<&str>) -> Option<String> {
+    let product_id = product_id?;
+    let matches: Vec<&ShortIdCandidate> = candidates.iter().filter(|c| c.product.id == product_id).collect();
+    (matches.len() == 1).then(|| matches[0].id.clone())
+}
+
+/// Plain-language ambiguity prompt for chat and other user-facing
+/// surfaces. Product names only; no flags, primary ids, or "Friendly ID".
+pub fn format_short_id_ambiguous_user_message(selector: &str, candidates: &[ShortIdCandidate]) -> String {
+    let names: Vec<&str> = candidates.iter().map(|c| c.product.display_name()).collect();
+    match names.as_slice() {
+        [] => format!("{selector} matches more than one item — which one?"),
+        [one] => format!("{selector} exists in {one} — which one?"),
+        [a, b] => format!("{selector} exists in {a} and {b} — which one?"),
+        names => {
+            let last = names[names.len() - 1];
+            let head = names[..names.len() - 1].join(", ");
+            format!("{selector} exists in {head} and {last} — which one?")
+        }
     }
 }
 
@@ -72,7 +166,7 @@ impl ShortIdCandidate {
 /// do not (`create-revision`, `bossctl dispatch diagnose`, `work
 /// executions`, `review show`): `slug/n` and the primary `task_…` /
 /// `proj_…` id work everywhere.
-pub(crate) fn format_short_id_ambiguous(input: &str, candidates: &[ShortIdCandidate]) -> String {
+pub fn format_short_id_ambiguous(input: &str, candidates: &[ShortIdCandidate]) -> String {
     let mut lines = vec![format!(
         "could not resolve id {input}: {} across {} products; \
          pass --product <slug>, use the product-scoped `slug/n` form, \
@@ -147,7 +241,7 @@ pub(crate) fn resolve_friendly_work_item_id_inner(
 /// form agrees with primary-id retrieval; other soft-deleted rows stay
 /// hidden. When
 /// `include_deleted` is true (restore), every tombstone matches.
-fn lookup_short_id_candidates(
+pub(crate) fn lookup_short_id_candidates(
     conn: &Connection,
     short_id: i64,
     product_id: Option<&str>,
@@ -214,12 +308,13 @@ fn lookup_short_id_candidates(
 }
 
 fn map_short_id_candidate(row: &rusqlite::Row<'_>) -> rusqlite::Result<ShortIdCandidate> {
-    let product_id: String = row.get(1)?;
-    let product_slug: String = row.get(2)?;
-    let product_name: String = row.get(3)?;
     Ok(ShortIdCandidate {
         id: row.get(0)?,
-        product: format!("{product_slug} ({product_name}, {product_id})"),
+        product: ShortIdCandidateProduct {
+            id: row.get(1)?,
+            slug: row.get(2)?,
+            name: row.get(3)?,
+        },
         name: row.get(4)?,
         status: row.get(5)?,
     })

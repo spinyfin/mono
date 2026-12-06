@@ -1187,3 +1187,97 @@ async fn launch_backoff_doubles_caps_and_notifies_once() {
     assert_eq!(gaps, [5, 10, 12, 12].map(Duration::from_secs));
     assert_eq!(*notices.borrow(), ["waiting for a worker slot (pool at hard cap)"]);
 }
+
+#[test]
+fn reveal_ambiguous_text_prints_actionable_selectors_without_duplicating_message() {
+    let event = FrontendEvent::WorkItemRevealAmbiguous {
+        selector: "T42".into(),
+        message: "T42 exists in Boss and isse — which one?".into(),
+        candidates: vec![
+            boss_protocol::WorkItemRevealChoice {
+                id: "task_boss".into(),
+                name: "Boss row".into(),
+                product_name: "Boss".into(),
+                product_slug: "boss".into(),
+                status: "active".into(),
+            },
+            boss_protocol::WorkItemRevealChoice {
+                id: "task_isse".into(),
+                name: "isse row".into(),
+                product_name: "isse".into(),
+                product_slug: "isse".into(),
+                status: "todo".into(),
+            },
+        ],
+    };
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let result = handle_reveal_response(event, false, &mut out, &mut err);
+    let bail_msg = result.expect_err("ambiguous reveal must fail").to_string();
+    let stdout = String::from_utf8(out).unwrap();
+    let stderr = String::from_utf8(err).unwrap();
+
+    assert!(stdout.is_empty(), "text mode should not write to stdout: {stdout}");
+    assert!(
+        stderr.contains("T42 exists in Boss and isse — which one?"),
+        "stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("task_boss (boss/42)") && stderr.contains("Boss — Boss row [active]"),
+        "stderr must include canonical id and slug/n for Boss: {stderr}"
+    );
+    assert!(
+        stderr.contains("task_isse (isse/42)") && stderr.contains("isse — isse row [todo]"),
+        "stderr must include canonical id and slug/n for isse: {stderr}"
+    );
+    assert_ne!(
+        bail_msg, "T42 exists in Boss and isse — which one?",
+        "bail must not duplicate the full ambiguity message"
+    );
+    assert!(
+        bail_msg.contains("ambiguous") && bail_msg.contains("ids above"),
+        "bail_msg={bail_msg}"
+    );
+}
+
+#[test]
+fn reveal_ambiguous_json_emits_structured_candidates_with_product_slug() {
+    let event = FrontendEvent::WorkItemRevealAmbiguous {
+        selector: "T42".into(),
+        message: "T42 exists in Boss and isse — which one?".into(),
+        candidates: vec![
+            boss_protocol::WorkItemRevealChoice {
+                id: "task_boss".into(),
+                name: "Boss row".into(),
+                product_name: "Boss".into(),
+                product_slug: "boss".into(),
+                status: "active".into(),
+            },
+            boss_protocol::WorkItemRevealChoice {
+                id: "task_isse".into(),
+                name: "isse row".into(),
+                product_name: "isse".into(),
+                product_slug: "isse".into(),
+                status: "todo".into(),
+            },
+        ],
+    };
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let result = handle_reveal_response(event, true, &mut out, &mut err);
+    assert!(result.is_err(), "ambiguous reveal must fail in JSON mode too");
+    assert!(err.is_empty(), "JSON mode should not write text to stderr");
+
+    let payload: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON on stdout");
+    assert_eq!(payload["status"], "ambiguous");
+    assert_eq!(payload["selector"], "T42");
+    assert_eq!(payload["message"], "T42 exists in Boss and isse — which one?");
+    let candidates = payload["candidates"].as_array().expect("candidates array");
+    assert_eq!(candidates.len(), 2);
+    assert_eq!(candidates[0]["id"], "task_boss");
+    assert_eq!(candidates[0]["product_slug"], "boss");
+    assert_eq!(candidates[1]["id"], "task_isse");
+    assert_eq!(candidates[1]["product_slug"], "isse");
+}

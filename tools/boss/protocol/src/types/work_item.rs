@@ -339,6 +339,20 @@ pub struct WorkItemPatch {
     pub remove_tags: Option<Vec<String>>,
 }
 
+/// One work item sharing a short id with others, offered so the user can
+/// pick which product's row a chat link meant. Product name and title
+/// appear on the user surface; `id` and `product_slug` give CLI callers
+/// actionable selectors (`task_…` / `proj_…` and `slug/n`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkItemRevealChoice {
+    pub id: String,
+    pub name: String,
+    pub product_name: String,
+    #[serde(default)]
+    pub product_slug: String,
+    pub status: String,
+}
+
 impl WorkItemPatch {
     /// `true` when this patch asks to park or un-park and changes nothing
     /// else. Compared against the serialized default patch rather than a

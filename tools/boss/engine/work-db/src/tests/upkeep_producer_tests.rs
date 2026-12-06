@@ -718,6 +718,10 @@ const NOT_UPKEEP: &[(&str, &str)] = &[
         "promote_overdue_gatekeeper_events",
         "fail-open timeout safety net that surfaces overdue pending_gatekeeper questions so none are stranded invisible; mints no execution or upkeep",
     ),
+    (
+        "list_short_id_candidates",
+        "read-only short-id lookup for chat/UI reveal disambiguation (must include parked rows so they stay revealable); mints no execution or upkeep",
+    ),
 ];
 
 const LISTING_KEYWORDS: &[&str] = &[

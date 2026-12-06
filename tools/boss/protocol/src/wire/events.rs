@@ -1555,6 +1555,17 @@ pub enum FrontendEvent {
     /// `id` so `bossctl reveal` can confirm which item was highlighted.
     #[worker(passthrough)]
     WorkItemRevealed { id: String },
+    /// Reply to [`FrontendRequest::RevealWorkItem`] when a short id still
+    /// matches more than one row after chat resolution (conversation
+    /// product, selected product, single non-terminal). `message` is
+    /// user-facing; `candidates` are the picker actions (product + title).
+    /// CLI `resolve_work_item_ref` keeps the flag-oriented error.
+    #[worker(passthrough)]
+    WorkItemRevealAmbiguous {
+        selector: String,
+        message: String,
+        candidates: Vec<crate::WorkItemRevealChoice>,
+    },
     /// Engine acknowledges an open-document request — the macOS app
     /// has opened (or focused an already-open window for) the
     /// document renderer for `path`. Response to

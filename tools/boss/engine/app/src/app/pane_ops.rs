@@ -113,6 +113,12 @@ pub enum RevealItemError {
     NotFound(String),
     #[error("{0}")]
     Resolution(String),
+    #[error("{message}")]
+    Ambiguous {
+        selector: String,
+        message: String,
+        candidates: Vec<boss_work_db::ShortIdCandidate>,
+    },
     #[error("app reported error: {0:?}")]
     App(EngineToAppError),
     #[error(transparent)]
@@ -720,19 +726,14 @@ impl ServerState {
         result.map(|_| slot_id).map_err(InterruptPaneError::Tmux)
     }
 
-    /// Resolve `id` (a short-form or canonical work-item identifier) across
-    /// all products and ask the app to reveal its card. Uses cross-product
-    /// resolution rather than scoping to the app's selected product so a
-    /// globally unique short id (such as a `T<n>` link in coordinator chat)
-    /// reveals its item regardless of which product is selected in the app,
-    /// while a short id that matches multiple products still errors with the
-    /// candidate list. Returns the canonical id on success so `bossctl reveal`
-    /// can confirm what was highlighted.
+    /// Resolve `id` (a short-form or canonical work-item identifier) and ask
+    /// the app to reveal its card. Bare short ids use chat resolution: a
+    /// globally unique match, then the conversation product, then the app's
+    /// selected product, then a single non-terminal candidate. Remaining ties
+    /// are [`RevealItemError::Ambiguous`]. Returns the canonical id on success
+    /// so `bossctl reveal` can confirm what was highlighted.
     pub async fn reveal_work_item(&self, id: &str) -> Result<String, RevealItemError> {
-        let canonical_id = self
-            .work_db
-            .resolve_work_item_ref(id)
-            .map_err(|err| RevealItemError::Resolution(err.to_string()))?;
+        let canonical_id = self.resolve_work_item_id_for_reveal(id).await?;
         let item = self
             .work_db
             .get_work_item(&canonical_id)

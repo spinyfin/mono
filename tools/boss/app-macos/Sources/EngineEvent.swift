@@ -18,6 +18,14 @@ enum InvalidationClass: Equatable, Sendable {
     }
 }
 
+/// One product's row sharing a short id, offered as a chat picker action.
+struct WorkItemRevealChoice: Identifiable, Equatable, Sendable {
+    let id: String
+    let name: String
+    let productName: String
+    let status: String
+}
+
 /// One card of a `work_runtime_patch` reply, with the runtime the board tree
 /// would have carried for it.
 struct WorkRuntimePatchCard {
@@ -49,6 +57,9 @@ enum EngineEvent {
     case coordinatorChatResult(outcome: CoordinatorChatOutcome, requestId: String?)
     /// Reply to `FrontendRequest::RevealWorkItem` (`work_item_revealed`).
     case workItemRevealed(id: String, requestId: String?)
+    /// Reply to `FrontendRequest::RevealWorkItem` when a short id still matches
+    /// more than one product (`work_item_reveal_ambiguous`).
+    case workItemRevealAmbiguous(selector: String, message: String, candidates: [WorkItemRevealChoice], requestId: String?)
     case workInvalidated(topic: String, productId: String?, itemIds: [String], invalidationClass: InvalidationClass = .structural, reason: String? = nil)
     /// Reply to `get_work_runtime_patch`: the named cards, and the rest of
     /// each one's revision chain, re-read without a board assembly. `absent`

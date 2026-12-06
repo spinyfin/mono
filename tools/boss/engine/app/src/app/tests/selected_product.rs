@@ -694,10 +694,47 @@ async fn report_from_a_non_app_session_is_acked_as_not_accepted() {
     );
 }
 
-/// Reveal rejects an ambiguous short id even with a selected product. A
-/// qualified selector still reveals the exact row and completes the app RPC.
+fn mark_done(db: &boss_work_db::WorkDb, id: &str) {
+    db.update_work_item(
+        id,
+        boss_protocol::WorkItemPatch {
+            status: Some("done".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+}
+
+async fn complete_reveal(server_state: &Arc<ServerState>, sink: &Arc<SessionSink>, expected_id: &str) -> String {
+    let envelope = tokio::time::timeout(std::time::Duration::from_secs(5), sink.next())
+        .await
+        .expect("reveal should enqueue an app request promptly")
+        .expect("an EngineRequest event should be enqueued");
+    let request_id = match &envelope.payload {
+        FrontendEvent::EngineRequest { request_id, request } => {
+            let boss_protocol::EngineToAppRequest::RevealWorkItem(input) = request else {
+                panic!("expected a RevealWorkItem request, got {request:?}");
+            };
+            assert_eq!(input.work_item_id, expected_id);
+            request_id.clone()
+        }
+        other => panic!("expected EngineRequest, got {other:?}"),
+    };
+    server_state
+        .deliver_app_response(
+            "session-app",
+            &request_id,
+            boss_protocol::EngineToAppResponse::RevealWorkItem {
+                result: Ok(boss_protocol::RevealWorkItemResult::default()),
+            },
+        )
+        .await;
+    request_id
+}
+
+/// Chat reveal prefers the app's selected product when a short id is shared.
 #[tokio::test]
-async fn reveal_work_item_requires_scope_for_an_ambiguous_short_id() {
+async fn reveal_work_item_selected_product_wins() {
     let (server_state, _dir) = test_server_state();
     let boss_product = boss_engine_runtime::test_support::create_test_product_named(&server_state.work_db, "Boss");
     let other_product = boss_engine_runtime::test_support::create_test_product_named(&server_state.work_db, "flunge");
@@ -718,50 +755,158 @@ async fn reveal_work_item_requires_scope_for_an_ambiguous_short_id() {
     );
 
     let selector = boss_protocol::short_id_wire_form(other_task.short_id.unwrap());
-    let err = server_state.reveal_work_item(&selector).await.unwrap_err().to_string();
-    assert!(err.contains("ambiguous"), "{err}");
-    assert!(err.contains(&boss_task.id) && err.contains(&other_task.id), "{err}");
-
-    server_state
-        .record_selected_product("session-app", Some(boss_product.id))
-        .await;
-    let selector = format!("{}/{}", other_product.slug, other_task.short_id.unwrap());
     let server_clone = server_state.clone();
     let selector_clone = selector.clone();
     let reveal = tokio::spawn(async move { server_clone.reveal_work_item(&selector_clone).await });
+    complete_reveal(&server_state, &sink, &other_task.id).await;
+    let revealed_id = reveal.await.expect("reveal_work_item task panicked").expect("reveal");
+    assert_eq!(revealed_id, other_task.id);
 
-    let envelope = tokio::time::timeout(std::time::Duration::from_secs(5), sink.next())
-        .await
-        .expect("reveal should enqueue an app request promptly")
-        .expect("an EngineRequest event should be enqueued");
-    let request_id = match &envelope.payload {
-        FrontendEvent::EngineRequest { request_id, request } => {
-            let boss_protocol::EngineToAppRequest::RevealWorkItem(input) = request else {
-                panic!("expected a RevealWorkItem request, got {request:?}");
-            };
-            assert_eq!(
-                input.work_item_id, other_task.id,
-                "must reveal the explicitly qualified row, regardless of the app's selected product",
-            );
-            request_id.clone()
-        }
-        other => panic!("expected EngineRequest, got {other:?}"),
-    };
+    let qualified = format!("{}/{}", other_product.slug, other_task.short_id.unwrap());
     server_state
-        .deliver_app_response(
-            "session-app",
-            &request_id,
-            boss_protocol::EngineToAppResponse::RevealWorkItem {
-                result: Ok(boss_protocol::RevealWorkItemResult::default()),
-            },
-        )
+        .record_selected_product("session-app", Some(boss_product.id))
+        .await;
+    let server_clone = server_state.clone();
+    let reveal = tokio::spawn(async move { server_clone.reveal_work_item(&qualified).await });
+    complete_reveal(&server_state, &sink, &other_task.id).await;
+    let revealed_id = reveal.await.expect("reveal_work_item task panicked").expect("reveal");
+    assert_eq!(
+        revealed_id, other_task.id,
+        "must reveal the explicitly qualified row, regardless of the app's selected product"
+    );
+}
+
+/// Dispatch focus is a scheduling filter, not a conversation signal: when it
+/// differs from the app's selected product, reveal must follow the selected
+/// product rather than letting a persisted dispatch focus override it.
+#[tokio::test]
+async fn reveal_work_item_selected_product_ignores_dispatch_focus() {
+    let (server_state, _dir) = test_server_state();
+    let boss = boss_engine_runtime::test_support::create_test_product_named(&server_state.work_db, "Boss");
+    let isse = boss_engine_runtime::test_support::create_test_product_named(&server_state.work_db, "isse");
+    let boss_task = boss_engine_runtime::test_support::create_test_chore(&server_state.work_db, &boss.id, "boss row");
+    let isse_task = boss_engine_runtime::test_support::create_test_chore(&server_state.work_db, &isse.id, "isse row");
+    assert_eq!(boss_task.short_id, isse_task.short_id);
+    mark_done(&server_state.work_db, &boss_task.id);
+
+    let sink = make_session_sink();
+    server_state
+        .register_app_session("session-app".into(), sink.clone())
+        .await;
+    // App has `isse` selected while dispatch focus points at `Boss`.
+    assert!(
+        server_state
+            .record_selected_product("session-app", Some(isse.id.clone()))
+            .await
+    );
+    let mut focus = boss_protocol::DispatchFocus::default();
+    focus.product_ids.insert(boss.id.clone());
+    server_state.execution_coordinator.restore_dispatch_focus(focus);
+
+    let selector = boss_protocol::short_id_wire_form(isse_task.short_id.unwrap());
+    let server_clone = server_state.clone();
+    let selector_clone = selector.clone();
+    let reveal = tokio::spawn(async move { server_clone.reveal_work_item(&selector_clone).await });
+    complete_reveal(&server_state, &sink, &isse_task.id).await;
+    let revealed_id = reveal.await.expect("reveal_work_item task panicked").expect("reveal");
+    assert_eq!(revealed_id, isse_task.id);
+}
+
+/// With no selected product and two live candidates, dispatch focus must not
+/// silently break the tie — the reveal stays ambiguous for the picker.
+#[tokio::test]
+async fn reveal_work_item_dispatch_focus_does_not_break_unselected_tie() {
+    let (server_state, _dir) = test_server_state();
+    let boss = boss_engine_runtime::test_support::create_test_product_named(&server_state.work_db, "Boss");
+    let isse = boss_engine_runtime::test_support::create_test_product_named(&server_state.work_db, "isse");
+    let boss_task = boss_engine_runtime::test_support::create_test_chore(&server_state.work_db, &boss.id, "boss row");
+    let isse_task = boss_engine_runtime::test_support::create_test_chore(&server_state.work_db, &isse.id, "isse row");
+    assert_eq!(boss_task.short_id, isse_task.short_id);
+
+    server_state
+        .register_app_session("session-app".into(), make_session_sink())
+        .await;
+    let mut focus = boss_protocol::DispatchFocus::default();
+    focus.product_ids.insert(boss.id.clone());
+    server_state.execution_coordinator.restore_dispatch_focus(focus);
+
+    let selector = boss_protocol::short_id_wire_form(boss_task.short_id.unwrap());
+    let err = server_state.reveal_work_item(&selector).await.unwrap_err();
+    assert!(
+        matches!(err, RevealItemError::Ambiguous { .. }),
+        "dispatch focus alone must not resolve a tie, got {err:?}"
+    );
+}
+
+/// With no selection, a single non-terminal candidate wins over done rows
+/// that share the same short id.
+#[tokio::test]
+async fn reveal_work_item_single_non_terminal_candidate_wins() {
+    let (server_state, _dir) = test_server_state();
+    let flunge = boss_engine_runtime::test_support::create_test_product_named(&server_state.work_db, "Flunge");
+    let boss = boss_engine_runtime::test_support::create_test_product_named(&server_state.work_db, "Boss");
+    let isse = boss_engine_runtime::test_support::create_test_product_named(&server_state.work_db, "isse");
+    let flunge_task =
+        boss_engine_runtime::test_support::create_test_chore(&server_state.work_db, &flunge.id, "flunge row");
+    let boss_task = boss_engine_runtime::test_support::create_test_chore(&server_state.work_db, &boss.id, "boss row");
+    let isse_task = boss_engine_runtime::test_support::create_test_chore(&server_state.work_db, &isse.id, "isse row");
+    assert_eq!(flunge_task.short_id, boss_task.short_id);
+    assert_eq!(boss_task.short_id, isse_task.short_id);
+    mark_done(&server_state.work_db, &flunge_task.id);
+    mark_done(&server_state.work_db, &boss_task.id);
+
+    let sink = make_session_sink();
+    server_state
+        .register_app_session("session-app".into(), sink.clone())
         .await;
 
-    let revealed_id = reveal
-        .await
-        .expect("reveal_work_item task panicked")
-        .expect("reveal should succeed");
-    assert_eq!(revealed_id, other_task.id);
+    let selector = boss_protocol::short_id_wire_form(isse_task.short_id.unwrap());
+    let server_clone = server_state.clone();
+    let reveal = tokio::spawn(async move { server_clone.reveal_work_item(&selector).await });
+    complete_reveal(&server_state, &sink, &isse_task.id).await;
+    let revealed_id = reveal.await.expect("reveal_work_item task panicked").expect("reveal");
+    assert_eq!(revealed_id, isse_task.id);
+}
+
+/// Two live rows and no product hint stay ambiguous: picker, not a CLI error.
+#[tokio::test]
+async fn reveal_work_item_true_ambiguity_is_a_picker() {
+    let (server_state, _dir) = test_server_state();
+    let boss = boss_engine_runtime::test_support::create_test_product_named(&server_state.work_db, "Boss");
+    let isse = boss_engine_runtime::test_support::create_test_product_named(&server_state.work_db, "isse");
+    let boss_task = boss_engine_runtime::test_support::create_test_chore(&server_state.work_db, &boss.id, "boss row");
+    let isse_task = boss_engine_runtime::test_support::create_test_chore(&server_state.work_db, &isse.id, "isse row");
+    assert_eq!(boss_task.short_id, isse_task.short_id);
+
+    server_state
+        .register_app_session("session-app".into(), make_session_sink())
+        .await;
+
+    let selector = boss_protocol::short_id_wire_form(boss_task.short_id.unwrap());
+    let err = server_state.reveal_work_item(&selector).await.unwrap_err();
+    match err {
+        RevealItemError::Ambiguous {
+            selector: got,
+            message,
+            candidates,
+        } => {
+            assert_eq!(got, selector);
+            assert_eq!(message, format!("{selector} exists in Boss and isse — which one?"));
+            assert!(!message.contains("task_"));
+            assert!(!message.contains("prod_"));
+            assert!(!message.contains("--product"));
+            assert!(!message.to_lowercase().contains("friendly"));
+            assert_eq!(candidates.len(), 2);
+            let names: Vec<&str> = candidates.iter().map(|c| c.product.display_name()).collect();
+            assert!(names.contains(&"Boss") && names.contains(&"isse"), "{names:?}");
+            let slugs: Vec<&str> = candidates.iter().map(|c| c.product.slug.as_str()).collect();
+            assert!(
+                slugs.contains(&boss.slug.as_str()) && slugs.contains(&isse.slug.as_str()),
+                "{slugs:?}"
+            );
+        }
+        other => panic!("expected Ambiguous picker, got {other:?}"),
+    }
 }
 
 /// A globally unique bare short id (`T<n>`) reveals its item even when a

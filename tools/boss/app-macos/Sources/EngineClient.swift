@@ -1902,6 +1902,24 @@ final class EngineClient: @unchecked Sendable {
         case "work_item_revealed":
             let id = payload["id"] as? String ?? ""
             emit(.workItemRevealed(id: id, requestId: envelopeRequestId))
+        case "work_item_reveal_ambiguous":
+            let selector = payload["selector"] as? String ?? ""
+            let message = payload["message"] as? String ?? ""
+            let candidates = (payload["candidates"] as? [[String: Any]] ?? []).compactMap { row -> WorkItemRevealChoice? in
+                guard let id = row["id"] as? String else { return nil }
+                return WorkItemRevealChoice(
+                    id: id,
+                    name: row["name"] as? String ?? "",
+                    productName: row["product_name"] as? String ?? "",
+                    status: row["status"] as? String ?? ""
+                )
+            }
+            emit(.workItemRevealAmbiguous(
+                selector: selector,
+                message: message,
+                candidates: candidates,
+                requestId: envelopeRequestId
+            ))
         case "gatekeeper_digest":
             guard let digestPayload = payload["digest"] as? [String: Any],
                   let digest = parseGatekeeperDigest(digestPayload)

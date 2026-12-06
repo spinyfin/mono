@@ -2322,8 +2322,10 @@ pub enum FrontendRequest {
     /// `id` accepts a canonical id (`task_…`, `proj_…`) or a
     /// short-id form (`T<n>`). Idempotent — repeat calls re-pulse
     /// without animation overlap. Replies with [`FrontendEvent::WorkItemRevealed`]
-    /// on success or [`FrontendEvent::WorkError`] on failure (item not
-    /// found, item deleted, app not running, unknown id format).
+    /// on success, [`FrontendEvent::WorkItemRevealAmbiguous`] when a bare
+    /// short id still matches more than one product after chat resolution,
+    /// or [`FrontendEvent::WorkError`] on failure (item not found, item
+    /// deleted, app not running, unknown id format).
     RevealWorkItem {
         id: String,
     },
