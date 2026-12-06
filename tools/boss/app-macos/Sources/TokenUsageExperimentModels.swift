@@ -621,5 +621,32 @@ struct ExperimentOutcomesQuery: Equatable, Sendable {
     var reachedStage: Bool = false
 }
 
+/// Last engine-supplied experiment registry roster, kept independent of
+/// per-experiment outcome requests so selection, range, driver, or cohort
+/// refreshes and per-key failures do not clear the Experiments picker.
+struct ExperimentRegistryState: Equatable, Sendable {
+    var entries: [ExperimentListEntry]?
+    var masterSwitchOn: Bool?
+    /// Error from a registry fetch when no roster is held. Per-experiment
+    /// outcome failures remain on `ExperimentOutcomesSessionState`.
+    var error: String?
+
+    mutating func receive(_ report: ExperimentOutcomesReport) {
+        entries = report.experiments
+        masterSwitchOn = report.masterSwitchOn
+        error = nil
+    }
+
+    mutating func receiveFailure(_ message: String) {
+        if entries == nil {
+            error = message
+        }
+    }
+
+    mutating func clearError() {
+        error = nil
+    }
+}
+
 typealias ExperimentOutcomesSessionState = UsageRequestState<ExperimentOutcomesReport>
 typealias SolComparisonSessionState = UsageRequestState<SolComparisonReport>

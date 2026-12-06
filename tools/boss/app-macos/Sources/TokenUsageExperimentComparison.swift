@@ -337,20 +337,25 @@ extension TokenUsageFormatter {
 // MARK: - Comparison builder & Sol/Astra adapter
 
 enum ExperimentComparisonBuilder {
-    /// Picker options for the Experiments tab: registered experiments in
-    /// registration order, followed by any observed retired keys, followed by
-    /// the Sol/Astra adapter entry.
+    /// Picker options for the Experiments tab: live registered experiments
+    /// (`split`/`all`) first in engine registration order, followed by non-live
+    /// registered entries (`off`/`held`/`waiting`) in registration order,
+    /// followed by any observed retired keys, followed by the Sol/Astra adapter.
     static func pickerOptions(
-        registered: [ExperimentListEntry],
+        registered: [ExperimentListEntry]?,
         observed: [UsageObservedExperiment]
     ) -> [ExperimentPickerOption] {
+        // Absence is an unavailable registry, not proof that every key is retired.
+        guard let registered else { return [] }
+        let live = registered.filter { $0.state == "split" || $0.state == "all" }
+        let inactive = registered.filter { $0.state != "split" && $0.state != "all" }
         var options: [ExperimentPickerOption] = []
         var seen = Set<String>()
-        for entry in registered {
+        for entry in live + inactive {
             seen.insert(entry.key)
             options.append(ExperimentPickerOption(
                 target: .experiment(entry.key),
-                label: "\(entry.key) (\(entry.state))"
+                label: "\(entry.key) (\(pickerStateLabel(entry)))"
             ))
         }
         for obs in observed.sorted(by: { $0.experiment < $1.experiment }) where !seen.contains(obs.experiment) {
@@ -367,6 +372,16 @@ enum ExperimentComparisonBuilder {
         return options
     }
 
+    private static func pickerStateLabel(_ entry: ExperimentListEntry) -> String {
+        switch entry.state {
+        case "held": return "held by \(entry.heldBy ?? "another experiment")"
+        case "waiting":
+            let waiting = entry.waitingOn.isEmpty ? "required flags" : entry.waitingOn.joined(separator: ", ")
+            return "waiting on \(waiting)"
+        default: return entry.state
+        }
+    }
+
     /// Build a comparison view model for a registered or historical experiment
     /// from the engine's arm-grouped `TokenUsageRowsReport` and
     /// `ExperimentOutcomesReport`. Every figure, including overall and
@@ -376,14 +391,18 @@ enum ExperimentComparisonBuilder {
         key: String,
         usageReport: TokenUsageRowsReport?,
         outcomesReport: ExperimentOutcomesReport?,
+        registryEntries: [ExperimentListEntry]? = nil,
+        masterSwitchOn: Bool? = nil,
         estimateUsd: Bool,
         driverFilter: String? = nil
     ) -> ExperimentComparisonSnapshot {
-        let entry = outcomesReport?.experiments.first(where: { $0.key == key })
-        let masterSwitchOn = outcomesReport?.masterSwitchOn ?? true
+        let entries = outcomesReport?.experiments ?? registryEntries
+        let entry = entries?.first(where: { $0.key == key })
+        let resolvedMasterSwitchOn = outcomesReport?.masterSwitchOn ?? masterSwitchOn ?? true
+        let hasRegistry = outcomesReport != nil || registryEntries != nil
         let (stateLabel, stateTone) = TokenUsageFormatter.experimentStateDescription(
             entry,
-            masterSwitchOn: masterSwitchOn
+            masterSwitchOn: resolvedMasterSwitchOn
         )
 
         let outcomes = outcomesReport?.outcomes
@@ -508,7 +527,7 @@ enum ExperimentComparisonBuilder {
             controlColumnTitle: "Control",
             stateLabel: stateLabel,
             stateTone: stateTone,
-            masterSwitchOff: outcomesReport != nil && !masterSwitchOn,
+            masterSwitchOff: hasRegistry && !resolvedMasterSwitchOn,
             primaryStage: primaryStage,
             runPredicateLabel: runPredicateLabel,
             reachedStage: reachedStage,
