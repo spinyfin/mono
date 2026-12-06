@@ -1321,7 +1321,7 @@ pub struct Task {
 
     /// Review-lane presentation derived by the engine, including review history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ai_review_badge: Option<AiReviewBadge>,
+    pub ai_review_badge: Option<Box<AiReviewBadge>>,
 
     /// The revision task that carries the review comments for
     /// `ai_review_state == "reviewed_with_findings"`, when one was
@@ -1417,7 +1417,7 @@ pub struct Task {
     /// merge-blocking condition applies. Derived during board/item projection;
     /// never stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub merge_blocking_state: Option<MergeBlockingState>,
+    pub merge_blocking_state: Option<Box<MergeBlockingState>>,
 
     /// Resolved doc-link state for this work item, derived from the
     /// task's own `doc_*` columns. Independent of `kind`: any work item

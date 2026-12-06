@@ -253,7 +253,7 @@ pub(super) fn apply_review_badges<'h>(
                 "\nNo separate findings revision is available from this card."
             });
         }
-        row.ai_review_badge = Some(badge);
+        row.ai_review_badge = Some(Box::new(badge));
     }
     Ok(())
 }

@@ -250,7 +250,7 @@ pub(crate) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
             continue;
         }
         let sig = signals.get(&task.id);
-        task.merge_blocking_state = resolve(task, sig);
+        task.merge_blocking_state = resolve(task, sig).map(Box::new);
         apply_stale_head_on_intent(task, sig);
     }
 }
@@ -2003,7 +2003,7 @@ mod tests {
         ));
         t.has_in_progress_revision = true;
         t.ai_review_state = Some("reviewed_with_findings".to_owned());
-        t.ai_review_badge = Some(boss_protocol::AiReviewBadge {
+        t.ai_review_badge = Some(Box::new(boss_protocol::AiReviewBadge {
             label: "AI review: 4 findings".to_owned(),
             system_image: "exclamationmark.circle.fill".to_owned(),
             tooltip: String::new(),
@@ -2011,7 +2011,7 @@ mod tests {
             finding_count: Some(4),
             findings_revision_title: Some("Fix review findings".to_owned()),
             findings_revision_status: Some("running".to_owned()),
-        });
+        }));
 
         let state = resolve(&t, None).expect("merge_paused state");
         assert_eq!(state.kind, MERGE_BLOCKING_KIND_MERGE_PAUSED);
