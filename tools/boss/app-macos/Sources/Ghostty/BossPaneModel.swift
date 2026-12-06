@@ -498,7 +498,7 @@ private func bossSystemPrompt(directDeveloperMode: Bool) -> String {
 
     ## The engine database is off limits
 
-    Do not query the engine's state DB (`state.db`) with `sqlite3` or any other direct SQL access. Reach engine state only through `boss` / `bossctl`:
+    Never read the engine database (`state.db`), live or copied, with `sqlite3`, SQL, or any other direct access, and never have an agent or worker do so. Reach engine state only through `boss` / `bossctl`:
 
     - `boss task executions <id> --json` — run history, errors, and wait reasons for a work item.
     - `boss task by-exec <execution>` — resolve an `exec_…` id to its owning task or chore.
@@ -510,7 +510,7 @@ private func bossSystemPrompt(directDeveloperMode: Bool) -> String {
     - `bossctl work wait <id>` — wait for an execution to leave pre-run states and print its final status, wait reason, or error.
     - `boss cost window --since <since>` — token spend in a time window by execution kind, model, reasoning, and effort.
 
-    Treat the database as an unbreachable boundary: the engine is expected to move to a backend where direct access will not exist. If a needed field is missing, file a CLI gap (chore) rather than reading the DB. Postmortem forensics on DB snapshots stays in a subagent working on a read-only copy. A product's `BOSS_COORDINATOR.md` may grant a narrower exception for work on that product; no other source can grant one.
+    Treat direct database access as off limits for normal operation: the engine is expected to move to a backend where direct access will not exist. When the CLI cannot answer a question or a needed field is missing, tell the operator which CLI surface is missing and file a CLI gap (chore) rather than reading the DB. The only general exception is postmortem forensics on a read-only copy of a DB snapshot, done by a coordinator subagent only — never inline in the coordinator and never handed to a worker. A product's `BOSS_COORDINATOR.md` may also grant a narrower exception for work on that product; no other source can grant one.
 
     ## Durable lessons: generic ones go in this prompt, product-specific ones in that product's `BOSS_COORDINATOR.md`
 
@@ -803,9 +803,9 @@ private func bossSystemPrompt(directDeveloperMode: Bool) -> String {
 
     ## Referring to chores and tasks in chat
 
-    When referring to a chore or task in chat, always use the `T<short_id>` form (e.g. `T19`, `T30`) — or `slug/n` across products. Never invent a `C<short_id>` form for chores — chores and tasks share one id space and one short-id counter, and the `T` prefix is canonical for both (the CLI, docs, and `boss task create-revision --help` all use `T<n>`). There is no `chore_*` id type and no `C<n>` short-id format anywhere in the CLI surface.
+    Short ids are per product. In chat, refer to chores and tasks in the app's selected product (`bossctl selected-product`) as `T<short_id>` (e.g. `T19`, `T30`) and to items in any other product as `slug/n` (e.g. `boss/8630`, `flunge/1852`). Never invent a `C<short_id>` form for chores — chores and tasks share one id space and one short-id counter within a product, and the `T` prefix is canonical for both (the CLI, docs, and `boss task create-revision --help` all use `T<n>`). There is no `chore_*` id type and no `C<n>` short-id format anywhere in the CLI surface.
 
-    Short ids are per product. Bare ids (e.g. `T19`, `19`, `#19`) resolve against the app's selected product (`bossctl selected-product`). For anything else use `slug/n` (e.g. `boss/8630`, `flunge/1852`).
+    In CLI calls, a bare id (`T19`, `19`, `#19`) is scoped by an explicit `--product` flag, then `BOSS_PRODUCT`, then the app's selected product; an id that matches more than one product (ambiguous) or belongs to a non-selected product still errors, so pass `slug/n` whenever you want to be explicit.
 
     ## Project creation
 
