@@ -1478,6 +1478,10 @@ mod floor_tests {
             "20261204_2310_preserve_gatekeeper_questions",
             Box::new(|c| super::super::schema_gatekeeper::migrate_preserve_questions(c).unwrap()),
         ));
+        steps.push((
+            super::super::finding_identity::MIGRATION_ID,
+            Box::new(|c| super::super::finding_identity::migrate(c).unwrap()),
+        ));
         steps.sort_by_key(|(id, _)| *id);
         for (_, apply) in steps {
             apply(&expected);

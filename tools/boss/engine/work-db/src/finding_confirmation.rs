@@ -117,16 +117,6 @@ pub(crate) fn evaluate_trigger(
     Ok(())
 }
 
-/// The finding ids the owner overturned a rejection of, for `work_item_id`.
-pub(crate) fn overturned_finding_ids(conn: &Connection, work_item_id: &str) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT finding_id FROM pr_review_finding_dispositions
-         WHERE work_item_id = ?1 AND owner_answer = ?2",
-    )?;
-    let ids = stmt.query_map(params![work_item_id, ANSWER_OVERTURNED], |row| row.get(0))?;
-    Ok(ids.collect::<rusqlite::Result<_>>()?)
-}
-
 const OWED: &str = "triggered_confirmation = 1 AND owner_answer IS NULL";
 
 /// Wording for the decision card and the refusal template: does not presume
@@ -326,6 +316,9 @@ pub(crate) fn refuse_unconfirmed_finish(
     }
     let (owed, titles) = owed_rejections(conn, &execution.work_item_id)?;
     if owed.is_empty() {
+        if question.is_some_and(is_confirmation_decision) {
+            return Ok(Some("No finding confirmation is owed. Recorded owner answers remain binding for this PR and finding; do not ask again. Complete the revision, or report the specific delivery gate failure instead.".into()));
+        }
         return Ok(None);
     }
     let decision = build_decision_question(&owed, &titles);

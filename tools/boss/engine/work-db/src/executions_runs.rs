@@ -1844,7 +1844,20 @@ impl WorkDb {
         }
         let conn = self.connect()?;
         conn.execute(
-            "UPDATE work_executions SET revision_stop_contributed_head = ?2 WHERE id = ?1",
+            "UPDATE work_executions SET revision_stop_contributed_head = ?2, pr_head_after = ?2 WHERE id = ?1",
+            params![execution_id, sha],
+        )?;
+        Ok(())
+    }
+
+    /// Record the observed delivery head before evaluating later gates. This
+    /// is evidence of publication, not proof that mergeability passed.
+    pub fn record_execution_pr_head_after(&self, execution_id: &str, sha: &str) -> Result<()> {
+        if sha.trim().is_empty() {
+            bail!("record_execution_pr_head_after: sha must be non-empty");
+        }
+        self.connect()?.execute(
+            "UPDATE work_executions SET pr_head_after = ?2 WHERE id = ?1",
             params![execution_id, sha],
         )?;
         Ok(())

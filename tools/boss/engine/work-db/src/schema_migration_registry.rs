@@ -536,6 +536,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: finding_confirmation::migrate,
         },
         Migration {
+            id: finding_identity::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: finding_identity::migrate,
+        },
+        Migration {
             id: driver_allocation::launch_flag_fold_migration::MIGRATION_ID.into(),
             legacy_version: None,
             apply: driver_allocation::launch_flag_fold_migration::migrate,

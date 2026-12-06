@@ -87,7 +87,7 @@ impl WorkerCompletionHandler {
             return Some(head);
         }
         let budget = super::run_done_declaration::DECLARED_DELIVERY_NETWORK_BUDGET;
-        match tokio::time::timeout(budget, self.fetch_pr_head_after(execution, pr_url)).await {
+        let fresh = match tokio::time::timeout(budget, self.fetch_pr_head_after(execution, pr_url)).await {
             Ok(Some(head)) => Some(head),
             Ok(None) => None,
             Err(_) => {
@@ -99,7 +99,16 @@ impl WorkerCompletionHandler {
                 );
                 None
             }
-        }
+        };
+        // A prior attempt may have recorded publication before a later gate
+        // refused it. Preserve that evidence if today's read fails, while
+        // preferring a fresh read when the worker has since pushed again.
+        fresh.or_else(|| {
+            self.work_db
+                .get_execution(&execution.id)
+                .ok()
+                .and_then(|current| nonempty_commit(current.pr_head_after))
+        })
     }
 
     /// Fail a revision's delivery whose pull-request head cannot be read,

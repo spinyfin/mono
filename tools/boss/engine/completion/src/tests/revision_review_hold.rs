@@ -22,6 +22,47 @@ const PUSHED: &str = "pushed-head";
 /// A head someone else pushed after this revision's worker.
 const LATER: &str = "later-head";
 
+#[tokio::test]
+async fn recorded_publication_survives_a_failed_head_read_on_delivery_retry() {
+    for (read, expected) in [(Err("GitHub unavailable"), PUSHED), (Ok(LATER), LATER)] {
+        let workspace = tempdir().unwrap();
+        let scene = scene(workspace.path());
+        scene
+            .db
+            .record_execution_pr_head_after(&scene.execution_id, PUSHED)
+            .unwrap();
+        let handler = scene.handler(read, HeadProbe(None), Arc::new(MetadataUnreadable));
+        let outcome = handler
+            .finalize_declared_run_done(&scene.execution_id, boss_protocol::RunDoneOutcome::Delivered)
+            .await;
+        assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
+        assert_eq!(scene.run().status, ExecutionStatus::Completed);
+        assert_eq!(scene.run().pr_head_after.as_deref(), Some(expected));
+        assert_eq!(scene.awaited_head().as_deref(), Some(expected));
+    }
+}
+
+#[tokio::test]
+async fn refused_mergeability_keeps_the_published_head_and_names_the_failing_gate() {
+    let workspace = tempdir().unwrap();
+    let scene = scene(workspace.path());
+    let handler = scene
+        .handler(Ok(PUSHED), HeadProbe(None), Arc::new(MetadataUnreadable))
+        .with_merge_probe(Arc::new(FixedMergeabilityProbe {
+            mergeability: OpenPrMergeability::Unknown,
+        }))
+        .with_conflict_unknown_backoff(std::time::Duration::ZERO);
+    let outcome = handler
+        .finalize_declared_run_done(&scene.execution_id, boss_protocol::RunDoneOutcome::Delivered)
+        .await;
+    assert!(
+        matches!(outcome, StopOutcome::RunDoneDeclaredWithoutDelivery { ref detail } if detail.contains("mergeability remained UNKNOWN")),
+        "{outcome:?}"
+    );
+    assert_eq!(scene.run().pr_head_after.as_deref(), Some(PUSHED));
+    assert_eq!(scene.run().status, ExecutionStatus::Failed);
+}
+
 /// A mergeable open PR whose answer carries `head` as its head commit.
 struct HeadProbe(Option<&'static str>);
 

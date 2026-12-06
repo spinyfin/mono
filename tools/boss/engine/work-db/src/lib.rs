@@ -1458,6 +1458,7 @@ mod finding_confirmation;
 mod finding_decision_reconcile;
 mod finding_disposition_report;
 mod finding_dispositions;
+mod finding_identity;
 pub use finding_confirmation::{ANSWER_CONFIRMED, ANSWER_OVERTURNED, CONFIRM_REJECTIONS, OVERTURN_REJECTIONS};
 pub use finding_dispositions::FindingDispositionRecord;
 mod preserved_cleanup;
