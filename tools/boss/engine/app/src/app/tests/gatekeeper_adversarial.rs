@@ -1472,3 +1472,135 @@ async fn stop_run_rejects_unknown_run_id_without_falling_back_to_execution_id() 
         assert_eq!(snapshot(&state), before, "{bad_id}");
     }
 }
+
+#[tokio::test]
+async fn raise_card_on_failed_item_supports_resume_gated_resume_and_park_answers() {
+    for (choice, gated) in [("Resume", false), ("Resume", true), ("Hold", false)] {
+        let (state, _dir, item) = fixture();
+        state.execution_coordinator.pause_dispatch(
+            1,
+            boss_engine_dispatch::coordinator::DispatchPauseOrigin::Operator,
+            boss_protocol::PauseReason::new("Inspect continuation deterministically").unwrap(),
+        );
+        let asking_exec = state
+            .work_db
+            .get_gatekeeper_event("gk_test")
+            .unwrap()
+            .unwrap()
+            .execution_id;
+        state
+            .work_db
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions
+                 SET run_done_outcome = 'blocked', preferred_workspace_id = 'ws-gk-card'
+                 WHERE id = ?1",
+                [&asking_exec],
+            )
+            .unwrap();
+        let prereq = if gated {
+            request(
+                &state,
+                json!({"type": "create_chore", "input": {"product_id": item.product_id, "name": "Gate", "autostart": false}}),
+            )
+            .await;
+            let g = state.work_db.list_gatekeeper_actions_for_event("gk_test").unwrap()[0]
+                .target_id
+                .clone();
+            request(
+                &state,
+                json!({"type": "add_dependency", "input": {"dependent": item.id, "prerequisite": g}}),
+            )
+            .await;
+            Some(g)
+        } else {
+            None
+        };
+
+        let card = json!({
+            "text": "Continue this build?",
+            "explanation": "Context:\nThe build needs a decision.\nResume:\nContinue the build.\nHold:\nPause this build for later.\nRecommendation:\nResume to complete the work.",
+            "answer_type": {
+                "kind": "multiple_choice",
+                "choices": ["Resume", "Hold"],
+                "options": [
+                    {"label": "Resume", "disposition": "resume"},
+                    {"label": "Hold", "disposition": "park"}
+                ]
+            }
+        });
+        let reply = request(
+            &state,
+            resolution(json!({
+                "outcome": "raise_card",
+                "on_item": item.id,
+                "question": card,
+                "complete_item_on_yes": false
+            })),
+        )
+        .await;
+        assert_eq!(reply["type"], "gatekeeper_event", "{reply}");
+
+        let qid = state.work_db.list_operator_questions(&item.id).unwrap()[0]
+            .question
+            .id
+            .clone();
+        let outcome = state
+            .work_db
+            .answer_operator_question(
+                &qid,
+                boss_protocol::OperatorAnswer::MultipleChoice { value: choice.into() },
+            )
+            .expect("answering a gatekeeper-raised card without execution_id must succeed");
+
+        let WorkItem::Chore(updated) = outcome.item else {
+            panic!("expected chore");
+        };
+        if choice == "Hold" {
+            assert!(state.work_db.is_parked(&item.id).unwrap());
+            assert_eq!(updated.status, boss_protocol::TaskStatus::Todo);
+            assert!(updated.autostart);
+        } else if gated {
+            assert_eq!(updated.status, boss_protocol::TaskStatus::Blocked);
+            assert_eq!(updated.blocked_reason.as_deref(), Some("dependency"));
+            let cont = state
+                .work_db
+                .list_executions(Some(&item.id))
+                .unwrap()
+                .into_iter()
+                .find(|e| e.id != asking_exec)
+                .expect("waiting_dependency continuation");
+            assert_eq!(cont.status, boss_protocol::ExecutionStatus::WaitingDependency);
+            assert_eq!(cont.preferred_workspace_id.as_deref(), Some("ws-gk-card"));
+            state
+                .work_db
+                .update_work_item(
+                    prereq.as_ref().unwrap(),
+                    WorkItemPatch {
+                        status: Some("done".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                state.work_db.get_execution(&cont.id).unwrap().status,
+                boss_protocol::ExecutionStatus::Ready
+            );
+        } else {
+            assert!(outcome.minted_execution);
+            assert_eq!(updated.status, boss_protocol::TaskStatus::Todo);
+            assert!(updated.blocked_reason.is_none());
+            assert!(updated.autostart);
+            let cont = state
+                .work_db
+                .list_executions(Some(&item.id))
+                .unwrap()
+                .into_iter()
+                .find(|e| e.id != asking_exec)
+                .expect("ready continuation");
+            assert_eq!(cont.status, boss_protocol::ExecutionStatus::Ready);
+            assert_eq!(cont.preferred_workspace_id.as_deref(), Some("ws-gk-card"));
+        }
+    }
+}

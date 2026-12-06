@@ -83,7 +83,7 @@ pub(crate) fn park_answer_in_tx(
         task,
         question,
         block,
-        RestartOptions::new(now, true),
+        RestartOptions::new(now, true).with_resume_by_disposition(true),
         crate::task_status_audit::WriteAttribution {
             actor: attribution.actor,
             provenance: Some(attribution.provenance.unwrap_or("operator_question_park")),

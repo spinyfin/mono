@@ -952,3 +952,300 @@ async fn progression_resume_disposition_answer_restores_autostart_and_dispatches
         "answering resume via AnswerOperatorQuestion must mint a fresh non-terminal revision execution: {rev_execs:?}"
     );
 }
+
+#[tokio::test]
+async fn coordinator_cli_resume_answer_respects_prerequisites_sequencing_and_admission() {
+    use boss_engine_dispatch::coordinator::DispatchPauseOrigin;
+
+    // 1. Coordinator CLI (`boss_pid` registered) answers resume on three failed revisions
+    //    (two ungated, one gated behind an unfinished prerequisite; one force-launched).
+    let (state, _dir, root_exec_id, root_id) = live_chore_execution();
+    let pr_url = "https://github.com/spinyfin/mono/pull/268";
+    state
+        .work_db
+        .record_worker_pr_completion(
+            &root_exec_id,
+            pr_url,
+            Some("head-1"),
+            Some("Opened PR"),
+            boss_work_db::WorkerPrCompletionTarget::InReview,
+            None,
+        )
+        .unwrap();
+    let product_id = question_task(&state, &root_id).product_id;
+    let prereq =
+        boss_engine_runtime::test_support::create_test_chore_manual(&state.work_db, &product_id, "Repair prerequisite")
+            .id;
+
+    let checker = boss_work_db::StaticPrStateChecker(boss_work_db::PrOpenState::Open);
+    let mut revs = Vec::new();
+    for (idx, resume_label) in [
+        "Resume and retry pushing PR",
+        "Tool restored; resume publication",
+        "Resume gated revision",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rev = state
+            .work_db
+            .create_revision(
+                boss_protocol::CreateRevisionInput::builder()
+                    .parent_task_id(&root_id)
+                    .description(format!("Revision {idx}"))
+                    .build(),
+                &checker,
+            )
+            .unwrap();
+        // Clear any automatic same-chain revision-to-revision edge so only our
+        // explicit prerequisite gates `rev` #2.
+        state
+            .work_db
+            .connect()
+            .unwrap()
+            .execute("DELETE FROM work_item_dependencies WHERE dependent_id = ?1", [&rev.id])
+            .unwrap();
+        if idx == 2 {
+            state
+                .work_db
+                .add_dependency(boss_protocol::AddDependencyInput {
+                    dependent: rev.id.clone(),
+                    prerequisite: prereq.clone(),
+                    relation: None,
+                })
+                .unwrap();
+        }
+        let initial = state.work_db.list_executions(Some(&rev.id)).unwrap().pop().unwrap();
+        if idx == 1 {
+            state.work_db.mark_execution_force_launched(&initial.id).unwrap();
+        }
+        state
+            .work_db
+            .connect()
+            .unwrap()
+            .execute_batch(&format!(
+                "UPDATE work_executions SET status = 'running' WHERE id = '{}';
+                 UPDATE tasks SET status = 'active', autostart = 0 WHERE id = '{}';",
+                initial.id, rev.id
+            ))
+            .unwrap();
+        state
+            .work_db
+            .record_worker_failure(&initial.id, "checkleft binary failed")
+            .unwrap();
+
+        let prog_exec = state
+            .work_db
+            .create_execution(
+                boss_work_db::CreateExecutionInput::builder()
+                    .work_item_id(&rev.id)
+                    .kind(boss_protocol::ExecutionKind::Progression)
+                    .status(boss_protocol::ExecutionStatus::Running)
+                    .build(),
+            )
+            .unwrap();
+        let pid = std::process::id() as libc::pid_t;
+        state.worker_registry.register(pid, &prog_exec.id);
+        submitted(
+            call_with_peer(
+                &state,
+                Some(pid),
+                submit_request(
+                    &prog_exec.id,
+                    ProposalKind::RunDone,
+                    json!({
+                        "outcome": "blocked",
+                        "summary": "Waiting for checkleft repair",
+                        "criterion": "1",
+                        "question": {
+                            "text": "Restore the checkleft tool or park?",
+                            "answer_type": {
+                                "kind": "multiple_choice",
+                                "choices": [resume_label, "Park this item"],
+                                "options": [
+                                    {"label": resume_label, "disposition": "resume"},
+                                    {"label": "Park this item", "disposition": "park"}
+                                ]
+                            },
+                            "explanation": "Context:\nCheckleft failed locally.\nRecommendation:\nResume once repaired."
+                        }
+                    }),
+                ),
+            )
+            .await,
+        );
+        state.worker_registry.unregister(pid);
+        state.work_db.finish_progression_declared(&prog_exec.id).unwrap();
+        revs.push((rev.id, initial.id, resume_label));
+    }
+
+    // Pause dispatch to verify admission: normal resumes stay queued Ready under pause,
+    // while the force-launched lineage item inherits operator-forced admission.
+    state.execution_coordinator.pause_dispatch(
+        1_786_385_816,
+        DispatchPauseOrigin::Operator,
+        boss_protocol::PauseReason::new("test: operator pause").unwrap(),
+    );
+
+    let boss_pid = std::process::id() as libc::pid_t;
+    state.set_boss_pid(boss_pid);
+    for (rev_id, _, resume_label) in &revs {
+        let qid = question_task(&state, rev_id).operator_question.unwrap().id;
+        let reply = call_with_peer(
+            &state,
+            Some(boss_pid),
+            FrontendRequest::AnswerOperatorQuestion {
+                id: qid,
+                answer: boss_protocol::OperatorAnswer::MultipleChoice {
+                    value: (*resume_label).into(),
+                },
+                suppress_start: false,
+            },
+        )
+        .await;
+        assert!(
+            matches!(reply, FrontendEvent::WorkItemUpdated { .. }),
+            "coordinator CLI answer must succeed for {rev_id}: {reply:?}"
+        );
+    }
+
+    // Ungated #0: moved out of worker_failed to Todo, Ready continuation held by dispatch pause.
+    let rev0 = question_task(&state, &revs[0].0);
+    assert_eq!(rev0.status, boss_protocol::TaskStatus::Todo);
+    assert!(rev0.blocked_reason.is_none());
+    assert!(rev0.autostart);
+    let cont0 = state
+        .work_db
+        .list_executions(Some(&revs[0].0))
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == boss_protocol::ExecutionKind::RevisionImplementation && e.id != revs[0].1)
+        .expect("ready continuation for rev0");
+    assert_eq!(cont0.status, boss_protocol::ExecutionStatus::Ready);
+    assert!(!state.work_db.execution_force_launched(&cont0.id).unwrap());
+
+    // Force-launched #1: inherits force_launched lineage across the progression run.
+    let cont1 = state
+        .work_db
+        .list_executions(Some(&revs[1].0))
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == boss_protocol::ExecutionKind::RevisionImplementation && e.id != revs[1].1)
+        .expect("continuation for rev1");
+    assert!(state.work_db.execution_force_launched(&cont1.id).unwrap());
+
+    // Prerequisite-gated #2: moved out of worker_failed to blocked: dependency with WaitingDependency continuation.
+    let rev2 = question_task(&state, &revs[2].0);
+    assert_eq!(rev2.status, boss_protocol::TaskStatus::Blocked);
+    assert_eq!(rev2.blocked_reason.as_deref(), Some("dependency"));
+    assert_eq!(
+        rev2.blocked_detail.as_deref(),
+        Some("Answered · waits for Repair prerequisite")
+    );
+    let cont2 = state
+        .work_db
+        .list_executions(Some(&revs[2].0))
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == boss_protocol::ExecutionKind::RevisionImplementation && e.id != revs[2].1)
+        .expect("waiting_dependency continuation for rev2");
+    assert_eq!(cont2.status, boss_protocol::ExecutionStatus::WaitingDependency);
+
+    // 2. Project ordinal sequencing: resuming a second project task while the first is incomplete
+    //    demotes its continuation to WaitingDependency via product reconciliation until task 1 finishes.
+    let project = state
+        .work_db
+        .create_project(
+            boss_protocol::CreateProjectInput::builder()
+                .product_id(&product_id)
+                .name("Sequenced project")
+                .goal("Verify ordinal sequencing on resume")
+                .no_design_task(true)
+                .build(),
+        )
+        .unwrap();
+    let first_task = state
+        .work_db
+        .create_task(
+            boss_protocol::CreateTaskInput::builder()
+                .product_id(&product_id)
+                .project_id(&project.id)
+                .name("First step")
+                .build(),
+        )
+        .unwrap();
+    let second_task = state
+        .work_db
+        .create_task(
+            boss_protocol::CreateTaskInput::builder()
+                .product_id(&product_id)
+                .project_id(&project.id)
+                .name("Second step")
+                .build(),
+        )
+        .unwrap();
+    let second_exec = state
+        .work_db
+        .create_execution(
+            boss_work_db::CreateExecutionInput::builder()
+                .work_item_id(&second_task.id)
+                .kind(boss_protocol::ExecutionKind::TaskImplementation)
+                .status(boss_protocol::ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap();
+    state.worker_registry.register(boss_pid, &second_exec.id);
+    submitted(
+        call_with_peer(
+            &state,
+            Some(boss_pid),
+            submit_request(
+                &second_exec.id,
+                ProposalKind::RunDone,
+                disposition_payload("Tool restored; resume step", "resume"),
+            ),
+        )
+        .await,
+    );
+    state.worker_registry.unregister(boss_pid);
+    let q = state
+        .work_db
+        .execution_operator_question(&second_exec.id)
+        .unwrap()
+        .unwrap();
+    state
+        .work_db
+        .record_worker_awaiting_operator_answer(&second_exec.id, "blocked on tool", &q)
+        .unwrap();
+    let second_qid = question_task(&state, &second_task.id).operator_question.unwrap().id;
+    let reply = choose(&state, &second_qid, "Tool restored; resume step").await;
+    assert!(matches!(reply, FrontendEvent::WorkItemUpdated { .. }));
+    let second_cont = state
+        .work_db
+        .list_executions(Some(&second_task.id))
+        .unwrap()
+        .into_iter()
+        .find(|e| e.id != second_exec.id && !e.status.is_terminal())
+        .expect("continuation for second project task");
+    assert_eq!(
+        second_cont.status,
+        boss_protocol::ExecutionStatus::WaitingDependency,
+        "later-ordinal project task must wait behind earlier incomplete project task"
+    );
+    state
+        .work_db
+        .update_work_item(
+            &first_task.id,
+            boss_protocol::WorkItemPatch {
+                status: Some("done".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    state.work_db.reconcile_product_executions(&product_id).unwrap();
+    assert_eq!(
+        state.work_db.get_execution(&second_cont.id).unwrap().status,
+        boss_protocol::ExecutionStatus::Ready,
+        "finishing the earlier project task promotes the resumed continuation to Ready"
+    );
+}

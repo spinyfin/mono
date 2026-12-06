@@ -1393,3 +1393,338 @@ fn criterion_3_policy_card_with_park_option_keeps_restore_to_progression_on_resu
     assert!(!updated.autostart, "autostart must remain unchanged (false)");
     assert_eq!(updated.status, TaskStatus::Blocked);
 }
+
+#[test]
+fn coordinator_cli_resume_answer_starts_failed_revision_and_preserves_worker_workspace() {
+    let fx = fx();
+    let root = fx.pr_item("Parent PR", "success");
+    let rev = fx
+        .db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(&root)
+                .description("Address review feedback")
+                .build(),
+            &fx.checker,
+        )
+        .unwrap();
+    let initial_exec = fx.db.list_executions(Some(&rev.id)).unwrap().pop().unwrap().id;
+    fx.sql(&format!(
+        "UPDATE work_executions
+         SET status = 'failed', run_done_outcome = 'blocked', preferred_workspace_id = 'ws-preserved'
+         WHERE id = '{initial_exec}';
+         UPDATE tasks SET status = 'blocked', blocked_reason = 'worker_failed', autostart = 0 WHERE id = '{}'",
+        rev.id
+    ));
+
+    let prog = fx.run(&rev.id, FINGERPRINT, "S7_worker_failed");
+    let asked = done(
+        &fx,
+        &prog,
+        json!({
+            "outcome": "blocked",
+            "summary": "Waiting on tool repair before retrying",
+            "criterion": "1",
+            "question": {
+                "text": "Restore the checkleft tool or park?",
+                "answer_type": {
+                    "kind": "multiple_choice",
+                    "choices": ["Tool restored; resume publication", "Park this item"],
+                    "options": [
+                        {"label": "Tool restored; resume publication", "disposition": "resume"},
+                        {"label": "Park this item", "disposition": "park"}
+                    ]
+                },
+                "explanation": "Context:\nCheckleft failed during push.\nRecommendation:\nTool restored; resume publication."
+            }
+        }),
+        "ask-boss-resume",
+    );
+    assert_eq!(asked.proposal.state, ProposalState::Applied);
+    fx.db.finish_progression_declared(&prog).unwrap();
+
+    let outcome = fx
+        .db
+        .answer_operator_question_from(
+            &rev.id,
+            OperatorAnswer::MultipleChoice {
+                value: "Tool restored; resume publication".into(),
+            },
+            &fx.checker,
+            boss_protocol::LAST_STATUS_ACTOR_BOSS,
+            Some("rpc:answer"),
+            false,
+        )
+        .expect("coordinator resume answer succeeds");
+
+    assert!(
+        outcome.minted_execution,
+        "coordinator CLI resume must mint a ready execution"
+    );
+    let updated = fx.task(&rev.id);
+    assert_eq!(updated.status, TaskStatus::Todo);
+    assert!(updated.blocked_reason.is_none());
+    assert!(updated.autostart);
+    assert!(updated.description.contains("Tool restored; resume publication"));
+
+    let ready: Vec<_> = fx
+        .db
+        .list_executions(Some(&rev.id))
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == ExecutionKind::RevisionImplementation && e.status == ExecutionStatus::Ready)
+        .collect();
+    assert_eq!(ready.len(), 1);
+    assert_eq!(
+        ready[0].preferred_workspace_id.as_deref(),
+        Some("ws-preserved"),
+        "resumed revision must keep the failed worker's preserved workspace across the progression run"
+    );
+    assert!(ready[0].allow_dirty);
+}
+
+#[test]
+fn resume_answer_while_prerequisite_unfinished_waits_and_promotes_even_with_retired_attempt() {
+    for actor in [
+        boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+        boss_protocol::LAST_STATUS_ACTOR_BOSS,
+    ] {
+        let fx = fx();
+        let root = fx.pr_item("Parent PR", "fail");
+        let prereq = fx.chore("Prerequisite repair");
+        let rev = fx
+            .db
+            .create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(&root)
+                    .description("Address CI failure")
+                    .build(),
+                &fx.checker,
+            )
+            .unwrap();
+        let attempt = fx
+            .db
+            .insert_ci_remediation(CiRemediationInsertInput {
+                product_id: fx.product.clone(),
+                work_item_id: root.clone(),
+                pr_url: fx.task(&root).pr_url.unwrap(),
+                pr_number: 100,
+                head_branch: "feature".into(),
+                head_sha_at_trigger: "head-1".into(),
+                attempt_kind: "fix".into(),
+                consumes_budget: 1,
+                failed_checks: "[]".into(),
+                failure_kind: "branch_ci".into(),
+                before_commit_sha: None,
+            })
+            .unwrap()
+            .unwrap()
+            .id;
+        fx.sql(&format!(
+            "UPDATE tasks SET created_via = 'ci-fix:{attempt}' WHERE id = '{rev}';
+             UPDATE ci_remediations SET revision_task_id = '{rev}', status = 'failed', failure_reason = 'tool missing' WHERE id = '{attempt}';
+             UPDATE work_executions SET status = 'failed', run_done_outcome = 'blocked' WHERE work_item_id = '{rev}';
+             UPDATE tasks SET status = 'blocked', blocked_reason = 'worker_failed', autostart = 0 WHERE id = '{rev}';
+             INSERT INTO work_item_dependencies (dependent_id, prerequisite_id, relation, created_at)
+             VALUES ('{rev}', '{prereq}', 'blocks', '1')",
+            rev = rev.id
+        ));
+
+        let prog = fx.run(&rev.id, FINGERPRINT, "S7_worker_failed");
+        let asked = done(
+            &fx,
+            &prog,
+            json!({
+                "outcome": "blocked",
+                "summary": "Waiting on tool repair before retrying",
+                "criterion": "1",
+                "question": {
+                    "text": "Restore the checkleft tool or park?",
+                    "answer_type": {
+                        "kind": "multiple_choice",
+                        "choices": ["Resume and retry pushing PR", "Park this item"],
+                        "options": [
+                            {"label": "Resume and retry pushing PR", "disposition": "resume"},
+                            {"label": "Park this item", "disposition": "park"}
+                        ]
+                    },
+                    "explanation": "Context:\nCheckleft failed locally.\nRecommendation:\nResume and retry pushing PR."
+                }
+            }),
+            "ask-gated-resume",
+        );
+        assert_eq!(asked.proposal.state, ProposalState::Applied);
+        fx.db.finish_progression_declared(&prog).unwrap();
+
+        let outcome = fx
+            .db
+            .answer_operator_question_from(
+                &rev.id,
+                OperatorAnswer::MultipleChoice {
+                    value: "Resume and retry pushing PR".into(),
+                },
+                &fx.checker,
+                actor,
+                None,
+                false,
+            )
+            .expect("gated resume must succeed rather than failing");
+
+        assert!(
+            !outcome.minted_execution,
+            "{actor}: gated item waits instead of minting ready"
+        );
+        let waiting_task = fx.task(&rev.id);
+        assert_eq!(waiting_task.status, TaskStatus::Blocked, "{actor}");
+        assert_eq!(waiting_task.blocked_reason.as_deref(), Some("dependency"), "{actor}");
+        assert_eq!(
+            waiting_task.blocked_detail.as_deref(),
+            Some("Answered · waits for Prerequisite repair"),
+            "{actor}"
+        );
+        assert!(waiting_task.autostart, "{actor}");
+        assert_eq!(attempt_row(&fx, &attempt).status, "pending", "{actor}");
+
+        let waiting_execs: Vec<_> = fx
+            .db
+            .list_executions(Some(&rev.id))
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == ExecutionKind::RevisionImplementation && !e.status.is_terminal())
+            .collect();
+        assert_eq!(
+            waiting_execs.len(),
+            1,
+            "{actor}: must queue a waiting_dependency continuation"
+        );
+        assert_eq!(waiting_execs[0].status, ExecutionStatus::WaitingDependency, "{actor}");
+
+        // Completing the prerequisite unblocks the revision and promotes its execution to Ready.
+        fx.db
+            .update_work_item(
+                &prereq,
+                WorkItemPatch {
+                    status: Some("done".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let released = fx.task(&rev.id);
+        assert_eq!(released.status, TaskStatus::Todo, "{actor}");
+        assert!(released.blocked_reason.is_none(), "{actor}");
+        let promoted = fx.db.get_execution(&waiting_execs[0].id).unwrap();
+        assert_eq!(promoted.status, ExecutionStatus::Ready, "{actor}");
+    }
+}
+
+#[test]
+fn owner_park_answer_on_progression_question_parks_and_unpark_resumes() {
+    for gated in [false, true] {
+        let fx = fx();
+        let root = fx.pr_item("Parent PR", "success");
+        let prereq = gated.then(|| fx.chore("Upstream gate"));
+        let rev = fx
+            .db
+            .create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(&root)
+                    .description("Address review feedback")
+                    .build(),
+                &fx.checker,
+            )
+            .unwrap();
+        fx.sql(&format!(
+            "UPDATE work_executions SET status = 'failed', run_done_outcome = 'blocked' WHERE work_item_id = '{rev}';
+             UPDATE tasks SET status = 'blocked', blocked_reason = 'worker_failed', autostart = 0 WHERE id = '{rev}'",
+            rev = rev.id
+        ));
+        if let Some(prereq_id) = &prereq {
+            fx.sql(&format!(
+                "INSERT INTO work_item_dependencies (dependent_id, prerequisite_id, relation, created_at)
+                 VALUES ('{}', '{prereq_id}', 'blocks', '1')",
+                rev.id
+            ));
+        }
+
+        let prog = fx.run(&rev.id, FINGERPRINT, "S7_worker_failed");
+        let asked = done(
+            &fx,
+            &prog,
+            json!({
+                "outcome": "blocked",
+                "summary": "Waiting on tool repair before retrying",
+                "criterion": "1",
+                "question": {
+                    "text": "Restore the checkleft tool or park?",
+                    "answer_type": {
+                        "kind": "multiple_choice",
+                        "choices": ["Resume after fixing checkleft", "Park this item"],
+                        "options": [
+                            {"label": "Resume after fixing checkleft", "disposition": "resume"},
+                            {"label": "Park this item", "disposition": "park"}
+                        ]
+                    },
+                    "explanation": "Context:\nCheckleft failed locally.\nRecommendation:\nPark this item."
+                }
+            }),
+            "ask-park",
+        );
+        assert_eq!(asked.proposal.state, ProposalState::Applied);
+        fx.db.finish_progression_declared(&prog).unwrap();
+
+        let outcome = answer(
+            &fx,
+            &rev.id,
+            OperatorAnswer::MultipleChoice {
+                value: "Park this item".into(),
+            },
+        )
+        .expect("park answer succeeds");
+        assert!(!outcome.minted_execution);
+        assert!(fx.db.is_parked(&root).unwrap(), "gated={gated}");
+        assert!(fx.db.is_parked(&rev.id).unwrap(), "gated={gated}");
+
+        let parked_rev = fx.task(&rev.id);
+        assert!(
+            parked_rev.autostart,
+            "gated={gated}: park must restore autostart for later unpark"
+        );
+        assert!(parked_rev.description.contains("Park this item"));
+        if gated {
+            assert_eq!(parked_rev.status, TaskStatus::Blocked);
+            assert_eq!(parked_rev.blocked_reason.as_deref(), Some("dependency"));
+        } else {
+            assert_eq!(parked_rev.status, TaskStatus::Todo);
+            assert!(parked_rev.blocked_reason.is_none());
+        }
+        assert!(
+            fx.db
+                .list_executions(Some(&rev.id))
+                .unwrap()
+                .into_iter()
+                .all(|e| e.status.is_terminal()),
+            "nothing stays queued while parked (gated={gated})"
+        );
+
+        // Unparking releases the chain and reconciles a single continuation.
+        fx.db.park_work_item_as_actor(&root, false, None, "human").unwrap();
+        fx.db.reconcile_item_execution(&rev.id).unwrap();
+        let active_continuations: Vec<_> = fx
+            .db
+            .list_executions(Some(&rev.id))
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == ExecutionKind::RevisionImplementation && !e.status.is_terminal())
+            .collect();
+        assert_eq!(active_continuations.len(), 1, "gated={gated}");
+        assert_eq!(
+            active_continuations[0].status,
+            if gated {
+                ExecutionStatus::WaitingDependency
+            } else {
+                ExecutionStatus::Ready
+            },
+            "gated={gated}"
+        );
+    }
+}
