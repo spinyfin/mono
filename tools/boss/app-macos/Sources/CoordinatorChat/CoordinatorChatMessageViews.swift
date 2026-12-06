@@ -349,21 +349,26 @@ private struct CoordinatorChatNoticeView: View {
     private func dividerNotice(icon: String, text: String, tint: Color) -> some View {
         HStack(spacing: 8) {
             VStack { Divider() }
+                .frame(minWidth: 12)
             HStack(spacing: 5) {
                 Image(systemName: icon)
                     .font(.caption2.weight(.semibold))
                 Text(text)
                     .font(.caption2.weight(.medium))
-                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(3)
             }
             .foregroundStyle(tint)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(
-                Capsule(style: .continuous)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(tint.opacity(0.08))
             )
+            .layoutPriority(1)
             VStack { Divider() }
+                .frame(minWidth: 12)
         }
         .padding(.vertical, 2)
     }

@@ -36,6 +36,17 @@ extension EngineClient {
         sendLine(line)
     }
 
+    /// Report whether the coordinator chat composer currently has an unsent
+    /// draft (`true`) or is empty (`false`). Fire-and-forget; the engine
+    /// holds this in memory for the registered app session and treats an
+    /// unreported state as not idle.
+    func sendReportCoordinatorDraftState(hasDraft: Bool) {
+        sendLine([
+            "type": "report_coordinator_draft_state",
+            "has_draft": hasDraft,
+        ])
+    }
+
     /// Ask the engine for the per-installation settings snapshot.
     /// Used by the Settings window on appear so the rendered state
     /// reflects what the engine has persisted.

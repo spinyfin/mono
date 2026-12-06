@@ -91,6 +91,11 @@ struct EngineCoordinatorAttachRequest: Sendable, Equatable {
     /// with. `nil` means "nothing to show" — never render an "up to date"
     /// state from its absence.
     let newerInstalledClaudeVersion: String?
+    /// The installed `claude-agent-acp` adapter version, present only when the
+    /// engine has confirmed it is newer than the version the running chat
+    /// session initialized with. `nil` covers "no upgrade available", terminal
+    /// backend, and "can't tell".
+    let newerInstalledAdapterVersion: String?
     /// Which backend serves the coordinator session inside its tmux pane.
     /// Defaults to `.terminal` when omitted by an older engine.
     let backend: CoordinatorBackend
@@ -102,6 +107,7 @@ struct EngineCoordinatorAttachRequest: Sendable, Equatable {
         tmuxProgram: String,
         tmuxSocketPath: String,
         newerInstalledClaudeVersion: String?,
+        newerInstalledAdapterVersion: String? = nil,
         backend: CoordinatorBackend = .terminal
     ) {
         self.sessionName = sessionName
@@ -110,6 +116,7 @@ struct EngineCoordinatorAttachRequest: Sendable, Equatable {
         self.tmuxProgram = tmuxProgram
         self.tmuxSocketPath = tmuxSocketPath
         self.newerInstalledClaudeVersion = newerInstalledClaudeVersion
+        self.newerInstalledAdapterVersion = newerInstalledAdapterVersion
         self.backend = backend
     }
 }

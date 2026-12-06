@@ -382,25 +382,61 @@ struct EngineHealthBanner: View {
 }
 
 /// Informational banner offering — never performing — a coordinator reset
-/// when the engine reports the installed `claude` is newer than the one the
-/// running coordinator session actually launched with. Deliberately a
-/// separate view from `EngineHealthBanner`: that banner's color represents
-/// operational fault severity (error/warning), and an available update is
-/// neither. Rendered above the coordinator pane (the Picard column), not as
-/// window chrome. Shown only while `ChatViewModel.coordinatorUpdateAvailable`
-/// is non-nil; there is no dismiss — it clears itself once a reset makes the
-/// versions match, never earlier.
+/// when the engine reports a newer installed `claude` and/or `claude-agent-acp`
+/// adapter than what the running coordinator session launched with.
+/// Deliberately a separate view from `EngineHealthBanner`: that banner's color
+/// represents operational fault severity (error/warning), and an available
+/// update is neither. Rendered above the coordinator pane (the Picard column),
+/// not as window chrome. Shown only while
+/// `ChatViewModel.hasCoordinatorUpdateAvailable` is true; there is no dismiss —
+/// it clears itself once a reset makes the versions match, never earlier.
 struct CoordinatorUpdateBanner: View {
-    let installedVersion: String
+    let installedClaudeVersion: String?
+    let installedAdapterVersion: String?
+    var willAutoUpgradeWhenIdle: Bool = false
     let onReset: () -> Void
     var isCollapsed: Bool = false
 
-    private var copy: String {
-        "The coordinator is running an older Claude Code — \(installedVersion) is installed."
+    init(
+        installedClaudeVersion: String?,
+        installedAdapterVersion: String? = nil,
+        willAutoUpgradeWhenIdle: Bool = false,
+        onReset: @escaping () -> Void,
+        isCollapsed: Bool = false
+    ) {
+        self.installedClaudeVersion = installedClaudeVersion
+        self.installedAdapterVersion = installedAdapterVersion
+        self.willAutoUpgradeWhenIdle = willAutoUpgradeWhenIdle
+        self.onReset = onReset
+        self.isCollapsed = isCollapsed
+    }
+
+    var copy: String {
+        switch (installedClaudeVersion, installedAdapterVersion) {
+        case (let claude?, let adapter?):
+            "The coordinator is running older versions — Claude Code \(claude) and ACP adapter \(adapter) are installed."
+        case (let claude?, nil):
+            "The coordinator is running an older Claude Code — \(claude) is installed."
+        case (nil, let adapter?):
+            "The coordinator is running an older ACP adapter — \(adapter) is installed."
+        case (nil, nil):
+            "A newer coordinator version is installed."
+        }
+    }
+
+    var autoUpgradeNote: String? {
+        willAutoUpgradeWhenIdle
+            ? "Will upgrade automatically once the coordinator is idle."
+            : nil
+    }
+
+    private var collapsedSummary: String {
+        guard let autoUpgradeNote else { return copy }
+        return "\(copy) \(autoUpgradeNote)"
     }
 
     private var resetHelp: String {
-        "Ends the coordinator's current session and starts a fresh one with the installed binary, after confirming."
+        "Ends the coordinator's current session and starts a fresh one with the installed update, after confirming."
     }
 
     var body: some View {
@@ -425,12 +461,22 @@ struct CoordinatorUpdateBanner: View {
                 Image(systemName: "arrow.up.circle.fill")
                     .foregroundStyle(.white)
                     .padding(.top, 2)
-                Text(copy)
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(copy)
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                    if let autoUpgradeNote {
+                        Text(autoUpgradeNote)
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.9))
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                    }
+                }
             }
             HStack {
                 Spacer(minLength: 0)
@@ -463,8 +509,8 @@ struct CoordinatorUpdateBanner: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(copy)
-        .accessibilityLabel(copy)
+        .help(collapsedSummary)
+        .accessibilityLabel(collapsedSummary)
         .accessibilityHint("Opens a confirmation to reset the coordinator session.")
     }
 }

@@ -23,12 +23,63 @@ final class CoordinatorUpdateBannerTests: XCTestCase {
     /// Mirrors `workBossPanelCollapsedWidth` in `ContentView.swift`.
     private let paneCollapsedWidth: CGFloat = 88
 
+    func testCopyCoversClaudeOnlyAdapterOnlyAndCombinedUpdates() {
+        let claudeOnly = CoordinatorUpdateBanner(
+            installedClaudeVersion: "2.1.337",
+            installedAdapterVersion: nil,
+            willAutoUpgradeWhenIdle: true,
+            onReset: {}
+        )
+        XCTAssertEqual(
+            claudeOnly.copy,
+            "The coordinator is running an older Claude Code — 2.1.337 is installed."
+        )
+        XCTAssertEqual(
+            claudeOnly.autoUpgradeNote,
+            "Will upgrade automatically once the coordinator is idle."
+        )
+
+        let adapterOnly = CoordinatorUpdateBanner(
+            installedClaudeVersion: nil,
+            installedAdapterVersion: "0.110.0-boss.3",
+            willAutoUpgradeWhenIdle: true,
+            onReset: {}
+        )
+        XCTAssertEqual(
+            adapterOnly.copy,
+            "The coordinator is running an older ACP adapter — 0.110.0-boss.3 is installed."
+        )
+        XCTAssertNotNil(adapterOnly.autoUpgradeNote)
+
+        let both = CoordinatorUpdateBanner(
+            installedClaudeVersion: "2.1.337",
+            installedAdapterVersion: "0.110.0-boss.3",
+            willAutoUpgradeWhenIdle: false,
+            onReset: {}
+        )
+        XCTAssertEqual(
+            both.copy,
+            "The coordinator is running older versions — Claude Code 2.1.337 and ACP adapter 0.110.0-boss.3 are installed."
+        )
+        XCTAssertNil(both.autoUpgradeNote)
+    }
+
     func testBannerDoesNotOverflowPaneMinimumWidth() throws {
         try assertBannerFits(width: paneMinWidth, snapshotName: "coordinator-update-banner-min.png")
     }
 
     func testBannerDoesNotOverflowDefaultPaneWidth() throws {
         try assertBannerFits(width: paneDefaultWidth, snapshotName: "coordinator-update-banner-default.png")
+    }
+
+    func testCombinedBannerWithAutoUpgradeNoteFitsPaneMinimumWidth() throws {
+        try assertBannerFits(
+            width: paneMinWidth,
+            installedClaudeVersion: "2.1.337",
+            installedAdapterVersion: "0.110.0-boss.3",
+            willAutoUpgradeWhenIdle: true,
+            snapshotName: "coordinator-update-banner-combined-min.png"
+        )
     }
 
     func testNarrowPaneGrowsVerticallyInsteadOfClipping() throws {
@@ -62,10 +113,19 @@ final class CoordinatorUpdateBannerTests: XCTestCase {
 
     private func assertBannerFits(
         width: CGFloat,
+        installedClaudeVersion: String? = "2.1.238",
+        installedAdapterVersion: String? = nil,
+        willAutoUpgradeWhenIdle: Bool = true,
         isCollapsed: Bool = false,
         snapshotName: String
     ) throws {
-        let host = hostedBanner(width: width, isCollapsed: isCollapsed)
+        let host = hostedBanner(
+            width: width,
+            installedClaudeVersion: installedClaudeVersion,
+            installedAdapterVersion: installedAdapterVersion,
+            willAutoUpgradeWhenIdle: willAutoUpgradeWhenIdle,
+            isCollapsed: isCollapsed
+        )
         XCTAssertEqual(host.bounds.width, width, accuracy: 0.5)
         XCTAssertGreaterThan(host.bounds.height, 24, "banner collapsed vertically at \(width)pt")
 
@@ -86,10 +146,15 @@ final class CoordinatorUpdateBannerTests: XCTestCase {
 
     private func hostedBanner(
         width: CGFloat,
+        installedClaudeVersion: String? = "2.1.238",
+        installedAdapterVersion: String? = nil,
+        willAutoUpgradeWhenIdle: Bool = true,
         isCollapsed: Bool = false
     ) -> NSHostingView<some View> {
         let root = CoordinatorUpdateBanner(
-            installedVersion: "2.1.238",
+            installedClaudeVersion: installedClaudeVersion,
+            installedAdapterVersion: installedAdapterVersion,
+            willAutoUpgradeWhenIdle: willAutoUpgradeWhenIdle,
             onReset: {},
             isCollapsed: isCollapsed
         )

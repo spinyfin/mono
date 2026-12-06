@@ -220,6 +220,7 @@ final class BossCaptureTests: XCTestCase {
             return nil
         }
         XCTAssertTrue(kinds.contains(.sessionStarted))
+        XCTAssertTrue(kinds.contains(.info))
         XCTAssertTrue(kinds.contains(.compaction))
         XCTAssertTrue(kinds.contains(.error))
         XCTAssertTrue(

@@ -1299,7 +1299,7 @@ final class ChatViewModel: ObservableObject {
     var requestedCoordinatorModel: String?
     var attachedCoordinatorModel: String?
     var attachedCoordinatorSpawnToken: String?
-    var attachedCoordinatorBackend: CoordinatorBackend = .terminal
+    @Published var attachedCoordinatorBackend: CoordinatorBackend = .terminal
     var declinedCoordinatorRecreateToken: String?
     @Published var coordinatorModelRecreateConfirmation: CoordinatorModelRecreateConfirmation?
     @Published var coordinatorResetWaiting = false
@@ -1318,6 +1318,25 @@ final class ChatViewModel: ObservableObject {
     /// no separate dismiss, since a wrong "up to date" reading is worse than
     /// the banner persisting until the user acts.
     @Published var coordinatorUpdateAvailable: String?
+
+    /// The installed `claude-agent-acp` adapter version, set only while the
+    /// engine reports it as newer than what the running chat session
+    /// initialized with. Paired with `coordinatorUpdateAvailable` to drive
+    /// `CoordinatorUpdateBanner`.
+    @Published var coordinatorAdapterUpdateAvailable: String?
+
+    /// True when the engine's `coordinator.auto_upgrade_when_idle` setting is
+    /// enabled. Defaults to `true` before the first settings snapshot arrives,
+    /// matching the engine's registry default.
+    var isCoordinatorAutoUpgradeEnabled: Bool {
+        engineSettings.first { $0.key == "coordinator.auto_upgrade_when_idle" }?.enabled ?? true
+    }
+
+    /// True when either Claude Code or the ACP adapter has a newer installed
+    /// version pending for the running coordinator session.
+    var hasCoordinatorUpdateAvailable: Bool {
+        coordinatorUpdateAvailable != nil || coordinatorAdapterUpdateAvailable != nil
+    }
 
     /// Whether the engine has confirmed this client is the registered app session.
     /// Reset on disconnect (see [[ChatViewModel+EventHandling.swift]]); set when
