@@ -201,6 +201,15 @@ impl QualificationSource {
             Self::InvestigationRouting => Some("2026-12-04T05:53:40Z"),
         }
     }
+
+    /// Unix epoch seconds matching [`Self::recorded_since_utc`].
+    pub const fn recorded_since_epoch_s(self) -> Option<i64> {
+        match self {
+            Self::PrimaryStage => None,
+            Self::ExperimentMatches => Some(1_796_320_239),
+            Self::InvestigationRouting => Some(1_796_363_620),
+        }
+    }
 }
 
 /// Where an experiment's treatment takes effect, grouped so the registry

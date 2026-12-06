@@ -341,8 +341,28 @@ fn reached_stage_prints_cohort_qualifying_counts_and_affected_stage_run_stats() 
         "{text}"
     );
     assert!(
-        text.contains("Affected stage ci_fix_revision per run (treatment - control): estimated cost/run unknown (median unknown); mean tokens/run -150,000; median tokens/run -120,000; runs/qualifying family -0.25"),
+        text.contains("Primary stage ci_fix_revision per run (treatment - control): estimated cost/run unknown (median unknown); mean tokens/run -150,000; median tokens/run -120,000; runs/qualifying family -0.25"),
         "{text}"
+    );
+    // Current engines omit `predicate_label` on stage-wide AffectedStageRunStats;
+    // when the experiment has a run predicate, label the line as primary stage
+    // rather than claiming every stage run is affected.
+    report.outcomes.arms[0]
+        .outcomes
+        .affected_stage_runs
+        .as_mut()
+        .unwrap()
+        .predicate_label = None;
+    let stage_wide_text = experiment_outcome_lines(&report, &resolve_display_tz(true)).join("\n");
+    assert!(
+        stage_wide_text.contains(
+            "primary stage ci_fix_revision runs: 27 (25/27 measured); estimated cost/run unknown (median unknown); mean tokens/run 400,000; median tokens/run 350,000; runs/qualifying family 1.50"
+        ),
+        "{stage_wide_text}"
+    );
+    assert!(
+        !stage_wide_text.contains("affected stage ci_fix_revision runs:"),
+        "{stage_wide_text}"
     );
 }
 

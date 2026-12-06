@@ -30,6 +30,8 @@ struct ExperimentArmHealth: Codable, Equatable, Hashable, Sendable {
     var arm: String
     var qualifyingEvents: UInt64?
     var unknownQualificationRuns: UInt64
+    var unknownQualificationRunsBeforeRecording: UInt64? = nil
+    var unknownQualificationRunsAfterRecording: UInt64? = nil
     var qualificationRecordedSince: String? = nil
     var qualifyingEventsPerDay: Double?
     var windowDays: Double?
@@ -40,20 +42,41 @@ struct ExperimentArmHealth: Codable, Equatable, Hashable, Sendable {
         let events = qualifyingEvents.map { "\($0) known qualifying events" } ?? "unknown qualifying events"
         let rate = qualifyingEventsPerDay.map { String(format: "%.2f/day", $0) } ?? "rate unknown"
         let window = windowDays.map { String(format: " over %.1f days", $0) } ?? ""
-        let unknownNote: String
-        switch (unknownQualificationRuns, qualifyingEvents != nil, qualificationRecordedSince) {
-        case (0, _, _):
-            unknownNote = ""
-        case (_, true, let since?):
-            unknownNote = " (count is a lower bound; qualification not recorded before \(since))"
-        case (_, false, let since?):
-            unknownNote = " (qualification not recorded before \(since))"
-        case (_, true, nil):
-            unknownNote = " (count is a lower bound)"
-        case (_, false, nil):
-            unknownNote = ""
-        }
+        let unknownNote = Self.unknownQualificationNote(
+            unknown: unknownQualificationRuns,
+            before: unknownQualificationRunsBeforeRecording ?? 0,
+            after: unknownQualificationRunsAfterRecording ?? 0,
+            hasKnownEvents: qualifyingEvents != nil,
+            recordedSince: qualificationRecordedSince
+        )
         return "\(arm.capitalized): \(events) · \(rate)\(window); \(unknownQualificationRuns) runs with unknown qualification\(unknownNote)"
+    }
+
+    private static func unknownQualificationNote(
+        unknown: UInt64,
+        before: UInt64,
+        after: UInt64,
+        hasKnownEvents: Bool,
+        recordedSince: String?
+    ) -> String {
+        guard unknown > 0 else { return "" }
+        var parts: [String] = []
+        if hasKnownEvents {
+            parts.append("count is a lower bound")
+        }
+        if let since = recordedSince {
+            let runWord: (UInt64) -> String = { $0 == 1 ? "run" : "runs" }
+            if before > 0, after > 0 {
+                parts.append(
+                    "\(before) \(runWord(before)) before \(since) (qualification not recorded); \(after) \(runWord(after)) after \(since) launched without a qualification record"
+                )
+            } else if after > 0 {
+                parts.append("\(after) \(runWord(after)) after \(since) launched without a qualification record")
+            } else {
+                parts.append("qualification not recorded before \(since)")
+            }
+        }
+        return parts.isEmpty ? "" : " (\(parts.joined(separator: "; ")))"
     }
 }
 

@@ -77,6 +77,7 @@ struct ExperimentDriverComparison: Identifiable, Equatable, Sendable {
     var showDeltaColumn: Bool = false
     var notComparableReason: String? = nil
     var estimatedUsdNotComparableReason: String? = nil
+    var affectedStageRunTitle: String = "Affected stage per-run figures"
     var affectedStageRunSubtitle: String? = nil
     var affectedStageRunCostNotComparableReason: String? = nil
     var affectedStageRunRows: [ExperimentComparisonRow] = []
@@ -108,6 +109,7 @@ struct ExperimentComparisonSnapshot: Equatable, Sendable {
     var usageSubtitle: String
     var usageRows: [ExperimentComparisonRow]
     var usageWarnings: [String]
+    var affectedStageRunTitle: String = "Affected stage per-run figures"
     var affectedStageRunSubtitle: String? = nil
     var affectedStageRunCostNotComparableReason: String? = nil
     var affectedStageRunRows: [ExperimentComparisonRow] = []
@@ -481,7 +483,7 @@ enum ExperimentComparisonBuilder {
                 enrolledFamilies: primaryStage != nil ? 0 : nil,
                 qualifyingFamilies: primaryStage != nil ? 0 : nil,
                 affectedStageRuns: primaryStage.map {
-                    AffectedStageRunStats(stage: $0, predicateLabel: runPredicateLabel)
+                    AffectedStageRunStats(stage: $0)
                 }
             )
             treatmentMetrics = treatmentOutcomeArm.map { arm in
@@ -528,7 +530,8 @@ enum ExperimentComparisonBuilder {
             treatment: treatmentMetrics?.affectedStageRuns,
             control: controlMetrics?.affectedStageRuns,
             deltas: deltas?.affectedStageRuns,
-            hasDeltas: deltas != nil
+            hasDeltas: deltas != nil,
+            hasRunPredicate: runPredicateLabel != nil
         )
 
         let outcomeReasons: OutcomeUnknownReasons = if matchedOutcomes != nil {
@@ -550,7 +553,8 @@ enum ExperimentComparisonBuilder {
             treatment: treatmentOutcomeArm?.byDriver ?? [],
             control: controlOutcomeArm?.byDriver ?? [],
             comparisons: matchedOutcomes?.byDriver ?? [],
-            primaryStage: primaryStage
+            primaryStage: primaryStage,
+            hasRunPredicate: runPredicateLabel != nil
         )
 
         let excluded: ExperimentExcludedCounts? = matchedOutcomes.map {
@@ -603,6 +607,7 @@ enum ExperimentComparisonBuilder {
             } ?? "Window-scoped usage grouped by experiment arm. Click a Treatment or Control cell to inspect those runs in Breakdown.",
             usageRows: usage.rows,
             usageWarnings: usage.warnings,
+            affectedStageRunTitle: affectedStageRuns.title,
             affectedStageRunSubtitle: affectedStageRuns.subtitle,
             affectedStageRunCostNotComparableReason: affectedStageRuns.costNotComparableReason,
             affectedStageRunRows: affectedStageRuns.rows,
@@ -1078,14 +1083,19 @@ enum ExperimentComparisonBuilder {
         treatment: AffectedStageRunStats?,
         control: AffectedStageRunStats?,
         deltas: AffectedStageRunDeltas?,
-        hasDeltas: Bool
-    ) -> (subtitle: String?, costNotComparableReason: String?, rows: [ExperimentComparisonRow]) {
+        hasDeltas: Bool,
+        hasRunPredicate: Bool = false
+    ) -> (title: String, subtitle: String?, costNotComparableReason: String?, rows: [ExperimentComparisonRow]) {
         guard let stage = treatment?.stage ?? control?.stage else {
-            return (nil, nil, [])
+            return ("Affected stage per-run figures", nil, nil, [])
         }
         let predicate = treatment?.predicateLabel ?? control?.predicateLabel
+        let stageWideWithPredicate = predicate == nil && hasRunPredicate
+        let title = stageWideWithPredicate ? "Primary stage per-run figures" : "Affected stage per-run figures"
         let subtitle = if let predicate {
             "Per-run figures for \(stage) — \(predicate) (open and merged qualifying families)."
+        } else if stageWideWithPredicate {
+            "Per-run figures for all runs in stage \(stage) across families that reached it (open and merged; includes runs outside the launch predicate)."
         } else {
             "Per-run figures for stage \(stage) across qualifying families (open and merged)."
         }
@@ -1119,7 +1129,7 @@ enum ExperimentComparisonBuilder {
         let rows: [ExperimentComparisonRow] = [
             ExperimentComparisonRow(
                 id: "stage-runs-count",
-                metric: "Affected runs (\(stage))",
+                metric: stageWideWithPredicate ? "Primary-stage runs (\(stage))" : "Affected runs (\(stage))",
                 detail: predicate,
                 treatment: runCountFigure(treatment),
                 control: runCountFigure(control),
@@ -1127,7 +1137,7 @@ enum ExperimentComparisonBuilder {
             ),
             ExperimentComparisonRow(
                 id: "stage-runs-mean-usd",
-                metric: "Mean estimated cost per affected run",
+                metric: stageWideWithPredicate ? "Mean estimated cost per \(stage) run" : "Mean estimated cost per affected run",
                 detail: "API-equivalent list price over priced runs in \(stage); not billing",
                 treatment: usdPerRunFigure(treatment?.meanEstimatedUsdPerRun, stats: treatment),
                 control: usdPerRunFigure(control?.meanEstimatedUsdPerRun, stats: control),
@@ -1136,7 +1146,7 @@ enum ExperimentComparisonBuilder {
             ),
             ExperimentComparisonRow(
                 id: "stage-runs-median-usd",
-                metric: "Median estimated cost per affected run",
+                metric: stageWideWithPredicate ? "Median estimated cost per \(stage) run" : "Median estimated cost per affected run",
                 detail: "Over priced runs in \(stage)",
                 treatment: usdPerRunFigure(treatment?.medianEstimatedUsdPerRun, stats: treatment),
                 control: usdPerRunFigure(control?.medianEstimatedUsdPerRun, stats: control),
@@ -1145,7 +1155,7 @@ enum ExperimentComparisonBuilder {
             ),
             ExperimentComparisonRow(
                 id: "stage-runs-mean-tokens",
-                metric: "Mean tokens per affected run",
+                metric: stageWideWithPredicate ? "Mean tokens per \(stage) run" : "Mean tokens per affected run",
                 detail: "Over measured runs in \(stage)",
                 treatment: tokensPerRunFigure(treatment?.meanTokensPerRun, stats: treatment),
                 control: tokensPerRunFigure(control?.meanTokensPerRun, stats: control),
@@ -1154,7 +1164,7 @@ enum ExperimentComparisonBuilder {
             ),
             ExperimentComparisonRow(
                 id: "stage-runs-median-tokens",
-                metric: "Median tokens per affected run",
+                metric: stageWideWithPredicate ? "Median tokens per \(stage) run" : "Median tokens per affected run",
                 detail: "Over measured runs in \(stage)",
                 treatment: tokensPerRunFigure(treatment?.medianTokensPerRun, stats: treatment),
                 control: tokensPerRunFigure(control?.medianTokensPerRun, stats: control),
@@ -1163,8 +1173,8 @@ enum ExperimentComparisonBuilder {
             ),
             ExperimentComparisonRow(
                 id: "stage-runs-per-qualifying-family",
-                metric: "Affected runs per qualifying family",
-                detail: "Mean matching runs per qualifying family",
+                metric: stageWideWithPredicate ? "Runs per family reaching \(stage)" : "Affected runs per qualifying family",
+                detail: stageWideWithPredicate ? "Mean runs in \(stage) per family that reached it" : "Mean matching runs per qualifying family",
                 treatment: TokenUsageFormatter.averageRatio(
                     treatment?.runsPerQualifyingFamily,
                     unknownReason: "no qualifying families"
@@ -1177,7 +1187,7 @@ enum ExperimentComparisonBuilder {
                 betterWhen: .lower
             ),
         ]
-        return (subtitle, hasDeltas ? deltas?.estimatedUsdNotComparableReason : nil, rows)
+        return (title, subtitle, hasDeltas ? deltas?.estimatedUsdNotComparableReason : nil, rows)
     }
 
     // MARK: - Outcome section
@@ -1269,7 +1279,8 @@ enum ExperimentComparisonBuilder {
         treatment: [DriverOutcomes],
         control: [DriverOutcomes],
         comparisons: [DriverComparison],
-        primaryStage: String? = nil
+        primaryStage: String? = nil,
+        hasRunPredicate: Bool = false
     ) -> [ExperimentDriverComparison] {
         let treatmentByDriver = Dictionary(uniqueKeysWithValues: treatment.map { ($0.driver, $0.outcomes) })
         let controlByDriver = Dictionary(uniqueKeysWithValues: control.map { ($0.driver, $0.outcomes) })
@@ -1284,7 +1295,8 @@ enum ExperimentComparisonBuilder {
                 treatment: t?.affectedStageRuns,
                 control: c?.affectedStageRuns,
                 deltas: deltas?.affectedStageRuns,
-                hasDeltas: deltas != nil
+                hasDeltas: deltas != nil,
+                hasRunPredicate: hasRunPredicate
             )
             return ExperimentDriverComparison(
                 driver: driver,
@@ -1296,6 +1308,7 @@ enum ExperimentComparisonBuilder {
                 estimatedUsdNotComparableReason: comparison?.comparable == true
                     ? comparison?.estimatedUsdNotComparableReason
                     : nil,
+                affectedStageRunTitle: affectedStageRuns.title,
                 affectedStageRunSubtitle: affectedStageRuns.subtitle,
                 affectedStageRunCostNotComparableReason: affectedStageRuns.costNotComparableReason,
                 affectedStageRunRows: affectedStageRuns.rows,

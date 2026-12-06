@@ -312,7 +312,7 @@ impl WorkDb {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(stmt);
         drop(conn);
-        crate::cost_report_db::fill_resolved_experiment_event_drivers(self, &mut records);
+        crate::cost_report_db::fill_resolved_cost_drivers(self, records.iter_mut().map(|event| &mut event.run));
         Ok(records)
     }
 

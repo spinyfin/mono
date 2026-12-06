@@ -408,7 +408,8 @@ fn fill_resolved_drivers_with_cache<'a>(
 /// Fill NULL launch-tuple drivers on cost records from the same chain the
 /// usage rows request uses. Coordinator sessions are skipped. Callers pass
 /// every record in the window before pricing or grouping by driver.
-fn fill_resolved_cost_drivers(db: &WorkDb, records: &mut [CostRunRecord]) {
+pub(crate) fn fill_resolved_cost_drivers<'a>(db: &WorkDb, records: impl IntoIterator<Item = &'a mut CostRunRecord>) {
+    let mut records: Vec<&mut CostRunRecord> = records.into_iter().collect();
     if records.is_empty() {
         return;
     }
@@ -433,38 +434,6 @@ fn fill_resolved_cost_drivers(db: &WorkDb, records: &mut [CostRunRecord]) {
     for (record, driver) in records.iter_mut().zip(recorded) {
         if record.driver.as_deref().filter(|slug| !slug.is_empty()).is_none() {
             record.driver = driver.slug().map(str::to_owned);
-        }
-    }
-}
-
-pub(crate) fn fill_resolved_experiment_event_drivers(
-    db: &WorkDb,
-    records: &mut [boss_engine_storage_values::ExperimentEventRecord],
-) {
-    if records.is_empty() {
-        return;
-    }
-    let mut recorded: Vec<RecordedDriver> = records
-        .iter()
-        .map(
-            |event| match event.run.driver.as_deref().filter(|slug| !slug.is_empty()) {
-                Some(slug) => RecordedDriver::LaunchTuple(slug.to_owned()),
-                None => RecordedDriver::Unknown,
-            },
-        )
-        .collect();
-    let mut resolved = HashMap::new();
-    fill_resolved_drivers_with_cache(
-        db,
-        records
-            .iter()
-            .map(|event| event.run.execution_id.as_str())
-            .zip(recorded.iter_mut()),
-        &mut resolved,
-    );
-    for (event, driver) in records.iter_mut().zip(recorded) {
-        if event.run.driver.as_deref().filter(|slug| !slug.is_empty()).is_none() {
-            event.run.driver = driver.slug().map(str::to_owned);
         }
     }
 }

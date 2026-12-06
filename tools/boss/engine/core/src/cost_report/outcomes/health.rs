@@ -119,6 +119,7 @@ fn cohort(
         };
         let source = super::resolve_qualification_source(options);
         let recorded_since = source.recorded_since_utc();
+        let recorded_since_epoch_s = source.recorded_since_epoch_s();
         let qualification = |family: &FamilyOutcomeRecord, run: &super::CostRunRecord| {
             use boss_feature_flags::QualificationSource;
             match source {
@@ -133,7 +134,19 @@ fn cohort(
             }
         };
         let mut measured = Vec::new();
-        let mut unknown = 0;
+        let mut unknown = 0u64;
+        let mut unknown_before = 0u64;
+        let mut unknown_after = 0u64;
+        let mut record_unknown = |created_at_epoch_s: i64| {
+            unknown += 1;
+            if let Some(cutoff) = recorded_since_epoch_s {
+                if created_at_epoch_s < cutoff {
+                    unknown_before += 1;
+                } else {
+                    unknown_after += 1;
+                }
+            }
+        };
         if let Some(scope) = scope {
             if let Some(records) = options.event_records {
                 for event in records.iter().filter(|event| {
@@ -156,7 +169,7 @@ fn cohort(
                     };
                     match qualifies {
                         Some(value) => measured.push((event.run.created_at_epoch_s, value)),
-                        None => unknown += 1,
+                        None => record_unknown(event.run.created_at_epoch_s),
                     }
                 }
             } else {
@@ -170,7 +183,7 @@ fn cohort(
                     {
                         match qualification(family, run) {
                             Some(value) => measured.push((run.created_at_epoch_s, value)),
-                            None => unknown += 1,
+                            None => record_unknown(run.created_at_epoch_s),
                         }
                     }
                 }
@@ -195,12 +208,22 @@ fn cohort(
                 .and_then(|(start, end)| (end > start).then_some((end - start) as f64 / 86400.0))
         };
         let event_rate = scope.and(event_days).map(|d| events as f64 / d);
+        let run_noun = |count: u64| if count == 1 { "run" } else { "runs" };
         let event_reason: Option<String> = if scope.is_none() {
             Some("affected stage is not recorded".into())
         } else if all_unknown {
             Some(match recorded_since {
-                Some(since) => format!(
+                Some(since) if unknown_before > 0 && unknown_after == 0 => format!(
                     "qualification not recorded before {since}; select a window after measurement began with --since"
+                ),
+                Some(since) if unknown_before == 0 && unknown_after > 0 => format!(
+                    "{unknown_after} {} after {since} launched without a qualification record",
+                    run_noun(unknown_after)
+                ),
+                Some(since) => format!(
+                    "{unknown_before} {} before {since} (qualification not recorded) and {unknown_after} {} after {since} launched without a qualification record",
+                    run_noun(unknown_before),
+                    run_noun(unknown_after)
                 ),
                 None => {
                     "no recorded eligibility measurements; select a window after measurement began with --since".into()
@@ -269,6 +292,8 @@ fn cohort(
                 .arm(arm)
                 .maybe_qualifying_events(scope.filter(|_| !all_unknown).map(|_| events))
                 .unknown_qualification_runs(unknown)
+                .unknown_qualification_runs_before_recording(unknown_before)
+                .unknown_qualification_runs_after_recording(unknown_after)
                 .maybe_qualification_recorded_since(qualification_recorded_since)
                 .maybe_qualifying_events_per_day(event_rate)
                 .maybe_window_days(event_days)
@@ -564,5 +589,127 @@ mod tests {
         );
         assert!(unknown.observed_unknown);
         assert_eq!(unknown.days_remaining, None);
+    }
+
+    #[test]
+    fn qualification_recorded_since_utc_matches_epoch_seconds() {
+        use boss_feature_flags::QualificationSource;
+        for source in [
+            QualificationSource::PrimaryStage,
+            QualificationSource::ExperimentMatches,
+            QualificationSource::InvestigationRouting,
+        ] {
+            match (source.recorded_since_utc(), source.recorded_since_epoch_s()) {
+                (None, None) => {}
+                (Some(utc), Some(epoch_s)) => {
+                    let parsed = chrono::DateTime::parse_from_rfc3339(utc).unwrap().timestamp();
+                    assert_eq!(parsed, epoch_s, "mismatch for {source:?} ({utc})");
+                }
+                pair => panic!("inconsistent cutoff for {source:?}: {pair:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn post_cutoff_unknown_runs_do_not_claim_pre_cutoff_or_suggest_since() {
+        use boss_engine_storage_values::ExperimentEventRecord;
+        let cutoff = boss_feature_flags::QualificationSource::ExperimentMatches
+            .recorded_since_epoch_s()
+            .unwrap();
+        let events = vec![
+            ExperimentEventRecord {
+                run: run("ci_fix_revision", cutoff + 60),
+                arm: Some(TREATMENT.into()),
+                experiment_matches: None,
+                investigation_routing: None,
+            },
+            ExperimentEventRecord {
+                run: run("ci_fix_revision", cutoff + 120),
+                arm: Some(TREATMENT.into()),
+                experiment_matches: None,
+                investigation_routing: None,
+            },
+        ];
+        let options = ExperimentOutcomesOptions {
+            experiment: Some("ci_fix_standard_tier"),
+            primary_stage: Some("ci_fix_revision"),
+            has_run_predicate: true,
+            guardrail: Some(boss_feature_flags::GuardrailSample::QualifyingRuns),
+            event_records: Some(&events),
+            since_epoch_s: Some(cutoff),
+            observed_at_epoch_s: Some(cutoff + 86_400),
+            ..Default::default()
+        };
+        let report = super::super::build_experiment_outcomes_with_options(&[], &options);
+        let arm = &report.health.unwrap().overall.arms[0];
+        assert_eq!(arm.qualifying_events, None);
+        assert_eq!(arm.unknown_qualification_runs, 2);
+        assert_eq!(arm.unknown_qualification_runs_before_recording, 0);
+        assert_eq!(arm.unknown_qualification_runs_after_recording, 2);
+        assert_eq!(
+            arm.qualification_recorded_since.as_deref(),
+            Some("2026-12-03T17:50:39Z")
+        );
+        let reason = arm
+            .guardrail_projection
+            .as_ref()
+            .unwrap()
+            .not_projected_reason
+            .as_deref()
+            .unwrap();
+        assert_eq!(
+            reason,
+            "2 runs after 2026-12-03T17:50:39Z launched without a qualification record"
+        );
+        assert!(!reason.contains("not recorded before"), "{reason}");
+        assert!(!reason.contains("--since"), "{reason}");
+    }
+
+    #[test]
+    fn mixed_pre_and_post_cutoff_unknown_runs_report_both_counts_without_since_advice() {
+        use boss_engine_storage_values::ExperimentEventRecord;
+        let cutoff = boss_feature_flags::QualificationSource::ExperimentMatches
+            .recorded_since_epoch_s()
+            .unwrap();
+        let events = vec![
+            ExperimentEventRecord {
+                run: run("ci_fix_revision", cutoff - 60),
+                arm: Some(TREATMENT.into()),
+                experiment_matches: None,
+                investigation_routing: None,
+            },
+            ExperimentEventRecord {
+                run: run("ci_fix_revision", cutoff + 60),
+                arm: Some(TREATMENT.into()),
+                experiment_matches: None,
+                investigation_routing: None,
+            },
+        ];
+        let options = ExperimentOutcomesOptions {
+            experiment: Some("ci_fix_standard_tier"),
+            primary_stage: Some("ci_fix_revision"),
+            has_run_predicate: true,
+            guardrail: Some(boss_feature_flags::GuardrailSample::QualifyingRuns),
+            event_records: Some(&events),
+            observed_at_epoch_s: Some(cutoff + 86_400),
+            ..Default::default()
+        };
+        let report = super::super::build_experiment_outcomes_with_options(&[], &options);
+        let arm = &report.health.unwrap().overall.arms[0];
+        assert_eq!(arm.unknown_qualification_runs, 2);
+        assert_eq!(arm.unknown_qualification_runs_before_recording, 1);
+        assert_eq!(arm.unknown_qualification_runs_after_recording, 1);
+        let reason = arm
+            .guardrail_projection
+            .as_ref()
+            .unwrap()
+            .not_projected_reason
+            .as_deref()
+            .unwrap();
+        assert_eq!(
+            reason,
+            "1 run before 2026-12-03T17:50:39Z (qualification not recorded) and 1 run after 2026-12-03T17:50:39Z launched without a qualification record"
+        );
+        assert!(!reason.contains("--since"), "{reason}");
     }
 }

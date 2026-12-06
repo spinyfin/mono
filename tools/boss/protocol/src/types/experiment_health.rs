@@ -32,6 +32,10 @@ pub struct ExperimentExcludedFamilies {
     pub families: u64,
 }
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct ExperimentArmHealth {
@@ -41,6 +45,17 @@ pub struct ExperimentArmHealth {
     /// partial unknown predicate records this is a lower bound over measured runs.
     pub qualifying_events: Option<u64>,
     pub unknown_qualification_runs: u64,
+    /// Subset of `unknown_qualification_runs` whose `created_at` predates
+    /// `qualification_recorded_since`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    #[builder(default)]
+    pub unknown_qualification_runs_before_recording: u64,
+    /// Subset of `unknown_qualification_runs` whose `created_at` is at or after
+    /// `qualification_recorded_since` (for example spoke launches or older
+    /// engine binaries that launched without a qualification record).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    #[builder(default)]
+    pub unknown_qualification_runs_after_recording: u64,
     /// UTC timestamp when launch-time qualification recording began for this
     /// experiment's qualification source, populated when `unknown_qualification_runs > 0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

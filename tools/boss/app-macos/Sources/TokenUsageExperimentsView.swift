@@ -288,6 +288,7 @@ struct TokenUsageExperimentsView: View {
 
                 if !snapshot.affectedStageRunRows.isEmpty {
                     affectedStageRunSection(
+                        title: snapshot.affectedStageRunTitle,
                         rows: snapshot.affectedStageRunRows,
                         subtitle: snapshot.affectedStageRunSubtitle,
                         costNotComparableReason: snapshot.affectedStageRunCostNotComparableReason,
@@ -315,6 +316,7 @@ struct TokenUsageExperimentsView: View {
     }
 
     private func affectedStageRunSection(
+        title: String,
         rows: [ExperimentComparisonRow],
         subtitle: String?,
         costNotComparableReason: String?,
@@ -324,7 +326,7 @@ struct TokenUsageExperimentsView: View {
         headingFont: Font
     ) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Affected stage per-run figures")
+            Text(title)
                 .font(headingFont)
             if let subtitle {
                 Text(subtitle)
@@ -336,7 +338,7 @@ struct TokenUsageExperimentsView: View {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Affected stage cost delta not comparable")
+                        Text("\(title.replacingOccurrences(of: " per-run figures", with: "")) cost delta not comparable")
                             .font(.callout.weight(.semibold))
                         Text(reason)
                             .font(.caption)
@@ -389,6 +391,7 @@ struct TokenUsageExperimentsView: View {
                         }
                         if !breakdown.affectedStageRunRows.isEmpty {
                             affectedStageRunSection(
+                                title: breakdown.affectedStageRunTitle,
                                 rows: breakdown.affectedStageRunRows,
                                 subtitle: breakdown.affectedStageRunSubtitle,
                                 costNotComparableReason: breakdown.affectedStageRunCostNotComparableReason,
