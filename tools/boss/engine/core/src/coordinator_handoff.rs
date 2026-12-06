@@ -345,6 +345,9 @@ pub fn render_background_activity_section(
                     out.push_str(&format!(" — {}", escape_untrusted_data(&note)));
                 }
                 out.push('\n');
+                if let Some(body) = action.event_note_body() {
+                    out.push_str(&render_bg_coordinator_notes_fence(&body));
+                }
             }
         }
     }
@@ -872,7 +875,7 @@ mod tests {
         assert!(text.contains("Three workers hit the same broken Bazel macro"), "{text}");
         assert!(text.contains("`gk_1` on `task_1`"), "{text}");
         assert!(text.contains("`update_brief` on `task_1`"), "{text}");
-        assert!(text.contains("updated bg_coordinator.notes"), "{text}");
+        assert!(text.contains("recorded coordinator note"), "{text}");
         assert!(
             !text.contains("secret-sized notes body"),
             "write_notes action summary must not duplicate the full notes body: {text}"
