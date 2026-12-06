@@ -82,7 +82,7 @@ expect_output "2880G" "3.6 TiB disk" ci_disk_cache_gc_cap_from_total_kb 37748736
 expect_output "1G" "1.25 GiB disk" ci_disk_cache_gc_cap_from_total_kb 1310720
 expect_error "too small" "just under 1.25 GiB" ci_disk_cache_gc_cap_from_total_kb 1310719
 expect_error "too small" "1 GiB disk" ci_disk_cache_gc_cap_from_total_kb 1048576
-expect_error "too small" "zero-size filesystem" ci_disk_cache_gc_cap_from_total_kb 0
+expect_error "too small" "zero-size budget" ci_disk_cache_gc_cap_from_total_kb 0
 expect_error "not a whole number" "non-numeric size" ci_disk_cache_gc_cap_from_total_kb 12abc
 expect_error "not a whole number" "empty size" ci_disk_cache_gc_cap_from_total_kb ""
 expect_error "not a whole number" "negative size" ci_disk_cache_gc_cap_from_total_kb -5
@@ -91,6 +91,52 @@ expect_output "7G" "rounds down, never up" ci_disk_cache_gc_cap_from_total_kb 10
 if [[ "$CI_DISK_CACHE_GC_PERCENT" -le 0 || "$CI_DISK_CACHE_GC_PERCENT" -ge 100 ]]; then
   fail "CI_DISK_CACHE_GC_PERCENT must leave headroom on the disk, is ${CI_DISK_CACHE_GC_PERCENT}"
 fi
+expect_output "80" "linux percent" ci_disk_cache_gc_percent linux
+expect_output "5" "darwin small-container percent" ci_disk_cache_gc_percent darwin 239257812
+expect_output "10" "darwin large-container percent" ci_disk_cache_gc_percent darwin 482421875
+expect_output "5" "darwin percent at small-max cutoff" \
+  ci_disk_cache_gc_percent darwin "$CI_DISK_CACHE_DARWIN_SMALL_MAX_KB"
+expect_output "10" "darwin percent just above cutoff" \
+  ci_disk_cache_gc_percent darwin $((CI_DISK_CACHE_DARWIN_SMALL_MAX_KB + 1))
+expect_error "needs the APFS container size" "darwin percent without size" \
+  ci_disk_cache_gc_percent darwin
+expect_error "no disk-cache GC percent" "unknown os percent" ci_disk_cache_gc_percent freebsd
+if [[ "$CI_DISK_CACHE_GC_PERCENT_LINUX" -le 0 || "$CI_DISK_CACHE_GC_PERCENT_LINUX" -ge 100 ]]; then
+  fail "CI_DISK_CACHE_GC_PERCENT_LINUX must leave headroom, is ${CI_DISK_CACHE_GC_PERCENT_LINUX}"
+fi
+if [[ "$CI_DISK_CACHE_GC_PERCENT_DARWIN_SMALL" -le 0 || "$CI_DISK_CACHE_GC_PERCENT_DARWIN_SMALL" -ge 100 ]]; then
+  fail "CI_DISK_CACHE_GC_PERCENT_DARWIN_SMALL must leave headroom, is ${CI_DISK_CACHE_GC_PERCENT_DARWIN_SMALL}"
+fi
+if [[ "$CI_DISK_CACHE_GC_PERCENT_DARWIN_LARGE" -le 0 || "$CI_DISK_CACHE_GC_PERCENT_DARWIN_LARGE" -ge 100 ]]; then
+  fail "CI_DISK_CACHE_GC_PERCENT_DARWIN_LARGE must leave headroom, is ${CI_DISK_CACHE_GC_PERCENT_DARWIN_LARGE}"
+fi
+if [[ "$CI_DISK_CACHE_GC_PERCENT_DARWIN_SMALL" -ge "$CI_DISK_CACHE_GC_PERCENT_LINUX" ]]; then
+  fail "Darwin small percent must be below Linux: Darwin cache shares the APFS container with macOS"
+fi
+if [[ "$CI_DISK_CACHE_GC_PERCENT_DARWIN_LARGE" -ge "$CI_DISK_CACHE_GC_PERCENT_LINUX" ]]; then
+  fail "Darwin large percent must be below Linux: Darwin cache shares the APFS container with macOS"
+fi
+if [[ "$CI_DISK_CACHE_GC_PERCENT_DARWIN_SMALL" -ge "$CI_DISK_CACHE_GC_PERCENT_DARWIN_LARGE" ]]; then
+  fail "Darwin small-container percent must be below the large-container percent"
+fi
+
+# Darwin fleet containers (SI GB from diskutil), 2026-12-05.
+# 245e9 bytes / 1024 = 239257812 KB → 11G at 5%; 494e9 → 46G at 10%.
+# 5% is the reclamation target derived from rascal: non-cache 221 GB + 13 GB
+# free-space reserve leaves 11 GB for the disk cache, below the 20 GB that
+# filled the host. 10% of 245 GB is 22G, which would evict nothing.
+old_pct="$CI_DISK_CACHE_GC_PERCENT"
+CI_DISK_CACHE_GC_PERCENT=5
+expect_output "11G" "245 GB container at 5%" ci_disk_cache_gc_cap_from_total_kb 239257812
+CI_DISK_CACHE_GC_PERCENT=10
+expect_output "46G" "494 GB container at 10%" ci_disk_cache_gc_cap_from_total_kb 482421875
+expect_output "22G" "245 GB container at 10% (above measured cache)" \
+  ci_disk_cache_gc_cap_from_total_kb 239257812
+# 80% of those same containers would be 182G / 368G — the cap that never
+# fired when rascal filled up.
+CI_DISK_CACHE_GC_PERCENT=80
+expect_output "182G" "245 GB at linux 80% (too large for Darwin)" ci_disk_cache_gc_cap_from_total_kb 239257812
+CI_DISK_CACHE_GC_PERCENT="$old_pct"
 
 # ---------------------------------------------------------------------------
 # ci_disk_cache_path: locating the configured --disk_cache in .ci.bazelrc.
@@ -307,8 +353,9 @@ fi
 PATH="$original_path"
 CI_DISK_CACHE_VOLUMES_ROOT="/Volumes"
 env_sh="${workspace}/.buildkite/steps/ci-env.sh"
-if ! grep -q 'ci_disk_cache_ensure_dir "$CI_DISK_CACHE_DIR"' "$env_sh"; then
-  fail "ci-env.sh must call ci_disk_cache_ensure_dir so it never mkdir's a /Volumes mount point"
+lib_sh="${workspace}/.buildkite/steps/disk-cache-gc-cap.sh"
+if ! grep -q 'ci_disk_cache_ensure_dir "$CI_DISK_CACHE_DIR"' "$lib_sh"; then
+  fail "ci_disk_cache_gc_configure must call ci_disk_cache_ensure_dir so it never mkdir's a /Volumes mount point"
 fi
 if grep -E '^[[:space:]]*mkdir -p "\$CI_DISK_CACHE_DIR"' "$env_sh"; then
   fail "ci-env.sh must not mkdir the disk-cache path itself (that would create /Volumes/<name>)"
@@ -319,6 +366,165 @@ if ! ci_disk_cache_ensure_dir "$linux_cache"; then
 fi
 if [[ ! -d "$linux_cache" ]]; then
   fail "linux cache path: ensure_dir should create the cache directory"
+fi
+
+# ---------------------------------------------------------------------------
+# Darwin APFS container size via diskutil, and the budget selector.
+# ---------------------------------------------------------------------------
+
+install_diskutil() {
+  write_lines "${stub_bin}/diskutil" '#!/bin/bash' "$@"
+  chmod +x "${stub_bin}/diskutil"
+}
+
+PATH="${stub_bin}:${original_path}"
+install_diskutil \
+  'echo "   Device Identifier:         disk3s1s1"' \
+  'echo "   Container Total Space:     245.1 GB (245000000000 Bytes) (exactly 478515625 512-Byte-Units)"' \
+  'echo "   Container Free Space:      15.0 GB (15000000000 Bytes) (exactly 29296875 512-Byte-Units)"'
+expect_output "239257812" "diskutil 245 GB container" ci_disk_cache_apfs_container_total_kb /
+
+install_diskutil \
+  'echo "   Container Total Space:     494.0 GB (494000000000 Bytes) (exactly 964843750 512-Byte-Units)"'
+expect_output "482421875" "diskutil 494 GB container" ci_disk_cache_apfs_container_total_kb /
+
+# The stub must be asked `diskutil info /` (or the override path).
+install_diskutil \
+  "if [[ \"\$1\" == \"info\" && \"\$2\" == \"/\" ]]; then" \
+  '  echo "   Container Total Space:     2.0 TB (1995218165760 Bytes) (exactly 3896910480 512-Byte-Units)"' \
+  'else' \
+  '  echo "unexpected diskutil arguments: $*" >&2' \
+  '  exit 2' \
+  'fi'
+expect_output "1948455240" "diskutil invoked as diskutil info /" ci_disk_cache_apfs_container_total_kb /
+
+install_diskutil \
+  'echo "diskutil: /: Not a valid volume" >&2' \
+  'exit 1'
+expect_error "Not a valid volume" "diskutil failure" ci_disk_cache_apfs_container_total_kb /
+
+install_diskutil \
+  'echo "   Volume Name:               Macintosh HD"' \
+  'echo "   Disk Size:                 245.1 GB (245000000000 Bytes)"'
+expect_error "could not parse Container Total Space" "diskutil without container field" \
+  ci_disk_cache_apfs_container_total_kb /
+
+no_diskutil_bin="$(mktemp -d "${TEST_TMPDIR:?}/no-diskutil-bin.XXXXXX")"
+for tool in bash cat chmod grep ln mktemp rm sed df; do
+  if command -v "$tool" > /dev/null 2>&1; then
+    ln -s "$(command -v "$tool")" "${no_diskutil_bin}/${tool}"
+  fi
+done
+PATH="$no_diskutil_bin"
+expect_error "diskutil is not available" "diskutil missing" ci_disk_cache_apfs_container_total_kb /
+PATH="${stub_bin}:${original_path}"
+
+# Darwin budget uses the container, not df of the cache directory. df is
+# stubbed to a different total so a Darwin path that still called df would
+# not match the container size.
+install_df \
+  'echo "Filesystem   1024-blocks       Used Available Capacity  Mounted on"' \
+  'echo "/dev/disk4s1  3906250000 1722325780 2183924220    45%    /Volumes/ssd"'
+install_diskutil \
+  'echo "   Container Total Space:     245.1 GB (245000000000 Bytes) (exactly 478515625 512-Byte-Units)"'
+expect_output "239257812" "darwin budget is container" \
+  ci_disk_cache_budget_total_kb darwin "$cache_dir"
+expect_output "3906250000" "linux budget is still df" \
+  ci_disk_cache_budget_total_kb linux "$cache_dir"
+expect_error "cannot size disk-cache GC cap" "unknown os budget" \
+  ci_disk_cache_budget_total_kb freebsd "$cache_dir"
+
+old_pct="$CI_DISK_CACHE_GC_PERCENT"
+total_kb="$(ci_disk_cache_budget_total_kb darwin "$cache_dir")"
+CI_DISK_CACHE_GC_PERCENT="$(ci_disk_cache_gc_percent darwin "$total_kb")"
+expect_output "11G" "darwin end to end 245 GB container" \
+  ci_disk_cache_gc_cap_from_total_kb "$total_kb"
+CI_DISK_CACHE_GC_PERCENT="$old_pct"
+# Linux 80% of the stubbed df (3906250000 KB) is already covered by the
+# 3.6 TiB / 500 GB cases above; the assertion here is that Darwin did not
+# use that df total (3906250000 → 3725G at 10% or 2975G at 80%).
+
+expect_output \
+  "--- [ci-env] disk cache /Volumes/ssd/bazel/disk_cache: APFS container is 228 GB, GC cap 11G (5% of container)" \
+  "darwin log line" \
+  ci_disk_cache_gc_cap_log_line darwin /Volumes/ssd/bazel/disk_cache 239257812 11G 5
+expect_output \
+  "--- [ci-env] disk cache /mnt/ssd/bazel/disk_cache: filesystem is 489 GB, GC cap 391G (80%)" \
+  "linux log line" \
+  ci_disk_cache_gc_cap_log_line linux /mnt/ssd/bazel/disk_cache 512753664 391G 80
+
+# Behavioural Darwin integration: diskutil stub + mounted volume + Darwin
+# os_type, asserting percent, container size, cap, log line, and the flag
+# fragment ci-env.sh interpolates into CI_BAZEL_FLAGS.
+CI_DISK_CACHE_VOLUMES_ROOT="$fake_volumes"
+write_lines "${rc_dir}/darwin.bazelrc" \
+  "build:ci-darwin --disk_cache=${fake_volumes}/ssd/bazel/disk_cache"
+install_df \
+  'echo "Filesystem 1024-blocks Used Available Capacity Mounted on"' \
+  "echo \"/dev/disk4s1 3906250000 0 3906250000 0% ${fake_volumes}/ssd\""
+install_diskutil \
+  'echo "   Container Total Space:     245.1 GB (245000000000 Bytes) (exactly 478515625 512-Byte-Units)"'
+# Redirect, do not command-substitute: configure sets CI_DISK_CACHE_* in
+# the current shell, and a subshell would drop them.
+darwin_log_file="$(mktemp "${TEST_TMPDIR:?}/darwin-log.XXXXXX")"
+if ! ci_disk_cache_gc_configure darwin "${rc_dir}/darwin.bazelrc" > "$darwin_log_file"; then
+  fail "darwin configure 245 GB: expected success"
+else
+  darwin_log="$(cat "$darwin_log_file")"
+  if [[ "$CI_DISK_CACHE_GC_PERCENT" != "5" ]]; then
+    fail "darwin configure 245 GB percent: expected 5, got '${CI_DISK_CACHE_GC_PERCENT}'"
+  fi
+  if [[ "$CI_DISK_CACHE_BUDGET_TOTAL_KB" != "239257812" ]]; then
+    fail "darwin configure 245 GB budget: expected 239257812, got '${CI_DISK_CACHE_BUDGET_TOTAL_KB}'"
+  fi
+  if [[ "$CI_DISK_CACHE_GC_MAX_SIZE" != "11G" ]]; then
+    fail "darwin configure 245 GB cap: expected 11G, got '${CI_DISK_CACHE_GC_MAX_SIZE}'"
+  fi
+  expected_log="--- [ci-env] disk cache ${fake_volumes}/ssd/bazel/disk_cache: APFS container is 228 GB, GC cap 11G (5% of container)"
+  if [[ "$darwin_log" != "$expected_log" ]]; then
+    fail "darwin configure 245 GB log: expected '${expected_log}', got '${darwin_log}'"
+  fi
+  darwin_flags="--config=ci-darwin --experimental_disk_cache_gc_max_size=${CI_DISK_CACHE_GC_MAX_SIZE}"
+  if [[ "$darwin_flags" != "--config=ci-darwin --experimental_disk_cache_gc_max_size=11G" ]]; then
+    fail "darwin configure 245 GB flags: expected cap in CI_BAZEL_FLAGS fragment, got '${darwin_flags}'"
+  fi
+fi
+
+install_diskutil \
+  'echo "   Container Total Space:     494.0 GB (494000000000 Bytes) (exactly 964843750 512-Byte-Units)"'
+if ! ci_disk_cache_gc_configure darwin "${rc_dir}/darwin.bazelrc" > "$darwin_log_file"; then
+  fail "darwin configure 494 GB: expected success"
+else
+  darwin_log="$(cat "$darwin_log_file")"
+  if [[ "$CI_DISK_CACHE_GC_PERCENT" != "10" ]]; then
+    fail "darwin configure 494 GB percent: expected 10, got '${CI_DISK_CACHE_GC_PERCENT}'"
+  fi
+  if [[ "$CI_DISK_CACHE_GC_MAX_SIZE" != "46G" ]]; then
+    fail "darwin configure 494 GB cap: expected 46G, got '${CI_DISK_CACHE_GC_MAX_SIZE}'"
+  fi
+  expected_log="--- [ci-env] disk cache ${fake_volumes}/ssd/bazel/disk_cache: APFS container is 460 GB, GC cap 46G (10% of container)"
+  if [[ "$darwin_log" != "$expected_log" ]]; then
+    fail "darwin configure 494 GB log: expected '${expected_log}', got '${darwin_log}'"
+  fi
+fi
+CI_DISK_CACHE_VOLUMES_ROOT="/Volumes"
+# configure() overwrites the process-wide percent; Linux arithmetic below
+# expects the default 80%.
+CI_DISK_CACHE_GC_PERCENT="$CI_DISK_CACHE_GC_PERCENT_LINUX"
+
+PATH="$original_path"
+env_sh="${workspace}/.buildkite/steps/ci-env.sh"
+if ! grep -q 'ci_disk_cache_gc_configure "$OS_TYPE" "$CI_BAZELRC"' "$env_sh"; then
+  fail "ci-env.sh must size the cap via ci_disk_cache_gc_configure"
+fi
+if ! grep -qF 'experimental_disk_cache_gc_max_size=${CI_DISK_CACHE_GC_MAX_SIZE}' "$env_sh"; then
+  fail "ci-env.sh must put the computed cap into CI_BAZEL_FLAGS"
+fi
+if grep -E 'CI_DISK_CACHE_FS_TOTAL_KB=' "$env_sh"; then
+  fail "ci-env.sh must name the budget CI_DISK_CACHE_BUDGET_TOTAL_KB, not FS_TOTAL"
+fi
+if grep -E 'ci_disk_cache_fs_total_kb "\$OS_TYPE"|ci_disk_cache_fs_total_kb "\$CI_DISK_CACHE_DIR"' "$env_sh"; then
+  fail "ci-env.sh must not size the cap from df of the cache directory (wrong on Darwin APFS)"
 fi
 
 # ---------------------------------------------------------------------------

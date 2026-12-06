@@ -2,15 +2,19 @@
 # CI GARBAGE COLLECTION
 # ==========================================
 # The size cap below is only a fallback for bazel run by hand on a CI host.
-# Every CI step sources .buildkite/steps/ci-env.sh, which computes a cap from
-# the filesystem that actually holds the disk cache (80% of its total size)
-# and passes it on the command line after --config=ci-<os>, where it overrides
-# this value. 3T only ever fitted the 3.6 TB office hosts: on a smaller disk
-# the size-based GC never fires and the cache fills the disk, and an agent on
-# a full disk stays connected and accepts jobs it never runs. 3T is kept rather
-# than lowered because a hand-run command that evicts nothing is harmless,
-# whereas a small fallback would evict most of a 3.6 TB host's cache. See
-# .buildkite/linux-agents-runbook.md, "Disk-cache GC sizing".
+# Every CI step sources .buildkite/steps/ci-env.sh, which computes a per-host
+# cap and passes it on the command line after --config=ci-<os>, where it
+# overrides this value. Linux: 80% of the filesystem holding the cache.
+# Darwin: 5% of the APFS container on the 256 GB Macs and 10% on the 512 GB
+# Macs (`diskutil info /`), because /Volumes/ssd shares that container with
+# macOS and the output bases. 3T only ever fitted the 3.6 TB office Linux
+# hosts: on a smaller disk the size-based GC never
+# fires and the cache fills the disk, and an agent on a full disk stays
+# connected and accepts jobs it never runs. 3T is kept rather than lowered
+# because a hand-run command that evicts nothing is harmless, whereas a small
+# fallback would evict most of a 3.6 TB host's cache. See
+# .buildkite/linux-agents-runbook.md, "Disk-cache GC sizing", and
+# .buildkite/steps/disk-cache-gc-cap.sh.
 build:ci --experimental_disk_cache_gc_max_size=3T
 build:ci --experimental_disk_cache_gc_max_age=60d
 # Disk-cache GC is an idle task. The CI server exits after
