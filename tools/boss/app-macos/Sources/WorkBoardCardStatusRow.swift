@@ -232,9 +232,8 @@ struct WorkCardStatusDetail: View {
             popoverHeader
             if let findingSummary = status.findingSummary, !findingSummary.isEmpty {
                 MergeGateFindingText(findingSummary, textStyle: .callout)
-                    .foregroundStyle(.primary)
-                    .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             if !status.findingDetails.isEmpty {
                 DisclosureGroup("Show details", isExpanded: $showingDetails) {
@@ -256,12 +255,21 @@ struct WorkCardStatusDetail: View {
             } else if case .failed(let message) = status.workerCheck {
                 Text(message).font(.caption).foregroundStyle(.secondary)
             }
-            if status.workerCheck != .checking && !status.detail.isEmpty && status.detail != status.summary {
-                Text(status.detail)
-                    .font(.caption)
-                    .foregroundStyle(status.findingSummary == nil ? .primary : .secondary)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
+            let showsDetailText = !status.detail.isEmpty && status.detail != status.summary
+            if status.workerCheck != .checking && (status.shaComparison != nil || showsDetailText) {
+                VStack(alignment: .leading, spacing: 2) {
+                    if let shaComparison = status.shaComparison {
+                        MergeGateShaComparisonRow(comparison: shaComparison)
+                            .foregroundStyle(status.findingSummary == nil ? .primary : .secondary)
+                    }
+                    if showsDetailText {
+                        Text(status.detail)
+                            .font(.caption)
+                            .foregroundStyle(status.findingSummary == nil ? .primary : .secondary)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             }
         }
     }
@@ -298,6 +306,17 @@ struct WorkCardStatusDetail: View {
     }
 }
 
+private struct MergeGateShaComparisonRow: View {
+    let comparison: WorkMergeIntent.ShaComparison
+
+    var body: some View {
+        Text(MergeGateFindingPresentation.shaComparisonAttributedString(for: comparison, textStyle: .caption))
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .help("\(comparison.approved) → \(comparison.decided)")
+    }
+}
+
 private struct MergeGateFindingDetailLine: View {
     let line: String
 
@@ -314,20 +333,16 @@ private struct MergeGateFindingDetailLine: View {
                 .padding(.top, 4)
                 .frame(maxWidth: .infinity, alignment: .leading)
         case .bullet:
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
+            HStack(alignment: .top, spacing: 6) {
                 Text("•")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 MergeGateFindingText(MergeGateFindingPresentation.bulletText(line), textStyle: .caption)
-                    .foregroundStyle(.primary)
-                    .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         case .body:
             MergeGateFindingText(line, textStyle: .caption)
-                .foregroundStyle(.primary)
-                .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }

@@ -210,7 +210,8 @@ final class WorkCardStatusTests: XCTestCase {
             XCTAssertEqual(merge.popoverTitle, "Merge blocked: review needed")
             XCTAssertEqual(merge.findingSummary, "The approved and repaired patches are too large to compare automatically (198055 bytes).")
             XCTAssertEqual(merge.findingDetails, [])
-            XCTAssertEqual(merge.detail, "97039ca → 8d2a356\nConflict cleared automatically.\nReview state unknown")
+            XCTAssertEqual(merge.shaComparison, .init(approved: "97039ca", decided: "8d2a356"))
+            XCTAssertEqual(merge.detail, "Conflict cleared automatically.\nReview state unknown")
             XCTAssertEqual(task.mergeIntent?.popoverText, reason + "\n97039ca → 8d2a356")
             task.mergeIntent?.automaticMerges = 2
             XCTAssertTrue(status(task, .merge).detail.contains("Re-merged automatically 2×"))
@@ -1114,7 +1115,8 @@ final class WorkCardStatusTests: XCTestCase {
         let ended = status(endedIntent, .merge)
         XCTAssertEqual(ended.popoverTitle, "Merge blocked: review needed")
         XCTAssertNil(ended.findingSummary)
-        XCTAssertTrue(ended.detail.contains("97039ca → 8d2a356"))
+        XCTAssertEqual(ended.shaComparison, .init(approved: "97039ca", decided: "8d2a356"))
+        XCTAssertFalse(ended.detail.contains("97039ca → 8d2a356"))
         assertNoBodyLineRepeatsTitle(ended)
 
         var activeIntent = task()
@@ -1368,9 +1370,10 @@ final class WorkCardStatusTests: XCTestCase {
         ])
         XCTAssertEqual(MergeGateFindingPresentation.lineKind(for: merge.findingDetails[0]), .bullet)
         XCTAssertEqual(MergeGateFindingPresentation.lineKind(for: merge.findingDetails[3]), .body)
+        XCTAssertEqual(merge.shaComparison, .init(approved: "97039ca", decided: "8d2a356"))
         XCTAssertEqual(
             merge.detail,
-            "97039ca → 8d2a356\nConflict cleared automatically.\nAI review: current head not reviewed"
+            "Conflict cleared automatically.\nAI review: current head not reviewed"
         )
         assertNoBodyLineRepeatsTitle(merge)
     }
@@ -1435,29 +1438,143 @@ final class WorkCardStatusTests: XCTestCase {
         )
         XCTAssertFalse(merge.findingSummary?.contains("BEFORE") == true)
         XCTAssertFalse(merge.findingDetails.contains { $0.contains("BEFORE") || $0.contains("AFTER") })
+        XCTAssertEqual(merge.shaComparison, .init(approved: "97039ca", decided: "8d2a356"))
         XCTAssertEqual(
             merge.detail,
-            "97039ca → 8d2a356\nConflict cleared automatically.\nAI review: current head not reviewed"
+            "Conflict cleared automatically.\nAI review: current head not reviewed"
         )
+        XCTAssertEqual(merge.link?.absoluteString, "https://github.com/example/repo/pull/42")
         assertNoBodyLineRepeatsTitle(merge)
     }
 
-    func testBacktickSpansRenderMonospaceWithoutHyphenation() {
-        let input = "Check `operator_question_flags_require_a_complete_question_and_typed_answer` in `tools/boss/engine/core.rs`."
-        let attributed = MergeGateFindingPresentation.attributedString(for: input, textStyle: .caption)
-        let rendered = String(attributed.characters)
-        XCTAssertFalse(rendered.contains("`"))
-        XCTAssertTrue(rendered.contains("operator_\u{200B}question_\u{200B}flags"))
-        XCTAssertTrue(rendered.contains("tools/\u{200B}boss/\u{200B}engine/\u{200B}core.\u{200B}rs"))
-        let ns = NSAttributedString(attributed)
-        let style = ns.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
-        XCTAssertEqual(style?.hyphenationFactor, 0)
+    func testShaComparisonFooterRendersMonospaceRunsAsStructuredPresentationData() {
+        var stale = task()
+        stale.aiReviewState = "not_reviewed"
+        stale.mergeIntent = .init(
+            status: "needs_review",
+            approvedHeadSha: "9876543abcdef",
+            decidedHeadSha: "112233445566",
+            detail: "New commits pushed after approval."
+        )
+        let merge = status(stale, .merge)
+        XCTAssertEqual(merge.shaComparison, .init(approved: "9876543", decided: "1122334"))
+        XCTAssertFalse(merge.detail.contains("9876543 → 1122334"))
+        XCTAssertTrue(merge.detail.contains("New commits pushed after approval."))
+
+        let attributed = MergeGateFindingPresentation.shaComparisonAttributedString(
+            for: WorkMergeIntent.ShaComparison(approved: "97039ca", decided: "8d2a356"),
+            textStyle: .caption
+        )
+        XCTAssertEqual(String(attributed.characters), "97039ca → 8d2a356")
+        XCTAssertFalse(String(attributed.characters).contains("\u{200B}"))
 
         let runs = Array(attributed.runs)
-        let codeRun = runs.first { String(attributed[$0.range].characters).contains("operator_") }
-        XCTAssertEqual(codeRun?.font, .system(.caption, design: .monospaced))
-        XCTAssertFalse(rendered.contains("-fore"))
-        XCTAssertFalse(rendered.contains("be-fore"))
+        XCTAssertEqual(runs.count, 3)
+        XCTAssertEqual(String(attributed[runs[0].range].characters), "97039ca")
+        XCTAssertEqual(runs[0].font, .system(.caption, design: .monospaced))
+        XCTAssertEqual(String(attributed[runs[1].range].characters), " → ")
+        XCTAssertEqual(runs[1].font, .system(.caption))
+        XCTAssertEqual(String(attributed[runs[2].range].characters), "8d2a356")
+        XCTAssertEqual(runs[2].font, .system(.caption, design: .monospaced))
+    }
+
+    func testStructuredMergeGateFindingSkipsLegacyProseHeuristics() {
+        let structuredFinding = """
+        Review before merging: The conflict-fix result changed error handling in `foo.rs`.
+
+        Differences:
+        - Removed check: guards against empty input (`foo.rs`)
+        - Behavior change: returns early; - retains the fallback path. 1. skips the retry loop
+
+        Primary concern:
+        The retry path is bypassed (`foo.rs`).
+
+        Files:
+        - `src/foo.rs`
+        """
+        let parsed = MergeGateFindingPresentation.parse(rawText: structuredFinding, isReviewGate: true)
+        XCTAssertEqual(parsed.summary, "The conflict-fix result changed error handling in `foo.rs`.")
+        XCTAssertEqual(parsed.details, [
+            "Differences:",
+            "- Removed check: guards against empty input (`foo.rs`)",
+            "- Behavior change: returns early; - retains the fallback path. 1. skips the retry loop",
+            "Primary concern:",
+            "The retry path is bypassed (`foo.rs`).",
+            "Files:",
+            "- `src/foo.rs`",
+        ])
+    }
+
+    func testBacktickSpansRenderMonospaceWithoutHyphenationAtNarrowWidths() {
+        let identifier = "test_pull_request_checks_out_verified_github_merge_ref_before_bazel"
+        let expectedSegmented =
+            "test_\u{200B}pull_\u{200B}request_\u{200B}checks_\u{200B}out_\u{200B}verified_\u{200B}github_\u{200B}merge_\u{200B}ref_\u{200B}before_\u{200B}bazel"
+        XCTAssertEqual(
+            MergeGateFindingPresentation.insertBreakOpportunities(in: identifier),
+            expectedSegmented
+        )
+
+        let input = "Removed tests: `\(identifier)` in `.buildkite/steps/ci_test.py`."
+        let ns = MergeGateFindingPresentation.nsAttributedString(for: input, textStyle: .caption)
+        XCTAssertFalse(ns.string.contains("`"))
+        XCTAssertTrue(ns.string.contains(expectedSegmented))
+        XCTAssertTrue(ns.string.contains(".\u{200B}buildkite/\u{200B}steps/\u{200B}ci_\u{200B}test.\u{200B}py"))
+
+        let style = ns.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
+        XCTAssertEqual(style?.hyphenationFactor, 0)
+        XCTAssertEqual(style?.lineBreakMode, .byWordWrapping)
+        XCTAssertEqual(style?.lineBreakStrategy, [])
+
+        let codeRange = (ns.string as NSString).range(of: expectedSegmented)
+        XCTAssertNotEqual(codeRange.location, NSNotFound)
+        let codeFont = ns.attribute(.font, at: codeRange.location, effectiveRange: nil) as? NSFont
+        XCTAssertNotNil(codeFont)
+        XCTAssertTrue(codeFont?.fontDescriptor.symbolicTraits.contains(.monoSpace) == true)
+
+        // Layout-level verification across narrow popover widths: AppKit wraps at
+        // `_` boundaries and never inserts `-` or splits `before` mid-word.
+        let textView = MergeGateFindingNSTextView.makeReadOnly()
+        textView.updateContent(text: "Removed tests: `\(identifier)`", textStyle: .caption, foregroundColor: .labelColor)
+        for width in [CGFloat(220), 260, 300, 360] {
+            let lines = textView.laidOutLines(forWidth: width)
+            XCTAssertGreaterThan(lines.count, 1, "expected wrapping at width \(width)")
+            for line in lines {
+                let visible = MergeGateFindingPresentation.stripBreakOpportunities(from: line)
+                XCTAssertFalse(visible.contains("-"), "unexpected hyphen at width \(width): \(visible)")
+                XCTAssertFalse(visible.hasSuffix("be"), "word split mid-token at width \(width): \(visible)")
+                XCTAssertFalse(visible.hasPrefix("fore"), "word split mid-token at width \(width): \(visible)")
+            }
+            let rejoined = MergeGateFindingPresentation.stripBreakOpportunities(from: lines.joined())
+            XCTAssertEqual(rejoined, "Removed tests: \(identifier)")
+        }
+    }
+
+    func testCopyingMergeGateFindingStripsZeroWidthSpaces() {
+        let identifier = "test_pull_request_checks_out_verified_github_merge_ref_before_bazel"
+        let path = ".buildkite/steps/ci_test.py"
+        let input = "Removed tests: `\(identifier)` in `\(path)`."
+
+        let textView = MergeGateFindingNSTextView.makeReadOnly()
+        textView.updateContent(text: input, textStyle: .caption, foregroundColor: .labelColor)
+        XCTAssertTrue(textView.string.contains("\u{200B}"), "displayed text carries break opportunities")
+
+        // Select just the identifier (including its internal U+200B break opportunities) and copy.
+        let segmentedIdentifier = MergeGateFindingPresentation.insertBreakOpportunities(in: identifier)
+        let idRange = (textView.string as NSString).range(of: segmentedIdentifier)
+        XCTAssertNotEqual(idRange.location, NSNotFound)
+        textView.setSelectedRange(idRange)
+
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        XCTAssertTrue(textView.writeSelection(to: pasteboard, types: [.string]))
+        XCTAssertEqual(pasteboard.string(forType: .string), identifier)
+        XCTAssertFalse(pasteboard.string(forType: .string)?.contains("\u{200B}") == true)
+
+        // Select the entire line and copy.
+        textView.setSelectedRange(NSRange(location: 0, length: (textView.string as NSString).length))
+        XCTAssertTrue(textView.writeSelection(to: pasteboard, types: [.string]))
+        XCTAssertEqual(pasteboard.string(forType: .string), "Removed tests: \(identifier) in \(path).")
+        XCTAssertFalse(pasteboard.string(forType: .string)?.contains("\u{200B}") == true)
     }
 
     func testDependencyBlockedRevisionNamesPrTitleStateAndClickableLink() {

@@ -917,25 +917,54 @@ struct WorkMergeIntent: Hashable {
         isActive && !inMergingSection ? (detail ?? "Merge requested") : nil
     }
 
+    /// Short SHAs compared when an ended merge intent evaluated a newer head.
+    struct ShaComparison: Hashable {
+        let approved: String
+        let decided: String
+    }
+
+    var shaComparison: ShaComparison? {
+        guard let approved = approvedHeadSha, let decided = decidedHeadSha, approved != decided else {
+            return nil
+        }
+        return ShaComparison(approved: Self.short(approved), decided: Self.short(decided))
+    }
+
     /// The popover's "Merge request" row: the engine's sentence for an ended
     /// request, or the head a standing one was made for, then the two heads
     /// when a decision compared them and any automatic re-merges.
     var popoverText: String {
-        var lines: [String] = []
-        if isActive {
-            lines.append(approvedHeadSha.map { "Requested for \(Self.short($0)), still standing" } ?? "Requested, still standing")
-        } else {
-            lines.append(detail ?? "Ended: \(status.replacingOccurrences(of: "_", with: " "))")
-        }
-        return ([lines.joined(separator: "\n")] + popoverDetailLines).joined(separator: "\n")
+        popoverText(includeShaComparison: true)
+    }
+
+    /// Same as `popoverText`, omitting the SHA comparison line when the caller
+    /// renders `shaComparison` in a dedicated monospaced row.
+    var popoverTextWithoutShaComparison: String {
+        popoverText(includeShaComparison: false)
+    }
+
+    private func popoverText(includeShaComparison: Bool) -> String {
+        let headLine = isActive
+            ? (approvedHeadSha.map { "Requested for \(Self.short($0)), still standing" } ?? "Requested, still standing")
+            : (detail ?? "Ended: \(status.replacingOccurrences(of: "_", with: " "))")
+        let detailLines = includeShaComparison ? popoverDetailLines : popoverDetailLinesWithoutShaComparison
+        return ([headLine] + detailLines).joined(separator: "\n")
     }
 
     /// Metadata that supplements a merge reason already presented by the caller.
     var popoverDetailLines: [String] {
         var lines: [String] = []
-        if let approved = approvedHeadSha, let decided = decidedHeadSha, approved != decided {
-            lines.append("\(Self.short(approved)) → \(Self.short(decided))")
+        if let shaComparison {
+            lines.append("\(shaComparison.approved) → \(shaComparison.decided)")
         }
+        lines.append(contentsOf: popoverDetailLinesWithoutShaComparison)
+        return lines
+    }
+
+    /// Metadata excluding the SHA comparison line, for callers rendering
+    /// `shaComparison` separately.
+    var popoverDetailLinesWithoutShaComparison: [String] {
+        var lines: [String] = []
         if automaticMerges > 0 {
             lines.append("Re-merged automatically \(automaticMerges)×")
         }

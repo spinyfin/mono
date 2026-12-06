@@ -141,6 +141,7 @@ struct WorkCardStatus: Equatable, Identifiable {
     var workerCount: Int? = nil
     var position: Int? = nil
     var detail: String = ""
+    var shaComparison: WorkMergeIntent.ShaComparison? = nil
     var findingSummary: String? = nil
     var findingDetails: [String] = []
     var link: URL? = nil
@@ -573,8 +574,10 @@ struct WorkCardStatus: Equatable, Identifiable {
         } else {
             nil
         }
+        result.shaComparison = task.mergeIntent?.shaComparison
         let intentDetail = presentsEndedIntentFinding
-            ? task.mergeIntent?.popoverDetailLines.joined(separator: "\n") : task.mergeIntent?.popoverText
+            ? task.mergeIntent?.popoverDetailLinesWithoutShaComparison.joined(separator: "\n")
+            : task.mergeIntent?.popoverTextWithoutShaComparison
         var detailLines: [String] = unrequested ? ["Merge has not been requested yet."] : []
         detailLines.append(contentsOf: [
             queue?.disarmError,
