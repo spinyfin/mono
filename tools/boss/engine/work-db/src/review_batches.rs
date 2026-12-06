@@ -326,7 +326,7 @@ pub(super) fn map_review_batch(row: &Row<'_>) -> rusqlite::Result<ReviewBatch> {
     })
 }
 
-fn map_review_batch_member(row: &Row<'_>) -> rusqlite::Result<ReviewBatchMember> {
+pub(super) fn map_review_batch_member(row: &Row<'_>) -> rusqlite::Result<ReviewBatchMember> {
     Ok(ReviewBatchMember {
         id: row.get(0)?,
         batch_id: row.get(1)?,

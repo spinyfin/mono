@@ -803,6 +803,14 @@ impl WorkDb {
         rows.map(|r| r.map_err(Into::into)).collect()
     }
 
+    /// Look up one `worker_proposals` row by id, returning `Ok(None)` when no
+    /// row exists. Callers that treat a missing id as an error should use
+    /// [`Self::get_worker_proposal`].
+    pub fn find_worker_proposal(&self, id: &str) -> Result<Option<WorkerProposal>> {
+        let conn = self.connect()?;
+        find_worker_proposal_by_id(&conn, id)
+    }
+
     /// Coordinator-facing read: one `worker_proposals` row by id — the full
     /// stored record (payload, disposition, decision reason) behind
     /// `bossctl work proposals show`. Errs when no such proposal exists, matching

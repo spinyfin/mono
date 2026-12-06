@@ -1460,11 +1460,28 @@ async fn dispatch(cli: Cli) -> Result<()> {
             action: review::ReviewAction::Show { work_item, state_root },
         } => review::review_show(cli.json, state_root, work_item),
         Command::Review {
-            action: review::ReviewAction::Batches { work_item, state_root },
-        } => review::review_batches(cli.json, state_root, work_item),
+            action:
+                review::ReviewAction::Batches {
+                    work_item,
+                    reports,
+                    state_root,
+                },
+        } => review::review_batches(cli.json, state_root, work_item, reports),
         Command::Review {
-            action: review::ReviewAction::LiveBatches { limit, state_root },
-        } => review::review_live_batches(cli.json, state_root, limit),
+            action:
+                review::ReviewAction::Report {
+                    proposal_or_member_id,
+                    state_root,
+                },
+        } => review::review_report(cli.json, state_root, proposal_or_member_id),
+        Command::Review {
+            action:
+                review::ReviewAction::LiveBatches {
+                    limit,
+                    reports,
+                    state_root,
+                },
+        } => review::review_live_batches(cli.json, state_root, limit, reports),
         Command::Review {
             action:
                 review::ReviewAction::Stats {
