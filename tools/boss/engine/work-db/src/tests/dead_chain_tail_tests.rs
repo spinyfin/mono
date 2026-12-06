@@ -319,3 +319,251 @@ fn later_revision_dispatches_past_dead_writer_when_parent_ci_is_unknown() {
         Some(boss_protocol::ReviewSection::InRevision)
     );
 }
+
+/// Once the first revision pushes and settles in `in_review` (either via PR
+/// completion or no-op completion), the second revision's same-chain `blocks`
+/// edge is removed, it leaves `--blocked-by-deps`, and its execution promotes
+/// to `ready` and can be claimed for dispatch. A subsequent revision created
+/// afterwards starts ungated immediately.
+#[test]
+fn second_revision_dispatches_and_clears_edge_once_first_pushes_to_in_review() {
+    for completion_mode in ["pushed", "noop"] {
+        let db = WorkDb::open(temp_db_path(&format!("rev-in-review-{completion_mode}"))).unwrap();
+        let product_id = make_revision_product(&db, &format!("rev-in-review-{completion_mode}"));
+        let pr_url = "https://github.com/spinyfin/mono/pull/6813";
+        let parent_id = make_in_review_chore(&db, &product_id, pr_url);
+
+        let (first, second) = later_revision_blocked_on_live_writer(&db, &parent_id);
+        {
+            let conn = db.connect().unwrap();
+            assert!(
+                crate::dep_helpers::compute_gated_work_item_ids(&conn)
+                    .unwrap()
+                    .contains(&second.id),
+                "{completion_mode}: second revision is gated while first is live"
+            );
+        }
+
+        let first_exec = ready_revision_execution(&db, &first.id);
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET status = 'running' WHERE id = ?1",
+                [&first_exec.id],
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute("UPDATE tasks SET status = 'active' WHERE id = ?1", [&first.id])
+            .unwrap();
+
+        if completion_mode == "pushed" {
+            db.record_worker_pr_completion(
+                &first_exec.id,
+                pr_url,
+                Some("abc1234"),
+                Some("Pushed revision fix"),
+                WorkerPrCompletionTarget::InReview,
+                None,
+            )
+            .unwrap()
+            .expect("first revision completion");
+        } else {
+            db.record_worker_no_op_completion(&first_exec.id, "Already satisfied on branch", None)
+                .unwrap()
+                .expect("first revision noop completion");
+        }
+
+        assert_eq!(
+            revision_row(&db, &first.id).status,
+            if completion_mode == "pushed" {
+                TaskStatus::InReview
+            } else {
+                TaskStatus::Done
+            }
+        );
+        let second_after = revision_row(&db, &second.id);
+        assert_eq!(
+            second_after.status,
+            TaskStatus::Todo,
+            "{completion_mode}: second revision must unblock to todo"
+        );
+        assert!(second_after.blocked_reason.is_none());
+        assert!(db.gating_prereqs_for(&second.id).unwrap().is_empty());
+
+        let deps_after = db
+            .list_dependencies(ListDependenciesInput {
+                work_item: second.id.clone(),
+                direction: Some(DependencyDirection::Prereqs),
+            })
+            .unwrap();
+        assert!(
+            deps_after.prerequisites.is_empty(),
+            "{completion_mode}: satisfied same-chain prior-revision blocks edge must be cleared, got {deps_after:?}"
+        );
+        {
+            let conn = db.connect().unwrap();
+            assert!(
+                !crate::dep_helpers::compute_gated_work_item_ids(&conn)
+                    .unwrap()
+                    .contains(&second.id),
+                "{completion_mode}: second revision must not appear in compute_gated_work_item_ids"
+            );
+        }
+
+        let second_exec = ready_revision_execution(&db, &second.id);
+        assert_eq!(
+            db.claim_execution_for_dispatch(&second_exec.id).unwrap(),
+            DispatchClaimOutcome::Won,
+            "{completion_mode}: second revision must win dispatch claim"
+        );
+
+        // Settle second to in_review as well and verify a third revision starts ungated.
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+                [&second_exec.id],
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&second.id])
+            .unwrap();
+
+        let checker = FakePrStateChecker::always(PrOpenState::Open);
+        let third = db.create_revision(revision_input(&parent_id), &checker).unwrap();
+        assert_eq!(third.status, TaskStatus::Todo);
+        assert!(
+            db.list_dependencies(ListDependenciesInput {
+                work_item: third.id.clone(),
+                direction: Some(DependencyDirection::Prereqs),
+            })
+            .unwrap()
+            .prerequisites
+            .is_empty()
+        );
+        let _ = ready_revision_execution(&db, &third.id);
+    }
+}
+
+/// Startup/sweep reconciliation clears pre-existing `blocks` edges onto
+/// already-settled same-chain revisions while preserving edges onto another
+/// chore's open PR.
+#[test]
+fn reconcile_same_chain_revision_edges_clears_stuck_prior_revision_without_touching_external_chore_pr_edge() {
+    let db = WorkDb::open(temp_db_path("reconcile-same-chain-edges")).unwrap();
+    let product_id = make_revision_product(&db, "reconcile-same-chain-edges");
+    let parent_a = make_chore_root(&db, &product_id, "Parent PR A");
+    let parent_b = make_chore_root(&db, &product_id, "Parent PR B");
+    let external_chore = make_chore_root(&db, &product_id, "External open PR chore");
+    {
+        let conn = db.connect().unwrap();
+        for (id, url) in [
+            (&parent_a, "https://github.com/spinyfin/mono/pull/6814"),
+            (&parent_b, "https://github.com/spinyfin/mono/pull/6815"),
+            (&external_chore, "https://github.com/spinyfin/mono/pull/6816"),
+        ] {
+            conn.execute(
+                "UPDATE tasks SET status = 'in_review', pr_url = ?2 WHERE id = ?1",
+                rusqlite::params![id, url],
+            )
+            .unwrap();
+        }
+    }
+
+    // Chain A: r_a2 is stuck solely behind an already-in_review r_a1.
+    let (r_a1, r_a2) = later_revision_blocked_on_live_writer(&db, &parent_a);
+    // Chain B: r_b2 has BOTH a stale edge to already-in_review r_b1 AND an
+    // external prerequisite edge to `external_chore` (whose PR is still open).
+    let (r_b1, r_b2) = later_revision_blocked_on_live_writer(&db, &parent_b);
+    db.add_dependency(AddDependencyInput {
+        dependent: r_b2.id.clone(),
+        prerequisite: external_chore.clone(),
+        relation: None,
+    })
+    .unwrap();
+
+    // Simulate pre-existing DB state where r_a1 and r_b1 already pushed and
+    // reached in_review without cleaning up their downstream edges.
+    {
+        let conn = db.connect().unwrap();
+        for rev_id in [&r_a1.id, &r_b1.id] {
+            conn.execute(
+                "UPDATE work_executions SET status = 'completed' WHERE work_item_id = ?1",
+                [rev_id],
+            )
+            .unwrap();
+            conn.execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [rev_id])
+                .unwrap();
+        }
+    }
+
+    let (edges_cleared, dependents_unblocked) = db.reconcile_same_chain_revision_edges().unwrap();
+    assert_eq!(edges_cleared, 2, "both stale prior-revision edges must be cleared");
+    assert_eq!(
+        dependents_unblocked, 1,
+        "only r_a2 unblocks; r_b2 still waits on external_chore"
+    );
+
+    // Chain A: r_a2 unblocked and ready, with zero remaining prerequisites.
+    assert_eq!(revision_row(&db, &r_a2.id).status, TaskStatus::Todo);
+    let _ = ready_revision_execution(&db, &r_a2.id);
+    assert!(
+        db.list_dependencies(ListDependenciesInput {
+            work_item: r_a2.id.clone(),
+            direction: Some(DependencyDirection::Prereqs),
+        })
+        .unwrap()
+        .prerequisites
+        .is_empty()
+    );
+
+    // Chain B: prior-revision edge r_b1 is gone, external_chore edge remains intact.
+    let b2_prereqs = db
+        .list_dependencies(ListDependenciesInput {
+            work_item: r_b2.id.clone(),
+            direction: Some(DependencyDirection::Prereqs),
+        })
+        .unwrap()
+        .prerequisites;
+    assert_eq!(b2_prereqs.len(), 1);
+    assert_eq!(b2_prereqs[0].prerequisite_id, external_chore);
+    assert_eq!(revision_row(&db, &r_b2.id).status, TaskStatus::Blocked);
+    assert_eq!(
+        revision_row(&db, &r_b2.id).blocked_reason.as_deref(),
+        Some("dependency")
+    );
+}
+
+/// A dead-halted `blocked` prerequisite revision can still be revived later
+/// (for example via a resume answer), so `reconcile_same_chain_revision_edges`
+/// must NOT delete its persisted `blocks` edge; it remains non-gating via
+/// `dead_same_chain_revision_writer` in `gating_prereqs_for`.
+#[test]
+fn dead_halted_blocked_prerequisite_edge_is_not_deleted_by_reconciliation() {
+    let db = WorkDb::open(temp_db_path("dead-halted-edge-preserved")).unwrap();
+    let product_id = make_revision_product(&db, "dead-halted-edge-preserved");
+    let parent_id = make_in_review_chore(&db, &product_id, "https://github.com/spinyfin/mono/pull/6817");
+
+    let (first, second) = later_revision_blocked_on_live_writer(&db, &parent_id);
+    park_dead_writer(&db, &first.id, "worker_failed");
+
+    let (edges_cleared, _) = db.reconcile_same_chain_revision_edges().unwrap();
+    assert_eq!(
+        edges_cleared, 0,
+        "dead-halted blocked prerequisite edge must be preserved rather than deleted"
+    );
+    assert!(
+        db.gating_prereqs_for(&second.id).unwrap().is_empty(),
+        "dead_same_chain_revision_writer still relaxes gating for the later revision"
+    );
+    let deps_after = db
+        .list_dependencies(ListDependenciesInput {
+            work_item: second.id.clone(),
+            direction: Some(DependencyDirection::Prereqs),
+        })
+        .unwrap();
+    assert_eq!(deps_after.prerequisites.len(), 1);
+    assert_eq!(deps_after.prerequisites[0].prerequisite_id, first.id);
+}

@@ -76,69 +76,90 @@ pub(crate) fn restart_after_answer_from(
         now,
         suppress_start,
         background_admission,
+        resume_by_disposition,
     } = options;
     let description = format!("{}{block}", task.description);
     super::super::description_guard::validate_description_update(&task.description, &description, false)?;
     let actor = attribution.actor;
     let basis = attribution.basis("restart_after_answer");
-    // Progression consumes its own answers; ordinary dispatch must not replace it.
+    // Progression consumes its own policy answers; ordinary dispatch must not
+    // replace it unless the owner explicitly selected a `resume` disposition on
+    // an action/disposition card for an item without a primary PR in review.
     let asked_by_progression =
         query_execution(tx, &question.execution_id)?.is_some_and(|asking| asking.kind == ExecutionKind::Progression);
     if asked_by_progression {
         let has_pr = crate::dispatch_admission::primary_pr_awaits_review(tx, &task.id)?;
-        let restore = |property: &str| -> Result<Option<String>> {
-            Ok(tx
-                .query_row(
-                    "SELECT old_value FROM task_status_audit WHERE work_item_id = ?1
-                 AND property = ?2 AND operation_id = (
-                     SELECT operation_id FROM task_status_audit
-                     WHERE work_item_id = ?1 AND property = 'blocked_reason'
-                       AND new_value = 'awaiting_operator_answer' AND basis = 'progression_question'
-                     ORDER BY id DESC LIMIT 1) ORDER BY id DESC LIMIT 1",
-                    params![task.id, property],
-                    |row| row.get::<_, Option<String>>(0),
-                )
-                .optional()?
-                .flatten())
-        };
-        let status = if has_pr {
-            "in_review".to_owned()
-        } else {
-            restore("status")?.unwrap_or_else(|| task.status.as_str().into())
-        };
-        let reason = if has_pr { None } else { restore("blocked_reason")? };
-        let autostart = restore("autostart")?.unwrap_or_else(|| "0".into());
+        if has_pr || !resume_by_disposition {
+            let restore = |property: &str| -> Result<Option<String>> {
+                Ok(tx
+                    .query_row(
+                        "SELECT old_value FROM task_status_audit WHERE work_item_id = ?1
+                     AND property = ?2 AND operation_id = (
+                         SELECT operation_id FROM task_status_audit
+                         WHERE work_item_id = ?1 AND property = 'blocked_reason'
+                           AND new_value = 'awaiting_operator_answer' AND basis = 'progression_question'
+                         ORDER BY id DESC LIMIT 1) ORDER BY id DESC LIMIT 1",
+                        params![task.id, property],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .optional()?
+                    .flatten())
+            };
+            let status = if has_pr {
+                "in_review".to_owned()
+            } else {
+                restore("status")?.unwrap_or_else(|| task.status.as_str().into())
+            };
+            let reason = if has_pr { None } else { restore("blocked_reason")? };
+            let autostart = restore("autostart")?.unwrap_or_else(|| "0".into());
+            crate::task_status_audit::execute(
+                tx,
+                &basis,
+                actor,
+                "UPDATE tasks SET description = ?2, status = ?5, blocked_reason = ?6,
+                 blocked_detail = NULL, dispatch_failed_reason = ?7, autostart = ?8,
+                 last_status_actor = ?4, updated_at = ?3 WHERE id = ?1
+                 AND deleted_at IS NULL AND status NOT IN ('done', 'archived')",
+                params![
+                    task.id,
+                    description,
+                    now,
+                    actor,
+                    status,
+                    reason,
+                    restore("dispatch_failed_reason")?,
+                    autostart
+                ],
+            )?;
+            return Ok(RestartAfterAnswer::none());
+        }
+    }
+    let clear_resume_halt = resume_by_disposition && !background_admission;
+    if clear_resume_halt {
         crate::task_status_audit::execute(
             tx,
             &basis,
             actor,
-            "UPDATE tasks SET description = ?2, status = ?5, blocked_reason = ?6,
-             blocked_detail = NULL, dispatch_failed_reason = ?7, autostart = ?8,
-             last_status_actor = ?4, updated_at = ?3 WHERE id = ?1
-             AND deleted_at IS NULL AND status NOT IN ('done', 'archived')",
-            params![
-                task.id,
-                description,
-                now,
-                actor,
-                status,
-                reason,
-                restore("dispatch_failed_reason")?,
-                autostart
-            ],
+            "UPDATE tasks SET description = ?2, status = 'todo', blocked_reason = NULL,
+             blocked_detail = NULL, dispatch_failed_reason = NULL, dispatch_failed_error = NULL,
+             dispatch_failed_at = NULL, autostart = 1, last_status_actor = ?4, updated_at = ?3 WHERE id = ?1",
+            params![task.id, description, now, actor],
         )?;
-        return Ok(RestartAfterAnswer::none());
+    } else {
+        crate::task_status_audit::execute(
+            tx,
+            &basis,
+            actor,
+            "UPDATE tasks SET description = ?2, status = 'todo', blocked_reason = NULL,
+             blocked_detail = NULL, autostart = 1, last_status_actor = ?4, updated_at = ?3 WHERE id = ?1",
+            params![task.id, description, now, actor],
+        )?;
     }
-    crate::task_status_audit::execute(
-        tx,
-        &basis,
-        actor,
-        "UPDATE tasks SET description = ?2, status = 'todo', blocked_reason = NULL,
-         blocked_detail = NULL, autostart = 1, last_status_actor = ?4, updated_at = ?3 WHERE id = ?1",
-        params![task.id, description, now, actor],
-    )?;
     if !parking::upkeep_eligible(tx, &task.id)? {
         return Ok(RestartAfterAnswer::none());
+    }
+    if clear_resume_halt {
+        crate::dispatch_admission::resolve_deliberate_park_attention(tx, &task.id)?;
     }
     if !deps::gating_prereqs_for(tx, &task.id)?.is_empty() {
         maybe_engine_block_dependent(pending, tx, &task.id, now)?;

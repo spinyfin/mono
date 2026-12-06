@@ -500,6 +500,10 @@ pub(super) struct RestartOptions<'a> {
     /// True for background coordinator answers: never inherit force-launch
     /// lineage or operator-forced admission on ready or gated continuations.
     pub background_admission: bool,
+    /// Owner selected an unbound `ChoiceDisposition::Resume` option on an
+    /// action/disposition card, so even a progression-raised question resumes
+    /// and re-dispatches the item directly instead of restoring its stuck state.
+    pub resume_by_disposition: bool,
 }
 
 impl<'a> RestartOptions<'a> {
@@ -508,11 +512,17 @@ impl<'a> RestartOptions<'a> {
             now,
             suppress_start,
             background_admission: false,
+            resume_by_disposition: false,
         }
     }
 
     pub(super) fn with_background_admission(mut self, background_admission: bool) -> Self {
         self.background_admission = background_admission;
+        self
+    }
+
+    pub(super) fn with_resume_by_disposition(mut self, resume_by_disposition: bool) -> Self {
+        self.resume_by_disposition = resume_by_disposition;
         self
     }
 }

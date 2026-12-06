@@ -931,6 +931,7 @@ pub(super) fn apply_item_answer_in_tx(
                  description = description || ?2, updated_at = ?3, last_status_actor = ?4 WHERE id = ?1",
                 params![task.id, format!("\n\n{block}"), ctx.now, ctx.actor],
             )?;
+            cascade_dependents_after_prereq_status_change(pending, tx, &task.id, "in_review", ctx.now)?;
             stage_task_board_change(pending, tx, &task.id)?;
             let root = chain_helpers::chain_root(tx, &task.id)?;
             stage_task_board_change(pending, tx, &root)?;
@@ -938,13 +939,21 @@ pub(super) fn apply_item_answer_in_tx(
         }
         (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. }) => {
             let block = choice_block(&question.question, value, &timestamp);
+            let resume_by_disposition = crate::answer_actions::resume_disposition_starts_item(
+                tx,
+                proposal_id,
+                &question.question,
+                ctx.disposition,
+            )?;
             let restart = restart_after_answer_from(
                 pending,
                 tx,
                 task,
                 &question.question,
                 &block,
-                RestartOptions::new(ctx.now, suppress_start).with_background_admission(ctx.background_admission),
+                RestartOptions::new(ctx.now, suppress_start)
+                    .with_background_admission(ctx.background_admission)
+                    .with_resume_by_disposition(resume_by_disposition),
                 attribution,
             )?;
             effect.minted_execution = restart.minted;
