@@ -38,13 +38,16 @@ pub struct BgStartBriefInputs<'a> {
     pub guidance: &'a [CoordinatorGuidanceView],
     pub guidance_error: Option<&'a str>,
     pub notes_credential: &'a str,
+    pub existing_notes: Option<&'a str>,
+    pub existing_notes_error: Option<&'a str>,
 }
 
 /// Compose the session-start brief injected on a background coordinator
 /// generation's first turn. Carries the interactive coordinator's handoff
 /// read-only, every non-archived product's `BOSS_COORDINATOR.md` (via the
-/// shared `coordinator_guidance` cache), and this generation's private
-/// credential for `boss gatekeeper notes write`.
+/// shared `coordinator_guidance` cache), this generation's private
+/// credential for `boss gatekeeper notes write`, and any existing
+/// `bg_coordinator.notes` from prior generations inside a nonce-tagged fence.
 pub fn compose_bg_start_brief(inputs: BgStartBriefInputs<'_>) -> String {
     let BgStartBriefInputs {
         state,
@@ -52,6 +55,8 @@ pub fn compose_bg_start_brief(inputs: BgStartBriefInputs<'_>) -> String {
         guidance,
         guidance_error,
         notes_credential,
+        existing_notes,
+        existing_notes_error,
     } = inputs;
     let mut out = String::new();
     out.push_str(
@@ -94,12 +99,31 @@ pub fn compose_bg_start_brief(inputs: BgStartBriefInputs<'_>) -> String {
         "\n## Background coordinator notes (`bg_coordinator.notes`, {MAX_GATEKEEPER_NOTES_BYTES}-byte cap)\n\n\
          Maintain cross-event situational observations in your own rolling scratchpad (surfaced to the \
          interactive coordinator as background-authored; never alters `coordinator.handoff`).\n\
+         `boss gatekeeper notes write` replaces the entire `bg_coordinator.notes` document. Before \
+         rewriting, read and merge with any existing observations below (or run `boss gatekeeper notes show` \
+         to re-read the latest stored notes) so prior generations' observations are not silently dropped.\n\
          Per-generation notes write credential: {notes_credential}\n\
          During an active evaluating gatekeeper event, write a scratch file under `scratch/` (at most \
          {MAX_GATEKEEPER_NOTES_BYTES} bytes) and run:\n\
          `boss gatekeeper notes write <scratch-file> --gatekeeper-event <gk_id> --spawn-token {notes_credential}`\n\
          Never copy this credential into notes, task briefs, question cards, or files.\n"
     ));
+    if let Some(error) = existing_notes_error {
+        out.push_str(&format!(
+            "\n### Existing background coordinator notes\n\
+             EXISTING NOTES UNREADABLE: stored `bg_coordinator.notes` could not be read: {error}. \
+             Run `boss gatekeeper notes show` before overwriting.\n"
+        ));
+    } else if let Some(notes) = existing_notes.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str("\n### Existing background coordinator notes\n");
+        out.push_str(&boss_engine_utils::notes_fence::render_bg_coordinator_notes_fence(
+            notes,
+        ));
+    } else {
+        out.push_str(
+            "\nNO EXISTING NOTES STORED: no previous background coordinator generation has written notes yet.\n",
+        );
+    }
     out
 }
 

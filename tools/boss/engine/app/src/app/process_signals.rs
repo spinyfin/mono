@@ -1,26 +1,10 @@
 //! Process-liveness and OS-signal helpers used across the app module:
-//! constant-time token comparison, pid-ancestry trust checks, and the
-//! SIGTERM/SIGKILL reap paths used both by the pane-release flow and by
-//! engine shutdown.
+//! pid-ancestry trust checks, and the SIGTERM/SIGKILL reap paths used both by
+//! the pane-release flow and by engine shutdown.
 //!
 //! Split out of `server.rs`; pure structural move — no behavioural change.
 
 use super::*;
-
-/// Constant-time byte comparison. Used by the shutdown-RPC token
-/// gate so a wrong-length or wrong-content token can't be inferred
-/// from response timing — the same costs as the real comparison,
-/// regardless of where the mismatch lands.
-pub(super) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut acc: u8 = 0;
-    for (x, y) in a.iter().zip(b.iter()) {
-        acc |= x ^ y;
-    }
-    acc == 0
-}
 
 /// Walk up `pid`'s process tree (bounded depth) checking whether
 /// any ancestor matches one of `trust_roots`. Used to implement

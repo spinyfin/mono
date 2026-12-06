@@ -173,10 +173,11 @@ pub use server::{ServeOverrides, process_is_alive, run, serve, serve_with_merge_
 
 use isolation::IsolationPaths;
 
-// Re-import process-signal helpers so child modules can access them via `use super::*`.
+// Re-import shared token comparison and process-signal helpers so child modules can access them via `use super::*`.
+use boss_engine_utils::token::constant_time_eq;
 use process_signals::{
-    constant_time_eq, current_parent_pid, is_descendant_of_any, reap_worker_process_tree,
-    register_app_session_trust_ok, resolve_status_actor, resolve_write_basis, signal_shell_pids,
+    current_parent_pid, is_descendant_of_any, reap_worker_process_tree, register_app_session_trust_ok,
+    resolve_status_actor, resolve_write_basis, signal_shell_pids,
 };
 
 // Re-import pane-op error types for child test modules.

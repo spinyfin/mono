@@ -16,6 +16,7 @@ pub mod host;
 pub mod iso8601;
 pub mod json_extract;
 pub mod local_time;
+pub mod notes_fence;
 pub mod process_args;
 pub mod quoted_field;
 pub mod reset_time;

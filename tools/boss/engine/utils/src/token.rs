@@ -16,6 +16,22 @@ pub fn generate_token() -> String {
     generate_secure_token().expect("OS entropy unavailable for authentication token")
 }
 
+/// Constant-time byte comparison for secret tokens and credentials.
+///
+/// Returns `false` immediately on length mismatch; otherwise compares every
+/// byte without early exit so response timing does not leak where a mismatch
+/// occurred.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut acc: u8 = 0;
+    for (x, y) in a.iter().zip(b.iter()) {
+        acc |= x ^ y;
+    }
+    acc == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -32,5 +48,16 @@ mod tests {
         let a = generate_token();
         let b = generate_token();
         assert_ne!(a, b, "two consecutive draws collided — RNG broken?");
+    }
+
+    #[test]
+    fn constant_time_eq_compares_bytes_accurately() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(b"secret-token", b"secret-token"));
+        assert!(!constant_time_eq(b"secret-token", b"Secret-token"));
+        assert!(!constant_time_eq(b"secret-token", b"secret-tokeN"));
+        assert!(!constant_time_eq(b"short", b"longer"));
+        assert!(!constant_time_eq(b"", b"nonempty"));
+        assert!(!constant_time_eq(b"nonempty", b""));
     }
 }

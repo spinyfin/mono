@@ -128,22 +128,18 @@ fn withdraw_unbound_question(conn: &Connection, event: &boss_protocol::Gatekeepe
     Ok(())
 }
 
+/// Metadata key storing the background coordinator's rolling scratchpad.
+pub const BG_COORDINATOR_NOTES_KEY: &str = "bg_coordinator.notes";
+
 /// Maximum size in bytes of the background coordinator's rolling scratchpad
 /// (`metadata["bg_coordinator.notes"]`).
 pub const MAX_GATEKEEPER_NOTES_BYTES: usize = 8 * 1024;
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut acc: u8 = 0;
-    for (x, y) in a.iter().zip(b.iter()) {
-        acc |= x ^ y;
-    }
-    acc == 0
-}
-
 impl WorkDb {
+    pub fn gatekeeper_notes(&self) -> Result<String> {
+        Ok(self.get_metadata(BG_COORDINATOR_NOTES_KEY)?.unwrap_or_default())
+    }
+
     pub fn gatekeeper_event_detail(&self, event_id: &str) -> Result<GatekeeperEventDetail> {
         let mut event = self
             .get_gatekeeper_event(event_id)?
@@ -187,8 +183,8 @@ impl WorkDb {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let notes = conn
                 .query_row(
-                    "SELECT value FROM metadata WHERE key = 'bg_coordinator.notes'",
-                    [],
+                    "SELECT value FROM metadata WHERE key = ?1",
+                    [BG_COORDINATOR_NOTES_KEY],
                     |row| row.get(0),
                 )
                 .optional()?
@@ -203,8 +199,8 @@ impl WorkDb {
     }
 
     pub fn write_gatekeeper_notes(&self, binding: &GatekeeperBinding, credential: &str, body: &str) -> Result<()> {
-        let credential_ok =
-            !binding.spawn_token.is_empty() && constant_time_eq(binding.spawn_token.as_bytes(), credential.as_bytes());
+        let credential_ok = !binding.spawn_token.is_empty()
+            && boss_engine_utils::token::constant_time_eq(binding.spawn_token.as_bytes(), credential.as_bytes());
         if !credential_ok {
             return Err(refuse(Refusal::Scope, "Notes require the current session credential."));
         }
@@ -213,9 +209,9 @@ impl WorkDb {
         }
         self.gatekeeper_transaction(binding, |tx, _, event| {
             tx.execute(
-                "INSERT INTO metadata (key, value) VALUES ('bg_coordinator.notes', ?1)
+                "INSERT INTO metadata (key, value) VALUES (?1, ?2)
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                [body],
+                params![BG_COORDINATOR_NOTES_KEY, body],
             )?;
             Ok((
                 (),

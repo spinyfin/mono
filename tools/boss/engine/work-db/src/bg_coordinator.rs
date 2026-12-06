@@ -27,7 +27,11 @@ pub struct BgCoordinatorRecord {
     #[builder(default)]
     pub start_brief_delivered: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_brief_intent_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_delivered_handoff_write_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_delivered_handoff_intent_id: Option<u64>,
 }
 
 /// One durable gatekeeper event resolved by a background coordinator generation.
@@ -67,7 +71,9 @@ impl WorkDb {
         &self,
         generation_id: &str,
         start_brief_delivered: bool,
+        start_brief_intent_id: Option<u64>,
         last_delivered_handoff_write_id: Option<&str>,
+        last_delivered_handoff_intent_id: Option<u64>,
     ) -> Result<bool> {
         let Some(mut record) = self.bg_coordinator_record()? else {
             return Ok(false);
@@ -76,7 +82,9 @@ impl WorkDb {
             return Ok(false);
         }
         record.start_brief_delivered = start_brief_delivered;
+        record.start_brief_intent_id = start_brief_intent_id;
         record.last_delivered_handoff_write_id = last_delivered_handoff_write_id.map(str::to_owned);
+        record.last_delivered_handoff_intent_id = last_delivered_handoff_intent_id;
         self.save_bg_coordinator_record(&record)?;
         Ok(true)
     }
