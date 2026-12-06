@@ -1095,6 +1095,38 @@ final class WorkCardStatusTests: XCTestCase {
         assertNoBodyLineRepeatsTitle(rev)
     }
 
+    func testRevisionStatusSummaryKeepsPrerequisiteActions() {
+        var card = task()
+        card.hasInProgressRevision = true
+        card.inRevisionBlockedOnly = true
+        card.inProgressRevisionStatus = StatusReasonSummary(
+            tone: "pending",
+            summary: "Waiting for mono#4255 to merge (dependency)",
+            detail: "Fix lint — mono#4255 (in review)"
+        )
+        let prerequisite = WorkBlockedPrerequisite(
+            workItemID: "task_lint",
+            productID: "fixture",
+            prURL: "https://github.com/spinyfin/mono/pull/4255",
+            summary: "Waiting for PR #4255 to merge: Fix lint",
+            humanActionLabel: "needs your merge",
+            needsHumanAction: true
+        )
+        card.revisionBlockState = WorkItemBlockState(
+            summary: "Revision: needs attention",
+            needsHumanAction: true,
+            details: [],
+            prerequisites: [prerequisite]
+        )
+        let revision = status(card, .revision, context: .init(column: .review))
+        XCTAssertEqual(revision.summary, "Revision: Waiting for mono#4255 to merge (dependency)")
+        XCTAssertEqual(revision.detail, "Fix lint — mono#4255 (in review)")
+        XCTAssertEqual(revision.prerequisites.count, 1)
+        XCTAssertEqual(revision.prerequisites.first?.workItemID, "task_lint")
+        XCTAssertEqual(revision.prerequisites.first?.humanActionLabel, "needs your merge")
+        XCTAssertEqual(revision.prerequisites.first?.prURL, prerequisite.prURL)
+    }
+
     func testReviewReservationWaitPropagatesToCardAIReviewAndMergePopovers() {
         var card = task()
         card.aiReviewState = "not_reviewed"
