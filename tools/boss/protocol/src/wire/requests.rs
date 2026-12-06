@@ -2991,5 +2991,8 @@ pub enum FrontendRequest {
         event_id: String,
         spawn_token: String,
         body: String,
+        /// Explicitly opt into cross-cutting session state; otherwise bind to the event item.
+        #[serde(default)]
+        session: bool,
     },
 }

@@ -530,6 +530,19 @@ pub struct GatekeeperAction {
 }
 
 impl GatekeeperAction {
+    /// Full event note for fenced rendering. Legacy shared notes and session
+    /// notes are excluded because neither belongs in an item's activity.
+    pub fn event_note_body(&self) -> Option<String> {
+        if self.action_kind != GatekeeperActionKind::WriteNotes {
+            return None;
+        }
+        let detail: serde_json::Value = serde_json::from_str(&self.detail_json).ok()?;
+        if detail["scope"] != "event" {
+            return None;
+        }
+        detail["body"].as_str().map(str::to_owned)
+    }
+
     /// Human-readable summary of `detail_json` for CLI output and session-start
     /// briefs. Returns `None` when the payload is unparseable or has no
     /// recognized summary fields. `write_notes` reports byte length only, never
@@ -539,8 +552,8 @@ impl GatekeeperAction {
         if self.action_kind == GatekeeperActionKind::WriteNotes {
             let bytes = parsed.get("body").and_then(serde_json::Value::as_str).map(str::len);
             return Some(match bytes {
-                Some(len) => format!("updated bg_coordinator.notes ({len} bytes)"),
-                None => "updated bg_coordinator.notes".to_owned(),
+                Some(len) => format!("recorded coordinator note ({len} bytes)"),
+                None => "recorded coordinator note".to_owned(),
             });
         }
         if let Some(summary) = parsed.get("summary").and_then(serde_json::Value::as_str)
@@ -637,6 +650,23 @@ mod tests {
     }
 
     #[test]
+    fn event_notes_require_explicit_scope() {
+        let mut action = GatekeeperAction::builder()
+            .id("note")
+            .gatekeeper_event_id("event")
+            .target_id("item")
+            .action_kind(GatekeeperActionKind::WriteNotes)
+            .detail_json(r#"{"body":"legacy shared note"}"#)
+            .created_at("1")
+            .build();
+        assert_eq!(action.event_note_body(), None);
+        action.detail_json = r#"{"body":"cross-cutting state","scope":"session"}"#.into();
+        assert_eq!(action.event_note_body(), None);
+        action.detail_json = r#"{"body":"event observation","scope":"event"}"#.into();
+        assert_eq!(action.event_note_body().as_deref(), Some("event observation"));
+    }
+
+    #[test]
     fn action_detail_summary_covers_notes_summary_dependency_and_created_by() {
         let notes = GatekeeperAction::builder()
             .id("gka_1")
@@ -648,7 +678,7 @@ mod tests {
             .build();
         assert_eq!(
             notes.detail_summary().as_deref(),
-            Some("updated bg_coordinator.notes (12 bytes)")
+            Some("recorded coordinator note (12 bytes)")
         );
 
         let summary = GatekeeperAction::builder()

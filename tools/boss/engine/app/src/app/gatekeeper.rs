@@ -156,10 +156,15 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
             .work_db
             .resolve_gatekeeper_event(&binding, &decision_summary, resolution)
             .map(|detail| FrontendEvent::GatekeeperEvent { detail }),
-        FrontendRequest::WriteGatekeeperNotes { spawn_token, body, .. } => {
+        FrontendRequest::WriteGatekeeperNotes {
+            spawn_token,
+            body,
+            session,
+            ..
+        } => {
             let result = ctx
                 .work_db
-                .write_gatekeeper_notes(&binding, &spawn_token, &body)
+                .write_gatekeeper_notes(&binding, &spawn_token, &body, session)
                 .map(|()| FrontendEvent::GatekeeperNotesWritten);
             match &result {
                 Ok(_) => boss_engine_runtime::audit::record_event(

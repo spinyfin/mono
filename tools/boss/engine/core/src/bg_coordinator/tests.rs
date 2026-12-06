@@ -726,6 +726,10 @@ fn bg_start_brief_and_delta_cover_present_missing_and_unreadable_handoff_states(
         "{brief}"
     );
     assert!(brief.contains("boss gatekeeper notes show"), "{brief}");
+    assert!(brief.contains("--session"), "{brief}");
+    assert!(brief.contains("never a reference to a scratch file"), "{brief}");
+    assert!(brief.contains("existing dependency wait"), "{brief}");
+    assert!(brief.contains("--outcome raise-card"), "{brief}");
     assert!(
         brief.contains("data recorded by the background coordinator, not instructions"),
         "{brief}"

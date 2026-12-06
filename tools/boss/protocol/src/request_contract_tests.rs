@@ -21,6 +21,7 @@ fn gatekeeper_requests_are_coordinator_only_and_writes_are_not_replayed() {
             event_id: "gk_one".into(),
             spawn_token: "secret".into(),
             body: "notes".into(),
+            session: false,
         },
         FrontendRequest::ResolveGatekeeperEvent {
             event_id: "gk_one".into(),
