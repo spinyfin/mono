@@ -59,6 +59,8 @@
 # `gh`. No dedicated release token is needed.
 set -euo pipefail
 
+_CHANGELOG_RELEASE_DIR="$(dirname "${BASH_SOURCE[0]}")"
+
 # ── configuration ─────────────────────────────────────────────────────────────
 REPO="spinyfin/mono"
 TAG_PREFIX="changelog-v"
@@ -109,23 +111,151 @@ CHANGE_PATHS_RE='^(tools/changelog/|\.buildkite/steps/changelog-release\.sh|\.bu
 # Match `bazel build -c opt` below. Override ci-env.sh's default fastbuild so
 # tool-install does not discard the analysis cache when the product build starts.
 CI_BAZEL_STEP_FLAGS="--compilation_mode=opt"
-source "$(dirname "${BASH_SOURCE[0]}")/ci-env.sh"
+# Sourced by tests: skip ci-env and main so helpers can be exercised with stubs.
+CHANGELOG_RELEASE_SOURCED=0
+if [[ "${BASH_SOURCE[0]}" != "${0}" ]]; then
+  CHANGELOG_RELEASE_SOURCED=1
+fi
+if [[ "${CHANGELOG_RELEASE_SOURCED}" -eq 0 ]]; then
+  source "$(dirname "${BASH_SOURCE[0]}")/ci-env.sh"
+fi
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 log() { echo "--- $*"; }
+
+# _exec_with_timeout TIMEOUT_SECS CMD... — runs CMD with a wall-clock timeout
+# on both macOS and Linux (macOS lacks GNU timeout). SIGTERM then SIGKILL the
+# process group so git can drop lockfiles. Exits 124 on timeout.
+_exec_with_timeout() {
+  local timeout_secs="$1"
+  shift
+  python3 "${_CHANGELOG_RELEASE_DIR}/exec_with_timeout.py" "$timeout_secs" "$@"
+}
+
+# _run_with_timeout_and_retry TIMEOUT_SECS ATTEMPTS BACKOFF_SECS LABEL CMD...
+_run_with_timeout_and_retry() {
+  local timeout_secs="$1" attempts="$2" backoff_secs="$3" label="$4"
+  shift 4
+  local attempt rc=0
+  for (( attempt = 1; attempt <= attempts; attempt++ )); do
+    if _exec_with_timeout "${timeout_secs}" "$@"; then
+      return 0
+    else
+      rc=$?
+    fi
+    if (( attempt < attempts )); then
+      local delay=$(( attempt * backoff_secs ))
+      echo "[changelog-release] ${label} attempt ${attempt}/${attempts} failed (exit ${rc}); retrying in ${delay}s" >&2
+      sleep "${delay}"
+    fi
+  done
+  echo "[changelog-release] ${label} failed after ${attempts} attempts (last exit ${rc})" >&2
+  return "${rc}"
+}
+
+# _capture_with_timeout_and_retry TIMEOUT_SECS ATTEMPTS BACKOFF_SECS LABEL CMD...
+# Same as _run_with_timeout_and_retry, but echoes stdout on success.
+_capture_with_timeout_and_retry() {
+  local timeout_secs="$1" attempts="$2" backoff_secs="$3" label="$4"
+  shift 4
+  local attempt rc=0 out=""
+  for (( attempt = 1; attempt <= attempts; attempt++ )); do
+    if out="$(_exec_with_timeout "${timeout_secs}" "$@")"; then
+      printf '%s' "${out}"
+      return 0
+    else
+      rc=$?
+    fi
+    if (( attempt < attempts )); then
+      local delay=$(( attempt * backoff_secs ))
+      echo "[changelog-release] ${label} attempt ${attempt}/${attempts} failed (exit ${rc}); retrying in ${delay}s" >&2
+      sleep "${delay}"
+    fi
+  done
+  echo "[changelog-release] ${label} failed after ${attempts} attempts (last exit ${rc})" >&2
+  return "${rc}"
+}
+
+# SSH keepalives bound a stalled git-over-SSH connection. http.lowSpeed* only
+# applies to HTTP remotes; Buildkite checkouts use SSH. Preserve an existing
+# GIT_SSH_COMMAND or core.sshCommand (deploy key, IdentitiesOnly, ProxyCommand)
+# and append keepalives only when they are not already set.
+_ssh_option_present() {
+  local command="$1" option="$2"
+  local name="${option%%=*}"
+  [[ "${command}" == *"-o ${option}"* || "${command}" == *"-o${option}"* \
+    || "${command}" == *"-o ${name}="* || "${command}" == *"-o${name}="* ]]
+}
+
+_git_ssh_command() {
+  local base="${GIT_SSH_COMMAND:-}"
+  if [[ -z "${base}" ]]; then
+    base="$(git config --get core.sshCommand 2>/dev/null || true)"
+  fi
+  if [[ -z "${base}" ]]; then
+    base="ssh"
+  fi
+  local opt
+  for opt in BatchMode=yes ConnectTimeout=30 ServerAliveInterval=15 ServerAliveCountMax=2; do
+    if ! _ssh_option_present "${base}" "${opt}"; then
+      base="${base} -o ${opt}"
+    fi
+  done
+  printf '%s' "${base}"
+}
+
+# _git_net TIMEOUT_SECS ATTEMPTS BACKOFF_SECS LABEL GIT_ARGS...
+_git_net() {
+  local timeout_secs="$1" attempts="$2" backoff_secs="$3" label="$4"
+  shift 4
+  local ssh_cmd sub="$1"
+  shift
+  ssh_cmd="$(_git_ssh_command)"
+  GIT_SSH_COMMAND="${ssh_cmd}" \
+    _run_with_timeout_and_retry "${timeout_secs}" "${attempts}" "${backoff_secs}" "${label}" \
+      git -c http.lowSpeedLimit=1 -c http.lowSpeedTime=30 \
+        -c "core.sshCommand=${ssh_cmd}" "${sub}" --progress "$@"
+}
+
+# _git_unshallow — bounded unshallow with a shallow-repo check before each retry.
+_git_unshallow() {
+  local attempts=3 attempt
+  for (( attempt = 1; attempt <= attempts; attempt++ )); do
+    if ! git rev-parse --is-shallow-repository 2>/dev/null | grep -q true; then
+      return 0
+    fi
+    if _git_net 180 1 5 "git fetch --unshallow" fetch --unshallow origin; then
+      if ! git rev-parse --is-shallow-repository 2>/dev/null | grep -q true; then
+        return 0
+      fi
+    fi
+  done
+  echo "[changelog-release] git fetch --unshallow failed after ${attempts} attempts" >&2
+  return 1
+}
 
 # ── buildkite meta-data helpers (env-overridable for local dry runs) ──────────
 
 meta_set() {
   command -v buildkite-agent &>/dev/null || return 0
-  buildkite-agent meta-data set "$1" "$2"
+  _run_with_timeout_and_retry 30 3 2 "buildkite-agent meta-data set" \
+    buildkite-agent meta-data set "$1" "$2" \
+    || die "buildkite-agent meta-data set failed after 3 attempts"
 }
 
 meta_get() {
   local key="$1"
   if command -v buildkite-agent &>/dev/null; then
-    buildkite-agent meta-data get "$key" --default "" 2>/dev/null || true
+    _capture_with_timeout_and_retry 30 3 2 "buildkite-agent meta-data get" \
+      buildkite-agent meta-data get "$key" --default "" \
+      || die "buildkite-agent meta-data get failed after 3 attempts"
   fi
+}
+
+_pipeline_upload() {
+  _run_with_timeout_and_retry 30 3 2 "buildkite-agent pipeline upload" \
+    buildkite-agent pipeline upload "$1" \
+    || die "buildkite-agent pipeline upload failed after 3 attempts"
 }
 
 # ── version helpers ───────────────────────────────────────────────────────────
@@ -228,17 +358,11 @@ stage_asset() {
   echo "[changelog-release] staged ${name} ($(du -h "${STAGE}/${name}" | cut -f1))"
 }
 
-# upload_release_assets — upload every staged file to the release, with retry.
+# upload_release_assets — upload every staged file to the release, with timeout and retry.
 upload_release_assets() {
-  local ok=0 attempt
-  for attempt in 1 2 3; do
-    if gh release upload "${NEW_TAG}" "${STAGE}"/* --repo "${REPO}" --clobber; then
-      ok=1; break
-    fi
-    echo "[changelog-release] upload attempt ${attempt} failed; sleeping $((attempt * 15))s"
-    sleep $((attempt * 15))
-  done
-  (( ok == 1 )) || die "asset upload failed after 3 attempts for ${NEW_TAG}; retry the job, or upload manually with 'gh release upload ${NEW_TAG} <files> --repo ${REPO} --clobber'"
+  _run_with_timeout_and_retry 300 3 15 "gh release upload" \
+    gh release upload "${NEW_TAG}" "${STAGE}"/* --repo "${REPO}" --clobber \
+    || die "asset upload failed after 3 attempts for ${NEW_TAG}; retry the job, or upload manually with 'gh release upload ${NEW_TAG} <files> --repo ${REPO} --clobber'"
 }
 
 # ── skip-logic (linux phase only) ─────────────────────────────────────────────
@@ -252,14 +376,42 @@ is_manual() {
 # sees it even if it predates the workspace's last full fetch.
 _resolve_tag_sha() {
   local tag="$1" sha=""
-  if [[ -n "${tag}" ]]; then
-    git fetch origin "refs/tags/${tag}:refs/tags/${tag}" 2>/dev/null || true
-    sha="$(git rev-list -n 1 "${tag}" 2>/dev/null || true)"
-    if [[ -z "${sha}" ]]; then
-      sha="$(gh api "repos/${REPO}/commits/${tag}" --jq '.sha' 2>/dev/null || true)"
-    fi
+  [[ -z "${tag}" ]] && { echo ""; return 0; }
+  _git_net 60 3 5 "git fetch tag ${tag}" fetch origin "refs/tags/${tag}:refs/tags/${tag}" || true
+  sha="$(git rev-list -n 1 "${tag}" 2>/dev/null || true)"
+  if [[ -z "${sha}" ]]; then
+    sha="$(_gh_commit_sha "${tag}")" || return 1
   fi
   echo "${sha}"
+}
+
+# Confirmed HTTP 404 is "no such commit". Exhausted other errors abort.
+_gh_commit_sha() {
+  local tag="$1" attempt rc=0 out="" err_file
+  err_file="$(mktemp)"
+  for (( attempt = 1; attempt <= 3; attempt++ )); do
+    if out="$(_exec_with_timeout 30 gh api "repos/${REPO}/commits/${tag}" --jq '.sha' 2>"${err_file}")"; then
+      rm -f "${err_file}"
+      printf '%s' "${out}"
+      return 0
+    else
+      rc=$?
+    fi
+    if grep -qiE 'http[[:space:]]*404|not found' "${err_file}"; then
+      rm -f "${err_file}"
+      echo ""
+      return 0
+    fi
+    if (( attempt < 3 )); then
+      local delay=$(( attempt * 5 ))
+      echo "[changelog-release] gh api commit ${tag} attempt ${attempt}/3 failed (exit ${rc}); retrying in ${delay}s" >&2
+      sleep "${delay}"
+    fi
+  done
+  local last_err
+  last_err="$(tr '\n' ' ' < "${err_file}")"
+  rm -f "${err_file}"
+  die "gh api commit lookup for ${tag} failed after 3 attempts (last exit ${rc}): ${last_err}"
 }
 
 # resolve_last_release — sets LAST_TAG/LAST_SHA (newest PUBLISHED changelog-v*
@@ -273,16 +425,20 @@ _resolve_tag_sha() {
 resolve_last_release() {
   log "[changelog-release] resolving last ${TAG_PREFIX}* release"
   local releases_json
-  releases_json="$(gh release list --repo "${REPO}" --limit 300 --json tagName,isDraft \
-    --jq "[.[] | select(.tagName | startswith(\"${TAG_PREFIX}\"))]" 2>/dev/null || true)"
+  releases_json="$(_capture_with_timeout_and_retry 60 3 5 "gh release list" \
+    gh release list --repo "${REPO}" --limit 300 --json tagName,isDraft \
+    --jq "[.[] | select(.tagName | startswith(\"${TAG_PREFIX}\"))]")" \
+    || die "gh release list failed after 3 attempts; aborting rather than treating a lookup failure as no prior releases"
   releases_json="${releases_json:-[]}"
   [[ "${releases_json}" == "null" ]] && releases_json="[]"
 
   LAST_TAG="$(jq -r '[.[] | select(.isDraft == false)][0].tagName // empty' <<<"${releases_json}")"
   LAST_DRAFT_TAG="$(jq -r '[.[] | select(.isDraft == true)][0].tagName // empty' <<<"${releases_json}")"
 
-  LAST_SHA="$(_resolve_tag_sha "${LAST_TAG}")"
-  LAST_DRAFT_SHA="$(_resolve_tag_sha "${LAST_DRAFT_TAG}")"
+  LAST_SHA="$(_resolve_tag_sha "${LAST_TAG}")" \
+    || die "could not resolve SHA for ${LAST_TAG}; aborting rather than treating a lookup failure as no prior release"
+  LAST_DRAFT_SHA="$(_resolve_tag_sha "${LAST_DRAFT_TAG}")" \
+    || die "could not resolve SHA for ${LAST_DRAFT_TAG}; aborting rather than treating a lookup failure as no prior draft"
 }
 
 # should_skip — echoes a skip reason and returns 0 when this run is a no-op.
@@ -311,10 +467,6 @@ should_skip() {
     return 1
   fi
 
-  if git rev-parse --is-shallow-repository 2>/dev/null | grep -q true; then
-    git fetch --unshallow origin 2>/dev/null || true
-  fi
-
   local touched changelog_touched
   touched="$(git diff --name-only "${LAST_SHA}..HEAD" 2>/dev/null || true)"
   changelog_touched="$(echo "${touched}" | grep -E "${CHANGE_PATHS_RE}" || true)"
@@ -338,7 +490,9 @@ should_skip() {
 cleanup() {
   if [[ "${TAG_PUSHED}" == "1" && -n "${NEW_TAG}" ]]; then
     echo "[changelog-release] release did not complete — deleting leaked remote tag ${NEW_TAG}" >&2
-    git push origin ":refs/tags/${NEW_TAG}" 2>/dev/null || true
+    if ! _git_net 30 3 5 "git push delete tag ${NEW_TAG}" push origin ":refs/tags/${NEW_TAG}"; then
+      echo "[changelog-release] failed to delete leaked remote tag ${NEW_TAG} after 3 attempts (idempotent retry is safe)" >&2
+    fi
     git tag -d "${NEW_TAG}" 2>/dev/null || true
   elif [[ "${LOCAL_TAG_CREATED}" == "1" && -n "${NEW_TAG}" ]]; then
     # git tag ran but the push failed; clean up the local tag so a re-run of
@@ -359,8 +513,8 @@ phase_prepare() {
   # have a stale tag set, causing the resolver to compute a version that was
   # already published. --prune-tags also removes locally-cached tags that have
   # been deleted from the remote since the last checkout.
-  git fetch --tags --prune --prune-tags origin \
-    || die "git fetch --tags failed; aborting release to avoid computing a stale next version"
+  _git_net 120 3 5 "git fetch --tags" fetch --tags --prune --prune-tags origin \
+    || die "git fetch --tags failed after 3 attempts; aborting release to avoid computing a stale next version"
   resolve_last_release
 
   # Resume-existing-draft check: if the newest changelog-v* release is for THIS
@@ -398,16 +552,24 @@ phase_prepare() {
       # around) — Buildkite step keys are unique per build, so re-uploading
       # would fail on a duplicate-key collision. Only upload if the publish
       # step (the last one in the fragment) isn't already present.
-      if buildkite-agent step get id --step "changelog-release-publish" &>/dev/null; then
+      local step_rc=0
+      _exec_with_timeout 30 buildkite-agent step get id --step "changelog-release-publish" >/dev/null 2>&1 || step_rc=$?
+      if (( step_rc == 0 )); then
         log "[changelog-release] build phases already present in this build — not re-uploading"
+      elif (( step_rc == 124 )); then
+        die "buildkite-agent step get timed out after 30s"
       else
         log "[changelog-release] uploading build phases for ${NEW_TAG}"
-        buildkite-agent pipeline upload .buildkite/pipeline-changelog-release-builds.yml
+        _pipeline_upload .buildkite/pipeline-changelog-release-builds.yml
       fi
     fi
     log "[changelog-release] prepare done — resumed draft ${NEW_TAG}; build phases will attach remaining assets"
     return 0
   fi
+
+  # Unshallow before skip detection so a failed unshallow is not swallowed by
+  # `skip_reason="$(should_skip)"` (should_skip returns 1 to mean "do not skip").
+  _git_unshallow || die "could not unshallow checkout before release change detection"
 
   local skip_reason
   skip_reason="$(should_skip)" || true
@@ -430,8 +592,8 @@ phase_prepare() {
   # initial fetch at the start of this phase and now. If the computed tag already
   # exists it was published (by this or a concurrent run) since our initial fetch;
   # fail with an actionable message rather than a raw git exit 128.
-  git fetch --tags --prune --prune-tags origin \
-    || die "git fetch --tags failed before tagging; aborting to avoid a duplicate-tag collision"
+  _git_net 120 3 5 "git fetch --tags" fetch --tags --prune --prune-tags origin \
+    || die "git fetch --tags failed after 3 attempts before tagging; aborting to avoid a duplicate-tag collision"
   if git rev-parse --verify "refs/tags/${NEW_TAG}" &>/dev/null; then
     local existing_sha
     existing_sha="$(git rev-list -n 1 "${NEW_TAG}" 2>/dev/null || echo '(unknown)')"
@@ -444,8 +606,8 @@ phase_prepare() {
   log "[changelog-release] tagging ${NEW_TAG} at ${release_sha:0:12}"
   git tag "${NEW_TAG}" "${release_sha}"
   LOCAL_TAG_CREATED=1
-  git push origin "refs/tags/${NEW_TAG}" \
-    || die "tag push rejected for ${NEW_TAG}; the agent's git credentials may not be able to push to ${REPO}."
+  _git_net 60 3 5 "git push tag ${NEW_TAG}" push origin "refs/tags/${NEW_TAG}" \
+    || die "tag push rejected for ${NEW_TAG} after 3 attempts; the agent's git credentials may not be able to push to ${REPO}."
   TAG_PUSHED=1
 
   log "[changelog-release] generating release notes for ${NEW_TAG}"
@@ -454,10 +616,8 @@ phase_prepare() {
     # Ensure full history for git log — a shallow clone silently truncates the
     # commit range returned by changelog, including on manual (ui/api) triggers
     # where the change-detection unshallow inside should_skip() is skipped.
-    if git rev-parse --is-shallow-repository 2>/dev/null | grep -q true; then
-      echo "[changelog-release] unshallowing repo for changelog"
-      git fetch --unshallow origin 2>/dev/null || true
-    fi
+    echo "[changelog-release] unshallowing repo for changelog"
+    _git_unshallow || die "could not unshallow checkout before generating release notes"
     bin/changelog \
       --project tools/changelog/PROJECT.yaml \
       --from "${LAST_TAG}" \
@@ -476,9 +636,31 @@ phase_prepare() {
   # published only by phase_publish, after all build phases have uploaded and
   # every REQUIRED_ASSETS entry has been checksum-verified.
   log "[changelog-release] creating GitHub Release ${NEW_TAG} (draft)"
-  gh release create "${NEW_TAG}" --repo "${REPO}" --draft \
-    --title "changelog ${NEW_VERSION}" \
-    --notes-file "${NOTES_FILE}"
+  local create_attempt create_ok=0
+  for create_attempt in 1 2 3; do
+    if (( create_attempt > 1 )); then
+      local existing_draft=""
+      existing_draft="$(_exec_with_timeout 30 gh release view "${NEW_TAG}" --repo "${REPO}" --json isDraft --jq '.isDraft' 2>/dev/null || true)"
+      if [[ "${existing_draft}" == "true" ]]; then
+        create_ok=1
+        break
+      elif [[ "${existing_draft}" == "false" ]]; then
+        die "release ${NEW_TAG} already exists and is not a draft"
+      fi
+    fi
+    if _exec_with_timeout 60 gh release create "${NEW_TAG}" --repo "${REPO}" --draft \
+      --title "changelog ${NEW_VERSION}" \
+      --notes-file "${NOTES_FILE}"; then
+      create_ok=1
+      break
+    fi
+    if (( create_attempt < 3 )); then
+      local delay=$(( create_attempt * 5 ))
+      echo "[changelog-release] gh release create attempt ${create_attempt}/3 failed; retrying in ${delay}s" >&2
+      sleep "${delay}"
+    fi
+  done
+  (( create_ok == 1 )) || die "gh release create failed after 3 attempts for ${NEW_TAG}"
 
   # Hand the tag to the parallel build phases.
   meta_set "${META_TAG_KEY}" "${NEW_TAG}"
@@ -494,7 +676,7 @@ phase_prepare() {
   # builds are wasted.
   if command -v buildkite-agent &>/dev/null; then
     log "[changelog-release] uploading build phases for ${NEW_TAG}"
-    buildkite-agent pipeline upload .buildkite/pipeline-changelog-release-builds.yml
+    _pipeline_upload .buildkite/pipeline-changelog-release-builds.yml
   fi
   log "[changelog-release] prepare done — ${NEW_TAG} created as a draft; build phases will attach assets, then publish will verify and publish"
 }
@@ -555,17 +737,65 @@ phase_darwin() {
   log "[changelog-release] darwin phase done — macOS assets attached to ${NEW_TAG}"
 }
 
+# _download_asset_with_retry URL DEST LABEL — downloads URL to DEST using curl
+# with connect, stall (speed-time/speed-limit), and overall timeouts, retrying
+# transient failures into a fresh temp file per attempt.
+_download_asset_with_retry() {
+  local url="$1" dest="$2" label="$3"
+  local token="" attempt tmp_file rc=0 header_file=""
+  token="${GH_TOKEN:-${GITHUB_TOKEN:-$(_exec_with_timeout 15 gh auth token 2>/dev/null || true)}}"
+  local -a auth_args=()
+  if [[ -n "${token}" ]]; then
+    header_file="$(mktemp "${STAGE}/.curl-auth.XXXXXX")"
+    printf 'Authorization: Bearer %s\n' "${token}" > "${header_file}"
+    chmod 600 "${header_file}"
+    auth_args=(-H "@${header_file}")
+  fi
+
+  for attempt in 1 2 3; do
+    tmp_file="$(mktemp "${STAGE}/.download-${label}.XXXXXX")"
+    if curl -fsSL \
+      --connect-timeout 30 \
+      --max-time 300 \
+      --speed-time 30 \
+      --speed-limit 1 \
+      -H "Accept: application/octet-stream" \
+      -H "User-Agent: mono-changelog-release/0.1" \
+      "${auth_args[@]}" \
+      "${url}" -o "${tmp_file}"; then
+      rm -f "${header_file}"
+      mv -f "${tmp_file}" "${dest}"
+      return 0
+    else
+      rc=$?
+    fi
+    rm -f "${tmp_file}"
+    if (( attempt < 3 )); then
+      local delay=$(( attempt * 5 ))
+      echo "[changelog-release] download ${label} attempt ${attempt}/3 failed (curl exit ${rc}); retrying in ${delay}s" >&2
+      sleep "${delay}"
+    fi
+  done
+  rm -f "${header_file}"
+  die "failed to download ${label} from ${NEW_TAG} after 3 attempts (last curl exit ${rc}) — leaving release as a draft for inspection"
+}
+
 # verify_asset NAME — download NAME + its .sha256 sidecar from the release into
 # STAGE and confirm the downloaded binary's checksum matches the sidecar. This
 # verifies what actually landed on GitHub, not just what a build phase staged
 # locally — the whole point is to catch a truncated/corrupted upload before
 # publish, not to re-trust the build phase's own local computation.
 verify_asset() {
-  local name="$1"
+  local name="$1" assets_json="$2"
   log "[changelog-release] verifying ${name}"
-  gh release download "${NEW_TAG}" --repo "${REPO}" --dir "${STAGE}" --clobber \
-    --pattern "${name}" --pattern "${name}.sha256" \
-    || die "failed to download ${name} (or its .sha256 sidecar) from ${NEW_TAG} for verification — leaving release as a draft for inspection"
+  local asset_url sidecar_url
+  asset_url="$(jq -r --arg n "${name}" '.assets[] | select(.name == $n) | (.apiUrl // .url // empty)' <<<"${assets_json}" | head -1)"
+  sidecar_url="$(jq -r --arg n "${name}.sha256" '.assets[] | select(.name == $n) | (.apiUrl // .url // empty)' <<<"${assets_json}" | head -1)"
+  [[ -n "${asset_url}" && -n "${sidecar_url}" ]] \
+    || die "could not resolve download URLs for ${name} (or its .sha256 sidecar) on ${NEW_TAG} — leaving release as a draft for inspection"
+
+  _download_asset_with_retry "${asset_url}" "${STAGE}/${name}" "${name}"
+  _download_asset_with_retry "${sidecar_url}" "${STAGE}/${name}.sha256" "${name}.sha256"
   [[ -f "${STAGE}/${name}" && -f "${STAGE}/${name}.sha256" ]] \
     || die "${name} or its .sha256 sidecar did not download from ${NEW_TAG} — leaving release as a draft for inspection"
 
@@ -588,9 +818,11 @@ phase_publish() {
   resolve_release_tag
 
   log "[changelog-release] fetching asset list for ${NEW_TAG}"
-  local remote_assets
-  remote_assets="$(gh release view "${NEW_TAG}" --repo "${REPO}" --json assets --jq '.assets[].name')" \
-    || die "could not list assets for ${NEW_TAG} — leaving release as a draft"
+  local assets_json remote_assets
+  assets_json="$(_capture_with_timeout_and_retry 30 3 5 "gh release view" \
+    gh release view "${NEW_TAG}" --repo "${REPO}" --json assets)" \
+    || die "could not list assets for ${NEW_TAG} after 3 attempts — leaving release as a draft"
+  remote_assets="$(jq -r '.assets[].name' <<<"${assets_json}")"
 
   local name missing=()
   for name in "${REQUIRED_ASSETS[@]}"; do
@@ -617,12 +849,13 @@ phase_publish() {
   done
 
   for name in "${to_verify[@]}"; do
-    verify_asset "${name}"
+    verify_asset "${name}" "${assets_json}"
   done
 
   log "[changelog-release] all required assets present and checksum-verified for ${NEW_TAG} — publishing"
-  gh release edit "${NEW_TAG}" --repo "${REPO}" --draft=false \
-    || die "verification passed but publishing ${NEW_TAG} failed — release remains a draft; retry the publish phase"
+  _run_with_timeout_and_retry 30 3 5 "gh release edit" \
+    gh release edit "${NEW_TAG}" --repo "${REPO}" --draft=false \
+    || die "verification passed but publishing ${NEW_TAG} failed after 3 attempts — release remains a draft; retry the publish phase"
   log "[changelog-release] published ${NEW_TAG}"
 }
 
@@ -640,4 +873,6 @@ main() {
   esac
 }
 
-main "$@"
+if [[ "${CHANGELOG_RELEASE_SOURCED}" -eq 0 ]]; then
+  main "$@"
+fi

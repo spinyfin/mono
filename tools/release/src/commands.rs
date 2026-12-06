@@ -4,7 +4,7 @@
 //! module is their narrow boundary to the checkout, GitHub CLI, and Buildkite
 //! metadata service.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -14,12 +14,14 @@ use anyhow::{Context, Result, anyhow, bail};
 use git_changelog::{
     ChangelogRenderer, ExtractionConfig, GithubMarkdownRenderer, derive_paths_from_project, extract_changelog,
 };
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tempfile::{NamedTempFile, TempDir, tempdir};
 
 use crate::{
-    Command, CommandOutput, CommandRunner, GitHubRelease, NotesSource, ReleaseConfig, SkipDecision, Trigger,
-    assert_allowed_trigger, compute_next_version, query_release_state, should_skip,
+    Command, CommandOutput, CommandRunner, DownloadConfig, DownloadRequest, GitHubRelease, NotesSource, ReleaseConfig,
+    SkipDecision, Trigger, assert_allowed_trigger, compute_next_version, query_release_state, retry_command,
+    should_skip,
 };
 
 /// Buildkite's per-build key that passes a release tag from `prepare` to the
@@ -27,6 +29,16 @@ use crate::{
 pub const BUILDKITE_TAG_KEY: &str = "release-tag";
 
 const UPLOAD_ATTEMPTS: usize = 3;
+const NETWORK_ATTEMPTS: usize = 3;
+const API_TIMEOUT: Duration = Duration::from_secs(30);
+const GIT_FETCH_TIMEOUT: Duration = Duration::from_secs(120);
+const GIT_UNSHALLOW_TIMEOUT: Duration = Duration::from_secs(180);
+const GIT_PUSH_TIMEOUT: Duration = Duration::from_secs(60);
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+const BUILDKITE_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_BACKOFF: Duration = Duration::from_secs(5);
+const UPLOAD_BACKOFF: Duration = Duration::from_secs(15);
+const BUILDKITE_BACKOFF: Duration = Duration::from_secs(2);
 const VERSION_PLACEHOLDER: &str = "{version}";
 
 /// The visible result of a prepare invocation.
@@ -162,19 +174,25 @@ pub fn read_tag(runner: &impl CommandRunner, buildkite_job_id: Option<&str>) -> 
     let Some(job_id) = nonempty(buildkite_job_id) else {
         bail!("no release tag is available outside a Buildkite job");
     };
-    let output = run_checked(
+    let command = Command::new(
+        "buildkite-agent",
+        [
+            "meta-data".to_owned(),
+            "get".to_owned(),
+            BUILDKITE_TAG_KEY.to_owned(),
+            "--default".to_owned(),
+            String::new(),
+        ],
+    );
+    let output = retry_command(
         runner,
-        Command::new(
-            "buildkite-agent",
-            [
-                "meta-data".to_owned(),
-                "get".to_owned(),
-                BUILDKITE_TAG_KEY.to_owned(),
-                "--default".to_owned(),
-                String::new(),
-            ],
-        ),
+        "buildkite-agent meta-data get",
+        &command,
+        BUILDKITE_TIMEOUT,
+        NETWORK_ATTEMPTS,
+        BUILDKITE_BACKOFF,
     )
+    .map_err(|error| anyhow!("{error}"))
     .with_context(|| format!("could not read {BUILDKITE_TAG_KEY} for Buildkite job {job_id}"))?;
     let tag = output.stdout.trim();
     if tag.is_empty() {
@@ -212,35 +230,69 @@ pub fn upload(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str, as
     retry_upload(runner, &command)
 }
 
+#[derive(Debug, Deserialize)]
+struct ReleaseViewResponse {
+    assets: Vec<ReleaseAssetInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReleaseAssetInfo {
+    name: String,
+    #[serde(rename = "apiUrl", default)]
+    api_url: String,
+    #[serde(default)]
+    url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReleaseDraftStatus {
+    #[serde(rename = "isDraft")]
+    is_draft: bool,
+}
+
 /// Verifies the remote assets of a draft release, then publishes it.
 pub fn publish(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str) -> Result<()> {
     if tag.is_empty() {
         bail!("release tag must not be empty");
     }
-    let output = run_checked(
+    let view_cmd = Command::new(
+        "gh",
+        [
+            "release".to_owned(),
+            "view".to_owned(),
+            tag.to_owned(),
+            "--repo".to_owned(),
+            config.repo.clone(),
+            "--json".to_owned(),
+            "assets".to_owned(),
+        ],
+    );
+    let output = retry_command(
         runner,
-        Command::new(
-            "gh",
-            [
-                "release".to_owned(),
-                "view".to_owned(),
-                tag.to_owned(),
-                "--repo".to_owned(),
-                config.repo.clone(),
-                "--json".to_owned(),
-                "assets".to_owned(),
-                "--jq".to_owned(),
-                ".assets[].name".to_owned(),
-            ],
-        ),
+        "gh release view",
+        &view_cmd,
+        API_TIMEOUT,
+        NETWORK_ATTEMPTS,
+        DEFAULT_BACKOFF,
     )
+    .map_err(|error| anyhow!("{error}"))
     .with_context(|| format!("could not list assets for {tag}; leaving the release draft"))?;
-    let remote_assets = output
-        .stdout
-        .lines()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .collect::<HashSet<_>>();
+
+    let view: ReleaseViewResponse = serde_json::from_str(&output.stdout)
+        .with_context(|| format!("could not parse asset list JSON for {tag}; leaving the release draft"))?;
+    let remote_assets: HashMap<String, String> = view
+        .assets
+        .into_iter()
+        .filter(|asset| !asset.name.trim().is_empty())
+        .map(|asset| {
+            let download_url = if !asset.api_url.trim().is_empty() {
+                asset.api_url
+            } else {
+                asset.url
+            };
+            (asset.name, download_url)
+        })
+        .collect();
 
     let required_assets = expand_asset_list(&config.required_assets, tag, &config.tag_prefix)?;
     let optional_assets = expand_asset_list(&config.optional_assets, tag, &config.tag_prefix)?;
@@ -248,7 +300,7 @@ pub fn publish(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str) -
     let mut missing = Vec::new();
     for asset in &required_assets {
         for required_name in [asset.as_str(), &format!("{asset}.sha256")] {
-            if !remote_assets.contains(required_name) {
+            if !remote_assets.contains_key(required_name) {
                 missing.push(required_name.to_owned());
             }
         }
@@ -262,42 +314,72 @@ pub fn publish(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str) -
 
     let mut to_verify = required_assets;
     for asset in &optional_assets {
-        if remote_assets.contains(asset.as_str()) {
+        if remote_assets.contains_key(asset.as_str()) {
             let checksum = format!("{asset}.sha256");
-            if !remote_assets.contains(checksum.as_str()) {
+            if !remote_assets.contains_key(checksum.as_str()) {
                 bail!("optional asset {asset} is present without {checksum}; leaving the release draft");
             }
             to_verify.push(asset.clone());
         }
     }
 
+    let auth_token = resolve_github_token(runner);
     let stage = tempdir().context("could not create asset verification directory")?;
     for asset in &to_verify {
-        verify_remote_asset(runner, config, tag, stage.path(), asset)?;
+        let sidecar_name = format!("{asset}.sha256");
+        let asset_url = remote_assets
+            .get(asset.as_str())
+            .filter(|url| !url.is_empty())
+            .ok_or_else(|| anyhow!("asset {asset} has no download URL on {tag}; leaving the release draft"))?;
+        let sidecar_url = remote_assets
+            .get(&sidecar_name)
+            .filter(|url| !url.is_empty())
+            .ok_or_else(|| anyhow!("asset {sidecar_name} has no download URL on {tag}; leaving the release draft"))?;
+        verify_remote_asset(
+            runner,
+            tag,
+            stage.path(),
+            asset,
+            asset_url,
+            sidecar_url,
+            auth_token.as_deref(),
+        )?;
     }
-    run_checked(
+
+    let edit_cmd = Command::new(
+        "gh",
+        [
+            "release".to_owned(),
+            "edit".to_owned(),
+            tag.to_owned(),
+            "--repo".to_owned(),
+            config.repo.clone(),
+            "--draft=false".to_owned(),
+        ],
+    );
+    retry_command(
         runner,
-        Command::new(
-            "gh",
-            [
-                "release".to_owned(),
-                "edit".to_owned(),
-                tag.to_owned(),
-                "--repo".to_owned(),
-                config.repo.clone(),
-                "--draft=false".to_owned(),
-            ],
-        ),
+        "gh release edit",
+        &edit_cmd,
+        API_TIMEOUT,
+        NETWORK_ATTEMPTS,
+        DEFAULT_BACKOFF,
     )
+    .map_err(|error| anyhow!("{error}"))
     .with_context(|| format!("verification passed, but publishing {tag} failed; the release remains a draft"))?;
     Ok(())
 }
 
 fn fetch_tags(runner: &impl CommandRunner) -> Result<()> {
-    run_checked(
+    retry_command(
         runner,
-        Command::new("git", ["fetch", "--tags", "--prune", "--prune-tags", "origin"]),
+        "git fetch --tags",
+        &Command::new("git", ["fetch", "--tags", "--prune", "--prune-tags", "origin"]),
+        GIT_FETCH_TIMEOUT,
+        NETWORK_ATTEMPTS,
+        DEFAULT_BACKOFF,
     )
+    .map_err(|error| anyhow!("{error}"))
     .context("git fetch --tags failed; refusing to resolve a release from stale tags")?;
     Ok(())
 }
@@ -361,21 +443,58 @@ fn resolve_tag_sha(
             ".sha".to_owned(),
         ],
     );
-    if let Ok(output) = runner.run(&remote)
-        && output.success
-        && !output.stdout.trim().is_empty()
-    {
-        return Ok(Some(output.stdout.trim().to_owned()));
+    match retry_command(
+        runner,
+        "gh api commit lookup",
+        &remote,
+        API_TIMEOUT,
+        NETWORK_ATTEMPTS,
+        DEFAULT_BACKOFF,
+    ) {
+        Ok(output) => {
+            let sha = output.stdout.trim();
+            if sha.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(sha.to_owned()))
+            }
+        }
+        Err(error) if git_utils::gh_cli::classify_failure(&error) == git_utils::gh_cli::GhFailure::NotFound => Ok(None),
+        Err(error) => bail!(
+            "could not resolve SHA for {} after {NETWORK_ATTEMPTS} attempts: {error}",
+            release.tag_name
+        ),
     }
-    Ok(None)
+}
+
+fn ensure_unshallowed(runner: &impl CommandRunner, context_message: &'static str) -> Result<()> {
+    let shallow_cmd = Command::new("git", ["rev-parse", "--is-shallow-repository"]);
+    let unshallow_cmd = Command::new("git", ["fetch", "--unshallow", "origin"]);
+    let mut last_error = String::new();
+    for attempt in 1..=NETWORK_ATTEMPTS {
+        let shallow = run_checked(runner, shallow_cmd.clone())?;
+        if shallow.stdout.trim() != "true" {
+            return Ok(());
+        }
+        match runner.run_with_timeout(&unshallow_cmd, GIT_UNSHALLOW_TIMEOUT) {
+            Ok(output) if output.success => return Ok(()),
+            Ok(output) => last_error = command_failure(&unshallow_cmd, &output),
+            Err(error) => last_error = error.to_string(),
+        }
+        if attempt < NETWORK_ATTEMPTS {
+            let delay = DEFAULT_BACKOFF.saturating_mul(attempt as u32);
+            eprintln!(
+                "git fetch --unshallow attempt {attempt}/{NETWORK_ATTEMPTS} failed: {last_error}; retrying in {} seconds",
+                delay.as_secs()
+            );
+            runner.sleep(delay);
+        }
+    }
+    bail!("{context_message} after {NETWORK_ATTEMPTS} attempts: {last_error}")
 }
 
 fn changed_paths(runner: &impl CommandRunner, from: &str, head: &str) -> Result<Vec<String>> {
-    let shallow = run_checked(runner, Command::new("git", ["rev-parse", "--is-shallow-repository"]))?;
-    if shallow.stdout.trim() == "true" {
-        run_checked(runner, Command::new("git", ["fetch", "--unshallow", "origin"]))
-            .context("could not unshallow checkout before release change detection")?;
-    }
+    ensure_unshallowed(runner, "could not unshallow checkout before release change detection")?;
     let output = run_checked(
         runner,
         Command::new("git", ["diff", "--name-only", &format!("{from}..{head}")]),
@@ -419,10 +538,15 @@ fn create_draft(runner: &impl CommandRunner, request: DraftRequest<'_>) -> Resul
     let result = (|| {
         run_checked(runner, Command::new("git", ["tag", request.tag, request.head_sha]))?;
         local_tag_created = true;
-        run_checked(
+        retry_command(
             runner,
-            Command::new("git", ["push", "origin", &format!("refs/tags/{}", request.tag)]),
-        )?;
+            "git push tag",
+            &Command::new("git", ["push", "origin", &format!("refs/tags/{}", request.tag)]),
+            GIT_PUSH_TIMEOUT,
+            NETWORK_ATTEMPTS,
+            DEFAULT_BACKOFF,
+        )
+        .map_err(|error| anyhow!("{error}"))?;
         tag_pushed = true;
 
         create_release(
@@ -475,10 +599,53 @@ fn create_release(
             args.extend(github_generated_notes_args(&config.title_prefix, notes_start_tag));
         }
     }
-    let result = run_checked(runner, Command::new("gh", args));
+    let create_cmd = Command::new("gh", args);
+    let result = retry_create_release(runner, &config.repo, tag, &create_cmd);
     drop(notes_file);
     result.context("could not create draft GitHub release")?;
     Ok(())
+}
+
+fn retry_create_release(runner: &impl CommandRunner, repo: &str, tag: &str, create_cmd: &Command) -> Result<()> {
+    let view_cmd = Command::new(
+        "gh",
+        [
+            "release".to_owned(),
+            "view".to_owned(),
+            tag.to_owned(),
+            "--repo".to_owned(),
+            repo.to_owned(),
+            "--json".to_owned(),
+            "isDraft".to_owned(),
+        ],
+    );
+    let mut last_error = String::new();
+    for attempt in 1..=NETWORK_ATTEMPTS {
+        if attempt > 1
+            && let Ok(view) = runner.run_with_timeout(&view_cmd, API_TIMEOUT)
+            && view.success
+            && let Ok(status) = serde_json::from_str::<ReleaseDraftStatus>(&view.stdout)
+        {
+            if status.is_draft {
+                return Ok(());
+            }
+            bail!("release {tag} already exists and is not a draft");
+        }
+        match runner.run_with_timeout(create_cmd, API_TIMEOUT) {
+            Ok(output) if output.success => return Ok(()),
+            Ok(output) => last_error = command_failure(create_cmd, &output),
+            Err(error) => last_error = error.to_string(),
+        }
+        if attempt < NETWORK_ATTEMPTS {
+            let delay = DEFAULT_BACKOFF.saturating_mul(attempt as u32);
+            eprintln!(
+                "gh release create attempt {attempt}/{NETWORK_ATTEMPTS} failed: {last_error}; retrying in {} seconds",
+                delay.as_secs()
+            );
+            runner.sleep(delay);
+        }
+    }
+    bail!("gh release create failed after {NETWORK_ATTEMPTS} attempts: {last_error}")
 }
 
 /// CLI args that bound GitHub-generated notes to this tool's own previous tag.
@@ -511,11 +678,7 @@ fn changelog_notes(
     let Some(from_tag) = notes_start_tag else {
         return Ok(initial_release_notes(&config.title_prefix));
     };
-    let shallow = run_checked(runner, Command::new("git", ["rev-parse", "--is-shallow-repository"]))?;
-    if shallow.stdout.trim() == "true" {
-        run_checked(runner, Command::new("git", ["fetch", "--unshallow", "origin"]))
-            .context("could not unshallow checkout before generating release notes")?;
-    }
+    ensure_unshallowed(runner, "could not unshallow checkout before generating release notes")?;
     let project = config.notes.project.as_ref().expect("validated changelog project");
     let project = repo_root.join(project);
     let paths = derive_paths_from_project(&project, repo_root)
@@ -536,10 +699,15 @@ fn record_tag(runner: &impl CommandRunner, buildkite_job_id: Option<&str>, tag: 
     if nonempty(buildkite_job_id).is_none() {
         return Ok(());
     }
-    run_checked(
+    retry_command(
         runner,
-        Command::new("buildkite-agent", ["meta-data", "set", BUILDKITE_TAG_KEY, tag]),
+        "buildkite-agent meta-data set",
+        &Command::new("buildkite-agent", ["meta-data", "set", BUILDKITE_TAG_KEY, tag]),
+        BUILDKITE_TIMEOUT,
+        NETWORK_ATTEMPTS,
+        BUILDKITE_BACKOFF,
     )
+    .map_err(|error| anyhow!("{error}"))
     .context("could not record release tag in Buildkite metadata")?;
     Ok(())
 }
@@ -550,7 +718,10 @@ fn nonempty(value: Option<&str>) -> Option<&str> {
 
 fn cleanup_tag(runner: &impl CommandRunner, tag: &str, local_tag_created: bool, tag_pushed: bool) {
     if tag_pushed {
-        let _ = runner.run(&Command::new("git", ["push", "origin", &format!(":refs/tags/{tag}")]));
+        let _ = runner.run_with_timeout(
+            &Command::new("git", ["push", "origin", &format!(":refs/tags/{tag}")]),
+            API_TIMEOUT,
+        );
     }
     if local_tag_created {
         let _ = runner.run(&Command::new("git", ["tag", "-d", tag]));
@@ -643,55 +814,74 @@ fn stage_assets(assets: &[Asset]) -> Result<TempDir> {
 }
 
 fn retry_upload(runner: &impl CommandRunner, command: &Command) -> Result<()> {
-    let mut last_error = String::new();
-    for attempt in 1..=UPLOAD_ATTEMPTS {
-        match runner.run(command) {
-            Ok(output) if output.success => return Ok(()),
-            Ok(output) => last_error = command_failure(command, &output),
-            Err(error) => last_error = error.to_string(),
-        }
-        if attempt < UPLOAD_ATTEMPTS {
-            let delay = Duration::from_secs((attempt * 15) as u64);
-            eprintln!(
-                "release upload attempt {attempt}/{UPLOAD_ATTEMPTS} failed: {last_error}; retrying in {} seconds",
-                delay.as_secs()
-            );
-            runner.sleep(delay);
+    retry_command(
+        runner,
+        "asset upload",
+        command,
+        UPLOAD_TIMEOUT,
+        UPLOAD_ATTEMPTS,
+        UPLOAD_BACKOFF,
+    )
+    .map(|_| ())
+    .map_err(|error| anyhow!("{error}"))
+}
+
+fn resolve_github_token(runner: &impl CommandRunner) -> Option<String> {
+    for var in ["GH_TOKEN", "GITHUB_TOKEN"] {
+        if let Ok(token) = std::env::var(var) {
+            let trimmed = token.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
         }
     }
-    bail!("asset upload failed after {UPLOAD_ATTEMPTS} attempts: {last_error}")
+    let output = runner
+        .run_with_timeout(&Command::new("gh", ["auth", "token"]), Duration::from_secs(15))
+        .ok()?;
+    if output.success {
+        let trimmed = output.stdout.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
 }
 
 fn verify_remote_asset(
     runner: &impl CommandRunner,
-    config: &ReleaseConfig,
     tag: &str,
     stage: &Path,
     asset: &str,
+    asset_url: &str,
+    sidecar_url: &str,
+    auth_token: Option<&str>,
 ) -> Result<()> {
-    run_checked(
-        runner,
-        Command::new(
-            "gh",
-            [
-                "release".to_owned(),
-                "download".to_owned(),
-                tag.to_owned(),
-                "--repo".to_owned(),
-                config.repo.clone(),
-                "--dir".to_owned(),
-                stage.display().to_string(),
-                "--clobber".to_owned(),
-                "--pattern".to_owned(),
-                asset.to_owned(),
-                "--pattern".to_owned(),
-                format!("{asset}.sha256"),
-            ],
-        ),
-    )
-    .with_context(|| format!("failed to download {asset} and its sidecar from {tag}; leaving the release draft"))?;
     let asset_path = stage.join(asset);
     let sidecar_path = stage.join(format!("{asset}.sha256"));
+    let config = DownloadConfig::default();
+
+    runner
+        .download_file(&DownloadRequest {
+            url: asset_url.to_owned(),
+            destination: asset_path.clone(),
+            auth_token: auth_token.map(str::to_owned),
+            accept: Some("application/octet-stream".to_owned()),
+            config: config.clone(),
+        })
+        .map_err(|error| anyhow!("{error}"))
+        .with_context(|| format!("failed to download {asset} from {tag}; leaving the release draft"))?;
+
+    runner
+        .download_file(&DownloadRequest {
+            url: sidecar_url.to_owned(),
+            destination: sidecar_path.clone(),
+            auth_token: auth_token.map(str::to_owned),
+            accept: Some("application/octet-stream".to_owned()),
+            config,
+        })
+        .map_err(|error| anyhow!("{error}"))
+        .with_context(|| format!("failed to download {asset}.sha256 from {tag}; leaving the release draft"))?;
+
     if !asset_path.is_file() || !sidecar_path.is_file() {
         bail!("{asset} or its checksum sidecar did not download from {tag}; leaving the release draft");
     }
@@ -836,6 +1026,7 @@ project = "tool/PROJECT.yaml"
     struct FixtureRunner {
         responses: RefCell<VecDeque<FixtureResponse>>,
         calls: RefCell<Vec<Command>>,
+        downloads: RefCell<Vec<DownloadRequest>>,
         sleeps: RefCell<Vec<Duration>>,
         download: DownloadMaterialize,
         notes_file: RefCell<Option<String>>,
@@ -846,6 +1037,7 @@ project = "tool/PROJECT.yaml"
             Self {
                 responses: RefCell::new(responses.into_iter().collect()),
                 calls: RefCell::new(Vec::new()),
+                downloads: RefCell::new(Vec::new()),
                 sleeps: RefCell::new(Vec::new()),
                 download: DownloadMaterialize::None,
                 notes_file: RefCell::new(None),
@@ -874,12 +1066,8 @@ project = "tool/PROJECT.yaml"
             {
                 *self.notes_file.borrow_mut() = Some(fs::read_to_string(path).expect("read notes file"));
             }
-            if !matches!(self.download, DownloadMaterialize::None)
-                && command.program == "gh"
-                && command.args.starts_with(&["release".to_owned(), "download".to_owned()])
-            {
-                materialize_download(command, self.download);
-                return success("");
+            if command.program == "gh" && command.args == ["auth", "token"] {
+                return success("fixture-token");
             }
             self.responses
                 .borrow_mut()
@@ -887,37 +1075,47 @@ project = "tool/PROJECT.yaml"
                 .expect("fixture response for command")
         }
 
+        fn download_file(&self, request: &DownloadRequest) -> std::result::Result<(), RunnerError> {
+            self.downloads.borrow_mut().push(request.clone());
+            match self.download {
+                DownloadMaterialize::None => {
+                    panic!(
+                        "unexpected download of {}; tests must call with_matching_download() or with_mismatched_download()",
+                        request.url
+                    );
+                }
+                mode => {
+                    materialize_download(&request.destination, mode);
+                    Ok(())
+                }
+            }
+        }
+
         fn sleep(&self, duration: Duration) {
             self.sleeps.borrow_mut().push(duration);
         }
     }
 
-    fn materialize_download(command: &Command, mode: DownloadMaterialize) {
-        let directory = command
-            .args
-            .windows(2)
-            .find(|args| args[0] == "--dir")
-            .map(|args| PathBuf::from(&args[1]))
-            .expect("download directory");
-        let asset = command
-            .args
-            .windows(2)
-            .find(|args| args[0] == "--pattern")
-            .map(|args| args[1].clone())
-            .expect("asset pattern");
+    fn materialize_download(destination: &Path, mode: DownloadMaterialize) {
+        let name = destination
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("destination file name");
         let bytes = b"downloaded release asset";
-        fs::write(directory.join(&asset), bytes).expect("write downloaded asset");
-        let checksum = match mode {
-            DownloadMaterialize::None => unreachable!("download intercept disabled"),
-            DownloadMaterialize::Matching => sha256_file(&directory.join(&asset)).expect("hash downloaded asset"),
-            // Well-formed 64-hex digest that will not match the written bytes.
-            DownloadMaterialize::Mismatched => "0".repeat(64),
-        };
-        fs::write(
-            directory.join(format!("{asset}.sha256")),
-            format!("{checksum}  {asset}\n"),
-        )
-        .expect("write downloaded sidecar");
+        if let Some(asset) = name.strip_suffix(".sha256") {
+            let mut hasher = Sha256::new();
+            hasher.update(bytes);
+            let matching = format!("{:x}", hasher.finalize());
+            let checksum = match mode {
+                DownloadMaterialize::None => unreachable!("download intercept disabled"),
+                DownloadMaterialize::Matching => matching,
+                // Well-formed 64-hex digest that will not match the written bytes.
+                DownloadMaterialize::Mismatched => "0".repeat(64),
+            };
+            fs::write(destination, format!("{checksum}  {asset}\n")).expect("write downloaded sidecar");
+        } else {
+            fs::write(destination, bytes).expect("write downloaded asset");
+        }
     }
 
     fn success(stdout: &str) -> FixtureResponse {
@@ -999,6 +1197,74 @@ project = "tool/PROJECT.yaml"
                 .ends_with(&["--repo", "example/project", "--clobber"].map(str::to_owned))
         );
         assert!(calls[0].args.iter().any(|arg| arg.ends_with("demo-linux.sha256")));
+    }
+
+    #[test]
+    #[should_panic(expected = "unexpected download")]
+    fn fixture_runner_panics_on_unexpected_download() {
+        let runner = FixtureRunner::new([]);
+        let _ = runner.download_file(&crate::DownloadRequest {
+            url: "https://example.invalid/asset".to_owned(),
+            destination: PathBuf::from("/tmp/unexpected-download"),
+            auth_token: None,
+            accept: None,
+            config: crate::DownloadConfig::default(),
+        });
+    }
+
+    #[test]
+    fn prepare_aborts_when_tag_sha_lookup_exhausts_before_tag_creation() {
+        let root = tempdir().expect("repo root");
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let runner = FixtureRunner::new([
+            success(""),
+            repo_root_response(root.path()),
+            success(r#"[{"tag_name":"demo-v1.0.0","draft":false}]"#),
+            success("sha\trefs/tags/demo-v1.0.0\n"),
+            success("head\n"),
+            failure("unknown revision"),
+            Err(RunnerError::new("connection reset by peer")),
+            Err(RunnerError::new("connection reset by peer")),
+            Err(RunnerError::new("connection reset by peer")),
+        ]);
+
+        let error = prepare(&runner, &config, "ui", Some("job-1"), false).expect_err("exhausted SHA lookup must abort");
+        assert!(error.to_string().contains("could not resolve SHA"), "{error:#}");
+        assert!(
+            runner
+                .calls
+                .borrow()
+                .iter()
+                .all(|call| call.args.first().is_none_or(|arg| arg != "tag")),
+            "must not create a tag after lookup failure: {:?}",
+            runner.calls.borrow()
+        );
+    }
+
+    #[test]
+    fn prepare_aborts_when_release_list_lookup_exhausts() {
+        let root = tempdir().expect("repo root");
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let runner = FixtureRunner::new([
+            success(""),
+            repo_root_response(root.path()),
+            Err(RunnerError::new("connection reset by peer")),
+            Err(RunnerError::new("connection reset by peer")),
+            Err(RunnerError::new("connection reset by peer")),
+        ]);
+
+        let error =
+            prepare(&runner, &config, "ui", Some("job-1"), false).expect_err("exhausted release list must abort");
+        assert!(error.to_string().contains("failed to list releases"), "{error:#}");
+        assert!(
+            runner
+                .calls
+                .borrow()
+                .iter()
+                .all(|call| call.args.first().is_none_or(|arg| arg != "tag")),
+            "must not create a tag after list failure: {:?}",
+            runner.calls.borrow()
+        );
     }
 
     #[test]
@@ -1105,24 +1371,36 @@ source = "github-generated"
         assert!(calls[0].args.iter().any(|arg| arg.ends_with("Boss-1.0.10.zip")));
     }
 
+    fn release_assets_json(names: &[&str]) -> String {
+        let entries = names
+            .iter()
+            .enumerate()
+            .map(|(idx, name)| {
+                format!(
+                    r#"{{"name":"{name}","apiUrl":"https://api.github.com/repos/example/project/releases/assets/{idx}","url":"https://github.com/example/project/releases/download/tag/{name}"}}"#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(r#"{{"assets":[{entries}]}}"#)
+    }
+
     #[test]
     fn publish_verifies_the_expanded_versioned_asset_name() {
         let config = ReleaseConfig::parse(BOSS_CONFIG).expect("config");
-        let runner = FixtureRunner::new([success("Boss-1.0.10.zip\nBoss-1.0.10.zip.sha256\n"), success("")])
-            .with_matching_download();
+        let runner = FixtureRunner::new([
+            success(&release_assets_json(&["Boss-1.0.10.zip", "Boss-1.0.10.zip.sha256"])),
+            success(""),
+        ])
+        .with_matching_download();
 
         publish(&runner, &config, "boss-v1.0.10").expect("publish versioned zip");
 
-        let calls = runner.calls.into_inner();
-        assert_eq!(calls[1].args[0..2], ["release", "download"]);
-        assert!(
-            calls[1]
-                .args
-                .windows(2)
-                .any(|window| window == ["--pattern", "Boss-1.0.10.zip"]),
-            "{:?}",
-            calls[1].args
-        );
+        let downloads = runner.downloads.into_inner();
+        assert_eq!(downloads.len(), 2);
+        assert!(downloads[0].url.ends_with("/repos/example/project/releases/assets/0"));
+        assert!(downloads[0].destination.ends_with("Boss-1.0.10.zip"));
+        assert!(downloads[1].destination.ends_with("Boss-1.0.10.zip.sha256"));
     }
 
     #[test]
@@ -1334,11 +1612,19 @@ source = "github-generated"
             success(""),
             success(""),
             failure("GitHub unavailable"),
+            failure("not found"),
+            failure("GitHub unavailable"),
+            failure("not found"),
+            failure("GitHub unavailable"),
             success(""),
             success(""),
         ]);
 
-        prepare(&runner, &config, "ui", None, false).expect_err("release create fails");
+        let err = prepare(&runner, &config, "ui", None, false).expect_err("release create fails");
+        assert!(
+            err.to_string().contains("could not create draft GitHub release"),
+            "{err:#}"
+        );
 
         let calls = runner.calls.into_inner();
         assert!(
@@ -1350,6 +1636,35 @@ source = "github-generated"
             calls
                 .iter()
                 .any(|call| call.args == ["tag", "-d", "demo-v1.0.0"].map(str::to_owned))
+        );
+    }
+
+    #[test]
+    fn draft_creation_retry_succeeds_idempotently_if_draft_already_exists() {
+        let root = tempdir().expect("repo root");
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let runner = FixtureRunner::new([
+            success(""),
+            repo_root_response(root.path()),
+            success("[]"),
+            success(""),
+            success("head\n"),
+            success(""),
+            failure("not found"),
+            success(""),
+            success(""),
+            Err(RunnerError::new("gh timed out after 30s")),
+            success(r#"{"isDraft":true}"#),
+            success(""),
+        ]);
+
+        let outcome =
+            prepare(&runner, &config, "ui", Some("job-1"), false).expect("retry should see existing draft and succeed");
+        assert_eq!(
+            outcome,
+            PrepareOutcome::Created {
+                tag: "demo-v1.0.0".to_owned()
+            }
         );
     }
 
@@ -1404,15 +1719,18 @@ source = "github-generated"
     #[test]
     fn publish_verifies_the_downloaded_required_asset_before_editing_the_release() {
         let config = ReleaseConfig::parse(CONFIG).expect("config");
-        let runner =
-            FixtureRunner::new([success("demo-linux\ndemo-linux.sha256\n"), success("")]).with_matching_download();
+        let runner = FixtureRunner::new([
+            success(&release_assets_json(&["demo-linux", "demo-linux.sha256"])),
+            success(""),
+        ])
+        .with_matching_download();
 
         publish(&runner, &config, "demo-v1.0.0").expect("publish verified release");
 
         let calls = runner.calls.into_inner();
         assert_eq!(calls.len(), 3);
         assert_eq!(calls[0].args[0..2], ["release", "view"]);
-        assert_eq!(calls[1].args[0..2], ["release", "download"]);
+        assert_eq!(calls[1].args, ["auth", "token"]);
         assert_eq!(
             calls[2].args,
             [
@@ -1425,12 +1743,13 @@ source = "github-generated"
             ]
             .map(str::to_owned)
         );
+        assert_eq!(runner.downloads.borrow().len(), 2);
     }
 
     #[test]
     fn publish_leaves_the_release_draft_when_a_required_asset_is_missing() {
         let config = ReleaseConfig::parse(CONFIG).expect("config");
-        let runner = FixtureRunner::new([success("demo-linux\n")]);
+        let runner = FixtureRunner::new([success(&release_assets_json(&["demo-linux"]))]);
 
         let error = publish(&runner, &config, "demo-v1.0.0").expect_err("missing sidecar blocks publish");
 
@@ -1442,7 +1761,8 @@ source = "github-generated"
     #[test]
     fn publish_leaves_the_release_draft_on_checksum_mismatch() {
         let config = ReleaseConfig::parse(CONFIG).expect("config");
-        let runner = FixtureRunner::new([success("demo-linux\ndemo-linux.sha256\n")]).with_mismatched_download();
+        let runner = FixtureRunner::new([success(&release_assets_json(&["demo-linux", "demo-linux.sha256"]))])
+            .with_mismatched_download();
 
         let error = publish(&runner, &config, "demo-v1.0.0").expect_err("checksum mismatch blocks publish");
 
@@ -1453,7 +1773,11 @@ source = "github-generated"
     #[test]
     fn publish_leaves_the_release_draft_when_optional_asset_lacks_sidecar() {
         let config = ReleaseConfig::parse(CONFIG).expect("config");
-        let runner = FixtureRunner::new([success("demo-linux\ndemo-linux.sha256\ndemo-darwin\n")]);
+        let runner = FixtureRunner::new([success(&release_assets_json(&[
+            "demo-linux",
+            "demo-linux.sha256",
+            "demo-darwin",
+        ]))]);
 
         let error =
             publish(&runner, &config, "demo-v1.0.0").expect_err("optional asset without sidecar blocks publish");

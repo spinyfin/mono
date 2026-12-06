@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -246,43 +247,134 @@ fn globset_is_empty(patterns: &[String]) -> bool {
     patterns.is_empty()
 }
 
+const ENRICH_TIMEOUT: Duration = Duration::from_secs(30);
+const ENRICH_ATTEMPTS: usize = 2;
+const ENRICH_TOTAL_BUDGET: Duration = Duration::from_secs(180);
+const ENRICH_BREAKER_STREAK: usize = 2;
+
 /// Overlay real PR titles and @logins using `gh api`.
 /// Warns on stderr and leaves the entry unchanged if the call fails.
 fn enrich_entries(entries: &mut [ChangelogEntry], repo_slug: &str) {
+    enrich_entries_with(entries, repo_slug, fetch_pr_metadata);
+}
+
+fn enrich_entries_with(
+    entries: &mut [ChangelogEntry],
+    repo_slug: &str,
+    fetch: impl Fn(&str, u64) -> Result<(String, String)>,
+) {
+    enrich_entries_bounded(entries, repo_slug, fetch, ENRICH_TOTAL_BUDGET, ENRICH_BREAKER_STREAK);
+}
+
+fn enrich_entries_bounded(
+    entries: &mut [ChangelogEntry],
+    repo_slug: &str,
+    fetch: impl Fn(&str, u64) -> Result<(String, String)>,
+    budget: Duration,
+    breaker_streak: usize,
+) {
+    let deadline = Instant::now() + budget;
+    let mut consecutive_failures = 0usize;
+    let mut skip_remaining = false;
     for entry in entries.iter_mut() {
-        match fetch_pr_metadata(repo_slug, entry.pr_number) {
+        if skip_remaining {
+            continue;
+        }
+        if Instant::now() >= deadline {
+            eprintln!(
+                "warning: PR enrichment budget exhausted after {:?}; leaving remaining git-derived titles",
+                budget
+            );
+            skip_remaining = true;
+            continue;
+        }
+        match fetch(repo_slug, entry.pr_number) {
             Ok((title, login)) => {
                 entry.title = title;
                 entry.author_login = login;
+                consecutive_failures = 0;
             }
             Err(e) => {
                 eprintln!("warning: could not enrich PR #{}: {e}", entry.pr_number);
+                consecutive_failures += 1;
+                if consecutive_failures >= breaker_streak.max(1) {
+                    eprintln!(
+                        "warning: PR enrichment stopped after {consecutive_failures} consecutive failures; leaving remaining git-derived titles"
+                    );
+                    skip_remaining = true;
+                }
             }
         }
     }
 }
 
 fn fetch_pr_metadata(repo_slug: &str, pr_number: u64) -> Result<(String, String)> {
-    let output = Command::new("gh")
-        .args([
-            "api",
-            &format!("repos/{repo_slug}/pulls/{pr_number}"),
-            "--jq",
-            ".title + \"\\t\" + .user.login",
-        ])
-        .output()
-        .context("failed to run gh api")?;
+    fetch_pr_metadata_with(repo_slug, pr_number, ENRICH_TIMEOUT, ENRICH_ATTEMPTS, gh_pr_command)
+}
 
-    if !output.status.success() {
-        bail!("gh api failed: {}", String::from_utf8_lossy(&output.stderr));
+fn gh_pr_command(repo_slug: &str, pr_number: u64) -> Command {
+    let mut command = Command::new("gh");
+    command.args([
+        "api",
+        &format!("repos/{repo_slug}/pulls/{pr_number}"),
+        "--jq",
+        ".title + \"\\t\" + .user.login",
+    ]);
+    command
+}
+
+fn fetch_pr_metadata_with(
+    repo_slug: &str,
+    pr_number: u64,
+    timeout: Duration,
+    attempts: usize,
+    mut build: impl FnMut(&str, u64) -> Command,
+) -> Result<(String, String)> {
+    let attempts = attempts.max(1);
+    let mut last_error = String::new();
+    for attempt in 1..=attempts {
+        let mut command = build(repo_slug, pr_number);
+        match run_gh_bounded(&mut command, timeout) {
+            Ok(output) if output.status.success() => {
+                return parse_pr_metadata_output(&output.stdout);
+            }
+            Ok(output) => {
+                last_error = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                if last_error.is_empty() {
+                    last_error = "gh api exited unsuccessfully".to_owned();
+                }
+            }
+            Err(error) => last_error = error.to_string(),
+        }
+        if attempt < attempts {
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
+    bail!("gh api failed after {attempts} attempts: {last_error}")
+}
 
-    let raw = String::from_utf8_lossy(&output.stdout);
+fn run_gh_bounded(command: &mut Command, timeout: Duration) -> std::io::Result<std::process::Output> {
+    #[cfg(unix)]
+    {
+        process_runner::output_blocking_timeout_in_group_with_stall(
+            command,
+            timeout,
+            None,
+            Some(process_runner::TERM_GRACE),
+            |_| {},
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        process_runner::output_blocking_timeout(command, timeout)
+    }
+}
+
+fn parse_pr_metadata_output(stdout: &[u8]) -> Result<(String, String)> {
+    let raw = String::from_utf8_lossy(stdout);
     let raw = raw.trim();
     let tab = raw.find('\t').ok_or_else(|| anyhow!("unexpected gh output: {raw}"))?;
-    let title = raw[..tab].to_string();
-    let login = raw[tab + 1..].to_string();
-    Ok((title, login))
+    Ok((raw[..tab].to_string(), raw[tab + 1..].to_string()))
 }
 
 #[cfg(test)]
@@ -403,5 +495,82 @@ mod tests {
     #[test]
     fn parse_unknown_remote_returns_none() {
         assert_eq!(parse_github_slug("https://gitlab.com/spinyfin/mono.git"), None);
+    }
+
+    #[test]
+    fn fetch_pr_metadata_times_out_a_hanging_command() {
+        let started = std::time::Instant::now();
+        let err = fetch_pr_metadata_with("example/project", 1, Duration::from_millis(200), 2, |_, _| {
+            let mut command = Command::new("sleep");
+            command.arg("60");
+            command
+        })
+        .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "enrichment hung: {:?}",
+            started.elapsed()
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("failed after 2 attempts")
+                || message.contains("timed out")
+                || message.contains("exceeded"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn enrich_entries_leave_git_titles_when_fetch_times_out() {
+        let mut entries = [ChangelogEntry {
+            pr_number: 7,
+            title: "git title".to_owned(),
+            author_login: "alice".to_owned(),
+            pr_url: "https://github.com/example/project/pull/7".to_owned(),
+        }];
+        enrich_entries_with(&mut entries, "example/project", |_, _| {
+            fetch_pr_metadata_with("example/project", 7, Duration::from_millis(200), 1, |_, _| {
+                let mut command = Command::new("sleep");
+                command.arg("60");
+                command
+            })
+        });
+        assert_eq!(entries[0].title, "git title");
+        assert_eq!(entries[0].author_login, "alice");
+    }
+
+    #[test]
+    fn enrich_entries_stops_within_total_budget_when_fetches_hang() {
+        let mut entries: Vec<ChangelogEntry> = (1..=20)
+            .map(|n| ChangelogEntry {
+                pr_number: n,
+                title: format!("git title {n}"),
+                author_login: "alice".to_owned(),
+                pr_url: format!("https://github.com/example/project/pull/{n}"),
+            })
+            .collect();
+        let started = Instant::now();
+        enrich_entries_bounded(
+            &mut entries,
+            "example/project",
+            |_, pr| {
+                fetch_pr_metadata_with("example/project", pr, Duration::from_millis(200), 1, |_, _| {
+                    let mut command = Command::new("sleep");
+                    command.arg("60");
+                    command
+                })
+            },
+            Duration::from_secs(2),
+            2,
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "enrichment exceeded the total budget: {:?}",
+            started.elapsed()
+        );
+        for (index, entry) in entries.iter().enumerate() {
+            assert_eq!(entry.title, format!("git title {}", index + 1));
+            assert_eq!(entry.author_login, "alice");
+        }
     }
 }
