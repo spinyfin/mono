@@ -266,20 +266,17 @@ async fn a_burst_of_task_edits_while_a_nudge_is_being_answered_fails_nothing() {
 #[tokio::test(start_paused = true)]
 async fn an_auto_nudge_waits_for_a_task_update_reply_turn() {
     let (server, _dir) = test_server_state();
-    let run_id = register_working_worker_with_driver(&server, SLOT, None);
+    let run_id = register_idle_worker_with_driver(&server, SLOT, None);
     let runner = install_live_tmux_delivery(&server, &run_id, SLOT, "boss-6");
 
-    // The worker is busy with its own turn, so the notice interrupts it —
-    // that is the worker's turn, not a reply to another engine message.
-    let parker = super::probe_interrupt::park_once_interrupted(&server, &runner, SLOT);
-    let confirmer = super::probe_interrupt::confirm_write_when_it_lands(&server, &runner, &run_id);
+    // The worker is parked, so the notice is written straight into its prompt
+    // without Escape and the worker starts answering it.
     let notice = edit_task(&server, &run_id, described("old scope", "new scope"))
         .await
         .unwrap();
-    parker.await.unwrap();
-    confirmer.await.unwrap();
-    assert_eq!(runner.escape_presses(), 1);
+    assert_eq!(runner.escape_presses(), 0);
     assert_eq!(task_update_writes(&runner).len(), 1);
+    worker_starts_a_turn_on_the_last_write(&server, &runner, &run_id).await;
     assert_eq!(
         server.probe_lifecycle_state(&notice),
         Some(ProbeDeliveryState::Consumed)
@@ -293,7 +290,7 @@ async fn an_auto_nudge_waits_for_a_task_update_reply_turn() {
     queuer.deliver_queued_probes_now(&run_id);
     tokio::time::sleep(Duration::from_secs(30)).await;
 
-    assert_eq!(runner.escape_presses(), 1, "the nudge sends no Escape of its own");
+    assert_eq!(runner.escape_presses(), 0, "the nudge sends no Escape of its own");
     assert_eq!(writes(&runner).len(), 1, "and writes nothing into the reply turn");
     assert_eq!(
         server.probe_lifecycle_state(&notice),
@@ -317,7 +314,7 @@ async fn an_auto_nudge_waits_for_a_task_update_reply_turn() {
     let written = writes(&runner);
     assert_eq!(written.len(), 2);
     assert!(written[1].contains("push your branch"));
-    assert_eq!(runner.escape_presses(), 1);
+    assert_eq!(runner.escape_presses(), 0);
 }
 
 /// The claim itself, below every caller: an engine-originated probe cannot
@@ -634,26 +631,27 @@ async fn an_engine_message_does_not_overtake_an_earlier_one() {
     assert_eq!(claimed.probe_id, notice);
 }
 
-/// A worker that cannot be interrupted (a long tool call that ignores
-/// Escape) is still told about the edit: the failed attempt is recorded as
-/// failed, and the notice goes back on the queue for the worker's boundary.
+/// A worker on a driver that refuses mid-turn input is not interrupted with
+/// Escape: the notice stays queued for its next boundary, and later edits fold
+/// into it.
 #[tokio::test(start_paused = true)]
-async fn a_notice_that_could_not_interrupt_is_delivered_at_the_next_boundary() {
+async fn a_notice_that_could_not_be_written_mid_turn_is_delivered_at_the_next_boundary() {
     let (server, _dir) = test_server_state();
-    let run_id = register_working_worker_with_driver(&server, SLOT, None);
+    let run_id = register_working_worker_with_driver(&server, SLOT, Some("grok"));
     let runner = install_live_tmux_delivery(&server, &run_id, SLOT, "boss-6");
 
     let attempted = edit_task(&server, &run_id, described("old scope", "new scope"))
         .await
         .unwrap();
 
+    assert_eq!(runner.escape_presses(), 0, "task-update never sends Escape");
     assert_eq!(
         server.probe_lifecycle_state(&attempted),
-        Some(ProbeDeliveryState::InterruptFailed),
-        "the attempt is reported as what it was",
+        Some(ProbeDeliveryState::Queued),
+        "the notice stays queued when mid-turn input is refused",
     );
     assert!(!runner.wrote_text());
-    assert_eq!(server.pending_probe_count(&run_id), 1, "the notice is waiting again");
+    assert_eq!(server.pending_probe_count(&run_id), 1, "the notice is waiting");
 
     // A later edit joins it rather than queueing a second prompt.
     edit_task(&server, &run_id, described("new scope", "newer scope"))
@@ -676,10 +674,9 @@ async fn a_notice_that_could_not_interrupt_is_delivered_at_the_next_boundary() {
     assert_eq!(server.pending_probe_count(&run_id), 0);
 }
 
-/// A notice the interrupting delivery did write — the pane showed the
-/// interrupt taking effect, but the worker was still busy at the write, so
-/// the text sits in its input unsubmitted — is not queued a second time: the
-/// worker would be shown the same edit twice.
+/// A notice that mid-turn buffered delivery wrote into the composer (so the
+/// text sits in its input unsubmitted) is not queued a second time: the worker
+/// would be shown the same edit twice.
 #[tokio::test(start_paused = true)]
 async fn a_notice_that_was_written_is_not_queued_again() {
     let (server, _dir) = test_server_state();
@@ -693,6 +690,7 @@ async fn a_notice_that_was_written_is_not_queued_again() {
         .await
         .unwrap();
 
+    assert_eq!(runner.escape_presses(), 0, "task-update never sends Escape");
     assert_eq!(
         server.probe_lifecycle_state(&notice),
         Some(ProbeDeliveryState::Buffered)

@@ -300,38 +300,6 @@ impl ServerState {
             .map(|(slot, _)| slot)
     }
 
-    /// Deliver a `[task-update]` notice without sending `Escape` to cut short
-    /// an in-flight tool call (`bazel build`, `rg`, `jj`, …).
-    ///
-    /// Routes through the non-interrupting probe queue + immediate dispatcher:
-    /// - Parked panes take the notice immediately.
-    /// - Drivers that buffer mid-turn input (`MidTurnBuffered`: Codex, Claude,
-    ///   Antigravity) receive the notice in their composer buffer — folded at
-    ///   the next tool boundary on Codex, or delivered at the next turn
-    ///   boundary on deferring drivers — without aborting running commands.
-    /// - Drivers or spoke workers that refuse mid-turn input keep the notice
-    ///   durably queued in `pending_probes` for `dispatch_probe_on_stop`.
-    pub async fn notify_chore_update(self: &Arc<Self>, run_id: &str, text: String) -> Option<String> {
-        let has_local_slot = self.worker_registry.slot_for_run(run_id).is_some();
-        let has_spoke_worker = matches!(self.spoke_worker_adapter(run_id).await, Ok(Some(_)));
-        if !has_local_slot && !has_spoke_worker {
-            tracing::warn!(
-                %run_id,
-                "chore-update: no live worker slot or spoke adapter; skipping notice",
-            );
-            return None;
-        }
-        let probe_id = self.queue_probe(run_id.to_owned(), text, /*urgent=*/ false);
-        let outcome = super::worker_events::dispatch_probe_now(self, run_id).await;
-        tracing::info!(
-            %run_id,
-            %probe_id,
-            outcome = outcome.as_str(),
-            "chore-update: queued non-interrupting task-update notice",
-        );
-        Some(probe_id)
-    }
-
     /// Preserve the probe id for callers that expose delivery verification.
     pub(super) async fn send_input_to_worker_with_receipt(
         &self,

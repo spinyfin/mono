@@ -356,7 +356,7 @@ async fn task_update_edits_and_interrupting_probes_reproduce_incident_without_fa
         .await;
         let _ = sole_response(&sink).await;
     }
-    // Let the spawned fire-and-forget `notify_chore_update` tasks settle.
+    // Let the spawned fire-and-forget `deliver_task_update_notice` tasks settle.
     tokio::time::sleep(Duration::from_secs(8)).await;
     assert_eq!(
         runner.escape_presses(),
@@ -366,32 +366,25 @@ async fn task_update_edits_and_interrupting_probes_reproduce_incident_without_fa
     assert_eq!(
         server_state.live_worker_states.get(SLOT).unwrap().activity,
         WorkerActivity::Working,
-        "worker remains mid-turn while buffered task-update notices wait for the tool boundary",
+        "worker remains mid-turn while buffered task-update notice waits for the tool boundary",
     );
     assert_eq!(
         runner.text_writes().len(),
         1,
-        "first task-update buffered into composer while second waits in pending_probes",
+        "consecutive edits fold into one task-update notice buffered into the composer",
     );
-    assert_eq!(server_state.pending_probe_count(&run_id), 1);
-
-    // Drain the two buffered/queued task-update turns cleanly before testing
-    // explicit interrupting probes against auto-nudges.
-    // Boundary 1 consumes the buffered notice and dispatches the second queued notice.
-    dispatch_worker_event_fanout(&server_state, &completed_stop(&run_id)).await;
-    assert_eq!(
-        runner.text_writes().len(),
-        2,
-        "second queued task-update dispatched at Stop"
+    assert!(
+        runner.text_writes()[0].contains("updated brief revision 2"),
+        "folded notice must carry the latest revision: {:?}",
+        runner.text_writes()[0],
     );
-    let second_notice = runner.text_writes()[1].clone();
-    dispatch_worker_event_fanout(&server_state, &prompt_submit(&run_id, second_notice)).await;
+    assert_eq!(server_state.pending_probe_count(&run_id), 0);
 
-    // Boundary 2: worker finishes the second task-update turn still without a PR.
-    // Completion queues auto-nudge #1 (`PROBE_NO_PR`) and injects it into the parked pane.
+    // Boundary consumes the buffered task-update turn, then completion queues
+    // auto-nudge #1 (`PROBE_NO_PR`) and injects it into the parked pane.
     dispatch_worker_event_fanout(&server_state, &completed_stop(&run_id)).await;
-    wait_for_pane_writes(&runner, 3, "auto-nudge #1 written into parked pane").await;
-    let first_nudge_paste = runner.text_writes()[2].clone();
+    wait_for_pane_writes(&runner, 2, "auto-nudge #1 written into parked pane").await;
+    let first_nudge_paste = runner.text_writes()[1].clone();
     assert!(
         first_nudge_paste.contains(PROBE_NO_PR.lines().next().unwrap()),
         "expected auto-nudge text, got: {first_nudge_paste}",

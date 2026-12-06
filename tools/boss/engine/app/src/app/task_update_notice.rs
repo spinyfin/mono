@@ -16,11 +16,13 @@
 //! * at most one waits per run: an edit made while a notice is still queued
 //!   is folded into it ([`ServerState::queue_task_update_probe`]), so the
 //!   worker gets one re-read prompt however many edits piled up;
-//! * a worker busy with its *own* turn is still interrupted for it,
-//!   because that turn is the worker's own work, not a reply to another
-//!   message.
+//! * it never sends `Escape` into a running build or tool call: when no
+//!   other probe holds the slot, it routes through
+//!   [`dispatch_probe_now`](super::worker_events::dispatch_probe_now), which
+//!   types into a parked prompt, buffers into a mid-turn composer without
+//!   interrupting, or stays queued for the next boundary when mid-turn input
+//!   is refused.
 
-use super::pane_delivery::PaneInputPosture;
 use super::probes::TaskUpdateQueued;
 use super::*;
 
@@ -147,11 +149,11 @@ impl ServerState {
     ///   being handed, or is answering, a nudge or an explicitly requested probe —
     ///   the notice waits. Interrupting there would settle that probe as
     ///   undelivered and count a delivery failure against a healthy worker.
-    /// * A worker mid-turn on its own work, on a driver that buffers pane
-    ///   input, is interrupted and the notice submitted at its prompt.
     /// * Otherwise the queue is drained in order through the ordinary
-    ///   immediate dispatch: a parked worker is handed the front of the
-    ///   queue now, and a worker with no injectable posture keeps the notice
+    ///   immediate dispatch without sending `Escape`: a parked worker is
+    ///   handed the front of the queue now, a mid-turn buffering driver takes
+    ///   it into its composer without interrupting any running build or tool
+    ///   call, and a worker with no injectable posture keeps the notice
     ///   queued for its boundary.
     pub(super) async fn deliver_task_update_notice(self: &Arc<Self>, run_id: &str, probe_id: &str) {
         if self.has_in_flight_probe(run_id) {
@@ -164,31 +166,12 @@ impl ServerState {
             );
             return;
         }
-        let busy_on_its_own_turn = !self.spoke_probe_owner_remains(run_id)
-            && self.worker_registry.slot_for_run(run_id).is_some_and(|slot_id| {
-                self.pane_input_posture_for_run(run_id, slot_id) == PaneInputPosture::MidTurnBuffered
-            });
-        if !busy_on_its_own_turn {
-            let outcome = super::worker_events::dispatch_probe_now(self, run_id).await;
-            tracing::debug!(
-                run_id,
-                probe_id,
-                outcome = outcome.as_str(),
-                "task-update: immediate dispatch attempted"
-            );
-            return;
-        }
-        // A worker that cannot be stopped (a long tool call that ignores
-        // Escape) leaves this probe settled `InterruptFailed` with nothing
-        // written; the interrupting path puts the notice itself back on the
-        // queue for the worker's next boundary.
-        let delivery = super::probe_interrupt::deliver_probe_interrupting(self, run_id, probe_id).await;
-        tracing::info!(
+        let outcome = super::worker_events::dispatch_probe_now(self, run_id).await;
+        tracing::debug!(
             run_id,
             probe_id,
-            state = delivery.state.as_str(),
-            interrupt = delivery.interrupt.as_str(),
-            "task-update: interrupting delivery settled",
+            outcome = outcome.as_str(),
+            "task-update: immediate dispatch attempted"
         );
     }
 }
