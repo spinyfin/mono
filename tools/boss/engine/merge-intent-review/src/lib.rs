@@ -30,7 +30,8 @@ mod source;
 #[cfg(test)]
 use lockfile::verify_lockfiles_in_workspace;
 pub use lockfile::{LockfileVerification, LockfileVerifier, LockfileVerifyRequest, verify_lockfiles_at_merge_base};
-use source::{RangeDiff, SourceError};
+use source::RangeDiff;
+pub use source::{SourceError, SourceFetcher};
 
 /// Forced tool the model must call. Its `input_schema` is [`repair_review_schema`].
 pub const TOOL_NAME: &str = "emit_repair_review";
@@ -71,6 +72,7 @@ pub trait RepairReview: Send + Sync {
 /// Uses the shared GitHub transport, optional positive lockfile regeneration
 /// verifier, and utility-model provider. No inference from a repair's author,
 /// changed-file count, or changed head grants approval.
+#[derive(Clone)]
 pub struct LiveRepairReview {
     lockfile_verification_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
     lockfile_verifier: Option<Arc<dyn LockfileVerifier>>,
@@ -97,6 +99,37 @@ impl LiveRepairReview {
         self.lockfile_verifier = Some(verifier);
         self
     }
+
+    pub(crate) async fn comparison_with(
+        &self,
+        fetcher: &dyn SourceFetcher,
+        pr_url: &str,
+        approved: &str,
+        repaired: &str,
+    ) -> Result<source::RangeDiff, SourceError> {
+        if (self.lockfile_verification_enabled)() {
+            source::load_verified(fetcher, self.lockfile_verifier.as_deref(), pr_url, approved, repaired).await
+        } else {
+            source::load_using(fetcher, pr_url, approved, repaired).await
+        }
+    }
+
+    /// Same dispatch as [`RepairReview::assess`] with an injected comparison
+    /// fetcher so tests can exercise the production flag closure.
+    pub async fn assess_with(
+        &self,
+        fetcher: &dyn SourceFetcher,
+        pr_url: &str,
+        approved: &str,
+        repaired: &str,
+    ) -> Result<Decision, TransientFailure> {
+        match self.comparison_with(fetcher, pr_url, approved, repaired).await {
+            Ok(comparison) => {
+                assess_comparison(&comparison, &ModelReviewer(boss_engine_utility_model::provider())).await
+            }
+            Err(err) => from_source_error(err),
+        }
+    }
 }
 
 impl Default for LiveRepairReview {
@@ -108,25 +141,8 @@ impl Default for LiveRepairReview {
 #[async_trait]
 impl RepairReview for LiveRepairReview {
     async fn assess(&self, pr_url: &str, approved: &str, repaired: &str) -> Result<Decision, TransientFailure> {
-        let enabled = (self.lockfile_verification_enabled)();
-        let loaded = if enabled {
-            source::load_verified(
-                &source::GithubFetcher,
-                self.lockfile_verifier.as_deref(),
-                pr_url,
-                approved,
-                repaired,
-            )
+        self.assess_with(&source::GithubFetcher, pr_url, approved, repaired)
             .await
-        } else {
-            source::load(pr_url, approved, repaired).await
-        };
-        match loaded {
-            Ok(comparison) => {
-                assess_comparison(&comparison, &ModelReviewer(boss_engine_utility_model::provider())).await
-            }
-            Err(err) => from_source_error(err),
-        }
     }
 }
 

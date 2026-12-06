@@ -53,7 +53,7 @@ struct ScriptCube {
     /// [`Self::with_workspace_path`].
     workspace_path: PathBuf,
     /// Number of leading `lease_workspace` calls to fail before succeeding —
-    /// drives the rung-1 lease-retry tests (`lease_rung1_workspace`).
+    /// drives the rung-1 lease-retry tests (`lease_workspace_with_one_retry`).
     /// Defaults to 0 (never fails).
     lease_failures: u32,
     /// When `Some((db_path, attempt_id))`, `rebase_workspace` opens a fresh

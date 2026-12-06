@@ -189,38 +189,31 @@ fn pr_metadata(changed_files: u64) -> boss_github::pr_files::PrComparisonMetadat
 async fn run_gate(
     flag_enabled: bool,
     fetcher: &dyn source::SourceFetcher,
-    verifier: Option<&dyn LockfileVerifier>,
+    verifier: Option<Arc<dyn LockfileVerifier>>,
     reviewer: &dyn SemanticReviewer,
 ) -> Result<Decision, TransientFailure> {
-    let loaded = if flag_enabled {
-        source::load_verified(
-            fetcher,
-            verifier,
-            "https://github.com/spinyfin/mono/pull/3839",
-            "approved",
-            "repaired",
-        )
-        .await
-    } else {
-        source::load_using(
+    let mut live = LiveRepairReview::new().with_lockfile_verification_enabled(move || flag_enabled);
+    if let Some(verifier) = verifier {
+        live = live.with_lockfile_verifier(verifier);
+    }
+    match live
+        .comparison_with(
             fetcher,
             "https://github.com/spinyfin/mono/pull/3839",
             "approved",
             "repaired",
         )
         .await
-    };
-    match loaded {
+    {
         Ok(comparison) => assess_comparison(&comparison, reviewer).await,
         Err(err) => from_source_error(err),
     }
 }
 
-/// Validation (a) + (d): reproduces the exact PR #3839 shape where
-/// `MODULE.bazel.lock` had `patch: null` on the approved head and vanished
-/// from the repaired diff once regenerated against `main`. With the flag on,
-/// regenerating equal verifies it; with the flag off, the gate blocks with the
-/// exact pre-existing `"no complete text patch for MODULE.bazel.lock"` reason.
+/// Patchless `MODULE.bazel.lock` on the approved head, omitted from the repaired
+/// inventory after regeneration against `main`. Flag on: equal regeneration
+/// verifies it. Flag off: the gate keeps the legacy `"no complete text patch
+/// for MODULE.bazel.lock"` block and does not call the verifier.
 #[tokio::test]
 async fn module_bazel_lock_missing_patch_verifies_when_regenerated_equal_and_blocks_when_flag_off() {
     let ws = tempfile::tempdir().unwrap();
@@ -235,7 +228,7 @@ async fn module_bazel_lock_missing_patch_verifies_when_regenerated_equal_and_blo
         calls: Mutex::new(Vec::new()),
     });
     let runner_for_factory = runner.clone();
-    let verifier = WorkspaceBackedVerifier {
+    let verifier = Arc::new(WorkspaceBackedVerifier {
         workspace_path: ws.path().to_path_buf(),
         resolvers: Arc::new(move |base: &str| {
             let mut reg = ResolverRegistry::empty();
@@ -245,7 +238,7 @@ async fn module_bazel_lock_missing_patch_verifies_when_regenerated_equal_and_blo
             reg
         }),
         requests: Mutex::new(Vec::new()),
-    };
+    });
 
     let before = json!({
         "merge_base_commit": {"sha": "old-main"},
@@ -287,8 +280,7 @@ async fn module_bazel_lock_missing_patch_verifies_when_regenerated_equal_and_blo
     };
     let model = NoopReviewer::new();
 
-    // (d) Flag off -> exact today's behavior, without invoking the verifier.
-    let flag_off = run_gate(false, &fetcher, Some(&verifier), &model).await.unwrap();
+    let flag_off = run_gate(false, &fetcher, Some(verifier.clone()), &model).await.unwrap();
     assert_eq!(
         flag_off,
         Decision::NeedsReview("no complete text patch for MODULE.bazel.lock".into())
@@ -296,8 +288,7 @@ async fn module_bazel_lock_missing_patch_verifies_when_regenerated_equal_and_blo
     assert!(verifier.requests.lock().unwrap().is_empty());
     assert!(runner.calls.lock().unwrap().is_empty());
 
-    // (a) Flag on -> regenerates MODULE.bazel.lock from merged manifests, matches committed, verified!
-    let flag_on = run_gate(true, &fetcher, Some(&verifier), &model).await.unwrap();
+    let flag_on = run_gate(true, &fetcher, Some(verifier.clone()), &model).await.unwrap();
     assert!(
         matches!(&flag_on, Decision::Equivalent(detail) if detail.contains("MODULE.bazel.lock")),
         "expected Equivalent naming MODULE.bazel.lock, got {flag_on:?}"
@@ -310,9 +301,9 @@ async fn module_bazel_lock_missing_patch_verifies_when_regenerated_equal_and_blo
     assert!(model.calls.lock().unwrap().is_empty());
 }
 
-/// Validation (b): a hand-edited lockfile whose committed content differs from
-/// what regeneration produces is blocked with a specific reason naming the
-/// lockfile and the differing line, and the workspace file is restored clean.
+/// A hand-edited lockfile whose committed content differs from regeneration is
+/// blocked with a reason naming the lockfile and differing line, and the
+/// workspace file is restored clean.
 #[tokio::test]
 async fn hand_edited_lockfile_is_blocked_with_specific_file_and_line_reason() {
     let ws = tempfile::tempdir().unwrap();
@@ -335,7 +326,7 @@ async fn hand_edited_lockfile_is_blocked_with_specific_file_and_line_reason() {
         calls: Mutex::new(Vec::new()),
     });
     let runner_for_factory = runner.clone();
-    let verifier = WorkspaceBackedVerifier {
+    let verifier = Arc::new(WorkspaceBackedVerifier {
         workspace_path: ws.path().to_path_buf(),
         resolvers: Arc::new(move |base: &str| {
             let mut reg = ResolverRegistry::empty();
@@ -345,7 +336,7 @@ async fn hand_edited_lockfile_is_blocked_with_specific_file_and_line_reason() {
             reg
         }),
         requests: Mutex::new(Vec::new()),
-    };
+    });
 
     let before = json!({
         "merge_base_commit": {"sha": "old-main"},
@@ -375,7 +366,7 @@ async fn hand_edited_lockfile_is_blocked_with_specific_file_and_line_reason() {
         diff_requests: Mutex::new(Vec::new()),
     };
 
-    let verdict = run_gate(true, &fetcher, Some(&verifier), &NoopReviewer::new())
+    let verdict = run_gate(true, &fetcher, Some(verifier.clone()), &NoopReviewer::new())
         .await
         .unwrap();
     let Decision::NeedsReview(reason) = verdict else {
@@ -475,9 +466,9 @@ async fn cargo_bazel_side_effect_cannot_mask_hand_edited_module_bazel_lock() {
     );
 }
 
-/// Validation (c): when lockfile regeneration fails operationally, the gate
-/// blocks with `Decision::NeedsReview` naming the lockfile and tool failure,
-/// and leaves the workspace clean.
+/// When lockfile regeneration fails operationally, the gate blocks with
+/// `Decision::NeedsReview` naming the lockfile and tool failure, and leaves
+/// the workspace clean.
 #[tokio::test]
 async fn regeneration_failure_blocks_with_file_and_tool_reason() {
     let ws = tempfile::tempdir().unwrap();
@@ -495,7 +486,7 @@ async fn regeneration_failure_blocks_with_file_and_tool_reason() {
         calls: Mutex::new(Vec::new()),
     });
     let runner_for_factory = runner;
-    let verifier = WorkspaceBackedVerifier {
+    let verifier = Arc::new(WorkspaceBackedVerifier {
         workspace_path: ws.path().to_path_buf(),
         resolvers: Arc::new(move |base: &str| {
             let mut reg = ResolverRegistry::empty();
@@ -505,7 +496,7 @@ async fn regeneration_failure_blocks_with_file_and_tool_reason() {
             reg
         }),
         requests: Mutex::new(Vec::new()),
-    };
+    });
 
     let patchless_lock = json!({
         "merge_base_commit": {"sha": "new-main"},
@@ -525,7 +516,7 @@ async fn regeneration_failure_blocks_with_file_and_tool_reason() {
         diff_requests: Mutex::new(Vec::new()),
     };
 
-    let verdict = run_gate(true, &fetcher, Some(&verifier), &NoopReviewer::new())
+    let verdict = run_gate(true, &fetcher, Some(verifier.clone()), &NoopReviewer::new())
         .await
         .unwrap();
     let Decision::NeedsReview(reason) = verdict else {
@@ -558,7 +549,7 @@ async fn verified_package_lockfile_combines_with_semantic_review_and_runtime_fla
         calls: Mutex::new(Vec::new()),
     });
     let runner_for_factory = runner;
-    let verifier = WorkspaceBackedVerifier {
+    let verifier = Arc::new(WorkspaceBackedVerifier {
         workspace_path: ws.path().to_path_buf(),
         resolvers: Arc::new(move |base: &str| {
             let mut reg = ResolverRegistry::empty();
@@ -568,7 +559,7 @@ async fn verified_package_lockfile_combines_with_semantic_review_and_runtime_fla
             reg
         }),
         requests: Mutex::new(Vec::new()),
-    };
+    });
 
     let before = json!({
         "merge_base_commit": {"sha": "old-main"},
@@ -627,9 +618,22 @@ async fn verified_package_lockfile_combines_with_semantic_review_and_runtime_fla
     };
 
     let flag = Arc::new(AtomicBool::new(true));
-    let decision = run_gate(flag.load(Ordering::SeqCst), &fetcher, Some(&verifier), &model)
+    let flag_for_live = flag.clone();
+    let live = LiveRepairReview::new()
+        .with_lockfile_verification_enabled(move || flag_for_live.load(Ordering::SeqCst))
+        .with_lockfile_verifier(verifier);
+    let decision = match live
+        .comparison_with(
+            &fetcher,
+            "https://github.com/spinyfin/mono/pull/3839",
+            "approved",
+            "repaired",
+        )
         .await
-        .unwrap();
+    {
+        Ok(comparison) => assess_comparison(&comparison, &model).await.unwrap(),
+        Err(err) => from_source_error(err).unwrap(),
+    };
     assert_eq!(
         decision,
         Decision::Equivalent("Adapts call to Context struct while keeping b. (src/lib.rs, pnpm-lock.yaml)".into())
@@ -637,19 +641,27 @@ async fn verified_package_lockfile_combines_with_semantic_review_and_runtime_fla
     assert_eq!(model.prompts.lock().unwrap().len(), 1);
     assert!(model.prompts.lock().unwrap()[0].contains("verified_lockfiles"));
 
-    // Flip flag off at runtime -> reverts immediately to today's behavior.
     flag.store(false, Ordering::SeqCst);
-    let off_decision = run_gate(flag.load(Ordering::SeqCst), &fetcher, Some(&verifier), &model)
+    let off_decision = match live
+        .comparison_with(
+            &fetcher,
+            "https://github.com/spinyfin/mono/pull/3839",
+            "approved",
+            "repaired",
+        )
         .await
-        .unwrap();
+    {
+        Ok(comparison) => assess_comparison(&comparison, &model).await.unwrap(),
+        Err(err) => from_source_error(err).unwrap(),
+    };
     assert_eq!(
         off_decision,
         Decision::NeedsReview("no complete text patch for pnpm-lock.yaml".into())
     );
 }
 
-/// Step 2 fetch-limit fix: ordinary >1 MiB text files whose `files[].patch`
-/// GitHub omitted in JSON compare receive complete validated patches from
+/// Ordinary large text files whose `files[].patch` GitHub omitted in JSON
+/// compare receive complete validated patches from
 /// `Accept: application/vnd.github.diff`, including hunk lines containing
 /// literal `diff --git ` text; binary, mode-changed, and truncated diffs still
 /// fail closed.
@@ -782,11 +794,11 @@ async fn rename_into_lockfile_path_is_never_treated_as_generated_lockfile() {
         }]
     });
     let ws = tempfile::tempdir().unwrap();
-    let verifier = WorkspaceBackedVerifier {
+    let verifier = Arc::new(WorkspaceBackedVerifier {
         workspace_path: ws.path().to_path_buf(),
         resolvers: Arc::new(|_| ResolverRegistry::empty()),
         requests: Mutex::new(Vec::new()),
-    };
+    });
     let fetcher = DualFetcher {
         metadata: pr_metadata(1),
         before: renamed.clone(),
@@ -794,9 +806,138 @@ async fn rename_into_lockfile_path_is_never_treated_as_generated_lockfile() {
         diffs: HashMap::new(),
         diff_requests: Mutex::new(Vec::new()),
     };
-    let verdict = run_gate(true, &fetcher, Some(&verifier), &NoopReviewer::new())
+    let verdict = run_gate(true, &fetcher, Some(verifier.clone()), &NoopReviewer::new())
         .await
         .unwrap();
     assert!(matches!(verdict, Decision::NeedsReview(detail) if detail.contains("Patchless renames")));
     assert!(verifier.requests.lock().unwrap().is_empty());
+}
+
+/// A mode-only lockfile change regenerates equal bytes and still blocks:
+/// content equality is not file-mode evidence.
+#[tokio::test]
+async fn mode_only_lockfile_change_regenerates_equal_and_still_blocks() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(ws.path().join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+    let lock_body = "version = 4\n";
+    std::fs::write(ws.path().join("Cargo.lock"), lock_body).unwrap();
+
+    let runner = Arc::new(ScriptedLockRunner {
+        base_files: HashMap::from([("Cargo.lock".into(), Some(lock_body.into()))]),
+        regenerated: HashMap::from([("Cargo.lock".into(), Ok(lock_body.into()))]),
+        side_effect_on_cargo: None,
+        calls: Mutex::new(Vec::new()),
+    });
+    let runner_for_factory = runner;
+    let verifier = Arc::new(WorkspaceBackedVerifier {
+        workspace_path: ws.path().to_path_buf(),
+        resolvers: Arc::new(move |base: &str| {
+            let mut reg = ResolverRegistry::empty();
+            reg.register(Box::new(
+                inject::cargo_lock(runner_for_factory.clone()).with_base_revision(base.to_owned()),
+            ));
+            reg
+        }),
+        requests: Mutex::new(Vec::new()),
+    });
+
+    let mode_only = json!({
+        "merge_base_commit": {"sha": "new-main"},
+        "files": [{
+            "filename": "Cargo.lock",
+            "status": "modified",
+            "additions": 0,
+            "deletions": 0,
+            "sha": "lock-blob"
+        }]
+    });
+    let mode_diff = "\
+diff --git a/Cargo.lock b/Cargo.lock\n\
+old mode 100644\n\
+new mode 100755\n";
+    let fetcher = DualFetcher {
+        metadata: pr_metadata(1),
+        before: mode_only.clone(),
+        after: mode_only,
+        diffs: HashMap::from([
+            (("new-main".into(), "approved".into()), mode_diff.into()),
+            (("new-main".into(), "repaired".into()), mode_diff.into()),
+        ]),
+        diff_requests: Mutex::new(Vec::new()),
+    };
+    let verdict = run_gate(true, &fetcher, Some(verifier.clone()), &NoopReviewer::new())
+        .await
+        .unwrap();
+    assert!(
+        matches!(verdict, Decision::NeedsReview(ref detail) if detail.contains("file mode changed") && detail.contains("Cargo.lock")),
+        "mode-only lockfile change must fail closed, got {verdict:?}"
+    );
+    assert_eq!(verifier.requests.lock().unwrap().len(), 1);
+}
+
+/// An unreachable remote-execution endpoint is a retryable infrastructure
+/// failure, not a human review block.
+#[tokio::test]
+async fn remote_execution_outage_is_transient_not_rejected() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(ws.path().join("MODULE.bazel"), "module(name = \"mono\")\n").unwrap();
+    let committed = "{\n  \"lockFileVersion\": 28\n}\n";
+    std::fs::write(ws.path().join("MODULE.bazel.lock"), committed).unwrap();
+
+    let runner = Arc::new(ScriptedLockRunner {
+        base_files: HashMap::from([("MODULE.bazel.lock".into(), Some(committed.into()))]),
+        regenerated: HashMap::from([(
+            "MODULE.bazel.lock".into(),
+            Err("Failed to query remote execution capabilities: UNAVAILABLE: channel closed".into()),
+        )]),
+        side_effect_on_cargo: None,
+        calls: Mutex::new(Vec::new()),
+    });
+    let runner_for_factory = runner;
+    let verifier = Arc::new(WorkspaceBackedVerifier {
+        workspace_path: ws.path().to_path_buf(),
+        resolvers: Arc::new(move |base: &str| {
+            let mut reg = ResolverRegistry::empty();
+            reg.register(Box::new(
+                inject::bazel_module_lock(runner_for_factory.clone()).with_base_revision(base.to_owned()),
+            ));
+            reg
+        }),
+        requests: Mutex::new(Vec::new()),
+    });
+    let patchless_lock = json!({
+        "merge_base_commit": {"sha": "new-main"},
+        "files": [{
+            "filename": "MODULE.bazel.lock",
+            "status": "modified",
+            "additions": 10,
+            "deletions": 10,
+            "sha": "blob-123"
+        }]
+    });
+    let fetcher = DualFetcher {
+        metadata: pr_metadata(1),
+        before: patchless_lock.clone(),
+        after: patchless_lock,
+        diffs: HashMap::new(),
+        diff_requests: Mutex::new(Vec::new()),
+    };
+    let result = run_gate(true, &fetcher, Some(verifier), &NoopReviewer::new()).await;
+    match result {
+        Err(TransientFailure(detail)) => {
+            assert!(detail.contains("MODULE.bazel.lock"), "{detail}");
+            assert!(detail.contains("remote execution"), "{detail}");
+        }
+        other => panic!("infrastructure failure must be Transient, got {other:?}"),
+    }
+}
+
+#[test]
+fn restore_committed_reports_failure_when_write_is_blocked() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = dir.path().join("Cargo.lock");
+    std::fs::create_dir(&lock).unwrap();
+    let mut committed = std::collections::BTreeMap::new();
+    committed.insert("Cargo.lock".to_owned(), Some(b"version = 4\n".to_vec()));
+    assert!(!super::lockfile::restore_committed(dir.path(), &committed));
 }

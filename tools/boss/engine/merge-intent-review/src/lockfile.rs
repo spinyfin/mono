@@ -87,13 +87,18 @@ pub(crate) async fn verify_lockfiles_in_workspace(
                 committed.insert(path.clone(), None);
             }
             Err(err) => {
-                return LockfileVerification::Rejected(format!(
+                return LockfileVerification::Transient(format!(
                     "could not read committed {path} for regeneration check: {err}"
                 ));
             }
         }
     }
 
+    let mut restore = RestoreOnDrop {
+        workspace_path,
+        committed: &committed,
+        finished: false,
+    };
     for path in &ordered {
         let file = ConflictedFile {
             path: path.clone(),
@@ -103,36 +108,91 @@ pub(crate) async fn verify_lockfiles_in_workspace(
         let resolution = resolvers.resolve_all(workspace_path, &[file]).await;
         match resolution {
             RegistryResolution::Declined { declined, failed, .. } => {
-                restore_committed(workspace_path, &committed);
                 let reason = failed
                     .first()
                     .map(|entry| single_line(&entry.reason, 240))
                     .or_else(|| declined.first().map(|entry| single_line(&entry.reason, 240)))
                     .unwrap_or_else(|| "regeneration did not complete".to_owned());
-                return LockfileVerification::Rejected(format!(
-                    "could not verify generated lockfile {path} by regeneration: {reason}"
-                ));
+                let outcome = if failed
+                    .first()
+                    .is_some_and(|entry| is_infrastructure_failure(&entry.reason))
+                {
+                    LockfileVerification::Transient(format!(
+                        "could not verify generated lockfile {path} by regeneration: {reason}"
+                    ))
+                } else {
+                    LockfileVerification::Rejected(format!(
+                        "could not verify generated lockfile {path} by regeneration: {reason}"
+                    ))
+                };
+                return finish_with_restore(&mut restore, outcome);
             }
             RegistryResolution::AllResolved(_) => {
                 let regenerated = match std::fs::read(workspace_path.join(path)) {
                     Ok(bytes) => bytes,
                     Err(err) => {
-                        restore_committed(workspace_path, &committed);
-                        return LockfileVerification::Rejected(format!("could not read regenerated {path}: {err}"));
+                        return finish_with_restore(
+                            &mut restore,
+                            LockfileVerification::Rejected(format!("could not read regenerated {path}: {err}")),
+                        );
                     }
                 };
                 let expected = committed.get(path).and_then(Option::as_deref);
                 if expected != Some(regenerated.as_slice()) {
                     let detail = describe_mismatch(path, expected, &regenerated);
-                    restore_committed(workspace_path, &committed);
-                    return LockfileVerification::Rejected(detail);
+                    return finish_with_restore(&mut restore, LockfileVerification::Rejected(detail));
                 }
             }
         }
     }
 
-    restore_committed(workspace_path, &committed);
-    LockfileVerification::Verified
+    finish_with_restore(&mut restore, LockfileVerification::Verified)
+}
+
+struct RestoreOnDrop<'a> {
+    workspace_path: &'a Path,
+    committed: &'a BTreeMap<String, Option<Vec<u8>>>,
+    finished: bool,
+}
+
+impl Drop for RestoreOnDrop<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = restore_committed(self.workspace_path, self.committed);
+        }
+    }
+}
+
+fn finish_with_restore(restore: &mut RestoreOnDrop<'_>, outcome: LockfileVerification) -> LockfileVerification {
+    let restored = restore_committed(restore.workspace_path, restore.committed);
+    restore.finished = true;
+    if restored {
+        return outcome;
+    }
+    match outcome {
+        LockfileVerification::Verified => LockfileVerification::Transient(
+            "lockfile verification could not restore committed files; workspace left dirty".to_owned(),
+        ),
+        other => other,
+    }
+}
+
+fn is_infrastructure_failure(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    [
+        "failed to spawn",
+        "failed to query remote execution",
+        "connection refused",
+        "connection reset",
+        "network is unreachable",
+        "temporary failure in name resolution",
+        "could not resolve host",
+        "no such host",
+        "unavailable: channel closed",
+        "broken pipe",
+    ]
+    .iter()
+    .any(|signal| lower.contains(signal))
 }
 
 fn lockfile_order_key(path: &str) -> (u8, &str) {
@@ -149,23 +209,37 @@ fn is_safe_relative_path(path: &str) -> bool {
             .all(|component| matches!(component, Component::Normal(_)))
 }
 
-fn restore_committed(workspace_path: &Path, committed: &BTreeMap<String, Option<Vec<u8>>>) {
+pub(crate) fn restore_committed(workspace_path: &Path, committed: &BTreeMap<String, Option<Vec<u8>>>) -> bool {
+    let mut ok = true;
     for (path, snapshot) in committed {
         let full_path = workspace_path.join(path);
         match snapshot {
             Some(bytes) => {
                 let unchanged = std::fs::read(&full_path).is_ok_and(|current| current == *bytes);
-                if !unchanged {
-                    let _ = std::fs::write(&full_path, bytes);
+                if !unchanged && let Err(err) = std::fs::write(&full_path, bytes) {
+                    tracing::error!(
+                        path,
+                        error = %err,
+                        "merge-intent lockfile verification: failed to restore committed lockfile; workspace is dirty"
+                    );
+                    ok = false;
                 }
             }
             None => {
-                if full_path.exists() {
-                    let _ = std::fs::remove_file(&full_path);
+                if full_path.exists()
+                    && let Err(err) = std::fs::remove_file(&full_path)
+                {
+                    tracing::error!(
+                        path,
+                        error = %err,
+                        "merge-intent lockfile verification: failed to remove regenerated lockfile; workspace is dirty"
+                    );
+                    ok = false;
                 }
             }
         }
     }
+    ok
 }
 
 fn single_line(text: &str, max_chars: usize) -> String {

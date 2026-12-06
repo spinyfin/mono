@@ -141,8 +141,8 @@ impl ActiveEntry {
         }
         let Some(filename) = self.header.new_path.or(self.header.rename_to).or(self.header.old_path) else {
             // Mode-only or binary entry whose header did not carry `---`/`+++`
-            // paths: callers looking up that file by inventory filename will
-            // see `None` and fail closed.
+            // or `diff --git` paths: callers looking up that file by inventory
+            // filename will see `None` and fail closed.
             return Ok(());
         };
         let patch = (!self.hunks.lines.is_empty()).then(|| self.hunks.lines.join("\n"));
@@ -176,7 +176,11 @@ pub(super) fn parse_unified_diff(diff: &str) -> Result<BTreeMap<String, ParsedFi
             if let Some(prev) = current.take() {
                 prev.finish(&mut entries)?;
             }
-            current = Some(ActiveEntry::new());
+            let mut entry = ActiveEntry::new();
+            let (git_old_path, git_new_path) = parse_diff_git_paths(structural)?;
+            entry.header.old_path = git_old_path;
+            entry.header.new_path = git_new_path;
+            current = Some(entry);
             continue;
         }
 
@@ -197,7 +201,7 @@ pub(super) fn parse_unified_diff(diff: &str) -> Result<BTreeMap<String, ParsedFi
             if entry.hunks.started {
                 return Err(invalid_diff());
             }
-            if structural.starts_with("old mode ") || structural.starts_with("new mode ") {
+            if is_mode_or_type_header(structural) {
                 entry.header.mode_changed = true;
             } else if structural.starts_with("Binary files ") || structural == "GIT binary patch" {
                 entry.header.is_binary = true;
@@ -247,4 +251,81 @@ pub(super) fn parse_unified_diff(diff: &str) -> Result<BTreeMap<String, ParsedFi
         last.finish(&mut entries)?;
     }
     Ok(entries)
+}
+
+fn is_mode_or_type_header(line: &str) -> bool {
+    line.starts_with("old mode ")
+        || line.starts_with("new mode ")
+        || line.starts_with("deleted file mode ")
+        || line.starts_with("new file mode ")
+}
+
+fn parse_diff_git_paths(line: &str) -> Result<(Option<String>, Option<String>), SourceError> {
+    let rest = line.strip_prefix("diff --git ").ok_or_else(invalid_diff)?;
+    let (old_raw, new_raw) = split_git_path_pair(rest)?;
+    Ok((git_path_to_repo_path(&old_raw)?, git_path_to_repo_path(&new_raw)?))
+}
+
+fn git_path_to_repo_path(raw: &str) -> Result<Option<String>, SourceError> {
+    if raw == "/dev/null" {
+        return Ok(None);
+    }
+    let decoded = if raw.starts_with('"') {
+        unquote_c_path(raw)?
+    } else {
+        raw.to_owned()
+    };
+    let path = decoded
+        .strip_prefix("a/")
+        .or_else(|| decoded.strip_prefix("b/"))
+        .ok_or_else(invalid_diff)?;
+    if path.is_empty() {
+        return Err(invalid_diff());
+    }
+    Ok(Some(path.to_owned()))
+}
+
+fn split_git_path_pair(rest: &str) -> Result<(String, String), SourceError> {
+    let mut idx = 0;
+    let first = take_git_path_token(rest, &mut idx)?;
+    if rest.get(idx..idx + 1) != Some(" ") {
+        return Err(invalid_diff());
+    }
+    idx += 1;
+    let second = take_git_path_token(rest, &mut idx)?;
+    if idx != rest.len() {
+        return Err(invalid_diff());
+    }
+    Ok((first, second))
+}
+
+fn take_git_path_token(rest: &str, idx: &mut usize) -> Result<String, SourceError> {
+    let bytes = rest.as_bytes();
+    if *idx >= bytes.len() {
+        return Err(invalid_diff());
+    }
+    if bytes[*idx] == b'"' {
+        let start = *idx;
+        *idx += 1;
+        while *idx < bytes.len() {
+            if bytes[*idx] == b'\\' {
+                *idx = idx.checked_add(2).ok_or_else(invalid_diff)?;
+                continue;
+            }
+            if bytes[*idx] == b'"' {
+                *idx += 1;
+                return Ok(rest[start..*idx].to_owned());
+            }
+            *idx += 1;
+        }
+        return Err(invalid_diff());
+    }
+    let start = *idx;
+    while *idx < bytes.len() && bytes[*idx] != b' ' {
+        *idx += 1;
+    }
+    if start == *idx {
+        return Err(invalid_diff());
+    }
+    Ok(rest[start..*idx].to_owned())
 }

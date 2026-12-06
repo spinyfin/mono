@@ -14,6 +14,7 @@ boss-engine-utility-model = { path = "../utility-model" }
 boss-github = { path = "../../github" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 boss-command-runner = { path = "../../command-runner" }

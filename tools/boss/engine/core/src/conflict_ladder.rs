@@ -155,6 +155,13 @@ const RUNG_ENGINE_DIRECT_REBASE: i64 = 1;
 /// a different engine install sharing the same cube pool.
 pub(crate) const RUNG1_TASK_LABEL_PREFIX: &str = "conflict-ladder rung1 ";
 
+/// Prefix stamped on merge-intent lockfile-verification leases, followed by
+/// `crate::ladder_lease_reap::engine_install_id()` and a space, then a
+/// purpose suffix. Distinct from [`RUNG1_TASK_LABEL_PREFIX`] so `cube
+/// workspace list` does not label a verifier lease as ladder rung 1, while
+/// remaining in the startup reaper's engine-owned short-lease set.
+pub(crate) const LOCKFILE_VERIFY_TASK_LABEL_PREFIX: &str = "merge-intent lockfile-verify ";
+
 /// Enable deterministic resolution after rung 1 leaves residual conflicts.
 /// Both mechanical rungs vet their pushed result with the deletion tripwire.
 /// Lockfile-only residuals can therefore retire without a worker, including
@@ -226,7 +233,7 @@ pub(crate) enum LadderOutcome {
     },
     /// Rung 1 could not even be attempted this pass: leasing a workspace
     /// failed twice in a row (the initial attempt and one retry — see
-    /// [`lease_rung1_workspace`]). This is deliberately distinct from
+    /// [`lease_workspace_with_one_retry`]). This is deliberately distinct from
     /// [`Self::FellThrough`]: a lease failure is an infrastructure hiccup
     /// (the incident that motivated this variant was a transient cube
     /// dirty-reclaim refusal — `LeaseExpiredWorkspaceDirty`, cube exit code
@@ -548,7 +555,7 @@ pub(crate) async fn try_mechanical_rungs_with(
         crate::ladder_lease_reap::engine_install_id(),
         candidate.work_item_id
     );
-    let lease = match lease_rung1_workspace(cube_client, &repo.repo_id, &task_label).await {
+    let lease = match lease_workspace_with_one_retry(cube_client, &repo.repo_id, &task_label).await {
         Ok(lease) => lease,
         Err(err) => {
             tracing::warn!(
@@ -686,7 +693,10 @@ pub(crate) async fn try_mechanical_rungs_with(
 /// treats a persistent failure as [`LadderOutcome::MechanicalRungsUnavailable`]
 /// so the next `conflict_watch` tick tries again from scratch instead of
 /// escalating straight to a worker.
-async fn lease_rung1_workspace(
+///
+/// Shared with merge-intent lockfile verification so the retry-once policy
+/// cannot drift between those short-lived engine leases.
+pub(crate) async fn lease_workspace_with_one_retry(
     cube_client: &dyn CubeClient,
     repo_id: &str,
     task_label: &str,
@@ -697,7 +707,7 @@ async fn lease_rung1_workspace(
             tracing::debug!(
                 repo_id,
                 error = %format!("{first_err:#}"),
-                "conflict_ladder: rung 1 lease failed; retrying once",
+                "engine: workspace lease failed; retrying once",
             );
             cube_client
                 .lease_workspace(repo_id, task_label, None, false, &[])

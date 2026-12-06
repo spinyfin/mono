@@ -8,7 +8,7 @@ use crate::lockfile::{LockfileVerification, LockfileVerifier, LockfileVerifyRequ
 /// Why a comparison could not be built. Retryable fetch failures are transient; incomplete
 /// GitHub evidence is deterministic and must never look like an unchanged patch.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum SourceError {
+pub enum SourceError {
     Fetch(String),
     Incomplete(String),
 }
@@ -69,7 +69,7 @@ impl RangeDiff {
 }
 
 #[async_trait::async_trait]
-pub(super) trait SourceFetcher: Sync {
+pub trait SourceFetcher: Sync {
     async fn metadata(&self, pr_url: &str) -> Result<boss_github::pr_files::PrComparisonMetadata, SourceError>;
     async fn compare(&self, repository: &str, base: &str, head: &str) -> Result<Value, SourceError>;
     async fn compare_diff(&self, repository: &str, base: &str, head: &str) -> Result<String, SourceError> {
@@ -97,10 +97,6 @@ impl SourceFetcher for GithubFetcher {
             .await
             .map_err(|err| SourceError::fetch(format!("{err:#}")))
     }
-}
-
-pub(super) async fn load(pr_url: &str, approved: &str, repaired: &str) -> Result<RangeDiff, SourceError> {
-    load_using(&GithubFetcher, pr_url, approved, repaired).await
 }
 
 pub(super) async fn load_using(
@@ -150,6 +146,14 @@ pub(super) async fn load_verified(
         };
         match verifier.verify(&request).await {
             LockfileVerification::Verified => {
+                reject_lockfile_mode_or_type_changes(
+                    fetcher,
+                    repository,
+                    &before_raw,
+                    &after_raw,
+                    &lockfiles_to_verify,
+                )
+                .await?;
                 let verified_set: BTreeSet<&str> = lockfiles_to_verify.iter().map(String::as_str).collect();
                 before_raw
                     .entries
@@ -346,6 +350,80 @@ pub(super) fn parse_diff(value: &Value, head: &str) -> Result<PrDiff, SourceErro
 
 fn is_eligible_lockfile_entry(entry: &RawEntry) -> bool {
     entry.file.previous_filename.is_none() && matches!(entry.file.status.as_str(), "added" | "modified" | "removed")
+}
+
+fn lockfile_status_is_mode_change(entry: &RawEntry) -> bool {
+    entry.file.status == "changed"
+}
+
+fn needs_independent_mode_check(entry: &RawEntry) -> bool {
+    lockfile_status_is_mode_change(entry)
+        || (entry.file.patch.is_none() && entry.file.additions == 0 && entry.file.deletions == 0)
+}
+
+/// Byte-equal regeneration cannot prove file mode or git object type. GitHub's
+/// JSON compare omits mode headers, so a mode-only lockfile flip would otherwise
+/// be stripped after a content match. Fail closed on unexplained mode/type
+/// changes, using inventory status and unified-diff headers.
+async fn reject_lockfile_mode_or_type_changes(
+    fetcher: &dyn SourceFetcher,
+    repository: &str,
+    before: &RawDiff,
+    after: &RawDiff,
+    lockfiles: &[String],
+) -> Result<(), SourceError> {
+    for path in lockfiles {
+        for raw in [before, after] {
+            if let Some(entry) = raw.entries.iter().find(|entry| entry.file.filename == *path)
+                && lockfile_status_is_mode_change(entry)
+            {
+                return Err(SourceError::incomplete(format!(
+                    "file mode changed without complete mode evidence for {path}"
+                )));
+            }
+        }
+    }
+
+    inspect_lockfile_modes_in_diff(fetcher, repository, before, lockfiles).await?;
+    inspect_lockfile_modes_in_diff(fetcher, repository, after, lockfiles).await?;
+    Ok(())
+}
+
+async fn inspect_lockfile_modes_in_diff(
+    fetcher: &dyn SourceFetcher,
+    repository: &str,
+    raw: &RawDiff,
+    lockfiles: &[String],
+) -> Result<(), SourceError> {
+    let suspects: Vec<&RawEntry> = raw
+        .entries
+        .iter()
+        .filter(|entry| {
+            lockfiles.iter().any(|path| path == &entry.file.filename) && needs_independent_mode_check(entry)
+        })
+        .collect();
+    if suspects.is_empty() {
+        return Ok(());
+    }
+    let diff_text = fetcher.compare_diff(repository, &raw.merge_base, &raw.head).await?;
+    let parsed = crate::diff_text::parse_unified_diff(&diff_text)?;
+    for entry in suspects {
+        let path = entry.file.filename.as_str();
+        match parsed.get(path) {
+            Some(section) if section.mode_changed => {
+                return Err(SourceError::incomplete(format!(
+                    "file mode changed without complete mode evidence for {path}"
+                )));
+            }
+            Some(_) => {}
+            None => {
+                return Err(SourceError::incomplete(format!(
+                    "file mode changed without complete mode evidence for {path}"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn normalized_entry(entry: &RawEntry) -> Option<(&str, String)> {
