@@ -2499,6 +2499,13 @@ pub enum FrontendRequest {
         scope: Option<DispatchPauseScope>,
     },
 
+    /// Override driver pacing. Replies with [`FrontendEvent::DriverTrafficSplitResult`].
+    SetDriverPacingOverride {
+        driver: String,
+        #[serde(default)]
+        override_mode: crate::types::DriverPacingOverride,
+    },
+
     /// Set the driver traffic split: how eligible `standard`-reasoning
     /// implementation work (`task_implementation`, `chore_implementation`,
     /// `revision_implementation`) is allocated four ways between the
@@ -2971,21 +2978,14 @@ pub enum FrontendRequest {
         authorization: bool,
     },
 
-    /// Snapshot every engine worker pool's (main, automation, review)
-    /// own claimed-slot bookkeeping — capacity, idle count, and each
-    /// held slot's `worker_id → execution_id` mapping — cross-referenced
-    /// against `LiveWorkerStateRegistry` so a claim with no backing live
-    /// worker is flagged. Read-only. This is the diagnostic surface for
-    /// "pool reports N/M busy but `bossctl agents list` shows fewer live
-    /// workers": before this existed, diagnosing a leaked claim required
-    /// manually diffing `agents list` against `pool_capacity` from
-    /// `dispatch.jsonl` rejections.
+    /// Snapshot every engine worker pool's claimed-slot bookkeeping
+    /// (capacity, idle count, `worker_id → execution_id`), flagged when
+    /// a claim has no backing live worker. Read-only diagnostic for
+    /// leaked claims vs `bossctl agents list`.
     WorkerPoolSummary,
 
-    /// Snapshot the cube workspace pool. Proxies to
-    /// `cube --json workspace list`; the engine adds no editorial — the
-    /// returned vector mirrors cube's view, optionally annotated with
-    /// the engine's own knowledge of which leases back which executions.
+    /// Snapshot the cube workspace pool (`cube --json workspace list`),
+    /// optionally annotated with which leases back which executions.
     WorkspacePoolSummary,
     WriteGatekeeperNotes {
         event_id: String,

@@ -1039,6 +1039,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-engine-driver-pacing"
+version = "0.1.0"
+dependencies = [
+ "bon",
+ "boss-protocol",
+ "serde",
+]
+
+[[package]]
 name = "boss-engine-driver-quota"
 version = "0.1.0"
 dependencies = [
@@ -2283,6 +2292,7 @@ dependencies = [
  "boss-engine-automation-dedup",
  "boss-engine-board-gesture",
  "boss-engine-driver",
+ "boss-engine-driver-pacing",
  "boss-engine-effort",
  "boss-engine-host-load",
  "boss-engine-proposal-validation",

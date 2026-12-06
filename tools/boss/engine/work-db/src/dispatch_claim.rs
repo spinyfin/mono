@@ -6,7 +6,8 @@ pub(crate) fn claim_execution_in_tx(
     pending: &mut PendingEvents,
     execution_id: &str,
 ) -> Result<DispatchClaimOutcome> {
-    if let Some(execution) = query_execution(conn, execution_id)?
+    let before = query_execution(conn, execution_id)?;
+    if let Some(execution) = before.as_ref()
         && execution.status == ExecutionStatus::Ready
         && execution.kind == ExecutionKind::RevisionImplementation
         && !super::revision_sequencing::queued_behind_conflict_fixes(conn, &execution.work_item_id)?.is_empty()
@@ -48,7 +49,17 @@ pub(crate) fn claim_execution_in_tx(
                 }
             }
             Ok(None) => {}
-            Err(err) if err.is::<DriverAllocationWait>() => return Ok(DispatchClaimOutcome::Rejected),
+            Err(err) if err.is::<DriverAllocationWait>() || err.is::<crate::DriverPacingSlotWait>() => {
+                if let Some(parked) = query_execution(conn, execution_id)?
+                    && before.as_ref().is_none_or(|prev| {
+                        prev.dispatch_wait_reason != parked.dispatch_wait_reason
+                            || prev.dispatch_not_before != parked.dispatch_not_before
+                    })
+                {
+                    stage_execution_status_changed(pending, &parked);
+                }
+                return Ok(DispatchClaimOutcome::Rejected);
+            }
             Err(err) if err.downcast_ref::<crate::DriverAllocationRefused>().is_some() => {
                 conn.execute(
                     "UPDATE work_executions SET status = 'ready' WHERE id = ?1 AND status = 'claimed'",
