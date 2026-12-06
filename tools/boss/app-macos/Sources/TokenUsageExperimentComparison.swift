@@ -77,6 +77,9 @@ struct ExperimentDriverComparison: Identifiable, Equatable, Sendable {
     var showDeltaColumn: Bool = false
     var notComparableReason: String? = nil
     var estimatedUsdNotComparableReason: String? = nil
+    var affectedStageRunSubtitle: String? = nil
+    var affectedStageRunCostNotComparableReason: String? = nil
+    var affectedStageRunRows: [ExperimentComparisonRow] = []
     var rows: [ExperimentComparisonRow]
 
     var id: String { driver }
@@ -1264,6 +1267,12 @@ enum ExperimentComparisonBuilder {
             let c = controlByDriver[driver]
             let comparison = comparisonByDriver[driver]
             let deltas = comparison.flatMap { $0.comparable ? $0.deltas : nil }
+            let affectedStageRuns = buildAffectedStageRunSection(
+                treatment: t?.affectedStageRuns,
+                control: c?.affectedStageRuns,
+                deltas: deltas?.affectedStageRuns,
+                hasDeltas: deltas != nil
+            )
             return ExperimentDriverComparison(
                 driver: driver,
                 label: TokenUsageFormatter.experimentDriverLabel(driver),
@@ -1274,6 +1283,9 @@ enum ExperimentComparisonBuilder {
                 estimatedUsdNotComparableReason: comparison?.comparable == true
                     ? comparison?.estimatedUsdNotComparableReason
                     : nil,
+                affectedStageRunSubtitle: affectedStageRuns.subtitle,
+                affectedStageRunCostNotComparableReason: affectedStageRuns.costNotComparableReason,
+                affectedStageRunRows: affectedStageRuns.rows,
                 rows: buildOutcomeRows(treatment: t, control: c, deltas: deltas, primaryStage: primaryStage)
             )
         }

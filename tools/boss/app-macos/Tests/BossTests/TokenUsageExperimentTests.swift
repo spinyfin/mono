@@ -1873,4 +1873,190 @@ final class TokenUsageExperimentTests: XCTestCase {
         XCTAssertEqual(claude.affectedStageRunRows[0].control.text, "24")
         XCTAssertTrue(claude.outcomeSubtitle.contains("first driver: Claude"))
     }
+
+    func testPerDriverAffectedStageRunCostDeltasAndPricingCoverageGate() throws {
+        func metricsWithStageRuns(
+            families: UInt64,
+            runs: UInt64,
+            priced: UInt64,
+            unpriced: UInt64,
+            meanUsd: Double?,
+            medianUsd: Double?,
+            meanTokens: Double,
+            medianTokens: Double,
+            runsPerFamily: Double
+        ) -> FamilyOutcomeMetrics {
+            FamilyOutcomeMetrics(
+                families: families,
+                affectedStageRuns: AffectedStageRunStats(
+                    stage: "ci_fix_revision",
+                    runs: runs,
+                    runsMeasured: runs,
+                    runsUnmeasured: 0,
+                    meanTokensPerRun: meanTokens,
+                    medianTokensPerRun: medianTokens,
+                    runsPerQualifyingFamily: runsPerFamily,
+                    runsUnpriced: unpriced,
+                    runsPriced: priced,
+                    meanEstimatedUsdPerRun: meanUsd,
+                    medianEstimatedUsdPerRun: medianUsd
+                ),
+                mergedFamilies: families,
+                mergeRate: 1.0,
+                estimatedUsdPerMergedFamily: 5.0
+            )
+        }
+
+        let codexReason = "treatment has 3/15 unpriced affected-stage runs (20%); need at most 5% unpriced per arm"
+        let report = ExperimentOutcomesReport(
+            masterSwitchOn: true,
+            experiments: [
+                ExperimentListEntry(
+                    key: "ci_fix_standard_tier",
+                    state: "split",
+                    lane: "worker_prompt",
+                    splits: true,
+                    primaryStage: "ci_fix_revision"
+                ),
+            ],
+            outcomes: ExperimentOutcomes(
+                primaryStage: "ci_fix_revision",
+                experiment: "ci_fix_standard_tier",
+                arms: [
+                    ArmOutcomes(
+                        arm: "treatment",
+                        outcomes: metricsWithStageRuns(
+                            families: 30, runs: 30, priced: 30, unpriced: 0,
+                            meanUsd: 1.60, medianUsd: 1.50, meanTokens: 300_000, medianTokens: 280_000, runsPerFamily: 1.0
+                        ),
+                        byDriver: [
+                            DriverOutcomes(
+                                driver: "claude",
+                                outcomes: metricsWithStageRuns(
+                                    families: 15, runs: 15, priced: 15, unpriced: 0,
+                                    meanUsd: 1.00, medianUsd: 0.90, meanTokens: 200_000, medianTokens: 180_000, runsPerFamily: 1.0
+                                )
+                            ),
+                            DriverOutcomes(
+                                driver: "codex",
+                                outcomes: metricsWithStageRuns(
+                                    families: 15, runs: 15, priced: 12, unpriced: 3,
+                                    meanUsd: 2.20, medianUsd: 2.10, meanTokens: 420_000, medianTokens: 400_000, runsPerFamily: 1.0
+                                )
+                            ),
+                        ]
+                    ),
+                    ArmOutcomes(
+                        arm: "control",
+                        outcomes: metricsWithStageRuns(
+                            families: 30, runs: 30, priced: 30, unpriced: 0,
+                            meanUsd: 2.00, medianUsd: 1.85, meanTokens: 400_000, medianTokens: 370_000, runsPerFamily: 1.25
+                        ),
+                        byDriver: [
+                            DriverOutcomes(
+                                driver: "claude",
+                                outcomes: metricsWithStageRuns(
+                                    families: 15, runs: 15, priced: 15, unpriced: 0,
+                                    meanUsd: 2.20, medianUsd: 2.00, meanTokens: 450_000, medianTokens: 380_000, runsPerFamily: 1.5
+                                )
+                            ),
+                            DriverOutcomes(
+                                driver: "codex",
+                                outcomes: metricsWithStageRuns(
+                                    families: 15, runs: 15, priced: 15, unpriced: 0,
+                                    meanUsd: 1.80, medianUsd: 1.70, meanTokens: 300_000, medianTokens: 300_000, runsPerFamily: 0.9
+                                )
+                            ),
+                        ]
+                    ),
+                ],
+                comparable: true,
+                minComparableFamilies: 15,
+                deltas: ExperimentOutcomeDeltas(
+                    affectedStageRuns: AffectedStageRunDeltas(
+                        meanTokensPerRun: -100_000,
+                        medianTokensPerRun: -90_000,
+                        runsPerQualifyingFamily: -0.25,
+                        meanEstimatedUsdPerRun: -0.40,
+                        medianEstimatedUsdPerRun: -0.35
+                    ),
+                    estimatedUsdPerMergedFamily: -0.50
+                ),
+                byDriver: [
+                    DriverComparison(
+                        driver: "claude",
+                        comparable: true,
+                        deltas: ExperimentOutcomeDeltas(
+                            affectedStageRuns: AffectedStageRunDeltas(
+                                meanTokensPerRun: -250_000,
+                                medianTokensPerRun: -200_000,
+                                runsPerQualifyingFamily: -0.50,
+                                meanEstimatedUsdPerRun: -1.20,
+                                medianEstimatedUsdPerRun: -1.10
+                            ),
+                            estimatedUsdPerMergedFamily: -1.10
+                        )
+                    ),
+                    DriverComparison(
+                        driver: "codex",
+                        comparable: true,
+                        deltas: ExperimentOutcomeDeltas(
+                            affectedStageRuns: AffectedStageRunDeltas(
+                                meanTokensPerRun: 120_000,
+                                medianTokensPerRun: 100_000,
+                                runsPerQualifyingFamily: 0.10,
+                                meanEstimatedUsdPerRun: nil,
+                                medianEstimatedUsdPerRun: nil,
+                                estimatedUsdNotComparableReason: codexReason
+                            ),
+                            estimatedUsdPerMergedFamily: 0.25
+                        )
+                    ),
+                ]
+            )
+        )
+
+        let snapshot = ExperimentComparisonBuilder.buildExperiment(
+            key: "ci_fix_standard_tier",
+            usageReport: nil,
+            outcomesReport: report,
+            estimateUsd: false
+        )
+
+        XCTAssertNil(snapshot.affectedStageRunCostNotComparableReason)
+        XCTAssertEqual(
+            snapshot.affectedStageRunRows.first { $0.id == "stage-runs-mean-usd" }?.delta?.text,
+            "-est. $0.40"
+        )
+
+        let claude = try XCTUnwrap(snapshot.driverBreakdowns.first { $0.driver == "claude" })
+        XCTAssertEqual(claude.affectedStageRunRows.map(\.id), [
+            "stage-runs-count",
+            "stage-runs-mean-usd",
+            "stage-runs-median-usd",
+            "stage-runs-mean-tokens",
+            "stage-runs-median-tokens",
+            "stage-runs-per-qualifying-family",
+        ])
+        XCTAssertNil(claude.affectedStageRunCostNotComparableReason)
+        let claudeMeanUsd = try XCTUnwrap(claude.affectedStageRunRows.first { $0.id == "stage-runs-mean-usd" })
+        XCTAssertEqual(claudeMeanUsd.treatment.text, "est. $1.00")
+        XCTAssertEqual(claudeMeanUsd.control.text, "est. $2.20")
+        XCTAssertEqual(claudeMeanUsd.delta?.text, "-est. $1.20")
+        XCTAssertEqual(claudeMeanUsd.displayedDeltaTone, .better)
+        XCTAssertEqual(
+            claude.affectedStageRunRows.first { $0.id == "stage-runs-median-usd" }?.delta?.text,
+            "-est. $1.10"
+        )
+
+        let codex = try XCTUnwrap(snapshot.driverBreakdowns.first { $0.driver == "codex" })
+        XCTAssertEqual(codex.affectedStageRunCostNotComparableReason, codexReason)
+        XCTAssertNil(codex.estimatedUsdNotComparableReason)
+        let codexMeanUsd = try XCTUnwrap(codex.affectedStageRunRows.first { $0.id == "stage-runs-mean-usd" })
+        XCTAssertEqual(codexMeanUsd.treatment.annotation, "3 unpriced runs")
+        XCTAssertEqual(codexMeanUsd.delta?.isUnknown, true)
+        let codexMeanTokens = try XCTUnwrap(codex.affectedStageRunRows.first { $0.id == "stage-runs-mean-tokens" })
+        XCTAssertEqual(codexMeanTokens.delta?.text, "+120,000")
+        XCTAssertEqual(codexMeanTokens.displayedDeltaTone, .worse)
+    }
 }

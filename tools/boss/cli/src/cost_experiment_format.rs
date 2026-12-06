@@ -164,6 +164,21 @@ pub(super) fn experiment_outcome_lines(
             if driver.comparable
                 && let Some(deltas) = &driver.deltas
             {
+                if let Some(stage) = &outcomes.primary_stage
+                    && let Some(run_deltas) = deltas.affected_stage_runs.as_ref()
+                {
+                    lines.push(format!(
+                        "    first launch on {}: {}",
+                        driver.driver,
+                        affected_stage_run_deltas_line(stage, run_deltas)
+                    ));
+                    if let Some(reason) = &run_deltas.estimated_usd_not_comparable_reason {
+                        lines.push(format!(
+                            "    first launch on {}: Affected stage {stage} cost delta not comparable: {reason}.",
+                            driver.driver
+                        ));
+                    }
+                }
                 lines.push(format!(
                     "    first launch on {}: {}",
                     driver.driver,
@@ -210,23 +225,90 @@ pub(super) fn experiment_outcome_lines(
     lines
 }
 
-/// Pre-change token-first equivalent of the experiment readout: arm lines
-/// lead with tokens, the primary-stage delta is tokens-only, and the family
-/// delta is the token-class line. Used to pin the before/after readout from
-/// the same engine-built outcomes.
+/// Exact pre-change (base-commit) token-first experiment readout for the
+/// same engine-built outcomes: base arm-line field order (stage counts, CI
+/// and revision metrics, inline total / output / cache-read tokens with no
+/// input or cache-creation classes), pre-change affected-stage run lines,
+/// tokens-only primary-stage delta, and the single base `Delta (treatment -
+/// control)` line. Used to pin the before/after readout from the same
+/// engine-built outcomes.
 #[cfg(test)]
 pub(super) fn token_first_readout_lines(report: &boss_protocol::ExperimentOutcomesReport) -> Vec<String> {
     let outcomes = &report.outcomes;
+    let stage_ref = outcomes.primary_stage.as_deref();
     let mut lines = Vec::new();
     for arm in &outcomes.arms {
+        let m = &arm.outcomes;
+        let tokens = format_tokens_per_merged(m.tokens_per_merged_family, m.merged_families_tokens_unmeasured);
+        let output_tokens = format_tokens_per_merged(
+            m.output_tokens_per_merged_family,
+            m.merged_families_output_tokens_unmeasured,
+        );
+        let cache_read_tokens = format_tokens_per_merged(
+            m.cache_read_tokens_per_merged_family,
+            m.merged_families_cache_read_tokens_unmeasured,
+        );
+        let family_counts = match (m.enrolled_families, m.qualifying_families, outcomes.reached_stage) {
+            (Some(enrolled), Some(_), true) => format!("{} of {enrolled} enrolled families", m.families),
+            (Some(_), Some(qualifying), false) => match stage_ref {
+                Some(stage) => format!("{} families ({qualifying} reached {stage})", m.families),
+                None => format!("{} families ({qualifying} qualifying)", m.families),
+            },
+            _ => format!("{} families", m.families),
+        };
         lines.push(format!(
-            "  {}: {} families, {} merged ({}); {}",
+            "  {}: {family_counts}, {} merged ({}); first CI passes {}/{} ({}); CI-fix loops/family {} (median {}); median time to merge {}; median time to ready {}; revisions/family {}; revisions/merged PR {}; review batches/PR {}; findings/PR {}; post-merge follow-ups/merged PR {}; tokens/merged family {tokens} (median {}, trimmed mean {}); output tokens/merged family {output_tokens}; cache-read tokens/merged family {cache_read_tokens}; tokens/CI-fix run {}; median CI-fix wall {}; next-CI green {}; band-aid {}; CI-fix attempts {}; CI-fix unobserved {}; band-aid measured {}; band-aid unavailable {}; CI-fix retriggers {}; CI-fix rebases {}; CI-fix no-push {}; CI-fix fallbacks {}",
             arm.arm,
-            arm.outcomes.families,
-            arm.outcomes.merged_families,
-            format_optional_share(arm.outcomes.merge_rate),
-            family_token_line(&arm.outcomes),
+            m.merged_families,
+            format_optional_share(m.merge_rate),
+            m.first_attempt_ci_passes,
+            m.ci_observed_families,
+            format_optional_share(m.first_attempt_ci_pass_rate),
+            format_optional_average(m.ci_fix_loops_per_family),
+            format_optional_average(m.median_ci_fix_loops_per_family),
+            format_optional_duration_secs(m.median_time_to_merge_secs),
+            format_optional_duration_secs(m.median_time_to_ready_secs),
+            format_optional_average(m.revisions_per_family),
+            format_optional_average(m.revisions_per_merged_pr),
+            format_optional_average(m.review_batches_per_pr),
+            format_optional_average(m.review_findings_per_pr),
+            format_optional_average(m.post_merge_followups_per_merged_pr),
+            format_optional_tokens_f64(m.median_tokens_per_merged_family),
+            format_optional_tokens_f64(m.trimmed_mean_tokens_per_merged_family),
+            format_optional_tokens_f64(m.tokens_per_ci_fix_run),
+            format_optional_duration_secs(m.median_ci_fix_wall_secs),
+            format_optional_share(m.next_ci_green_rate),
+            format_optional_share(m.ci_fix_bandaid_rate),
+            m.ci_fix_attempts,
+            m.ci_fix_unobserved,
+            m.ci_fix_bandaid_measured,
+            m.ci_fix_bandaid_unavailable,
+            m.ci_fix_retriggers,
+            m.ci_fix_rebases,
+            m.ci_fix_no_push,
+            m.ci_fix_fallbacks,
         ));
+        if let Some(stats) = m.affected_stage_runs.as_ref() {
+            let scope = match stats.predicate_label.as_deref() {
+                Some(predicate) => format!("{} ({predicate})", stats.stage),
+                None => stats.stage.clone(),
+            };
+            let measured_note = if stats.runs_unmeasured > 0 {
+                format!(" ({}/{} measured)", stats.runs_measured, stats.runs)
+            } else {
+                String::new()
+            };
+            lines.push(format!(
+                "    affected stage {scope} runs: {}{measured_note}; mean tokens/run {}; median tokens/run {}; runs/qualifying family {}",
+                stats.runs,
+                format_optional_tokens_f64(stats.mean_tokens_per_run),
+                format_optional_tokens_f64(stats.median_tokens_per_run),
+                format_optional_average(stats.runs_per_qualifying_family),
+            ));
+        }
+        if let Some(stages) = stage_tokens_line(m) {
+            lines.push(format!("    {stages}"));
+        }
     }
     if let Some(deltas) = &outcomes.deltas {
         if let Some(stage) = &outcomes.primary_stage {
@@ -240,8 +322,41 @@ pub(super) fn token_first_readout_lines(report: &boss_protocol::ExperimentOutcom
                     "  Primary stage {stage} (treatment - control): no run in this stage up to the merge in either arm (see `boss cost rows` for stages that run after it)"
                 )),
             }
+            if let Some(run_deltas) = deltas.affected_stage_runs.as_ref() {
+                lines.push(format!(
+                    "  Affected stage {stage} per run (treatment - control): mean tokens/run {}; median tokens/run {}; runs/qualifying family {}",
+                    format_optional_signed_tokens(run_deltas.mean_tokens_per_run),
+                    format_optional_signed_tokens(run_deltas.median_tokens_per_run),
+                    format_optional_signed_average(run_deltas.runs_per_qualifying_family),
+                ));
+            }
         }
-        lines.push(format!("  {}", experiment_token_delta_line(deltas)));
+        lines.push(format!(
+            "  Delta (treatment - control): merge rate {}; first CI {}; CI-fix loops/family {} (median {}); median time to merge {}; median time to ready {}; revisions/family {}; revisions/merged PR {}; review batches/PR {}; findings/PR {}; post-merge follow-ups/merged PR {}; tokens/merged family {} (median {}, trimmed mean {}); output tokens/merged family {}; cache-read tokens/merged family {}; tokens/CI-fix run {}; median CI-fix wall {}; next-CI green {}; band-aid {}",
+            format_optional_pp_delta(deltas.merge_rate),
+            format_optional_pp_delta(deltas.first_attempt_ci_pass_rate),
+            format_optional_signed_average(deltas.ci_fix_loops_per_family),
+            format_optional_signed_average(deltas.median_ci_fix_loops_per_family),
+            format_optional_signed_duration_secs(deltas.median_time_to_merge_secs),
+            format_optional_signed_duration_secs(deltas.median_time_to_ready_secs),
+            format_optional_signed_average(deltas.revisions_per_family),
+            format_optional_signed_average(deltas.revisions_per_merged_pr),
+            format_optional_signed_average(deltas.review_batches_per_pr),
+            format_optional_signed_average(deltas.review_findings_per_pr),
+            format_optional_signed_average(deltas.post_merge_followups_per_merged_pr),
+            format_optional_signed_tokens(deltas.tokens_per_merged_family),
+            format_optional_signed_tokens(deltas.median_tokens_per_merged_family),
+            format_optional_signed_tokens(deltas.trimmed_mean_tokens_per_merged_family),
+            format_optional_signed_tokens(deltas.output_tokens_per_merged_family),
+            format_optional_signed_tokens(deltas.cache_read_tokens_per_merged_family),
+            format_optional_signed_tokens(deltas.tokens_per_ci_fix_run),
+            format_optional_signed_duration_secs(deltas.median_ci_fix_wall_secs),
+            format_optional_pp_delta(deltas.next_ci_green_rate),
+            format_optional_pp_delta(deltas.ci_fix_bandaid_rate),
+        ));
+        if let Some(stages) = stage_deltas_line(deltas) {
+            lines.push(format!("  {stages}"));
+        }
     }
     lines
 }

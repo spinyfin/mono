@@ -287,39 +287,15 @@ struct TokenUsageExperimentsView: View {
                 }
 
                 if !snapshot.affectedStageRunRows.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Affected stage per-run figures")
-                            .font(.subheadline.weight(.semibold))
-                        if let subtitle = snapshot.affectedStageRunSubtitle {
-                            Text(subtitle)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        if let reason = snapshot.affectedStageRunCostNotComparableReason {
-                            HStack(alignment: .top, spacing: 8) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .foregroundStyle(.orange)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("Affected stage cost delta not comparable")
-                                        .font(.callout.weight(.semibold))
-                                    Text(reason)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                            }
-                            .padding(10)
-                            .background(Color.orange.opacity(0.11), in: RoundedRectangle(cornerRadius: 6))
-                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.orange.opacity(0.3)))
-                        }
-                        comparisonTable(
-                            rows: snapshot.affectedStageRunRows,
-                            treatmentTitle: snapshot.treatmentColumnTitle,
-                            controlTitle: snapshot.controlColumnTitle,
-                            showDelta: snapshot.showDeltaColumn,
-                            experimentKey: nil
-                        )
-                    }
+                    affectedStageRunSection(
+                        rows: snapshot.affectedStageRunRows,
+                        subtitle: snapshot.affectedStageRunSubtitle,
+                        costNotComparableReason: snapshot.affectedStageRunCostNotComparableReason,
+                        treatmentTitle: snapshot.treatmentColumnTitle,
+                        controlTitle: snapshot.controlColumnTitle,
+                        showDelta: snapshot.showDeltaColumn,
+                        headingFont: .subheadline.weight(.semibold)
+                    )
                 }
 
                 comparisonTable(
@@ -335,6 +311,50 @@ struct TokenUsageExperimentsView: View {
                     driverSplitSection(snapshot)
                 }
             }
+        }
+    }
+
+    private func affectedStageRunSection(
+        rows: [ExperimentComparisonRow],
+        subtitle: String?,
+        costNotComparableReason: String?,
+        treatmentTitle: String,
+        controlTitle: String,
+        showDelta: Bool,
+        headingFont: Font
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Affected stage per-run figures")
+                .font(headingFont)
+            if let subtitle {
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if let reason = costNotComparableReason {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Affected stage cost delta not comparable")
+                            .font(.callout.weight(.semibold))
+                        Text(reason)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(10)
+                .background(Color.orange.opacity(0.11), in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.orange.opacity(0.3)))
+            }
+            comparisonTable(
+                rows: rows,
+                treatmentTitle: treatmentTitle,
+                controlTitle: controlTitle,
+                showDelta: showDelta,
+                experimentKey: nil
+            )
         }
     }
 
@@ -366,6 +386,17 @@ struct TokenUsageExperimentsView: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
+                        }
+                        if !breakdown.affectedStageRunRows.isEmpty {
+                            affectedStageRunSection(
+                                rows: breakdown.affectedStageRunRows,
+                                subtitle: breakdown.affectedStageRunSubtitle,
+                                costNotComparableReason: breakdown.affectedStageRunCostNotComparableReason,
+                                treatmentTitle: snapshot.treatmentColumnTitle,
+                                controlTitle: snapshot.controlColumnTitle,
+                                showDelta: breakdown.showDeltaColumn,
+                                headingFont: .caption.weight(.semibold)
+                            )
                         }
                         comparisonTable(
                             rows: breakdown.rows,
