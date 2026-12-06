@@ -134,6 +134,13 @@ async fn rebounce_decline_gates_end_the_owed_merge_request() {
         assert!(db.active_merge_intent(&chore, pr).unwrap().is_none(), "{gate}");
         let shown = task(&db, &chore).merge_intent.unwrap();
         assert_eq!(shown.status, "needs_review", "{gate}");
+        if gate == "budget" {
+            assert_eq!(
+                shown.reason.as_deref(),
+                Some(boss_protocol::MERGE_INTENT_REASON_QUEUE_CI_BUDGET_EXHAUSTED),
+                "{gate}"
+            );
+        }
         assert!(shown.detail.unwrap().contains(detail), "{gate}");
     }
 }

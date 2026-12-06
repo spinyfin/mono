@@ -828,6 +828,35 @@ impl WorkDb {
     /// either as long as the parent isn't already exhausted, the row
     /// hasn't been deleted, and the PR url still matches.
     pub fn mark_chore_blocked_ci_failure_exhausted(&self, work_item_id: &str, pr_url: &str) -> Result<Option<Task>> {
+        self.mark_chore_blocked_ci_failure_exhausted_with_source(
+            work_item_id,
+            pr_url,
+            crate::merge_intent_continuation::CiBudgetExhaustionSource::BranchCi,
+        )
+    }
+
+    /// Queue-side sibling of [`Self::mark_chore_blocked_ci_failure_exhausted`].
+    /// Records `queue_ci_budget_exhausted` provenance on any active or on-card
+    /// merge request in the same transaction so a subsequent clean PR-branch
+    /// poll on the same dequeued head preserves the queue pause.
+    pub fn mark_chore_blocked_queue_ci_failure_exhausted(
+        &self,
+        work_item_id: &str,
+        pr_url: &str,
+    ) -> Result<Option<Task>> {
+        self.mark_chore_blocked_ci_failure_exhausted_with_source(
+            work_item_id,
+            pr_url,
+            crate::merge_intent_continuation::CiBudgetExhaustionSource::MergeQueue,
+        )
+    }
+
+    fn mark_chore_blocked_ci_failure_exhausted_with_source(
+        &self,
+        work_item_id: &str,
+        pr_url: &str,
+        source: crate::merge_intent_continuation::CiBudgetExhaustionSource,
+    ) -> Result<Option<Task>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = now_string();
@@ -857,7 +886,7 @@ impl WorkDb {
             return Ok(None);
         }
         upsert_task_blocked_signal(&tx, work_item_id, "ci_failure_exhausted", None, &now)?;
-        crate::merge_intent_continuation::pause_for_ci_budget_exhausted(&tx, work_item_id)?;
+        crate::merge_intent_continuation::pause_for_ci_budget_exhausted(&tx, work_item_id, source)?;
         let updated = query_task(&tx, work_item_id)?
             .with_context(|| format!("unknown task after ci_failure_exhausted flip: {work_item_id}"))?;
         tx.commit()?;

@@ -314,21 +314,6 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
 
     let mut result: HashMap<String, MergeBlockingSignals> = HashMap::new();
 
-    // 0. Current PR head SHA per candidate so ended merge requests on older
-    //    heads can be identified and cleared once a later check covers them.
-    if table_has_column(conn, "tasks", "pr_head_sha")? {
-        let head_sql = format!("SELECT id, pr_head_sha FROM tasks WHERE id IN ({placeholders})");
-        let mut stmt = conn.prepare(&head_sql)?;
-        let head_rows = collect_rows(stmt.query_map(params_from_iter(ids.iter().copied()), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-        })?)?;
-        for (id, pr_head_sha) in head_rows {
-            if let Some(sha) = pr_head_sha.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
-                result.entry(id).or_default().pr_head_sha = Some(sha);
-            }
-        }
-    }
-
     // 1. Latest Trunk merge intent per work_item_id matching the current PR.
     //    Active rows take precedence over terminal ones; among terminal ones,
     //    most recently inserted wins.
@@ -536,43 +521,46 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
     //    on an active merge_intents row (`failed_checks` via
     //    last_dequeue_reason or fix_owed_since; `merge_conflict` via
     //    last_dequeue_reason).
+    let has_pr_head = table_has_column(conn, "tasks", "pr_head_sha")?;
     let has_dequeue_reason = table_has_column(conn, "tasks", "github_dequeue_reason")?;
     let has_dequeue_head = table_has_column(conn, "tasks", "github_dequeue_head_sha")?;
-    let task_sql = match (has_dequeue_reason, has_dequeue_head) {
-        (true, true) => format!(
-            "SELECT id, NULLIF(TRIM(pr_head_sha), ''), github_dequeue_pr_url, github_dequeue_reason, NULLIF(TRIM(github_dequeue_head_sha), '')
+    if has_pr_head || has_dequeue_reason {
+        let pr_head_expr = if has_pr_head {
+            "NULLIF(TRIM(pr_head_sha), '')"
+        } else {
+            "NULL"
+        };
+        let dequeue_cols = match (has_dequeue_reason, has_dequeue_head) {
+            (true, true) => "github_dequeue_pr_url, github_dequeue_reason, NULLIF(TRIM(github_dequeue_head_sha), '')",
+            (true, false) => "github_dequeue_pr_url, github_dequeue_reason, NULL",
+            (false, _) => "NULL, NULL, NULL",
+        };
+        let task_sql = format!(
+            "SELECT id, {pr_head_expr}, {dequeue_cols}
              FROM tasks WHERE id IN ({placeholders})"
-        ),
-        (true, false) => format!(
-            "SELECT id, NULLIF(TRIM(pr_head_sha), ''), github_dequeue_pr_url, github_dequeue_reason, NULL
-             FROM tasks WHERE id IN ({placeholders})"
-        ),
-        (false, _) => format!(
-            "SELECT id, NULLIF(TRIM(pr_head_sha), ''), NULL, NULL, NULL
-             FROM tasks WHERE id IN ({placeholders})"
-        ),
-    };
-    let mut stmt = conn.prepare(&task_sql)?;
-    let task_rows = collect_rows(stmt.query_map(params_from_iter(ids.iter().copied()), |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, Option<String>>(1)?,
-            row.get::<_, Option<String>>(2)?,
-            row.get::<_, Option<String>>(3)?,
-            row.get::<_, Option<String>>(4)?,
-        ))
-    })?)?;
-    for (id, pr_head_sha, pr_url, dequeue_reason, dequeue_head_sha) in task_rows {
-        let entry = result.entry(id.clone()).or_default();
-        entry.pr_head_sha = pr_head_sha.clone();
-        if let Some(reason) = dequeue_reason.as_deref()
-            && pr_by_id.get(id.as_str()).copied() == pr_url.as_deref()
-            && (!github_dequeue_is(Some(reason), GITHUB_DEQUEUE_FAILED_CHECKS)
-                || dequeue_head_sha.is_none()
-                || pr_head_sha.is_none()
-                || dequeue_head_sha == pr_head_sha)
-        {
-            apply_github_dequeue_reason(entry, Some(reason), None);
+        );
+        let mut stmt = conn.prepare(&task_sql)?;
+        let task_rows = collect_rows(stmt.query_map(params_from_iter(ids.iter().copied()), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })?)?;
+        for (id, pr_head_sha, pr_url, dequeue_reason, dequeue_head_sha) in task_rows {
+            let entry = result.entry(id.clone()).or_default();
+            entry.pr_head_sha = pr_head_sha.clone();
+            if let Some(reason) = dequeue_reason.as_deref()
+                && pr_by_id.get(id.as_str()).copied() == pr_url.as_deref()
+                && (!github_dequeue_is(Some(reason), GITHUB_DEQUEUE_FAILED_CHECKS)
+                    || dequeue_head_sha.is_none()
+                    || pr_head_sha.is_none()
+                    || dequeue_head_sha == pr_head_sha)
+            {
+                apply_github_dequeue_reason(entry, Some(reason), None);
+            }
         }
     }
     let gh_eviction_sql = format!(
