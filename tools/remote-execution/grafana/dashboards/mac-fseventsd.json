@@ -656,9 +656,41 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Per-host watchdog state from fseventsd_watchdog.py, served by fseventsd_exporter.py. Empty on hosts where the watchdog is not yet installed. Last check uses fseventsd_watchdog_last_check_timestamp_seconds; a stale value means the watchdog was disabled or stopped writing.",
+      "description": "Per-host watchdog state from fseventsd_watchdog.py, served by fseventsd_exporter.py. Watchdog shows MISSING / STALE (0) on any host where com.brianduff.fseventsd-watchdog is not installed, stopped, or older than watchdog_max_age.",
       "fieldConfig": {
         "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Watchdog"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "options": {
+                      "0": {
+                        "color": "red",
+                        "text": "MISSING / STALE"
+                      },
+                      "1": {
+                        "color": "green",
+                        "text": "Running"
+                      }
+                    },
+                    "type": "value"
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              }
+            ]
+          },
           {
             "matcher": {
               "id": "byName",
@@ -820,6 +852,13 @@
           "instant": true,
           "range": false,
           "refId": "F"
+        },
+        {
+          "expr": "max by (instance) (fseventsd_watchdog_up{instance=~\"$instance\"})",
+          "format": "table",
+          "instant": true,
+          "range": false,
+          "refId": "G"
         }
       ],
       "title": "Watchdog restarts and last restart, by host",
@@ -834,12 +873,13 @@
               "Time": true
             },
             "indexByName": {
-              "Value #A": 1,
-              "Value #B": 2,
-              "Value #C": 3,
-              "Value #D": 4,
-              "Value #E": 5,
-              "Value #F": 6,
+              "Value #A": 2,
+              "Value #B": 3,
+              "Value #C": 4,
+              "Value #D": 5,
+              "Value #E": 6,
+              "Value #F": 7,
+              "Value #G": 1,
               "instance": 0
             },
             "renameByName": {
@@ -849,6 +889,7 @@
               "Value #D": "Restart failures",
               "Value #E": "Threshold",
               "Value #F": "Last check",
+              "Value #G": "Watchdog",
               "instance": "Host"
             }
           }

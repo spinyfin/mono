@@ -315,6 +315,17 @@ sh_test(
 )
 
 sh_test(
+    name = "macos_fseventsd_watchdog_check_test",
+    size = "small",
+    srcs = ["macos_fseventsd_watchdog_check_test.sh"],
+    data = [
+        "//.buildkite/steps:ci-env.sh",
+        "//.buildkite/steps:macos-fseventsd-watchdog-check.sh",
+        "//tools/remote-execution:fseventsd/fseventsd_watchdog.py",
+    ],
+)
+
+sh_test(
     name = "checkleft_analysis_log_test",
     size = "small",
     srcs = ["checkleft_analysis_log_test.sh"],

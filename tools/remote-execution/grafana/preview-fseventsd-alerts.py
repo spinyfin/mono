@@ -47,6 +47,19 @@ MONITOR_CASES = (
     ("scrape failed, so the exporter's series are absent",
      "vector(0)", "fseventsd_preview_absent", "fseventsd_preview_absent", "fseventsd_preview_absent", 1),
 )
+# (name, up, fseventsd_watchdog_up, last watchdog check timestamp, 1 if Alerting)
+WATCHDOG_MISSING_CASES = (
+    ("watchdog installed and fresh", "vector(1)", "vector(1)", "vector(time() - 60)", 0),
+    ("watchdog check 600 s old (within 900 s max age)", "vector(1)", "vector(1)", "vector(time() - 600)", 0),
+    ("watchdog never installed (fseventsd_watchdog_up is 0, no state file)",
+     "vector(1)", "vector(0)", "fseventsd_preview_absent", 1),
+    ("old exporter without fseventsd_watchdog_up series",
+     "vector(1)", "fseventsd_preview_absent", "fseventsd_preview_absent", 1),
+    ("watchdog state stale (>900 s old)",
+     "vector(1)", "vector(0)", "vector(time() - 901)", 1),
+    ("exporter scrape failed",
+     "vector(0)", "fseventsd_preview_absent", "fseventsd_preview_absent", 1),
+)
 # (name, rate_limited gauge, increase of rate_limited_total, increase of
 # restart_failures_total, 1 if Alerting)
 WATCHDOG_RATE_LIMITED_CASES = (
@@ -88,6 +101,12 @@ def cases(rules):
             "fseventsd_up": process,
             "fseventsd_monitor_footprint_up": footprint,
             "fseventsd_monitor_last_sample_timestamp_seconds": sampled}), expected
+    watchdog_missing = rules["mac-fseventsd-watchdog-missing"]
+    for name, up, wd_up, last_check, expected in WATCHDOG_MISSING_CASES:
+        yield watchdog_missing, name, synthetic(watchdog_missing["data"][0]["model"]["expr"], {
+            'up{job="fseventsd"}': up,
+            "fseventsd_watchdog_up": wd_up,
+            "fseventsd_watchdog_last_check_timestamp_seconds": last_check}), expected
     rate_limited = rules["mac-fseventsd-watchdog-rate-limited"]
     for name, active, increase, failures, expected in WATCHDOG_RATE_LIMITED_CASES:
         yield rate_limited, name, synthetic(rate_limited["data"][0]["model"]["expr"], {

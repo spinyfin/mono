@@ -62,6 +62,8 @@ LEAVES = (b"/private/var/folders", b"/private/tmp")
 # Under these, a prefix may be `depth` components below the user or volume.
 DEEP_ROOTS = (b"Users", b"Volumes")
 
+from fseventsd_watchdog import DEFAULT_STATE_MAX_AGE, state_health_error
+
 DEFAULTS = {
     "port": 9112,
     "listen_address": "",
@@ -91,9 +93,11 @@ DEFAULTS = {
     "clients_file": "/private/var/run/fseventsd-clients.json",
     "clients_max_age": 1800,
     "watchdog_file": "/private/var/db/fseventsd-watchdog/state.json",
+    "watchdog_plist": "/Library/LaunchDaemons/com.brianduff.fseventsd-watchdog.plist",
+    "watchdog_script": "/usr/local/libexec/fseventsd-monitor/fseventsd_watchdog.py",
     # Well over 2x the 180 s LaunchDaemon interval, so a slow restart cannot
     # look stale, but a disabled or crashed watchdog drops the active gauge.
-    "watchdog_max_age": 900,
+    "watchdog_max_age": DEFAULT_STATE_MAX_AGE,
 }
 
 TOP_STATS = "pid,mem,cmprs,threads,ports,faults,pageins,msgsent,msgrecv"
@@ -663,6 +667,11 @@ class Monitor:
         except (OSError, ValueError, KeyError, TypeError):
             return None
 
+    def watchdog_installed(self):
+        """True if the root LaunchDaemon plist and script are present on disk."""
+        return (os.path.isfile(self.config["watchdog_plist"])
+                and os.path.isfile(self.config["watchdog_script"]))
+
     def watchdog(self):
         """The root-only watchdog's latest state, or None if absent or unreadable.
 
@@ -675,7 +684,9 @@ class Monitor:
             if not isinstance(state, dict):
                 return None
             timestamp = float(state["timestamp"])
-            stale = self.clock() - timestamp > self.config["watchdog_max_age"]
+            healthy = state_health_error(
+                state, self.clock(), self.config["watchdog_max_age"]) is None
+            stale = not healthy
             rate_limited = 0 if stale else (1 if int(state.get("rate_limited", 0)) else 0)
             return {
                 "timestamp": timestamp,
@@ -686,6 +697,7 @@ class Monitor:
                 "rate_limited": rate_limited,
                 "restart_failures_total": int(state.get("restart_failures_total", 0)),
                 "stale": stale,
+                "healthy": healthy,
             }
         except (OSError, ValueError, KeyError, TypeError):
             return None
@@ -772,11 +784,16 @@ class Monitor:
                 suffix = "queued_messages" if key == "queued" else key
                 out.add(f"fseventsd_client_{suffix}", "gauge", help_text,
                         {(("process", name),): row[key] for name, row in ranked[:MAX_CLIENT_NAMES]})
+        wd_installed = self.watchdog_installed()
         wd = self.watchdog()
+        out.add("fseventsd_watchdog_installed", "gauge",
+                "1 if the root LaunchDaemon plist and watchdog script are installed on this host; 0 if missing.",
+                int(wd_installed))
+        out.add("fseventsd_watchdog_up", "gauge",
+                "1 if the root watchdog is installed and its state file has a fresh healthy check; "
+                "0 if uninstalled, missing, corrupt, stale, or in restart_failed state.",
+                int(bool(wd_installed and wd and wd["healthy"])))
         if wd:
-            out.add("fseventsd_watchdog_up", "gauge",
-                    "1 if the watchdog state file is newer than watchdog_max_age; 0 if the file is present but stale.",
-                    0 if wd["stale"] else 1)
             out.add("fseventsd_watchdog_restarts_total", "counter",
                     "Times the fseventsd watchdog restarted fseventsd after its footprint exceeded the threshold.",
                     wd["restarts_total"])
