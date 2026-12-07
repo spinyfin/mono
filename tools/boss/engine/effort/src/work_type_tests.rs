@@ -139,3 +139,36 @@ fn human_revision_with_investigation_reasoning_keeps_carbon() {
     .unwrap();
     assert_eq!(cfg.model, "gemini-4-carbon-medium");
 }
+
+#[test]
+fn kiro_explicit_design_xhigh_refuses_ergo_but_keeps_claude_rung() {
+    let registry =
+        DriverRegistry::default().with_driver("kiro", std::sync::Arc::new(boss_engine_driver::KiroDriver::default()));
+    for model in ["amazon-ergo", "claude-sonnet-5.5", "claude-opus-5.5"] {
+        let input = SpawnResolutionInput::builder()
+            .task_driver("kiro")
+            .model_override(model)
+            .kind(&TaskKind::Design)
+            .design_reasoning_effort_xhigh(true)
+            .build();
+        let mapped = resolve_spawn_config_in(
+            &registry,
+            &SpawnResolutionInput {
+                design_reasoning_effort_xhigh: false,
+                effort_level: Some(EffortLevel::Large),
+                ..input
+            },
+        )
+        .unwrap();
+        assert_eq!(mapped.effort_value, (model != "amazon-ergo").then_some("xhigh"));
+        let result = resolve_spawn_config_in(&registry, &input);
+        if model == "amazon-ergo" {
+            assert!(matches!(
+                result,
+                Err(SpawnResolutionError::UnsupportedExplicitEffort { .. })
+            ));
+        } else {
+            assert_eq!(result.unwrap().effort_value, Some("xhigh"));
+        }
+    }
+}

@@ -6,17 +6,19 @@ to `--evidence` (never exporting account identifiers, credential contents, syste
 prompts, or raw reasoning).
 """
 
+from __future__ import annotations
+
 import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
-import pwd
 import shlex
 import subprocess
 import time
 
 from pty_capture import Terminal
+from probe_support import allowlisted_env, disable_updates, make_scoped_home, resolve_host_auth_dir
 
 ALL_18_CAPABILITIES = [
     "all", "builtin", "filesystem", "fs_read", "fs_write", "shell",
@@ -25,19 +27,6 @@ ALL_18_CAPABILITIES = [
 ]
 
 LIFECYCLE_EVENTS = ["SessionStart", "UserPromptSubmit", "Stop", "SessionEnd"]
-
-
-def resolve_host_auth_dir() -> Path:
-    for candidate_home in [
-        os.environ.get("HOME", ""),
-        pwd.getpwuid(os.getuid()).pw_dir,
-    ]:
-        if not candidate_home:
-            continue
-        support = Path(candidate_home) / "Library/Application Support/kiro-cli"
-        if (support / "data.sqlite3").is_file():
-            return support
-    raise RuntimeError("No signed-in ~/Library/Application Support/kiro-cli/data.sqlite3 found on this Mac")
 
 
 def stat_auth_store(support: Path) -> dict:
@@ -50,21 +39,11 @@ def stat_auth_store(support: Path) -> dict:
     }
 
 
-def make_scoped_home(case_dir: Path, auth_support: Path | None) -> Path:
-    phome = case_dir / "process-home"
-    phome.mkdir(parents=True, exist_ok=True)
-    if auth_support is not None:
-        bridge = phome / "Library/Application Support/kiro-cli"
-        bridge.parent.mkdir(parents=True, exist_ok=True)
-        bridge.symlink_to(auth_support)
-    return phome
-
-
 def make_kiro_home(case_dir: Path, handshake_token: str | None = None) -> Path:
     khome = case_dir / "kiro-home"
     (khome / "agents").mkdir(parents=True, exist_ok=True)
     (khome / "settings").mkdir(parents=True, exist_ok=True)
-    (khome / "settings/cli.json").write_text(json.dumps({"app.disableAutoupdates": True}, indent=2) + "\n")
+    disable_updates(khome)
 
     hooks = []
     for event in LIFECYCLE_EVENTS:
@@ -118,28 +97,6 @@ def make_kiro_home(case_dir: Path, handshake_token: str | None = None) -> Path:
     }
     (khome / "agents/boss-worker.json").write_text(json.dumps(profile, indent=2) + "\n")
     return khome
-
-
-def allowlisted_env(phome: Path, khome: Path, runtime_dir: Path, tmp_dir: Path, dump_dir: Path | None = None) -> dict:
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    env = {
-        "HOME": str(phome),
-        "KIRO_HOME": str(khome),
-        "KIRO_RUNTIME_DIR": str(runtime_dir),
-        "KIRO_NO_AUTO_UPDATE": "1",
-        "KIRO_LOG_LEVEL": "debug",
-        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
-        "TMPDIR": str(tmp_dir),
-        "TERM": "xterm-256color",
-    }
-    for k in ("USER", "LOGNAME"):
-        if k in os.environ:
-            env[k] = os.environ[k]
-    if dump_dir is not None:
-        dump_dir.mkdir(parents=True, exist_ok=True)
-        env["KIRO_DUMP_CONFIGURATION"] = "1"
-        env["KIRO_DUMP_CONFIGURATION_DIR"] = str(dump_dir)
-    return env
 
 
 def chat_argv(kiro: Path) -> list[str]:

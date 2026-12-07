@@ -15,6 +15,7 @@ sh_binary(
         "$(location //tools/boss/event-shim:boss-event)",
     ],
     data = [
+        "probe_support.py",
         "pty_capture.py",
         "terminal_probe.py",
         "//tools/boss/engine/driver:kiro_provision_probe",
@@ -29,6 +30,7 @@ sh_binary(
     args = ["$(location :launcher_probe.py)"],
     data = [
         "launcher_probe.py",
+        "probe_support.py",
         "pty_capture.py",
     ],
     tags = ["requires-credentials"],
@@ -40,7 +42,12 @@ sh_binary(
     name = "model_probe",
     srcs = ["terminal_probe.sh"],
     args = ["$(location :model_probe.py)"],
-    data = ["model_probe.py"],
+    data = [
+        "launcher_probe.py",
+        "model_probe.py",
+        "probe_support.py",
+        "pty_capture.py",
+    ],
     tags = ["requires-credentials"],
 )
 
@@ -61,12 +68,28 @@ sh_test(
         "$(location :launcher-evidence.jsonl)",
         "$(location //tools/boss/engine/driver:src/kiro/profile.rs)",
         "$(location :ergo-model-evidence.json)",
+        "$(location :terminal-model-evidence.json)",
     ],
     data = [
         "ergo-model-evidence.json",
         "evidence_test.py",
         "launcher-evidence.jsonl",
         "terminal-evidence.jsonl",
+        "terminal-model-evidence.json",
         "//tools/boss/engine/driver:src/kiro/profile.rs",
+    ],
+)
+
+sh_test(
+    name = "model_probe_test",
+    size = "small",
+    srcs = ["terminal_probe.sh"],
+    args = ["$(location :model_probe_test.py)"],
+    data = [
+        "launcher_probe.py",
+        "model_probe.py",
+        "model_probe_test.py",
+        "probe_support.py",
+        "pty_capture.py",
     ],
 )

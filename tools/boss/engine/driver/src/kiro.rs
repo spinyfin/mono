@@ -199,6 +199,10 @@ impl KiroDriver {
                 ),
             );
         }
+        let request = SpawnRequest {
+            model: model_menu::canonicalize_model(request.model).expect("admitted Kiro model"),
+            ..request
+        };
         if !model_menu::model_offers_effort(request.model)
             && let Some(effort) = request.effort
         {

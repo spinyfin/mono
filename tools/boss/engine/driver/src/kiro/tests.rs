@@ -1856,7 +1856,7 @@ async fn spawn_seals_claude_effort_rungs_and_omits_effort_for_ergo() {
         (KIRO_OPUS_MODEL, "low"),
         (KIRO_OPUS_MODEL, "max"),
     ] {
-        let plan = driver.spawn_invocation(spawn_request(model, Some(effort), run_id));
+        let plan = driver.spawn_invocation(spawn_request(&model.to_ascii_uppercase(), Some(effort), run_id));
         assert!(
             !plan.command.contains("kiro spawn refused"),
             "model={model} effort={effort}: {}",
@@ -1875,7 +1875,7 @@ async fn spawn_seals_claude_effort_rungs_and_omits_effort_for_ergo() {
         );
     }
 
-    let plan = driver.spawn_invocation(spawn_request(KIRO_ERGO_MODEL, None, run_id));
+    let plan = driver.spawn_invocation(spawn_request("AMAZON-ERGO", None, run_id));
     assert!(!plan.command.contains("kiro spawn refused"), "{}", plan.command);
     let manifest = read_manifest(&control.join(INTEGRITY_MANIFEST_FILENAME)).unwrap();
     assert_eq!(manifest.expected_model, KIRO_ERGO_MODEL);

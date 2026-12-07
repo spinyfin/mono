@@ -13,10 +13,11 @@
 //! Kiro's catalogue default is `auto`. Boss never admits it: an unobserved
 //! mid-session switch would leave the run's credits unattributable to a model.
 //!
-//! Amazon Ergo advertises no effort ladder. Passing `--effort` or `/effort`
+//! Amazon Ergo advertises no effort ladder. A headless `--effort` launch
 //! does not fail closed: CLI 3.8.1 warns
 //! `failed to set effort '<rung>': model 'amazon-ergo' offers no effort levels`
-//! and still infers. Boss therefore strips mapped Boss effort rungs in
+//! and still infers. Terminal `/effort` reports that effort is unavailable.
+//! Boss therefore strips mapped Boss effort rungs in
 //! [`resolve_model_effort`] so engine-path Standard work launches without a
 //! fabricated level, and spawn refuses an explicit Ergo+effort combination
 //! rather than relying on that warning. Effective effort is recorded as
@@ -57,7 +58,7 @@ pub(super) fn is_auto_model(model: &str) -> bool {
     model.eq_ignore_ascii_case("auto")
 }
 
-fn canonicalize_model(model: &str) -> Option<&'static str> {
+pub(super) fn canonicalize_model(model: &str) -> Option<&'static str> {
     match model.to_ascii_lowercase().as_str() {
         "amazon-ergo" => Some(KIRO_ERGO_MODEL),
         "claude-sonnet-5.5" => Some(KIRO_SONNET_MODEL),
@@ -98,7 +99,8 @@ pub(super) fn effort_value_for_level(level: EffortLevel) -> Option<&'static str>
 /// Ergo always records effort as unsupported (`None`), including when the
 /// engine mapped a Boss level onto Claude's ladder. Claude 5.5 keeps a rung
 /// that appears in [`KIRO_EFFORT_VALUES`]; an unknown rung is dropped here
-/// because this resolver cannot fail, and spawn admission rejects it.
+/// because this resolver cannot fail. Only direct spawn callers that preserve
+/// the unknown rung are rejected by spawn admission.
 pub(super) fn resolve_model_effort(model: &str, effort: Option<&str>) -> (String, Option<&'static str>) {
     let Some(canonical) = canonicalize_model(model) else {
         return (model.to_owned(), None);

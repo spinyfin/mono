@@ -11,7 +11,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import pwd
 import re
 import shlex
 import shutil
@@ -22,6 +21,7 @@ import threading
 import time
 
 from pty_capture import Terminal
+from probe_support import allowlisted_env, disable_updates, make_scoped_home, resolve_host_auth_dir
 
 QUALIFIED_TOOLS = [
     "read_file",
@@ -67,27 +67,9 @@ HOOK_TIMEOUT_SECS = 30
 UNANSWERED_APPROVAL_DEADLINE_SECS = 45
 
 
-def resolve_host_auth_dir() -> Path:
-    for candidate_home in [
-        pwd.getpwuid(os.getuid()).pw_dir,
-        os.environ.get("HOME", ""),
-    ]:
-        if not candidate_home:
-            continue
-        support = Path(candidate_home) / "Library/Application Support/kiro-cli"
-        if (support / "data.sqlite3").is_file():
-            return support
-    raise RuntimeError("No signed-in ~/Library/Application Support/kiro-cli/data.sqlite3 found on this Mac")
-
-
 def scoped_home_for_case(case: Path) -> Path:
     phome = case / "process-home"
-    if not phome.exists():
-        phome.mkdir(parents=True, exist_ok=True)
-        bridge = phome / "Library/Application Support/kiro-cli"
-        bridge.parent.mkdir(parents=True, exist_ok=True)
-        bridge.symlink_to(resolve_host_auth_dir())
-    return phome
+    return phome if phome.exists() else make_scoped_home(case, resolve_host_auth_dir())
 
 
 def records(case, kiro_home=None):
@@ -148,7 +130,7 @@ def configure(root, name):
     case = root / name
     (case / "profile" / "agents").mkdir(parents=True, exist_ok=True)
     (case / "profile" / "settings").mkdir(parents=True, exist_ok=True)
-    (case / "profile" / "settings" / "cli.json").write_text('{"app.disableAutoupdates": true}\n')
+    disable_updates(case / "profile")
     (case / "work").mkdir(parents=True, exist_ok=True)
     marker = case / "marker.txt"
     marker.write_text("KIRO_TERMINAL_AUTHORIZED_READ\n")
@@ -184,23 +166,11 @@ def configure(root, name):
 def launch(args, case, suffix, resume=None, agent="qualification", extra_env=None):
     output = case / suffix
     output.mkdir(parents=True, exist_ok=True)
-    phome = scoped_home_for_case(case)
     tmp_dir = case / "tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     (case / "profile" / "settings").mkdir(parents=True, exist_ok=True)
-    (case / "profile" / "settings" / "cli.json").write_text('{"app.disableAutoupdates": true}\n')
-    env = {k: os.environ[k] for k in ["PATH", "USER", "LOGNAME"] if k in os.environ}
-    env.update(
-        HOME=str(phome),
-        KIRO_HOME=str(case / "profile"),
-        KIRO_RUNTIME_DIR=str(args.output / "runtime"),
-        KIRO_NO_AUTO_UPDATE="1",
-        KIRO_LOG_LEVEL="debug",
-        KIRO_DUMP_CONFIGURATION="1",
-        KIRO_DUMP_CONFIGURATION_DIR=str(case / "dump"),
-        TMPDIR=str(tmp_dir),
-        TERM="xterm-256color",
-    )
+    disable_updates(case / "profile")
+    env = allowlisted_env(scoped_home_for_case(case), case / "profile", args.output / "runtime", tmp_dir, case / "dump")
     if extra_env:
         env.update(extra_env)
     (case / "dump").mkdir(parents=True, exist_ok=True)
@@ -1122,18 +1092,9 @@ def wait_both(t1: Terminal, t2: Terminal, predicate, label: str, seconds: float 
 
 def launch_provisioned(args, prov: dict, work_dir: Path, output_dir: Path) -> Terminal:
     output_dir.mkdir(parents=True, exist_ok=True)
-    env = {k: os.environ[k] for k in ["PATH", "USER", "LOGNAME"] if k in os.environ}
-    env.update(
-        HOME=prov["process_home"],
-        KIRO_HOME=prov["kiro_home"],
-        KIRO_RUNTIME_DIR=str(args.output / "runtime"),
-        KIRO_NO_AUTO_UPDATE="1",
-        KIRO_LOG_LEVEL="debug",
-        KIRO_DUMP_CONFIGURATION="1",
-        KIRO_DUMP_CONFIGURATION_DIR=prov["dump_dir"],
-        TMPDIR=prov["tmp_dir"],
-        TERM="xterm-256color",
-    )
+    env = allowlisted_env(Path(prov["process_home"]), Path(prov["kiro_home"]),
+                          args.output / "runtime", Path(prov["tmp_dir"]), Path(prov["dump_dir"]))
+
     argv = [
         str(args.kiro),
         "chat",
