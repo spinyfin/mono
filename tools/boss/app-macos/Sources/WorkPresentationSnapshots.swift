@@ -21,12 +21,16 @@ struct WorkBoardSectionLayout: Equatable {
             && lhs.section.groupKey == rhs.section.groupKey
             && lhs.section.queueBannerText == rhs.section.queueBannerText
             && lhs.section.countLabel == rhs.section.countLabel
+            && lhs.section.count == rhs.section.count
+            && lhs.section.expandedOverride == rhs.section.expandedOverride
     }
 }
 
 struct WorkBoardLayout: Equatable {
     let columns: [WorkBoardColumnKey: [WorkBoardSectionLayout]]
     let projects: [String: WorkProject]
+    let cardIDs: [WorkBoardColumnKey: [String]]
+    let cardIDSets: [WorkBoardColumnKey: Set<String>]
     let revealTarget: String?
     let revealGeneration: UUID
 
@@ -35,6 +39,8 @@ struct WorkBoardLayout: Equatable {
         columns = Dictionary(uniqueKeysWithValues: WorkBoardColumnKey.allCases.map {
             ($0, model.workSections(in: $0).map(WorkBoardSectionLayout.init))
         })
+        cardIDs = columns.mapValues { $0.flatMap(\.itemIDs) }
+        cardIDSets = cardIDs.mapValues(Set.init)
         projects = Dictionary(model.projectsForSelectedProduct.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
         revealTarget = model.revealScrollTarget
         revealGeneration = model.revealGeneration

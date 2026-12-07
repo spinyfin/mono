@@ -60,6 +60,8 @@ struct CollapsibleWorkBoardSection<Accessory: View, Content: View>: View {
     /// queue is noticeable without expanding the section.
     var banner: String? = nil
     var revealGeneration: UUID? = nil
+    var expandedOverride: Bool?
+    var onExpansionChanged: ((Bool) -> Void)?
     var onDrop: (([String], Bool) -> Bool)?
     @ViewBuilder let accessory: () -> Accessory
     @ViewBuilder let content: () -> Content
@@ -76,6 +78,8 @@ struct CollapsibleWorkBoardSection<Accessory: View, Content: View>: View {
         shortIDLabel: String? = nil,
         banner: String? = nil,
         revealGeneration: UUID? = nil,
+        expandedOverride: Bool? = nil,
+        onExpansionChanged: ((Bool) -> Void)? = nil,
         onDrop: (([String], Bool) -> Bool)? = nil,
         @ViewBuilder accessory: @escaping () -> Accessory = { EmptyView() },
         @ViewBuilder content: @escaping () -> Content
@@ -88,6 +92,8 @@ struct CollapsibleWorkBoardSection<Accessory: View, Content: View>: View {
         self.shortIDLabel = shortIDLabel
         self.banner = banner
         self.revealGeneration = revealGeneration
+        self.expandedOverride = expandedOverride
+        self.onExpansionChanged = onExpansionChanged
         self.onDrop = onDrop
         self.accessory = accessory
         self.content = content
@@ -97,7 +103,7 @@ struct CollapsibleWorkBoardSection<Accessory: View, Content: View>: View {
     }
 
     private var isExpanded: Bool {
-        WorkBoardSectionCollapse.isExpanded(
+        expandedOverride ?? WorkBoardSectionCollapse.isExpanded(
             defaultExpanded: defaultExpanded, userToggled: userToggled, revealExpanded: revealExpanded
         )
     }
@@ -106,12 +112,14 @@ struct CollapsibleWorkBoardSection<Accessory: View, Content: View>: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Button {
-                    let next = isExpanded == defaultExpanded
+                    let expanded = !isExpanded
+                    let next = expanded != defaultExpanded
                     revealExpanded = false
                     userToggled = next
                     BossDefaults.store.set(
                         next, forKey: WorkBoardSectionCollapse.storageKey(sectionID: sectionID)
                     )
+                    onExpansionChanged?(expanded)
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: isExpanded ? "chevron.down" : "chevron.right")

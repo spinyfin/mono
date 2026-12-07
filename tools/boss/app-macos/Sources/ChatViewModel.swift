@@ -78,6 +78,14 @@ final class ChatViewModel: ObservableObject {
     /// product ever viewed this session, not just the product being
     /// refreshed (see `ChatViewModel+WorkItemEvents.applyWorkTree`).
     var trackedProjectIDsByProductID: [String: Set<String>] = [:]
+    var doneMetadataByProductID: [String: WorkDoneMetadata] = [:]
+    var doneReferencesByProductID: [String: [String: WorkTask]] = [:]
+    let doneSectionCache = WorkDoneSectionCache()
+    var runtimeIDsByProductID: [String: Set<String>] = [:]
+    var revealHistoryProducts: Set<String> = []
+    var doneRevealTargets: [String: String] = [:]
+    @Published var repositoryHistoryByProductID: [String: [String]] = [:]
+    var repositoryHistoryRequestedAt: [String: Date] = [:]
     /// The one timer per product behind [[scheduleRefetch]], keyed by product
     /// id. A burst of invalidation-style events for the same product
     /// (bulk deletes, reorders, planner actions, `work_invalidated`)
@@ -497,7 +505,12 @@ final class ChatViewModel: ObservableObject {
     /// Current state of an in-flight `evaluate_editorial_rules` RPC.
     @Published var editorialEvaluationState: EditorialEvaluationState = .idle
     @Published var workSearchText: String = "" {
-        didSet { notePublishedWorkInputChanged() }
+        didSet {
+            notePublishedWorkInputChanged()
+            if oldValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != workSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                doneHistoryContextChanged()
+            }
+        }
     }
     @Published var isBossPanelCollapsed: Bool = false
     @Published var bossPanelWidth: CGFloat = 380

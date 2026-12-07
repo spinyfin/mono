@@ -297,9 +297,9 @@ extension ChatViewModel {
     /// Jump a group's association into view: a task association reveals its
     /// kanban card; a project association focuses that project's board.
     func revealAttentionAssociation(_ group: AttentionGroup) {
-        if let taskID = group.associationTaskID,
-           let task = task(withID: taskID) {
-            revealWorkCard(taskID, productID: task.productID)
+        if let taskID = group.associationTaskID {
+            if let task = task(withID: taskID) { revealWorkCard(taskID, productID: task.productID) }
+            else { engine.sendRevealWorkItem(id: taskID) }
         } else if let projectID = group.associationProjectID {
             revealAttentionProject(projectID)
         }
@@ -343,8 +343,8 @@ extension ChatViewModel {
 
     /// Reveal a produced revision / task card after a group is actioned.
     func revealProducedArtifact(_ ref: ProducedArtifactRef) {
-        guard let task = task(withID: ref.taskID) else { return }
-        revealWorkCard(ref.taskID, productID: task.productID)
+        if let task = task(withID: ref.taskID) { revealWorkCard(ref.taskID, productID: task.productID) }
+        else { engine.sendRevealWorkItem(id: ref.taskID) }
     }
 
     /// Open question groups whose `source_doc_path` matches the given absolute

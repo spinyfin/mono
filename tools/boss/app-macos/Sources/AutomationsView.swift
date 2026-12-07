@@ -513,9 +513,8 @@ enum AutomationTime {
 }
 
 /// Tappable `"T<short id>"` badge for a produced task, mirroring the
-/// attention association reveal-in-kanban affordance. Renders nothing when
-/// the task isn't in the local cache yet (e.g. a stale run whose task was
-/// later deleted) — never falls back to showing the canonical id.
+/// attention association reveal-in-kanban affordance. Historical tasks omitted
+/// from the board still offer a link; the engine resolves them on click.
 private struct ProducedTaskLink: View {
     @ObservedObject var model: ChatViewModel
     let taskID: String
@@ -530,6 +529,10 @@ private struct ProducedTaskLink: View {
             }
             .buttonStyle(.link)
             .help("Reveal task T\(shortID) in the kanban")
+        } else {
+            Button("Open task") { model.engine.sendRevealWorkItem(id: taskID) }
+                .buttonStyle(.link)
+                .help("Find this task and reveal it in the kanban")
         }
     }
 }

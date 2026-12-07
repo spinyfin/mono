@@ -71,7 +71,7 @@ enum EngineEvent {
     case engineRequest(requestId: String, request: EngineRequestKind)
     case productsList(products: [WorkProduct])
     case projectsList(productId: String, projects: [WorkProject])
-    case workTree(product: WorkProduct, projects: [WorkProject], tasks: [WorkTask], chores: [WorkTask], taskRuntimes: [WorkTaskRuntime], dependencies: [WorkItemDependency], ideas: [WorkIdea], attentionItems: [WorkAttentionItem] = [], attentionGroups: [AttentionGroup] = [], attentionMembers: [Attention] = [], plannerRuns: [PlannerRunSummary] = [], requestId: String? = nil, revision: UInt64? = nil)
+    case workTree(product: WorkProduct, projects: [WorkProject], tasks: [WorkTask], chores: [WorkTask], taskRuntimes: [WorkTaskRuntime], dependencies: [WorkItemDependency], ideas: [WorkIdea], attentionItems: [WorkAttentionItem] = [], attentionGroups: [AttentionGroup] = [], attentionMembers: [Attention] = [], plannerRuns: [PlannerRunSummary] = [], requestId: String? = nil, revision: UInt64? = nil, doneMetadata: WorkDoneMetadata = WorkDoneMetadata())
     /// The engine is running a full (cold) board build for `productId`
     /// (`board_population_progress`). `phase` is `started`, `stage` or
     /// `done`; `stage` names the current stage on `stage` events. Never a

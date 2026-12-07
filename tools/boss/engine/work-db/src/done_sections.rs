@@ -10,8 +10,8 @@
 use super::*;
 use boss_engine_utils::iso8601::parse_stored_timestamp;
 use boss_protocol::{
-    DONE_BUCKET_MERGING, DoneSectionSelection, DoneSectionSummary, TaskKind, TaskStatus, WorkItemDependency,
-    WorkItemReference,
+    DONE_BUCKET_MERGING, DoneQueueNotice, DoneSectionSelection, DoneSectionSummary, TaskKind, TaskStatus,
+    WorkItemDependency, WorkItemReference,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -19,7 +19,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 pub(super) enum RowPlacement {
     FoldedRevision,
     Open,
-    Bucket { id: String, parked_merging: bool },
+    Bucket {
+        id: String,
+        parked_merging: bool,
+        blocked: bool,
+    },
 }
 
 /// Compact per-ID classification retained alongside a selective cached
@@ -31,6 +35,7 @@ pub(super) struct IndexedRow {
     pub(super) kind: TaskKind,
     pub(super) parent_task_id: Option<String>,
     pub(super) placement: RowPlacement,
+    queue_notice: Option<(String, DoneQueueNotice)>,
 }
 
 /// Classification result and incremental index for one product under a
@@ -135,17 +140,20 @@ struct LightRowState {
     merging: LightRowMerging,
 }
 
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
 struct LightRow {
     id: String,
     project_id: Option<String>,
     kind: TaskKind,
     parent_task_id: Option<String>,
     state: LightRowState,
+    queue_detail: Option<String>,
 }
 
 const LIGHT_ROW_COLUMNS: &str = "id, project_id, kind, status, parent_task_id, completed_at, updated_at,
     merge_queue_state, blocked_reason, parked_at, pr_url, pr_mergeable_state,
-    EXISTS(SELECT 1 FROM merge_intents mi WHERE mi.work_item_id = tasks.id AND mi.on_card = 1 AND mi.status = 'active') AS has_active_merge_intent";
+    EXISTS(SELECT 1 FROM merge_intents mi WHERE mi.work_item_id = tasks.id AND mi.on_card = 1 AND mi.status = 'active') AS has_active_merge_intent, merge_queue_detail";
 
 fn map_light_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LightRow> {
     let kind_raw: String = row.get(2)?;
@@ -155,6 +163,7 @@ fn map_light_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LightRow> {
         project_id: row.get(1)?,
         kind: parse_text_column::<TaskKind>(2, &kind_raw)?,
         parent_task_id: row.get(4)?,
+        queue_detail: row.get(13)?,
         state: LightRowState {
             status: parse_text_column::<TaskStatus>(3, &status_raw)?,
             completed_at: row.get(5)?,
@@ -196,6 +205,7 @@ fn classify_light_row(
             kind: row.kind.clone(),
             parent_task_id: row.parent_task_id.clone(),
             placement: RowPlacement::FoldedRevision,
+            queue_notice: None,
         });
     }
 
@@ -214,23 +224,55 @@ fn classify_light_row(
         RowPlacement::Bucket {
             id: DONE_BUCKET_MERGING.to_owned(),
             parked_merging,
+            blocked: state.status == TaskStatus::Blocked,
         }
     } else if state.status == TaskStatus::Done {
         let ts = parse_stored_timestamp(state.completed_at.as_deref().unwrap_or(&state.updated_at));
         RowPlacement::Bucket {
             id: selection.classify_completed_timestamp(ts).to_owned(),
             parked_merging: false,
+            blocked: false,
         }
     } else {
         RowPlacement::Open
     };
 
+    let queue_notice = if let RowPlacement::Bucket { id, parked_merging, .. } = &placement
+        && id == DONE_BUCKET_MERGING
+    {
+        queue_notice(row, *parked_merging)
+    } else {
+        None
+    };
     Ok(IndexedRow {
         project_id: row.project_id.clone(),
         kind: row.kind.clone(),
         parent_task_id: row.parent_task_id.clone(),
         placement,
+        queue_notice,
     })
+}
+
+fn queue_notice(row: &LightRow, parked: bool) -> Option<(String, DoneQueueNotice)> {
+    let detail: serde_json::Value = serde_json::from_str(row.queue_detail.as_deref()?).ok()?;
+    if detail["source"].as_str()? != "trunk" {
+        return None;
+    }
+    let state = detail["queue_state"].as_str()?;
+    if state == "running" {
+        return None;
+    }
+    Some((
+        row.id.clone(),
+        DoneQueueNotice::builder()
+            .maybe_project_id(row.project_id.clone())
+            .chore(is_chore_meta(&row.kind, row.project_id.as_deref()))
+            .parked(parked)
+            .blocked(row.state.status == TaskStatus::Blocked)
+            .maybe_section_order(detail["section_order"].as_i64())
+            .queue_state(state)
+            .build(),
+    ))
 }
 
 fn adjust_count(target: &mut usize, delta: isize) {
@@ -263,6 +305,7 @@ fn adjust_summary(
     let RowPlacement::Bucket {
         id: bucket,
         parked_merging,
+        blocked,
     } = &row.placement
     else {
         return;
@@ -271,6 +314,38 @@ fn adjust_summary(
         return;
     };
     let summary = &mut summaries[idx];
+    if let Some((id, notice)) = &row.queue_notice {
+        if delta > 0 {
+            summary.queue_notices.insert(id.clone(), notice.clone());
+        } else {
+            summary.queue_notices.remove(id);
+        }
+    }
+    if *blocked {
+        let counts = &mut summary.blocked_counts;
+        if let Some(project_id) = &row.project_id {
+            adjust_map_count(&mut counts.project_counts, project_id, delta);
+            if *parked_merging {
+                adjust_map_count(&mut counts.parked_project_counts, project_id, delta);
+            }
+        } else {
+            let chore = is_chore_meta(&row.kind, None);
+            adjust_count(
+                if chore {
+                    &mut counts.chore_count
+                } else {
+                    &mut counts.product_task_count
+                },
+                delta,
+            );
+            if *parked_merging {
+                adjust_count(&mut counts.parked_product_count, delta);
+                if chore {
+                    adjust_count(&mut counts.parked_chore_count, delta);
+                }
+            }
+        }
+    }
     adjust_count(&mut summary.total_count, delta);
     if let Some(project_id) = row.project_id.as_deref() {
         adjust_map_count(&mut summary.project_counts, project_id, delta);
@@ -284,6 +359,9 @@ fn adjust_summary(
             adjust_map_count(&mut summary.parked_project_counts, project_id, delta);
         } else {
             adjust_count(&mut summary.parked_product_count, delta);
+            if is_chore_meta(&row.kind, row.project_id.as_deref()) {
+                adjust_count(&mut summary.parked_chore_count, delta);
+            }
         }
     }
 }
@@ -318,6 +396,9 @@ pub(super) fn classify_board(
         project_counts: BTreeMap::new(),
         parked_project_counts: BTreeMap::new(),
         parked_product_count: 0,
+        parked_chore_count: 0,
+        queue_notices: BTreeMap::new(),
+        blocked_counts: Default::default(),
     });
     for bucket in &selection.recency_buckets {
         summary_index.insert(bucket.id.clone(), summaries.len());
@@ -330,6 +411,9 @@ pub(super) fn classify_board(
             project_counts: BTreeMap::new(),
             parked_project_counts: BTreeMap::new(),
             parked_product_count: 0,
+            parked_chore_count: 0,
+            queue_notices: BTreeMap::new(),
+            blocked_counts: Default::default(),
         });
     }
 
@@ -518,6 +602,80 @@ mod tests {
     };
 
     const TEST_NOW: i64 = 1_775_649_600; // 2026-04-08T12:00:00Z (Wednesday)
+
+    #[test]
+    fn parked_chore_counts_preserve_product_task_filters_through_removal() {
+        let mut summaries = vec![DoneSectionSummary::builder().id("merging").expanded(false).build()];
+        let indexes = HashMap::from([("merging".to_owned(), 0)]);
+        let chore = IndexedRow {
+            queue_notice: None,
+            project_id: None,
+            kind: TaskKind::Chore,
+            parent_task_id: None,
+            placement: RowPlacement::Bucket {
+                id: "merging".into(),
+                parked_merging: true,
+                blocked: true,
+            },
+        };
+        let investigation = IndexedRow {
+            kind: TaskKind::Investigation,
+            ..chore.clone()
+        };
+        adjust_summary(&mut summaries, &indexes, &chore, 1);
+        adjust_summary(&mut summaries, &indexes, &investigation, 1);
+        assert_eq!(summaries[0].parked_product_count, 2);
+        assert_eq!(summaries[0].parked_chore_count, 1);
+        assert_eq!(summaries[0].blocked_counts.chore_count, 1);
+        assert_eq!(summaries[0].blocked_counts.product_task_count, 1);
+        assert_eq!(summaries[0].blocked_counts.parked_product_count, 2);
+        assert_eq!(summaries[0].product_task_count, 1);
+        adjust_summary(&mut summaries, &indexes, &chore, -1);
+        assert_eq!(summaries[0].parked_product_count, 1);
+        assert_eq!(summaries[0].parked_chore_count, 0);
+        assert_eq!(summaries[0].blocked_counts.chore_count, 0);
+        assert_eq!(summaries[0].blocked_counts.parked_product_count, 1);
+        assert_eq!(summaries[0].product_task_count, 1);
+    }
+
+    #[test]
+    fn collapsed_merging_keeps_queue_notice_and_removes_it_when_running() {
+        let (_dir, db) = open_test_db();
+        let product = create_test_product(&db, "Queue notice");
+        let task = create_test_chore(&db, &product.id, "Queued");
+        let conn = db.connect().unwrap();
+        let detail = serde_json::json!({"source": "trunk", "queue_state": "paused", "section_order": 2});
+        conn.execute(
+            "UPDATE tasks SET status = 'in_review', merge_queue_state = 'queued', merge_queue_detail = ?2 WHERE id = ?1",
+            params![task.id, detail.to_string()],
+        ).unwrap();
+        let selection = DoneSectionSelection::for_local_day(TEST_NOW, 0, 1, []);
+        let mut index = classify_board(&conn, &product.id, &HashSet::new(), &selection).unwrap();
+        assert!(!index.visible_ids.contains(&task.id));
+        let notice = &index.done_sections[0].queue_notices[&task.id];
+        assert_eq!(notice.queue_state, "paused");
+        assert_eq!(notice.section_order, Some(2));
+        assert!(notice.chore);
+        conn.execute(
+            "UPDATE tasks SET merge_queue_detail = ?2 WHERE id = ?1",
+            params![
+                task.id,
+                serde_json::json!({"source": "trunk", "queue_state": "running"}).to_string()
+            ],
+        )
+        .unwrap();
+        index
+            .apply_affected(
+                &conn,
+                &product.id,
+                &HashSet::new(),
+                &selection,
+                &BTreeSet::from([task.id]),
+            )
+            .unwrap();
+        assert_eq!(index.done_sections[0].total_count, 1);
+        assert!(index.done_sections[0].queue_notices.is_empty());
+    }
 
     fn open_test_db() -> (tempfile::TempDir, WorkDb) {
         let dir = tempfile::tempdir().unwrap();

@@ -156,6 +156,7 @@ final class EngineClient: @unchecked Sendable {
     private var rejectedDecodeGeneration: Int?
     // Accessed only on the serial decode queue.
     private var workTreeCache = WorkTreeDeltaCache()
+    let doneRequests = WorkDoneRequests()
 
     private lazy var handoff = LineDecodeHandoff(
         maxPendingBytes: pendingDecodeByteLimit,
@@ -784,7 +785,13 @@ final class EngineClient: @unchecked Sendable {
             }
             return
         }
+        var doneCountsOnly = false
         if type == "work_tree_update" {
+            if let update = payload["update"] as? [String: Any],
+               update["base_sequence"] != nil,
+               let changes = update["changes"] as? [String: Any] {
+                doneCountsOnly = Set(changes.keys).isSubset(of: ["done_sections", "dependency_refs"])
+            }
             guard let update = payload["update"] as? [String: Any],
                   let tree = workTreeCache.apply(update) else {
                 emit(.boardReadFailed(requestId: envelope["request_id"] as? String))
@@ -830,7 +837,7 @@ final class EngineClient: @unchecked Sendable {
             if detail["work_item_id"] == nil { detail["work_item_id"] = answeredRequest?["work_item_id"] }
             MergeRequestDiagnostics.record("reply", requestID: envelopeRequestId ?? "", direction: "engine→app", body: detail)
         }
-        if decodeBoardReply(type: type, payload: payload, envelope: envelope, answeredRequest: answeredRequest, lineRecvNanos: lineRecvNanos, lineByteCount: lineByteCount) { return }
+        if decodeBoardReply(type: type, payload: payload, envelope: envelope, answeredRequest: answeredRequest, lineRecvNanos: lineRecvNanos, lineByteCount: lineByteCount, doneCountsOnly: doneCountsOnly) { return }
         if decodeReviewReply(type: type, payload: payload, requestId: envelopeRequestId, answeredRequest: answeredRequest) { return }
         if decodeSettingsReply(type: type, payload: payload, requestId: envelopeRequestId) { return }
         _ = decodeActionReply(type: type, payload: payload, requestId: envelopeRequestId)
@@ -841,7 +848,7 @@ final class EngineClient: @unchecked Sendable {
     @inline(never)
     private func decodeBoardReply(
         type: String, payload: [String: Any], envelope: [String: Any],
-        answeredRequest: [String: Any]?, lineRecvNanos: UInt64, lineByteCount: Int
+        answeredRequest: [String: Any]?, lineRecvNanos: UInt64, lineByteCount: Int, doneCountsOnly: Bool
     ) -> Bool {
         let envelopeRequestId = envelope["request_id"] as? String
         switch type {
@@ -885,6 +892,26 @@ final class EngineClient: @unchecked Sendable {
             else {
                 emit(.boardReadFailed(requestId: envelopeRequestId))
                 break
+            }
+            let repositoryHistory = doneRequests.takeRepositoryRequest(envelopeRequestId)
+            let doneMetadata = WorkDoneMetadata(
+                selection: doneRequests.take(requestID: envelopeRequestId),
+                summaries: (payload["done_sections"] as? [[String: Any]] ?? []).compactMap(WorkDoneSummary.init),
+                references: (payload["dependency_refs"] as? [[String: Any]] ?? []).compactMap { reference in
+                    var row = reference
+                    row["product_id"] = product.id
+                    row["description"] = ""
+                    row["created_at"] = ""
+                    row["updated_at"] = ""
+                    return parseTask(row)
+                }, countsOnly: doneCountsOnly,
+                repositoryURLs: repositoryHistory ? Self.repositoryURLs(in: payload) : nil
+            )
+            if doneCountsOnly || repositoryHistory {
+                emit(.workTree(product: product, projects: [], tasks: [], chores: [], taskRuntimes: [],
+                               dependencies: [], ideas: [], requestId: envelopeRequestId,
+                               revision: envelope["revision"] as? UInt64, doneMetadata: doneMetadata))
+                return true
             }
             let projects = (payload["projects"] as? [[String: Any]] ?? []).compactMap(parseProject)
             let tasks = (payload["tasks"] as? [[String: Any]] ?? []).compactMap(parseTask)
@@ -932,7 +959,7 @@ final class EngineClient: @unchecked Sendable {
                 attentionMembers: (payload["attention_members"] as? [[String: Any]] ?? []).compactMap(parseAttention),
                 plannerRuns: (payload["planner_runs"] as? [[String: Any]] ?? [])
                     .compactMap { decodeWire(PlannerRunSummary.self, from: $0) },
-                requestId: envelopeRequestId, revision: envelope["revision"] as? UInt64
+                requestId: envelopeRequestId, revision: envelope["revision"] as? UInt64, doneMetadata: doneMetadata
             ))
         case "work_runtime_patch":
             guard let productId = payload["product_id"] as? String else {

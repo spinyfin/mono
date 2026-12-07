@@ -34,6 +34,14 @@ extension ChatViewModel {
         for id in Set(choresByProductID.keys).union(productLevelTasksByProductID.keys) {
             result.products[id] = count((choresByProductID[id] ?? []) + (productLevelTasksByProductID[id] ?? []))
         }
+        for (productID, metadata) in doneMetadataByProductID {
+            for summary in metadata.summaries where !summary.expanded {
+                result.products[productID, default: .init()].parked += summary.parkedProduct
+                for (projectID, count) in summary.parkedProjects {
+                    result.projects[projectID, default: .init()].parked += count
+                }
+            }
+        }
         cachedSidebarCounts = result
         return result
     }

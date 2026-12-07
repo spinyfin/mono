@@ -73,6 +73,7 @@ extension ChatViewModel {
             persistProjectFilterIDs()
             refreshWorkSubscriptions()
             if isConnected {
+                updateDoneHistoryRequirement()
                 engine.sendGetWorkTree(productId: productID, flow: .productSwitch)
                 engine.sendListDeferredScopeAttentions(productId: productID)
             }
@@ -222,6 +223,14 @@ extension ChatViewModel {
     }
 
     func selectWorkCard(_ taskID: String?) {
+        if let taskID, task(withID: taskID) == nil {
+            if let reference = hiddenDoneReference(withID: taskID) {
+                revealWorkCard(taskID, productID: reference.productID)
+            } else {
+                engine.sendRevealWorkItem(id: taskID)
+            }
+            return
+        }
         if taskID == nil {
             navigator.selectedRootID = nil
             navigator.retainedTask = nil
@@ -318,6 +327,9 @@ extension ChatViewModel {
         setNavigationMode(.work, refreshWorkOnEntry: false)
         let switching = currentSelectedProductID != productID
         let hadProjectFilter = !selectedProjectFilterIDs.isEmpty
+        doneRevealTargets[productID] = taskID
+        revealHistoryProducts.insert(productID)
+        engine.doneRequests.setFullHistory(true, productID: productID)
         clearWorkFiltersForReveal()
         if switching {
             // Selecting a product resets the project filter; the user's

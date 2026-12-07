@@ -61,6 +61,7 @@ extension ChatViewModel {
     }
 
     func noteWorkTreeRequested(productID: String, requestID: String) {
+        if productID == currentSelectedProductID { updateDoneHistoryRequirement() }
         updateBoardLoad { $0.noteRequested(productID) }
         var fence = boardReadFences[productID] ?? BoardReadFence()
         fence.expire(isQueued: engine.isReadQueued(requestId:))
@@ -158,6 +159,8 @@ extension ChatViewModel {
     /// board, or fall back to the whole board when a patch cannot be ordered
     /// safely or would not be cheaper.
     func requestRuntimePatch(productID: String, itemIDs: Set<String>) {
+        let itemIDs = doneMetadataByProductID[productID]?.selection == nil
+            ? itemIDs : itemIDs.filter { task(withID: $0) != nil }
         guard !itemIDs.isEmpty else { return }
         var fence = boardReadFences[productID] ?? BoardReadFence()
         let now = ContinuousClock.now

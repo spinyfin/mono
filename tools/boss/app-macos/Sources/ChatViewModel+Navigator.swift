@@ -234,6 +234,7 @@ extension ChatViewModel {
             }
         }
         navigator.mode = mode
+        doneHistoryContextChanged()
         defaults.set(mode.rawValue, forKey: "boss.work.viewMode")
         if mode == .navigator {
             reconcileNavigatorSelection()

@@ -29,6 +29,7 @@ struct WorkBoardColumnScrollView<Content: View>: View {
     let column: WorkBoardColumnKey
     /// Every card id rendered in this column, in display order.
     let cardIDs: [String]
+    let cardIDSet: Set<String>
     let revealTarget: String?
     let revealGeneration: UUID
     let boardProxy: ScrollViewProxy
@@ -61,10 +62,10 @@ struct WorkBoardColumnScrollView<Content: View>: View {
             // change: by the time a reorder reaches `onChange(of: cardIDs)`
             // SwiftUI has already laid the new content out around whatever
             // anchor was set.
-            .onChange(of: cardIDs) { _, _ in anchor.reconcile(in: cardIDs) }
-            .onChange(of: anchor) { _, _ in anchor.reconcile(in: cardIDs) }
+            .onChange(of: cardIDs) { _, _ in anchor.reconcile(inIDs: cardIDSet) }
+            .onChange(of: anchor) { _, _ in anchor.reconcile(inIDs: cardIDSet) }
             .task(id: revealTarget.map { "\(revealGeneration)-\($0)" }) {
-                guard let target = WorkBoardColumnAnchor.revealAnchor(for: revealTarget, in: cardIDs) else { return }
+                guard let target = WorkBoardColumnAnchor.revealAnchor(for: revealTarget, inIDs: cardIDSet) else { return }
                 anchor.beginReveal(on: target)
                 // Wait for disclosure expansion and lazy card layout. Each
                 // pass re-issues the scroll — the binding alone only scrolls
@@ -99,9 +100,11 @@ struct WorkBoardColumnAnchorState: Equatable {
         isRevealPinned = false
     }
 
-    mutating func reconcile(in cardIDs: [String]) {
+    mutating func reconcile(in cardIDs: [String]) { reconcile(inIDs: Set(cardIDs)) }
+
+    mutating func reconcile(inIDs cardIDs: Set<String>) {
         let retained = WorkBoardColumnAnchor.retained(
-            cardID, in: cardIDs, atTop: isAtTop, pinned: isRevealPinned
+            cardID, inIDs: cardIDs, atTop: isAtTop, pinned: isRevealPinned
         )
         if retained != cardID { cardID = retained }
         if retained == nil { isRevealPinned = false }
@@ -121,6 +124,12 @@ enum WorkBoardColumnAnchor {
     static func retained(
         _ anchoredCardID: String?, in cardIDs: [String], atTop: Bool, pinned: Bool
     ) -> String? {
+        retained(anchoredCardID, inIDs: Set(cardIDs), atTop: atTop, pinned: pinned)
+    }
+
+    static func retained(
+        _ anchoredCardID: String?, inIDs cardIDs: Set<String>, atTop: Bool, pinned: Bool
+    ) -> String? {
         guard let anchoredCardID, cardIDs.contains(anchoredCardID) else { return nil }
         if atTop, !pinned { return nil }
         return anchoredCardID
@@ -129,6 +138,10 @@ enum WorkBoardColumnAnchor {
     /// The card a reveal should anchor this column on: the target when it is
     /// one of this column's cards, otherwise none (another column owns it).
     static func revealAnchor(for revealTarget: String?, in cardIDs: [String]) -> String? {
+        revealAnchor(for: revealTarget, inIDs: Set(cardIDs))
+    }
+
+    static func revealAnchor(for revealTarget: String?, inIDs cardIDs: Set<String>) -> String? {
         guard let revealTarget, cardIDs.contains(revealTarget) else { return nil }
         return revealTarget
     }

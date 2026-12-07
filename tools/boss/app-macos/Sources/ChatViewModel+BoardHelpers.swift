@@ -290,6 +290,7 @@ extension ChatViewModel {
     /// list is a legal answer (a brand-new product with no overrides
     /// and no default).
     func recentRepoURLs(forProduct productID: String) -> [String] {
+        if let history = repositoryHistoryForSuggestions(productID: productID) { return history }
         var seen = Set<String>()
         var ordered: [String] = []
 

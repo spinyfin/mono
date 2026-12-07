@@ -199,15 +199,28 @@ extension ChatViewModel {
             if currentSelectedProductID == nil, let first = activeProducts.first {
                 self.selectedWorkProductID = first.id
                 persistSelectedProductID(first.id)
+                updateDoneHistoryRequirement()
                 engine.sendGetWorkTree(productId: first.id, flow: .coldStart)
             }
             refreshWorkSubscriptions()
         case .projectsList(let productId, let projects):
             selectionHistory.pruneProjects(productID: productId, validIDs: Set(projects.filter { $0.status != "archived" }.map(\.id)))
             projectsByProductID[productId] = projects.sorted(by: projectSort)
-        case .workTree(let product, let projects, let tasks, let chores, let taskRuntimes, let dependencies, let ideas, let attentionItems, let attentionGroups, let attentionMembers, let plannerRuns, let requestID, let revision):
+        case .workTree(let product, let projects, let tasks, let chores, let taskRuntimes, let dependencies, let ideas, let attentionItems, let attentionGroups, let attentionMembers, let plannerRuns, let requestID, let revision, let doneMetadata):
+            if let urls = doneMetadata.repositoryURLs {
+                repositoryHistoryByProductID[product.id] = urls
+                repositoryHistoryRequestedAt.removeValue(forKey: product.id)
+                return
+            }
             guard acceptWorkTree(productID: product.id, requestID: requestID, revision: revision) else { return }
+            guard acceptDoneSelection(doneMetadata, productID: product.id) else { return }
             updateBoardLoad { $0.noteSnapshot(product.id) }
+            applyDoneMetadata(doneMetadata, productID: product.id)
+            if doneMetadata.countsOnly {
+                finishDoneRevealLoad(productID: product.id)
+                finishPendingDoneReveal(productID: product.id)
+                return
+            }
             applyWorkTree(
                 product: product,
                 projects: projects,
