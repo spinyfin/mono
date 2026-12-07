@@ -278,7 +278,7 @@ The engine files a `worker_escalation` attention item on the originating work it
 
 Legacy `[effort-escalation]` markers still file attention items at Stop. New workers are taught the synchronous command regardless of `worker_signal_proposals_seam`; that flag controls proposal-first marker detection, not command admission.
 
-Automatic effort updates and run release under `auto_apply_effort_escalation`, plus corrective-only handling of leftover markers, belong to [PR #4357](https://github.com/spinyfin/mono/pull/4357) and are not current behavior. The merge order was approved by the repo owner: teach the working command first, then integrate automatic handling.
+Automatic effort updates and run release under `auto_apply_effort_escalation`, plus corrective-only handling of leftover markers, belong to [PR #4357](https://github.com/spinyfin/mono/pull/4357) and are not current behavior.
 
 ### Rationale
 

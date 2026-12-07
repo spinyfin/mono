@@ -48,7 +48,23 @@ use boss_protocol::{
 };
 
 use boss_metrics::Registry;
-use boss_work_db::{SubmitWorkerProposalInput, SubmitWorkerProposalOutcome};
+use boss_work_db::{SubmitWorkerProposalInput, SubmitWorkerProposalOutcome, WorkDb};
+
+/// Product topic for publishing live attention events for `work_item_id`.
+///
+/// Board items resolve directly. A review-guide comparison maps through its
+/// series root task. A comment maps through the commented artifact's owner.
+fn product_id_for_attention_publish(work_db: &WorkDb, work_item_id: &str) -> anyhow::Result<String> {
+    let owning_id = if let Some(comment) = work_db.get_comment(work_item_id)? {
+        work_db
+            .resolve_feedback_target(&comment.artifact_kind, &comment.artifact_id)?
+            .map(|target| target.owner_task_id().to_owned())
+            .unwrap_or_else(|| work_item_id.to_owned())
+    } else {
+        work_db.owning_work_item_id(work_item_id)
+    };
+    Ok(work_db.get_work_item(&owning_id)?.product_id().to_owned())
+}
 
 // `SubmitProposal` counter families (design §"Seam migration map" /
 // implementation task 13: "proposal counters registered in the metrics
@@ -922,12 +938,12 @@ pub(super) async fn submit_for_caller(
                 && applied_ref.starts_with("attn_")
             {
                 match work_db.get_attention_item(applied_ref) {
-                    Ok(item) => match work_db.get_work_item(&caller.work_item_id) {
-                        Ok(work_item) => {
+                    Ok(item) => match product_id_for_attention_publish(work_db, &caller.work_item_id) {
+                        Ok(product_id) => {
                             server_state
                                 .publisher
                                 .publish_frontend_event_on_product(
-                                    work_item.product_id(),
+                                    &product_id,
                                     FrontendEvent::AttentionItemCreated { item },
                                 )
                                 .await;
@@ -936,8 +952,8 @@ pub(super) async fn submit_for_caller(
                             tracing::warn!(
                                 work_item_id = %caller.work_item_id,
                                 ?err,
-                                "submit_proposal: applied attention item created, but failed to read \
-                                 its work item to publish AttentionItemCreated (non-fatal)",
+                                "submit_proposal: applied attention item created, but failed to resolve \
+                                 its product to publish AttentionItemCreated (non-fatal)",
                             );
                         }
                     },

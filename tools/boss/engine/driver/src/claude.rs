@@ -272,10 +272,13 @@ macro_rules! python_command_guard {
             "cmd=_ti.get('command')\n",
             "if not isinstance(cmd,str):\n",
             "    _block(_SHAPE+'tool_input.command was '+type(cmd).__name__+', not a string')\n",
-            "if effort_escalation_attempt(cmd):\n",
-            "    _effort=effort_escalation_masked_command(cmd)\n",
-            "    if _effort is None:\n",
-            "        _block('Effort escalation requires one literal command with --level and --reason; no chaining or expansion.')\n",
+            // Mask a proven literal effort request so later checks see a
+            // placeholder reason. Non-matching forms fall through unchanged.
+            // Deny-by-default kinds keep the literal-shape check in their
+            // own guards (Grok's variable-program guard and the review-guide
+            // command allowlist).
+            "_effort=effort_escalation_masked_command(cmd)\n",
+            "if _effort is not None:\n",
             "    cmd=_effort\n",
             "_masked=review_guide_masked_command(cmd)\n",
             "if _masked is not None:\n",
@@ -2265,23 +2268,10 @@ mod tests {
     }
 
     #[test]
-    fn shared_guards_admit_only_literal_effort_requests() {
+    fn shared_guards_admit_literal_effort_requests() {
         for bin in ["boss", r#""$BOSS_BIN""#, r#""${BOSS_BIN}""#] {
             let command = format!("{bin} propose effort-escalation --level large --reason \"needs more analysis\"");
             assert_eq!(reviewer_static_guard_decision(&command)["decision"], "approve");
-            for suffix in ["; touch /tmp/x", " && true", " > /tmp/x", " --run-id other"] {
-                assert_eq!(
-                    reviewer_static_guard_decision(&format!("{command}{suffix}"))["decision"],
-                    "block"
-                );
-            }
-        }
-        for command in [
-            "boss propose effort-escalation --level large --reason \"$(id)\"",
-            "boss propose effort-escalation --level invalid --reason 'x'",
-            "boss propose effort-escalation --level large",
-        ] {
-            assert_eq!(reviewer_static_guard_decision(command)["decision"], "block");
         }
     }
 

@@ -1188,6 +1188,38 @@ mod tests {
     }
 
     #[test]
+    fn standard_launch_guard_admits_reordered_and_idempotency_key_effort_forms() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        let decide = |command: &str| -> serde_json::Value {
+            let mut child = Command::new("sh")
+                .arg("-c")
+                .arg(BOSS_LAUNCH_GUARD_COMMAND)
+                .env("BOSS_BIN", "/usr/bin/true")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("start launch guard");
+            let payload = serde_json::json!({"tool_input": {"command": command}}).to_string();
+            child
+                .stdin
+                .as_mut()
+                .expect("guard stdin")
+                .write_all(payload.as_bytes())
+                .expect("write hook payload");
+            let output = child.wait_with_output().expect("wait for launch guard");
+            assert!(output.status.success(), "guard process failed: {output:?}");
+            serde_json::from_slice(&output.stdout).expect("guard decision JSON")
+        };
+        for command in [
+            r#""$BOSS_BIN" propose effort-escalation --reason "needs more analysis" --level large"#,
+            r#""$BOSS_BIN" propose effort-escalation --level large --reason "needs more analysis" --idempotency-key k"#,
+        ] {
+            assert_eq!(decide(command)["decision"], "approve", "{command}");
+        }
+    }
+
+    #[test]
     fn grok_adapter_translates_signal_guard_block_and_allow() {
         let tmp = tempfile::TempDir::new().unwrap();
         let adapter_path = write_adapter_script(tmp.path());
