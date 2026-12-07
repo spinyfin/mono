@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Enforce a worker content cap without changing its action slots.
+"""Render a worker plist enforcing only its indexed-content cap.
 
+Preserves every other setting; active work is budgeted separately.
 Reads an existing host plist and writes XML to stdout. Does not install files,
 restart services, or remove data. See ../README.md for the deployment budget.
 """

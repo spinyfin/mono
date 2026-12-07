@@ -60,6 +60,8 @@ Live LaunchAgents inspected on 2026-12-06 already have the intended content caps
 | `rascal`      | Mac18,5     | 12    | 16 GB | 10         | 40000000000                      | 245 / 228                    |
 | `zakalwe`     | 10-core Mac | 10    | 16 GB | 12         | 25000000000                      | 245 / 228                    |
 
+The [macOS remote-execution investigation](../../docs/investigations/nativelink-macos-remote-execution.md) measured about four concurrent Rust compiles as RAM-safe on a 16 GB host. Memory pressure should therefore be expected on these workers; the scheduler’s `worker_timeout_s` allows for pauses under that pressure before evicting a silent worker. This is background for the timeout policy; retain the live slot counts above.
+
 `zakalwe` now runs a worker with `NL_WORKER_DATA=$HOME/nativelink-data/v1.8` on the internal data volume. The other five use `$HOME/nativelink/v1.8`. Its internal disk had less than 1 GB available during this inspection; the owner should pause new builds and restore headroom before resuming it. Merging does not change live workers.
 
 The Linux workers are the hosts in [`.buildkite/linux-agents-runbook.md`](../../.buildkite/linux-agents-runbook.md), "Remote execution workers".
@@ -587,7 +589,7 @@ fi
 
 `hub.env` stays on the host: it names listen addresses. Do not copy it from the repository.
 
-On a Mac worker the same helper applies to files that are installed unmodified (`worker-macos.json5`, `action-env.sh`). The launchd plist is edited after the first copy (placeholders for this Mac), so a later `cmp` against the repository file will differ; do not overwrite it from the repository.
+On a Mac worker the same helper applies to files that are installed unmodified (`worker-macos.json5`, `action-env.sh`). Before syncing `worker-macos.json5`, verify that the installed plist supplies its required variables, including `NL_WORKER_STORE_MAX_BYTES`; the current config uses that existing content cap and requires no separate split-cap variable. See the [owner-run rollout on each Mac](disk-budget.md#owner-run-rollout-on-each-mac) for the live settings and new-installation procedure. The launchd plist is edited after the first copy (placeholders for this Mac), so a later `cmp` against the repository file will differ; do not overwrite it from the repository.
 
 ### Updating the hub's binary
 
