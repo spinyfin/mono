@@ -794,6 +794,43 @@ final class LazyDoneSectionsTests: XCTestCase {
         XCTAssertFalse(doneExpanded.contains("last-week"))
     }
 
+    func testCrossProductRevealRefreshesCachedReviewCardFromFullHistory() throws {
+        let model = makeModel()
+        model.isConnected = true
+        model.engine.simulateConnectedForTesting = true
+        apply(model, rows: [task("target", stamp: "1", status: "in_review")], metadata: metadata("earlier", count: 0))
+        let other = WorkProduct(id: "other", name: "Other", slug: "other", description: "", repoRemoteURL: nil,
+                                status: "active", createdAt: "1", updatedAt: "1")
+        model.products.append(other)
+        model.selectWorkProduct(other.id)
+        XCTAssertEqual(model.task(withID: "target")?.status, "in_review", "the off-screen cache is stale")
+        var requests: [[String: Any]] = []
+        model.engine.outboundRecorder = { requests.append($0) }
+        defer { model.applyEventForTest(.disconnected); model.engine.outboundRecorder = nil }
+
+        // A selective read was already in flight while the cached card completed.
+        let staleSelection = try XCTUnwrap(model.engine.doneRequests.current(productID: "product"))
+        var result: EngineRevealResult?
+        XCTAssertEqual(model.revealWorkCard("target", productID: "product") { result = $0 }, .deferred)
+        let request = try XCTUnwrap(requests.last { $0["type"] as? String == "get_work_tree" })
+        let expanded = try XCTUnwrap((request["done_sections"] as? [String: Any])?["expanded_buckets"] as? [String])
+        XCTAssertTrue(expanded.contains("earlier"))
+        XCTAssertTrue(expanded.contains("last-week"))
+        model.applyEventForTest(.workTree(product: product, projects: [], tasks: [], chores: [], taskRuntimes: [],
+                                         dependencies: [], ideas: [], doneMetadata: WorkDoneMetadata(
+                                            selection: staleSelection, summaries: [WorkDoneSummary(summaryWire("earlier", count: 1))!]
+                                         )))
+        XCTAssertEqual(model.pendingRevealScrollID, "target", "the omitted stale tree must not settle the reveal")
+        XCTAssertNil(result)
+
+        apply(model, rows: [task("target", stamp: "1")], metadata: metadata("earlier", count: 1, expanded: true))
+        XCTAssertEqual(model.task(withID: "target")?.status, "done")
+        XCTAssertEqual(model.revealScrollTarget, "target")
+        XCTAssertTrue(model.engine.doneRequests.isPinned("earlier", productID: "product"))
+        model.confirmReveal(cardID: "target", generation: model.revealGeneration)
+        guard case .success = result else { return XCTFail("the refreshed Done card must be revealed") }
+    }
+
     func testRepositoryHistoryGetterHasNoSideEffectsAndSurvivesApply() throws {
         let model = makeModel()
         model.isConnected = true

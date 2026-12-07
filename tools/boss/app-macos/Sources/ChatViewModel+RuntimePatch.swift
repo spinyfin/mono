@@ -86,14 +86,16 @@ extension ChatViewModel {
         boardReadFences[productID] = fence
         if !accepted && productID == currentSelectedProductID {
             refetchBoard(productID: productID, delta: false)
-        } else if accepted, productID == currentSelectedProductID,
-                  let fence = boardReadFences[productID],
-                  fence.trees.isEmpty, !fence.needsTree, !fence.queuedPatchItemIDs.isEmpty {
-            // Cards that went runtime-dirty while this tree was outstanding may
-            // postdate its read; the patch reads after it, so it cannot undo it.
-            requestRuntimePatch(productID: productID, itemIDs: fence.queuedPatchItemIDs)
         }
         return accepted
+    }
+
+    func drainRuntimePatchesAfterWorkTree(productID: String) {
+        guard productID == currentSelectedProductID,
+              let fence = boardReadFences[productID],
+              fence.trees.isEmpty, !fence.needsTree, !fence.queuedPatchItemIDs.isEmpty else { return }
+        // Filter against the rows just applied, including newly loaded cards.
+        requestRuntimePatch(productID: productID, itemIDs: fence.queuedPatchItemIDs)
     }
 
     func noteBoardRevision(_ revision: UInt64?, item: WorkItemPayload) {
@@ -165,13 +167,6 @@ extension ChatViewModel {
     /// board, or fall back to the whole board when a patch cannot be ordered
     /// safely or would not be cheaper.
     func requestRuntimePatch(productID: String, itemIDs: Set<String>) {
-        let visibleIDs = doneMetadataByProductID[productID]?.selection == nil
-            ? itemIDs : itemIDs.filter { task(withID: $0) != nil }
-        if visibleIDs.count < itemIDs.count, hasCollapsedNonEmptyMerging(productID: productID) {
-            scheduleWorkTreeRefetch(productID: productID, flow: .invalidationRefetch)
-        }
-        guard !visibleIDs.isEmpty else { return }
-        let itemIDs = visibleIDs
         var fence = boardReadFences[productID] ?? BoardReadFence()
         let now = ContinuousClock.now
         fence.expire(now: now, isQueued: engine.isReadQueued(requestId:))
@@ -183,11 +178,21 @@ extension ChatViewModel {
         if !fence.trees.isEmpty {
             // An older tree could land after a patch and undo it, but a second
             // full assembly is the dearer answer. Hold the ids; the patch goes
-            // out once the outstanding tree is accepted (`acceptWorkTree`).
+            // out once the outstanding tree has been applied.
             fence.queuedPatchItemIDs.formUnion(itemIDs)
             boardReadFences[productID] = fence
             return
         }
+        let candidateIDs = itemIDs.union(fence.queuedPatchItemIDs)
+        fence.queuedPatchItemIDs.removeAll()
+        boardReadFences[productID] = fence
+        let visibleIDs = doneMetadataByProductID[productID]?.selection == nil
+            ? candidateIDs : candidateIDs.filter { task(withID: $0) != nil }
+        if visibleIDs.count < candidateIDs.count, hasCollapsedNonEmptyMerging(productID: productID) {
+            scheduleWorkTreeRefetch(productID: productID, flow: .invalidationRefetch)
+        }
+        guard !visibleIDs.isEmpty else { return }
+        let itemIDs = visibleIDs
         if fence.patchRequestID != nil {
             fence.queuedPatchItemIDs.formUnion(itemIDs)
             boardReadFences[productID] = fence

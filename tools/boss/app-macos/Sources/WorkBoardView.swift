@@ -58,7 +58,7 @@ struct WorkBoardView: View, @MainActor Equatable {
             }
         }
         .environment(\.kanbanBoardStyle, kanbanBoardStyle)
-        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged).receive(on: DispatchQueue.main)) { _ in
             model.refreshDoneBoundariesIfNeeded()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in

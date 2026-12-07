@@ -332,7 +332,8 @@ extension ChatViewModel {
         let omittedHostParent = loadedHost == nil
             && target?.parentTaskId != nil
             && doneMetadataByProductID[productID]?.summaries.contains(where: { !$0.expanded && $0.total > 0 }) == true
-        let needsHistory = target == nil || target?.productID != productID || omittedHostParent
+        // Cached rows from another product may have moved into collapsed history.
+        let needsHistory = switching || target == nil || target?.productID != productID || omittedHostParent
         if !needsHistory {
             doneRevealTargets.removeValue(forKey: productID)
             revealHistoryProducts.remove(productID)

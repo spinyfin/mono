@@ -238,6 +238,7 @@ extension ChatViewModel {
             if doneMetadata.countsOnly {
                 finishDoneRevealLoad(productID: product.id)
                 finishPendingDoneReveal(productID: product.id)
+                drainRuntimePatchesAfterWorkTree(productID: product.id)
                 return
             }
             applyWorkTree(
@@ -253,6 +254,7 @@ extension ChatViewModel {
                 attentionMembers: attentionMembers,
                 plannerRuns: plannerRuns
             )
+            drainRuntimePatchesAfterWorkTree(productID: product.id)
         case .boardPopulationProgress(let productId, let phase, let stage, let elapsedMs, let items, _):
             // `done` follows the snapshot frame, so only the stages describe a wait.
             guard phase != "done" else { break }
