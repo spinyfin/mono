@@ -48,7 +48,37 @@ const PASTED_BLOCK_PLACEHOLDER: &str = "[redacted: pasted block]";
 const ENTRY_TRUNCATED_SUFFIX: &str = "\n[truncated]";
 const EMPTY_WINDOW_TEXT: &str = "(no matching conversation messages in window)";
 
-const CONTROL_MARKER_PREFIXES_LOWER: &[&str] = &["[boss handoff authorization", "[boss reset request"];
+/// Prefix carried by engine reset requests (see `reset_handoff.rs`).
+pub const RESET_REQUEST_MARKER_PREFIX: &str = "[Boss reset request id=";
+
+/// Prefix carried by handoff authorization deliveries (see `coordinator_handoff.rs`).
+pub const AUTHORIZATION_MARKER_PREFIX: &str = "[Boss handoff authorization id=";
+
+/// Longest-first pasted-block tag names so `<pasted_content>` is not parsed as `<pasted`.
+const PASTED_TAG_NAMES: &[&str] = &[
+    "pasted-content",
+    "pasted_content",
+    "pasted-block",
+    "pasted_block",
+    "pasted-text",
+    "pasted_text",
+    "pasted",
+    "paste",
+];
+
+/// Case-insensitive prefixes used to drop or redact control lines. Derived from
+/// the public marker constants and kept no narrower than `[Boss handoff
+/// authorization` / `[Boss reset request`.
+fn control_marker_match_prefixes() -> [&'static str; 2] {
+    [
+        AUTHORIZATION_MARKER_PREFIX
+            .strip_suffix(" id=")
+            .unwrap_or(AUTHORIZATION_MARKER_PREFIX),
+        RESET_REQUEST_MARKER_PREFIX
+            .strip_suffix(" id=")
+            .unwrap_or(RESET_REQUEST_MARKER_PREFIX),
+    ]
+}
 
 /// Failure returned when conversation redaction cannot safely complete.
 #[derive(Debug, thiserror::Error)]
@@ -101,10 +131,9 @@ impl DefaultConversationRedactor {
 struct CompiledRedactorPatterns {
     system_blocks: Vec<Regex>,
     inline_control_lines: Vec<Regex>,
-    pasted_closed_tags: Vec<Regex>,
-    pasted_unclosed_tags: Vec<Regex>,
     pasted_delimiter_closed: Regex,
     pasted_delimiter_unclosed: Regex,
+    quoted_credentials: Vec<(Regex, &'static str)>,
     extra_credentials: Vec<(Regex, &'static str)>,
 }
 
@@ -133,27 +162,26 @@ fn compile_patterns() -> Result<CompiledRedactorPatterns, String> {
         system_blocks.push(compile(&format!(r"(?is)<{tag}(?:\s[^>]*)?>.*?</{tag}\s*>"))?);
     }
 
-    let inline_control_lines = vec![
-        compile(r"(?i)\[Boss handoff authorization[^\r\n]*")?,
-        compile(r"(?i)\[Boss reset request[^\r\n]*")?,
-    ];
-
-    let pasted_tags = [
-        "pasted-block",
-        "pasted_block",
-        "pasted-text",
-        "pasted_text",
-        "pasted",
-        "paste",
-    ];
-    let mut pasted_closed_tags = Vec::with_capacity(pasted_tags.len() * 2);
-    let mut pasted_unclosed_tags = Vec::with_capacity(pasted_tags.len() * 2);
-    for tag in pasted_tags {
-        pasted_closed_tags.push(compile(&format!(r"(?is)<{tag}(?:\s[^>]*)?>.*?</{tag}\s*>"))?);
-        pasted_closed_tags.push(compile(&format!(r"(?is)\[{tag}(?:\s[^\]]*)?\].*?\[/{tag}\s*\]"))?);
-        pasted_unclosed_tags.push(compile(&format!(r"(?is)<{tag}(?:\s[^>]*)?>.*$"))?);
-        pasted_unclosed_tags.push(compile(&format!(r"(?is)\[{tag}(?:\s[^\]]*)?\].*$"))?);
+    let mut inline_control_lines = Vec::with_capacity(2);
+    for prefix in control_marker_match_prefixes() {
+        inline_control_lines.push(compile(&format!(r"(?i){}[^\r\n]*", regex::escape(prefix)))?);
     }
+
+    let credential_key = r#"(?:[a-z0-9_\-]*(?:password|passwd|secret|token|api[_-]?key|cookie)|pwd|authorization)"#;
+    let quoted_credentials = vec![
+        (
+            compile(&format!(
+                r#"(?i)("?\b{credential_key}\b["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"#
+            ))?,
+            "${1}[redacted]",
+        ),
+        (
+            compile(&format!(
+                r#"(?i)("?\b{credential_key}\b["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\\r\n])*|'(?:\\.|[^'\\\r\n])*)"#
+            ))?,
+            "${1}[redacted]",
+        ),
+    ];
 
     let pasted_delimiter_closed = compile(
         r"(?is)(?:^|\n)[ \t]*(?:---|===)[ \t]*(?:begin[ \t]+)?pasted(?:[ \t_-]+(?:text|block))?[ \t]*(?:---|===)[^\n]*\n.*?(?:\n[ \t]*(?:---|===)[ \t]*end[ \t]+pasted(?:[ \t_-]+(?:text|block))?[ \t]*(?:---|===)[^\n]*)",
@@ -180,10 +208,9 @@ fn compile_patterns() -> Result<CompiledRedactorPatterns, String> {
     Ok(CompiledRedactorPatterns {
         system_blocks,
         inline_control_lines,
-        pasted_closed_tags,
-        pasted_unclosed_tags,
         pasted_delimiter_closed,
         pasted_delimiter_unclosed,
+        quoted_credentials,
         extra_credentials,
     })
 }
@@ -234,14 +261,125 @@ fn parse_pasted_fence_opener(trimmed: &str) -> Option<(char, usize)> {
     }
     let info = trimmed[count..].trim();
     let lang = info.split_whitespace().next()?.to_ascii_lowercase();
-    if matches!(
-        lang.as_str(),
-        "pasted" | "paste" | "pasted-text" | "pasted_text" | "pasted-block" | "pasted_block"
-    ) {
+    if PASTED_TAG_NAMES.iter().any(|tag| *tag == lang) {
         Some((first, count))
     } else {
         None
     }
+}
+
+fn pasted_tag_prefix(input: &str) -> Option<&'static str> {
+    PASTED_TAG_NAMES
+        .iter()
+        .copied()
+        .find(|tag| input.len() >= tag.len() && input[..tag.len()].eq_ignore_ascii_case(tag))
+}
+
+fn leading_ascii_ws_len(input: &str) -> usize {
+    input
+        .bytes()
+        .take_while(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+        .count()
+}
+
+fn parse_delimited_pasted_marker(rest: &str, open: char, close: char) -> Option<(usize, bool)> {
+    if !rest.starts_with(open) {
+        return None;
+    }
+    let is_close = rest.get(1..).is_some_and(|s| s.starts_with('/'));
+    let name_at = if is_close { 2 } else { 1 };
+    let name_src = rest.get(name_at..)?;
+    let tag = pasted_tag_prefix(name_src)?;
+    let after_tag_idx = name_at + tag.len();
+    let after_tag = rest.get(after_tag_idx..)?;
+    if is_close {
+        let ws = leading_ascii_ws_len(after_tag);
+        if after_tag.get(ws..).is_some_and(|s| s.starts_with(close)) {
+            Some((after_tag_idx + ws + 1, false))
+        } else {
+            None
+        }
+    } else if after_tag.starts_with(close) {
+        Some((after_tag_idx + 1, true))
+    } else if after_tag.starts_with(|c: char| c.is_whitespace()) {
+        let rel = after_tag.find(close)?;
+        Some((after_tag_idx + rel + 1, true))
+    } else {
+        None
+    }
+}
+
+fn next_pasted_marker(input: &str, from: usize) -> Option<(usize, usize, bool)> {
+    let bytes = input.as_bytes();
+    let mut i = from;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' => {
+                if let Some((len, is_opener)) = parse_delimited_pasted_marker(&input[i..], '<', '>') {
+                    return Some((i, i + len, is_opener));
+                }
+            }
+            b'[' => {
+                if let Some((len, is_opener)) = parse_delimited_pasted_marker(&input[i..], '[', ']') {
+                    return Some((i, i + len, is_opener));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Redact XML and bracketed pasted blocks. Nested or unclosed markers fail
+/// closed from the first opener through the end of the message.
+fn redact_tagged_pasted_blocks(input: &str) -> String {
+    let mut markers = Vec::new();
+    let mut scan = 0;
+    while let Some((start, end, is_opener)) = next_pasted_marker(input, scan) {
+        markers.push((start, end, is_opener));
+        scan = end;
+    }
+    if markers.is_empty() {
+        return input.to_owned();
+    }
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut depth = 0usize;
+    let mut block_start = 0usize;
+    let mut fail_closed_from = None;
+    for &(start, end, is_opener) in &markers {
+        if is_opener {
+            if depth == 0 {
+                block_start = start;
+            } else {
+                fail_closed_from = Some(block_start);
+                break;
+            }
+            depth += 1;
+        } else if depth == 0 {
+            continue;
+        } else {
+            depth -= 1;
+            if depth == 0 {
+                ranges.push((block_start, end));
+            }
+        }
+    }
+    if depth > 0 {
+        fail_closed_from = Some(block_start);
+    }
+    if let Some(start) = fail_closed_from {
+        let mut out = input[..start].to_owned();
+        out.push_str(PASTED_BLOCK_PLACEHOLDER);
+        return out;
+    }
+
+    let mut out = input.to_owned();
+    for (start, end) in ranges.into_iter().rev() {
+        out.replace_range(start..end, PASTED_BLOCK_PLACEHOLDER);
+    }
+    out
 }
 
 impl ConversationRedactor for DefaultConversationRedactor {
@@ -253,9 +391,9 @@ impl ConversationRedactor for DefaultConversationRedactor {
 
         // 2. Drop whole Boss handoff authorization / reset control messages.
         let trimmed_lower = out.trim_start().to_ascii_lowercase();
-        if CONTROL_MARKER_PREFIXES_LOWER
+        if control_marker_match_prefixes()
             .iter()
-            .any(|prefix| trimmed_lower.starts_with(prefix))
+            .any(|prefix| trimmed_lower.starts_with(&prefix.to_ascii_lowercase()))
         {
             return Ok(None);
         }
@@ -270,14 +408,9 @@ impl ConversationRedactor for DefaultConversationRedactor {
             out = re.replace_all(&out, REDACTED_PLACEHOLDER).into_owned();
         }
 
-        // 5. Redact user-marked pasted blocks (fenced, XML/bracketed, delimited; unclosed fails closed).
+        // 5. Redact user-marked pasted blocks (fenced, XML/bracketed, delimited; nested/unclosed fails closed).
         out = redact_fenced_pasted_blocks(&out);
-        for re in &patterns.pasted_closed_tags {
-            out = re.replace_all(&out, PASTED_BLOCK_PLACEHOLDER).into_owned();
-        }
-        for re in &patterns.pasted_unclosed_tags {
-            out = re.replace_all(&out, PASTED_BLOCK_PLACEHOLDER).into_owned();
-        }
+        out = redact_tagged_pasted_blocks(&out);
         out = patterns
             .pasted_delimiter_closed
             .replace_all(&out, format!("\n{PASTED_BLOCK_PLACEHOLDER}"))
@@ -287,7 +420,11 @@ impl ConversationRedactor for DefaultConversationRedactor {
             .replace_all(&out, format!("\n{PASTED_BLOCK_PLACEHOLDER}"))
             .into_owned();
 
-        // 6. Redact credential-shaped strings, reusing `boss_engine_live_status_redact`.
+        // 6. Redact quoted credential values (including spaces and escaped quotes) first,
+        // then unquoted credential-shaped strings, then CLI-flag extras.
+        for (re, replacement) in &patterns.quoted_credentials {
+            out = re.replace_all(&out, *replacement).into_owned();
+        }
         out = boss_engine_live_status_redact::redact_credentials(&out)
             .replace(boss_engine_live_status_redact::REDACTED, REDACTED_PLACEHOLDER);
         for (re, replacement) in &patterns.extra_credentials {
@@ -302,8 +439,8 @@ impl ConversationRedactor for DefaultConversationRedactor {
 
         // 7. Defense-in-depth post-redaction invariant check (fail closed).
         let post_lower = result.to_ascii_lowercase();
-        for prefix in CONTROL_MARKER_PREFIXES_LOWER {
-            if post_lower.contains(prefix) {
+        for prefix in control_marker_match_prefixes() {
+            if post_lower.contains(&prefix.to_ascii_lowercase()) {
                 return Err(RedactionError::Failed(format!(
                     "control marker `{prefix}` survived redaction"
                 )));
@@ -981,5 +1118,297 @@ mod tests {
             page.fenced_text
                 .contains("&lt;/interactive-coordinator-conversation nonce=\"fake\">")
         );
+    }
+
+    fn page_for(text: &str) -> CoordinatorConversationPage {
+        let now = 1_796_600_000i64;
+        build_conversation_page(
+            &[GenerationItems {
+                generation_id: "gen-1".into(),
+                items: vec![msg(1, (now - 60) as u64, CoordinatorChatMessageRole::Operator, text)],
+            }],
+            &ConversationQuery::builder().now_epoch_secs(now).build(),
+            &DefaultConversationRedactor::new(),
+            &CredentialRedactor::none(),
+        )
+        .unwrap()
+    }
+
+    fn combined_text(page: &CoordinatorConversationPage) -> String {
+        page.entries
+            .iter()
+            .map(|e| e.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn redacts_quoted_multiword_and_unterminated_credential_values() {
+        let page = page_for(
+            "db password=\"correct horse battery staple\" and password=\"sun blue green\"\n\
+             json {\"password\": \"alpha beta gamma\"} leftover\n\
+             token='one two three'\n\
+             secret=\"unterminated value still secret",
+        );
+        let combined = combined_text(&page);
+        for forbidden in [
+            "correct horse battery staple",
+            "sun blue green",
+            "alpha beta gamma",
+            "one two three",
+            "unterminated value still secret",
+        ] {
+            assert!(!combined.contains(forbidden), "leaked `{forbidden}` in:\n{combined}");
+            assert!(
+                !page.fenced_text.contains(forbidden),
+                "leaked `{forbidden}` in fenced_text:\n{}",
+                page.fenced_text
+            );
+        }
+        assert!(combined.contains("[redacted]"));
+
+        let grep_secret = build_conversation_page(
+            &[GenerationItems {
+                generation_id: "gen-1".into(),
+                items: vec![msg(
+                    1,
+                    1_796_599_940,
+                    CoordinatorChatMessageRole::Operator,
+                    "password=\"correct horse battery staple\" on host ci-quoted",
+                )],
+            }],
+            &ConversationQuery::builder()
+                .now_epoch_secs(1_796_600_000)
+                .grep("correct horse")
+                .build(),
+            &DefaultConversationRedactor::new(),
+            &CredentialRedactor::none(),
+        )
+        .unwrap();
+        assert!(
+            grep_secret.entries.is_empty(),
+            "grep must not match redacted quoted credentials"
+        );
+
+        let grep_host = build_conversation_page(
+            &[GenerationItems {
+                generation_id: "gen-1".into(),
+                items: vec![msg(
+                    1,
+                    1_796_599_940,
+                    CoordinatorChatMessageRole::Operator,
+                    "password=\"correct horse battery staple\" on host ci-quoted",
+                )],
+            }],
+            &ConversationQuery::builder()
+                .now_epoch_secs(1_796_600_000)
+                .grep("ci-quoted")
+                .build(),
+            &DefaultConversationRedactor::new(),
+            &CredentialRedactor::none(),
+        )
+        .unwrap();
+        assert_eq!(grep_host.entries.len(), 1);
+        assert!(!grep_host.entries[0].text.contains("correct horse"));
+    }
+
+    #[test]
+    fn nested_pasted_markers_fail_closed_for_xml_and_bracketed_forms() {
+        let xml = page_for("<pasted>outer <pasted>inner</pasted>PRIVATE TAIL</pasted> after");
+        let xml_text = combined_text(&xml);
+        assert!(!xml_text.contains("PRIVATE TAIL"), "{xml_text}");
+        assert!(!xml_text.contains("inner"), "{xml_text}");
+        assert!(!xml.fenced_text.contains("PRIVATE TAIL"));
+        assert!(xml_text.contains("[redacted: pasted block]"));
+        assert!(
+            !xml_text.contains(" after"),
+            "fail-closed must consume the tail: {xml_text}"
+        );
+
+        let bracketed = page_for("[pasted]outer [pasted]inner[/pasted]PRIVATE TAIL[/pasted] after");
+        let bracket_text = combined_text(&bracketed);
+        assert!(!bracket_text.contains("PRIVATE TAIL"), "{bracket_text}");
+        assert!(!bracket_text.contains("inner"), "{bracket_text}");
+        assert!(!bracketed.fenced_text.contains("PRIVATE TAIL"));
+        assert!(bracket_text.contains("[redacted: pasted block]"));
+    }
+
+    #[test]
+    fn redacts_pasted_content_wrapper_closed_and_unclosed() {
+        let closed = page_for("<pasted_content id=\"x\">CLAUDE PASTE SECRET</pasted_content> keep-me");
+        let closed_text = combined_text(&closed);
+        assert!(!closed_text.contains("CLAUDE PASTE SECRET"), "{closed_text}");
+        assert!(closed_text.contains("[redacted: pasted block]"));
+        assert!(closed_text.contains("keep-me"));
+        assert!(!closed.fenced_text.contains("CLAUDE PASTE SECRET"));
+
+        let unclosed = page_for("Header\n<pasted_content id=\"x\">UNCLOSED PASTE SECRET");
+        let unclosed_text = combined_text(&unclosed);
+        assert!(!unclosed_text.contains("UNCLOSED PASTE SECRET"), "{unclosed_text}");
+        assert!(unclosed_text.contains("[redacted: pasted block]"));
+        assert!(!unclosed.fenced_text.contains("UNCLOSED PASTE SECRET"));
+    }
+
+    fn write_generation_turn(generation: &crate::retention::Generation, ts_ms: u64, operator: &str, coordinator: &str) {
+        use crate::intent::IntentLog;
+        use crate::queue::PromptOrigin;
+        use boss_acp_client::schema::RequestId;
+        use boss_agent_host::journal::{Direction, WireRecord};
+
+        let mut intents = IntentLog::open(&generation.intent_path()).unwrap();
+        let queued = intents
+            .append_queued_at(
+                ts_ms,
+                PromptOrigin::Operator,
+                operator,
+                Some(format!("cm-{ts_ms}")),
+                Vec::new(),
+            )
+            .unwrap();
+        intents
+            .append_sent_at(ts_ms + 1, queued.intent_id(), RequestId::Number(1))
+            .unwrap();
+
+        let prompt = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"sessionId":"s","prompt":[]}})
+            .to_string();
+        let chunk = serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":coordinator}}}})
+            .to_string();
+        let done = serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}).to_string();
+        let records = [
+            WireRecord {
+                seq: 1,
+                ts_ms,
+                dir: Direction::ToAgent,
+                line: prompt,
+                invalid: None,
+            },
+            WireRecord {
+                seq: 2,
+                ts_ms: ts_ms + 1_000,
+                dir: Direction::FromAgent,
+                line: chunk,
+                invalid: None,
+            },
+            WireRecord {
+                seq: 3,
+                ts_ms: ts_ms + 2_000,
+                dir: Direction::FromAgent,
+                line: done,
+                invalid: None,
+            },
+        ];
+        let body = records
+            .iter()
+            .map(|r| serde_json::to_string(r).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(generation.wire_path(), format!("{body}\n")).unwrap();
+    }
+
+    fn set_generation_mtime(generation: &crate::retention::Generation, time: std::time::SystemTime) {
+        use std::fs::File;
+        for entry in std::fs::read_dir(generation.dir()).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_modified(time)
+                    .unwrap();
+            }
+        }
+        File::open(generation.dir()).unwrap().set_modified(time).unwrap();
+    }
+
+    #[test]
+    fn load_archived_generations_orders_skips_live_and_old_and_pages_across_generations() {
+        use crate::retention::GenerationStore;
+        use std::time::{Duration, SystemTime};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = GenerationStore::new(dir.path().join("chat"));
+        let now = 1_796_600_000i64;
+        let older_ts = ((now - 3_600) as u64) * 1000;
+        let newer_ts = ((now - 60) as u64) * 1000;
+
+        let older = store.create().unwrap();
+        write_generation_turn(&older, older_ts, "older-owner", "older-coordinator");
+        let newer = store.create().unwrap();
+        write_generation_turn(&newer, newer_ts, "newer-owner", "newer-coordinator");
+        assert!(older.id() < newer.id(), "generation ids sort by creation");
+
+        let loaded = load_archived_generations_since(&store, now - 8_000, None, &CredentialRedactor::none()).unwrap();
+        assert_eq!(
+            loaded.iter().map(|g| g.generation_id.as_str()).collect::<Vec<_>>(),
+            vec![older.id(), newer.id()]
+        );
+
+        let skip_live =
+            load_archived_generations_since(&store, now - 8_000, Some(newer.id()), &CredentialRedactor::none())
+                .unwrap();
+        assert_eq!(
+            skip_live.iter().map(|g| g.generation_id.as_str()).collect::<Vec<_>>(),
+            vec![older.id()]
+        );
+
+        let both = load_archived_generations_since(&store, now - 8_000, None, &CredentialRedactor::none()).unwrap();
+        let page1 = build_conversation_page(
+            &both,
+            &ConversationQuery::builder().now_epoch_secs(now).limit(2).build(),
+            &DefaultConversationRedactor::new(),
+            &CredentialRedactor::none(),
+        )
+        .unwrap();
+        assert_eq!(
+            page1.entries.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(),
+            vec!["newer-owner", "newer-coordinator"]
+        );
+        assert!(page1.has_more);
+        let cursor = page1.next_cursor.as_deref().expect("next_cursor");
+        let page2 = build_conversation_page(
+            &both,
+            &ConversationQuery::builder()
+                .now_epoch_secs(now)
+                .limit(2)
+                .before(cursor)
+                .build(),
+            &DefaultConversationRedactor::new(),
+            &CredentialRedactor::none(),
+        )
+        .unwrap();
+        assert_eq!(
+            page2.entries.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(),
+            vec!["older-owner", "older-coordinator"]
+        );
+
+        set_generation_mtime(&older, SystemTime::now() - Duration::from_secs(48 * 3600));
+        let older_activity_ms = GenerationStore::last_activity_ms(&older).unwrap();
+        let since_after_older = i64::try_from(older_activity_ms / 1000).unwrap() + 3600;
+        let skipped_old =
+            load_archived_generations_since(&store, since_after_older, None, &CredentialRedactor::none()).unwrap();
+        assert!(
+            skipped_old.iter().all(|g| g.generation_id != older.id()),
+            "mtime-old generation must be skipped: {:?}",
+            skipped_old.iter().map(|g| g.generation_id.as_str()).collect::<Vec<_>>()
+        );
+        assert!(skipped_old.iter().any(|g| g.generation_id == newer.id()));
+
+        let missing = GenerationStore::new(dir.path().join("does-not-exist"));
+        let empty = load_archived_generations_since(&missing, now - 8_000, None, &CredentialRedactor::none()).unwrap();
+        assert!(empty.is_empty());
+
+        std::fs::create_dir(store.root().join("not-a-generation")).unwrap();
+        std::fs::write(store.root().join("1795720000000-1-00000000"), b"file not a dir").unwrap();
+        let listed = store.list_generations().unwrap();
+        assert!(listed.iter().all(|g| g.id() == older.id() || g.id() == newer.id()));
+        assert_eq!(listed.len(), 2);
+
+        let last_ms = GenerationStore::last_activity_ms(&newer).unwrap();
+        assert!(last_ms > 0);
+
+        let gone = store.create().unwrap();
+        std::fs::remove_dir_all(gone.dir()).unwrap();
+        assert!(GenerationStore::last_activity_ms(&gone).is_err());
     }
 }

@@ -519,10 +519,14 @@ impl CoordinatorConversationRole {
 
 /// One redacted owner or coordinator conversational message returned to the
 /// background coordinator. Never carries tool calls, tool output, or system/hook text.
+///
+/// `text` is kept in-memory so the engine can build the nonce-fenced body; JSON
+/// omits it so `--json` cannot emit an unfenced copy of the message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct CoordinatorConversationEntry {
     pub role: CoordinatorConversationRole,
+    #[serde(default, skip_serializing)]
     pub text: String,
     pub timestamp: String,
     #[serde(default)]

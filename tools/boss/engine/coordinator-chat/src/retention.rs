@@ -259,8 +259,9 @@ impl GenerationStore {
     }
 
     /// Returns the newest modification timestamp (Unix epoch milliseconds)
-    /// observed across a generation's files, or `None` if the directory cannot
-    /// be inspected.
+    /// observed across a generation's files. Returns `Err` if the directory
+    /// cannot be inspected, and `Ok(0)` when the newest timestamp is at or
+    /// before the Unix epoch.
     pub fn last_activity_ms(generation: &Generation) -> io::Result<u64> {
         let fp = footprint(&generation.dir)?;
         let ms = fp

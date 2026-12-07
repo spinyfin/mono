@@ -34,6 +34,8 @@ use boss_engine_coordinator_chat::{
     ChatService, ConnectionStatus, EnginePromptTurnEnd, EnginePromptWaitReason, EngineWithdrawal, PromptOrigin,
     QueuedPrompt, StalePromptFilter, WithdrawReason,
 };
+
+pub use boss_engine_coordinator_chat::{AUTHORIZATION_MARKER_PREFIX, RESET_REQUEST_MARKER_PREFIX};
 use serde_json::json;
 
 use super::inbox::{DELIVERY_TIMEOUT, HandoffDelivery, PendingConfirmation, PendingTurnEnd};
@@ -52,12 +54,6 @@ const DISPATCHED_ECHO_GRACE: Duration = Duration::from_secs(1);
 /// Audit event name mirroring `coordinator_inbox_delivery_stage` for the chat
 /// backend transport.
 pub const CHAT_DELIVERY_STAGE_EVENT: &str = "coordinator_chat_delivery_stage";
-
-/// Prefix carried by engine reset requests (see `reset_handoff.rs`).
-pub const RESET_REQUEST_MARKER_PREFIX: &str = "[Boss reset request id=";
-
-/// Prefix carried by handoff authorization deliveries (see `coordinator_handoff.rs`).
-pub const AUTHORIZATION_MARKER_PREFIX: &str = "[Boss handoff authorization id=";
 
 /// Predicate checking whether a `[Boss handoff authorization id=<id>]` prompt
 /// is still pending in this engine for `(authorization_id, spawn_token)`.
