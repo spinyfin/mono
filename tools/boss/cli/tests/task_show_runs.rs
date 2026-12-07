@@ -513,11 +513,11 @@ async fn handoff_show_and_task_show_surface_background_activity_and_notes() -> R
             "INSERT INTO gatekeeper_actions (id, gatekeeper_event_id, action_kind, target_id, detail_json, created_at)
              VALUES ('gka_cli_note', 'gk_cli_1', 'write_notes', ?1, ?2, '1756800026'),
                     ('gka_cli_legacy', 'gk_cli_1', 'write_notes', ?1, ?3, '1756800027')",
-            rusqlite::params![
-                chore.id,
+            (
+                &chore.id,
                 serde_json::json!({"body": "Build command details for this chore", "scope": "event"}).to_string(),
                 serde_json::json!({"body": "Legacy mixed-item notes"}).to_string(),
-            ],
+            ),
         )?;
         conn.execute(
             "INSERT INTO metadata (key, value) VALUES ('bg_coordinator.notes', '- Shared test fixture needs refresh')
