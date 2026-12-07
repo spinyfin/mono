@@ -17,7 +17,6 @@ use boss_engine_utils::string_clip::clip_to_bytes;
 use serde::{Deserialize, Serialize};
 
 use crate::AgentDriver;
-use crate::agy::credentials as agy_credentials;
 use crate::agy::environment::AgyProcessEnvironment;
 use crate::agy::home::{AgyModelsProbeOutcome, probe_agy_models_outcome};
 use crate::bounded_command::run_bounded_as;
@@ -26,7 +25,6 @@ use crate::kiro::classify_error::{KiroPreflightError, KiroPreflightFailureKind};
 use crate::kiro::environment::{KiroProcessEnvironment, verify_authenticated_preflight};
 use crate::kiro::home::{provision_credential_bridge, validate_credential_bridge};
 use crate::provider_limit::contains_any;
-use crate::scoped_home::LOGIN_KEYCHAIN_LEAF;
 
 /// Maximum byte length of a sanitized authentication failure reason.
 const AUTH_REASON_MAX_BYTES: usize = 256;
@@ -220,27 +218,19 @@ pub(crate) fn check_claude_auth(program: &Path, timeout: Duration) -> DriverAuth
 
     match serde_json::from_str::<serde_json::Value>(stdout.trim()) {
         Ok(value) => {
-            let is_error = value
-                .get("is_error")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
             let result_text = value.get("result").and_then(serde_json::Value::as_str).unwrap_or("");
-            if is_error {
-                if let Some(failure) = crate::ClaudeDriver.classify_auth_failure(result_text) {
-                    return DriverAuthCheckOutcome::Unauthenticated(failure);
-                }
-                return DriverAuthCheckOutcome::Inconclusive(sanitize_auth_reason(&format!(
-                    "`claude -p /usage` returned error envelope: {result_text}"
-                )));
-            }
             if let Some(failure) = crate::ClaudeDriver.classify_auth_failure(result_text) {
                 return DriverAuthCheckOutcome::Unauthenticated(failure);
             }
-            if !result_text.trim().is_empty() {
+            let lower = result_text.to_ascii_lowercase();
+            if lower.contains("not logged in") || lower.contains("/login") {
+                return DriverAuthCheckOutcome::Unauthenticated(DriverAuthFailure::new("claude", result_text));
+            }
+            if !result_text.trim().is_empty() && boss_engine_driver_quota::parse::claude_usage_authenticated(&stdout) {
                 DriverAuthCheckOutcome::Authenticated
             } else {
                 DriverAuthCheckOutcome::Inconclusive(
-                    "`claude -p /usage --output-format json` returned an empty result".to_owned(),
+                    "`claude -p /usage --output-format json` did not confirm an authenticated usage result".to_owned(),
                 )
             }
         }
@@ -325,30 +315,13 @@ pub(crate) fn check_agy_auth(program: &Path, login_keychain: Option<&Path>) -> D
     };
     let process_home = scratch.path().join("process-home");
     let control_dir = scratch.path().join("control");
-    if let Err(err) = fs::create_dir_all(&process_home).and_then(|()| fs::create_dir_all(&control_dir)) {
+    if let Err(err) =
+        fs::create_dir_all(process_home.join(".gemini/antigravity-cli")).and_then(|()| fs::create_dir_all(&control_dir))
+    {
         return DriverAuthCheckOutcome::Inconclusive(sanitize_auth_reason(&format!(
             "could not create agy auth check directories: {err}"
         )));
     }
-    if let Some(source) = login_keychain {
-        let bridge = process_home.join(LOGIN_KEYCHAIN_LEAF);
-        if let Some(parent) = bridge.parent()
-            && let Err(err) = fs::create_dir_all(parent)
-        {
-            return DriverAuthCheckOutcome::Inconclusive(sanitize_auth_reason(&format!(
-                "could not prepare keychain bridge dir: {err}"
-            )));
-        }
-        if let Err(err) = std::os::unix::fs::symlink(source, &bridge) {
-            return DriverAuthCheckOutcome::Inconclusive(sanitize_auth_reason(&format!(
-                "could not create keychain bridge symlink: {err}"
-            )));
-        }
-    }
-    if let Err(err) = agy_credentials::validate_bridge(&process_home, login_keychain) {
-        return DriverAuthCheckOutcome::Unauthenticated(DriverAuthFailure::new("agy", &err.to_string()));
-    }
-
     let env = match AgyProcessEnvironment::resolve(
         &process_home,
         &control_dir.join("agy.log"),
@@ -362,6 +335,14 @@ pub(crate) fn check_agy_auth(program: &Path, login_keychain: Option<&Path>) -> D
             )));
         }
     };
+    let env = env.with_login_keychain(login_keychain);
+    if let Err(err) = env.provision_home_delegates().and_then(|()| env.seed_credentials()) {
+        let text = format!("{err:#}");
+        return match crate::AgyDriver::default().classify_auth_failure(&text) {
+            Some(failure) => DriverAuthCheckOutcome::Unauthenticated(failure),
+            None => DriverAuthCheckOutcome::Inconclusive(sanitize_auth_reason(&text)),
+        };
+    }
     match probe_agy_models_outcome(&env) {
         AgyModelsProbeOutcome::Authenticated => DriverAuthCheckOutcome::Authenticated,
         AgyModelsProbeOutcome::Unauthenticated(failure) => DriverAuthCheckOutcome::Unauthenticated(failure),
@@ -579,6 +560,15 @@ printf '{"is_error":false,"result":"Current session: 10%% used"}\n'
             "claude-unauth",
             r#"echo "Error: Not logged in · Please run /login" >&2; exit 1"#,
         );
+        let signed_out = write_stub_script(
+            dir.path(),
+            "claude-signed-out",
+            r#"printf '{"is_error":false,"result":"Not logged in"}\n'"#,
+        );
+        assert!(matches!(
+            check_claude_auth(&signed_out, Duration::from_secs(5)),
+            DriverAuthCheckOutcome::Unauthenticated(_)
+        ));
         let inconclusive_stub =
             write_stub_script(dir.path(), "claude-net", r#"echo "connection timed out" >&2; exit 1"#);
 
@@ -659,6 +649,8 @@ done
     #[test]
     fn check_agy_auth_validates_keychain_bridge_and_chained_auth_evidence() {
         let dir = tempfile::tempdir().unwrap();
+        let _guard =
+            crate::agy::test_environment::EnvGuard::set(&[(crate::agy::environment::AGY_SKIP_BINARY_ASSERT_ENV, "1")]);
         let keychain = dir.path().join("login.keychain-db");
         fs::write(&keychain, b"fake-keychain-bytes").unwrap();
 
@@ -666,6 +658,11 @@ done
             dir.path(),
             "agy-ok",
             r#"
+[ "${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-}" = "1" ] || exit 2
+[ -f "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ] || {
+  echo "Error: Please sign in to view available models." >&2
+  exit 1
+}
 log=""
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "--log-file" ]; then
@@ -702,6 +699,27 @@ exit 0
         assert!(matches!(
             check_agy_auth(&crash_stub, Some(&keychain)),
             DriverAuthCheckOutcome::Inconclusive(_)
+        ));
+    }
+
+    #[test]
+    fn agy_models_probe_detects_documented_signed_out_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = write_stub_script(
+            dir.path(),
+            "agy-signed-out",
+            r#"echo "Error: Please sign in to view available models." >&2; exit 1"#,
+        );
+        let env = AgyProcessEnvironment::resolve(
+            dir.path(),
+            &dir.path().join("agy.log"),
+            &dir.path().join("settings.json"),
+            stub,
+        )
+        .unwrap();
+        assert!(matches!(
+            probe_agy_models_outcome(&env),
+            AgyModelsProbeOutcome::Unauthenticated(_)
         ));
     }
 
@@ -748,7 +766,7 @@ exit 0
     }
 
     #[test]
-    fn per_driver_classify_ignores_generic_prose_and_bare_401() {
+    fn per_driver_classify_requires_driver_error_vocabulary() {
         let registry = DriverRegistry::default();
         let prose_samples = [
             "the gh API returned 401 Unauthorized when checking PR status",
@@ -760,9 +778,14 @@ exit 0
         for slug in registry.all_slugs_for_auth() {
             let driver = registry.require_for_auth(slug).unwrap();
             for sample in prose_samples {
-                assert!(
-                    driver.classify_auth_failure(sample).is_none(),
-                    "driver {slug} must not classify prose as auth failure: {sample}"
+                // Error-shaped text is classified only after the engine has
+                // selected a provider error; completion tests guard prose exclusion.
+                let expected = (slug == "codex" && sample.contains("401 Unauthorized"))
+                    || (slug == "grok" && sample.starts_with("HTTP 401"));
+                assert_eq!(
+                    driver.classify_auth_failure(sample).is_some(),
+                    expected,
+                    "driver {slug}: {sample}"
                 );
             }
         }
