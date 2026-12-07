@@ -41,7 +41,6 @@ use boss_protocol::{
     CREATED_VIA_CI_FIX_PREFIX, CreateAttentionItemInput, CreateRevisionInput, ExecutionKind, ExecutionStatus,
     FrontendEvent, ReasoningMode,
 };
-use serde::Serialize;
 
 use crate::blocking_signal::{self, SignalKind};
 use crate::work::{
@@ -186,22 +185,6 @@ pub fn auto_pr_maintenance_disabled(work_db: &WorkDb, candidate: &PendingMergeCh
             false
         }
     }
-}
-
-/// JSON-encodable snapshot of one failing check; the wire shape of
-/// each entry in `ci_remediations.failed_checks`. Kept here rather
-/// than on the protocol crate because it's an engine-internal
-/// detection-time record — the protocol `CiRemediation` exposes the
-/// list as a raw `failed_checks: String` so the schema can roll
-/// forward without bumping the wire type.
-#[derive(Debug, Clone, Serialize, bon::Builder)]
-struct FailedCheckRecord<'a> {
-    name: &'a str,
-    conclusion: &'a str,
-    target_url: &'a str,
-    provider: &'a str,
-    provider_job_id: Option<&'a str>,
-    job_key: Option<&'a str>,
 }
 
 pub use boss_engine_storage_values::attention_kinds::CI_REMEDIATION_EXHAUSTED_ATTENTION_KIND;
@@ -1198,9 +1181,10 @@ async fn maybe_spawn_ci_revision(
 
 #[path = "ci_watch_grant.rs"]
 mod grant;
-#[cfg(test)]
-pub(crate) use grant::failing_checks_hooks;
+pub(crate) use grant::encode_failed_checks;
 pub use grant::{GrantedCiFixAttempt, grant_ci_fix_attempt};
+#[cfg(test)]
+pub(crate) use grant::{decode_failed_checks, failing_checks_hooks};
 
 /// Resolve the [`crate::ci_log_reader::CiLogReaderFactory`] used by the
 /// pre-spawn log-excerpt path.
@@ -2694,63 +2678,6 @@ pub fn classify_noop_validation(probe: &PrLifecycleProbe) -> NoopValidation {
             head_sha,
             status: "PR is closed and unmerged — not a validated-green state".to_owned(),
         },
-    }
-}
-
-pub(crate) fn encode_failed_checks(failures: &[RequiredCheckFailure]) -> String {
-    let records: Vec<FailedCheckRecord<'_>> = failures
-        .iter()
-        .map(|f| FailedCheckRecord {
-            name: &f.name,
-            conclusion: &f.conclusion,
-            target_url: &f.target_url,
-            provider: provider_str(f.provider),
-            provider_job_id: f.provider_job_id.as_deref(),
-            job_key: f.job_key.as_deref(),
-        })
-        .collect();
-    serde_json::to_string(&records).unwrap_or_else(|_| "[]".to_owned())
-}
-
-pub(crate) fn decode_failed_checks(json: &str) -> Vec<RequiredCheckFailure> {
-    let Ok(records) = serde_json::from_str::<Vec<serde_json::Value>>(json) else {
-        return Vec::new();
-    };
-    records
-        .into_iter()
-        .map(|r| {
-            let str_field = |key: &str| r.get(key).and_then(|v| v.as_str()).unwrap_or("").to_owned();
-            let nonempty = |key: &str| {
-                r.get(key)
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            };
-            let target_url = str_field("target_url");
-            let provider = match r.get("provider").and_then(|v| v.as_str()) {
-                Some("github_actions") => crate::CiProvider::GithubActions,
-                Some("other") => crate::CiProvider::Other,
-                Some("buildkite") => crate::CiProvider::Buildkite,
-                _ => boss_github::provider_for_url(&target_url),
-            };
-            RequiredCheckFailure {
-                job_key: nonempty("job_key"),
-                name: str_field("name"),
-                conclusion: str_field("conclusion"),
-                target_url,
-                provider,
-                provider_job_id: nonempty("provider_job_id"),
-            }
-        })
-        .collect()
-}
-
-fn provider_str(p: crate::CiProvider) -> &'static str {
-    use crate::CiProvider::*;
-    match p {
-        Buildkite => "buildkite",
-        GithubActions => "github_actions",
-        Other => "other",
     }
 }
 

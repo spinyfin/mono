@@ -5,10 +5,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use boss_execution_contracts::ExecutionPublisher;
 use boss_protocol::TaskStatus;
+use serde::Serialize;
 
 use super::{
-    ci_revision_description, decode_failed_checks, encode_failed_checks, fetch_and_store_log_excerpt,
-    maybe_spawn_ci_revision, resolve_ci_log_reader_factory,
+    ci_revision_description, fetch_and_store_log_excerpt, maybe_spawn_ci_revision, resolve_ci_log_reader_factory,
 };
 use crate::blocking_signal::{self, SignalKind};
 #[cfg(not(test))]
@@ -347,6 +347,79 @@ fn granted_ci_revision_description(
 }
 
 /// Test-only hooks for commit-check fetch and the PR required-check probe.
+/// JSON-encodable snapshot of one failing check; the wire shape of
+/// each entry in `ci_remediations.failed_checks`. Kept here rather
+/// than on the protocol crate because it's an engine-internal
+/// detection-time record — the protocol `CiRemediation` exposes the
+/// list as a raw `failed_checks: String` so the schema can roll
+/// forward without bumping the wire type.
+#[derive(Debug, Clone, Serialize, bon::Builder)]
+struct FailedCheckRecord<'a> {
+    name: &'a str,
+    conclusion: &'a str,
+    target_url: &'a str,
+    provider: &'a str,
+    provider_job_id: Option<&'a str>,
+    job_key: Option<&'a str>,
+}
+
+pub(crate) fn encode_failed_checks(failures: &[RequiredCheckFailure]) -> String {
+    let records: Vec<FailedCheckRecord<'_>> = failures
+        .iter()
+        .map(|f| FailedCheckRecord {
+            name: &f.name,
+            conclusion: &f.conclusion,
+            target_url: &f.target_url,
+            provider: provider_str(f.provider),
+            provider_job_id: f.provider_job_id.as_deref(),
+            job_key: f.job_key.as_deref(),
+        })
+        .collect();
+    serde_json::to_string(&records).unwrap_or_else(|_| "[]".to_owned())
+}
+
+pub(crate) fn decode_failed_checks(json: &str) -> Vec<RequiredCheckFailure> {
+    let Ok(records) = serde_json::from_str::<Vec<serde_json::Value>>(json) else {
+        return Vec::new();
+    };
+    records
+        .into_iter()
+        .map(|r| {
+            let str_field = |key: &str| r.get(key).and_then(|v| v.as_str()).unwrap_or("").to_owned();
+            let nonempty = |key: &str| {
+                r.get(key)
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            };
+            let target_url = str_field("target_url");
+            let provider = match r.get("provider").and_then(|v| v.as_str()) {
+                Some("github_actions") => crate::CiProvider::GithubActions,
+                Some("other") => crate::CiProvider::Other,
+                Some("buildkite") => crate::CiProvider::Buildkite,
+                _ => boss_github::provider_for_url(&target_url),
+            };
+            RequiredCheckFailure {
+                job_key: nonempty("job_key"),
+                name: str_field("name"),
+                conclusion: str_field("conclusion"),
+                target_url,
+                provider,
+                provider_job_id: nonempty("provider_job_id"),
+            }
+        })
+        .collect()
+}
+
+fn provider_str(p: crate::CiProvider) -> &'static str {
+    use crate::CiProvider::*;
+    match p {
+        Buildkite => "buildkite",
+        GithubActions => "github_actions",
+        Other => "other",
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod failing_checks_hooks {
     use std::cell::RefCell;

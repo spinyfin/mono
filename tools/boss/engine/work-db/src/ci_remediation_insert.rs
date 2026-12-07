@@ -1,4 +1,5 @@
 use super::*;
+use crate::blocking::log_ci_remediation_abandoned;
 
 pub(crate) enum CiRemediationInsertKind<'a> {
     Automatic,
@@ -84,4 +85,141 @@ pub(crate) fn insert_ci_remediation_row(
     query_ci_remediation(tx, &id)?
         .with_context(|| format!("unknown ci_remediation after insert: {id}"))
         .map(Some)
+}
+
+/// Unstamped granted rows older than this are retired as `grant_interrupted`.
+pub const GRANT_CI_FIX_GATHER_BUDGET_SECS: i64 = 45;
+
+fn abandon_stale_unstamped_granted_in_tx(conn: &Connection, work_item_id: Option<&str>) -> Result<usize> {
+    let now = now_string();
+    Ok(conn.execute(
+        "UPDATE ci_remediations
+            SET status         = 'abandoned',
+                failure_reason = 'grant_interrupted',
+                finished_at    = COALESCE(finished_at, ?2)
+          WHERE human_granted = 1
+            AND revision_task_id IS NULL
+            AND status IN ('pending', 'running')
+            AND CAST(created_at AS INTEGER) <= CAST(?2 AS INTEGER) - ?3
+            AND (?1 IS NULL OR work_item_id = ?1)",
+        params![work_item_id, now, GRANT_CI_FIX_GATHER_BUDGET_SECS],
+    )?)
+}
+
+impl WorkDb {
+    /// Insert a human-granted extra `fix` attempt after automatic repair is
+    /// exhausted. Uses a distinct `failure_check` (`human-granted:<n>`) so the
+    /// unique key does not collide with the last automatic attempt on the same
+    /// head. The automatic budget is unchanged; charging still happens when
+    /// [`Self::set_ci_remediation_revision_task_id`] stamps the revision.
+    ///
+    /// Refuses inside the Immediate transaction when another granted row for
+    /// this work item is still pending without a revision, or a live CI-fix
+    /// revision already exists, so two concurrent grants cannot both queue.
+    /// Stale unstamped granted rows are retired first (`grant_interrupted`).
+    pub fn insert_granted_ci_remediation(&self, input: CiRemediationInsertInput) -> Result<CiRemediation> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        abandon_stale_unstamped_granted_in_tx(&tx, Some(&input.work_item_id))?;
+        let pending_grant: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM ci_remediations
+              WHERE work_item_id = ?1
+                AND human_granted = 1
+                AND revision_task_id IS NULL
+                AND status IN ('pending', 'running')",
+            params![input.work_item_id],
+            |row| row.get(0),
+        )?;
+        if pending_grant > 0 {
+            bail!("a CI-fix revision is already queued or running for this pull request");
+        }
+        let live = live_chain_writer_sql("t");
+        let live_revision: i64 = tx.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM tasks t
+                  WHERE t.parent_task_id = ?1
+                    AND t.kind = 'revision'
+                    AND t.created_via LIKE 'ci-fix:%'
+                    AND {live}
+                    AND t.deleted_at IS NULL"
+            ),
+            params![input.work_item_id],
+            |row| row.get(0),
+        )?;
+        if live_revision > 0 {
+            bail!("a CI-fix revision is already queued or running for this pull request");
+        }
+        let prior_granted: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM ci_remediations WHERE work_item_id = ?1 AND human_granted = 1",
+            params![input.work_item_id],
+            |row| row.get(0),
+        )?;
+        let failure_check = format!("human-granted:{}", prior_granted + 1);
+        let inserted = insert_ci_remediation_row(
+            &tx,
+            &input,
+            None,
+            CiRemediationInsertKind::Granted {
+                failure_check: &failure_check,
+            },
+        )?
+        .context("granted ci_remediation insert returned no row")?;
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    /// Abandon an unstamped human-granted row so a dropped gather can be
+    /// retried. No-ops when the row already has a revision or is terminal.
+    pub fn abandon_unstamped_granted_ci_remediation(
+        &self,
+        attempt_id: &str,
+        reason: &str,
+    ) -> Result<Option<CiRemediation>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = now_string();
+        let rows = tx.execute(
+            "UPDATE ci_remediations
+                SET status         = 'abandoned',
+                    failure_reason = ?2,
+                    finished_at    = COALESCE(finished_at, ?3)
+              WHERE id = ?1
+                AND human_granted = 1
+                AND revision_task_id IS NULL
+                AND status IN ('pending', 'running')",
+            params![attempt_id, reason, now],
+        )?;
+        let abandoned = finish_attempt_update(tx, rows, attempt_id, query_ci_remediation)?;
+        if let Some(attempt) = abandoned.as_ref() {
+            log_ci_remediation_abandoned(attempt, reason);
+        }
+        Ok(abandoned)
+    }
+
+    /// Abandon unstamped human-granted rows older than the gather budget.
+    /// The merge poller calls this each pass so a crash mid-grant cannot
+    /// wedge Try again until the next insert.
+    pub fn abandon_stale_unstamped_granted_ci_remediations(&self) -> Result<usize> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let n = abandon_stale_unstamped_granted_in_tx(&tx, None)?;
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// Human-granted CI-fix attempts that actually spawned a revision.
+    /// Abandoned grant rows (spawn refused) are excluded so the chip does
+    /// not count a grant that never ran.
+    pub fn count_granted_ci_attempts(&self, work_item_id: &str) -> Result<i64> {
+        let conn = self.connect()?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM ci_remediations
+              WHERE work_item_id = ?1
+                AND human_granted = 1
+                AND revision_task_id IS NOT NULL",
+            params![work_item_id],
+            |row| row.get(0),
+        )?;
+        Ok(count)
+    }
 }
