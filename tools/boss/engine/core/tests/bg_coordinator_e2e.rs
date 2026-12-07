@@ -1249,13 +1249,17 @@ async fn user_description_edit_supersedes_an_in_flight_turn() -> Result<()> {
         other => return Err(anyhow!("unexpected UpdateWorkItem: {other:?}")),
     }
 
-    // Authenticated background coordinator peer attempts to overwrite it over
+    // Authenticated background coordinator peer attempts to resolve the event over
     // the socket and is refused with GatekeeperSupersededByOperator.
     let mut bg = BossClient::connect_socket(stack.engine.socket_str()).await?;
     match bg
-        .send_request(&FrontendRequest::UpdateWorkItem {
-            id: chore.id.clone(),
-            patch: Box::new(WorkItemPatch::builder().description("Overwrite user edit").build()),
+        .send_request(&FrontendRequest::ResolveGatekeeperEvent {
+            event_id: event_id.clone(),
+            decision_summary: "Attempted forward after operator edit".into(),
+            resolution: GatekeeperResolution::Forward {
+                text: "Overwrite user edit".into(),
+                explanation: "Attempted forward".into(),
+            },
         })
         .await?
     {
