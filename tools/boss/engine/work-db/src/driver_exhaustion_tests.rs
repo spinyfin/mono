@@ -1312,6 +1312,8 @@ fn driver_quota_snapshot(driver: &str, observed: i64, reset: Option<i64>) -> bos
 #[test]
 fn quota_notice_allows_pinned_claude_review_members_while_steering_unpinned_allocation() {
     let (_dir, db) = open_db();
+    // Exercise refusal-only behavior with the runtime quota hold disabled.
+    db.set_review_quota_hold(false).unwrap();
     let observed = now();
     let ninety_eight_hours = observed + 98 * 3600;
     db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(0, 34, 33, 33))
@@ -1457,6 +1459,8 @@ fn quota_notice_allows_pinned_claude_review_members_while_steering_unpinned_allo
 #[test]
 fn already_live_batches_stalled_on_quota_notice_unblock_on_next_sweep() {
     let (_dir, db) = open_db();
+    // Exercise refusal-only behavior with the runtime quota hold disabled.
+    db.set_review_quota_hold(false).unwrap();
     let observed = now();
     let ninety_eight_hours = observed + 98 * 3600;
     let product = create_test_product(&db);
@@ -1626,6 +1630,8 @@ fn already_live_batches_stalled_on_quota_notice_unblock_on_next_sweep() {
 #[test]
 fn hard_driver_refusal_parks_batch_releases_reservation_and_readmits_on_recovery() {
     let (_dir, db) = open_db();
+    // Exercise refusal-only behavior with the runtime quota hold disabled.
+    db.set_review_quota_hold(false).unwrap();
     let db = db.with_review_pool_size(4);
     let observed = now();
     let ninety_eight_hours = observed + 98 * 3600;
@@ -1830,6 +1836,8 @@ fn hard_driver_refusal_parks_batch_releases_reservation_and_readmits_on_recovery
 #[test]
 fn hard_auth_refusal_reprobes_after_expiry_without_clearing_weekly_quota_notice() {
     let (_dir, db) = open_db();
+    // Exercise refusal-only behavior with the runtime quota hold disabled.
+    db.set_review_quota_hold(false).unwrap();
     let observed = now();
     let ninety_eight_hours = observed + 98 * 3600;
     assert!(
@@ -2347,3 +2355,6 @@ fn driver_availability_uses_binding_inherited_deadline_when_agy_outlasts_agy_3p(
         availability.exclusions,
     );
 }
+
+#[path = "review_quota_hold_tests.rs"]
+mod review_quota_hold_tests;

@@ -1,14 +1,11 @@
-//! Review-pool driver availability, hard-refusal batch parking, reservation
+//! Review-pool driver availability, quota/refusal batch parking, reservation
 //! release, and re-admission.
 //!
-//! Weekly-plan `QuotaRead` notices steer general unpinned worker allocation
-//! only; review-pool members (`claude_reviewer`, `supervisor`,
-//! `post_merge_reviewer`, `codex_reviewer`, `agy_reviewer`, and
-//! `pr_review_guide`) stay on their configured driver and are never blocked or
-//! re-routed by a `QuotaRead` notice.
+//! Review-pool members keep their configured driver. With `review_quota_hold`
+//! enabled, they honor the same quota snapshots as mainline allocation.
+//! With the kill switch off, only actual driver refusals hold reviews.
 //!
-//! When a review member's driver *actually refuses* at spawn or run time (hard
-//! rate limit, auth failure, or credits exhausted), the batch must not hold
+//! When a review member's driver is unavailable, the batch must not hold
 //! its review-pool reservation while it cannot make progress: it parks with a
 //! visible reason (`waiting for reviewer driver: DRIVER: REASON`), releases
 //! its reservation units, and re-admits once the driver works again and pool
@@ -56,11 +53,11 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
 /// executions.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ReviewBatchQuotaReconcileOutcome {
-    /// Already-live review executions cleared from a stale `QuotaRead`-only
-    /// hold so they can dispatch immediately.
+    /// Already-live review executions cleared from a recovered quota hold
+    /// so they can dispatch immediately.
     pub unblocked: usize,
     /// Live batches parked (releasing their pool reservations) because their
-    /// pinned driver reported a hard refusal and no other member can progress.
+    /// pinned driver is unavailable and no other member can progress.
     pub parked: usize,
     /// Previously parked batches re-admitted once their driver recovered and
     /// pool reservation capacity allowed.
@@ -92,7 +89,11 @@ pub(crate) fn format_reviewer_driver_park_reason(
             format!("{driver}: {detail}")
         })
         .collect();
-    format!("waiting for reviewer driver: {}", parts.join("; "))
+    format!(
+        "waiting for reviewer driver: {}; quota reset or retry at {}",
+        parts.join("; "),
+        boss_engine_utils::iso8601::format_epoch_iso8601(until_epoch_s)
+    )
 }
 
 fn batch_reservation_units(batch: &ReviewBatch) -> i64 {
@@ -151,9 +152,8 @@ fn stamp_parked_member_executions_in_tx(
 }
 
 /// Evaluate one live unparked batch (`collecting`/`supervising`): clear any
-/// stale `QuotaRead`-only holds on its pending members, or park the batch and
-/// release its pool reservation when every remaining member is blocked on a
-/// hard driver refusal.
+/// recovered holds on its pending members, or park the batch and release
+/// its pool reservation when every remaining member is quota/refusal blocked.
 pub(crate) fn reconcile_single_review_batch_for_quota_in_tx(
     tx: &Transaction<'_>,
     batch_id: &str,
@@ -272,7 +272,7 @@ fn reconcile_unparked_batch_in_tx(
                 status = %batch.status,
                 until_epoch_s = earliest,
                 reason = %reason,
-                "parked review batch and released pool reservation after hard driver refusal",
+                "parked review batch and released pool reservation while reviewer driver unavailable",
             );
             outcome.parked += 1;
         }
@@ -385,9 +385,8 @@ fn try_readmit_parked_batch_in_tx(
     Ok(true)
 }
 
-/// Clear stale `QuotaRead`-only `driver_quota` holds on ready `pr_review_guide`
-/// and unbatched legacy `pr_review` executions so they dispatch immediately
-/// after upgrade.
+/// Clear recovered quota holds on ready guides and legacy reviews. With
+/// the quota hold kill switch off, quota snapshots no longer hold them.
 fn clear_stale_non_batch_review_quota_holds_in_tx(tx: &Transaction<'_>, pending: &mut PendingEvents) -> Result<usize> {
     let rows: Vec<(String, String)> = {
         let mut stmt = tx.prepare(
@@ -433,12 +432,11 @@ fn clear_stale_non_batch_review_quota_holds_in_tx(tx: &Transaction<'_>, pending:
 }
 
 /// Reconcile every live review batch (`collecting`/`supervising`) and any
-/// non-batch review executions against current hard driver refusals:
-/// 1. Unparked batches: clear stale `QuotaRead`-only holds so already-live
-///    batches dispatch, or park batches whose remaining member(s) hit an active
-///    hard driver refusal (releasing their pool reservations).
+/// non-batch review executions against current driver availability:
+/// 1. Unparked batches: clear recovered holds or park batches whose remaining
+///    members are unavailable (releasing their pool reservations).
 /// 2. Non-batch review executions (`pr_review_guide` / legacy `pr_review`):
-///    clear stale `QuotaRead`-only holds.
+///    clear recovered holds.
 /// 3. Parked batches: re-admit (pre-merge first, oldest first) once their
 ///    driver recovers and pool reservation capacity allows.
 pub(crate) fn reconcile_review_batches_for_quota_in_tx(

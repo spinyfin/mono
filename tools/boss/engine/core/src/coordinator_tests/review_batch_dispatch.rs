@@ -14,13 +14,17 @@ fn batch(db: &WorkDb) -> Vec<WorkExecution> {
 }
 
 pub(super) fn batch_at(db: &WorkDb, root_id: &str, target_sha: &str) -> Vec<WorkExecution> {
+    batch_at_profile(db, root_id, target_sha, ReviewProfile::Light)
+}
+
+fn batch_at_profile(db: &WorkDb, root_id: &str, target_sha: &str, profile: ReviewProfile) -> Vec<WorkExecution> {
     let classification = ReviewClassification::builder()
         .changed_files(vec!["src/lib.rs".to_owned()])
         .complexity_flags(vec![])
         .has_production_code(true)
         .metadata_missing(vec![])
         .production_languages(vec![ReviewLanguageBucket::Rust])
-        .profile(ReviewProfile::Light)
+        .profile(profile)
         .subsystem_buckets(vec!["src".to_owned()])
         .build();
     let input = ReviewBatchCreateInput::builder()
@@ -35,6 +39,98 @@ pub(super) fn batch_at(db: &WorkDb, root_id: &str, target_sha: &str) -> Vec<Work
     match db.create_pre_merge_review_batch(input, REPO).unwrap() {
         ReviewBatchDispatch::Created { executions, .. } => executions,
         other => panic!("expected a new batch: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn weekly_quota_hold_never_hands_claude_reviewers_to_the_spawn_runner() {
+    for profile in [ReviewProfile::Light, ReviewProfile::Standard, ReviewProfile::Deep] {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+        for driver in ["claude", "codex"] {
+            crate::test_support::insert_host_capability(&db, "local", &format!("driver={driver}"), "auto");
+        }
+        let product = create_test_product(&db);
+        let root = create_test_chore_manual(&db, product.id, "review quota hold");
+        let executions = batch_at_profile(&db, &root.id, "head-sha", profile);
+        let claude = executions
+            .iter()
+            .find(|execution| {
+                db.review_batch_member_for_execution(&execution.id)
+                    .unwrap()
+                    .unwrap()
+                    .requested_driver
+                    == "claude"
+            })
+            .unwrap();
+        // The other leaf has finished; only the exhausted reviewer remains.
+        for execution in executions.iter().filter(|execution| execution.id != claude.id) {
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE work_executions SET status='completed' WHERE id=?1",
+                    [&execution.id],
+                )
+                .unwrap();
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE pr_review_batch_members SET status='reported' WHERE execution_id=?1",
+                    [&execution.id],
+                )
+                .unwrap();
+        }
+        let observed = boss_engine_utils::epoch_time::now_epoch_secs();
+        let reset = observed + 46 * 3600;
+        db.record_quota_snapshot(
+            &boss_protocol::DriverQuotaSnapshot {
+                entries: vec![boss_protocol::DriverQuotaEntry {
+                    driver: "claude".into(),
+                    observed_at_epoch_s: observed,
+                    outcome: boss_protocol::DriverQuotaOutcome::Reading(
+                        boss_protocol::DriverQuotaReading::from_windows(
+                            vec![
+                                boss_protocol::DriverQuotaLimit::builder()
+                                    .id("weekly-all-models")
+                                    .label("Current week (all models)")
+                                    .applies_to_dispatch(true)
+                                    .used_percent(100.0)
+                                    .window(boss_protocol::DriverQuotaWindow::Weekly)
+                                    .resets_at_epoch_s(reset)
+                                    .source("fixture")
+                                    .build(),
+                            ],
+                            0,
+                        ),
+                    ),
+                }],
+                ..Default::default()
+            },
+            observed,
+        )
+        .unwrap();
+        let cube = Arc::new(FakeCubeClient::default());
+        let runner = Arc::new(FakeExecutionRunner::default());
+        let mut coordinator = ExecutionCoordinator::new(db.clone(), WorkerPool::new(1), cube.clone(), runner.clone());
+        coordinator.set_review_pool(WorkerPool::new_review(3));
+        let coordinator = Arc::new(coordinator);
+        coordinator.drain_ready_queue_for_test().await;
+        assert!(
+            runner.calls.lock().await.is_empty(),
+            "quota-held reviewer must not spawn"
+        );
+        assert!(
+            cube.ensure_calls.lock().await.is_empty(),
+            "quota-held reviewer must not prepare a workspace"
+        );
+        assert!(coordinator.inflight_dispatches().is_empty());
+        let held = db.get_execution(&claude.id).unwrap();
+        assert_eq!(held.status, ExecutionStatus::Ready);
+        assert!(
+            held.dispatch_wait_reason
+                .unwrap()
+                .contains(&boss_engine_utils::iso8601::format_epoch_iso8601(reset))
+        );
     }
 }
 

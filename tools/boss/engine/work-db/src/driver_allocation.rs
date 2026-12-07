@@ -621,7 +621,12 @@ pub(crate) fn decide_execution_driver_for_probe(
             super::driver_exhaustion::available_drivers_for_review_pool(conn, &[requested.as_str()], probe)?.exhausted;
         return Ok(ProbeDriverRouting::new(DriverDecision::pool(requested), exhausted));
     }
-    if let Some(pool_driver) = boss_engine_storage_values::pool_policy::pool_driver_slug_for_execution_kind(&kind) {
+    // Guides have a fixed Codex profile, including when their comparison id
+    // has no task row. Revalidate that driver instead of clearing its hold
+    // through the missing-task default path.
+    if let Some(pool_driver) = boss_engine_storage_values::pool_policy::pool_driver_slug_for_execution_kind(&kind)
+        .or_else(|| (kind == ExecutionKind::PrReviewGuide).then_some("codex"))
+    {
         let available = if matches!(kind, ExecutionKind::PrReview | ExecutionKind::PrReviewGuide) {
             super::driver_exhaustion::available_drivers_for_review_pool(conn, &[pool_driver], probe)?
         } else {

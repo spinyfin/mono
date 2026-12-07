@@ -62,6 +62,66 @@ fn find<'a>(flags: &'a [boss_protocol::FeatureFlagSnapshot], name: &str) -> &'a 
 }
 
 #[tokio::test]
+async fn review_quota_hold_cli_switch_updates_dispatch_and_unset_restores_default() {
+    let (state, _dir) = test_server_state();
+    let sink = make_session_sink();
+    let name = boss_feature_flags::REVIEW_QUOTA_HOLD_FLAG;
+    let before = list(&state, &sink, "before").await;
+    assert!(find(&before, name).enabled && find(&before, name).default_enabled);
+    let guide = state
+        .work_db
+        .create_pr_review_guide_execution("quota-comparison", "example/repo")
+        .unwrap();
+    let observed = boss_engine_utils::epoch_time::now_epoch_secs();
+    let snapshot = boss_protocol::DriverQuotaSnapshot {
+        entries: vec![boss_protocol::DriverQuotaEntry {
+            driver: "codex".into(),
+            observed_at_epoch_s: observed,
+            outcome: boss_protocol::DriverQuotaOutcome::Reading(boss_protocol::DriverQuotaReading::from_windows(
+                vec![
+                    boss_protocol::DriverQuotaLimit::builder()
+                        .id("weekly")
+                        .label("Current week")
+                        .applies_to_dispatch(true)
+                        .used_percent(100.0)
+                        .window(boss_protocol::DriverQuotaWindow::Weekly)
+                        .resets_at_epoch_s(observed + 3600)
+                        .source("fixture")
+                        .build(),
+                ],
+                0,
+            )),
+        }],
+        ..Default::default()
+    };
+    state.work_db.record_quota_snapshot(&snapshot, observed).unwrap();
+    assert!(state.work_db.check_provider_before_launch(&guide.id, "codex").is_err());
+    set(&state, &sink, "off", name, false, Some("bossctl")).await;
+    state.work_db.check_provider_before_launch(&guide.id, "codex").unwrap();
+    assert!(
+        state
+            .work_db
+            .get_execution(&guide.id)
+            .unwrap()
+            .dispatch_wait_reason
+            .is_none()
+    );
+    crate::app::engine_meta::handle_unset_feature_flag(
+        dispatch(&state, &sink, "unset"),
+        FrontendRequest::UnsetFeatureFlag {
+            name: name.into(),
+            source: Some("bossctl".into()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_event(&sink, "unset").await,
+        FrontendEvent::FeatureFlagSet { enabled: true, .. }
+    ));
+    assert!(state.work_db.check_provider_before_launch(&guide.id, "codex").is_err());
+}
+
+#[tokio::test]
 async fn a_cli_set_is_seen_by_the_engine_reader_and_the_app_pane_listing() {
     let (state, _dir) = test_server_state();
     let sink = make_session_sink();
