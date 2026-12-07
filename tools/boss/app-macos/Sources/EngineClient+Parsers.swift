@@ -674,29 +674,6 @@ extension EngineClient {
         )
     }
 
-    func parseExperimentListEntry(_ payload: [String: Any]) -> ExperimentListEntry? {
-        guard
-            let key = payload["key"] as? String,
-            !key.isEmpty,
-            let state = payload["state"] as? String,
-            let splits = (payload["splits"] as? NSNumber)?.boolValue
-        else {
-            return nil
-        }
-        return ExperimentListEntry(
-            key: key,
-            state: state,
-            lane: payload["lane"] as? String,
-            splits: splits,
-            requires: payload["requires"] as? [String] ?? [],
-            waitingOn: payload["waiting_on"] as? [String] ?? [],
-            heldBy: payload["held_by"] as? String,
-            applicableDrivers: payload["applicable_drivers"] as? [String] ?? [],
-            primaryStage: payload["primary_stage"] as? String,
-            runPredicateLabel: payload["run_predicate_label"] as? String
-        )
-    }
-
     func parseEngineHealthIssue(_ payload: [String: Any]) -> EngineHealthIssue? {
         guard
             let kind = payload["kind"] as? String,

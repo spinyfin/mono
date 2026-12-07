@@ -15,6 +15,8 @@ mod blocked_recovery;
 mod blocking_waits;
 #[path = "compose_prompt_tests/ci_as_build.rs"]
 mod ci_as_build;
+#[path = "compose_prompt_tests/ci_as_build_and_checkleft.rs"]
+mod ci_as_build_and_checkleft;
 #[path = "compose_prompt_tests/ci_as_checkleft.rs"]
 mod ci_as_checkleft;
 #[path = "compose_prompt_tests/ci_fix_detailed.rs"]

@@ -118,10 +118,10 @@ fn rank_flags(generated: &[(u32, FeatureFlagSpec)], companions: &[&[(u32, Featur
 }
 
 /// Every experiment, ordered by lane priority: when two experiments in one lane
-/// are switched on, the one with the lower priority runs and the other is
-/// held. Collects per-file experiments
-/// (`pub const EXPERIMENT` and `EXPERIMENT_PRIORITY` in a `src/flags/` file);
-/// ties break by key.
+/// are both splitting, the one with the lower priority runs and the other is
+/// held. An experiment treating every family does not hold the lane. Collects
+/// per-file experiments (`pub const EXPERIMENT` and `EXPERIMENT_PRIORITY` in a
+/// `src/flags/` file); ties break by key.
 pub static EXPERIMENT_REGISTRY: std::sync::LazyLock<Vec<ExperimentSpec>> =
     std::sync::LazyLock::new(|| rank_experiments(flags::GENERATED_EXPERIMENTS));
 

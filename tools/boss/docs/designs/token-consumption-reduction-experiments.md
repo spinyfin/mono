@@ -202,7 +202,7 @@ The feature-flags README's safety contract is "Default ON unless the flag is kno
 
 ### 4. Lanes: what may not run together
 
-Two experiments that rewrite the same instructions, or that reshape the same review, cannot be told apart by any amount of careful assignment, because the treated run received both. A lane is a named surface on which only one experiment may be assigned at a time:
+Two experiments that rewrite the same instructions, or that reshape the same review, cannot be told apart by any amount of careful assignment, because the treated run received both. A lane is a named surface on which only one splitting experiment occupies the lane at a time. An experiment treating every family does not hold the lane:
 
 | Lane                  | Surface                                                         |
 | --------------------- | --------------------------------------------------------------- |

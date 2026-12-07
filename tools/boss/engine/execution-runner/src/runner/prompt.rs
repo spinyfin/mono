@@ -456,6 +456,7 @@ fn compose_execution_prompt_body(
                     .maybe_bazel_workspace(bazel_workspace)
                     .remote_workspace(remote_workspace)
                     .ci_as_build(ci_as_build)
+                    .ci_as_checkleft(ci_as_checkleft)
                     .ci_fix_detailed_brief(ci_fix_detailed_brief)
                     .slim_worker_brief(slim_worker_brief)
                     .build(),
@@ -528,6 +529,7 @@ fn compose_execution_prompt_body(
         } else {
             prompt.push_str(&crate::prompt_fragments::prepush_rebase_fragment_for(
                 rebase_ci_as_build,
+                rebase_ci_as_build && ci_as_checkleft,
             ));
         }
     }
@@ -549,13 +551,25 @@ fn compose_execution_prompt_body(
             bazel_workspace,
             (!remote_workspace).then_some(workspace_path),
             false,
-            ci_as_build,
+            (ci_as_build, ci_as_checkleft),
             worker_signal_proposals_seam_enabled,
             run_done_proposals_seam_enabled,
             slim_worker_brief,
         ));
     }
-    if ci_as_checkleft {
+    // Task, chore, and revision prompts that receive both treatments get one
+    // combined gate from `prepush_gate_text`. Other Standard kinds that can
+    // still be treated by `ci_as_checkleft` (design, investigation) keep the
+    // checkleft-only section; they never receive the build treatment section.
+    let combined_ci_gate = ci_as_build
+        && ci_as_checkleft
+        && matches!(
+            execution.kind,
+            ExecutionKind::TaskImplementation
+                | ExecutionKind::ChoreImplementation
+                | ExecutionKind::RevisionImplementation
+        );
+    if ci_as_checkleft && !combined_ci_gate {
         prompt.push_str(&ci_as_checkleft::gate_text(worker_signal_proposals_seam_enabled));
     }
     if matches!(
@@ -732,16 +746,24 @@ fn resolved_bazel_workspace(workspace_path: &Path, bazel_workspace: Option<bool>
 /// apply the matching policy; if nothing is discoverable, stop as blocked.
 ///
 /// `ci_as_build` (already checked for eligibility by the caller) swaps the
-/// whole gate for the "CI is your build" section.
+/// whole gate for the "CI is your build" section. When `ci_as_checkleft`
+/// also applies, that becomes one combined gate: no local full build/test
+/// and no pre-push checkleft, wait on CI.
+///
+/// `ci_treatments` is `(ci_as_build, ci_as_checkleft)`.
 fn prepush_gate_text(
     bazel_workspace: Option<bool>,
     workspace_path: Option<&Path>,
     conflict_resolution: bool,
-    ci_as_build: bool,
+    ci_treatments: (bool, bool),
     worker_signal_seam_enabled: bool,
     run_done_seam_enabled: bool,
     slim_worker_brief: bool,
 ) -> String {
+    let (ci_as_build, ci_as_checkleft) = ci_treatments;
+    if ci_as_build && ci_as_checkleft {
+        return ci_as_build::combined_gate_text(conflict_resolution, worker_signal_seam_enabled);
+    }
     if ci_as_build {
         return ci_as_build::gate_text(conflict_resolution, worker_signal_seam_enabled);
     }
@@ -1639,6 +1661,7 @@ struct RevisionDirectiveOpts {
     bazel_workspace: Option<bool>,
     remote_workspace: bool,
     ci_as_build: bool,
+    ci_as_checkleft: bool,
     ci_fix_detailed_brief: bool,
     slim_worker_brief: bool,
 }
@@ -1661,6 +1684,7 @@ fn compose_revision_directive(
         bazel_workspace,
         remote_workspace,
         ci_as_build,
+        ci_as_checkleft,
         ci_fix_detailed_brief,
         slim_worker_brief,
     } = opts;
@@ -1722,7 +1746,7 @@ fn compose_revision_directive(
         bazel_workspace,
         (!remote_workspace).then_some(workspace_path),
         is_conflict_resolution,
-        ci_as_build,
+        (ci_as_build, ci_as_checkleft),
         worker_signal_proposals_seam_enabled,
         run_done_proposals_seam_enabled,
         slim_worker_brief,
@@ -1863,15 +1887,27 @@ fn compose_revision_directive(
     out.push('\n');
     out.push_str("Preserve revision history — each revision adds a new commit on the PR branch; never amend, squash, drop, or reword existing commits. Rebasing and resolving its conflicts may change existing commit ids and trees, but must retain every commit and its description.\n");
     out.push('\n');
-    let rebase_gate_clause = match (bazel_workspace, is_conflict_resolution) {
-        (Some(true), true) => {
+    let rebase_gate_clause = match (bazel_workspace, is_conflict_resolution, ci_as_build, ci_as_checkleft) {
+        (Some(true), true, true, true) => {
+            "Rebase-only exception (VCS only — not a CI-wait skip): if the ONLY thing needed to satisfy this revision is a rebase (e.g. rebasing the branch onto updated main) and the rebase produces NO diff whatsoever (zero changed files), it is valid to have NO new commit. Do not manufacture an empty or cosmetic commit. In that case, push the rebased branch and explain in your response that the revision was satisfied by a rebase with no code change. IMPORTANT: this exception covers VCS mechanics only — whether to add a new commit. It does NOT exempt you from waiting on CI. Any rebase, merge, or conflict resolution MUST push the resolution without a local merge-correctness build, affected-test run, or pre-push `checkleft run`, then wait on the PR's CI as the \"CI is your build and checkleft gate\" section describes, even when the rebase appeared clean.\n"
+        }
+        (Some(true), false, true, true) => {
+            "Rebase-only exception (VCS only — not a CI-wait skip): if the ONLY thing needed to satisfy this revision is a rebase (e.g. rebasing the branch onto updated main) and the rebase produces NO diff whatsoever (zero changed files), it is valid to have NO new commit. Do not manufacture an empty or cosmetic commit. In that case, push the rebased branch and explain in your response that the revision was satisfied by a rebase with no code change. IMPORTANT: this exception covers VCS mechanics only — whether to add a new commit. It does NOT exempt you from waiting on CI. Any revision that involves a rebase, merge, or conflict resolution MUST push the rebased branch without a local full `bazel build` + `bazel test` pass and without a pre-push `checkleft run`, then wait on the PR's CI as the \"CI is your build and checkleft gate\" section describes, even when the rebase appeared clean.\n"
+        }
+        (Some(true), true, true, false) => {
+            "Rebase-only exception (VCS only — not a CI-wait skip): if the ONLY thing needed to satisfy this revision is a rebase (e.g. rebasing the branch onto updated main) and the rebase produces NO diff whatsoever (zero changed files), it is valid to have NO new commit. Do not manufacture an empty or cosmetic commit. In that case, push the rebased branch and explain in your response that the revision was satisfied by a rebase with no code change. IMPORTANT: this exception covers VCS mechanics only — whether to add a new commit. It does NOT exempt you from waiting on CI. Any rebase, merge, or conflict resolution MUST push the resolution without a local merge-correctness build, then wait on the PR's CI as the \"CI is your build\" section describes, even when the rebase appeared clean. The pre-push lint gate (`bin/checkleft run`) is unchanged.\n"
+        }
+        (Some(true), false, true, false) => {
+            "Rebase-only exception (VCS only — not a CI-wait skip): if the ONLY thing needed to satisfy this revision is a rebase (e.g. rebasing the branch onto updated main) and the rebase produces NO diff whatsoever (zero changed files), it is valid to have NO new commit. Do not manufacture an empty or cosmetic commit. In that case, push the rebased branch and explain in your response that the revision was satisfied by a rebase with no code change. IMPORTANT: this exception covers VCS mechanics only — whether to add a new commit. It does NOT exempt you from waiting on CI. Any revision that involves a rebase, merge, or conflict resolution MUST push the rebased branch without a local full `bazel build` + `bazel test` pass, then wait on the PR's CI as the \"CI is your build\" section describes, even when the rebase appeared clean. The pre-push lint gate (`bin/checkleft run`) is unchanged.\n"
+        }
+        (Some(true), true, false, _) => {
             "Rebase-only exception (VCS only — not a build-gate skip): if the ONLY thing needed to satisfy this revision is a rebase (e.g. rebasing the branch onto updated main) and the rebase produces NO diff whatsoever (zero changed files), it is valid to have NO new commit. Do not manufacture an empty or cosmetic commit. In that case, push the rebased branch and explain in your response that the revision was satisfied by a rebase with no code change. IMPORTANT: this exception covers VCS mechanics only — whether to add a new commit. It does NOT exempt you from the merge-correctness build gate. Any rebase, merge, or conflict resolution MUST run the `bazel build` merge-correctness gate (compile the touched/upstream targets, regenerate invalidated lockfiles) before pushing, even when the rebase appeared clean — a rebase merges upstream changes in and the resulting code is new and must compile. The full `bazel test` suite is NOT a precondition for this push; it runs in the PR's CI after you push. You MUST however run `bazel test` on the test targets affected by the conflicted source files (see the conflict-resolution gate above).\n"
         }
-        (Some(true), false) => {
+        (Some(true), false, false, _) => {
             "Rebase-only exception (VCS only — not a build-gate skip): if the ONLY thing needed to satisfy this revision is a rebase (e.g. rebasing the branch onto updated main) and the rebase produces NO diff whatsoever (zero changed files), it is valid to have NO new commit. Do not manufacture an empty or cosmetic commit. In that case, push the rebased branch and explain in your response that the revision was satisfied by a rebase with no code change. IMPORTANT: this exception covers VCS mechanics only — whether to add a new commit. It does NOT exempt you from the pre-push build gate. Any revision that involves a rebase, merge, or conflict resolution MUST run the full `bazel build` + `bazel test` gate before pushing, even when the rebase appeared clean. A rebase merges upstream changes into your branch — the resulting code is new and must be compiled and tested. This is exactly where compile errors get reintroduced.\n"
         }
-        (Some(false), _) => repo_gate::non_bazel_rebase_clause(is_conflict_resolution),
-        (None, _) => repo_gate::unresolved_rebase_clause(is_conflict_resolution),
+        (Some(false), _, _, _) => repo_gate::non_bazel_rebase_clause(is_conflict_resolution),
+        (None, _, _, _) => repo_gate::unresolved_rebase_clause(is_conflict_resolution),
     };
     out.push_str(rebase_gate_clause);
     out.push_str("For a rebase-only result, leave an empty editable child uncommitted: if `jj diff -r @` is empty and `@` is the fresh child the engine created, advance the parent PR bookmark to `@-`, not `@`, and skip `jj describe`. Push that rebased head after validation. This does not authorize dropping any existing PR commit.\n");
@@ -1925,6 +1961,7 @@ fn compose_revision_directive(
             attempt,
             bazel_workspace,
             ci_as_build,
+            ci_as_checkleft,
             slim_worker_brief,
         ));
         out.push_str(&compose_merge_order_preservation_fragment(merge_order_preservation));
@@ -2168,10 +2205,18 @@ fn compose_conflict_resolution_fragment(
     attempt: &ConflictResolution,
     bazel_workspace: Option<bool>,
     ci_as_build: bool,
+    ci_as_checkleft: bool,
     slim_worker_brief: bool,
 ) -> String {
     let cube = boss_engine_worker_bin::WORKER_CUBE_INVOCATION;
-    let step_c_publish = if ci_as_build {
+    let step_c_publish = if ci_as_build && ci_as_checkleft {
+        format!(
+            "Return to the tip bookmark, advance the publication branch, and push with \
+             `{cube} pr update --branch <branch>` without a local full build and test pass \
+             and without a pre-push `checkleft run`; the PR's CI run is the build and the \
+             checkleft gate, as the \"CI is your build and checkleft gate\" section describes."
+        )
+    } else if ci_as_build {
         format!(
             "Return to the tip bookmark, advance the publication branch, and push with \
              `{cube} pr update --branch <branch>`; the PR's CI run is the build, as the \

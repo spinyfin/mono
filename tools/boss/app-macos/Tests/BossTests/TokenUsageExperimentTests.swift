@@ -31,6 +31,31 @@ final class TokenUsageExperimentTests: XCTestCase {
         XCTAssertEqual(snapshot.health, decoded)
     }
 
+    func testExperimentListEntryParsesSnakeCaseFromDictionary() {
+        let payload: [String: Any] = [
+            "key": "ci_as_checkleft",
+            "state": "held",
+            "lane": "worker_prompt",
+            "splits": true,
+            "waiting_on": ["token_experiments"],
+            "held_by": "ci_as_build",
+            "applicable_drivers": ["claude"],
+            "primary_stage": "implementation",
+            "run_predicate_label": "standard",
+        ]
+        let entry = ExperimentListEntry.parse(payload)
+        XCTAssertEqual(entry?.key, "ci_as_checkleft")
+        XCTAssertEqual(entry?.state, "held")
+        XCTAssertEqual(entry?.lane, "worker_prompt")
+        XCTAssertEqual(entry?.splits, true)
+        XCTAssertEqual(entry?.requires, [])
+        XCTAssertEqual(entry?.waitingOn, ["token_experiments"])
+        XCTAssertEqual(entry?.heldBy, "ci_as_build")
+        XCTAssertEqual(entry?.applicableDrivers, ["claude"])
+        XCTAssertEqual(entry?.primaryStage, "implementation")
+        XCTAssertEqual(entry?.runPredicateLabel, "standard")
+    }
+
     func testComparisonDoesNotReuseRepliesAcrossSelectionsOrWindows() {
         var usage = UsageRequestState<String>()
         var outcomes = UsageRequestState<String>()

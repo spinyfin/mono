@@ -59,6 +59,17 @@ struct ExperimentListEntry: Codable, Equatable, Hashable, Sendable, Identifiable
         primaryStage = try c.decodeIfPresent(String.self, forKey: .primaryStage)
         runPredicateLabel = try c.decodeIfPresent(String.self, forKey: .runPredicateLabel)
     }
+
+    /// Decode one engine `feature_flags_list` experiment row from a
+    /// `JSONSerialization` dictionary.
+    static func parse(_ value: Any) -> ExperimentListEntry? {
+        guard JSONSerialization.isValidJSONObject(value),
+              let data = try? JSONSerialization.data(withJSONObject: value)
+        else { return nil }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try? decoder.decode(ExperimentListEntry.self, from: data)
+    }
 }
 
 struct AffectedStageRunStats: Codable, Equatable, Hashable, Sendable {

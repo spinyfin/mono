@@ -1405,7 +1405,7 @@ final class EngineClient: @unchecked Sendable {
             let raw = payload["flags"] as? [[String: Any]] ?? []
             let flags = raw.compactMap(parseFeatureFlag)
             let experiments = (payload["experiments"] as? [[String: Any]] ?? [])
-                .compactMap(parseExperimentListEntry)
+                .compactMap(ExperimentListEntry.parse)
             emit(.featureFlagsList(flags: flags, experiments: experiments))
         case "feature_flag_set":
             let name = payload["name"] as? String ?? ""

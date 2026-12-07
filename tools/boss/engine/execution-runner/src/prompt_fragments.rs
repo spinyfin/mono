@@ -45,15 +45,22 @@ const AFTER_REBASE_BUILD_SENTENCE: &str = "After a rebase, re-run the builds and
 /// The post-rebase sentence for a `ci_as_build` treated run: resolve, push, and let the PR's CI run be the build.
 const AFTER_REBASE_CI_AS_BUILD_SENTENCE: &str = "After a rebase, do not re-run the full builds and tests before pushing: push the rebased branch and treat the PR's CI run as the build, as the \"CI is your build\" section of this prompt describes. Building or testing an individual target while you resolve a conflict is fine.";
 
+/// The post-rebase sentence when both `ci_as_build` and `ci_as_checkleft` treat
+/// the run: skip the local rebuild and the pre-push checkleft pass, wait on CI.
+const AFTER_REBASE_COMBINED_SENTENCE: &str = "After a rebase, do not re-run the full builds and tests and do not run a pre-push `checkleft run` before pushing: push the rebased branch and treat the PR's CI run as the build and the checkleft gate, as the \"CI is your build and checkleft gate\" section of this prompt describes. Building or testing an individual target while you resolve a conflict, or running an individual checkleft check while fixing a lint failure, is fine.";
+
 /// Publication-time freshness check shared by PR-producing briefs and driver rules.
 pub fn prepush_rebase_fragment() -> String {
-    prepush_rebase_fragment_for(false)
+    prepush_rebase_fragment_for(false, false)
 }
 
 /// [`prepush_rebase_fragment`], with the post-rebase build-and-test sentence
-/// replaced by the `ci_as_build` treatment's when `ci_as_build` is set.
-pub fn prepush_rebase_fragment_for(ci_as_build: bool) -> String {
-    let after_rebase = if ci_as_build {
+/// replaced by the `ci_as_build` treatment's when `ci_as_build` is set, or by
+/// the combined sentence when `ci_as_checkleft` also applies.
+pub fn prepush_rebase_fragment_for(ci_as_build: bool, ci_as_checkleft: bool) -> String {
+    let after_rebase = if ci_as_build && ci_as_checkleft {
+        AFTER_REBASE_COMBINED_SENTENCE
+    } else if ci_as_build {
         AFTER_REBASE_CI_AS_BUILD_SENTENCE
     } else {
         AFTER_REBASE_BUILD_SENTENCE

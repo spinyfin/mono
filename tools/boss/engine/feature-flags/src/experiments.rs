@@ -50,11 +50,14 @@ pub const BATCHED_SEARCH_EXPERIMENT: &str = "batched_search";
 /// key is never reused; launch records still carry it for historical reads.
 pub const WORKER_AUTOCOMPACT_EXPERIMENT: &str = "worker_autocompact";
 
-/// A surface on which at most one experiment may be assigned at a time.
+/// A surface on which at most one splitting experiment occupies the lane at a
+/// time. An experiment treating every family does not hold the lane, so a later
+/// split can run on top of it.
 ///
 /// Two experiments that rewrite the same instructions, or reshape the same
 /// review, cannot be told apart by any amount of careful assignment, because
-/// the treated run received both.
+/// the treated run received both. Lanes with no split flag stay exclusive
+/// whenever more than one candidate would otherwise run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ExperimentLane {
     /// The rules and brief text a Standard worker is given.
