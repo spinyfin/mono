@@ -11,7 +11,8 @@ import unittest
 EVIDENCE = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines()]
 LAUNCHER_EVIDENCE = [json.loads(line) for line in Path(sys.argv[2]).read_text().splitlines()]
 PROFILE = Path(sys.argv[3])
-del sys.argv[1:4]
+ERGO_EVIDENCE = json.loads(Path(sys.argv[4]).read_text())
+del sys.argv[1:5]
 
 
 def launcher_row(case):
@@ -324,6 +325,53 @@ class EvidenceTest(unittest.TestCase):
         self.assertEqual(conc["run_a_exit_code"], 0)
         self.assertEqual(conc["run_b_exit_code"], 0)
         self.assertEqual(conc["cleanup_count"], 0)
+
+    def test_ergo_model_evidence_records_3_8_1_no_effort_success_and_five_rung_fail_open(self):
+        self.assertEqual(ERGO_EVIDENCE["cli_version"], "kiro-cli 3.8.1")
+        self.assertEqual(ERGO_EVIDENCE["kas_version"], "0.66.145")
+        self.assertEqual(ERGO_EVIDENCE["account_identifiers"], [])
+        blob = json.dumps(ERGO_EVIDENCE)
+        self.assertNotIn("@", blob)
+        self.assertNotIn("cairndubh", blob)
+
+        catalogue = ERGO_EVIDENCE["catalogue"]
+        self.assertEqual(catalogue["default_model"], "auto")
+        self.assertFalse(catalogue["auto_admitted"])
+        by_id = {row["model_id"]: row for row in catalogue["qualified_models"]}
+        self.assertEqual(set(by_id), {"amazon-ergo", "claude-sonnet-5.5", "claude-opus-5.5"})
+        self.assertFalse(by_id["amazon-ergo"]["effort_supported"])
+        self.assertEqual(by_id["amazon-ergo"]["effort_levels"], [])
+        self.assertEqual(
+            by_id["claude-sonnet-5.5"]["effort_levels"],
+            ["low", "medium", "high", "xhigh", "max"],
+        )
+        self.assertEqual(
+            by_id["claude-opus-5.5"]["effort_levels"],
+            ["low", "medium", "high", "xhigh", "max"],
+        )
+
+        rejections = ERGO_EVIDENCE["ergo_effort_rejections"]
+        self.assertEqual([row["requested_effort"] for row in rejections],
+                         ["low", "medium", "high", "xhigh", "max"])
+        for row in rejections:
+            self.assertTrue(row["cli_fail_open"])
+            self.assertIsNone(row["session_effort_level"])
+            self.assertIn("offers no effort levels", row["stderr"])
+            self.assertIn(row["requested_effort"], row["stderr"])
+
+        inference = ERGO_EVIDENCE["ergo_no_effort_inference"]
+        self.assertEqual(inference["model_id"], "amazon-ergo")
+        self.assertEqual(inference["assistant_marker"], "KIRO_ERGO_OK")
+        self.assertEqual(inference["stop_reason"], "end_turn")
+        self.assertIsNone(inference["session_effort_level"])
+        self.assertEqual(inference["usage_summary"]["status"], "success")
+        self.assertEqual(inference["usage_summary"]["credits"], 0.15771260364842454)
+        self.assertTrue(inference["usage_summary"]["matches_turn"])
+
+        policy = ERGO_EVIDENCE["spawn_policy"]
+        self.assertEqual(policy["auto"], "refuse")
+        self.assertEqual(policy["amazon-ergo_with_effort"], "refuse")
+        self.assertEqual(policy["unsupported_combination"], "refuse_do_not_lower")
 
 
 if __name__ == "__main__":

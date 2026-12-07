@@ -15,8 +15,11 @@
 //! 3. `KIRO_DUMP_CONFIGURATION` merged-view verification (`<dump_dir>/<session>/*.json`)
 //!    plus `kiro.log` (`KiroCLI/3.8.1 KAS/0.66.145`, `KIRO_HOME` persistence,
 //!    no `agent.userConfigDir.ignored`) and launcher auto-update suppression log.
-//! 4. In-session `/effort <level>` and `<KIRO_HOME>/sessions/<ws>/<session>/session.json`
-//!    (`_meta.kiro.modeId == "boss-worker"`, `modelId`, `effortLevel`, `rootPaths`).
+//! 4. In-session `/effort <level>` when `expected_effort` is present, and
+//!    `<KIRO_HOME>/sessions/<ws>/<session>/session.json` (`_meta.kiro.modeId ==
+//!    "boss-worker"`, `modelId`, `effortLevel`, `rootPaths`). Amazon Ergo
+//!    records effort as unsupported: no `/effort` is sent, and a rung in
+//!    `session.json` is a mismatch rather than a fabricated expected level.
 //! 5. Pre-brief held check line blocked by `boss-UserPromptSubmit` with exit code 2
 //!    (`ContextualHookInvoked`, zero `turn_start` records before brief delivery),
 //!    followed by `SessionStart` confirmation inside the first real turn.
@@ -1061,6 +1064,13 @@ pub fn verify_session_json(manifest: &KiroIntegrityManifest) -> anyhow::Result<O
             // `/effort` may still be flushing to `session.json`; caller bounds total wait.
             return Ok(None);
         }
+    } else if manifest.expected_model == super::KIRO_ERGO_MODEL
+        && let Some(observed_effort) = data.get("effortLevel").and_then(|v| v.as_str())
+    {
+        bail!(
+            "kiro session integrity mismatch in {}: amazon-ergo offers no effort levels, observed effortLevel {observed_effort:?}",
+            session_path.display()
+        );
     }
 
     let expected_ws = fs::canonicalize(&manifest.workspace_path).unwrap_or_else(|_| manifest.workspace_path.clone());
@@ -1883,6 +1893,10 @@ def verify_session_and_logs(manifest: dict) -> tuple[str, str]:
     expected_effort = manifest.get("expected_effort")
     if expected_effort and sdata.get("effortLevel") != expected_effort:
         raise PendingError(f"waiting for effortLevel={expected_effort!r} in session.json (observed {sdata.get('effortLevel')!r})")
+    if not expected_effort and sdata.get("modelId") == "amazon-ergo" and sdata.get("effortLevel") not in (None,):
+        raise IntegrityError(
+            f"amazon-ergo session.json effortLevel={sdata.get('effortLevel')!r}; this model offers no effort levels"
+        )
 
     ws_real = str(Path(manifest["workspace_path"]).resolve())
     roots = [str(Path(p).resolve()) for p in sdata.get("rootPaths", [])]

@@ -34,6 +34,16 @@ sh_binary(
     tags = ["requires-credentials"],
 )
 
+# An explicitly invoked, authenticated qualification tool, never a CI test.
+# Records only CLI 3.8.1 / KAS 0.66.145; other versions fail closed.
+sh_binary(
+    name = "model_probe",
+    srcs = ["terminal_probe.sh"],
+    args = ["$(location :model_probe.py)"],
+    data = ["model_probe.py"],
+    tags = ["requires-credentials"],
+)
+
 sh_binary(
     name = "project_evidence",
     srcs = ["terminal_probe.sh"],
@@ -50,8 +60,10 @@ sh_test(
         "$(location :terminal-evidence.jsonl)",
         "$(location :launcher-evidence.jsonl)",
         "$(location //tools/boss/engine/driver:src/kiro/profile.rs)",
+        "$(location :ergo-model-evidence.json)",
     ],
     data = [
+        "ergo-model-evidence.json",
         "evidence_test.py",
         "launcher-evidence.jsonl",
         "terminal-evidence.jsonl",
