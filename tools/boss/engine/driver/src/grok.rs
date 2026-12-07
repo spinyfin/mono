@@ -341,18 +341,11 @@ impl AgentDriver for GrokDriver {
             "you are not authenticated",
             "refusing oauth preflight until a non-empty credential is present",
             "authentication_failed",
-            "authentication failed",
-            "invalid api key",
+            "invalid_api_key",
             "invalid x-api-key",
-            "not logged in",
-            "login required",
-            "grok login",
-            "oauth token",
-            "token expired",
-            "expired token",
-            "unauthorized",
+            "oauth token has expired",
         ];
-        crate::auth::match_auth_failure(self.descriptor().name, raw_output, MARKERS, true)
+        crate::auth::match_auth_failure(self.descriptor().name, raw_output, MARKERS)
     }
 
     async fn check_authentication(&self) -> crate::DriverAuthCheckOutcome {

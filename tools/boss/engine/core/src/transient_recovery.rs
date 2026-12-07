@@ -593,27 +593,14 @@ async fn process_state(
         return;
     }
 
-    if let Some(driver) = inspection.driver.as_deref()
-        && let Some(failure) = driver.classify_auth_failure(&error_text)
-    {
-        match work_db.record_driver_auth_failure(&failure, now_epoch_secs) {
-            Ok(state) => {
-                tracing::warn!(
-                    execution_id,
-                    driver = %state.driver,
-                    reason = %state.reason,
-                    "transient-recovery: detected driver authentication failure; marked driver unavailable",
-                );
-            }
-            Err(err) => {
-                tracing::warn!(
-                    execution_id,
-                    driver = %failure.driver,
-                    ?err,
-                    "transient-recovery: could not record driver authentication failure",
-                );
-            }
-        }
+    if let Some(driver) = inspection.driver.as_deref() {
+        work_db.record_and_log_driver_auth_failure(
+            &execution_id,
+            driver.descriptor().name,
+            &error_text,
+            now_epoch_secs,
+            "transient-recovery",
+        );
     }
 
     if execution.kind == boss_protocol::ExecutionKind::PrReview

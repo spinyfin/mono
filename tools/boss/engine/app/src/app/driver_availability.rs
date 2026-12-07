@@ -262,6 +262,33 @@ impl ServerState {
         }
     }
 
+    /// Re-run each auth-failed driver's real credential check and clear its
+    /// durable failure only when `check_authentication()` returns
+    /// [`boss_engine_driver::DriverAuthCheckOutcome::Authenticated`].
+    ///
+    /// This is a real credential check, never a timer expiry: if the user has
+    /// not signed in (or the check is inconclusive), the failure remains active.
+    pub(super) async fn recheck_driver_auth_failures(self: &Arc<Self>) -> bool {
+        recheck_driver_auth_failures_with(
+            &self.work_db,
+            boss_engine_utils::epoch_time::now_epoch_secs,
+            |slug| async move {
+                let driver = match boss_engine_driver::DriverRegistry::shared().require_for_auth(&slug) {
+                    Ok(driver) => driver,
+                    Err(err) => {
+                        return boss_engine_driver::DriverAuthCheckOutcome::Inconclusive(
+                            boss_engine_driver::sanitize_auth_reason(&format!(
+                                "could not resolve driver `{slug}` for auth check: {err:#}"
+                            )),
+                        );
+                    }
+                };
+                driver.check_authentication().await
+            },
+        )
+        .await
+    }
+
     /// Push health and traffic-split snapshots when exhaustion changes, and
     /// when a reset or probe hold elapses so the display updates without a
     /// Settings reopen.
@@ -313,6 +340,7 @@ impl ServerState {
                                 let tx = recovery_tx.clone();
                                 recovery_task = Some(boss_task_scope::spawn(async move {
                                     state.recover_driver_credentials().await;
+                                    state.recheck_driver_auth_failures().await;
                                     let _ = tx.try_send(());
                                 }));
                             }
@@ -434,5 +462,97 @@ mod credential_tests {
             .unwrap();
         assert!(changed);
         assert!(db.driver_credential_failures().unwrap().is_empty());
+    }
+}
+
+async fn recheck_driver_auth_failures_with<F, Fut>(
+    work_db: &boss_work_db::WorkDb,
+    now_fn: impl Fn() -> i64,
+    mut check_driver: F,
+) -> bool
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = boss_engine_driver::DriverAuthCheckOutcome>,
+{
+    let failures = match work_db.list_driver_auth_failures() {
+        Ok(failures) if failures.is_empty() => return false,
+        Ok(failures) => failures,
+        Err(error) => {
+            tracing::warn!(?error, "driver availability: could not list active auth failures");
+            return false;
+        }
+    };
+    let mut any_cleared = false;
+    for slug in failures.into_keys() {
+        let outcome = check_driver(slug.clone()).await;
+        let now = now_fn();
+        match work_db.clear_driver_auth_failure_after_check(&slug, &outcome, now) {
+            Ok(true) => {
+                tracing::info!(
+                    driver = %slug,
+                    "driver availability: active credential check succeeded; cleared auth failure"
+                );
+                any_cleared = true;
+            }
+            Ok(false) => {
+                tracing::debug!(
+                    driver = %slug,
+                    ?outcome,
+                    "driver availability: active credential check did not clear auth failure"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    driver = %slug,
+                    ?error,
+                    "driver availability: could not update auth failure state after credential check"
+                );
+            }
+        }
+    }
+    any_cleared
+}
+
+#[cfg(test)]
+mod auth_recheck_tests {
+    use super::*;
+    use boss_engine_driver::{DriverAuthCheckOutcome, DriverAuthFailure};
+
+    #[tokio::test]
+    async fn recheck_clears_driver_auth_failure_only_when_check_returns_authenticated() {
+        let (_dir, db) = boss_work_db::test_support::open_db();
+        let t0 = 1_796_000_000;
+        db.record_driver_auth_failure(&DriverAuthFailure::new("claude", "OAuth token has expired"), t0)
+            .unwrap();
+
+        // Inconclusive keeps the auth failure active.
+        let cleared = recheck_driver_auth_failures_with(
+            &db,
+            || t0 + 60,
+            |_| async { DriverAuthCheckOutcome::Inconclusive("temporary network error".to_owned()) },
+        )
+        .await;
+        assert!(!cleared);
+        assert!(db.list_driver_auth_failures().unwrap().contains_key("claude"));
+
+        // Unauthenticated keeps the auth failure active.
+        let cleared =
+            recheck_driver_auth_failures_with(
+                &db,
+                || t0 + 120,
+                |slug| async move {
+                    DriverAuthCheckOutcome::Unauthenticated(DriverAuthFailure::new(slug, "still signed out"))
+                },
+            )
+            .await;
+        assert!(!cleared);
+        assert!(db.list_driver_auth_failures().unwrap().contains_key("claude"));
+
+        // Authenticated clears the auth failure and restores availability.
+        let cleared =
+            recheck_driver_auth_failures_with(&db, || t0 + 180, |_| async { DriverAuthCheckOutcome::Authenticated })
+                .await;
+        assert!(cleared);
+        assert!(db.list_driver_auth_failures().unwrap().is_empty());
     }
 }

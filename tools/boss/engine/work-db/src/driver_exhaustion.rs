@@ -1201,12 +1201,49 @@ impl WorkDb {
         self.record_driver_auth_failure(&failure, now).map(Some)
     }
 
+    /// Classify `raw_output`, persist any detected auth failure, and emit a
+    /// uniform warning log tagged with `execution_id` and `context`.
+    pub fn record_and_log_driver_auth_failure(
+        &self,
+        execution_id: &str,
+        driver: &str,
+        raw_output: &str,
+        now: i64,
+        context: &str,
+    ) -> Option<DriverAuthFailureState> {
+        match self.record_driver_auth_failure_if_detected(driver, raw_output, now) {
+            Ok(Some(state)) => {
+                tracing::warn!(
+                    execution_id,
+                    driver = %state.driver,
+                    reason = %state.reason,
+                    context,
+                    "detected driver authentication failure; marked driver unavailable",
+                );
+                Some(state)
+            }
+            Ok(None) => None,
+            Err(err) => {
+                tracing::warn!(
+                    execution_id,
+                    driver,
+                    context,
+                    ?err,
+                    "could not record driver authentication failure",
+                );
+                None
+            }
+        }
+    }
+
     /// Explicitly clear an active authentication failure for `driver`, ONLY
     /// when `outcome` is [`boss_engine_driver::DriverAuthCheckOutcome::Authenticated`].
     ///
     /// - `Authenticated`: removes the active auth failure and refreshes waiters.
-    /// - `Unauthenticated(failure)`: records/updates the auth failure while
-    ///   preserving `failed_since_epoch_s`; returns `Ok(false)`.
+    /// - `Unauthenticated(failure)`: updates an *existing* active auth failure
+    ///   (preserving `failed_since_epoch_s`, refreshing `last_checked_epoch_s`
+    ///   and `reason`); does NOT create a new entry if `driver` had no active
+    ///   auth failure; returns `Ok(false)`.
     /// - `Inconclusive(_)`: keeps any existing auth failure active (updating
     ///   `last_checked_epoch_s`); never clears; returns `Ok(false)`.
     pub fn clear_driver_auth_failure_after_check(
@@ -1232,14 +1269,17 @@ impl WorkDb {
                 cleared
             }
             boss_engine_driver::DriverAuthCheckOutcome::Unauthenticated(failure) => {
-                let mut normalized = failure.clone();
-                normalized.driver = driver.to_owned();
-                record_auth_failure_in(&tx, &normalized, now)?;
-                super::review_batch_quota::reconcile_review_batches_for_quota_in_tx(
-                    &tx,
-                    self.review_pool_size,
-                    &mut pending,
-                )?;
+                let entries = load_auth_failures(&tx)?;
+                if entries.contains_key(driver) {
+                    let mut normalized = failure.clone();
+                    normalized.driver = driver.to_owned();
+                    record_auth_failure_in(&tx, &normalized, now)?;
+                    super::review_batch_quota::reconcile_review_batches_for_quota_in_tx(
+                        &tx,
+                        self.review_pool_size,
+                        &mut pending,
+                    )?;
+                }
                 false
             }
             boss_engine_driver::DriverAuthCheckOutcome::Inconclusive(_) => {

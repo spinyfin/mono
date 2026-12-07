@@ -1943,29 +1943,28 @@ impl AgentDriver for CodexDriver {
     }
 
     fn classify_auth_failure(&self, raw_output: &str) -> Option<crate::DriverAuthFailure> {
+        // Match only explicit Codex credential errors and OpenAI auth rejections —
+        // never the blanket "snapshotting codex auth" anyhow context (which also
+        // wraps destination I/O and lock failures), generic "failed structural
+        // validation", "unauthorized", "codex login", or bare `401`.
         const MARKERS: &[&str] = &[
             "codex auth source not found",
             "codex auth source path is a symlink",
             "codex auth source is not a regular file",
             "codex auth json",
-            "failed structural validation",
-            "snapshotting codex auth",
             "not authenticated",
-            "unauthenticated",
             "authentication required",
-            "authentication failed",
             "authentication_error",
-            "not logged in",
-            "please log in",
-            "codex login",
+            "please run codex login",
+            "run `codex login`",
             "invalid_api_key",
-            "invalid api key",
-            "token expired",
-            "expired token",
+            "incorrect api key provided",
             "refresh_token_reused",
-            "unauthorized",
+            "token_expired",
+            "your authentication token has been invalidated",
+            "oauth token has expired",
         ];
-        crate::auth::match_auth_failure(self.descriptor().name, raw_output, MARKERS, true)
+        crate::auth::match_auth_failure(self.descriptor().name, raw_output, MARKERS)
     }
 
     async fn check_authentication(&self) -> crate::DriverAuthCheckOutcome {

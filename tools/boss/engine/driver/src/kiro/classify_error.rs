@@ -169,6 +169,59 @@ pub fn strip_false_positive_auth_lines(raw: &str) -> String {
     kept.join("\n")
 }
 
+/// Explicit login-missing or expired markers shared between preflight
+/// classification and [`crate::KiroDriver::classify_auth_failure`].
+/// Deliberately excludes generic `"unauthorized"` or bare `401` tokens so
+/// ordinary non-auth errors or assistant prose cannot mark Kiro auth-failed.
+pub(crate) const EXPLICIT_LOGIN_MARKERS: &[&str] = &[
+    "login_missing_or_expired",
+    "you are not logged in",
+    "login now?",
+    "not logged in.",
+    "run `kiro-cli login`",
+    "\"stage\":\"auth\"",
+    "\"stage\": \"auth\"",
+    "\"account\":null",
+    "\"account\": null",
+    "token has expired",
+    "refresh token expired",
+    "expired token",
+    "re-authenticate",
+    "authentication required",
+    "unauthenticated",
+    "invalid_grant",
+    "kiro credentials missing or expired",
+    "kiro credential store",
+    "kiro credential database",
+];
+
+/// Classify `raw` as an explicit Kiro login failure using [`classify_preflight_output`]
+/// after stripping known benign social-login noise. Unlike preflight's default
+/// fallthrough for a failed `whoami` exit, returns `None` unless an explicit
+/// login marker is present and [`classify_preflight_output`] agrees the failure
+/// is [`KiroPreflightFailureKind::LoginMissingOrExpired`].
+pub(crate) fn classify_explicit_login_failure(raw: &str) -> Option<String> {
+    let cleaned = strip_false_positive_auth_lines(raw);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !contains_any(&lower, EXPLICIT_LOGIN_MARKERS) {
+        return None;
+    }
+    let preflight = classify_preflight_output(trimmed);
+    if preflight.kind != KiroPreflightFailureKind::LoginMissingOrExpired {
+        return None;
+    }
+    let line = trimmed
+        .lines()
+        .map(str::trim)
+        .find(|line| contains_any(&line.to_ascii_lowercase(), EXPLICIT_LOGIN_MARKERS))
+        .unwrap_or(&preflight.message);
+    Some(line.to_owned())
+}
+
 /// Classify a failed Kiro preflight or startup output into an actionable [`KiroPreflightError`].
 pub fn classify_preflight_output(raw: &str) -> KiroPreflightError {
     let cleaned = strip_false_positive_auth_lines(raw);
@@ -192,27 +245,7 @@ pub fn classify_preflight_output(raw: &str) -> KiroPreflightError {
         return KiroPreflightError::quota_exhausted(&signal.provider_message);
     }
 
-    if contains_any(
-        &lower,
-        &[
-            "you are not logged in",
-            "login now?",
-            "not logged in.",
-            "run `kiro-cli login`",
-            "\"stage\":\"auth\"",
-            "\"stage\": \"auth\"",
-            "\"account\":null",
-            "\"account\": null",
-            "token has expired",
-            "refresh token expired",
-            "expired token",
-            "re-authenticate",
-            "authentication required",
-            "unauthenticated",
-            "invalid_grant",
-            "kiro credentials missing or expired",
-        ],
-    ) {
+    if contains_any(&lower, EXPLICIT_LOGIN_MARKERS) {
         return KiroPreflightError::login_missing(if trimmed.is_empty() {
             "CLI reported an unauthenticated session"
         } else {

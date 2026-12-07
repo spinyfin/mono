@@ -928,12 +928,7 @@ impl AgentDriver for ClaudeDriver {
     }
 
     fn classify_auth_failure(&self, raw_output: &str) -> Option<crate::DriverAuthFailure> {
-        crate::auth::match_auth_failure(
-            self.descriptor().name,
-            raw_output,
-            crate::auth::CLAUDE_AUTH_MARKERS,
-            true,
-        )
+        crate::auth::match_auth_failure(self.descriptor().name, raw_output, crate::auth::CLAUDE_AUTH_MARKERS)
     }
 
     async fn check_authentication(&self) -> crate::DriverAuthCheckOutcome {

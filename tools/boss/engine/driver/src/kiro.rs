@@ -444,38 +444,20 @@ impl AgentDriver for KiroDriver {
     }
 
     fn classify_auth_failure(&self, raw_output: &str) -> Option<crate::DriverAuthFailure> {
-        let cleaned = classify_error::strip_false_positive_auth_lines(raw_output);
-        const MARKERS: &[&str] = &[
-            "login_missing_or_expired",
-            "you are not logged in",
-            "login now?",
-            "not logged in.",
-            "run `kiro-cli login`",
-            "\"stage\":\"auth\"",
-            "\"stage\": \"auth\"",
-            "\"account\":null",
-            "\"account\": null",
-            "token has expired",
-            "refresh token expired",
-            "expired token",
-            "re-authenticate",
-            "authentication required",
-            "authentication failed",
-            "unauthenticated",
-            "invalid_grant",
-            "kiro credentials missing or expired",
-            "kiro credential store",
-            "kiro credential database",
-            "unauthorized",
-        ];
-        crate::auth::match_auth_failure(self.descriptor().name, &cleaned, MARKERS, true)
+        let line = classify_error::classify_explicit_login_failure(raw_output)?;
+        Some(crate::DriverAuthFailure::new(self.descriptor().name, &line))
     }
 
     async fn check_authentication(&self) -> crate::DriverAuthCheckOutcome {
-        let program = crate::auth::default_kiro_program();
         let auth_source = home::resolve_host_kiro_auth_dir();
         tokio::task::spawn_blocking(move || {
-            crate::auth::check_kiro_auth(&program, auth_source.as_deref(), crate::DEFAULT_AUTH_CHECK_TIMEOUT)
+            let program = match environment::resolve_kiro_executable() {
+                Ok(path) => path,
+                Err(err) => {
+                    return crate::DriverAuthCheckOutcome::Inconclusive(crate::sanitize_auth_reason(&err.message));
+                }
+            };
+            crate::auth::check_kiro_auth(&program, auth_source.as_deref())
         })
         .await
         .unwrap_or_else(|err| {

@@ -2375,6 +2375,7 @@ fn driver_auth_failure_persists_preserves_failed_since_and_never_auto_expires() 
         codex: 50,
         grok: 0,
         agy: 0,
+        agy_3p: 0,
     })
     .unwrap();
 
@@ -2422,6 +2423,7 @@ fn driver_auth_failure_persists_preserves_failed_since_and_never_auto_expires() 
             codex: 100,
             grok: 0,
             agy: 0,
+            agy_3p: 0,
         })
     );
     assert_eq!(availability.auth_failures.len(), 1);
@@ -2472,6 +2474,7 @@ fn driver_auth_failure_clears_only_after_passing_credential_check() {
         codex: 50,
         grok: 0,
         agy: 0,
+        agy_3p: 0,
     })
     .unwrap();
 
@@ -2532,6 +2535,7 @@ fn driver_auth_failure_clears_only_after_passing_credential_check() {
             codex: 50,
             grok: 0,
             agy: 0,
+            agy_3p: 0,
         })
     );
     let conn = db.connect().unwrap();
@@ -2539,4 +2543,22 @@ fn driver_auth_failure_clears_only_after_passing_credential_check() {
     assert_eq!(general.available, vec!["claude", "codex"]);
     let review = available_drivers_for_review_pool(&conn, &["claude", "codex"], None).unwrap();
     assert_eq!(review.available, vec!["claude", "codex"]);
+    drop(conn);
+
+    // Unauthenticated check on a driver with NO active auth failure must NOT create a new entry.
+    let cleared = db
+        .clear_driver_auth_failure_after_check(
+            "codex",
+            &boss_engine_driver::DriverAuthCheckOutcome::Unauthenticated(boss_engine_driver::DriverAuthFailure::new(
+                "codex",
+                "probe failed",
+            )),
+            t0 + 240,
+        )
+        .unwrap();
+    assert!(!cleared);
+    assert!(
+        !db.list_driver_auth_failures().unwrap().contains_key("codex"),
+        "clear_driver_auth_failure_after_check must not create new entries for healthy drivers"
+    );
 }

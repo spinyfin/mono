@@ -2430,12 +2430,49 @@ pub trait AgentDriver: Send + Sync {
 
     // ── TurnBoundary capability ─────────────────────────────────────────────
 
-    /// Report whether `event` is this driver's turn-ended signal, and describe it.
-    /// This is the engine's only route to a turn boundary (completion, probes, live-status).
+    /// Report whether `event` — one already-decoded
+    /// [`Self::normalize_progress_event`] output — is this driver's
+    /// turn-ended signal, and if so describe it.
+    ///
+    /// This is the engine's *only* route to a turn boundary. Completion
+    /// detection, probe injection/delivery, and the live-status `Stop`
+    /// trigger all gate on the [`TurnEnd`] this returns instead of matching
+    /// [`WorkerEvent::Stop`] themselves, so a driver whose boundary does not
+    /// coincide with that variant — or which emits the variant for something
+    /// that is *not* a turn boundary — decides for itself rather than
+    /// inheriting Claude's hook semantics.
+    ///
+    /// `ClaudeDriver` reports every [`WorkerEvent::Stop`] (its `Stop` hook)
+    /// and nothing else. A Codex driver reports the same variant, reached
+    /// from its native `turn.completed` stdout event — see [`TurnEnd`] for
+    /// why that mapping belongs here and not in a fake hook payload.
+    ///
+    /// Returning `None` for every event is the honest answer for a driver
+    /// that declares no [`Capability::TurnBoundary`]; its
+    /// [`AbsenceDisposition::Synthesize`] default then applies, and the
+    /// engine-side synthesiser that would infer a boundary from a
+    /// lower-fidelity channel is deliberately not built yet — no driver
+    /// Boss ships or plans needs it.
     fn turn_boundary(&self, event: &WorkerEvent) -> Option<TurnEnd>;
 
-    /// Whether `event` reports an interactive approval prompt on the worker's pane.
-    /// Default is `false`; override only on a measured mapping.
+    /// Whether `event` is this driver reporting that it has put an
+    /// interactive approval prompt on the worker's pane: a dialog that only
+    /// a keypress dismisses.
+    ///
+    /// This is narrower than [`Capability::AwaitingInputSignal`] and is not
+    /// gated on it. That capability is about showing a person that a worker
+    /// is waiting on them. This answers a different question for a session
+    /// the engine launched to never ask (a kind with a forced permission
+    /// mode): did it ask anyway? There is nobody to answer such a prompt, so
+    /// the engine fails the run instead of letting it hold its slot.
+    ///
+    /// A driver may raise the same signal in a session launched to approve
+    /// everything and then answer it itself, so `true` on its own does not
+    /// mean the pane is stuck. Callers combine it with how the session was
+    /// launched and with nothing having followed the prompt.
+    ///
+    /// The default is `false`: a driver claims this only on a measured
+    /// mapping.
     fn approval_prompt_reported(&self, _event: &WorkerEvent) -> bool {
         false
     }
@@ -2875,22 +2912,11 @@ macro_rules! agent_rules_preamble {
     };
 }
 
-/// Environment variable set on treated `ci_as_checkleft` worker runs to tell
-/// `cube`'s push path to skip its pre-push checkleft gate for that run only.
-/// Kept in lockstep with `SKIP_CHECKLEFT_GATE_ENV` in
-/// `tools/cube/src/app/checkleft_gate.rs`.
-pub const CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV: &str = "CUBE_SKIP_PREPUSH_CHECKLEFT_GATE";
-
-/// Exact token value exported under [`CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV`]
-/// for treated `ci_as_checkleft` runs. Kept in lockstep with
-/// `SKIP_CHECKLEFT_GATE_VALUE` in `tools/cube/src/app/checkleft_gate.rs`.
-pub const CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_VALUE: &str = "ci_as_checkleft";
-
-/// Source of the deterministic pre-push checkleft gate (PreToolUse hook).
-pub const CHECKLEFT_PUSH_GUARD_SCRIPT: &str = include_str!("checkleft_push_guard.py");
-
 mod checkleft_preamble;
-pub use checkleft_preamble::{checkleft_preamble_sentence, checkleft_preamble_sentence_for_options};
+pub use checkleft_preamble::{
+    CHECKLEFT_PUSH_GUARD_SCRIPT, CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV, CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_VALUE,
+    checkleft_preamble_sentence, checkleft_preamble_sentence_for_options,
+};
 
 pub mod agy;
 pub mod auth;
