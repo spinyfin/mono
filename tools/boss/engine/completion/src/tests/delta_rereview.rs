@@ -994,8 +994,6 @@ fn solo_delta_batch_enforces_stale_head_and_duplicate_head_guards() {
 #[tokio::test]
 async fn solo_delta_batch_persists_whole_pr_deep_classification_for_post_merge_eligibility() {
     let (_db_dir, db) = open_db_arc();
-    let flags_dir = tempdir().unwrap();
-    let flags = delta_flags(flags_dir.path());
     let product = create_test_product(&db);
     let pr_url = "https://github.com/spinyfin/mono/pull/4401";
     let root_id = create_chore_in_arm(&db, &product.id, pr_url, true);
