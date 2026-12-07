@@ -601,7 +601,9 @@ fn usd_summaries_label_unsplit_cache_writes_for_task_window_and_top() {
     unsplit.unsplit_cache_write_runs = 1;
     assert_eq!(
         format_measurement_usd_summary(&unsplit).as_deref(),
-        Some("$23.60, unsplit_cache_write ×1 — priced at short-retention cache-write rate (Claude 5m / OpenAI 30m) (ESTIMATE, not billing truth)")
+        Some(
+            "$23.60, unsplit_cache_write ×1 — priced at short-retention cache-write rate (Claude 5m / OpenAI 30m) (ESTIMATE, not billing truth)"
+        )
     );
 
     let mut partial_and_unsplit = unsplit.clone();
