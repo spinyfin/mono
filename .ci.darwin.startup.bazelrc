@@ -1,6 +1,8 @@
-# Darwin CI bazel output base. Keep this well-known path so every CI invocation
-# shares one output root; the path itself may be a symlink onto an external
-# volume (see tools/remote-execution/disk-budget.md).
+# Darwin CI bazel output base — must stay on case-insensitive APFS that remains
+# mounted for the life of the Bazel server. Keep this well-known path so every
+# CI invocation shares one output root; internal vs external does not matter,
+# case-sensitivity and availability do. The path itself may be a symlink onto an
+# external volume (see tools/remote-execution/disk-budget.md, "Close the shortfalls").
 #
 # Constraint: the resolved target must be case-insensitive APFS. macOS bundle
 # loading assumes case-insensitive path lookups. Building and running
@@ -9,10 +11,17 @@
 # in the current scheme is empty" -> "Failed to create a bundle instance ...
 # Check that the bundle exists on disk"), which failed `mac-app-build` when
 # #1663 pointed this at a then-case-sensitive /Volumes/ssd. That volume is
-# case-insensitive APFS on every Mac CI host now. The symlink target's
-# File System Personality must be plain APFS. Confirm with:
+# case-insensitive APFS on every Mac CI host now. Verified: moving the output
+# base back to a case-insensitive volume makes mac-app-build pass on the same
+# host and Xcode.
+#
+# The path may be a symlink onto an external disk provided that disk is
+# formatted case-insensitive APFS (`diskutil eraseDisk APFS`, not `APFSX`)
+# and stays mounted. Confirm the symlink target's File System Personality with:
 #   diskutil info <volume> | grep 'Personality:'
-# which must read plain `APFS`, not `Case-sensitive APFS`.
+# which must read plain `APFS`, not `Case-sensitive APFS`. A case-sensitive
+# destination reproduces the Xcode 26.5 bundle-load failure. A disconnected
+# disk must stop builds, not redirect writes onto another volume.
 #
 # Only the OUTPUT BASE (where the sandbox and runnable .xctest bundles live)
 # is this path; the large disk_cache / repository_cache stay on /Volumes/ssd
