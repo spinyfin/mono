@@ -130,7 +130,7 @@ The chain decides which task the engine starts next, so it no longer applies to 
 
 ## Provider availability
 
-`driver_quota` means every driver allowed by the item's pin, model or traffic split is exhausted. The label names the drivers and the earliest reset time. The row stays ready until that deadline; the configured traffic split is never changed. Unpinned work is allocated over the remaining funded drivers.
+`driver_quota` means every driver allowed by the item's pin, model or traffic split is exhausted. The label names the drivers and the earliest reset time. The row stays ready until that deadline; the configured traffic split is never changed. Unpinned work is allocated over the remaining funded drivers. Antigravity quota is per group: exhausted Gemini windows hold `agy`, exhausted `3p-*` windows hold `agy-3p`, and a healthy read for one slug does not clear the other's quota-read hold. Until a quiet-account check confirms independent consumption, `agy-3p` also waits on an active `agy` hold.
 
 Quota signals without a reset time are held for 15 minutes before a real dispatch probes the entitlement. The first claim after expiry holds that driver for 120 seconds, preventing a burst of simultaneous probes. The probing execution retains permission through its launch recheck. Availability is stored in metadata and survives engine restarts.
 

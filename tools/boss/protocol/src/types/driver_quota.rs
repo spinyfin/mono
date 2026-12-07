@@ -187,7 +187,8 @@ pub enum DriverQuotaOutcome {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DriverQuotaEntry {
     /// Driver slug — one of [`crate::DRIVER_SLUG_CLAUDE`],
-    /// [`crate::DRIVER_SLUG_CODEX`], [`crate::DRIVER_SLUG_GROK`], [`crate::DRIVER_SLUG_AGY`].
+    /// [`crate::DRIVER_SLUG_CODEX`], [`crate::DRIVER_SLUG_GROK`], [`crate::DRIVER_SLUG_AGY`],
+    /// [`crate::DRIVER_SLUG_AGY_3P`].
     pub driver: String,
     /// Epoch seconds when this outcome was produced. Present on failures
     /// too: "we tried at 14:03 and it failed" is information.
@@ -224,11 +225,12 @@ pub struct DriverQuotaSnapshot {
     pub pending_drivers: Vec<String>,
 }
 
-/// Display and probe order for the four implemented drivers. Alphabetical
-/// so the pane reads the same way every time regardless of which probe
-/// finished first.
-pub const DRIVER_QUOTA_ORDER: [&str; 4] = [
+/// Display order for the five quota entries. Alphabetical so the pane
+/// reads the same way every time regardless of which probe finished first.
+/// `agy-3p` is produced by fanning out the single Antigravity `/usage` read.
+pub const DRIVER_QUOTA_ORDER: [&str; 5] = [
     super::DRIVER_SLUG_AGY,
+    super::DRIVER_SLUG_AGY_3P,
     super::DRIVER_SLUG_CLAUDE,
     super::DRIVER_SLUG_CODEX,
     super::DRIVER_SLUG_GROK,
@@ -335,6 +337,6 @@ mod tests {
     fn order_covers_every_implemented_driver_exactly_once() {
         let mut sorted = DRIVER_QUOTA_ORDER;
         sorted.sort_unstable();
-        assert_eq!(sorted, ["agy", "claude", "codex", "grok"]);
+        assert_eq!(sorted, ["agy", "agy-3p", "claude", "codex", "grok"]);
     }
 }

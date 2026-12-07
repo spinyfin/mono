@@ -1,11 +1,13 @@
 //! agy 1.5.10 local `/usage` JSON: provider fractions, not token accounting.
 use boss_protocol::{
-    DriverQuotaFailureKind, DriverQuotaLimit, DriverQuotaOutcome, DriverQuotaReading, DriverQuotaWindow,
+    DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DriverQuotaEntry, DriverQuotaFailureKind, DriverQuotaLimit,
+    DriverQuotaOutcome, DriverQuotaReading, DriverQuotaWindow,
 };
 
 use crate::parse::unavailable;
 
-/// Preserve all reported groups and buckets. Only Gemini gates agy dispatch.
+/// Preserve all reported groups and buckets. Combined form: Gemini gates `agy`
+/// dispatch; third-party buckets stay display-only until [`fanout_entry`].
 pub fn parse_usage_json(stdout: &str) -> DriverQuotaOutcome {
     let malformed = || unavailable(DriverQuotaFailureKind::Unparseable, "Unrecognized agy quota output");
     let Ok(payload) = serde_json::from_str::<serde_json::Value>(stdout) else {
@@ -86,6 +88,90 @@ pub fn parse_usage_json(stdout: &str) -> DriverQuotaOutcome {
     DriverQuotaOutcome::Reading(DriverQuotaReading::from_windows(windows, summary))
 }
 
+/// Split one Antigravity `/usage` outcome into `agy` and `agy-3p` entries.
+///
+/// A failed or malformed read is copied to both slugs. An absent bucket is
+/// omitted rather than invented; a slug with no windows is `NotReported`.
+/// Unrecognised groups stay display-only under `agy` and are logged.
+pub fn fanout_entry(entry: DriverQuotaEntry) -> Vec<DriverQuotaEntry> {
+    if entry.driver != DRIVER_SLUG_AGY {
+        return vec![entry];
+    }
+    let observed_at_epoch_s = entry.observed_at_epoch_s;
+    let (agy_outcome, third_party_outcome) = fanout_outcome(entry.outcome);
+    vec![
+        DriverQuotaEntry {
+            driver: DRIVER_SLUG_AGY.to_owned(),
+            observed_at_epoch_s,
+            outcome: agy_outcome,
+        },
+        DriverQuotaEntry {
+            driver: DRIVER_SLUG_AGY_3P.to_owned(),
+            observed_at_epoch_s,
+            outcome: third_party_outcome,
+        },
+    ]
+}
+
+/// Snapshot slugs produced by one physical probe. The Antigravity `/usage`
+/// probe answers for both quota groups.
+pub fn snapshot_slugs_for_probe(driver: &str) -> Vec<String> {
+    if driver == DRIVER_SLUG_AGY {
+        vec![DRIVER_SLUG_AGY.to_owned(), DRIVER_SLUG_AGY_3P.to_owned()]
+    } else {
+        vec![driver.to_owned()]
+    }
+}
+
+fn fanout_outcome(outcome: DriverQuotaOutcome) -> (DriverQuotaOutcome, DriverQuotaOutcome) {
+    match outcome {
+        DriverQuotaOutcome::Unavailable { kind, reason } => (
+            DriverQuotaOutcome::Unavailable {
+                kind,
+                reason: reason.clone(),
+            },
+            DriverQuotaOutcome::Unavailable { kind, reason },
+        ),
+        DriverQuotaOutcome::Reading(reading) if reading.windows.is_empty() => (
+            DriverQuotaOutcome::Reading(reading),
+            unavailable(DriverQuotaFailureKind::NotReported, "Quota not reported by agy"),
+        ),
+        DriverQuotaOutcome::Reading(reading) => {
+            let mut gemini = Vec::new();
+            let mut third_party = Vec::new();
+            for mut window in reading.windows {
+                if window.id.starts_with("gemini-") {
+                    window.applies_to_dispatch = true;
+                    gemini.push(window);
+                } else if window.id.starts_with("3p-") {
+                    window.applies_to_dispatch = true;
+                    third_party.push(window);
+                } else {
+                    tracing::info!(
+                        bucket_id = %window.id,
+                        model_group = window.model_group.as_deref().unwrap_or(""),
+                        "agy quota: unknown group kept display-only under agy"
+                    );
+                    window.applies_to_dispatch = false;
+                    gemini.push(window);
+                }
+            }
+            (
+                reading_from_windows(gemini, "gemini-weekly"),
+                reading_from_windows(third_party, "3p-weekly"),
+            )
+        }
+    }
+}
+
+fn reading_from_windows(windows: Vec<DriverQuotaLimit>, summary_id: &str) -> DriverQuotaOutcome {
+    if windows.is_empty() {
+        return unavailable(DriverQuotaFailureKind::NotReported, "Quota not reported by agy");
+    }
+    let summary = windows.iter().position(|w| w.id == summary_id).unwrap_or(0);
+    DriverQuotaOutcome::Reading(DriverQuotaReading::from_windows(windows, summary))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,5 +241,125 @@ mod tests {
             parse_usage_json(&payload.to_string()),
             DriverQuotaOutcome::Unavailable { .. }
         ));
+    }
+
+    fn fanout_from(stdout: &str) -> (DriverQuotaOutcome, DriverQuotaOutcome) {
+        let entries = fanout_entry(DriverQuotaEntry {
+            driver: DRIVER_SLUG_AGY.to_owned(),
+            observed_at_epoch_s: 1,
+            outcome: parse_usage_json(stdout),
+        });
+        assert_eq!(entries[0].driver, DRIVER_SLUG_AGY);
+        assert_eq!(entries[1].driver, DRIVER_SLUG_AGY_3P);
+        (entries[0].outcome.clone(), entries[1].outcome.clone())
+    }
+
+    #[test]
+    fn fanout_maps_each_bucket_to_the_entry_it_gates() {
+        let (agy, third_party) = fanout_from(include_str!("agy_usage_all_groups_fixture.json"));
+        let DriverQuotaOutcome::Reading(agy) = agy else {
+            panic!("agy reading");
+        };
+        let DriverQuotaOutcome::Reading(third_party) = third_party else {
+            panic!("agy-3p reading");
+        };
+        assert_eq!(agy.windows.len(), 2);
+        assert_eq!(agy.windows[0].id, "gemini-weekly");
+        assert!(agy.windows.iter().all(|w| w.applies_to_dispatch));
+        assert!((agy.used_percent - 0.84230303764343).abs() < 0.000001);
+        assert_eq!(third_party.windows.len(), 2);
+        assert_eq!(third_party.windows[0].id, "3p-weekly");
+        assert_eq!(third_party.windows[1].id, "3p-5h");
+        assert!(third_party.windows.iter().all(|w| w.applies_to_dispatch));
+        assert_eq!(third_party.used_percent, 0.0);
+        assert_eq!(third_party.window, DriverQuotaWindow::Weekly);
+    }
+
+    #[test]
+    fn absent_third_party_bucket_is_omitted_rather_than_invented() {
+        let (agy, third_party) = fanout_from(&fixture().to_string());
+        let DriverQuotaOutcome::Reading(agy) = agy else {
+            panic!("agy reading");
+        };
+        let DriverQuotaOutcome::Reading(third_party) = third_party else {
+            panic!("agy-3p reading");
+        };
+        assert_eq!(agy.windows.len(), 2);
+        assert_eq!(third_party.windows.len(), 1);
+        assert_eq!(third_party.windows[0].id, "3p-weekly");
+        assert!(third_party.windows.iter().all(|w| w.id != "3p-5h"));
+    }
+
+    #[test]
+    fn missing_third_party_group_is_not_reported_for_agy_3p() {
+        let mut value = fixture();
+        value["command"]["data"]["groups"].as_array_mut().unwrap().pop();
+        let (agy, third_party) = fanout_from(&value.to_string());
+        assert!(matches!(agy, DriverQuotaOutcome::Reading(_)));
+        assert!(matches!(
+            third_party,
+            DriverQuotaOutcome::Unavailable {
+                kind: DriverQuotaFailureKind::NotReported,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn unknown_group_stays_display_only_under_agy() {
+        let mut value = fixture();
+        value["command"]["data"]["groups"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "name": "Future Models",
+                "buckets": [{
+                    "id": "future-weekly",
+                    "window": "weekly",
+                    "remaining_fraction": 0.5,
+                    "reset_time": "2026-11-27T22:43:49Z"
+                }]
+            }));
+        let (agy, third_party) = fanout_from(&value.to_string());
+        let DriverQuotaOutcome::Reading(agy) = agy else {
+            panic!("agy reading");
+        };
+        let unknown = agy.windows.iter().find(|w| w.id == "future-weekly").expect("kept");
+        assert!(!unknown.applies_to_dispatch);
+        assert_eq!(unknown.model_group.as_deref(), Some("Future Models"));
+        let DriverQuotaOutcome::Reading(third_party) = third_party else {
+            panic!("agy-3p reading");
+        };
+        assert!(third_party.windows.iter().all(|w| w.id != "future-weekly"));
+    }
+
+    #[test]
+    fn failed_read_marks_both_entries() {
+        let entries = fanout_entry(DriverQuotaEntry {
+            driver: DRIVER_SLUG_AGY.to_owned(),
+            observed_at_epoch_s: 9,
+            outcome: unavailable(DriverQuotaFailureKind::ProbeFailed, "agy could not report quota"),
+        });
+        assert_eq!(entries.len(), 2);
+        for entry in entries {
+            assert!(matches!(
+                entry.outcome,
+                DriverQuotaOutcome::Unavailable {
+                    kind: DriverQuotaFailureKind::ProbeFailed,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn non_agy_entries_are_left_alone() {
+        let entry = DriverQuotaEntry {
+            driver: "claude".to_owned(),
+            observed_at_epoch_s: 1,
+            outcome: unavailable(DriverQuotaFailureKind::Timeout, "no answer"),
+        };
+        let out = fanout_entry(entry.clone());
+        assert_eq!(out, vec![entry]);
     }
 }

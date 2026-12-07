@@ -12,9 +12,12 @@ final class DriverQuotaSectionTests: XCTestCase {
     func testHealthyWeekDoesNotHideExhaustedFiveHourWindow() {
         let now = Date(timeIntervalSince1970: 1000)
         let snapshot = BossDriverQuotaCapture.snapshot(now: 1000)
+        XCTAssertEqual(snapshot.entries.map(\.driver), ["agy", "agy-3p"])
         guard case .reading(var reading) = snapshot.entries[0].outcome else { return XCTFail("reading") }
-        XCTAssertEqual(reading.displayWindows.count, 4)
-        let pending = DriverQuotaSection.roster(from: snapshot).filter { $0.driver != "agy" }
+        XCTAssertEqual(reading.displayWindows.count, 2)
+        let roster = DriverQuotaSection.roster(from: snapshot)
+        XCTAssertEqual(roster.map(\.driver), ["agy", "agy-3p", "claude", "codex", "grok"])
+        let pending = roster.filter { $0.outcome == .pending }
         XCTAssertEqual(pending.count, 3)
         for entry in pending {
             XCTAssertEqual(entry.outcome, .pending)
@@ -28,8 +31,13 @@ final class DriverQuotaSectionTests: XCTestCase {
         XCTAssertEqual(reading.bindingWindow(now: now, observedAtEpochS: 1000)?.id, "gemini-weekly")
         reading.windows[0].reading.usedPercent = 26.3
         reading.windows[1].reading.resetsAtEpochS = 999
-        reading.windows[2].reading.usedPercent = 100
-        XCTAssertNil(reading.bindingWindow(now: now, observedAtEpochS: 1000), "unused model group must not block Gemini")
+        XCTAssertNil(reading.bindingWindow(now: now, observedAtEpochS: 1000), "past five-hour reset must not block Gemini")
+        guard case .reading(var thirdParty) = snapshot.entries[1].outcome else { return XCTFail("agy-3p reading") }
+        XCTAssertEqual(thirdParty.windows.map(\.id), ["3p-weekly", "3p-5h"])
+        XCTAssertNil(thirdParty.bindingWindow(now: now, observedAtEpochS: 1000))
+        thirdParty.windows[1].reading.usedPercent = 100
+        XCTAssertEqual(thirdParty.bindingWindow(now: now, observedAtEpochS: 1000)?.id, "3p-5h")
+        XCTAssertNil(reading.bindingWindow(now: now, observedAtEpochS: 1000), "agy-3p exhaustion must not bind the Gemini row")
     }
 
     func testMultipleWindowWirePayloadAndMalformedExtraWindow() {
@@ -172,8 +180,8 @@ final class DriverQuotaSectionTests: XCTestCase {
             "generated_at_epoch_s": 11,
         ])
         let roster = DriverQuotaSection.roster(from: decoded)
-        XCTAssertEqual(roster.map(\.driver), ["agy", "claude", "codex", "grok"])
-        for slug in ["agy", "codex", "grok"] {
+        XCTAssertEqual(roster.map(\.driver), ["agy", "agy-3p", "claude", "codex", "grok"])
+        for slug in ["agy", "agy-3p", "codex", "grok"] {
             let entry = roster.first { $0.driver == slug }
             guard case .unavailable = entry?.outcome else {
                 return XCTFail("\(slug) must be shown as unavailable, never quietly skipped")
@@ -183,7 +191,7 @@ final class DriverQuotaSectionTests: XCTestCase {
 
     func testRosterOnAnEmptySnapshotSaysNotCheckedRatherThanFailed() {
         let roster = DriverQuotaSection.roster(from: .empty)
-        XCTAssertEqual(roster.count, 4)
+        XCTAssertEqual(roster.count, 5)
         for entry in roster {
             guard case .pending = entry.outcome else {
                 return XCTFail("nothing should render as a reading or a failure before the first check")

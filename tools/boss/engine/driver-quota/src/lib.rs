@@ -1,9 +1,10 @@
 //! Per-driver provider quota probes and their cache.
 //!
 //! Boss drives four coding-agent CLIs, and each one's provider meters the
-//! maintainer's subscription independently. This crate obtains each provider's
-//! usage figures out of band and caches them so the engine can serve one
-//! comparable snapshot over RPC.
+//! maintainer's subscription independently. Antigravity's single `/usage`
+//! read fans out into `agy` and `agy-3p` snapshot entries. This crate obtains
+//! each provider's usage figures out of band and caches them so the engine
+//! can serve one comparable snapshot over RPC.
 //!
 //! # Mechanism per driver
 //!
@@ -15,7 +16,8 @@
 //!
 //! Antigravity uses its local `agy --print /usage --output-format json` command
 //! through the driver crate's isolated-home runner. See [`agy`] and the quota
-//! source documentation for all model groups and windows in the captured fixture.
+//! source documentation: Gemini buckets become the `agy` entry, `3p-*` buckets
+//! become `agy-3p`, and an unrecognised group stays display-only under `agy`.
 //!
 //! # What this must never become
 //!
@@ -599,7 +601,8 @@ pub(crate) fn now_epoch_s() -> i64 {
         .unwrap_or(0)
 }
 
-/// Build the production probe set: one probe per implemented driver.
+/// Build the production probe set: one physical probe per CLI.
+/// The Antigravity probe fans out into `agy` and `agy-3p` snapshot entries.
 /// The composition root supplies agy's scoped CLI runner as `agy_probe`.
 ///
 /// `grok_auth_path` must come from the driver's own resolution
@@ -653,13 +656,21 @@ mod tests {
     }
 
     #[test]
-    fn production_probe_set_covers_every_driver_the_snapshot_promises() {
+    fn production_probe_set_covers_every_physical_cli() {
         let probes = default_probes(
             std::sync::Arc::new(StubAgyProbe),
             std::path::PathBuf::from("/tmp/auth.json"),
             std::sync::Arc::new(NoRefresh),
         );
         let slugs: Vec<&str> = probes.iter().map(|p| p.driver()).collect();
-        assert_eq!(slugs, DRIVER_QUOTA_ORDER.to_vec());
+        assert_eq!(slugs, ["agy", "claude", "codex", "grok"]);
+        let snapshot: Vec<String> = slugs
+            .iter()
+            .flat_map(|slug| crate::agy::snapshot_slugs_for_probe(slug))
+            .collect();
+        assert_eq!(
+            snapshot,
+            DRIVER_QUOTA_ORDER.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()
+        );
     }
 }
