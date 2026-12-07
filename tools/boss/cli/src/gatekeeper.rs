@@ -202,16 +202,7 @@ pub(crate) async fn run(command: GatekeeperCommand, ctx: &RunContext) -> Result<
 }
 
 fn digest_value(digest: &boss_protocol::GatekeeperDigest) -> Result<serde_json::Value, CliError> {
-    let mut value = serde_json::to_value(digest).map_err(CliError::internal)?;
-    for (row, detail) in value["events"]
-        .as_array_mut()
-        .expect("digest events")
-        .iter_mut()
-        .zip(&digest.events)
-    {
-        row["event"]["status_label"] = detail.event.status_label().into();
-    }
-    Ok(value)
+    serde_json::to_value(digest).map_err(CliError::internal)
 }
 
 #[cfg(test)]
@@ -237,6 +228,7 @@ mod tests {
             .resolved_at("2")
             .build();
         let digest = boss_protocol::GatekeeperDigest {
+            evaluation_requeues: 0,
             events: vec![boss_protocol::GatekeeperEventDetail { event, actions: vec![] }],
             notes: String::new(),
         };

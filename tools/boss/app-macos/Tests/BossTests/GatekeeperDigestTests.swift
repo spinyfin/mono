@@ -31,6 +31,25 @@ final class GatekeeperDigestTests: XCTestCase {
         ).count, 1)
     }
 
+    func testNonWithdrawnEngineLabelsKeepReadableBadges() throws {
+        let client = EngineClient(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        for (state, disposition, expected) in [
+            ("resolved", "answered", "Answered"),
+            ("passthrough", "passthrough_unavailable", "Bypassed (unavailable)"),
+        ] {
+            let payload: [String: Any] = [
+                "id": "gk_test", "work_item_id": "task_test", "product_id": "prod_test",
+                "execution_id": "exec_test", "created_at": "100", "original_payload_json": "{}",
+                "state": state, "disposition": disposition,
+                "task_description_sha256": "sha", "task_snapshot_updated_at": "100",
+                "trigger_kind": "operator_question", "status_label": "\(state)/\(disposition)",
+            ]
+            let event = try XCTUnwrap(client.parseGatekeeperEvent(payload))
+            XCTAssertEqual(event.statusLabel, "\(state)/\(disposition)")
+            XCTAssertEqual(event.statusBadgeLabel, expected)
+        }
+    }
+
     func testZeroEventsAndHealthyHidesToolbarButton() {
         let summary = GatekeeperDigestSummary.compute(from: [], window: .hours24, now: referenceNow)
         XCTAssertEqual(summary.total, 0)

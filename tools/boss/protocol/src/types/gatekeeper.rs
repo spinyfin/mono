@@ -5,7 +5,6 @@
 //! non-`Option` fields alphabetically, then optional `Option<T>` fields
 //! alphabetically.
 
-use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
 
 /// A resolution can change presentation, but cannot replace a stored answer's
@@ -38,6 +37,7 @@ pub enum GatekeeperResolution {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatekeeperEventDetail {
+    #[serde(serialize_with = "serialize_digest_event")]
     pub event: GatekeeperEvent,
     pub actions: Vec<GatekeeperAction>,
 }
@@ -510,7 +510,7 @@ impl std::str::FromStr for GatekeeperActionKind {
 }
 
 /// One durable row in `gatekeeper_events`.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq, bon::Builder)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct GatekeeperEvent {
     pub id: String,
@@ -627,36 +627,28 @@ impl GatekeeperAction {
     }
 }
 
-impl Serialize for GatekeeperEvent {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut state = serializer.serialize_struct("GatekeeperEvent", 19)?;
-        state.serialize_field("id", &self.id)?;
-        state.serialize_field("work_item_id", &self.work_item_id)?;
-        state.serialize_field("product_id", &self.product_id)?;
-        state.serialize_field("execution_id", &self.execution_id)?;
-        state.serialize_field("created_at", &self.created_at)?;
-        state.serialize_field("original_payload_json", &self.original_payload_json)?;
-        state.serialize_field("state", &self.state)?;
-        state.serialize_field("task_description_sha256", &self.task_description_sha256)?;
-        state.serialize_field("task_snapshot_updated_at", &self.task_snapshot_updated_at)?;
-        state.serialize_field("trigger_kind", &self.trigger_kind)?;
-        state.serialize_field("coordinator_spawn_token", &self.coordinator_spawn_token)?;
-        state.serialize_field("decision_summary", &self.decision_summary)?;
-        state.serialize_field("disposition", &self.disposition)?;
-        state.serialize_field("operator_question_id", &self.operator_question_id)?;
-        state.serialize_field("proposal_id", &self.proposal_id)?;
-        state.serialize_field("resolved_at", &self.resolved_at)?;
-        state.serialize_field("result_question_id", &self.result_question_id)?;
-        state.serialize_field("started_at", &self.started_at)?;
-        state.serialize_field("status_label", &self.status_label())?;
-        state.end()
+// Keep durable event serialization derived so new fields are preserved. Only
+// digest withdrawals need an engine-authored reason label for presentation.
+fn serialize_digest_event<S: Serializer>(event: &GatekeeperEvent, serializer: S) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct DigestEvent<'a> {
+        #[serde(flatten)]
+        event: &'a GatekeeperEvent,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        status_label: Option<String>,
     }
+    DigestEvent {
+        event,
+        status_label: (event.disposition == Some(GatekeeperDisposition::QuestionWithdrawn))
+            .then(|| event.status_label()),
+    }
+    .serialize(serializer)
 }
 
 impl GatekeeperEvent {
     /// `state` or `state/disposition` used in activity headlines. The digest
-    /// wire payload includes this as `status_label` so frontends do not keep a
-    /// second reason table.
+    /// wire payload includes this as `status_label` for withdrawals so frontends
+    /// do not keep a second reason table.
     pub fn status_label(&self) -> String {
         match self.disposition {
             Some(GatekeeperDisposition::QuestionWithdrawn) => {
@@ -865,6 +857,12 @@ mod tests {
             .build();
         assert_eq!(open.status_label(), open.state.to_string());
         assert_eq!(open.activity_timestamp(), "100");
+        let detail = GatekeeperEventDetail {
+            event: open,
+            actions: vec![],
+        };
+        let value = serde_json::to_value(&detail).unwrap();
+        assert!(value["event"].get("status_label").is_none());
 
         let withdrawn = GatekeeperEvent::builder()
             .id("gk_3")
@@ -885,9 +883,21 @@ mod tests {
             withdrawn.status_label(),
             "Withdrawn: the task cannot wait for this question"
         );
+        let mut withdrawn = withdrawn;
+        withdrawn.evaluation_attempts = 2;
         let value = serde_json::to_value(&withdrawn).unwrap();
+        assert_eq!(value["evaluation_attempts"], 2);
         assert_eq!(
-            value["status_label"],
+            serde_json::from_value::<GatekeeperEvent>(value.clone()).unwrap(),
+            withdrawn
+        );
+        let detail = GatekeeperEventDetail {
+            event: withdrawn,
+            actions: vec![],
+        };
+        let value = serde_json::to_value(&detail).unwrap();
+        assert_eq!(
+            value["event"]["status_label"],
             "Withdrawn: the task cannot wait for this question"
         );
     }

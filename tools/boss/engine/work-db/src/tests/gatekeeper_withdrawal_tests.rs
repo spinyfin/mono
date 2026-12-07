@@ -1,6 +1,6 @@
 use super::*;
 use crate::gatekeeper_guard::GatekeeperBinding;
-use boss_protocol::{ExecutionStatus, GatekeeperResolution};
+use boss_protocol::{AddDependencyInput, ExecutionStatus, FrontendRequest, GatekeeperResolution};
 
 #[test]
 fn withdrawn_question_terminalizes_event_and_refuses_all_resolutions() {
@@ -254,4 +254,79 @@ fn dismissing_an_evaluating_question_records_superseded_by_operator() {
     let stored = db.get_gatekeeper_event(&event.id).unwrap().unwrap();
     assert_eq!(stored.state, GatekeeperEventState::Resolved);
     assert_eq!(stored.disposition, Some(GatekeeperDisposition::SupersededByOperator));
+}
+
+#[test]
+fn matching_edge_added_during_evaluation_answers_and_queues_continuation() {
+    for coordinator in [false, true] {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let chore = create_test_chore(&db, product.id.clone(), "Wait during evaluation");
+        let prerequisite = create_test_chore(&db, product.id, "Prerequisite");
+        let execution = start_chore_execution(&db, &chore.id);
+        let mut question = sample_question("Wait for prerequisite?");
+        question.answer_type = OperatorAnswerType::LinkPrerequisiteTask {
+            existing_id: Some(prerequisite.id.clone()),
+            existing_pr: None,
+            work_item_id: prerequisite.id.clone(),
+            name: prerequisite.name.clone(),
+            pr_url: None,
+        };
+        submit_run_done_question(&db, &execution, &chore.id, &question, true, "edge-during-evaluation");
+        db.record_worker_awaiting_operator_answer(&execution, "Waiting for prerequisite", &question)
+            .unwrap()
+            .unwrap();
+        let event = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+        db.mark_gatekeeper_event_evaluating(&event.id, Some("session"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            load_task(&db, &chore.id).blocked_reason.as_deref(),
+            Some("awaiting_gatekeeper")
+        );
+        let binding = GatekeeperBinding {
+            event_id: event.id.clone(),
+            spawn_token: "session".into(),
+        };
+        let input = AddDependencyInput {
+            dependent: chore.id.clone(),
+            prerequisite: prerequisite.id.clone(),
+            relation: Some("blocks".into()),
+        };
+        if coordinator {
+            db.apply_gatekeeper_mutation(&binding, FrontendRequest::AddDependency { input }, |_| false)
+                .unwrap();
+        } else {
+            db.add_dependency(input).unwrap();
+        }
+        let questions = db.list_operator_questions(&chore.id).unwrap();
+        assert_eq!(questions.len(), 1);
+        assert_eq!(questions[0].status, OperatorQuestionStatus::Answered);
+        assert_eq!(questions[0].answer, Some(OperatorAnswer::YesNo { value: true }));
+        assert_eq!(questions[0].answered_by.as_deref(), Some("dependency_edge"));
+        let stored = db.get_gatekeeper_event(&event.id).unwrap().unwrap();
+        assert_eq!(stored.state, GatekeeperEventState::Resolved);
+        assert_eq!(stored.disposition, Some(GatekeeperDisposition::Answered));
+        assert_eq!(load_task(&db, &chore.id).blocked_reason.as_deref(), Some("dependency"));
+        let continuation = db.latest_execution_for_work_item(&chore.id).unwrap().unwrap();
+        assert_ne!(continuation.id, execution);
+        assert_eq!(continuation.status, ExecutionStatus::WaitingDependency);
+        assert_eq!(
+            db.resolve_gatekeeper_event(
+                &binding,
+                "Wait linked",
+                GatekeeperResolution::Answer {
+                    answer: Some(OperatorAnswer::YesNo { value: true }),
+                }
+            )
+            .unwrap_err()
+            .to_string(),
+            "The dependency edge already answered this event."
+        );
+        let actions = db.list_gatekeeper_actions_for_event(&event.id).unwrap();
+        assert_eq!(actions.len(), usize::from(coordinator));
+        if coordinator {
+            assert_eq!(actions[0].action_kind, GatekeeperActionKind::AddDependency);
+        }
+    }
 }

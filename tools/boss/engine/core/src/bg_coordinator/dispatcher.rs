@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use boss_engine_coordinator_chat::{IntentRecord, IntentRecordKind, read_intent_file_if_exists};
+use boss_engine_coordinator_chat::{IntentRecordKind, read_intent_file_if_exists};
 use boss_engine_design_docs::DesignDocsService;
 use boss_engine_storage_values::HandoffState;
 use boss_protocol::{GatekeeperDisposition, GatekeeperEvent, GatekeeperEventState};
@@ -286,24 +286,6 @@ impl BgCoordinatorDispatcher {
                 .emit_withdrawal_notice(session, event_id, idle, Some(intent_id))
                 .await;
         }
-        if let Some(event_id) = self.withdrawn_notice_to_replay(&session.record.generation_id, &records)? {
-            return self.emit_withdrawal_notice(session, &event_id, idle, None).await;
-        }
-        Ok(None)
-    }
-
-    fn withdrawn_notice_to_replay(&self, generation_id: &str, records: &[IntentRecord]) -> Result<Option<String>> {
-        for record in records.iter().rev() {
-            let IntentRecordKind::Queued { intent_id, text, .. } = &record.kind else {
-                continue;
-            };
-            let Some(event_id) = prompt_withdrawal_event_id(text) else {
-                continue;
-            };
-            if self.intent_withdrawn_before_dispatch(generation_id, *intent_id)? {
-                return Ok(Some(event_id.to_owned()));
-            }
-        }
         Ok(None)
     }
 
@@ -329,7 +311,8 @@ impl BgCoordinatorDispatcher {
         // Line 1 is a durable withdrawal identity so a restart's stale-prompt
         // filter keeps the notice (it is not an evaluating turn). Queue
         // acceptance is not by itself delivery across restarts; a notice
-        // withdrawn before dispatch is replayed by `withdrawn_notice_to_replay`.
+        // withdrawn before dispatch is replayed by the latest-intent branch in
+        // `notify_withdrawal`.
         session
             .service
             .queue_engine_prompt(format!(

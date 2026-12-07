@@ -308,7 +308,7 @@ struct GatekeeperEvent: Identifiable, Equatable, Hashable, Sendable {
     }
 
     var statusBadgeLabel: String {
-        if let statusLabel, !statusLabel.isEmpty {
+        if disposition == .questionWithdrawn, let statusLabel, !statusLabel.isEmpty {
             return statusLabel
         }
         if disposition == .questionWithdrawn {
