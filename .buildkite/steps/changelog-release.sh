@@ -219,18 +219,26 @@ _git_net() {
 
 # _git_unshallow — bounded unshallow with a shallow-repo check before each retry.
 _git_unshallow() {
-  local attempts=3 attempt
+  local attempts=3 backoff_secs=5 attempt rc=0
   for (( attempt = 1; attempt <= attempts; attempt++ )); do
     if ! git rev-parse --is-shallow-repository 2>/dev/null | grep -q true; then
       return 0
     fi
+    rc=0
     if _git_net 180 1 5 "git fetch --unshallow" fetch --unshallow origin; then
       if ! git rev-parse --is-shallow-repository 2>/dev/null | grep -q true; then
         return 0
       fi
+    else
+      rc=$?
+    fi
+    if (( attempt < attempts )); then
+      local delay=$(( attempt * backoff_secs ))
+      echo "[changelog-release] git fetch --unshallow attempt ${attempt}/${attempts} failed (exit ${rc}); retrying in ${delay}s" >&2
+      sleep "${delay}"
     fi
   done
-  echo "[changelog-release] git fetch --unshallow failed after ${attempts} attempts" >&2
+  echo "[changelog-release] git fetch --unshallow failed after ${attempts} attempts (last exit ${rc})" >&2
   return 1
 }
 
@@ -385,10 +393,10 @@ _resolve_tag_sha() {
   echo "${sha}"
 }
 
-# Confirmed HTTP 404 is "no such commit". Exhausted other errors abort.
+# Confirmed HTTP 404 or 422 ("No commit found") is "no such commit". Exhausted other errors abort.
 _gh_commit_sha() {
   local tag="$1" attempt rc=0 out="" err_file
-  err_file="$(mktemp)"
+  err_file="$(mktemp "${TMPDIR:-/tmp}/gh-commit-sha.XXXXXX")"
   for (( attempt = 1; attempt <= 3; attempt++ )); do
     if out="$(_exec_with_timeout 30 gh api "repos/${REPO}/commits/${tag}" --jq '.sha' 2>"${err_file}")"; then
       rm -f "${err_file}"
@@ -397,7 +405,7 @@ _gh_commit_sha() {
     else
       rc=$?
     fi
-    if grep -qiE 'http[[:space:]]*404|not found' "${err_file}"; then
+    if grep -qiE 'http[[:space:]]*(404|422)|not found|no commit found' "${err_file}"; then
       rm -f "${err_file}"
       echo ""
       return 0
