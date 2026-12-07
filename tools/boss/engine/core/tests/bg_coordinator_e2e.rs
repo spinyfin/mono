@@ -1250,20 +1250,34 @@ async fn user_description_edit_supersedes_an_in_flight_turn() -> Result<()> {
     }
 
     // Authenticated background coordinator peer attempts to overwrite it over
-    // the socket and is refused with GatekeeperSupersededByOperator.
+    // the socket after the human edit revoked its active-event authority.
     let mut bg = BossClient::connect_socket(stack.engine.socket_str()).await?;
-    match bg
-        .send_request(&FrontendRequest::UpdateWorkItem {
-            id: chore.id.clone(),
-            patch: Box::new(WorkItemPatch::builder().description("Overwrite user edit").build()),
-        })
-        .await?
-    {
-        FrontendEvent::GatekeeperSupersededByOperator { event_id: refused_id } => {
-            assert_eq!(refused_id, event_id);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match bg
+                .send_request(&FrontendRequest::UpdateWorkItem {
+                    id: chore.id.clone(),
+                    patch: Box::new(WorkItemPatch::builder().description("Overwrite user edit").build()),
+                })
+                .await?
+            {
+                FrontendEvent::GatekeeperSupersededByOperator { event_id: refused_id } => {
+                    assert_eq!(refused_id, event_id);
+                }
+                FrontendEvent::WorkerTierDenied { denial } => {
+                    assert_eq!(denial.verb, "UpdateWorkItem");
+                    assert_eq!(
+                        denial.reason,
+                        boss_protocol::WorkerTierDenialReason::BackgroundEventRequired
+                    );
+                    return Ok::<(), anyhow::Error>(());
+                }
+                other => return Err(anyhow!("expected superseded event or revoked authority, got {other:?}")),
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        other => return Err(anyhow!("expected GatekeeperSupersededByOperator, got {other:?}")),
-    }
+    })
+    .await??;
     host.finish_prompt(req_id);
 
     let event = db.get_gatekeeper_event(&event_id)?.unwrap();
