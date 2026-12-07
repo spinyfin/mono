@@ -703,6 +703,8 @@ pub enum FrontendRequest {
         run_id: String,
     },
 
+    /// Read-only redacted, fenced interactive coordinator chat for the background coordinator; see [`crate::CoordinatorConversationRequest`].
+    GetCoordinatorConversation(crate::CoordinatorConversationRequest),
     /// Read the stored coordinator session handoff (see
     /// [`CoordinatorHandoffView`]), or `None` when no coordinator session
     /// has ever written one. Backs `boss handoff show`. Replies with

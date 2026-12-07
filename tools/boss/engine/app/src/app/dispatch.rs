@@ -163,6 +163,9 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
             on_heap(|| conflict_resolution::handle_get_conflict_resolution(ctx, r))
         }
         r @ FrontendRequest::GetConflictRules { .. } => on_heap(|| conflict_rules::handle_get_conflict_rules(ctx, r)),
+        r @ FrontendRequest::GetCoordinatorConversation(_) => {
+            on_heap(|| coordinator_conversation::handle_get_coordinator_conversation(ctx, r))
+        }
         r @ FrontendRequest::GetCoordinatorHandoff { .. } => {
             on_heap(|| coordinator_handoff::handle_get_coordinator_handoff(ctx, r))
         }

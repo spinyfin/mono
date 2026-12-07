@@ -473,6 +473,87 @@ pub enum CoordinatorChatAgentStatus {
     Unknown,
 }
 
+/// Query parameters for [`crate::FrontendRequest::GetCoordinatorConversation`].
+/// Serialized flat beside `type` on the wire.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CoordinatorConversationRequest {
+    /// Opaque pagination cursor returned as `next_cursor` by a previous page
+    /// to fetch older entries within the same `--since` window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    /// Optional case-insensitive substring filter applied after redaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grep: Option<String>,
+    /// Maximum number of entries in this page (default 50, capped at 200).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// Optional response text byte ceiling (capped by the engine).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u32>,
+    /// Start of the window as Unix epoch seconds. Defaults to 24 hours ago.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_epoch_secs: Option<i64>,
+}
+
+/// Speaker role for a redacted interactive coordinator conversation entry
+/// returned by [`crate::FrontendRequest::GetCoordinatorConversation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordinatorConversationRole {
+    Owner,
+    Coordinator,
+    #[serde(other)]
+    Unknown,
+}
+
+impl CoordinatorConversationRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Coordinator => "coordinator",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// One redacted owner or coordinator conversational message returned to the
+/// background coordinator. Never carries tool calls, tool output, or system/hook text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CoordinatorConversationEntry {
+    pub role: CoordinatorConversationRole,
+    pub text: String,
+    pub timestamp: String,
+    #[serde(default)]
+    #[builder(default)]
+    pub truncated: bool,
+    pub ts_ms: u64,
+}
+
+/// One paged slice of the interactive coordinator's recent conversation,
+/// redacted and framed as untrusted data by the engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CoordinatorConversationPage {
+    #[serde(default)]
+    #[builder(default)]
+    pub entries: Vec<CoordinatorConversationEntry>,
+    pub fenced_text: String,
+    #[serde(default)]
+    #[builder(default)]
+    pub has_more: bool,
+    pub since_epoch_secs: i64,
+    #[serde(default)]
+    #[builder(default)]
+    pub total_matched: usize,
+    #[serde(default)]
+    #[builder(default)]
+    pub truncated_by_size: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

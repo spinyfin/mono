@@ -18,6 +18,7 @@
 //! fetches, and reconnects with replay. [`retention`] creates and prunes the
 //! per-generation directories the files live in.
 
+pub mod conversation;
 mod images;
 pub mod intent;
 pub mod queue;
@@ -39,6 +40,12 @@ mod reducer_tests;
 mod retention_tests;
 
 pub use boss_agent_host::journal::{Direction, WireRecord, read_records};
+pub use conversation::{
+    ConversationError, ConversationQuery, ConversationRedactor, DEFAULT_CONVERSATION_LIMIT,
+    DEFAULT_CONVERSATION_MAX_BYTES, DEFAULT_CONVERSATION_WINDOW_SECS, DefaultConversationRedactor, GenerationItems,
+    MAX_CONVERSATION_LIMIT, MAX_CONVERSATION_MAX_BYTES, MAX_SINGLE_ENTRY_BYTES, RedactionError,
+    build_conversation_page, load_archived_generations_since,
+};
 pub use intent::{
     IntentLog, IntentRecord, IntentRecordKind, REPLAY_READ_BUFFER_BYTES, WithdrawReason, read_intent_file,
     read_intent_file_if_exists, read_intent_records,

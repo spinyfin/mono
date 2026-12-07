@@ -163,6 +163,7 @@ mod automation_cmds;
 mod commands;
 mod comment_commands;
 mod conflict_rebase;
+mod coordinator;
 mod cost_cmds;
 mod data;
 mod decision_commands;
@@ -388,6 +389,10 @@ pub(crate) async fn run_cli(cli: Cli) -> Result<(), CliError> {
         Commands::Gatekeeper { command } => {
             let ctx = RunContext::from_flags(&cli.global)?;
             gatekeeper::run(command, &ctx).await
+        }
+        Commands::Coordinator { command } => {
+            let ctx = RunContext::from_flags(&cli.global)?;
+            coordinator::run_coordinator_command(command, &ctx).await
         }
         Commands::Guidance { command } => {
             let ctx = RunContext::from_flags(&cli.global)?;

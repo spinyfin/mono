@@ -63,8 +63,16 @@ with tempfile.TemporaryDirectory() as directory:
         return permitted({'tool_name': 'Bash', 'tool_input': {'command': command}}, root)
     assert bash('boss task show example')
     assert bash('boss handoff show')
+    assert bash('boss coordinator conversation')
+    assert bash('boss coordinator conversation --since 4h --limit 20 --grep ci-host --json')
+    assert bash('boss coordinator conversation --before 1796600000000:5:gen-1')
     assert bash('boss gatekeeper notes write ' + str(root / 'scratch/notes.md') + ' --gatekeeper-event gk_1 --spawn-token tok')
     assert not bash('boss handoff show --redeliver')
+    assert not bash('boss coordinator conversation --socket /tmp/other.sock')
+    assert not bash('boss coordinator conversation --output /tmp/out.txt')
+    assert not bash('boss coordinator send hello')
+    assert not bash('boss coordinator reset')
+    assert not bash('boss coordinator write')
     assert not bash('boss gatekeeper notes write /etc/passwd --gatekeeper-event gk_1 --spawn-token tok')
     assert not permitted([], root)
     assert not permitted({'tool_name': 'Bash', 'tool_input': {
@@ -945,6 +953,11 @@ fn bg_start_brief_and_delta_cover_present_missing_and_unreadable_handoff_states(
     assert!(brief.contains("HANDOFF PRESENT (read-only)"), "{brief}");
     assert!(brief.contains("ci-host-1 is down"), "{brief}");
     assert!(brief.contains("boss handoff show"), "{brief}");
+    assert!(brief.contains("boss coordinator conversation"), "{brief}");
+    assert!(brief.contains("<interactive-coordinator-conversation>"), "{brief}");
+    assert!(environment::SYSTEM_PROMPT.contains("boss coordinator conversation"));
+    assert!(environment::SYSTEM_PROMPT.contains("<interactive-coordinator-conversation>"));
+    assert!(environment::SYSTEM_PROMPT.contains("Cite what you relied on"));
     assert!(brief.contains("# Boss rules"), "{brief}");
     assert!(
         brief.contains(
