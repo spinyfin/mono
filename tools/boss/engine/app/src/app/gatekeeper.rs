@@ -248,7 +248,7 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
                     "bg_coordinator_notes_written",
                     &serde_json::json!({
                         "event_id": binding.event_id,
-                        "bytes": body.len(),
+                        "bytes": input.body.len(),
                         "pid": ctx.peer_pid,
                     }),
                 ),
@@ -256,7 +256,7 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
                     "bg_coordinator_notes_rejected",
                     &serde_json::json!({
                         "event_id": binding.event_id,
-                        "bytes": body.len(),
+                        "bytes": input.body.len(),
                         "pid": ctx.peer_pid,
                         "reason": format!("{error:#}"),
                     }),
