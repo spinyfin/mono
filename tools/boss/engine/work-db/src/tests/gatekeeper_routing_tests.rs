@@ -618,11 +618,12 @@ fn migration_preserves_existing_operator_questions_and_foreign_key_links() {
         crate::progression_candidates::drop_views(&conn).unwrap();
         conn.execute_batch(
             "DROP TRIGGER IF EXISTS gatekeeper_events_task_override;
+             DROP TRIGGER IF EXISTS gatekeeper_operator_dep_insert;
              DROP VIEW IF EXISTS open_operator_questions;
              DROP TABLE IF EXISTS operator_questions;
              DROP TABLE IF EXISTS gatekeeper_actions;
              DROP TABLE IF EXISTS gatekeeper_events;
-             DELETE FROM schema_migrations WHERE id IN ('20261203_2105_background_coordinator_gatekeeper', '20261204_2310_preserve_gatekeeper_questions');",
+             DELETE FROM schema_migrations WHERE id IN ('20261203_2105_background_coordinator_gatekeeper', '20261204_2310_preserve_gatekeeper_questions', '20261207_0028_gatekeeper_question_withdrawal');",
         )
         .unwrap();
         crate::pr_flow::migrate_operator_questions(&conn).unwrap();
@@ -654,6 +655,12 @@ fn migration_preserves_existing_operator_questions_and_foreign_key_links() {
     // Opening the database applies the migration in an immediate transaction with foreign keys enabled.
     let reopened = WorkDb::open(path).unwrap();
     let conn = reopened.connect().unwrap();
+    let dependency_trigger_restored: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'gatekeeper_operator_dep_insert')",
+        [],
+        |row| row.get(0),
+    ).unwrap();
+    assert!(dependency_trigger_restored);
     let (preserved_q, orig_json): (String, Option<String>) = conn
         .query_row(
             "SELECT question_json, original_question_json FROM operator_questions WHERE id = 'oq_legacy'",
