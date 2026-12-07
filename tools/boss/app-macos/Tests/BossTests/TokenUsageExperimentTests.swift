@@ -83,8 +83,18 @@ final class TokenUsageExperimentTests: XCTestCase {
             masterSwitchOn: true, experiments: [],
             outcomes: ExperimentOutcomes(
                 primaryStage: "pre_merge_review", experiment: "alpha",
-                arms: [ArmOutcomes(arm: "treatment", outcomes: treatment, byDriver: []),
-                       ArmOutcomes(arm: "control", outcomes: control, byDriver: [])],
+                arms: [
+                    ArmOutcomes(
+                        arm: "treatment",
+                        outcomes: treatment,
+                        byDriver: [DriverOutcomes(driver: "claude", outcomes: treatment)]
+                    ),
+                    ArmOutcomes(
+                        arm: "control",
+                        outcomes: control,
+                        byDriver: [DriverOutcomes(driver: "claude", outcomes: control)]
+                    ),
+                ],
                 comparable: true,
                 deltas: ExperimentOutcomeDeltas(stageTokens: [
                     StageTokens(stage: "pre_merge_review", meanTokensPerMergedFamily: -20),
@@ -100,18 +110,41 @@ final class TokenUsageExperimentTests: XCTestCase {
         let snapshot = ExperimentComparisonBuilder.buildExperiment(
             key: "alpha", usageReport: nil, outcomesReport: decoded, estimateUsd: false
         )
-        XCTAssertEqual(snapshot.outcomeRows[0].id, "outcome-stage-pre_merge_review")
-        XCTAssertEqual(snapshot.outcomeRows[1].id, "outcome-stage-filed_work")
-        XCTAssertEqual(Array(snapshot.outcomeRows.prefix(5).map(\.id)), [
-            "outcome-stage-pre_merge_review", "outcome-stage-filed_work",
-            "outcome-stage-review_finding_revision", "outcome-stage-ci_fix_revision",
-            "outcome-stage-automation_triage"
+        // Estimated-cost rows lead even when per-stage token rows are populated,
+        // in both the overall table and per-driver tables.
+        XCTAssertEqual(Array(snapshot.outcomeRows.prefix(3).map(\.id)), [
+            "outcome-estimated-usd-per-family",
+            "outcome-estimated-usd-per-family-median",
+            "outcome-estimated-usd-per-family-trimmed",
         ])
-        XCTAssertEqual(snapshot.outcomeRows[5].id, "outcome-tokens-per-family")
-        XCTAssertEqual(snapshot.outcomeRows[0].treatment.text, "40")
-        XCTAssertEqual(snapshot.outcomeRows[0].control.text, "60")
-        XCTAssertEqual(snapshot.outcomeRows[0].delta?.text, "-20")
-        XCTAssertEqual(snapshot.outcomeRows[0].displayedDeltaTone, .better)
+        XCTAssertEqual(Array(snapshot.outcomeRows[3..<13].map(\.id)), [
+            "outcome-stage-pre_merge_review-usd", "outcome-stage-pre_merge_review",
+            "outcome-stage-filed_work-usd", "outcome-stage-filed_work",
+            "outcome-stage-review_finding_revision-usd", "outcome-stage-review_finding_revision",
+            "outcome-stage-ci_fix_revision-usd", "outcome-stage-ci_fix_revision",
+            "outcome-stage-automation_triage-usd", "outcome-stage-automation_triage",
+        ])
+        XCTAssertEqual(
+            snapshot.driverBreakdowns.first?.rows.first?.id,
+            "outcome-estimated-usd-per-family"
+        )
+        XCTAssertEqual(
+            snapshot.driverBreakdowns.first?.rows[3].id,
+            "outcome-stage-pre_merge_review-usd"
+        )
+        XCTAssertEqual(
+            snapshot.driverBreakdowns.first?.rows[4].id,
+            "outcome-stage-pre_merge_review"
+        )
+        XCTAssertEqual(
+            snapshot.outcomeRows.first { $0.id == "outcome-tokens-per-family" }?.id,
+            "outcome-tokens-per-family"
+        )
+        let primaryTokens = snapshot.outcomeRows.first { $0.id == "outcome-stage-pre_merge_review" }
+        XCTAssertEqual(primaryTokens?.treatment.text, "40")
+        XCTAssertEqual(primaryTokens?.control.text, "60")
+        XCTAssertEqual(primaryTokens?.delta?.text, "-20")
+        XCTAssertEqual(primaryTokens?.displayedDeltaTone, .better)
 
         var legacy = try XCTUnwrap(wire as? [String: Any])
         legacy["outcomes"] = ["deltas": [:]]
@@ -124,7 +157,122 @@ final class TokenUsageExperimentTests: XCTestCase {
         let skippedStage = ExperimentComparisonBuilder.buildExperiment(
             key: "alpha", usageReport: nil, outcomesReport: skipped, estimateUsd: false
         )
-        XCTAssertEqual(skippedStage.outcomeRows[0].control.text, "0")
+        XCTAssertEqual(
+            skippedStage.outcomeRows.first { $0.id == "outcome-stage-pre_merge_review" }?.control.text,
+            "0"
+        )
+    }
+
+    func testPrimaryStageCostRowLeadsStageTokensWhenSignsDifferFromFamilyCost() throws {
+        var treatment = sampleMetrics(families: 16, merged: 16)
+        treatment.estimatedUsdPerMergedFamily = 10.00
+        treatment.tokensPerMergedFamily = 300_000
+        treatment.stageTokens = [
+            StageTokens(
+                stage: "filed_work",
+                meanTokensPerMergedFamily: 100_000,
+                meanEstimatedUsdPerMergedFamily: 2.00,
+                medianEstimatedUsdPerMergedFamily: 2.00
+            ),
+            StageTokens(
+                stage: "pre_merge_review",
+                meanTokensPerMergedFamily: 200_000,
+                meanEstimatedUsdPerMergedFamily: 8.00
+            ),
+        ]
+        var control = sampleMetrics(families: 16, merged: 16)
+        control.estimatedUsdPerMergedFamily = 6.00
+        control.tokensPerMergedFamily = 300_000
+        control.stageTokens = [
+            StageTokens(
+                stage: "filed_work",
+                meanTokensPerMergedFamily: 200_000,
+                meanEstimatedUsdPerMergedFamily: 4.00,
+                medianEstimatedUsdPerMergedFamily: 4.00
+            ),
+            StageTokens(
+                stage: "pre_merge_review",
+                meanTokensPerMergedFamily: 100_000,
+                meanEstimatedUsdPerMergedFamily: 2.00
+            ),
+        ]
+        let snapshot = ExperimentComparisonBuilder.buildExperiment(
+            key: "alpha",
+            usageReport: nil,
+            outcomesReport: ExperimentOutcomesReport(
+                masterSwitchOn: true,
+                experiments: [ExperimentListEntry(key: "alpha", state: "split")],
+                outcomes: ExperimentOutcomes(
+                    primaryStage: "filed_work",
+                    experiment: "alpha",
+                    arms: [
+                        ArmOutcomes(
+                            arm: "treatment",
+                            outcomes: treatment,
+                            byDriver: [DriverOutcomes(driver: "claude", outcomes: treatment)]
+                        ),
+                        ArmOutcomes(
+                            arm: "control",
+                            outcomes: control,
+                            byDriver: [DriverOutcomes(driver: "claude", outcomes: control)]
+                        ),
+                    ],
+                    comparable: true,
+                    minComparableFamilies: 15,
+                    deltas: ExperimentOutcomeDeltas(
+                        tokensPerMergedFamily: 0,
+                        stageTokens: [
+                            StageTokens(
+                                stage: "filed_work",
+                                meanTokensPerMergedFamily: -100_000,
+                                meanEstimatedUsdPerMergedFamily: -2.00
+                            ),
+                            StageTokens(
+                                stage: "pre_merge_review",
+                                meanTokensPerMergedFamily: 100_000,
+                                meanEstimatedUsdPerMergedFamily: 6.00
+                            ),
+                        ],
+                        estimatedUsdPerMergedFamily: 4.00
+                    ),
+                    pricingTableAsOf: "2026-11-27",
+                    byDriver: [
+                        DriverComparison(
+                            driver: "claude",
+                            comparable: true,
+                            deltas: ExperimentOutcomeDeltas(
+                                tokensPerMergedFamily: 0,
+                                stageTokens: [
+                                    StageTokens(
+                                        stage: "filed_work",
+                                        meanTokensPerMergedFamily: -100_000,
+                                        meanEstimatedUsdPerMergedFamily: -2.00
+                                    ),
+                                ],
+                                estimatedUsdPerMergedFamily: 4.00
+                            )
+                        )
+                    ]
+                )
+            ),
+            estimateUsd: false
+        )
+        XCTAssertEqual(snapshot.outcomeRows[0].delta?.text, "+est. $4.00")
+        let stageIds = snapshot.outcomeRows.map(\.id)
+        let primaryCost = try XCTUnwrap(stageIds.firstIndex(of: "outcome-stage-filed_work-usd"))
+        let primaryTokens = try XCTUnwrap(stageIds.firstIndex(of: "outcome-stage-filed_work"))
+        XCTAssertLessThan(primaryCost, primaryTokens)
+        XCTAssertEqual(snapshot.outcomeRows[primaryCost].delta?.text, "-est. $2.00")
+        XCTAssertEqual(snapshot.outcomeRows[primaryCost].displayedDeltaTone, .better)
+        XCTAssertEqual(snapshot.outcomeRows[0].displayedDeltaTone, .worse)
+        let driverIds = snapshot.driverBreakdowns.first?.rows.map(\.id) ?? []
+        let driverCost = try XCTUnwrap(driverIds.firstIndex(of: "outcome-stage-filed_work-usd"))
+        let driverTokens = try XCTUnwrap(driverIds.firstIndex(of: "outcome-stage-filed_work"))
+        XCTAssertLessThan(driverCost, driverTokens)
+        XCTAssertEqual(
+            snapshot.driverBreakdowns.first?.rows[driverCost].delta?.text,
+            "-est. $2.00"
+        )
     }
 
     // MARK: - Wire decoding
@@ -566,7 +714,8 @@ final class TokenUsageExperimentTests: XCTestCase {
     }
 
     func testOutcomeMetricCatalogDeclaresADirectionForEveryRow() {
-        XCTAssertEqual(FamilyOutcomeMetric.allCases.count, 14)
+        XCTAssertEqual(FamilyOutcomeMetric.allCases.count, 19)
+        XCTAssertEqual(FamilyOutcomeMetric.allCases[0], .estimatedUsdPerFinishedFamily)
         for metric in FamilyOutcomeMetric.allCases {
             _ = metric.betterWhen
             _ = metric.title
@@ -574,10 +723,15 @@ final class TokenUsageExperimentTests: XCTestCase {
         XCTAssertEqual(FamilyOutcomeMetric.mergeRate.betterWhen, .higher)
         XCTAssertEqual(FamilyOutcomeMetric.firstAttemptCiPassRate.betterWhen, .higher)
         for metric in [
-            FamilyOutcomeMetric.tokensPerFinishedFamily,
+            FamilyOutcomeMetric.estimatedUsdPerFinishedFamily,
+            .medianEstimatedUsdPerFinishedFamily,
+            .trimmedMeanEstimatedUsdPerFinishedFamily,
+            .tokensPerFinishedFamily,
             .medianTokensPerFinishedFamily,
             .trimmedMeanTokensPerFinishedFamily,
+            .inputTokensPerFinishedFamily,
             .outputTokensPerFinishedFamily,
+            .cacheCreationTokensPerFinishedFamily,
             .cacheReadTokensPerFinishedFamily,
             .revisionsPerFamily,
             .revisionsPerMergedPr,
@@ -589,6 +743,217 @@ final class TokenUsageExperimentTests: XCTestCase {
         ] {
             XCTAssertEqual(metric.betterWhen, .lower, metric.rowId)
         }
+    }
+
+    func testEstimatedCostLeadsOutcomeRowsAndIsLabelledAnEstimate() {
+        var treatment = sampleMetrics(families: 16, merged: 14)
+        treatment.estimatedUsdPerMergedFamily = 5.03
+        treatment.medianEstimatedUsdPerMergedFamily = 4.90
+        treatment.trimmedMeanEstimatedUsdPerMergedFamily = 4.95
+        treatment.unpricedRuns = 0
+        var control = sampleMetrics(families: 15, merged: 12)
+        control.estimatedUsdPerMergedFamily = 4.66
+        control.medianEstimatedUsdPerMergedFamily = 4.50
+        control.trimmedMeanEstimatedUsdPerMergedFamily = 4.55
+        let snapshot = ExperimentComparisonBuilder.buildExperiment(
+            key: "terse_worker_output_instructions",
+            usageReport: nil,
+            outcomesReport: ExperimentOutcomesReport(
+                masterSwitchOn: true,
+                experiments: [
+                    ExperimentListEntry(key: "terse_worker_output_instructions", state: "split"),
+                ],
+                outcomes: ExperimentOutcomes(
+                    experiment: "terse_worker_output_instructions",
+                    arms: [
+                        ArmOutcomes(arm: "treatment", outcomes: treatment, byDriver: []),
+                        ArmOutcomes(arm: "control", outcomes: control, byDriver: []),
+                    ],
+                    comparable: true,
+                    minComparableFamilies: 15,
+                    deltas: ExperimentOutcomeDeltas(
+                        tokensPerMergedFamily: 1_300_000.0,
+                        estimatedUsdPerMergedFamily: 0.37
+                    ),
+                    pricingTableAsOf: "2026-11-27"
+                )
+            ),
+            estimateUsd: false
+        )
+        XCTAssertEqual(snapshot.outcomeRows[0].id, "outcome-estimated-usd-per-family")
+        XCTAssertEqual(snapshot.outcomeRows[0].treatment.text, "est. $5.03")
+        XCTAssertEqual(snapshot.outcomeRows[0].control.text, "est. $4.66")
+        XCTAssertEqual(snapshot.outcomeRows[0].delta?.text, "+est. $0.37")
+        XCTAssertEqual(snapshot.outcomeRows[0].displayedDeltaTone, .worse)
+        XCTAssertEqual(snapshot.pricingTableAsOf, "2026-11-27")
+        XCTAssertEqual(
+            snapshot.outcomeRows.first { $0.id == "outcome-tokens-per-family" }?.delta?.text,
+            "+1,300,000"
+        )
+    }
+
+    func testCostDeltaIsUnknownWhenTheEngineWithholdsIt() {
+        var treatment = sampleMetrics(families: 16, merged: 14)
+        treatment.estimatedUsdPerMergedFamily = 5.03
+        treatment.unpricedRuns = 2
+        treatment.pricedRuns = 18
+        var control = sampleMetrics(families: 15, merged: 12)
+        control.estimatedUsdPerMergedFamily = 4.66
+        let snapshot = ExperimentComparisonBuilder.buildExperiment(
+            key: "alpha",
+            usageReport: nil,
+            outcomesReport: ExperimentOutcomesReport(
+                masterSwitchOn: true,
+                experiments: [ExperimentListEntry(key: "alpha", state: "split")],
+                outcomes: ExperimentOutcomes(
+                    experiment: "alpha",
+                    arms: [
+                        ArmOutcomes(arm: "treatment", outcomes: treatment, byDriver: []),
+                        ArmOutcomes(arm: "control", outcomes: control, byDriver: []),
+                    ],
+                    comparable: true,
+                    minComparableFamilies: 15,
+                    deltas: ExperimentOutcomeDeltas(tokensPerMergedFamily: 1_300_000.0),
+                    pricingTableAsOf: "2026-11-27",
+                    estimatedUsdNotComparableReason: "treatment has 2/20 unpriced runs (10%); need at most 5% unpriced per arm"
+                )
+            ),
+            estimateUsd: false
+        )
+        XCTAssertEqual(
+            snapshot.estimatedUsdNotComparableReason,
+            "treatment has 2/20 unpriced runs (10%); need at most 5% unpriced per arm"
+        )
+        XCTAssertEqual(snapshot.outcomeRows[0].id, "outcome-estimated-usd-per-family")
+        XCTAssertEqual(snapshot.outcomeRows[0].delta?.isUnknown, true)
+        XCTAssertEqual(snapshot.outcomeRows[0].displayedDeltaTone, .neutral)
+    }
+
+    func testAllUnpricedArmBelowGateAndAllUnpricedAffectedStageRetainCounts() {
+        var treatment = sampleMetrics(families: 5, merged: 4)
+        treatment.estimatedUsdPerMergedFamily = nil
+        treatment.unpricedRuns = 12
+        treatment.mergedFamiliesCostUnpriced = 4
+        treatment.affectedStageRuns = AffectedStageRunStats(
+            stage: "post_merge_review",
+            runs: 5,
+            runsMeasured: 5,
+            runsUnmeasured: 0,
+            meanTokensPerRun: 250_000,
+            medianTokensPerRun: 240_000,
+            runsPerQualifyingFamily: 1.0,
+            runsUnpriced: 5,
+            runsPriced: 0,
+            meanEstimatedUsdPerRun: nil,
+            medianEstimatedUsdPerRun: nil
+        )
+        var control = sampleMetrics(families: 4, merged: 3)
+        control.estimatedUsdPerMergedFamily = 3.20
+        control.affectedStageRuns = AffectedStageRunStats(
+            stage: "post_merge_review",
+            runs: 4,
+            runsMeasured: 4,
+            runsUnmeasured: 0,
+            meanTokensPerRun: 300_000,
+            medianTokensPerRun: 290_000,
+            runsPerQualifyingFamily: 1.0,
+            runsUnpriced: 0,
+            runsPriced: 4,
+            meanEstimatedUsdPerRun: 1.25,
+            medianEstimatedUsdPerRun: 1.20
+        )
+        let snapshot = ExperimentComparisonBuilder.buildExperiment(
+            key: "post_merge_review_slim",
+            usageReport: nil,
+            outcomesReport: ExperimentOutcomesReport(
+                masterSwitchOn: true,
+                experiments: [ExperimentListEntry(key: "post_merge_review_slim", state: "split")],
+                outcomes: ExperimentOutcomes(
+                    primaryStage: "post_merge_review",
+                    experiment: "post_merge_review_slim",
+                    arms: [
+                        ArmOutcomes(arm: "treatment", outcomes: treatment, byDriver: []),
+                        ArmOutcomes(arm: "control", outcomes: control, byDriver: []),
+                    ],
+                    comparable: false,
+                    minComparableFamilies: 15,
+                    notComparableReason: "treatment has 5 families and control has 4 families; need 15 per arm",
+                    pricingTableAsOf: "2026-11-27"
+                )
+            ),
+            estimateUsd: false
+        )
+        XCTAssertEqual(snapshot.outcomeRows[0].id, "outcome-estimated-usd-per-family")
+        XCTAssertTrue(snapshot.outcomeRows[0].treatment.isUnknown)
+        XCTAssertEqual(
+            snapshot.outcomeRows[0].treatment.annotation,
+            "unpriced (12 unpriced runs, 4 merged unpriced)"
+        )
+        let stageMeanUsd = snapshot.affectedStageRunRows.first { $0.id == "stage-runs-mean-usd" }
+        XCTAssertEqual(stageMeanUsd?.treatment.isUnknown, true)
+        XCTAssertEqual(stageMeanUsd?.treatment.annotation, "unpriced (5 unpriced runs)")
+    }
+
+    func testAffectedStageCostNotComparableReasonIsSurfacedOnSnapshot() {
+        var treatment = sampleMetrics(families: 16, merged: 14)
+        treatment.estimatedUsdPerMergedFamily = 4.00
+        treatment.affectedStageRuns = AffectedStageRunStats(
+            stage: "post_merge_review",
+            runs: 10,
+            runsMeasured: 10,
+            runsUnmeasured: 0,
+            runsUnpriced: 9,
+            runsPriced: 1,
+            meanEstimatedUsdPerRun: 0.80
+        )
+        var control = sampleMetrics(families: 16, merged: 14)
+        control.estimatedUsdPerMergedFamily = 5.00
+        control.affectedStageRuns = AffectedStageRunStats(
+            stage: "post_merge_review",
+            runs: 10,
+            runsMeasured: 10,
+            runsUnmeasured: 0,
+            runsUnpriced: 0,
+            runsPriced: 10,
+            meanEstimatedUsdPerRun: 1.00
+        )
+        let snapshot = ExperimentComparisonBuilder.buildExperiment(
+            key: "post_merge_review_slim",
+            usageReport: nil,
+            outcomesReport: ExperimentOutcomesReport(
+                masterSwitchOn: true,
+                experiments: [ExperimentListEntry(key: "post_merge_review_slim", state: "split")],
+                outcomes: ExperimentOutcomes(
+                    primaryStage: "post_merge_review",
+                    experiment: "post_merge_review_slim",
+                    arms: [
+                        ArmOutcomes(arm: "treatment", outcomes: treatment, byDriver: []),
+                        ArmOutcomes(arm: "control", outcomes: control, byDriver: []),
+                    ],
+                    comparable: true,
+                    minComparableFamilies: 15,
+                    deltas: ExperimentOutcomeDeltas(
+                        affectedStageRuns: AffectedStageRunDeltas(
+                            meanTokensPerRun: -50_000,
+                            estimatedUsdNotComparableReason: "treatment has 9/10 unpriced affected-stage runs (90%); need at most 5% unpriced per arm"
+                        ),
+                        estimatedUsdPerMergedFamily: -1.00
+                    ),
+                    pricingTableAsOf: "2026-11-27"
+                )
+            ),
+            estimateUsd: false
+        )
+        XCTAssertNil(snapshot.estimatedUsdNotComparableReason)
+        XCTAssertEqual(
+            snapshot.affectedStageRunCostNotComparableReason,
+            "treatment has 9/10 unpriced affected-stage runs (90%); need at most 5% unpriced per arm"
+        )
+        XCTAssertEqual(snapshot.outcomeRows[0].delta?.text, "-est. $1.00")
+        XCTAssertEqual(
+            snapshot.affectedStageRunRows.first { $0.id == "stage-runs-mean-usd" }?.delta?.isUnknown,
+            true
+        )
     }
 
     func testDisplayedDeltaToneUsesSignedNumberNotMagnitude() {
@@ -1464,15 +1829,25 @@ final class TokenUsageExperimentTests: XCTestCase {
         XCTAssertTrue(overall.supportsDriverSplit)
         XCTAssertEqual(overall.affectedStageRunRows.map(\.id), [
             "stage-runs-count",
+            "stage-runs-mean-usd",
+            "stage-runs-median-usd",
             "stage-runs-mean-tokens",
             "stage-runs-median-tokens",
             "stage-runs-per-qualifying-family",
         ])
         XCTAssertEqual(overall.affectedStageRunRows[0].treatment.text, "24")
         XCTAssertEqual(overall.affectedStageRunRows[0].treatment.annotation, "(22/24 measured)")
-        XCTAssertEqual(overall.affectedStageRunRows[1].delta?.text, "-200,000")
-        XCTAssertEqual(overall.affectedStageRunRows[1].displayedDeltaTone, .better)
-        XCTAssertEqual(overall.affectedStageRunRows[3].delta?.text, "-0.50")
+        let meanTokens = overall.affectedStageRunRows.first { $0.id == "stage-runs-mean-tokens" }
+        XCTAssertEqual(meanTokens?.delta?.text, "-200,000")
+        XCTAssertEqual(meanTokens?.displayedDeltaTone, .better)
+        XCTAssertEqual(
+            overall.affectedStageRunRows.first { $0.id == "stage-runs-per-qualifying-family" }?.delta?.text,
+            "-0.50"
+        )
+        XCTAssertEqual(
+            overall.affectedStageRunRows.first { $0.id == "stage-runs-mean-usd" }?.delta?.isUnknown,
+            true
+        )
 
         // Selecting driver filter "claude" switches to engine-computed claude cohort & gate.
         let claude = ExperimentComparisonBuilder.buildExperiment(
@@ -1497,5 +1872,191 @@ final class TokenUsageExperimentTests: XCTestCase {
         XCTAssertEqual(claude.affectedStageRunRows[0].treatment.text, "15")
         XCTAssertEqual(claude.affectedStageRunRows[0].control.text, "24")
         XCTAssertTrue(claude.outcomeSubtitle.contains("first driver: Claude"))
+    }
+
+    func testPerDriverAffectedStageRunCostDeltasAndPricingCoverageGate() throws {
+        func metricsWithStageRuns(
+            families: UInt64,
+            runs: UInt64,
+            priced: UInt64,
+            unpriced: UInt64,
+            meanUsd: Double?,
+            medianUsd: Double?,
+            meanTokens: Double,
+            medianTokens: Double,
+            runsPerFamily: Double
+        ) -> FamilyOutcomeMetrics {
+            FamilyOutcomeMetrics(
+                families: families,
+                affectedStageRuns: AffectedStageRunStats(
+                    stage: "ci_fix_revision",
+                    runs: runs,
+                    runsMeasured: runs,
+                    runsUnmeasured: 0,
+                    meanTokensPerRun: meanTokens,
+                    medianTokensPerRun: medianTokens,
+                    runsPerQualifyingFamily: runsPerFamily,
+                    runsUnpriced: unpriced,
+                    runsPriced: priced,
+                    meanEstimatedUsdPerRun: meanUsd,
+                    medianEstimatedUsdPerRun: medianUsd
+                ),
+                mergedFamilies: families,
+                mergeRate: 1.0,
+                estimatedUsdPerMergedFamily: 5.0
+            )
+        }
+
+        let codexReason = "treatment has 3/15 unpriced affected-stage runs (20%); need at most 5% unpriced per arm"
+        let report = ExperimentOutcomesReport(
+            masterSwitchOn: true,
+            experiments: [
+                ExperimentListEntry(
+                    key: "ci_fix_standard_tier",
+                    state: "split",
+                    lane: "worker_prompt",
+                    splits: true,
+                    primaryStage: "ci_fix_revision"
+                ),
+            ],
+            outcomes: ExperimentOutcomes(
+                primaryStage: "ci_fix_revision",
+                experiment: "ci_fix_standard_tier",
+                arms: [
+                    ArmOutcomes(
+                        arm: "treatment",
+                        outcomes: metricsWithStageRuns(
+                            families: 30, runs: 30, priced: 30, unpriced: 0,
+                            meanUsd: 1.60, medianUsd: 1.50, meanTokens: 300_000, medianTokens: 280_000, runsPerFamily: 1.0
+                        ),
+                        byDriver: [
+                            DriverOutcomes(
+                                driver: "claude",
+                                outcomes: metricsWithStageRuns(
+                                    families: 15, runs: 15, priced: 15, unpriced: 0,
+                                    meanUsd: 1.00, medianUsd: 0.90, meanTokens: 200_000, medianTokens: 180_000, runsPerFamily: 1.0
+                                )
+                            ),
+                            DriverOutcomes(
+                                driver: "codex",
+                                outcomes: metricsWithStageRuns(
+                                    families: 15, runs: 15, priced: 12, unpriced: 3,
+                                    meanUsd: 2.20, medianUsd: 2.10, meanTokens: 420_000, medianTokens: 400_000, runsPerFamily: 1.0
+                                )
+                            ),
+                        ]
+                    ),
+                    ArmOutcomes(
+                        arm: "control",
+                        outcomes: metricsWithStageRuns(
+                            families: 30, runs: 30, priced: 30, unpriced: 0,
+                            meanUsd: 2.00, medianUsd: 1.85, meanTokens: 400_000, medianTokens: 370_000, runsPerFamily: 1.25
+                        ),
+                        byDriver: [
+                            DriverOutcomes(
+                                driver: "claude",
+                                outcomes: metricsWithStageRuns(
+                                    families: 15, runs: 15, priced: 15, unpriced: 0,
+                                    meanUsd: 2.20, medianUsd: 2.00, meanTokens: 450_000, medianTokens: 380_000, runsPerFamily: 1.5
+                                )
+                            ),
+                            DriverOutcomes(
+                                driver: "codex",
+                                outcomes: metricsWithStageRuns(
+                                    families: 15, runs: 15, priced: 15, unpriced: 0,
+                                    meanUsd: 1.80, medianUsd: 1.70, meanTokens: 300_000, medianTokens: 300_000, runsPerFamily: 0.9
+                                )
+                            ),
+                        ]
+                    ),
+                ],
+                comparable: true,
+                minComparableFamilies: 15,
+                deltas: ExperimentOutcomeDeltas(
+                    affectedStageRuns: AffectedStageRunDeltas(
+                        meanTokensPerRun: -100_000,
+                        medianTokensPerRun: -90_000,
+                        runsPerQualifyingFamily: -0.25,
+                        meanEstimatedUsdPerRun: -0.40,
+                        medianEstimatedUsdPerRun: -0.35
+                    ),
+                    estimatedUsdPerMergedFamily: -0.50
+                ),
+                byDriver: [
+                    DriverComparison(
+                        driver: "claude",
+                        comparable: true,
+                        deltas: ExperimentOutcomeDeltas(
+                            affectedStageRuns: AffectedStageRunDeltas(
+                                meanTokensPerRun: -250_000,
+                                medianTokensPerRun: -200_000,
+                                runsPerQualifyingFamily: -0.50,
+                                meanEstimatedUsdPerRun: -1.20,
+                                medianEstimatedUsdPerRun: -1.10
+                            ),
+                            estimatedUsdPerMergedFamily: -1.10
+                        )
+                    ),
+                    DriverComparison(
+                        driver: "codex",
+                        comparable: true,
+                        deltas: ExperimentOutcomeDeltas(
+                            affectedStageRuns: AffectedStageRunDeltas(
+                                meanTokensPerRun: 120_000,
+                                medianTokensPerRun: 100_000,
+                                runsPerQualifyingFamily: 0.10,
+                                meanEstimatedUsdPerRun: nil,
+                                medianEstimatedUsdPerRun: nil,
+                                estimatedUsdNotComparableReason: codexReason
+                            ),
+                            estimatedUsdPerMergedFamily: 0.25
+                        )
+                    ),
+                ]
+            )
+        )
+
+        let snapshot = ExperimentComparisonBuilder.buildExperiment(
+            key: "ci_fix_standard_tier",
+            usageReport: nil,
+            outcomesReport: report,
+            estimateUsd: false
+        )
+
+        XCTAssertNil(snapshot.affectedStageRunCostNotComparableReason)
+        XCTAssertEqual(
+            snapshot.affectedStageRunRows.first { $0.id == "stage-runs-mean-usd" }?.delta?.text,
+            "-est. $0.40"
+        )
+
+        let claude = try XCTUnwrap(snapshot.driverBreakdowns.first { $0.driver == "claude" })
+        XCTAssertEqual(claude.affectedStageRunRows.map(\.id), [
+            "stage-runs-count",
+            "stage-runs-mean-usd",
+            "stage-runs-median-usd",
+            "stage-runs-mean-tokens",
+            "stage-runs-median-tokens",
+            "stage-runs-per-qualifying-family",
+        ])
+        XCTAssertNil(claude.affectedStageRunCostNotComparableReason)
+        let claudeMeanUsd = try XCTUnwrap(claude.affectedStageRunRows.first { $0.id == "stage-runs-mean-usd" })
+        XCTAssertEqual(claudeMeanUsd.treatment.text, "est. $1.00")
+        XCTAssertEqual(claudeMeanUsd.control.text, "est. $2.20")
+        XCTAssertEqual(claudeMeanUsd.delta?.text, "-est. $1.20")
+        XCTAssertEqual(claudeMeanUsd.displayedDeltaTone, .better)
+        XCTAssertEqual(
+            claude.affectedStageRunRows.first { $0.id == "stage-runs-median-usd" }?.delta?.text,
+            "-est. $1.10"
+        )
+
+        let codex = try XCTUnwrap(snapshot.driverBreakdowns.first { $0.driver == "codex" })
+        XCTAssertEqual(codex.affectedStageRunCostNotComparableReason, codexReason)
+        XCTAssertNil(codex.estimatedUsdNotComparableReason)
+        let codexMeanUsd = try XCTUnwrap(codex.affectedStageRunRows.first { $0.id == "stage-runs-mean-usd" })
+        XCTAssertEqual(codexMeanUsd.treatment.annotation, "3 unpriced runs")
+        XCTAssertEqual(codexMeanUsd.delta?.isUnknown, true)
+        let codexMeanTokens = try XCTUnwrap(codex.affectedStageRunRows.first { $0.id == "stage-runs-mean-tokens" })
+        XCTAssertEqual(codexMeanTokens.delta?.text, "+120,000")
+        XCTAssertEqual(codexMeanTokens.displayedDeltaTone, .worse)
     }
 }

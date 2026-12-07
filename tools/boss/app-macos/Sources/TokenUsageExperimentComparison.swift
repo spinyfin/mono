@@ -76,6 +76,10 @@ struct ExperimentDriverComparison: Identifiable, Equatable, Sendable {
     var controlFamilies: UInt64
     var showDeltaColumn: Bool = false
     var notComparableReason: String? = nil
+    var estimatedUsdNotComparableReason: String? = nil
+    var affectedStageRunSubtitle: String? = nil
+    var affectedStageRunCostNotComparableReason: String? = nil
+    var affectedStageRunRows: [ExperimentComparisonRow] = []
     var rows: [ExperimentComparisonRow]
 
     var id: String { driver }
@@ -105,12 +109,15 @@ struct ExperimentComparisonSnapshot: Equatable, Sendable {
     var usageRows: [ExperimentComparisonRow]
     var usageWarnings: [String]
     var affectedStageRunSubtitle: String? = nil
+    var affectedStageRunCostNotComparableReason: String? = nil
     var affectedStageRunRows: [ExperimentComparisonRow] = []
     var outcomeSubtitle: String
     var outcomeRows: [ExperimentComparisonRow]
     var comparable: Bool
     var showDeltaColumn: Bool
     var notComparableReason: String?
+    var pricingTableAsOf: String? = nil
+    var estimatedUsdNotComparableReason: String? = nil
     var supportsDriverSplit: Bool
     var availableDrivers: [String] = []
     var selectedDriverFilter: String? = nil
@@ -275,6 +282,46 @@ extension TokenUsageFormatter {
         return .known("\(sign)\(grouped(magnitude))")
     }
 
+    /// List-price estimate per merged family (or per affected-stage run).
+    /// Unpriced counts are preserved both when an estimate is present and when
+    /// all runs are unpriced, never shown as `$0.00`.
+    static func estimatedUsdPerFamily(
+        _ value: Double?,
+        unpricedRuns: UInt64 = 0,
+        unpricedMerged: UInt64 = 0,
+        includeMergedUnpriced: Bool = true,
+        unknownReason: String = "unknown"
+    ) -> Figure {
+        let unpricedNote: String? = if unpricedRuns > 0 || (includeMergedUnpriced && unpricedMerged > 0) {
+            if includeMergedUnpriced {
+                "\(unpricedRuns) unpriced runs, \(unpricedMerged) merged unpriced"
+            } else {
+                "\(unpricedRuns) unpriced runs"
+            }
+        } else {
+            nil
+        }
+        guard let value else {
+            if let unpricedNote {
+                return .unknown("unpriced (\(unpricedNote))")
+            }
+            return .unknown(unknownReason)
+        }
+        var figure = Figure.known(usdAmount(value))
+        figure.annotation = unpricedNote
+        return figure
+    }
+
+    /// Signed estimated-USD delta (`+est. $1.23`, `-est. $0.40`, `est. $0.00`).
+    static func signedUsdDelta(_ value: Double?) -> Figure {
+        guard let value else { return .unknown("unknown") }
+        if abs(value) < 0.005 {
+            return .known(usdAmount(0))
+        }
+        let sign = value > 0 ? "+" : "-"
+        return .known("\(sign)\(usdAmount(abs(value)))")
+    }
+
     /// Signed duration delta in seconds (`-15m`, `+1h 5m`, `0s`).
     static func signedDurationSecondsDelta(_ value: Double?) -> Figure {
         guard let value else { return .unknown("unknown") }
@@ -426,6 +473,7 @@ enum ExperimentComparisonBuilder {
         let comparable: Bool
         let deltas: ExperimentOutcomeDeltas?
         let notComparableReason: String?
+        let estimatedUsdNotComparableReason: String?
         if let activeDriver {
             let emptyCohort = FamilyOutcomeMetrics(
                 families: 0,
@@ -450,6 +498,9 @@ enum ExperimentComparisonBuilder {
             } else {
                 notComparableReason = nil
             }
+            estimatedUsdNotComparableReason = comparable
+                ? driverComparison?.estimatedUsdNotComparableReason
+                : nil
         } else {
             treatmentMetrics = treatmentOutcomeArm?.outcomes
             controlMetrics = controlOutcomeArm?.outcomes
@@ -461,6 +512,9 @@ enum ExperimentComparisonBuilder {
             } else {
                 notComparableReason = nil
             }
+            estimatedUsdNotComparableReason = comparable
+                ? matchedOutcomes?.estimatedUsdNotComparableReason
+                : nil
         }
 
         let usage = buildUsageRows(
@@ -545,12 +599,15 @@ enum ExperimentComparisonBuilder {
             usageRows: usage.rows,
             usageWarnings: usage.warnings,
             affectedStageRunSubtitle: affectedStageRuns.subtitle,
+            affectedStageRunCostNotComparableReason: affectedStageRuns.costNotComparableReason,
             affectedStageRunRows: affectedStageRuns.rows,
             outcomeSubtitle: outcomeSubtitle,
             outcomeRows: outcomeRows,
             comparable: comparable,
             showDeltaColumn: deltas != nil,
             notComparableReason: notComparableReason,
+            pricingTableAsOf: matchedOutcomes?.pricingTableAsOf,
+            estimatedUsdNotComparableReason: estimatedUsdNotComparableReason,
             supportsDriverSplit: activeDriver == nil,
             availableDrivers: availableDrivers,
             selectedDriverFilter: activeDriver,
@@ -1017,9 +1074,9 @@ enum ExperimentComparisonBuilder {
         control: AffectedStageRunStats?,
         deltas: AffectedStageRunDeltas?,
         hasDeltas: Bool
-    ) -> (subtitle: String?, rows: [ExperimentComparisonRow]) {
+    ) -> (subtitle: String?, costNotComparableReason: String?, rows: [ExperimentComparisonRow]) {
         guard let stage = treatment?.stage ?? control?.stage else {
-            return (nil, [])
+            return (nil, nil, [])
         }
         let predicate = treatment?.predicateLabel ?? control?.predicateLabel
         let subtitle = if let predicate {
@@ -1042,6 +1099,18 @@ enum ExperimentComparisonBuilder {
                 unknownReason: "no measured runs"
             )
         }
+        func usdPerRunFigure(_ value: Double?, stats: AffectedStageRunStats?) -> TokenUsageFormatter.Figure {
+            if let stats, stats.runs == 0 {
+                return .unknown("no runs")
+            }
+            return TokenUsageFormatter.estimatedUsdPerFamily(
+                value,
+                unpricedRuns: stats?.runsUnpriced ?? 0,
+                unpricedMerged: 0,
+                includeMergedUnpriced: false,
+                unknownReason: "no priced runs"
+            )
+        }
         let rows: [ExperimentComparisonRow] = [
             ExperimentComparisonRow(
                 id: "stage-runs-count",
@@ -1050,6 +1119,24 @@ enum ExperimentComparisonBuilder {
                 treatment: runCountFigure(treatment),
                 control: runCountFigure(control),
                 delta: hasDeltas ? .unknown("—") : nil
+            ),
+            ExperimentComparisonRow(
+                id: "stage-runs-mean-usd",
+                metric: "Mean estimated cost per affected run",
+                detail: "API-equivalent list price over priced runs in \(stage); not billing",
+                treatment: usdPerRunFigure(treatment?.meanEstimatedUsdPerRun, stats: treatment),
+                control: usdPerRunFigure(control?.meanEstimatedUsdPerRun, stats: control),
+                delta: hasDeltas ? TokenUsageFormatter.signedUsdDelta(deltas?.meanEstimatedUsdPerRun) : nil,
+                betterWhen: .lower
+            ),
+            ExperimentComparisonRow(
+                id: "stage-runs-median-usd",
+                metric: "Median estimated cost per affected run",
+                detail: "Over priced runs in \(stage)",
+                treatment: usdPerRunFigure(treatment?.medianEstimatedUsdPerRun, stats: treatment),
+                control: usdPerRunFigure(control?.medianEstimatedUsdPerRun, stats: control),
+                delta: hasDeltas ? TokenUsageFormatter.signedUsdDelta(deltas?.medianEstimatedUsdPerRun) : nil,
+                betterWhen: .lower
             ),
             ExperimentComparisonRow(
                 id: "stage-runs-mean-tokens",
@@ -1085,7 +1172,7 @@ enum ExperimentComparisonBuilder {
                 betterWhen: .lower
             ),
         ]
-        return (subtitle, rows)
+        return (subtitle, hasDeltas ? deltas?.estimatedUsdNotComparableReason : nil, rows)
     }
 
     // MARK: - Outcome section
@@ -1105,11 +1192,34 @@ enum ExperimentComparisonBuilder {
             orderedStages.removeAll { $0 == primaryStage }
             orderedStages.insert(primaryStage, at: 0)
         }
-        let stageRows = orderedStages.map { stage in
+        let stageRows = orderedStages.flatMap { stage -> [ExperimentComparisonRow] in
             let t = treatment?.stageTokens.first { $0.stage == stage }
             let c = control?.stageTokens.first { $0.stage == stage }
             let d = deltas?.stageTokens.first { $0.stage == stage }
-            return ExperimentComparisonRow(
+            let stageCost = ExperimentComparisonRow(
+                id: "outcome-stage-\(stage)-usd",
+                metric: "\(stage) estimated cost per finished family",
+                detail: stage == primaryStage
+                    ? "Primary stage; API-equivalent list-price estimate over fully priced merged families"
+                    : "API-equivalent list-price estimate over fully priced merged families",
+                treatment: TokenUsageFormatter.estimatedUsdPerFamily(
+                    t?.meanEstimatedUsdPerMergedFamily
+                        ?? (treatment?.estimatedUsdPerMergedFamily != nil ? 0 : nil),
+                    unpricedRuns: treatment?.unpricedRuns ?? 0,
+                    unpricedMerged: treatment?.mergedFamiliesCostUnpriced ?? 0,
+                    unknownReason: reasons.noMerged
+                ),
+                control: TokenUsageFormatter.estimatedUsdPerFamily(
+                    c?.meanEstimatedUsdPerMergedFamily
+                        ?? (control?.estimatedUsdPerMergedFamily != nil ? 0 : nil),
+                    unpricedRuns: control?.unpricedRuns ?? 0,
+                    unpricedMerged: control?.mergedFamiliesCostUnpriced ?? 0,
+                    unknownReason: reasons.noMerged
+                ),
+                delta: hasDeltas ? TokenUsageFormatter.signedUsdDelta(d?.meanEstimatedUsdPerMergedFamily) : nil,
+                betterWhen: .lower
+            )
+            let stageTokens = ExperimentComparisonRow(
                 id: "outcome-stage-\(stage)",
                 metric: "\(stage) tokens per finished family",
                 detail: stage == primaryStage
@@ -1128,8 +1238,15 @@ enum ExperimentComparisonBuilder {
                 delta: hasDeltas ? TokenUsageFormatter.signedTokenDelta(d?.meanTokensPerMergedFamily) : nil,
                 betterWhen: .lower
             )
+            return [stageCost, stageTokens]
         }
-        return stageRows + FamilyOutcomeMetric.allCases.map { metric in
+        let costMetrics: [FamilyOutcomeMetric] = [
+            .estimatedUsdPerFinishedFamily,
+            .medianEstimatedUsdPerFinishedFamily,
+            .trimmedMeanEstimatedUsdPerFinishedFamily,
+        ]
+        let otherMetrics = FamilyOutcomeMetric.allCases.filter { !costMetrics.contains($0) }
+        func makeRow(_ metric: FamilyOutcomeMetric) -> ExperimentComparisonRow {
             ExperimentComparisonRow(
                 id: metric.rowId,
                 metric: metric.title,
@@ -1140,6 +1257,7 @@ enum ExperimentComparisonBuilder {
                 betterWhen: metric.betterWhen
             )
         }
+        return costMetrics.map(makeRow) + stageRows + otherMetrics.map(makeRow)
     }
 
     private static func buildDriverBreakdowns(
@@ -1157,6 +1275,12 @@ enum ExperimentComparisonBuilder {
             let c = controlByDriver[driver]
             let comparison = comparisonByDriver[driver]
             let deltas = comparison.flatMap { $0.comparable ? $0.deltas : nil }
+            let affectedStageRuns = buildAffectedStageRunSection(
+                treatment: t?.affectedStageRuns,
+                control: c?.affectedStageRuns,
+                deltas: deltas?.affectedStageRuns,
+                hasDeltas: deltas != nil
+            )
             return ExperimentDriverComparison(
                 driver: driver,
                 label: TokenUsageFormatter.experimentDriverLabel(driver),
@@ -1164,6 +1288,12 @@ enum ExperimentComparisonBuilder {
                 controlFamilies: c?.families ?? 0,
                 showDeltaColumn: deltas != nil,
                 notComparableReason: comparison?.comparable == true ? nil : comparison?.notComparableReason,
+                estimatedUsdNotComparableReason: comparison?.comparable == true
+                    ? comparison?.estimatedUsdNotComparableReason
+                    : nil,
+                affectedStageRunSubtitle: affectedStageRuns.subtitle,
+                affectedStageRunCostNotComparableReason: affectedStageRuns.costNotComparableReason,
+                affectedStageRunRows: affectedStageRuns.rows,
                 rows: buildOutcomeRows(treatment: t, control: c, deltas: deltas, primaryStage: primaryStage)
             )
         }

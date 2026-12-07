@@ -43,10 +43,15 @@ enum OutcomeDeltaTone: Equatable, Sendable {
 /// One PR-family outcome row. The exhaustive `betterWhen` switch is the
 /// single place a new metric must declare whether lower or higher is better.
 enum FamilyOutcomeMetric: String, CaseIterable, Equatable, Sendable {
+    case estimatedUsdPerFinishedFamily = "outcome-estimated-usd-per-family"
+    case medianEstimatedUsdPerFinishedFamily = "outcome-estimated-usd-per-family-median"
+    case trimmedMeanEstimatedUsdPerFinishedFamily = "outcome-estimated-usd-per-family-trimmed"
     case tokensPerFinishedFamily = "outcome-tokens-per-family"
     case medianTokensPerFinishedFamily = "outcome-tokens-per-family-median"
     case trimmedMeanTokensPerFinishedFamily = "outcome-tokens-per-family-trimmed"
+    case inputTokensPerFinishedFamily = "outcome-input-tokens-per-family"
     case outputTokensPerFinishedFamily = "outcome-output-tokens-per-family"
+    case cacheCreationTokensPerFinishedFamily = "outcome-cache-creation-tokens-per-family"
     case cacheReadTokensPerFinishedFamily = "outcome-cache-read-tokens-per-family"
     case mergeRate = "outcome-merge-rate"
     case revisionsPerFamily = "outcome-revisions-per-family"
@@ -62,10 +67,15 @@ enum FamilyOutcomeMetric: String, CaseIterable, Equatable, Sendable {
 
     var title: String {
         switch self {
+        case .estimatedUsdPerFinishedFamily: return "Estimated cost per finished family"
+        case .medianEstimatedUsdPerFinishedFamily: return "Estimated cost per finished family (median)"
+        case .trimmedMeanEstimatedUsdPerFinishedFamily: return "Estimated cost per finished family (trimmed mean)"
         case .tokensPerFinishedFamily: return "Tokens per finished family"
         case .medianTokensPerFinishedFamily: return "Tokens per finished family (median)"
         case .trimmedMeanTokensPerFinishedFamily: return "Tokens per finished family (trimmed mean)"
+        case .inputTokensPerFinishedFamily: return "Input tokens per finished family"
         case .outputTokensPerFinishedFamily: return "Output tokens per finished family"
+        case .cacheCreationTokensPerFinishedFamily: return "Cache-creation tokens per finished family"
         case .cacheReadTokensPerFinishedFamily: return "Cache-read tokens per finished family"
         case .mergeRate: return "Merge rate"
         case .revisionsPerFamily: return "Revisions per family"
@@ -81,14 +91,24 @@ enum FamilyOutcomeMetric: String, CaseIterable, Equatable, Sendable {
 
     var detail: String? {
         switch self {
+        case .estimatedUsdPerFinishedFamily:
+            return "API-equivalent list-price estimate over fully priced merged families; not billing"
+        case .medianEstimatedUsdPerFinishedFamily:
+            return "Median of the same per-family list-price estimates"
+        case .trimmedMeanEstimatedUsdPerFinishedFamily:
+            return "Mean after trimming 10% from each tail of the per-family estimates"
         case .tokensPerFinishedFamily:
             return "Mean tokens over fully measured merged families (revisions included)"
         case .medianTokensPerFinishedFamily:
             return "Median over fully measured merged families"
         case .trimmedMeanTokensPerFinishedFamily:
             return "Mean after trimming 10% from each tail (plain mean below ten families)"
+        case .inputTokensPerFinishedFamily:
+            return "Mean input tokens over merged families whose every run recorded input tokens"
         case .outputTokensPerFinishedFamily:
             return "Mean output tokens over merged families whose every run recorded output tokens"
+        case .cacheCreationTokensPerFinishedFamily:
+            return "Mean cache-creation tokens over merged families whose every run recorded cache writes"
         case .cacheReadTokensPerFinishedFamily:
             return "Mean cache-read tokens over merged families whose every run recorded cache reads"
         case .revisionsPerFamily:
@@ -105,8 +125,11 @@ enum FamilyOutcomeMetric: String, CaseIterable, Equatable, Sendable {
         switch self {
         case .mergeRate, .firstAttemptCiPassRate:
             return .higher
-        case .tokensPerFinishedFamily, .medianTokensPerFinishedFamily, .trimmedMeanTokensPerFinishedFamily,
-             .outputTokensPerFinishedFamily, .cacheReadTokensPerFinishedFamily,
+        case .estimatedUsdPerFinishedFamily, .medianEstimatedUsdPerFinishedFamily,
+             .trimmedMeanEstimatedUsdPerFinishedFamily,
+             .tokensPerFinishedFamily, .medianTokensPerFinishedFamily, .trimmedMeanTokensPerFinishedFamily,
+             .inputTokensPerFinishedFamily, .outputTokensPerFinishedFamily,
+             .cacheCreationTokensPerFinishedFamily, .cacheReadTokensPerFinishedFamily,
              .revisionsPerFamily, .revisionsPerMergedPr, .reviewFindingsPerPr, .reviewBatchesPerPr,
              .ciFixLoopsPerFamily, .medianTimeToMerge, .postMergeFollowupsPerMergedPr:
             return .lower
@@ -118,6 +141,27 @@ enum FamilyOutcomeMetric: String, CaseIterable, Equatable, Sendable {
         reasons: OutcomeUnknownReasons
     ) -> TokenUsageFormatter.Figure {
         switch self {
+        case .estimatedUsdPerFinishedFamily:
+            return TokenUsageFormatter.estimatedUsdPerFamily(
+                metrics?.estimatedUsdPerMergedFamily,
+                unpricedRuns: metrics?.unpricedRuns ?? 0,
+                unpricedMerged: metrics?.mergedFamiliesCostUnpriced ?? 0,
+                unknownReason: reasons.noMerged
+            )
+        case .medianEstimatedUsdPerFinishedFamily:
+            return TokenUsageFormatter.estimatedUsdPerFamily(
+                metrics?.medianEstimatedUsdPerMergedFamily,
+                unpricedRuns: metrics?.unpricedRuns ?? 0,
+                unpricedMerged: metrics?.mergedFamiliesCostUnpriced ?? 0,
+                unknownReason: reasons.noMerged
+            )
+        case .trimmedMeanEstimatedUsdPerFinishedFamily:
+            return TokenUsageFormatter.estimatedUsdPerFamily(
+                metrics?.trimmedMeanEstimatedUsdPerMergedFamily,
+                unpricedRuns: metrics?.unpricedRuns ?? 0,
+                unpricedMerged: metrics?.mergedFamiliesCostUnpriced ?? 0,
+                unknownReason: reasons.noMerged
+            )
         case .tokensPerFinishedFamily:
             return TokenUsageFormatter.tokensPerFamily(
                 metrics?.tokensPerMergedFamily,
@@ -136,10 +180,22 @@ enum FamilyOutcomeMetric: String, CaseIterable, Equatable, Sendable {
                 unmeasuredMerged: metrics?.mergedFamiliesTokensUnmeasured ?? 0,
                 unknownReason: reasons.noMerged
             )
+        case .inputTokensPerFinishedFamily:
+            return TokenUsageFormatter.tokensPerFamily(
+                metrics?.inputTokensPerMergedFamily,
+                unmeasuredMerged: metrics?.mergedFamiliesInputTokensUnmeasured ?? 0,
+                unknownReason: reasons.noMerged
+            )
         case .outputTokensPerFinishedFamily:
             return TokenUsageFormatter.tokensPerFamily(
                 metrics?.outputTokensPerMergedFamily,
                 unmeasuredMerged: metrics?.mergedFamiliesOutputTokensUnmeasured ?? 0,
+                unknownReason: reasons.noMerged
+            )
+        case .cacheCreationTokensPerFinishedFamily:
+            return TokenUsageFormatter.tokensPerFamily(
+                metrics?.cacheCreationTokensPerMergedFamily,
+                unmeasuredMerged: metrics?.mergedFamiliesCacheCreationTokensUnmeasured ?? 0,
                 unknownReason: reasons.noMerged
             )
         case .cacheReadTokensPerFinishedFamily:
@@ -208,14 +264,24 @@ enum FamilyOutcomeMetric: String, CaseIterable, Equatable, Sendable {
 
     func deltaFigure(from deltas: ExperimentOutcomeDeltas?) -> TokenUsageFormatter.Figure {
         switch self {
+        case .estimatedUsdPerFinishedFamily:
+            return TokenUsageFormatter.signedUsdDelta(deltas?.estimatedUsdPerMergedFamily)
+        case .medianEstimatedUsdPerFinishedFamily:
+            return TokenUsageFormatter.signedUsdDelta(deltas?.medianEstimatedUsdPerMergedFamily)
+        case .trimmedMeanEstimatedUsdPerFinishedFamily:
+            return TokenUsageFormatter.signedUsdDelta(deltas?.trimmedMeanEstimatedUsdPerMergedFamily)
         case .tokensPerFinishedFamily:
             return TokenUsageFormatter.signedTokenDelta(deltas?.tokensPerMergedFamily)
         case .medianTokensPerFinishedFamily:
             return TokenUsageFormatter.signedTokenDelta(deltas?.medianTokensPerMergedFamily)
         case .trimmedMeanTokensPerFinishedFamily:
             return TokenUsageFormatter.signedTokenDelta(deltas?.trimmedMeanTokensPerMergedFamily)
+        case .inputTokensPerFinishedFamily:
+            return TokenUsageFormatter.signedTokenDelta(deltas?.inputTokensPerMergedFamily)
         case .outputTokensPerFinishedFamily:
             return TokenUsageFormatter.signedTokenDelta(deltas?.outputTokensPerMergedFamily)
+        case .cacheCreationTokensPerFinishedFamily:
+            return TokenUsageFormatter.signedTokenDelta(deltas?.cacheCreationTokensPerMergedFamily)
         case .cacheReadTokensPerFinishedFamily:
             return TokenUsageFormatter.signedTokenDelta(deltas?.cacheReadTokensPerMergedFamily)
         case .mergeRate:

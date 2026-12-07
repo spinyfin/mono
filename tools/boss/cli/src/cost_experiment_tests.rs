@@ -40,12 +40,14 @@ fn outcome_metrics(families: u64, merged: u64, tokens: Option<f64>) -> boss_prot
         .stage_tokens(
             tokens
                 .map(|tokens| {
-                    vec![boss_protocol::StageTokens {
-                        stage: "filed_work".to_owned(),
-                        total_tokens: tokens as u64,
-                        mean_tokens_per_merged_family: Some(tokens),
-                        median_tokens_per_merged_family: Some(tokens / 2.0),
-                    }]
+                    vec![
+                        boss_protocol::StageTokens::builder()
+                            .stage("filed_work")
+                            .total_tokens(tokens as u64)
+                            .mean_tokens_per_merged_family(tokens)
+                            .median_tokens_per_merged_family(tokens / 2.0)
+                            .build(),
+                    ]
                 })
                 .unwrap_or_default(),
         )
@@ -105,6 +107,7 @@ fn experiment_report(experiment: Option<&str>, master: bool) -> boss_protocol::E
             .maybe_not_comparable_reason(
                 experiment.map(|_| "treatment has 10 families and control has 0 families; need 15 per arm".to_owned()),
             )
+            .pricing_table_as_of("2026-11-27")
             .notes(vec!["A note.".to_owned()])
             .build(),
     }
@@ -145,13 +148,24 @@ fn an_experiment_prints_each_arm_by_driver_and_what_was_left_out() {
     let text = lines.join("\n");
     assert!(text.contains("Outcomes of batched_search:"), "{text}");
     assert!(
-        text.contains("treatment: 10 families, 4 merged (40.0%); first CI passes 5/10 (50.0%); CI-fix loops/family 1.00 (median 1.00); median time to merge 15m; median time to ready 10m; revisions/family 2.00; revisions/merged PR 1.50"),
+        text.contains(
+            "Estimated cost is API-equivalent list price from the engine pricing table (as of 2026-11-27), not billing."
+        ),
+        "{text}"
+    );
+    assert!(text.contains("treatment: 10 families, 4 merged (40.0%)"), "{text}");
+    assert!(
+        text.contains("estimated cost/merged family unknown (median unknown, trimmed mean unknown) [ESTIMATE, API list price as of 2026-11-27, not billing]"),
+        "{text}"
+    );
+    assert!(
+        text.contains("first CI passes 5/10 (50.0%); CI-fix loops/family 1.00 (median 1.00); median time to merge 15m; median time to ready 10m; revisions/family 2.00; revisions/merged PR 1.50"),
         "{text}"
     );
     assert!(text.contains("tokens/merged family 1,234,567"), "{text}");
     assert!(text.contains("(median 617,284, trimmed mean 925,925)"), "{text}");
-    assert!(text.contains("output tokens/merged family 61,728"), "{text}");
-    assert!(text.contains("cache-read tokens/merged family 987,654"), "{text}");
+    assert!(text.contains("output 61,728"), "{text}");
+    assert!(text.contains("cache-read 987,654"), "{text}");
     assert!(
         text.contains("tokens/merged family by stage: filed_work 1,234,567 (median 617,284)"),
         "{text}"
@@ -174,14 +188,8 @@ fn an_experiment_prints_each_arm_by_driver_and_what_was_left_out() {
         text.contains("tokens/merged family unknown (2 merged unmeasured)"),
         "{text}"
     );
-    assert!(
-        text.contains("output tokens/merged family unknown (2 merged unmeasured)"),
-        "{text}"
-    );
-    assert!(
-        text.contains("cache-read tokens/merged family unknown (2 merged unmeasured)"),
-        "{text}"
-    );
+    assert!(text.contains("output unknown (2 merged unmeasured)"), "{text}");
+    assert!(text.contains("cache-read unknown (2 merged unmeasured)"), "{text}");
 }
 
 #[test]
@@ -210,16 +218,22 @@ fn a_comparable_experiment_prints_window_and_treatment_minus_control_deltas() {
             .trimmed_mean_tokens_per_merged_family(-280_000.0)
             .output_tokens_per_merged_family(-15_000.0)
             .cache_read_tokens_per_merged_family(-210_000.0)
+            .estimated_usd_per_merged_family(4.0)
+            .median_estimated_usd_per_merged_family(3.5)
             .stage_tokens(vec![
                 boss_protocol::StageTokensDelta {
                     stage: "filed_work".to_owned(),
                     mean_tokens_per_merged_family: Some(-200_000.0),
                     median_tokens_per_merged_family: Some(-250_000.0),
+                    mean_estimated_usd_per_merged_family: Some(-2.0),
+                    median_estimated_usd_per_merged_family: Some(-1.5),
                 },
                 boss_protocol::StageTokensDelta {
                     stage: "pre_merge_review".to_owned(),
                     mean_tokens_per_merged_family: Some(-50_000.0),
                     median_tokens_per_merged_family: None,
+                    mean_estimated_usd_per_merged_family: Some(6.0),
+                    median_estimated_usd_per_merged_family: None,
                 },
             ])
             .build(),
@@ -233,14 +247,17 @@ fn a_comparable_experiment_prints_window_and_treatment_minus_control_deltas() {
                 boss_protocol::ExperimentOutcomeDeltas::builder()
                     .merge_rate(0.10)
                     .tokens_per_merged_family(-100_000.0)
+                    .estimated_usd_per_merged_family(-0.40)
                     .build(),
             ),
+            estimated_usd_not_comparable_reason: None,
         },
         boss_protocol::DriverComparison {
             driver: "codex".to_owned(),
             comparable: false,
             not_comparable_reason: Some("control has 2 families; need 15".to_owned()),
             deltas: None,
+            estimated_usd_not_comparable_reason: None,
         },
     ];
     report.outcomes.applicable_drivers = vec!["claude".to_owned(), "codex".to_owned()];
@@ -249,13 +266,21 @@ fn a_comparable_experiment_prints_window_and_treatment_minus_control_deltas() {
     assert!(text.contains("Window:"), "{text}");
     assert!(
         text.contains(
-            "Delta (treatment - control): merge rate +12.5pp; first CI -5.0pp; CI-fix loops/family -0.50 (median -1.00); median time to merge -6m 40s; median time to ready -5m; revisions/family -0.25; revisions/merged PR -0.50; review batches/PR +0.00; findings/PR -1.25; post-merge follow-ups/merged PR -0.10; tokens/merged family -250,000 (median -300,000, trimmed mean -280,000); output tokens/merged family -15,000; cache-read tokens/merged family -210,000"
+            "Delta (treatment - control): estimated cost/merged family +$4.00 (median +$3.50, trimmed mean unknown); merge rate +12.5pp; first CI -5.0pp; CI-fix loops/family -0.50 (median -1.00); median time to merge -6m 40s; median time to ready -5m; revisions/family -0.25; revisions/merged PR -0.50; review batches/PR +0.00; findings/PR -1.25; post-merge follow-ups/merged PR -0.10"
         ),
         "{text}"
     );
-    // The experiment's own stage leads, ahead of the whole-family deltas.
+    assert!(
+        text.contains(
+            "Delta tokens/merged family (treatment - control): -250,000 (median -300,000, trimmed mean -280,000); input unknown; output -15,000; cache-creation unknown; cache-read -210,000"
+        ),
+        "{text}"
+    );
+    // The experiment's own stage leads, ahead of the whole-family deltas, and
+    // prints its own stage-scoped cost delta (-$2.00) rather than the
+    // whole-family delta (+$4.00).
     let primary = text
-        .find("Primary stage filed_work (treatment - control): tokens/merged family -200,000 (median -250,000)")
+        .find("Primary stage filed_work (treatment - control): estimated cost/merged family -$2.00 (median -$1.50); tokens/merged family -200,000 (median -250,000)")
         .unwrap_or_else(|| panic!("{text}"));
     assert!(primary < text.find("Delta (treatment - control)").unwrap(), "{text}");
     assert!(
@@ -265,7 +290,7 @@ fn a_comparable_experiment_prints_window_and_treatment_minus_control_deltas() {
         "{text}"
     );
     assert!(
-        text.contains("first launch on claude: Delta (treatment - control): merge rate +10.0pp"),
+        text.contains("first launch on claude: Delta (treatment - control): estimated cost/merged family -$0.40"),
         "{text}"
     );
     assert!(
@@ -317,11 +342,11 @@ fn reached_stage_prints_cohort_qualifying_counts_and_affected_stage_run_stats() 
     );
     assert!(text.contains("treatment: 18 of 42 enrolled families"), "{text}");
     assert!(
-        text.contains("affected stage ci_fix_revision (CI-fix revision with no failing check attached) runs: 27 (25/27 measured); mean tokens/run 400,000; median tokens/run 350,000; runs/qualifying family 1.50"),
+        text.contains("affected stage ci_fix_revision (CI-fix revision with no failing check attached) runs: 27 (25/27 measured); estimated cost/run unknown (median unknown); mean tokens/run 400,000; median tokens/run 350,000; runs/qualifying family 1.50"),
         "{text}"
     );
     assert!(
-        text.contains("Affected stage ci_fix_revision per run (treatment - control): mean tokens/run -150,000; median tokens/run -120,000; runs/qualifying family -0.25"),
+        text.contains("Affected stage ci_fix_revision per run (treatment - control): estimated cost/run unknown (median unknown); mean tokens/run -150,000; median tokens/run -120,000; runs/qualifying family -0.25"),
         "{text}"
     );
 }
@@ -399,7 +424,7 @@ fn family_outcome_line_labels_ci_fix_rates_and_counters_distinctly() {
     metrics.ci_fix_no_push = 5;
     metrics.ci_fix_fallbacks = 6;
 
-    let line = family_outcome_line("treatment", &metrics, false, None);
+    let line = family_outcome_line("treatment", &metrics, false, None, None);
     let expected_suffix = concat!(
         "tokens/CI-fix run 412,345; ",
         "median CI-fix wall 4m 5s; ",
@@ -422,5 +447,320 @@ fn family_outcome_line_labels_ci_fix_rates_and_counters_distinctly() {
         line.matches("tokens/CI-fix run ").count(),
         1,
         "label must not repeat: {line}"
+    );
+}
+
+fn priced_staged_run(
+    stage: &str,
+    model: &str,
+    input: i64,
+    output: i64,
+    cache_creation: i64,
+    cache_read: i64,
+) -> boss_engine::cost_report::CostRunRecord {
+    boss_engine::cost_report::CostRunRecord::builder()
+        .run_id(format!("{stage}-{model}"))
+        .execution_id("execution")
+        .work_item_id("item")
+        .execution_kind("task_implementation")
+        .execution_status("completed")
+        .run_status("completed")
+        .created_at_epoch_s(1)
+        .driver("claude")
+        .model(model)
+        .pipeline_stage(stage)
+        .input_tokens(input)
+        .output_tokens(output)
+        .cache_creation_tokens(cache_creation)
+        .cache_read_tokens(cache_read)
+        .build()
+}
+
+/// Engine-built `terse_worker_output_instructions` fold (15 identical
+/// merged families per arm) formatted by the CLI. Explicit assumption:
+/// only total, output and cache-read means are known, so remaining tokens
+/// are `input_tokens` with `cache_creation_tokens = 0` at Claude Sonnet
+/// list rates.
+fn terse_worker_engine_report() -> boss_protocol::ExperimentOutcomesReport {
+    use boss_engine::cost_report::outcomes::{
+        ExperimentOutcomesOptions, FamilyOutcomeRecord, MIN_COMPARABLE_FAMILIES_PER_ARM, RecordedLaunchArm,
+        build_experiment_outcomes_with_options,
+    };
+    let mut families = Vec::new();
+    for _ in 0..MIN_COMPARABLE_FAMILIES_PER_ARM {
+        families.push(
+            FamilyOutcomeRecord::builder()
+                .family_root("root")
+                .launch_arms(vec![RecordedLaunchArm::Arm("treatment".to_owned())])
+                .merged(true)
+                .revisions(0)
+                .review_batches(0)
+                .findings(0)
+                .followups(0)
+                .runs(vec![priced_staged_run(
+                    "filed_work",
+                    "claude-sonnet-5-5",
+                    990_000,
+                    110_000,
+                    0,
+                    19_500_000,
+                )])
+                .build(),
+        );
+        families.push(
+            FamilyOutcomeRecord::builder()
+                .family_root("root")
+                .launch_arms(vec![RecordedLaunchArm::Arm("control".to_owned())])
+                .merged(true)
+                .revisions(0)
+                .review_batches(0)
+                .findings(0)
+                .followups(0)
+                .runs(vec![priced_staged_run(
+                    "filed_work",
+                    "claude-sonnet-5-5",
+                    896_000,
+                    104_000,
+                    0,
+                    18_300_000,
+                )])
+                .build(),
+        );
+    }
+    let outcomes = build_experiment_outcomes_with_options(
+        &families,
+        &ExperimentOutcomesOptions {
+            experiment: Some("terse_worker_output_instructions"),
+            primary_stage: Some("filed_work"),
+            ..Default::default()
+        },
+    );
+    boss_protocol::ExperimentOutcomesReport {
+        master_switch_on: true,
+        experiments: vec![],
+        outcomes,
+    }
+}
+
+/// Feeds the engine-built terse-worker fold into the CLI formatter and
+/// pins both the exact pre-change (base-commit) token-first readout and
+/// the cost-first after text. Families are identical per arm, so median
+/// equals mean (`$5.03` / `$4.66`, not invented distinct medians).
+#[test]
+fn cost_first_readout_leads_with_estimated_cost_before_tokens() {
+    let report = terse_worker_engine_report();
+    let after = experiment_outcome_lines(&report, &resolve_display_tz(true)).join("\n");
+    let before = token_first_readout_lines(&report).join("\n");
+
+    let expected_before = [
+        "  treatment: 15 families (15 reached filed_work), 15 merged (100.0%); first CI passes 0/0 (—); CI-fix loops/family 0.00 (median 0.00); median time to merge unknown; median time to ready unknown; revisions/family 0.00; revisions/merged PR 0.00; review batches/PR 0.00; findings/PR 0.00; post-merge follow-ups/merged PR 0.00; tokens/merged family 20,600,000 (median 20,600,000, trimmed mean 20,600,000); output tokens/merged family 110,000; cache-read tokens/merged family 19,500,000; tokens/CI-fix run unknown; median CI-fix wall unknown; next-CI green —; band-aid —; CI-fix attempts 0; CI-fix unobserved 0; band-aid measured 0; band-aid unavailable 0; CI-fix retriggers 0; CI-fix rebases 0; CI-fix no-push 0; CI-fix fallbacks 0",
+        "    affected stage filed_work runs: 15; mean tokens/run 20,600,000; median tokens/run 20,600,000; runs/qualifying family 1.00",
+        "    tokens/merged family by stage: filed_work 20,600,000 (median 20,600,000)",
+        "  control: 15 families (15 reached filed_work), 15 merged (100.0%); first CI passes 0/0 (—); CI-fix loops/family 0.00 (median 0.00); median time to merge unknown; median time to ready unknown; revisions/family 0.00; revisions/merged PR 0.00; review batches/PR 0.00; findings/PR 0.00; post-merge follow-ups/merged PR 0.00; tokens/merged family 19,300,000 (median 19,300,000, trimmed mean 19,300,000); output tokens/merged family 104,000; cache-read tokens/merged family 18,300,000; tokens/CI-fix run unknown; median CI-fix wall unknown; next-CI green —; band-aid —; CI-fix attempts 0; CI-fix unobserved 0; band-aid measured 0; band-aid unavailable 0; CI-fix retriggers 0; CI-fix rebases 0; CI-fix no-push 0; CI-fix fallbacks 0",
+        "    affected stage filed_work runs: 15; mean tokens/run 19,300,000; median tokens/run 19,300,000; runs/qualifying family 1.00",
+        "    tokens/merged family by stage: filed_work 19,300,000 (median 19,300,000)",
+        "  Primary stage filed_work (treatment - control): tokens/merged family +1,300,000 (median +1,300,000)",
+        "  Affected stage filed_work per run (treatment - control): mean tokens/run +1,300,000; median tokens/run +1,300,000; runs/qualifying family +0.00",
+        "  Delta (treatment - control): merge rate +0.0pp; first CI unknown; CI-fix loops/family +0.00 (median +0.00); median time to merge unknown; median time to ready unknown; revisions/family +0.00; revisions/merged PR +0.00; review batches/PR +0.00; findings/PR +0.00; post-merge follow-ups/merged PR +0.00; tokens/merged family +1,300,000 (median +1,300,000, trimmed mean +1,300,000); output tokens/merged family +6,000; cache-read tokens/merged family +1,200,000; tokens/CI-fix run unknown; median CI-fix wall unknown; next-CI green unknown; band-aid unknown",
+        "  Delta by stage, tokens/merged family: filed_work +1,300,000 (median +1,300,000)",
+    ]
+    .join("\n");
+    assert_eq!(before, expected_before);
+    assert!(
+        !before.contains("estimated cost"),
+        "pre-change readout must not mention cost:\n{before}"
+    );
+    assert!(
+        !before.contains("input ")
+            && !before.contains("cache-creation ")
+            && !before.contains("Delta tokens/merged family"),
+        "pre-change readout must not include post-change token-class lines:\n{before}"
+    );
+
+    let cost_line = after
+        .find("estimated cost/merged family $5.03 (median $5.03, trimmed mean $5.03)")
+        .unwrap_or_else(|| panic!("treatment cost missing:\n{after}"));
+    let tokens_line = after
+        .find("tokens/merged family 20,600,000 (median 20,600,000, trimmed mean 20,600,000); input 990,000; output 110,000; cache-creation 0; cache-read 19,500,000")
+        .unwrap_or_else(|| panic!("treatment tokens missing:\n{after}"));
+    assert!(cost_line < tokens_line, "cost must lead tokens:\n{after}");
+    assert!(
+        after.contains("control:")
+            && after.contains("estimated cost/merged family $4.66 (median $4.66, trimmed mean $4.66)"),
+        "{after}"
+    );
+    let delta_cost = after
+        .find("Delta (treatment - control): estimated cost/merged family +$0.37 (median +$0.37, trimmed mean +$0.37)")
+        .unwrap_or_else(|| panic!("cost delta missing:\n{after}"));
+    let delta_tokens = after
+        .find("Delta tokens/merged family (treatment - control): +1,300,000 (median +1,300,000, trimmed mean +1,300,000); input +94,000; output +6,000; cache-creation 0; cache-read +1,200,000")
+        .unwrap_or_else(|| panic!("token delta missing:\n{after}"));
+    assert!(delta_cost < delta_tokens, "cost delta must lead token delta:\n{after}");
+    assert!(
+        after.contains(
+            "Primary stage filed_work (treatment - control): estimated cost/merged family +$0.37 (median +$0.37); tokens/merged family +1,300,000 (median +1,300,000)"
+        ),
+        "{after}"
+    );
+    assert!(
+        after.contains(
+            "Affected stage filed_work per run (treatment - control): estimated cost/run +$0.37 (median +$0.37); mean tokens/run +1,300,000; median tokens/run +1,300,000; runs/qualifying family +0.00"
+        ),
+        "{after}"
+    );
+    assert!(
+        after.contains(&format!(
+            "[ESTIMATE, API list price as of {}, not billing]",
+            boss_engine::cost_pricing::PRICING_TABLE_AS_OF
+        )),
+        "{after}"
+    );
+}
+
+#[test]
+fn cost_delta_not_comparable_is_printed_when_unpriced_share_is_high() {
+    let mut report = experiment_report(Some("batched_search"), true);
+    report.outcomes.comparable = true;
+    report.outcomes.not_comparable_reason = None;
+    report.outcomes.estimated_usd_not_comparable_reason =
+        Some("treatment has 2/20 unpriced runs (10%); need at most 5% unpriced per arm".to_owned());
+    report.outcomes.deltas = Some(
+        boss_protocol::ExperimentOutcomeDeltas::builder()
+            .merge_rate(0.1)
+            .build(),
+    );
+    let text = experiment_outcome_lines(&report, &resolve_display_tz(true)).join("\n");
+    assert!(
+        text.contains(
+            "Cost delta not comparable: treatment has 2/20 unpriced runs (10%); need at most 5% unpriced per arm."
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn affected_stage_cost_delta_not_comparable_is_printed_separately() {
+    let mut report = experiment_report(Some("post_merge_review_slim"), true);
+    report.outcomes.primary_stage = Some("post_merge_review".to_owned());
+    report.outcomes.comparable = true;
+    report.outcomes.not_comparable_reason = None;
+    report.outcomes.deltas = Some(
+        boss_protocol::ExperimentOutcomeDeltas::builder()
+            .estimated_usd_per_merged_family(-0.50)
+            .affected_stage_runs(
+                boss_protocol::AffectedStageRunDeltas::builder()
+                    .mean_tokens_per_run(-100_000.0)
+                    .estimated_usd_not_comparable_reason(
+                        "treatment has 9/10 unpriced affected-stage runs (90%); need at most 5% unpriced per arm",
+                    )
+                    .build(),
+            )
+            .build(),
+    );
+    let text = experiment_outcome_lines(&report, &resolve_display_tz(true)).join("\n");
+    assert!(
+        text.contains(
+            "Affected stage post_merge_review cost delta not comparable: treatment has 9/10 unpriced affected-stage runs (90%); need at most 5% unpriced per arm."
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn per_driver_affected_stage_run_deltas_and_pricing_gate_are_printed() {
+    let mut report = experiment_report(Some("ci_fix_standard_tier"), true);
+    report.outcomes.primary_stage = Some("ci_fix_revision".to_owned());
+    report.outcomes.comparable = true;
+    report.outcomes.not_comparable_reason = None;
+    report.outcomes.deltas = Some(
+        boss_protocol::ExperimentOutcomeDeltas::builder()
+            .estimated_usd_per_merged_family(-0.50)
+            .affected_stage_runs(
+                boss_protocol::AffectedStageRunDeltas::builder()
+                    .mean_estimated_usd_per_run(-0.40)
+                    .median_estimated_usd_per_run(-0.35)
+                    .mean_tokens_per_run(-100_000.0)
+                    .median_tokens_per_run(-90_000.0)
+                    .runs_per_qualifying_family(-0.25)
+                    .build(),
+            )
+            .build(),
+    );
+    report.outcomes.by_driver = vec![
+        boss_protocol::DriverComparison {
+            driver: "claude".to_owned(),
+            comparable: true,
+            not_comparable_reason: None,
+            estimated_usd_not_comparable_reason: None,
+            deltas: Some(
+                boss_protocol::ExperimentOutcomeDeltas::builder()
+                    .estimated_usd_per_merged_family(-1.10)
+                    .affected_stage_runs(
+                        boss_protocol::AffectedStageRunDeltas::builder()
+                            .mean_estimated_usd_per_run(-1.20)
+                            .median_estimated_usd_per_run(-1.10)
+                            .mean_tokens_per_run(-250_000.0)
+                            .median_tokens_per_run(-200_000.0)
+                            .runs_per_qualifying_family(-0.50)
+                            .build(),
+                    )
+                    .build(),
+            ),
+        },
+        boss_protocol::DriverComparison {
+            driver: "codex".to_owned(),
+            comparable: true,
+            not_comparable_reason: None,
+            estimated_usd_not_comparable_reason: None,
+            deltas: Some(
+                boss_protocol::ExperimentOutcomeDeltas::builder()
+                    .estimated_usd_per_merged_family(0.25)
+                    .affected_stage_runs(
+                        boss_protocol::AffectedStageRunDeltas::builder()
+                            .mean_tokens_per_run(120_000.0)
+                            .median_tokens_per_run(100_000.0)
+                            .runs_per_qualifying_family(0.10)
+                            .estimated_usd_not_comparable_reason(
+                                "treatment has 3/15 unpriced affected-stage runs (20%); need at most 5% unpriced per arm",
+                            )
+                            .build(),
+                    )
+                    .build(),
+            ),
+        },
+    ];
+
+    let text = experiment_outcome_lines(&report, &resolve_display_tz(true)).join("\n");
+    assert!(
+        text.contains(
+            "  Affected stage ci_fix_revision per run (treatment - control): estimated cost/run -$0.40 (median -$0.35); mean tokens/run -100,000; median tokens/run -90,000; runs/qualifying family -0.25"
+        ),
+        "overall affected-stage per-run delta missing:\n{text}"
+    );
+    assert!(
+        text.contains(
+            "    first launch on claude: Affected stage ci_fix_revision per run (treatment - control): estimated cost/run -$1.20 (median -$1.10); mean tokens/run -250,000; median tokens/run -200,000; runs/qualifying family -0.50"
+        ),
+        "claude affected-stage per-run delta missing:\n{text}"
+    );
+    assert!(
+        text.contains(
+            "    first launch on codex: Affected stage ci_fix_revision per run (treatment - control): estimated cost/run unknown (median unknown); mean tokens/run +120,000; median tokens/run +100,000; runs/qualifying family +0.10"
+        ),
+        "codex affected-stage per-run delta missing:\n{text}"
+    );
+    assert!(
+        text.contains(
+            "    first launch on codex: Affected stage ci_fix_revision cost delta not comparable: treatment has 3/15 unpriced affected-stage runs (20%); need at most 5% unpriced per arm."
+        ),
+        "codex affected-stage cost not-comparable reason missing:\n{text}"
+    );
+    assert!(
+        !text.contains("\n  Affected stage ci_fix_revision cost delta not comparable:"),
+        "overall affected-stage cost should remain comparable:\n{text}"
+    );
+    assert!(
+        !text.contains("first launch on claude: Affected stage ci_fix_revision cost delta not comparable:"),
+        "claude affected-stage cost should remain comparable:\n{text}"
     );
 }
