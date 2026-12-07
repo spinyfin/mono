@@ -794,13 +794,18 @@ struct MergeBlockingBadge: View {
     let state: WorkMergeBlockingState
 
     var isResolving: Bool { state.kind == MergeBlockingKind.resolvingConflict }
+    var isPaused: Bool { state.kind == MergeBlockingKind.mergePaused || state.isBossNextActor }
 
     var systemImage: String {
-        isResolving ? "arrow.triangle.2.circlepath" : "exclamationmark.triangle.fill"
+        if isResolving { return "arrow.triangle.2.circlepath" }
+        if isPaused { return "clock" }
+        return "exclamationmark.triangle.fill"
     }
 
     var tint: Color {
-        isResolving ? .orange : .red
+        if isResolving { return .orange }
+        if isPaused { return .accentColor }
+        return .red
     }
 
     var body: some View {
@@ -860,6 +865,9 @@ struct AIReviewBadgePresentation: Hashable {
     let systemImage: String
     let tooltip: String
     var findingsMarkdown: String? = nil
+    var findingCount: Int? = nil
+    var findingsRevisionTitle: String? = nil
+    var findingsRevisionStatus: String? = nil
 
     static func parse(_ value: Any?) -> Self? {
         guard let value = value as? [String: Any],
@@ -868,7 +876,10 @@ struct AIReviewBadgePresentation: Hashable {
               let tooltip = value["tooltip"] as? String else { return nil }
         return Self(
             label: label, systemImage: systemImage, tooltip: tooltip,
-            findingsMarkdown: value["findings_markdown"] as? String
+            findingsMarkdown: value["findings_markdown"] as? String,
+            findingCount: (value["finding_count"] as? NSNumber)?.intValue,
+            findingsRevisionTitle: value["findings_revision_title"] as? String,
+            findingsRevisionStatus: value["findings_revision_status"] as? String
         )
     }
 }

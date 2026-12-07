@@ -210,7 +210,8 @@ final class WorkCardStatusTests: XCTestCase {
             XCTAssertEqual(merge.popoverTitle, "Merge blocked: review needed")
             XCTAssertEqual(merge.findingSummary, "The approved and repaired patches are too large to compare automatically (198055 bytes).")
             XCTAssertEqual(merge.findingDetails, [])
-            XCTAssertEqual(merge.detail, "97039ca → 8d2a356\nConflict cleared automatically.\nReview state unknown")
+            XCTAssertEqual(merge.shaComparison, .init(approved: "97039ca", decided: "8d2a356"))
+            XCTAssertEqual(merge.detail, "Conflict cleared automatically.\nReview state unknown")
             XCTAssertEqual(task.mergeIntent?.popoverText, reason + "\n97039ca → 8d2a356")
             task.mergeIntent?.automaticMerges = 2
             XCTAssertTrue(status(task, .merge).detail.contains("Re-merged automatically 2×"))
@@ -1114,7 +1115,8 @@ final class WorkCardStatusTests: XCTestCase {
         let ended = status(endedIntent, .merge)
         XCTAssertEqual(ended.popoverTitle, "Merge blocked: review needed")
         XCTAssertNil(ended.findingSummary)
-        XCTAssertTrue(ended.detail.contains("97039ca → 8d2a356"))
+        XCTAssertEqual(ended.shaComparison, .init(approved: "97039ca", decided: "8d2a356"))
+        XCTAssertFalse(ended.detail.contains("97039ca → 8d2a356"))
         assertNoBodyLineRepeatsTitle(ended)
 
         var activeIntent = task()
@@ -1366,24 +1368,223 @@ final class WorkCardStatusTests: XCTestCase {
             "Missing tests: `test_empty_explanation_file`, `test_missing_blocking_state`.",
             "Files: tools/boss/engine/core/src/merge_intent.rs, tools/boss/engine/work-db/src/merge_blocking.rs",
         ])
+        XCTAssertEqual(MergeGateFindingPresentation.lineKind(for: merge.findingDetails[0]), .bullet)
+        XCTAssertEqual(MergeGateFindingPresentation.lineKind(for: merge.findingDetails[3]), .body)
+        XCTAssertEqual(merge.shaComparison, .init(approved: "97039ca", decided: "8d2a356"))
         XCTAssertEqual(
             merge.detail,
-            "97039ca → 8d2a356\nConflict cleared automatically.\nAI review: current head not reviewed"
+            "Conflict cleared automatically.\nAI review: current head not reviewed"
         )
         assertNoBodyLineRepeatsTitle(merge)
     }
 
-    func testBacktickSpansRenderMonospaceWithoutHyphenation() {
-        let input = "Check `operator_question_flags_require_a_complete_question_and_typed_answer` in `tools/boss/engine/core.rs`."
-        let attributed = MergeGateFindingPresentation.attributedString(for: input, textStyle: .caption)
-        let rendered = String(attributed.characters)
-        XCTAssertFalse(rendered.contains("`"))
-        XCTAssertTrue(rendered.contains("operator_\u{200B}question_\u{200B}flags"))
-        XCTAssertTrue(rendered.contains("tools/\u{200B}boss/\u{200B}engine/\u{200B}core.rs"))
+    func testStructuredMergeGateFindingKeepsVerdictHeadingsAndBullets() {
+        let structuredFinding = """
+        Review before merging: The conflict-fix result dropped tests and reverted docs added to `.buildkite/steps/ci_test.py`.
+
+        Differences:
+        - Removed tests: `test_pull_request_checks_out_verified_github_merge_ref_before_bazel`, `merge_ref_has_a_stale_base`, `merge_ref_parents_are_missing`
+        - Reverted docs: the comment explaining why the GitHub merge ref must be checked out before Bazel
+        - Behavior change: the conflict-fix result restores the previous checkout path instead of using the verified merge ref
+
+        Primary concern:
+        The conflict-fix result undoes the original PR change's coverage for a stale or incomplete GitHub merge ref.
+
+        Files:
+        - `.buildkite/steps/ci_test.py`
+        """
+        var blockedTask = task()
+        blockedTask.mergeIntent = .init(
+            status: "needs_review",
+            approvedHeadSha: "97039ca1234",
+            decidedHeadSha: "8d2a3561234",
+            detail: structuredFinding
+        )
+        blockedTask.mergeBlockingState = .init(
+            kind: MergeBlockingKind.mergeBlocked,
+            badgeLabel: "Merge blocked",
+            statusLine: structuredFinding,
+            tooltip: structuredFinding
+        )
+        blockedTask.aiReviewState = "not_reviewed"
+        let context = WorkCardSnapshotContext(column: .review, showsConflictClearedBadge: true)
+        let merge = status(blockedTask, .merge, context: context)
+
+        XCTAssertEqual(merge.popoverTitle, "Merge blocked: review needed")
+        XCTAssertEqual(
+            merge.findingSummary,
+            "The conflict-fix result dropped tests and reverted docs added to `.buildkite/steps/ci_test.py`."
+        )
+        XCTAssertEqual(merge.findingDetails, [
+            "Differences:",
+            "- Removed tests: `test_pull_request_checks_out_verified_github_merge_ref_before_bazel`, `merge_ref_has_a_stale_base`, `merge_ref_parents_are_missing`",
+            "- Reverted docs: the comment explaining why the GitHub merge ref must be checked out before Bazel",
+            "- Behavior change: the conflict-fix result restores the previous checkout path instead of using the verified merge ref",
+            "Primary concern:",
+            "The conflict-fix result undoes the original PR change's coverage for a stale or incomplete GitHub merge ref.",
+            "Files:",
+            "- `.buildkite/steps/ci_test.py`",
+        ])
+        XCTAssertEqual(MergeGateFindingPresentation.lineKind(for: "Differences:"), .heading)
+        XCTAssertEqual(MergeGateFindingPresentation.lineKind(for: "Primary concern:"), .heading)
+        XCTAssertEqual(MergeGateFindingPresentation.lineKind(for: "Files:"), .heading)
+        XCTAssertEqual(
+            MergeGateFindingPresentation.lineKind(for: merge.findingDetails[1]),
+            .bullet
+        )
+        XCTAssertEqual(
+            MergeGateFindingPresentation.bulletText(merge.findingDetails[1]),
+            "Removed tests: `test_pull_request_checks_out_verified_github_merge_ref_before_bazel`, `merge_ref_has_a_stale_base`, `merge_ref_parents_are_missing`"
+        )
+        XCTAssertFalse(merge.findingSummary?.contains("BEFORE") == true)
+        XCTAssertFalse(merge.findingDetails.contains { $0.contains("BEFORE") || $0.contains("AFTER") })
+        XCTAssertEqual(merge.shaComparison, .init(approved: "97039ca", decided: "8d2a356"))
+        XCTAssertEqual(
+            merge.detail,
+            "Conflict cleared automatically.\nAI review: current head not reviewed"
+        )
+        XCTAssertEqual(merge.link?.absoluteString, "https://github.com/example/repo/pull/42")
+        assertNoBodyLineRepeatsTitle(merge)
+    }
+
+    func testShaComparisonFooterRendersMonospaceRunsAsStructuredPresentationData() {
+        var stale = task()
+        stale.aiReviewState = "not_reviewed"
+        stale.mergeIntent = .init(
+            status: "needs_review",
+            approvedHeadSha: "9876543abcdef",
+            decidedHeadSha: "112233445566",
+            detail: "New commits pushed after approval."
+        )
+        let merge = status(stale, .merge)
+        XCTAssertEqual(merge.shaComparison, .init(approved: "9876543", decided: "1122334"))
+        XCTAssertFalse(merge.detail.contains("9876543 → 1122334"))
+        XCTAssertTrue(merge.detail.contains("New commits pushed after approval."))
+
+        let attributed = MergeGateFindingPresentation.shaComparisonAttributedString(
+            for: WorkMergeIntent.ShaComparison(approved: "97039ca", decided: "8d2a356"),
+            textStyle: .caption
+        )
+        XCTAssertEqual(String(attributed.characters), "97039ca → 8d2a356")
+        XCTAssertFalse(String(attributed.characters).contains("\u{200B}"))
 
         let runs = Array(attributed.runs)
-        let codeRun = runs.first { String(attributed[$0.range].characters).contains("operator_") }
-        XCTAssertEqual(codeRun?.font, .system(.caption, design: .monospaced))
+        XCTAssertEqual(runs.count, 3)
+        XCTAssertEqual(String(attributed[runs[0].range].characters), "97039ca")
+        XCTAssertEqual(runs[0].font, .system(.caption, design: .monospaced))
+        XCTAssertEqual(String(attributed[runs[1].range].characters), " → ")
+        XCTAssertEqual(runs[1].font, .system(.caption))
+        XCTAssertEqual(String(attributed[runs[2].range].characters), "8d2a356")
+        XCTAssertEqual(runs[2].font, .system(.caption, design: .monospaced))
+    }
+
+    func testStructuredMergeGateFindingSkipsLegacyProseHeuristics() {
+        let structuredFinding = """
+        Review before merging: The conflict-fix result changed error handling in `foo.rs`.
+
+        Differences:
+        - Removed check: guards against empty input (`foo.rs`)
+        - Behavior change: returns early; - retains the fallback path. 1. skips the retry loop
+
+        Primary concern:
+        The retry path is bypassed (`foo.rs`).
+
+        Files:
+        - `src/foo.rs`
+        """
+        let parsed = MergeGateFindingPresentation.parse(rawText: structuredFinding, isReviewGate: true)
+        XCTAssertEqual(parsed.summary, "The conflict-fix result changed error handling in `foo.rs`.")
+        XCTAssertEqual(parsed.details, [
+            "Differences:",
+            "- Removed check: guards against empty input (`foo.rs`)",
+            "- Behavior change: returns early; - retains the fallback path. 1. skips the retry loop",
+            "Primary concern:",
+            "The retry path is bypassed (`foo.rs`).",
+            "Files:",
+            "- `src/foo.rs`",
+        ])
+    }
+
+    func testBacktickSpansRenderMonospaceWithoutHyphenationAtNarrowWidths() {
+        let identifier = "test_pull_request_checks_out_verified_github_merge_ref_before_bazel"
+        let expectedSegmented =
+            "test_\u{200B}pull_\u{200B}request_\u{200B}checks_\u{200B}out_\u{200B}verified_\u{200B}github_\u{200B}merge_\u{200B}ref_\u{200B}before_\u{200B}bazel"
+        XCTAssertEqual(
+            MergeGateFindingPresentation.insertBreakOpportunities(in: identifier),
+            expectedSegmented
+        )
+
+        let input = "Removed tests: `\(identifier)` in `.buildkite/steps/ci_test.py`."
+        let ns = MergeGateFindingPresentation.nsAttributedString(for: input, textStyle: .caption)
+        XCTAssertFalse(ns.string.contains("`"))
+        XCTAssertTrue(ns.string.contains(expectedSegmented))
+        XCTAssertTrue(ns.string.contains(".\u{200B}buildkite/\u{200B}steps/\u{200B}ci_\u{200B}test.\u{200B}py"))
+
+        let style = ns.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
+        XCTAssertEqual(style?.hyphenationFactor, 0)
+        XCTAssertEqual(style?.lineBreakMode, .byWordWrapping)
+        XCTAssertEqual(style?.lineBreakStrategy, [])
+
+        let codeRange = (ns.string as NSString).range(of: expectedSegmented)
+        XCTAssertNotEqual(codeRange.location, NSNotFound)
+        let codeFont = ns.attribute(.font, at: codeRange.location, effectiveRange: nil) as? NSFont
+        XCTAssertNotNil(codeFont)
+        XCTAssertTrue(codeFont?.fontDescriptor.symbolicTraits.contains(.monoSpace) == true)
+
+        // Layout-level verification across narrow popover widths: AppKit wraps at
+        // `_` boundaries and never inserts `-` or splits `before` mid-word.
+        let textView = MergeGateFindingNSTextView.makeReadOnly()
+        textView.updateContent(text: "Removed tests: `\(identifier)`", textStyle: .caption, foregroundColor: .labelColor)
+        for width in [CGFloat(220), 260, 300, 360] {
+            let lines = textView.laidOutLines(forWidth: width)
+            XCTAssertGreaterThan(lines.count, 1, "expected wrapping at width \(width)")
+            for line in lines {
+                let visible = MergeGateFindingPresentation.stripBreakOpportunities(from: line)
+                XCTAssertFalse(visible.contains("-"), "unexpected hyphen at width \(width): \(visible)")
+                XCTAssertFalse(visible.hasSuffix("be"), "word split mid-token at width \(width): \(visible)")
+                XCTAssertFalse(visible.hasPrefix("fore"), "word split mid-token at width \(width): \(visible)")
+            }
+            let rejoined = MergeGateFindingPresentation.stripBreakOpportunities(from: lines.joined())
+            XCTAssertEqual(rejoined, "Removed tests: \(identifier)")
+        }
+    }
+
+    func testCopyingMergeGateFindingStripsZeroWidthSpaces() {
+        let identifier = "test_pull_request_checks_out_verified_github_merge_ref_before_bazel"
+        let path = ".buildkite/steps/ci_test.py"
+        let input = "Removed tests: `\(identifier)` in `\(path)`."
+
+        let textView = MergeGateFindingNSTextView.makeReadOnly()
+        textView.updateContent(text: input, textStyle: .caption, foregroundColor: .labelColor)
+        XCTAssertTrue(textView.string.contains("\u{200B}"), "displayed text carries break opportunities")
+
+        // Select just the identifier (including its internal U+200B break opportunities) and copy.
+        let segmentedIdentifier = MergeGateFindingPresentation.insertBreakOpportunities(in: identifier)
+        let idRange = (textView.string as NSString).range(of: segmentedIdentifier)
+        XCTAssertNotEqual(idRange.location, NSNotFound)
+        textView.setSelectedRange(idRange)
+
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        textView.copyPasteboard = pasteboard
+
+        // Exercise the Cmd-C / context-menu Copy responder action directly.
+        textView.copy(nil)
+        XCTAssertEqual(pasteboard.string(forType: .string), identifier)
+        XCTAssertFalse(pasteboard.string(forType: .string)?.contains("\u{200B}") == true)
+
+        // Exercise the singular writeSelection(to:type:) entry point directly.
+        pasteboard.clearContents()
+        XCTAssertFalse(textView.writeSelection(to: pasteboard, type: .rtf))
+        XCTAssertTrue(textView.writeSelection(to: pasteboard, type: .string))
+        XCTAssertEqual(pasteboard.string(forType: .string), identifier)
+        XCTAssertFalse(pasteboard.string(forType: .string)?.contains("\u{200B}") == true)
+
+        // Select the entire line and exercise writeSelection(to:types:).
+        textView.setSelectedRange(NSRange(location: 0, length: (textView.string as NSString).length))
+        XCTAssertTrue(textView.writeSelection(to: pasteboard, types: [.string]))
+        XCTAssertEqual(pasteboard.string(forType: .string), "Removed tests: \(identifier) in \(path).")
+        XCTAssertFalse(pasteboard.string(forType: .string)?.contains("\u{200B}") == true)
     }
 
     func testDependencyBlockedRevisionNamesPrTitleStateAndClickableLink() {
@@ -1633,9 +1834,10 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertTrue(merge.findingSummary?.hasSuffix("…") == true)
         XCTAssertFalse(merge.findingDetails.isEmpty)
         XCTAssertFalse(merge.detail.contains("The AFTER patch makes two notable changes"))
+        XCTAssertEqual(merge.shaComparison, .init(approved: "e004907", decided: "72498e1"))
         XCTAssertEqual(
             merge.detail,
-            "e004907 → 72498e1\nAI review: none scheduled on current head (last reviewed 2a1fb2d)"
+            "AI review: none scheduled on current head (last reviewed 2a1fb2d)"
         )
         assertNoBodyLineRepeatsTitle(merge)
     }
@@ -1683,7 +1885,7 @@ final class WorkCardStatusTests: XCTestCase {
             "(2) `effort_escalation_parses` missing.",
         ])
         XCTAssertFalse(clearedMerge.detail.contains("The AFTER patch dropped tests"))
-        XCTAssertTrue(clearedMerge.detail.contains("e004907 → 72498e1"))
+        XCTAssertEqual(clearedMerge.shaComparison, .init(approved: "e004907", decided: "72498e1"))
     }
 
     func testQueueRejectedKeepsDistinctNeedsReviewFindingOnce() {
@@ -1714,7 +1916,7 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertTrue(merge.summary.contains(queueLine))
         XCTAssertEqual(merge.findingSummary, "The AFTER patch dropped tests that the approved head still has.")
         XCTAssertFalse(merge.detail.contains("The AFTER patch dropped tests"))
-        XCTAssertTrue(merge.detail.contains("e004907 → 72498e1"))
+        XCTAssertEqual(merge.shaComparison, .init(approved: "e004907", decided: "72498e1"))
         assertNoBodyLineRepeatsTitle(merge)
     }
 
@@ -1817,4 +2019,77 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertTrue(sentenceCapped.hasSuffix("…"))
         XCTAssertLessThanOrEqual(sentenceCapped.count, cap)
     }
+    func testMergePausedByFindingsRevisionUsesInProgressAccentAndNextActorCopy() {
+        var paused = task()
+        paused.mergeIntent = .init(
+            status: "invalidated",
+            reason: "non_remediation_revision",
+            detail: "Merge request ended: the automatic review asked for changes after the merge was requested. Review the result, then merge again."
+        )
+        paused.hasInProgressRevision = true
+        paused.aiReviewState = "reviewed_with_findings"
+        paused.aiReviewBadge = AIReviewBadgePresentation(
+            label: "AI review: 4 findings",
+            systemImage: "exclamationmark.circle.fill",
+            tooltip: "AI review found issues on the current PR head.",
+            findingCount: 4,
+            findingsRevisionTitle: "Fix review findings",
+            findingsRevisionStatus: "running"
+        )
+        paused.mergeBlockingState = .init(
+            kind: MergeBlockingKind.mergePaused,
+            badgeLabel: "Merge paused",
+            statusLine: "Merge request paused: the automatic review asked for changes after the merge was requested.",
+            tooltip: "Merge request paused: the automatic review asked for changes after the merge was requested.\nNothing for you to do yet: Fix review findings is fixing 4 findings (running); it will be re-reviewed, then request the merge again.",
+            nextActor: "boss",
+            nextStep: "Nothing for you to do yet: Fix review findings is fixing 4 findings (running); it will be re-reviewed, then request the merge again.",
+            popoverTitle: "Merge paused: fixing review findings"
+        )
+
+        let context = WorkCardSnapshotContext(column: .review, showsConflictClearedBadge: true)
+        let merge = status(paused, .merge, context: context)
+        XCTAssertEqual(merge.tone, .progress)
+        XCTAssertEqual(merge.symbol, "clock")
+        XCTAssertEqual(merge.popoverTitle, "Merge paused: fixing review findings")
+        XCTAssertEqual(
+            merge.findingSummary,
+            "Merge request paused: the automatic review asked for changes after the merge was requested."
+        )
+        XCTAssertTrue(merge.findingDetails.isEmpty)
+        XCTAssertEqual(
+            merge.detail,
+            "Nothing for you to do yet: Fix review findings is fixing 4 findings (running); it will be re-reviewed, then request the merge again.\nConflict cleared automatically.\nAI review: 4 findings, addressed by Fix review findings (running)"
+        )
+        XCTAssertFalse(merge.detail.contains("automatic revision flow"))
+        XCTAssertFalse(merge.detail.contains("Review the result, then merge again."))
+        assertNoBodyLineRepeatsTitle(merge)
+    }
+
+    func testMergeBlockedHumanActorKeepsRedGlyphAndYourActionLine() {
+        var blocked = task()
+        blocked.mergeIntent = .init(
+            status: "invalidated",
+            reason: "parked",
+            detail: "Merge request ended: this item was parked. Merge again when it is ready."
+        )
+        blocked.aiReviewState = "reviewed_all_clear"
+        blocked.mergeBlockingState = .init(
+            kind: MergeBlockingKind.mergeBlocked,
+            badgeLabel: "Merge blocked",
+            statusLine: "Merge request ended: this item was parked.",
+            tooltip: "Merge request ended: this item was parked.\nYour action: unpark this item and merge again when it is ready.",
+            nextActor: "human",
+            nextStep: "Your action: unpark this item and merge again when it is ready.",
+            popoverTitle: "Merge blocked"
+        )
+
+        let merge = status(blocked, .merge)
+        XCTAssertEqual(merge.tone, .attention)
+        XCTAssertEqual(merge.symbol, "nosign")
+        XCTAssertEqual(merge.popoverTitle, "Merge blocked")
+        XCTAssertEqual(merge.findingSummary, "Merge request ended: this item was parked.")
+        XCTAssertTrue(merge.detail.hasPrefix("Your action: unpark this item and merge again when it is ready."))
+        assertNoBodyLineRepeatsTitle(merge)
+    }
+
 }

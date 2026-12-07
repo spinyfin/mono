@@ -189,15 +189,9 @@ pub(super) fn attach_board_derivations(
         tracing::warn!(?err, "{caller}: failed to attach status_reason summaries; ignoring");
     }
     attach_conflict_deferral(conn, &mut tasks, chores, caller);
-    crate::merge_blocking::attach(conn, &mut tasks, chores, caller);
     crate::github_dequeue_identity::attach_in_progress_ci_fix_revision_flag(conn, &mut tasks, chores, caller);
     super::auto_stop_notice::attach(conn, &mut tasks, chores, caller);
     super::ci_failure_classifications::attach(conn, &mut tasks, chores, caller);
-    // Compute ready_for_review for every Review-lane task that is
-    // waiting on the operator and nothing else (no block, no
-    // in-progress revision, CI green, no merge conflict). Must run
-    // after attach_in_progress_revision_flag, which it reads.
-    attach_ready_for_review_flag(&mut tasks, chores);
     trace.record_plain(segment::ASSEMBLE, elapsed_ms(t));
 
     // Compute ai_reviewing for tasks held in Doing while a pr_review
@@ -228,6 +222,15 @@ pub(super) fn attach_board_derivations(
             trace.record_plain(segment::DB_AI_REVIEW_STATE, elapsed_ms(t));
         }
     }
+
+    // Runs after attach_ai_review_state_with so merge_blocking_state can
+    // derive next_actor / merge_paused from live AI review and findings state.
+    crate::merge_blocking::attach(conn, &mut tasks, chores, caller);
+    // Compute ready_for_review for every Review-lane task that is
+    // waiting on the operator and nothing else (no block, no
+    // in-progress revision, CI green, no merge conflict). Must run
+    // after attach_in_progress_revision_flag and merge_blocking::attach.
+    attach_ready_for_review_flag(&mut tasks, chores);
 
     // review_section is classified from the projected status and queue state.
     crate::merge_conflict_merging::project(conn, &mut tasks, chores);

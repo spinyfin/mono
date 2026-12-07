@@ -381,23 +381,29 @@ mod tests {
                 .requested_at("1")
                 .build(),
         );
-        t.merge_blocking_state = Some(MergeBlockingState {
+        t.merge_blocking_state = Some(Box::new(MergeBlockingState {
             kind: MERGE_BLOCKING_KIND_MERGE_BLOCKED.to_owned(),
             badge_label: "Merge blocked".to_owned(),
             status_line: "Review the change, then merge again.".to_owned(),
             tooltip: "Review the change, then merge again.".to_owned(),
-        });
+            next_actor: None,
+            next_step: None,
+            popover_title: None,
+        }));
         assert_eq!(classify_review_section(&t), Some(ReviewSection::Ready));
     }
 
-    fn queue_rejected_conflict_state() -> boss_protocol::MergeBlockingState {
+    fn queue_rejected_conflict_state() -> Box<boss_protocol::MergeBlockingState> {
         use boss_protocol::{MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT, MergeBlockingState};
-        MergeBlockingState {
+        Box::new(MergeBlockingState {
             kind: MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT.to_owned(),
             badge_label: "Queue rejected: conflict".to_owned(),
             status_line: "Merge queue rejected due to a merge conflict".to_owned(),
             tooltip: "The merge queue rejected this pull request because of a merge conflict.".to_owned(),
-        }
+            next_actor: None,
+            next_step: None,
+            popover_title: None,
+        })
     }
 
     #[test]
@@ -439,12 +445,15 @@ mod tests {
                 .requested_at("1")
                 .build(),
         );
-        t.merge_blocking_state = Some(MergeBlockingState {
+        t.merge_blocking_state = Some(Box::new(MergeBlockingState {
             kind: MERGE_BLOCKING_KIND_MERGE_BLOCKED.to_owned(),
             badge_label: "Merge blocked".to_owned(),
             status_line: "Merge again when ready: the PR was removed from the merge queue (manual_removal).".to_owned(),
             tooltip: "Merge again when ready: the PR was removed from the merge queue (manual_removal).".to_owned(),
-        });
+            next_actor: None,
+            next_step: None,
+            popover_title: None,
+        }));
         assert_eq!(classify_review_section(&t), Some(ReviewSection::Ready));
         assert!(t.ready_for_review);
     }
@@ -456,12 +465,15 @@ mod tests {
         t.pr_mergeable_state = Some("conflicting".to_owned());
         t.conflict_resolution_deferred = true;
         t.ready_for_review = false;
-        t.merge_blocking_state = Some(MergeBlockingState {
+        t.merge_blocking_state = Some(Box::new(MergeBlockingState {
             kind: MERGE_BLOCKING_KIND_CONFLICT.to_owned(),
             badge_label: "Conflict".to_owned(),
             status_line: "Pull request has merge conflicts; resolution waits for a merge request".to_owned(),
             tooltip: "This pull request has merge conflicts. Resolution waits until someone asks to merge.".to_owned(),
-        });
+            next_actor: None,
+            next_step: None,
+            popover_title: None,
+        }));
         assert_eq!(classify_review_section(&t), Some(ReviewSection::Ready));
     }
 

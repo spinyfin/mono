@@ -14,7 +14,8 @@ use super::work_item::WorkItemExternalRef;
 use serde::{Deserialize, Serialize};
 
 /// Engine-authored card copy; clients only render this in the Review lane.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
 pub struct AiReviewBadge {
     pub label: String,
     pub system_image: String,
@@ -22,6 +23,16 @@ pub struct AiReviewBadge {
     /// Findings from the selected persisted verdict, independent of its fix task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub findings_markdown: Option<String>,
+    /// Numeric finding count when the selected verdict reported findings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finding_count: Option<u32>,
+    /// Title of the revision addressing the findings, when one exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findings_revision_title: Option<String>,
+    /// Live status of that findings revision (e.g. `"running"`, `"queued"`,
+    /// `"blocked"`, `"in review"`, `"done"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findings_revision_status: Option<String>,
 }
 
 /// Boss is resolving a merge conflict (`MergeBlockingState::kind`).
@@ -38,6 +49,13 @@ pub const MERGE_BLOCKING_KIND_QUEUE_REJECTED: &str = "queue_rejected";
 /// An ended merge request still needs attention (`needs_review`, `lapsed`,
 /// `invalidated`). Informational: does not move the card out of Ready.
 pub const MERGE_BLOCKING_KIND_MERGE_BLOCKED: &str = "merge_blocked";
+/// An ended/paused merge request where Boss is actively working on the next
+/// step (e.g. a findings revision or re-review is queued/running).
+pub const MERGE_BLOCKING_KIND_MERGE_PAUSED: &str = "merge_paused";
+
+/// Who must act next to unblock or advance the merge (`MergeBlockingState::next_actor`).
+pub const MERGE_NEXT_ACTOR_BOSS: &str = "boss";
+pub const MERGE_NEXT_ACTOR_HUMAN: &str = "human";
 
 /// `tasks.blocked_reason` stamped when worker recovery gave up and parked the
 /// item for a person.
@@ -46,18 +64,29 @@ pub const BLOCKED_REASON_EXECUTION_RECOVERY_FAILED: &str = "execution_recovery_f
 /// Engine-derived merge-blocking state for a PR card (conflicts, merge-queue
 /// rejection/eviction, or blocked merge intent). Clients render this directly
 /// without re-deriving from raw queue or intent states.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
 pub struct MergeBlockingState {
     /// Machine key for styling. One of the `MERGE_BLOCKING_KIND_*` constants.
     pub kind: String,
     /// Compact plain-language badge label (e.g. `"Conflict"`,
     /// `"Queue rejected: conflict"`, `"Queue rejected: CI"`,
-    /// `"Resolving conflict"`).
+    /// `"Resolving conflict"`, `"Merge paused"`).
     pub badge_label: String,
     /// Plain-language status line for the card, replacing generic wait text.
     pub status_line: String,
     /// Plain-language tooltip explaining the blocking state.
     pub tooltip: String,
+    /// Who acts next (`"boss"` or `"human"`), derived from engine state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_actor: Option<String>,
+    /// Plain-language next-step line stating who acts next
+    /// (`"Nothing for you to do yet: ..."` or `"Your action: ..."`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
+    /// Optional popover headline override (e.g. `"Merge paused: fixing review findings"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub popover_title: Option<String>,
 }
 
 impl MergeBlockingState {
@@ -1292,7 +1321,7 @@ pub struct Task {
 
     /// Review-lane presentation derived by the engine, including review history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ai_review_badge: Option<AiReviewBadge>,
+    pub ai_review_badge: Option<Box<AiReviewBadge>>,
 
     /// The revision task that carries the review comments for
     /// `ai_review_state == "reviewed_with_findings"`, when one was
@@ -1388,7 +1417,7 @@ pub struct Task {
     /// merge-blocking condition applies. Derived during board/item projection;
     /// never stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub merge_blocking_state: Option<MergeBlockingState>,
+    pub merge_blocking_state: Option<Box<MergeBlockingState>>,
 
     /// Resolved doc-link state for this work item, derived from the
     /// task's own `doc_*` columns. Independent of `kind`: any work item

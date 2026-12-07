@@ -15,18 +15,37 @@ impl SemanticReviewer for Reviewer {
     }
 }
 
-fn reviewer(decision: &str, summary: &str, files: &[&str]) -> Reviewer {
-    let verdict = match decision {
+fn reviewer(decision: &str, verdict: &str, files: &[&str]) -> Reviewer {
+    reviewer_with_differences(decision, verdict, vec![], "", files)
+}
+
+fn reviewer_with_differences(
+    decision: &str,
+    verdict: &str,
+    differences: Vec<Difference>,
+    primary_concern: &str,
+    files: &[&str],
+) -> Reviewer {
+    let decision = match decision {
         "equivalent" => Verdict::Equivalent,
         _ => Verdict::NeedsReview,
     };
     Reviewer {
         outcome: StructuredCallOutcome::Success(Reply {
-            decision: verdict,
-            summary: summary.to_owned(),
+            decision,
+            verdict: verdict.to_owned(),
+            differences,
+            primary_concern: primary_concern.to_owned(),
             files: files.iter().map(|path| (*path).to_owned()).collect(),
         }),
         prompts: Mutex::new(vec![]),
+    }
+}
+
+fn difference(kind: DifferenceKind, detail: &str) -> Difference {
+    Difference {
+        kind,
+        detail: detail.to_owned(),
     }
 }
 
@@ -47,7 +66,7 @@ fn review_request_forces_the_typed_tool_schema() {
     assert_eq!(body["tools"][0]["name"], TOOL_NAME);
     assert_eq!(
         body["tools"][0]["input_schema"]["required"],
-        json!(["decision", "summary", "files"])
+        json!(["decision", "verdict", "differences", "primary_concern", "files"])
     );
     assert_eq!(
         body["tools"][0]["input_schema"]["properties"]["decision"]["enum"],
@@ -216,6 +235,11 @@ async fn structural_reconciliation_reviews_both_actual_pr_patches() {
     assert!(prompts[0].contains(&comparison.before.merge_base));
     assert!(prompts[0].contains(&comparison.after.merge_base));
     assert!(!review_prompt("").contains("Grouping related parameters into a struct"));
+    let prompt = review_prompt("");
+    assert!(prompt.contains("original PR change"));
+    assert!(prompt.contains("conflict-fix result"));
+    assert!(!prompt.contains("BEFORE"));
+    assert!(!prompt.contains("AFTER"));
     assert!(
         !prompts[0].contains("grouping main's primary_stage"),
         "prompt must not use the incident-specific example"
@@ -236,15 +260,36 @@ async fn changed_behavior_returns_files_and_plain_explanation() {
         )
         .unwrap(),
     };
-    let model = reviewer(
+    let model = reviewer_with_differences(
         "needs_review",
-        "Enrolls every driver instead of only the approved drivers.",
+        "The conflict-fix result enrolls every driver instead of only the drivers the original PR change enrolled.",
+        vec![difference(
+            DifferenceKind::BehaviorChange,
+            "Enrolls every driver instead of only the approved drivers.",
+        )],
+        "The conflict-fix result changes enrollment behavior the original PR change did not include.",
         &["src/feature.rs"],
     );
+    let expected = "\
+The conflict-fix result enrolls every driver instead of only the drivers the original PR change enrolled.
+
+Differences:
+- Behavior change: Enrolls every driver instead of only the approved drivers.
+
+Primary concern:
+The conflict-fix result changes enrollment behavior the original PR change did not include.
+
+Files:
+- `src/feature.rs`";
     assert_eq!(
         assess_comparison(&comparison, &model).await.unwrap(),
-        Decision::NeedsReview("Enrolls every driver instead of only the approved drivers. (src/feature.rs)".into())
+        Decision::NeedsReview(expected.into())
     );
+    let prompts = model.prompts.lock().unwrap();
+    assert!(prompts[0].contains("original_pr_change"));
+    assert!(prompts[0].contains("conflict_fix_result"));
+    assert!(!prompts[0].contains("BEFORE"));
+    assert!(!prompts[0].contains("AFTER"));
 }
 
 #[tokio::test]
@@ -265,18 +310,22 @@ async fn incomplete_or_invalid_model_output_needs_review() {
         parse_decision(
             &Reply {
                 decision: Verdict::Equivalent,
-                summary: String::new(),
+                verdict: String::new(),
+                differences: vec![],
+                primary_concern: String::new(),
                 files: vec!["src/feature.rs".into()],
             },
             &comparison,
         ),
-        Err("Repair review did not give a one-line explanation.".into())
+        Err("Repair review did not give a one-line verdict.".into())
     );
     assert_eq!(
         parse_decision(
             &Reply {
                 decision: Verdict::Equivalent,
-                summary: "Safe".into(),
+                verdict: "Safe".into(),
+                differences: vec![],
+                primary_concern: String::new(),
                 files: vec![],
             },
             &comparison,
@@ -287,12 +336,27 @@ async fn incomplete_or_invalid_model_output_needs_review() {
         parse_decision(
             &Reply {
                 decision: Verdict::Equivalent,
-                summary: "Safe".into(),
+                verdict: "Safe".into(),
+                differences: vec![],
+                primary_concern: String::new(),
                 files: vec!["unrelated.rs".into()],
             },
             &comparison,
         ),
         Err("Repair review named a file outside the PR: unrelated.rs".into())
+    );
+    assert_eq!(
+        parse_decision(
+            &Reply {
+                decision: Verdict::NeedsReview,
+                verdict: "The conflict-fix result changed behavior.".into(),
+                differences: vec![],
+                primary_concern: String::new(),
+                files: vec!["src/feature.rs".into()],
+            },
+            &comparison,
+        ),
+        Err("Repair review needs_review must name a difference or primary concern.".into())
     );
 }
 
@@ -692,10 +756,21 @@ async fn needs_review_uses_all_authored_changes_despite_model_file_selection() {
         after: source::parse_diff(&after, "repaired").unwrap(),
     };
     for selection in ["src/unchanged.rs", "Cargo.lock", "src/first.rs"] {
-        let model = reviewer("needs_review", "Behavior changed", &[selection]);
+        let model = reviewer_with_differences(
+            "needs_review",
+            "Behavior changed",
+            vec![Difference {
+                kind: DifferenceKind::BehaviorChange,
+                detail: "Changed approved behavior.".into(),
+            }],
+            "Authored files differ from the approved patch.",
+            &[selection],
+        );
         assert_eq!(
             assess_comparison(&comparison, &model).await.unwrap(),
-            Decision::NeedsReview("Behavior changed (src/first.rs, src/second.rs)".into())
+            Decision::NeedsReview(
+                "Behavior changed\n\nDifferences:\n- Behavior change: Changed approved behavior.\n\nPrimary concern:\nAuthored files differ from the approved patch.\n\nFiles:\n- `src/first.rs`\n- `src/second.rs`".into()
+            )
         );
     }
 }
