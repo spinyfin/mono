@@ -899,15 +899,17 @@ fn board_runtime_and_queued_display_do_not_rescan_the_dependency_graph() {
     // kind lookup plus the item's own `blocks` rows, no stored membership
     // read), then re-measured after live family reviews started matching the
     // current PR head (batch membership at `pr_head_sha`, plus a legacy
-    // `pr_head_before` fallback): 5,397,343 board steps and 43,669 queued-display
+    // `pr_head_before` fallback), then again after review badges (count and
+    // severity) attach on every card with a resolved review state, not only
+    // Review-lane rows: 5,669,711 board steps and 38,689 queued-display
     // steps. The queued-display baseline also reflects execution rows loading
     // the dispatch wait, launch and progression columns the CLI now renders;
     // each pending task's runtime reads its executions through that wider
     // column list.
     // Both measurements use the one-step progress interval above. Allow 5% for
     // membership reads; re-measure the baseline when other board work changes.
-    const BASELINE_BOARD_STEPS: usize = 5_397_343;
-    const BASELINE_QUEUED_STEPS: usize = 43_669;
+    const BASELINE_BOARD_STEPS: usize = 5_669_711;
+    const BASELINE_QUEUED_STEPS: usize = 38_689;
     println!("cycle-hot-path board_steps={board_steps} queued_steps={queued_steps}");
     assert!(
         board_steps <= BASELINE_BOARD_STEPS * 105 / 100,
