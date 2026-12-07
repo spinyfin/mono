@@ -13,9 +13,10 @@ use rusqlite::{Connection, params};
 use crate::exec_status_helpers::task_accepts_execution;
 use crate::gatekeeper::{
     GATEKEEPER_EVALUATION_DEADLINE_SECS, GATEKEEPER_QUEUED_DEADLINE_SECS, GatekeeperIngressOutcome,
-    MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS, MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR,
-    MAX_LIVE_GATEKEEPER_TURNS_PER_EXECUTION, consecutive_autonomous_resolutions_in_tx,
-    count_item_events_in_window_in_tx, live_gatekeeper_turns_for_execution_in_tx, task_description_sha256,
+    GatekeeperSessionEndOutcome, MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS, MAX_GATEKEEPER_EVALUATION_ATTEMPTS,
+    MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR, MAX_LIVE_GATEKEEPER_TURNS_PER_EXECUTION,
+    consecutive_autonomous_resolutions_in_tx, count_item_events_in_window_in_tx,
+    live_gatekeeper_turns_for_execution_in_tx, task_description_sha256,
 };
 use crate::pr_state::{FakePrStateChecker, PrOpenState};
 use crate::test_support::{create_ready_chore_execution, create_test_chore, create_test_product, open_db};
@@ -2295,4 +2296,160 @@ fn progression_ladder_supersession_returns_preserved_attentions_on_commit_and_ro
         db.get_gatekeeper_event(&ev1.id).unwrap().unwrap().disposition,
         Some(GatekeeperDisposition::SupersededByNewerEvent)
     );
+}
+
+fn seed_evaluating_live_event(db: &WorkDb, spawn_token: &str) -> String {
+    let product = create_test_product(db);
+    let chore = create_test_chore(db, product.id, "Session-end requeue");
+    let exec_id = start_chore_execution(db, &chore.id);
+    db.enqueue_gatekeeper_live_signal(&exec_id, GatekeeperTriggerKind::LiveBlocked, "needs help")
+        .unwrap();
+    let event = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+    db.mark_gatekeeper_event_evaluating(&event.id, Some(spawn_token))
+        .unwrap()
+        .unwrap();
+    event.id
+}
+
+#[test]
+fn session_end_requeues_evaluating_event_and_digest_counts_attempts() {
+    let (_dir, db) = open_db();
+    let event_id = seed_evaluating_live_event(&db, "tok-old");
+    let outcome = db
+        .requeue_evaluating_gatekeeper_event(&event_id, "background coordinator session ended")
+        .unwrap()
+        .expect("evaluating event must requeue");
+    match outcome {
+        GatekeeperSessionEndOutcome::Requeued {
+            event_id: id,
+            evaluation_attempts,
+        } => {
+            assert_eq!(id, event_id);
+            assert_eq!(evaluation_attempts, 1);
+        }
+        GatekeeperSessionEndOutcome::Passthrough(_) => panic!("first session end must requeue"),
+    }
+    let event = db.get_gatekeeper_event(&event_id).unwrap().unwrap();
+    assert_eq!(event.state, GatekeeperEventState::Queued);
+    assert_eq!(event.evaluation_attempts, 1);
+    assert!(event.started_at.is_none());
+    assert!(event.coordinator_spawn_token.is_none());
+    let actions = db.list_gatekeeper_actions_for_event(&event_id).unwrap();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].action_kind, GatekeeperActionKind::RequeueEvent);
+    assert!(
+        actions[0].detail_json.contains("background coordinator session ended"),
+        "{}",
+        actions[0].detail_json
+    );
+
+    let digest = db.gatekeeper_digest(None, 20).unwrap();
+    assert_eq!(digest.evaluation_requeues, 1);
+    assert_eq!(digest.events[0].event.evaluation_attempts, 1);
+}
+
+#[test]
+fn session_end_requeues_every_evaluating_event_claimed_by_the_dead_session() {
+    let (_dir, db) = open_db();
+    let first = seed_evaluating_live_event(&db, "tok-dead");
+    let second = seed_evaluating_live_event(&db, "tok-dead");
+    let other = seed_evaluating_live_event(&db, "tok-live");
+    let outcomes = db
+        .requeue_evaluating_gatekeeper_events_for_session("tok-dead", "background coordinator session ended")
+        .unwrap();
+    assert_eq!(outcomes.len(), 2);
+    assert!(outcomes.iter().all(|outcome| matches!(
+        outcome,
+        GatekeeperSessionEndOutcome::Requeued {
+            evaluation_attempts: 1,
+            ..
+        }
+    )));
+    assert_eq!(
+        db.get_gatekeeper_event(&first).unwrap().unwrap().state,
+        GatekeeperEventState::Queued
+    );
+    assert_eq!(
+        db.get_gatekeeper_event(&second).unwrap().unwrap().state,
+        GatekeeperEventState::Queued
+    );
+    let live = db.get_gatekeeper_event(&other).unwrap().unwrap();
+    assert_eq!(live.state, GatekeeperEventState::Evaluating);
+    assert_eq!(live.evaluation_attempts, 0);
+}
+
+#[test]
+fn session_end_past_retry_cap_passes_through_with_logged_reason() {
+    let (_dir, db) = open_db();
+    let event_id = seed_evaluating_live_event(&db, "tok-old");
+    for attempt in 1..MAX_GATEKEEPER_EVALUATION_ATTEMPTS {
+        db.mark_gatekeeper_event_evaluating(&event_id, Some("tok-old")).unwrap();
+        let outcome = db
+            .requeue_evaluating_gatekeeper_event(&event_id, "background coordinator session ended")
+            .unwrap()
+            .expect("under-cap session end must return an outcome");
+        match outcome {
+            GatekeeperSessionEndOutcome::Requeued {
+                evaluation_attempts, ..
+            } => assert_eq!(evaluation_attempts, attempt),
+            GatekeeperSessionEndOutcome::Passthrough(_) => {
+                panic!("attempt {attempt} must requeue under cap {MAX_GATEKEEPER_EVALUATION_ATTEMPTS}")
+            }
+        }
+    }
+    db.mark_gatekeeper_event_evaluating(&event_id, Some("tok-old"))
+        .unwrap()
+        .unwrap();
+    let outcome = db
+        .requeue_evaluating_gatekeeper_event(&event_id, "background coordinator session ended")
+        .unwrap()
+        .expect("cap session end must return an outcome");
+    let GatekeeperSessionEndOutcome::Passthrough(summary) = outcome else {
+        panic!("retry cap must pass through");
+    };
+    assert_eq!(summary.disposition, GatekeeperDisposition::PassthroughUnavailable);
+    let event = db.get_gatekeeper_event(&event_id).unwrap().unwrap();
+    assert_eq!(event.state, GatekeeperEventState::Passthrough);
+    assert_eq!(event.evaluation_attempts, MAX_GATEKEEPER_EVALUATION_ATTEMPTS);
+    let reason = event.decision_summary.expect("passthrough must record the reason");
+    assert!(
+        reason.contains("evaluation retry cap") && reason.contains("background coordinator session ended"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn requeued_event_uses_evaluation_deadline_not_queued_deadline() {
+    let (_dir, db) = open_db();
+    let event_id = seed_evaluating_live_event(&db, "tok-old");
+    db.requeue_evaluating_gatekeeper_event(&event_id, "background coordinator session ended")
+        .unwrap();
+    let created_at: i64 = db
+        .get_gatekeeper_event(&event_id)
+        .unwrap()
+        .unwrap()
+        .created_at
+        .parse()
+        .unwrap();
+    let promoted = db
+        .promote_overdue_gatekeeper_events(
+            created_at + GATEKEEPER_QUEUED_DEADLINE_SECS + 10,
+            GATEKEEPER_QUEUED_DEADLINE_SECS,
+            GATEKEEPER_EVALUATION_DEADLINE_SECS,
+        )
+        .unwrap();
+    assert!(promoted.is_empty(), "requeued event must outlive the queued deadline");
+    assert_eq!(
+        db.get_gatekeeper_event(&event_id).unwrap().unwrap().state,
+        GatekeeperEventState::Queued
+    );
+    let promoted = db
+        .promote_overdue_gatekeeper_events(
+            created_at + GATEKEEPER_EVALUATION_DEADLINE_SECS,
+            GATEKEEPER_QUEUED_DEADLINE_SECS,
+            GATEKEEPER_EVALUATION_DEADLINE_SECS,
+        )
+        .unwrap();
+    assert_eq!(promoted.len(), 1);
+    assert_eq!(promoted[0].disposition, GatekeeperDisposition::PassthroughTimeout);
 }

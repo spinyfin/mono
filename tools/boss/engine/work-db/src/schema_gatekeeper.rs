@@ -12,6 +12,7 @@ use rusqlite::Connection;
 use crate::schema_init::{table_exists, table_has_column};
 
 pub(super) const MIGRATION_ID: &str = "20261203_2105_background_coordinator_gatekeeper";
+pub(super) const EVALUATION_ATTEMPTS_MIGRATION_ID: &str = "20261206_1600_gatekeeper_evaluation_attempts";
 
 const GATEKEEPER_TABLES_SQL: &str = "
 CREATE TABLE IF NOT EXISTS gatekeeper_events (
@@ -159,6 +160,16 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
 
     conn.execute_batch(OPEN_OPERATOR_QUESTIONS_VIEW_SQL)?;
     conn.execute_batch(TASK_OVERRIDE_TRIGGERS_SQL)?;
+    Ok(())
+}
+
+/// Count session-death requeues on `gatekeeper_events` so an evaluating turn
+/// can return to the queue instead of failing open when the coordinator pane
+/// restarts.
+pub(super) fn migrate_evaluation_attempts(conn: &Connection) -> Result<()> {
+    if !table_has_column(conn, "gatekeeper_events", "evaluation_attempts")? {
+        conn.execute_batch("ALTER TABLE gatekeeper_events ADD COLUMN evaluation_attempts INTEGER NOT NULL DEFAULT 0")?;
+    }
     Ok(())
 }
 

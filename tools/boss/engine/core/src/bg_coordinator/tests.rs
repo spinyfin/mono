@@ -1471,3 +1471,91 @@ async fn adoption_redelivers_handoff_delta_when_delta_intent_was_withdrawn_befor
     f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(req);
     host.retire(Some(adopted)).await.unwrap();
 }
+
+#[tokio::test]
+async fn dispatcher_redelivers_an_evaluating_event_after_session_death() {
+    let f = Fixture::new();
+    let host = f.host();
+    let session = host.launch().await.unwrap();
+    let dispatcher = f.dispatcher();
+    let event = f.event("mid-evaluation restart");
+    dispatcher.drain(&session).await.unwrap();
+    let (_, prompt) = f.wait_prompt().await;
+    assert_eq!(dispatcher::prompt_event_id(&prompt), Some(event.as_str()));
+    let first_token = session.record.spawn_token.clone();
+    let claimed = f.db.get_gatekeeper_event(&event).unwrap().unwrap();
+    assert_eq!(claimed.state, GatekeeperEventState::Evaluating);
+    assert_eq!(claimed.coordinator_spawn_token.as_deref(), Some(first_token.as_str()));
+    assert_eq!(claimed.evaluation_attempts, 0);
+
+    host.retire(Some(session)).await.unwrap();
+    let next = host.launch().await.unwrap();
+    assert_ne!(next.record.spawn_token, first_token);
+    dispatcher.drain(&next).await.unwrap();
+    let (req, redelivered_prompt) = f.wait_prompt().await;
+    assert_eq!(dispatcher::prompt_event_id(&redelivered_prompt), Some(event.as_str()));
+    let redelivered = f.db.get_gatekeeper_event(&event).unwrap().unwrap();
+    assert_eq!(redelivered.state, GatekeeperEventState::Evaluating);
+    assert_eq!(redelivered.evaluation_attempts, 1);
+    assert_eq!(
+        redelivered.coordinator_spawn_token.as_deref(),
+        Some(next.record.spawn_token.as_str())
+    );
+    assert_eq!(f.db.gatekeeper_digest(None, 20).unwrap().evaluation_requeues, 1);
+
+    f.db.mark_gatekeeper_event_resolved(
+        &event,
+        boss_protocol::GatekeeperDisposition::Answered,
+        Some("Resolved after restart"),
+        None,
+    )
+    .unwrap();
+    f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(req);
+    wait_idle(&next).await;
+    assert_eq!(
+        f.db.get_gatekeeper_event(&event).unwrap().unwrap().state,
+        GatekeeperEventState::Resolved
+    );
+    host.retire(Some(next)).await.unwrap();
+}
+
+#[tokio::test]
+async fn dispatcher_passes_through_when_evaluation_retry_cap_is_exceeded() {
+    let f = Fixture::new();
+    let host = f.host();
+    let dispatcher = f.dispatcher();
+    let event = f.event("crash loop");
+    let mut session = host.launch().await.unwrap();
+    dispatcher.drain(&session).await.unwrap();
+    let _ = f.wait_prompt().await;
+    for _ in 0..(boss_protocol::DEFAULT_MAX_GATEKEEPER_EVALUATION_ATTEMPTS - 1) {
+        host.retire(Some(session)).await.unwrap();
+        session = host.launch().await.unwrap();
+        dispatcher.drain(&session).await.unwrap();
+        let _ = f.wait_prompt().await;
+    }
+    host.retire(Some(session)).await.unwrap();
+    session = host.launch().await.unwrap();
+    dispatcher.drain(&session).await.unwrap();
+    let stored = f.db.get_gatekeeper_event(&event).unwrap().unwrap();
+    assert_eq!(stored.state, GatekeeperEventState::Passthrough);
+    assert_eq!(
+        stored.disposition,
+        Some(boss_protocol::GatekeeperDisposition::PassthroughUnavailable)
+    );
+    assert_eq!(
+        stored.evaluation_attempts,
+        boss_protocol::DEFAULT_MAX_GATEKEEPER_EVALUATION_ATTEMPTS
+    );
+    let reason = stored.decision_summary.expect("cap passthrough records a reason");
+    assert!(
+        reason.contains("evaluation retry cap") && reason.contains("background coordinator session ended"),
+        "{reason}"
+    );
+    assert!(
+        f.prompts().is_empty(),
+        "retry-cap passthrough must not redeliver: {:?}",
+        f.prompts()
+    );
+    host.retire(Some(session)).await.unwrap();
+}
