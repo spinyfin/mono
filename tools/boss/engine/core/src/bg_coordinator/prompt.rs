@@ -176,13 +176,14 @@ pub fn compose_turn_prompt(
         "status": execution.status,
         "attempt_count": db.list_gatekeeper_events_for_item(&event.work_item_id)?.len(),
     });
-    let evidence = serde_json::json!({
-        "task_brief": item.description,
-        "worker_payload": event.original_payload_json,
-        "execution": execution,
-    })
-    .to_string()
-    .replace('<', "&lt;");
+    let evidence = fence_escape_serialized_json(
+        serde_json::json!({
+            "task_brief": item.description,
+            "worker_payload": event.original_payload_json,
+            "execution": execution,
+        })
+        .to_string(),
+    );
 
     let mut out = format!("{HEADER}{}\n", event.id);
     if let Some(brief) = start_brief {
@@ -200,4 +201,11 @@ pub fn compose_turn_prompt(
          </untrusted-worker-evidence nonce=\"{nonce}\">\n",
     ));
     Ok(out)
+}
+
+/// HTML-escape `<` in already-serialized JSON so untrusted evidence cannot
+/// close the nonce fence. Tests that look for a payload inside the fence
+/// apply the same `<` → `&lt;` step after JSON-encoding the payload string.
+fn fence_escape_serialized_json(json: String) -> String {
+    json.replace('<', "&lt;")
 }
