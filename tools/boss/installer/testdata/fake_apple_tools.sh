@@ -153,6 +153,13 @@ fake_codesign() {
         identity="$2"
         shift
         ;;
+      --requirements | -R)
+        [[ "${2:-}" == =* ]] || {
+          echo "fake codesign: requirement source must start with =" >&2
+          exit 2
+        }
+        shift
+        ;;
       --identifier)
         identifier="$2"
         shift

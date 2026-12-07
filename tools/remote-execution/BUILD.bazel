@@ -37,6 +37,18 @@ sh_test(
 )
 
 sh_test(
+    name = "macos_worker_signing_test",
+    size = "medium",
+    srcs = ["tests/macos_worker_signing_test.sh"],
+    data = [
+        "nativelink/install-macos-worker.sh",
+        "//tools/boss/installer:sign-boss-app.sh",
+        "//tools/boss/installer:sign-standalone-tool.sh",
+        "//tools/boss/installer:signing_test_tools",
+    ],
+)
+
+sh_test(
     name = "sandbox_sync_test",
     size = "small",
     srcs = ["tests/sandbox_sync_test.sh"],

@@ -83,7 +83,22 @@ sh_test(
 # of that release step can check the script is where the step looks for it.
 exports_files(
     ["sign-boss-app.sh"],
-    visibility = ["//.buildkite/steps/tests:__pkg__"],
+    visibility = [
+        "//.buildkite/steps/tests:__pkg__",
+        "//tools/remote-execution:__pkg__",
+    ],
+)
+
+exports_files(
+    ["sign-standalone-tool.sh"],
+    visibility = ["//tools/remote-execution:__pkg__"],
+)
+
+filegroup(
+    name = "signing_test_tools",
+    testonly = True,
+    srcs = ["testdata/fake_apple_tools.sh"],
+    visibility = ["//tools/remote-execution:__pkg__"],
 )
 
 # Drives sign-boss-app.sh against stand-ins for codesign, security, notarytool,
@@ -104,6 +119,7 @@ sh_test(
         "entitlements/adapter.entitlements",
         "entitlements/app.entitlements",
         "sign-boss-app.sh",
+        "sign-standalone-tool.sh",
         "testdata/fake_apple_tools.sh",
     ],
 )
@@ -347,6 +363,7 @@ sh_binary(
         "entitlements/app.entitlements",
         "entitlements/adapter.entitlements",
         "sign-boss-app.sh",
+        "sign-standalone-tool.sh",
         # Distribution XML for productbuild (per-user domain configuration).
         "distribution.xml",
         # Canonical engine binary name, so codesigning stays in sync with

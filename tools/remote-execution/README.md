@@ -65,6 +65,8 @@ The [macOS remote-execution investigation](../../docs/investigations/nativelink-
 `zakalwe` now runs a worker with `NL_WORKER_DATA=$HOME/nativelink-data/v1.8` on the internal data volume. The other five use `$HOME/nativelink/v1.8`. Its internal disk had less than 1 GB available during this inspection; the owner should pause new builds and restore headroom before resuming it. Merging does not change live workers.
 All six macOS workers are scraped by Prometheus in `node`, `nativelink-volume`, and `fseventsd`.
 
+Use the [signed-worker install and SSD migration runbook](nativelink/macos-worker-signing.md) to return zakalwe’s `NL_WORKER_DATA` to `/Volumes/ssd/nativelink/v1.8` after the one-time access grant; historical external-disk stalls still warrant the volume monitoring below.
+
 The Linux workers are the hosts in [`.buildkite/linux-agents-runbook.md`](../../.buildkite/linux-agents-runbook.md), "Remote execution workers".
 
 ### Disk budgets to install
@@ -695,6 +697,8 @@ From NativeLink 1.6.6 with the hub on `zakalwe` to 1.8.6 with the hub on the Lin
 
 **1. Build the worker binary**, on any of the Macs, ahead of time:
 
+Configure the same Developer ID identity and Team ID as Boss first; [signing setup and installation](nativelink/macos-worker-signing.md) are required for Mac builds and every later upgrade. A signing failure never publishes an unsigned replacement.
+
 ```sh
 tools/remote-execution/nativelink/build-worker.sh --src ~/nativelink-src --out ~/nativelink-1.8.6
 ```
@@ -772,10 +776,11 @@ A variable missing from `hub.env` fails the start with an error that names it.
 
 ```sh
 launchctl bootout gui/$(id -u)/com.brianduff.nativelink
-cd ~/nativelink
-mv nativelink nativelink-1.6.6 && mv nativelink-1.8.6 nativelink
-./nativelink --version                                    # nativelink 1.8.6+macos-clonefile.stale-entry
 REPO=<checkout>/tools/remote-execution/nativelink
+export BOSS_DEVELOPER_TEAM_ID=<the same ten-character team as Boss>
+bash "$REPO/install-macos-worker.sh" "$HOME/nativelink/nativelink-1.8.6"
+cd ~/nativelink
+./nativelink --version                                    # nativelink 1.8.6+macos-clonefile.stale-entry
 copy_if_changed() {
   src=$1 dest=$2 mode=$3
   if [[ -e "$dest" ]] && cmp -s "$src" "$dest"; then
@@ -799,7 +804,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.brianduff.nativelink
 grep 'Worker registered with scheduler' ~/Library/Logs/nativelink/nativelink.log | tail -1
 ```
 
-macOS ties "Developer Tools" and "Local Network" (Privacy & Security) to the binary, so the new one has to be allowed again, at the Mac's screen. Until "Local Network" is allowed the worker cannot reach the hub and never registers.
+At the Mac's screen, grant the new signed identity Developer Tools, Local Network and the required disk access as described in the [signed-worker runbook](nativelink/macos-worker-signing.md). Until Local Network is allowed the worker cannot reach the hub and never registers. Keep the signing team, identifier and installed path stable on upgrades.
 
 `zakalwe` is the same, with one more decision: its old process was the hub as well, and its job is `rbe.json5`, not a worker config. Booting it out stops the old hub, which is step 5. Bring it back as a worker with the plist from this directory, or leave it out.
 
@@ -827,7 +832,7 @@ The summary must report the actions as `remote`, and no worker's log may contain
 
 A checkout that built against the old hub may log `Lost inputs no longer available remotely` on its first build: it remembers outputs that only the old cache had. Bazel starts the build again by itself and re-runs those actions.
 
-**Rolling back.** The old state is intact on every Mac. Boot the worker out, put `nativelink-1.6.6` and the saved plist back, bootstrap it, and on `zakalwe` the old hub starts with it. Point the clients back. Do not start a 1.6.6 binary on a `v1.8` store or the 1.8.6 hub's stores: it cannot read them.
+**Rolling back.** Boot the worker out and install a previously verified, signed compatible binary through `install-macos-worker.sh`, then restore its saved plist and bootstrap it. Never restore an unsigned/ad-hoc binary over the signed worker. Do not start a 1.6.6 binary on a `v1.8` store or the 1.8.6 hub's stores: it cannot read them.
 
 ## Not covered here
 
