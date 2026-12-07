@@ -709,3 +709,51 @@ fn checkleft_gate_prefers_boss_bin_dir_repobin_over_workspace_bin_repobin() {
         "<cwd>/bin/repobin must not be probed when $BOSS_BIN_DIR/repobin exists"
     );
 }
+
+#[test]
+fn checkleft_gate_clears_inherited_bazel_run_directory_vars() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let workspace = TempDir::new().unwrap();
+    let other_checkout = TempDir::new().unwrap();
+    let observed = workspace.path().join("bazel-vars.txt");
+    let bin_dir = workspace.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let script_path = bin_dir.join("checkleft");
+    std::fs::write(
+        &script_path,
+        format!(
+            "#!/bin/sh\nprintf 'BWD=%s\\nBWSD=%s\\n' \"${{BUILD_WORKING_DIRECTORY:-}}\" \"${{BUILD_WORKSPACE_DIRECTORY:-}}\" > '{}'\nexit 0\n",
+            observed.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script_path, perms).unwrap();
+
+    let prev_bwd = std::env::var_os("BUILD_WORKING_DIRECTORY");
+    let prev_bwsd = std::env::var_os("BUILD_WORKSPACE_DIRECTORY");
+    unsafe {
+        std::env::set_var("BUILD_WORKING_DIRECTORY", other_checkout.path());
+        std::env::set_var("BUILD_WORKSPACE_DIRECTORY", other_checkout.path());
+    }
+    let result = run_checkleft_gate_impl(workspace.path(), through_sh(Some(vec![script_path])), None);
+    unsafe {
+        match prev_bwd {
+            Some(v) => std::env::set_var("BUILD_WORKING_DIRECTORY", v),
+            None => std::env::remove_var("BUILD_WORKING_DIRECTORY"),
+        }
+        match prev_bwsd {
+            Some(v) => std::env::set_var("BUILD_WORKSPACE_DIRECTORY", v),
+            None => std::env::remove_var("BUILD_WORKSPACE_DIRECTORY"),
+        }
+    }
+    result.expect("gate must pass");
+    assert_eq!(
+        std::fs::read_to_string(&observed).unwrap(),
+        "BWD=\nBWSD=\n",
+        "checkleft push-gate must clear BUILD_WORKING_DIRECTORY and BUILD_WORKSPACE_DIRECTORY"
+    );
+}

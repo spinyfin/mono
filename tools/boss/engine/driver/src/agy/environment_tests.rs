@@ -177,6 +177,16 @@ fn directives_scope_home_and_disable_the_updater() {
     assert!(directives.iter().any(
         |d| matches!(d, EnvDirective::Set(k, v) if k == "BOSS_WORKER_TOOL_PATH" && v == "/opt/boss-worker-tools")
     ));
+    assert!(
+        directives
+            .iter()
+            .any(|d| matches!(d, EnvDirective::Unset(k) if k == "BUILD_WORKING_DIRECTORY"))
+    );
+    assert!(
+        directives
+            .iter()
+            .any(|d| matches!(d, EnvDirective::Unset(k) if k == "BUILD_WORKSPACE_DIRECTORY"))
+    );
 }
 
 #[test]

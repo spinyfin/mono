@@ -1142,3 +1142,41 @@ fn push_guard_never_falls_back_from_failing_bundled_repobin_to_stale_path_repobi
         "stale ~/bin/checkleft -> repobin must never be executed"
     );
 }
+
+#[test]
+fn push_guard_clears_inherited_bazel_run_directory_vars() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let other_checkout = TempDir::new().unwrap();
+    let observed = dir.path().join("observed-bazel-vars.txt");
+    let bin_dir = dir.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let script_path = bin_dir.join("checkleft");
+    std::fs::write(
+        &script_path,
+        format!(
+            "#!/bin/sh\nprintf 'BWD=%s\\nBWSD=%s\\n' \"${{BUILD_WORKING_DIRECTORY:-}}\" \"${{BUILD_WORKSPACE_DIRECTORY:-}}\" > '{}'\nexit 0\n",
+            observed.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let decision = run_push_guard_resolving_with_env(
+        "jj git push -b boss/foo --allow-new",
+        dir.path(),
+        &[],
+        &[
+            ("BOSS_CHECKLEFT_BIN", script_path.as_path()),
+            ("BUILD_WORKING_DIRECTORY", other_checkout.path()),
+            ("BUILD_WORKSPACE_DIRECTORY", other_checkout.path()),
+        ],
+    );
+    assert_eq!(decision["decision"], "approve", "unexpected block: {decision}");
+    assert_eq!(
+        std::fs::read_to_string(&observed).unwrap(),
+        "BWD=\nBWSD=\n",
+        "checkleft push guard must clear BUILD_WORKING_DIRECTORY and BUILD_WORKSPACE_DIRECTORY"
+    );
+}

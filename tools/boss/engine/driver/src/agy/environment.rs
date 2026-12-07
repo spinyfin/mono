@@ -145,6 +145,11 @@ impl AgyProcessEnvironment {
             EnvDirective::Set(DISABLE_AUTO_UPDATE_ENV.to_owned(), DISABLE_AUTO_UPDATE_VALUE.to_owned()),
             EnvDirective::Set(HIDE_ACCOUNT_INFO_ENV.to_owned(), "true".to_owned()),
             EnvDirective::Set(super::credentials::FILE_TOKEN_STORAGE.to_owned(), "1".to_owned()),
+            // Clear `bazel run` directory vars inherited from a dev/isolated
+            // engine so tools like `checkleft` resolve the worker's own
+            // workspace instead of the engine's Bazel checkout.
+            EnvDirective::Unset("BUILD_WORKING_DIRECTORY".to_owned()),
+            EnvDirective::Unset("BUILD_WORKSPACE_DIRECTORY".to_owned()),
         ];
         directives.extend(self.host_tools.env_directives());
         if let Some(tool_path) = worker_tool_path_directive() {
