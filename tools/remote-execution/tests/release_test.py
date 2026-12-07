@@ -559,6 +559,138 @@ class ReleaseTests(unittest.TestCase):
             pending_release=pending_rel)
         self.assertFalse(state.exists())
 
+    def test_unsigned_mac_baseline_deploys_signed_release_with_bootstrap_target_and_retires_it(self):
+        instance = self.transaction()
+        host = instance.host
+        (instance.root / "nativelink").write_text("unsigned-baseline")
+        unsigned_digest = bundle.digest(instance.root / "nativelink")
+        rel_a = self.staged_release(host, "1-" + "a" * 40, "signed-a")
+
+        def verify_signed_only(binary):
+            if Path(binary).read_text() == "unsigned-baseline":
+                raise subprocess.CalledProcessError(1, "verify-tool")
+
+        pending_states = []
+        def healthy_check(*_args):
+            pending_states.append(json.loads(instance.state_path.read_text()))
+            return "new-id"
+
+        inst = install.Installation(rel_a, host, "ABCDE12345", instance.scheduler)
+        inst.signature = Mock(side_effect=verify_signed_only)
+        inst.stop = Mock()
+        inst.start = Mock()
+        instance.scheduler.healthy.side_effect = healthy_check
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            inst.deploy()
+
+        self.assertIn("BOOTSTRAP:", stderr.getvalue())
+        self.assertEqual((instance.root / "nativelink").read_text(), "signed-a")
+        self.assertEqual(len(pending_states), 1)
+        pending = pending_states[0]["pending"]
+        self.assertTrue(pending["bootstrap"])
+        self.assertEqual(pending["files"]["nativelink"], unsigned_digest)
+        self.assertEqual(pending_states[0]["bootstrap_target"], pending)
+
+        saved = json.loads(instance.state_path.read_text())
+        self.assertTrue(saved["signed_baseline"])
+        self.assertIsNone(saved["previous"])
+        self.assertIsNone(saved["previous_release"])
+        self.assertNotIn("bootstrap_target", saved)
+        self.assertFalse(Path(pending["directory"]).exists())
+
+        with self.assertRaisesRegex(RuntimeError, "No previous installation recorded"):
+            inst.rollback()
+
+        (instance.root / "nativelink").write_text("unsigned-baseline")
+        inst_after = install.Installation(rel_a, host, "ABCDE12345", instance.scheduler)
+        inst_after.signature = Mock(side_effect=verify_signed_only)
+        with self.assertRaises(subprocess.CalledProcessError):
+            inst_after.preflight()
+
+    def test_unsigned_mac_baseline_failed_health_check_restores_by_checksum_and_records_loudly(self):
+        instance = self.transaction()
+        host = instance.host
+        (instance.root / "nativelink").write_text("unsigned-baseline")
+        unsigned_digest = bundle.digest(instance.root / "nativelink")
+        old_service = instance.service.read_bytes()
+        rel_a = self.staged_release(host, "1-" + "a" * 40, "signed-a")
+
+        def verify_signed_only(binary):
+            if Path(binary).read_text() != "signed-a":
+                raise subprocess.CalledProcessError(1, "verify-tool")
+
+        inst = install.Installation(rel_a, host, "ABCDE12345", instance.scheduler)
+        inst.signature = Mock(side_effect=verify_signed_only)
+        inst.stop = Mock()
+        inst.start = Mock()
+        instance.scheduler.healthy.side_effect = [RuntimeError("probe failed"), "restored-unsigned"]
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaisesRegex(install.RestoredAfterFailure, "probe failed"):
+                inst.deploy()
+
+        self.assertIn("ONE-TIME BOOTSTRAP ROLLBACK", stderr.getvalue())
+        self.assertEqual((instance.root / "nativelink").read_text(), "unsigned-baseline")
+        self.assertEqual(instance.service.read_bytes(), old_service)
+        saved = json.loads(instance.state_path.read_text())
+        self.assertNotIn("pending", saved)
+        self.assertFalse(saved.get("signed_baseline", False))
+        self.assertEqual(saved["bootstrap_rollback"]["nativelink_sha256"], unsigned_digest)
+        self.assertIn("one-time bootstrap rollback", saved["bootstrap_rollback"]["warning"])
+
+        # Tampered bootstrap snapshot is rejected by checksum even without signature check.
+        snap = saved["owned_snapshots"][0]
+        (Path(snap["directory"]) / "nativelink").write_text("tampered-unsigned")
+        with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
+            inst.check_snapshot(snap, allow_bootstrap=True)
+
+        # Unsigned new release is never accepted, even on a bootstrap host.
+        rel_bad = self.staged_release(host, "2-" + "b" * 40, "unsigned-candidate")
+        inst_bad = install.Installation(rel_bad, host, "ABCDE12345", instance.scheduler)
+        inst_bad.signature = Mock(side_effect=verify_signed_only)
+        inst_bad.stop = Mock()
+        with self.assertRaises(subprocess.CalledProcessError):
+            inst_bad.deploy()
+        inst_bad.stop.assert_not_called()
+
+    def test_after_healthy_signed_deploy_subsequent_rollback_requires_signed_binary(self):
+        instance = self.transaction()
+        host = instance.host
+        (instance.root / "nativelink").write_text("unsigned-baseline")
+        rel_a = self.staged_release(host, "1-" + "a" * 40, "signed-a")
+        rel_b = self.staged_release(host, "2-" + "b" * 40, "signed-b")
+
+        def verify_signed_only(binary):
+            if Path(binary).read_text() not in ("signed-a", "signed-b"):
+                raise subprocess.CalledProcessError(1, "verify-tool")
+
+        def make_inst(rel):
+            inst = install.Installation(rel, host, "ABCDE12345", instance.scheduler)
+            inst.signature = Mock(side_effect=verify_signed_only)
+            inst.stop = Mock()
+            inst.start = Mock()
+            return inst
+
+        make_inst(rel_a).deploy()
+        make_inst(rel_b).deploy()
+
+        inst_rb = make_inst(rel_b)
+        inst_rb.rollback()
+        self.assertEqual((instance.root / "nativelink").read_text(), "signed-a")
+
+        # Tampering with previous snapshot's signature (or replacing with unsigned) fails rollback.
+        saved = json.loads(instance.state_path.read_text())
+        snap_a = Path(saved["previous"]["directory"])
+        (snap_a / "nativelink").write_text("unsigned-replacement")
+        saved["previous"]["files"]["nativelink"] = bundle.digest(snap_a / "nativelink")
+        saved["previous"]["bootstrap"] = True
+        install.save(instance.state_path, saved)
+        with self.assertRaisesRegex(RuntimeError, "Bootstrap rollback to unsigned baseline is not permitted"):
+            make_inst(rel_b).rollback()
+
 
 if __name__ == "__main__":
     unittest.main()
