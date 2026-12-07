@@ -222,8 +222,8 @@ enum TokenUsageCapture {
                     runsUnmeasured: 0,
                     runsZero: 0,
                     totalTokens: tokens,
-                    estimatedUsd: usd,
-                    subscriptionEstimatedUsd: group == "agy-3p" ? usd : nil
+                    subscriptionEstimatedUsd: group == "agy-3p" ? usd : nil,
+                    estimatedUsd: usd
                 ),
                 ratios: UsageRatios(tokensPerActiveHour: Double(tokens), tokensPerRun: Double(tokens) / 2),
                 tasksCompleted: 1,
