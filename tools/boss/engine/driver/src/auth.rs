@@ -7,8 +7,7 @@
 //! credentials or tokens.
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::Path;
 use std::time::Duration;
 
 use boss_codex_auth::{CodexAuthError, adopt_refresh_if_newer, snapshot_auth_into_codex_home};
@@ -19,12 +18,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::AgentDriver;
 use crate::agy::credentials as agy_credentials;
-use crate::agy::environment::{DISABLE_AUTO_UPDATE_ENV, DISABLE_AUTO_UPDATE_VALUE};
+use crate::agy::environment::AgyProcessEnvironment;
+use crate::agy::home::{AgyModelsProbeOutcome, probe_agy_models_outcome};
 use crate::bounded_command::run_bounded_as;
 use crate::grok::oauth_refresh::GrokOauthLiveness;
-use crate::kiro::classify_error::{KiroPreflightFailureKind, classify_preflight_output};
+use crate::kiro::classify_error::{KiroPreflightError, KiroPreflightFailureKind};
+use crate::kiro::environment::{KiroProcessEnvironment, verify_authenticated_preflight};
 use crate::kiro::home::{provision_credential_bridge, validate_credential_bridge};
-use crate::provider_limit::{contains_any, has_status_token};
+use crate::provider_limit::contains_any;
 use crate::scoped_home::LOGIN_KEYCHAIN_LEAF;
 
 /// Maximum byte length of a sanitized authentication failure reason.
@@ -146,28 +147,22 @@ fn scrub_residual_secret_tokens(input: &str) -> String {
 }
 
 /// Shared line-level matcher for driver-owned auth marker tables.
-pub(crate) fn match_auth_failure(
-    driver: &str,
-    raw_output: &str,
-    markers: &[&str],
-    match_http_401: bool,
-) -> Option<DriverAuthFailure> {
+///
+/// Requires an explicit provider-specific marker match — never matches bare
+/// `401` status tokens or generic prose.
+pub(crate) fn match_auth_failure(driver: &str, raw_output: &str, markers: &[&str]) -> Option<DriverAuthFailure> {
     let trimmed = raw_output.trim();
     if trimmed.is_empty() {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
-    let matched = contains_any(&lower, markers) || (match_http_401 && has_status_token(&lower, "401"));
-    if !matched {
+    if !contains_any(&lower, markers) {
         return None;
     }
     let line = trimmed
         .lines()
         .map(str::trim)
-        .find(|line| {
-            let l = line.to_ascii_lowercase();
-            contains_any(&l, markers) || (match_http_401 && has_status_token(&l, "401"))
-        })
+        .find(|line| contains_any(&line.to_ascii_lowercase(), markers))
         .unwrap_or(trimmed);
     Some(DriverAuthFailure::new(driver, line))
 }
@@ -178,33 +173,24 @@ pub(crate) fn match_auth_failure(
 
 /// Claude Code authentication error vocabulary.
 pub(crate) const CLAUDE_AUTH_MARKERS: &[&str] = &[
+    "api error: 401",
     "authentication_error",
-    "authentication error",
     "authentication_failed",
-    "authentication failed",
     "invalid api key",
     "invalid_api_key",
     "invalid x-api-key",
     "could not resolve authentication",
-    "oauth token",
-    "token expired",
-    "expired token",
-    "not logged in",
-    "please log in",
-    "login required",
+    "oauth token has expired",
+    "oauth token expired",
+    "error: not logged in",
+    "please run /login",
     "run /login",
-    "unauthorized",
 ];
 
-/// Claude auth check: `claude -p /usage --output-format json` with
-/// `ANTHROPIC_API_KEY` unset so the CLI checks its OAuth subscription session.
+/// Claude auth check: reuses `boss_engine_driver_quota::probes::claude::usage_command`
+/// (`claude -p /usage --output-format json` with `CLAUDE_UNSET_ENV_VARS` removed).
 pub(crate) fn check_claude_auth(program: &Path, timeout: Duration) -> DriverAuthCheckOutcome {
-    let mut command = Command::new(program);
-    command
-        .args(["-p", "/usage", "--output-format", "json"])
-        .current_dir("/")
-        .stdin(Stdio::null())
-        .env_remove("ANTHROPIC_API_KEY");
+    let mut command = boss_engine_driver_quota::probes::claude::usage_command(program);
     let output = match run_bounded_as(&mut command, timeout, "claude auth check failed") {
         Ok(output) => output,
         Err(err) => {
@@ -295,7 +281,7 @@ pub(crate) fn check_codex_auth(program: &Path, source_auth: &Path, timeout: Dura
         }
     };
 
-    let result = AppServer {
+    let server = AppServer {
         program: program.to_path_buf(),
         extra_env: vec![("CODEX_HOME".to_owned(), scratch.path().display().to_string())],
         cwd: None,
@@ -305,8 +291,8 @@ pub(crate) fn check_codex_auth(program: &Path, source_auth: &Path, timeout: Dura
             version: "1.0.0".into(),
         },
         timeout,
-    }
-    .request("account/rateLimits/read", serde_json::json!({}));
+    };
+    let result = boss_engine_driver_quota::probes::codex::read_rate_limits(&server);
 
     let _ = adopt_refresh_if_newer(&snapshot, scratch.path());
 
@@ -326,13 +312,9 @@ pub(crate) fn check_codex_auth(program: &Path, source_auth: &Path, timeout: Dura
     }
 }
 
-/// Agy auth check: validate login-keychain bridge and run `agy models`
-/// checking for `ChainedAuth: authenticated via` in the private log.
-pub(crate) fn check_agy_auth(
-    program: &Path,
-    login_keychain: Option<&Path>,
-    timeout: Duration,
-) -> DriverAuthCheckOutcome {
+/// Agy auth check: validate login-keychain bridge and run the shared
+/// `agy/home.rs::probe_agy_models_outcome` probe under [`AgyProcessEnvironment`].
+pub(crate) fn check_agy_auth(program: &Path, login_keychain: Option<&Path>) -> DriverAuthCheckOutcome {
     let scratch = match tempfile::Builder::new().prefix("boss-agy-auth-check-").tempdir() {
         Ok(dir) => dir,
         Err(err) => {
@@ -341,8 +323,15 @@ pub(crate) fn check_agy_auth(
             )));
         }
     };
+    let process_home = scratch.path().join("process-home");
+    let control_dir = scratch.path().join("control");
+    if let Err(err) = fs::create_dir_all(&process_home).and_then(|()| fs::create_dir_all(&control_dir)) {
+        return DriverAuthCheckOutcome::Inconclusive(sanitize_auth_reason(&format!(
+            "could not create agy auth check directories: {err}"
+        )));
+    }
     if let Some(source) = login_keychain {
-        let bridge = scratch.path().join(LOGIN_KEYCHAIN_LEAF);
+        let bridge = process_home.join(LOGIN_KEYCHAIN_LEAF);
         if let Some(parent) = bridge.parent()
             && let Err(err) = fs::create_dir_all(parent)
         {
@@ -356,56 +345,28 @@ pub(crate) fn check_agy_auth(
             )));
         }
     }
-    if let Err(err) = agy_credentials::validate_bridge(scratch.path(), login_keychain) {
+    if let Err(err) = agy_credentials::validate_bridge(&process_home, login_keychain) {
         return DriverAuthCheckOutcome::Unauthenticated(DriverAuthFailure::new("agy", &err.to_string()));
     }
 
-    let log_file = scratch.path().join("agy-models-auth-check.log");
-    if let Err(err) = crate::initial_prompt::write_private(&log_file, b"") {
-        return DriverAuthCheckOutcome::Inconclusive(sanitize_auth_reason(&format!(
-            "could not create agy auth check log: {err}"
-        )));
-    }
-    let mut command = Command::new(program);
-    command
-        .arg("--log-file")
-        .arg(&log_file)
-        .arg("models")
-        .current_dir("/")
-        .stdin(Stdio::null())
-        .env("HOME", scratch.path())
-        .env(DISABLE_AUTO_UPDATE_ENV, DISABLE_AUTO_UPDATE_VALUE);
-    let output = match run_bounded_as(&mut command, timeout, "agy auth check failed") {
-        Ok(output) => output,
+    let env = match AgyProcessEnvironment::resolve(
+        &process_home,
+        &control_dir.join("agy.log"),
+        &control_dir.join("settings.json"),
+        program.to_path_buf(),
+    ) {
+        Ok(env) => env,
         Err(err) => {
             return DriverAuthCheckOutcome::Inconclusive(sanitize_auth_reason(&format!(
-                "could not run `agy models`: {err:#}"
+                "could not resolve agy process environment: {err:#}"
             )));
         }
     };
-    let log = fs::read_to_string(&log_file).unwrap_or_default();
-    match agy_credentials::verify_probe(output.status, &log) {
-        Ok(()) => DriverAuthCheckOutcome::Authenticated,
-        Err(err) => {
-            if output.status.success() {
-                return DriverAuthCheckOutcome::Unauthenticated(DriverAuthFailure::new("agy", &err.to_string()));
-            }
-            let combined = format!(
-                "{}\n{}\n{}",
-                String::from_utf8_lossy(&output.stderr),
-                String::from_utf8_lossy(&output.stdout),
-                log
-            );
-            if let Some(failure) = crate::AgyDriver::default().classify_auth_failure(&combined) {
-                return DriverAuthCheckOutcome::Unauthenticated(failure);
-            }
-            if crate::AgyDriver::default().classify_error(&combined) == crate::WorkerErrorClass::Transient {
-                return DriverAuthCheckOutcome::Inconclusive(sanitize_auth_reason(&format!(
-                    "`agy models` failed with a transient error: {}",
-                    err
-                )));
-            }
-            DriverAuthCheckOutcome::Unauthenticated(DriverAuthFailure::new("agy", &err.to_string()))
+    match probe_agy_models_outcome(&env) {
+        AgyModelsProbeOutcome::Authenticated => DriverAuthCheckOutcome::Authenticated,
+        AgyModelsProbeOutcome::Unauthenticated(failure) => DriverAuthCheckOutcome::Unauthenticated(failure),
+        AgyModelsProbeOutcome::ExecutionFailure { message } => {
+            DriverAuthCheckOutcome::Inconclusive(sanitize_auth_reason(&message))
         }
     }
 }
@@ -430,8 +391,8 @@ pub(crate) fn check_grok_auth(program: &Path, auth_path: &Path, timeout: Duratio
 }
 
 /// Kiro auth check: `kiro/home.rs` credential bridge validation +
-/// `kiro-cli whoami --format json`.
-pub(crate) fn check_kiro_auth(program: &Path, auth_source: Option<&Path>, timeout: Duration) -> DriverAuthCheckOutcome {
+/// `kiro/environment.rs::verify_authenticated_preflight` under [`KiroProcessEnvironment`].
+pub(crate) fn check_kiro_auth(program: &Path, auth_source: Option<&Path>) -> DriverAuthCheckOutcome {
     let scratch = match tempfile::Builder::new().prefix("boss-kiro-auth-check-").tempdir() {
         Ok(dir) => dir,
         Err(err) => {
@@ -440,83 +401,53 @@ pub(crate) fn check_kiro_auth(program: &Path, auth_source: Option<&Path>, timeou
             )));
         }
     };
-    if let Err(err) = provision_credential_bridge(scratch.path(), auth_source) {
+    let process_home = scratch.path().join("process-home");
+    let kiro_home = scratch.path().join("kiro-home");
+    let runtime_dir = scratch.path().join("runtime");
+    let dump_dir = scratch.path().join("dump");
+    let tmp_dir = scratch.path().join("tmp");
+    for dir in [&process_home, &kiro_home, &runtime_dir, &dump_dir, &tmp_dir] {
+        if let Err(err) = fs::create_dir_all(dir) {
+            return DriverAuthCheckOutcome::Inconclusive(sanitize_auth_reason(&format!(
+                "could not create kiro auth check directories: {err}"
+            )));
+        }
+    }
+    if let Err(err) = provision_credential_bridge(&process_home, auth_source) {
         return DriverAuthCheckOutcome::Inconclusive(sanitize_auth_reason(&format!(
             "could not provision kiro credential bridge: {err:#}"
         )));
     }
-    if let Err(preflight) = validate_credential_bridge(scratch.path(), auth_source) {
+    if let Err(preflight) = validate_credential_bridge(&process_home, auth_source) {
         return DriverAuthCheckOutcome::Unauthenticated(DriverAuthFailure::new("kiro", &preflight.message));
     }
 
-    let mut command = Command::new(program);
-    command
-        .args(["whoami", "--format", "json"])
-        .current_dir("/")
-        .stdin(Stdio::null())
-        .env("HOME", scratch.path());
-    let output = match run_bounded_as(&mut command, timeout, "kiro auth check failed") {
-        Ok(output) => output,
+    let env = match KiroProcessEnvironment::resolve(
+        &process_home,
+        &kiro_home,
+        &runtime_dir,
+        &dump_dir,
+        &tmp_dir,
+        program.to_path_buf(),
+    ) {
+        Ok(env) => env,
         Err(err) => {
             return DriverAuthCheckOutcome::Inconclusive(sanitize_auth_reason(&format!(
-                "`kiro-cli whoami` failed to run: {err:#}"
+                "could not resolve kiro process environment: {err:#}"
             )));
         }
     };
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() {
-        let combined = if stdout.contains("\"account\":null") || stdout.contains("\"account\": null") {
-            format!("{stderr}\n{{\"account\":null}}")
-        } else {
-            stderr.into_owned()
-        };
-        let preflight = classify_preflight_output(&combined);
-        return match preflight.kind {
-            KiroPreflightFailureKind::LoginMissingOrExpired => {
-                DriverAuthCheckOutcome::Unauthenticated(DriverAuthFailure::new("kiro", &preflight.message))
+    match verify_authenticated_preflight(&env) {
+        Ok(()) => DriverAuthCheckOutcome::Authenticated,
+        Err(err) => {
+            if let Some(preflight) = err.downcast_ref::<KiroPreflightError>()
+                && preflight.kind == KiroPreflightFailureKind::LoginMissingOrExpired
+            {
+                return DriverAuthCheckOutcome::Unauthenticated(DriverAuthFailure::new("kiro", &preflight.message));
             }
-            _ => DriverAuthCheckOutcome::Inconclusive(sanitize_auth_reason(&preflight.message)),
-        };
-    }
-    let parsed: serde_json::Value = match serde_json::from_str(&stdout) {
-        Ok(value) => value,
-        Err(_) => {
-            return DriverAuthCheckOutcome::Unauthenticated(DriverAuthFailure::new(
-                "kiro",
-                "`kiro-cli whoami --format json` returned non-JSON output",
-            ));
+            DriverAuthCheckOutcome::Inconclusive(sanitize_auth_reason(&format!("{err:#}")))
         }
-    };
-    let has_identity = match parsed.get("account") {
-        Some(serde_json::Value::Null) => false,
-        Some(_) => true,
-        None => parsed.as_object().is_some_and(|obj| !obj.is_empty()),
-    };
-    if has_identity {
-        DriverAuthCheckOutcome::Authenticated
-    } else {
-        DriverAuthCheckOutcome::Unauthenticated(DriverAuthFailure::new(
-            "kiro",
-            "`kiro-cli whoami` reported no signed-in account",
-        ))
     }
-}
-
-/// Resolve the `agy` binary path for auth checks (`BOSS_AGY_BINARY` or `"agy"`).
-pub(crate) fn default_agy_program() -> PathBuf {
-    std::env::var_os("BOSS_AGY_BINARY")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("agy"))
-}
-
-/// Resolve the `kiro-cli` binary path for auth checks (`BOSS_KIRO_BINARY` or `"kiro-cli"`).
-pub(crate) fn default_kiro_program() -> PathBuf {
-    std::env::var_os("BOSS_KIRO_BINARY")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("kiro-cli"))
 }
 
 #[cfg(test)]
@@ -524,6 +455,7 @@ mod tests {
     use super::*;
     use crate::{AgentDriver, AgyDriver, ClaudeDriver, CodexDriver, DriverRegistry, GrokDriver, KiroDriver};
     use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
 
     fn write_stub_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
@@ -573,7 +505,9 @@ mod tests {
     fn per_driver_classify_auth_failure_detects_real_errors_and_ignores_non_auth() {
         // agy
         let agy_fail = AgyDriver::default()
-            .classify_auth_failure("agy credentials missing or invalid in worker home: login keychain bridge missing")
+            .classify_auth_failure(
+                "agy credentials missing or invalid in worker home: login keychain bridge is missing or is not a symlink",
+            )
             .expect("agy auth failure");
         assert_eq!(agy_fail.driver, "agy");
         assert!(
@@ -746,19 +680,92 @@ exit 0
 "#,
         );
         let no_evidence_stub = write_stub_script(dir.path(), "agy-no-auth", r#"exit 0"#);
+        let crash_stub = write_stub_script(
+            dir.path(),
+            "agy-crash",
+            r#"echo "internal panic: segfault" >&2; exit 1"#,
+        );
 
         assert!(matches!(
-            check_agy_auth(&ok_stub, None, Duration::from_secs(5)),
+            check_agy_auth(&ok_stub, None),
             DriverAuthCheckOutcome::Unauthenticated(ref f) if f.driver == "agy"
         ));
         assert_eq!(
-            check_agy_auth(&ok_stub, Some(&keychain), Duration::from_secs(5)),
+            check_agy_auth(&ok_stub, Some(&keychain)),
             DriverAuthCheckOutcome::Authenticated
         );
         assert!(matches!(
-            check_agy_auth(&no_evidence_stub, Some(&keychain), Duration::from_secs(5)),
+            check_agy_auth(&no_evidence_stub, Some(&keychain)),
             DriverAuthCheckOutcome::Unauthenticated(ref f) if f.driver == "agy"
         ));
+        // Unexplained non-zero exit must be Inconclusive, never Unauthenticated.
+        assert!(matches!(
+            check_agy_auth(&crash_stub, Some(&keychain)),
+            DriverAuthCheckOutcome::Inconclusive(_)
+        ));
+    }
+
+    #[test]
+    fn agy_classify_ignores_probe_timeouts_and_unexplained_nonzero_exits() {
+        let driver = AgyDriver::default();
+        assert!(
+            driver
+                .classify_auth_failure("agy models probe did not complete: command did not complete within 30s")
+                .is_none(),
+            "probe timeout must never classify as an auth failure"
+        );
+        assert!(
+            driver
+                .classify_auth_failure(
+                    "agy credentials missing or invalid in worker home: agy models authentication check failed (exit status: 1); see control/agy-models-probe.log"
+                )
+                .is_none(),
+            "unexplained non-zero probe exit must never classify as an auth failure"
+        );
+        assert!(
+            driver
+                .classify_auth_failure(
+                    "agy credentials missing or invalid in worker home: agy models exited successfully without authentication evidence; see control/agy-models-probe.log"
+                )
+                .is_some(),
+            "exit 0 without ChainedAuth evidence must classify as an auth failure"
+        );
+    }
+
+    #[test]
+    fn codex_classify_ignores_snapshot_io_and_lock_failures() {
+        let driver = CodexDriver::default();
+        let io_chain = "snapshotting codex auth from /Users/test/.codex/auth.json into /tmp/codex-home: failed to write auth snapshot: Permission denied (os error 13)";
+        assert!(
+            driver.classify_auth_failure(io_chain).is_none(),
+            "destination I/O error wrapped in snapshot context must not classify as auth failure"
+        );
+        let lock_chain = "snapshotting codex auth from /Users/test/.codex/auth.json into /tmp/codex-home: failed to acquire codex auth lock: Resource temporarily unavailable";
+        assert!(
+            driver.classify_auth_failure(lock_chain).is_none(),
+            "lock failure wrapped in snapshot context must not classify as auth failure"
+        );
+    }
+
+    #[test]
+    fn per_driver_classify_ignores_generic_prose_and_bare_401() {
+        let registry = DriverRegistry::default();
+        let prose_samples = [
+            "the gh API returned 401 Unauthorized when checking PR status",
+            "implemented 401 handling for the client",
+            "documented codex login and grok login in the README",
+            "config failed structural validation on line 12",
+            "HTTP 401 from unrelated downstream test server",
+        ];
+        for slug in registry.all_slugs_for_auth() {
+            let driver = registry.require_for_auth(slug).unwrap();
+            for sample in prose_samples {
+                assert!(
+                    driver.classify_auth_failure(sample).is_none(),
+                    "driver {slug} must not classify prose as auth failure: {sample}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -796,20 +803,65 @@ exit 0
         let net_stub = write_stub_script(dir.path(), "kiro-net", r#"echo "connection refused" >&2; exit 1"#);
 
         assert!(matches!(
-            check_kiro_auth(&ok_stub, None, Duration::from_secs(5)),
+            check_kiro_auth(&ok_stub, None),
             DriverAuthCheckOutcome::Unauthenticated(ref f) if f.driver == "kiro"
         ));
         assert_eq!(
-            check_kiro_auth(&ok_stub, Some(&auth_dir), Duration::from_secs(5)),
+            check_kiro_auth(&ok_stub, Some(&auth_dir)),
             DriverAuthCheckOutcome::Authenticated
         );
         assert!(matches!(
-            check_kiro_auth(&unauth_stub, Some(&auth_dir), Duration::from_secs(5)),
+            check_kiro_auth(&unauth_stub, Some(&auth_dir)),
             DriverAuthCheckOutcome::Unauthenticated(ref f) if f.driver == "kiro"
         ));
         assert!(matches!(
-            check_kiro_auth(&net_stub, Some(&auth_dir), Duration::from_secs(5)),
+            check_kiro_auth(&net_stub, Some(&auth_dir)),
             DriverAuthCheckOutcome::Inconclusive(_)
         ));
+    }
+
+    #[test]
+    fn auth_check_binary_resolvers_use_documented_env_vars_and_owned_agy_binary() {
+        // Kiro uses BOSS_KIRO_BIN (never BOSS_KIRO_BINARY).
+        let dir = tempfile::tempdir().unwrap();
+        let kiro_stub = write_stub_script(dir.path(), "kiro-override", "exit 0");
+        {
+            let _kiro_guard = crate::agy::test_environment::EnvGuard::set(&[(
+                crate::kiro::environment::KIRO_BIN_ENV,
+                kiro_stub.to_str().unwrap(),
+            )]);
+            assert_eq!(
+                crate::kiro::environment::resolve_kiro_executable().unwrap(),
+                fs::canonicalize(&kiro_stub).unwrap()
+            );
+        }
+
+        // Agy uses an installed Boss-owned binary under homes_root/bin even when
+        // PATH has no `agy`, and respects BOSS_AGY_BIN when set.
+        let homes_root = dir.path().join("agy-homes");
+        let owned_bin = homes_root.join("bin").join("agy");
+        fs::create_dir_all(owned_bin.parent().unwrap()).unwrap();
+        write_stub_script(owned_bin.parent().unwrap(), "agy", "exit 0");
+        {
+            let _agy_guard = crate::agy::test_environment::EnvGuard::set(&[
+                ("PATH", "/nonexistent-path-for-test"),
+                (crate::agy::environment::AGY_BIN_ENV, ""),
+                (crate::agy::environment::AGY_SKIP_BINARY_ASSERT_ENV, "1"),
+            ]);
+            let resolved = crate::agy::environment::resolve_agy_binary(&homes_root).unwrap();
+            assert_eq!(resolved, owned_bin);
+        }
+
+        let agy_override = write_stub_script(dir.path(), "agy-override", "exit 0");
+        let fresh_homes = dir.path().join("agy-homes-override");
+        {
+            let _agy_guard = crate::agy::test_environment::EnvGuard::set(&[
+                ("PATH", "/nonexistent-path-for-test"),
+                (crate::agy::environment::AGY_BIN_ENV, agy_override.to_str().unwrap()),
+                (crate::agy::environment::AGY_SKIP_BINARY_ASSERT_ENV, "1"),
+            ]);
+            let resolved = crate::agy::environment::resolve_agy_binary(&fresh_homes).unwrap();
+            assert_eq!(resolved, fresh_homes.join("bin").join("agy"));
+        }
     }
 }

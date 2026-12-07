@@ -38,7 +38,7 @@ use super::{
 mod classify_error;
 pub(crate) mod credentials;
 pub(crate) mod environment;
-mod home;
+pub(crate) mod home;
 mod hooks;
 mod model_menu;
 mod model_menu_3p;
@@ -199,31 +199,51 @@ impl AgentDriver for AgyDriver {
     }
 
     fn classify_auth_failure(&self, raw_output: &str) -> Option<crate::DriverAuthFailure> {
+        // Match only explicit credential-rejection shapes from agy/credentials.rs
+        // and Google/Agy auth errors — never the blanket `credentials::ERROR_PREFIX`
+        // (which also wraps unexplained non-zero probe exits and lock timeouts),
+        // generic "unauthorized", or bare `401`.
         const MARKERS: &[&str] = &[
-            credentials::ERROR_PREFIX,
-            "unauthenticated",
-            "authentication required",
-            "authentication failed",
+            "host login keychain is missing",
+            "login keychain bridge is missing",
+            "login keychain bridge points to a different host store",
+            "login keychain bridge target is unavailable",
+            "login keychain bridge target is not a nonempty regular file",
+            "private token seed is missing",
+            "private token must be a nonempty mode-0600 regular file",
+            "host keychain item absent or unreadable",
+            "token decode or validation failed",
+            "agy models exited successfully without authentication evidence",
+            "code = unauthenticated",
+            "status: unauthenticated",
+            "unauthenticated:",
             "invalid_grant",
-            "invalid api key",
             "api key not valid",
-            "not logged in",
-            "login required",
-            "oauth token",
-            "token expired",
-            "expired token",
-            "unauthorized",
+            "api_key_invalid",
+            "oauth token has expired",
         ];
-        crate::auth::match_auth_failure(self.descriptor().name, raw_output, MARKERS, true)
+        crate::auth::match_auth_failure(self.descriptor().name, raw_output, MARKERS)
     }
 
     async fn check_authentication(&self) -> crate::DriverAuthCheckOutcome {
-        let program = crate::auth::default_agy_program();
         tokio::task::spawn_blocking(move || {
-            let login_keychain = crate::scoped_home::HostToolPaths::resolve()
-                .ok()
-                .and_then(|paths| paths.login_keychain);
-            crate::auth::check_agy_auth(&program, login_keychain.as_deref(), environment::AGY_MODELS_TIMEOUT)
+            let program = match environment::resolve_agy_binary(&home::agy_homes_root()) {
+                Ok(path) => path,
+                Err(err) => {
+                    return crate::DriverAuthCheckOutcome::Inconclusive(crate::sanitize_auth_reason(&format!(
+                        "could not resolve agy binary: {err:#}"
+                    )));
+                }
+            };
+            let host_tools = match crate::scoped_home::HostToolPaths::resolve() {
+                Ok(paths) => paths,
+                Err(err) => {
+                    return crate::DriverAuthCheckOutcome::Inconclusive(crate::sanitize_auth_reason(&format!(
+                        "could not resolve host tool paths: {err:#}"
+                    )));
+                }
+            };
+            crate::auth::check_agy_auth(&program, host_tools.login_keychain.as_deref())
         })
         .await
         .unwrap_or_else(|err| {

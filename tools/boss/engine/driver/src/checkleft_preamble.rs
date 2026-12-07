@@ -1,6 +1,22 @@
+//! Shared checkleft pre-push preamble sentences and PreToolUse guard constants.
+
+/// Environment variable set on treated `ci_as_checkleft` worker runs to tell
+/// `cube`'s push path to skip its pre-push checkleft gate for that run only.
+/// Kept in lockstep with `SKIP_CHECKLEFT_GATE_ENV` in
+/// `tools/cube/src/app/checkleft_gate.rs`.
+pub const CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV: &str = "CUBE_SKIP_PREPUSH_CHECKLEFT_GATE";
+
+/// Exact token value exported under [`CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV`]
+/// for treated `ci_as_checkleft` runs. Kept in lockstep with
+/// `SKIP_CHECKLEFT_GATE_VALUE` in `tools/cube/src/app/checkleft_gate.rs`.
+pub const CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_VALUE: &str = "ci_as_checkleft";
+
+/// Source of the deterministic pre-push checkleft gate (PreToolUse hook).
+pub const CHECKLEFT_PUSH_GUARD_SCRIPT: &str = include_str!("checkleft_push_guard.py");
+
 /// The checkleft sentence shared by every driver's `agent_rules_preamble`
-/// (see [`crate::AgentDriver::agent_rules_preamble`]). `bin/checkleft` only exists
-/// in a workspace whose `REPOBIN.toml` declares checkleft; a repo that
+/// (see [`crate::AgentDriver::agent_rules_preamble`]). `bin/checkleft` only
+/// exists in a workspace whose `REPOBIN.toml` declares checkleft; a repo that
 /// doesn't must not be told to run a path that isn't there.
 pub fn checkleft_preamble_sentence(checkleft_pinned: bool) -> &'static str {
     if checkleft_pinned {
