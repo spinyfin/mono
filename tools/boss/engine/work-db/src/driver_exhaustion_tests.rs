@@ -2632,3 +2632,142 @@ fn legacy_agy_auth_entries_merge_under_one_credential() {
     );
     assert!(db.list_driver_auth_failures().unwrap().is_empty());
 }
+
+#[test]
+fn auth_wait_reason_is_stored_without_reset_and_audit_explains_exclusion() {
+    for mixed in [false, true] {
+        let (_dir, db) = open_db();
+        db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(0, 50, 0, 50))
+            .unwrap();
+        let product = create_test_product(&db);
+        let task = create_test_chore(&db, &product.id, "authentication hold");
+        let exec = create_ready_chore_execution(&db, &task.id);
+        let failure = boss_engine_driver::DriverAuthFailure::new("agy", "Not logged in");
+        db.record_driver_auth_failure(&failure, now()).unwrap();
+        // A stale quota record must never conceal the sign-in requirement.
+        record_exhaustion(&db.connect().unwrap(), "agy", "old", &quota(Some(now() + 7200)), now()).unwrap();
+        if mixed {
+            record_exhaustion(
+                &db.connect().unwrap(),
+                "claude",
+                "old",
+                &quota(Some(now() + 3600)),
+                now(),
+            )
+            .unwrap();
+        } else {
+            db.record_driver_auth_failure(
+                &boss_engine_driver::DriverAuthFailure::new("claude", "Signed out"),
+                now(),
+            )
+            .unwrap();
+        }
+        let err = db.refresh_execution_driver_decision(&exec.id).unwrap_err();
+        let wait = err.downcast_ref::<DriverAllocationWait>().unwrap();
+        let stored = db.get_execution(&exec.id).unwrap().dispatch_wait_reason.unwrap();
+        assert_eq!(stored, wait.to_string());
+        assert!(
+            stored.contains("agy: authentication failed, sign in required: Not logged in"),
+            "{stored}"
+        );
+        assert!(!stored.contains("agy quota"), "{stored}");
+        if mixed {
+            assert!(stored.contains("Waiting for claude quota reset at "), "{stored}");
+        } else {
+            assert!(!stored.contains("reset"), "{stored}");
+            assert!(!stored.contains("until"), "{stored}");
+        }
+        let raw: String = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT split_at_decision FROM execution_driver_decisions WHERE execution_id=?1",
+                [&exec.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let snapshot: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let exclusions = snapshot["exclusions"].as_array().unwrap();
+        assert!(
+            exclusions
+                .iter()
+                .any(|value| value.as_str() == Some("agy: authentication failed, sign in required: Not logged in")),
+            "{snapshot}"
+        );
+        assert!(
+            !exclusions
+                .iter()
+                .any(|value| value.as_str().is_some_and(|s| s.starts_with("agy: quota"))),
+            "{snapshot}"
+        );
+    }
+}
+
+#[test]
+fn review_batch_auth_wait_reason_overrides_stale_quota_and_preserves_other_refusals() {
+    for mixed in [false, true] {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let task = create_test_chore_manual(&db, &product.id, "review authentication hold");
+        db.connect().unwrap().execute(
+            "UPDATE tasks SET status='in_review', pr_url='https://github.com/example/repo/pull/42', pr_head_sha='head-sha' WHERE id=?1",
+            [&task.id]).unwrap();
+        let ReviewBatchDispatch::Created { batch, .. } = db
+            .create_pre_merge_review_batch_for_pool(review_batch_input(&task.id), "https://github.com/example/repo", 4)
+            .unwrap()
+        else {
+            panic!("expected batch admission");
+        };
+        db.record_driver_auth_failure(
+            &boss_engine_driver::DriverAuthFailure::new("claude", "Not logged in"),
+            now(),
+        )
+        .unwrap();
+        record_exhaustion(
+            &db.connect().unwrap(),
+            "claude",
+            "old",
+            &quota(Some(now() + 7200)),
+            now(),
+        )
+        .unwrap();
+        if mixed {
+            record_exhaustion(
+                &db.connect().unwrap(),
+                "codex",
+                "old",
+                &quota(Some(now() + 3600)),
+                now(),
+            )
+            .unwrap();
+        } else {
+            db.record_driver_auth_failure(
+                &boss_engine_driver::DriverAuthFailure::new("codex", "Signed out"),
+                now(),
+            )
+            .unwrap();
+        }
+        db.reconcile_review_batches_for_quota_for_pool(4).unwrap();
+        let parked = db.review_batch(&batch.id).unwrap().unwrap();
+        let reason = parked.quota_parked_reason.unwrap();
+        assert!(
+            reason.contains("claude: authentication failed, sign in required: Not logged in"),
+            "{reason}"
+        );
+        assert!(!reason.contains("claude: 429"), "{reason}");
+        assert!(!reason.contains("unavailable until"), "{reason}");
+        if mixed {
+            assert!(reason.contains("codex: 429: quota exhausted"), "{reason}");
+        } else {
+            assert!(!reason.contains("reset"), "{reason}");
+            assert!(!reason.contains("until"), "{reason}");
+        }
+        let members = db.review_batch_members(&batch.id).unwrap();
+        let claude = members
+            .iter()
+            .find(|member| member.requested_driver == "claude")
+            .unwrap();
+        let exec = db.get_execution(claude.execution_id.as_deref().unwrap()).unwrap();
+        assert_eq!(exec.dispatch_wait_reason.as_deref(), Some(reason.as_str()));
+    }
+}

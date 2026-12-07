@@ -176,6 +176,10 @@ fn combine_driver_refusals(
             quota_until = quota_until.min(wait.until_epoch_s);
         }
         for driver in &wait.drivers {
+            if let Some(failure) = wait.auth_failures.iter().find(|failure| &failure.driver == driver) {
+                driver_reasons.insert(driver.clone(), failure.allocation_detail());
+                continue;
+            }
             let reason = match &wait.admission {
                 Some(hold) if hold.drivers.contains(driver) => {
                     any_admission = true;

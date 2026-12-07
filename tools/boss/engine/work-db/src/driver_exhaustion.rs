@@ -29,6 +29,31 @@ pub struct DriverAuthFailureState {
     pub reason: String,
 }
 
+impl DriverAuthFailureState {
+    pub(crate) fn allocation_reason(&self) -> String {
+        format!("{}: {}", self.driver, self.allocation_detail())
+    }
+
+    pub(crate) fn allocation_detail(&self) -> String {
+        format!(
+            "authentication failed, sign in required: {}",
+            boss_engine_driver::sanitize_auth_reason(&self.reason)
+        )
+    }
+}
+
+pub(crate) fn matching_auth_failure(
+    entries: &BTreeMap<String, DriverAuthFailureState>,
+    driver: &str,
+) -> Option<DriverAuthFailureState> {
+    entries
+        .get(auth_credential_key(driver))
+        .map(|failure| DriverAuthFailureState {
+            driver: driver.to_owned(),
+            ..failure.clone()
+        })
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub enum DriverExhaustionSource {
     FailedRun { execution_id: String },
@@ -132,10 +157,14 @@ impl DriverAvailability {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 pub struct DriverAllocationWait {
     pub drivers: Vec<String>,
     pub until_epoch_s: i64,
     pub split: Option<boss_protocol::DriverTrafficSplit>,
+    /// Authentication holds have no reset time; the deadline is only for rechecking.
+    #[builder(default)]
+    pub auth_failures: Vec<DriverAuthFailureState>,
     #[builder(default)]
     pub credentials: bool,
     /// Drivers whose CLI refused admission, with the cause. Independent of
@@ -198,7 +227,7 @@ impl DriverAllocationWait {
         self.drivers
             .iter()
             .map(String::as_str)
-            .filter(|d| !self.is_admission_driver(d))
+            .filter(|d| !self.is_admission_driver(d) && !self.auth_failures.iter().any(|failure| failure.driver == *d))
             .collect()
     }
 
@@ -219,6 +248,34 @@ impl DriverAllocationWait {
 }
 impl std::fmt::Display for DriverAllocationWait {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if !self.auth_failures.is_empty() {
+            let mut parts: Vec<_> = self
+                .auth_failures
+                .iter()
+                .map(DriverAuthFailureState::allocation_reason)
+                .collect();
+            if self.credentials {
+                parts.push(
+                    "Waiting for credentials; sign in on the host. Authentication is checked automatically.".to_owned(),
+                );
+            }
+            let quota = self.quota_drivers();
+            if !quota.is_empty() {
+                parts.push(format!(
+                    "Waiting for {} quota reset at {}",
+                    quota.join(", "),
+                    boss_engine_utils::iso8601::format_epoch_iso8601(self.until_epoch_s)
+                ));
+            }
+            if let Some(hold) = &self.admission {
+                parts.push(format!(
+                    "Waiting for {} CLI admission: {}",
+                    hold.drivers.join(", "),
+                    hold.refusal
+                ));
+            }
+            return write!(f, "{}", parts.join("; "));
+        }
         if self.credentials {
             return write!(
                 f,
@@ -635,6 +692,7 @@ pub(crate) fn available_drivers<'a>(
                     .iter()
                     .any(|driver| credentials.contains_key(super::driver_credentials::credential_owner(driver))),
             )
+            .auth_failures(drivers.iter().filter_map(|driver| matching_auth_failure(&auth_failures, driver)).collect())
             .maybe_admission(admission_hold(drivers, &refusals))
             .until_epoch_s(until_epoch_s)
             .build()
@@ -695,6 +753,7 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
                     .iter()
                     .any(|driver| credentials.contains_key(super::driver_credentials::credential_owner(driver))),
             )
+            .auth_failures(drivers.iter().filter_map(|driver| matching_auth_failure(&auth_failures, driver)).collect())
             .maybe_admission(admission_hold(drivers, &refusals))
             .until_epoch_s(until_epoch_s)
             .build()
