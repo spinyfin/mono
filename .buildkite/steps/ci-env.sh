@@ -171,6 +171,16 @@ if ! ci_bazel_release_stale_lock "$STARTUP_RC" "$(pwd -P)" $BAZEL_STARTUP_FLAGS;
   exit 1
 fi
 
+# On macOS CI hosts, verify the root fseventsd watchdog LaunchDaemon
+# (com.brianduff.fseventsd-watchdog). Once installed on a host (or when
+# CI_MACOS_REQUIRE_FSEVENTSD_WATCHDOG=1 is set in the agent environment hook),
+# a missing, stopped, or stale watchdog fails the step closed before Bazel runs.
+# shellcheck source=macos-fseventsd-watchdog-check.sh
+source "$(dirname "${BASH_SOURCE[0]}")/macos-fseventsd-watchdog-check.sh"
+if ! ci_macos_check_fseventsd_watchdog "$OS_TYPE"; then
+  exit 1
+fi
+
 # On macOS, detect Xcode version changes and expunge the stale Bazel output
 # base. The apple_cc_configure module extension caches Xcode paths in the
 # output base; if Xcode is updated without a clean, subsequent builds fail

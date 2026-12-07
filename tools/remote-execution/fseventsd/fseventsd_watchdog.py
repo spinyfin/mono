@@ -1,19 +1,25 @@
 #!/usr/bin/env python3
 """ROOT ONLY: restart fseventsd on a Mac when its physical footprint exceeds a threshold.
 
-fseventsd on the macOS CI and remote-build hosts has leaked memory up to and past
-the host's RAM while the underlying cause remains under investigation. This
-watchdog runs periodically as the root launchd daemon
-com.brianduff.fseventsd-watchdog, measures fseventsd's physical footprint the
-same way fseventsd_exporter.py does (`top`'s MEM column), and restarts it
-(`killall fseventsd`; launchd relaunches it) only when the footprint exceeds a
-configured threshold (default 512 MiB).
+fseventsd on the macOS CI and remote-build hosts has leaked memory up to 20-21 GB
+(well past the 16 GB RAM of those hosts, spilling into internal-disk swap while
+RSS stays much smaller). This watchdog runs periodically as the root launchd
+daemon com.brianduff.fseventsd-watchdog, measures fseventsd's XNU physical
+footprint (via libproc's proc_pid_rusage when running as root, falling back to
+setuid `top`'s MEM column for unprivileged --dry-run), and restarts fseventsd
+only when its physical footprint exceeds a configured threshold (default
+512 MiB).
 
-To avoid hiding a fast runaway behind a restart loop, restarts are rate-limited
-to at most one per configured window (default 30 minutes). A repeated breach
-within that window does not restart fseventsd; instead it logs an alert and sets
-the rate-limited state so fseventsd_exporter.py exposes it to Prometheus and
-Grafana fires `mac-fseventsd-watchdog-rate-limited`.
+To avoid hiding a fast runaway behind a restart loop or chattering around the
+threshold, restarts use both a cooldown window (default 30 minutes) and a lower
+clear threshold (default 384 MiB, 75% of the trigger threshold). A repeated
+breach inside the cooldown window suppresses the restart, logs an ALERT line and
+sets rate_limited=1 until either the footprint drops to or below the clear
+threshold or a post-cooldown restart succeeds, surfacing
+`mac-fseventsd-watchdog-rate-limited` in Grafana. If SIGTERM (`killall
+fseventsd`) does not terminate a wedged fseventsd within sigterm_grace_seconds
+(default 15 s), the watchdog escalates once to SIGKILL so launchd can respawn a
+clean daemon.
 
 State is written atomically as world-readable JSON (mode 0644) under a
 root-owned directory so the unprivileged exporter can read the restart counter,
@@ -24,6 +30,7 @@ last-restart timestamp and rate-limit state without root.
 """
 
 import argparse
+import ctypes
 import datetime
 import json
 import os
@@ -33,10 +40,14 @@ import tempfile
 import time
 
 DEFAULT_STATE_FILE = "/private/var/db/fseventsd-watchdog/state.json"
+DEFAULT_THRESHOLD_BYTES = 512 << 20
+DEFAULT_CLEAR_RATIO = 0.75
 
 DEFAULTS = {
-    "threshold_bytes": 512 << 20,
+    "threshold_bytes": DEFAULT_THRESHOLD_BYTES,
+    "clear_threshold_bytes": int(DEFAULT_THRESHOLD_BYTES * DEFAULT_CLEAR_RATIO),
     "min_restart_interval_seconds": 1800,
+    "sigterm_grace_seconds": 15.0,
     "verify_timeout_seconds": 60.0,
     "verify_poll_seconds": 0.25,
     "state_file": DEFAULT_STATE_FILE,
@@ -44,6 +55,58 @@ DEFAULTS = {
 
 TOP_STATS = "pid,mem,cmprs"
 _UNITS = {"B": 1, "K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40, "P": 1 << 50}
+_RUSAGE_INFO_V2 = 2
+
+
+class _RUsageInfoV2(ctypes.Structure):
+    """XNU struct rusage_info_v2 (<sys/resource.h>, stable since OS X 10.9)."""
+
+    _fields_ = [
+        ("ri_uuid", ctypes.c_uint8 * 16),
+        ("ri_user_time", ctypes.c_uint64),
+        ("ri_system_time", ctypes.c_uint64),
+        ("ri_pkg_idle_wkups", ctypes.c_uint64),
+        ("ri_interrupt_wkups", ctypes.c_uint64),
+        ("ri_pageins", ctypes.c_uint64),
+        ("ri_wired_size", ctypes.c_uint64),
+        ("ri_resident_size", ctypes.c_uint64),
+        ("ri_phys_footprint", ctypes.c_uint64),
+        ("ri_proc_start_abstime", ctypes.c_uint64),
+        ("ri_proc_exit_abstime", ctypes.c_uint64),
+        ("ri_child_user_time", ctypes.c_uint64),
+        ("ri_child_system_time", ctypes.c_uint64),
+        ("ri_child_pkg_idle_wkups", ctypes.c_uint64),
+        ("ri_child_interrupt_wkups", ctypes.c_uint64),
+        ("ri_child_pageins", ctypes.c_uint64),
+        ("ri_child_elapsed_abstime", ctypes.c_uint64),
+        ("ri_diskio_bytesread", ctypes.c_uint64),
+        ("ri_diskio_byteswritten", ctypes.c_uint64),
+    ]
+
+
+_LIBSYSTEM = None
+
+
+def read_proc_rusage(pid):
+    """Exact physical footprint and RSS from XNU proc_pid_rusage, or {} if unavailable/EPERM."""
+    global _LIBSYSTEM
+    if sys.platform != "darwin":
+        return {}
+    try:
+        if _LIBSYSTEM is None:
+            lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+            lib.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+            lib.proc_pid_rusage.restype = ctypes.c_int
+            _LIBSYSTEM = lib
+        info = _RUsageInfoV2()
+        if _LIBSYSTEM.proc_pid_rusage(int(pid), _RUSAGE_INFO_V2, ctypes.byref(info)) != 0:
+            return {}
+        return {
+            "phys_footprint_bytes": int(info.ri_phys_footprint),
+            "resident_bytes": int(info.ri_resident_size),
+        }
+    except (OSError, AttributeError, ValueError):
+        return {}
 
 
 def parse_size(text):
@@ -82,14 +145,19 @@ def run_tool(argv):
     return done.stdout if done.returncode == 0 else ""
 
 
-def sample_process(run=run_tool):
+def sample_process(run=run_tool, rusage=None):
     """fseventsd's pid and footprint as a dict, or None when it is not running."""
     pids = run(["/usr/bin/pgrep", "-x", "fseventsd"]).split()
     if not pids or not pids[0].isdigit():
         return None
-    figures = {"pid": int(pids[0])}
-    figures.update(parse_top(run(["/usr/bin/top", "-l", "1", "-pid", pids[0],
-                                  "-stats", TOP_STATS])))
+    pid = int(pids[0])
+    figures = {"pid": pid}
+    reader = rusage if rusage is not None else (read_proc_rusage if run is run_tool else None)
+    if reader is not None:
+        figures.update(reader(pid) or {})
+    if "phys_footprint_bytes" not in figures:
+        figures.update(parse_top(run(["/usr/bin/top", "-l", "1", "-pid", pids[0],
+                                      "-stats", TOP_STATS])))
     return figures
 
 
@@ -103,11 +171,32 @@ def kill_fseventsd():
     return done.returncode, (done.stderr or done.stdout).strip()
 
 
+def force_kill_fseventsd():
+    """Send SIGKILL to fseventsd via killall if SIGTERM did not terminate it."""
+    try:
+        done = subprocess.run(["/usr/bin/killall", "-KILL", "fseventsd"],
+                              capture_output=True, text=True, timeout=30,
+                              env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"})
+    except (OSError, subprocess.SubprocessError) as error:
+        return 1, str(error)
+    return done.returncode, (done.stderr or done.stdout).strip()
+
+
 def format_mib(num_bytes):
     """Human-readable MiB string for logs, or 'unknown' when absent."""
     if num_bytes is None:
         return "unknown"
     return f"{num_bytes / (1 << 20):.1f} MiB ({num_bytes} B)"
+
+
+def format_memory_detail(sample):
+    """Human-readable footprint (plus RSS when known) for restart logs."""
+    if not sample:
+        return "unknown"
+    text = format_mib(sample.get("phys_footprint_bytes"))
+    if sample.get("resident_bytes") is not None:
+        text += f" [rss {sample['resident_bytes'] / (1 << 20):.1f} MiB]"
+    return text
 
 
 def format_utc(timestamp):
@@ -116,11 +205,20 @@ def format_utc(timestamp):
         "%Y-%m-%dT%H:%M:%SZ")
 
 
+def resolve_clear_threshold(config):
+    """Resolve clear_threshold_bytes (defaulting to 75% of threshold_bytes)."""
+    threshold = int(config["threshold_bytes"])
+    if config.get("clear_threshold_bytes") is not None:
+        return int(config["clear_threshold_bytes"])
+    return max(1, int(threshold * DEFAULT_CLEAR_RATIO))
+
+
 def empty_state(config):
     """Initial persistent state before any check has run."""
     return {
         "timestamp": 0.0,
         "threshold_bytes": int(config["threshold_bytes"]),
+        "clear_threshold_bytes": resolve_clear_threshold(config),
         "min_restart_interval_seconds": int(config["min_restart_interval_seconds"]),
         "restarts_total": 0,
         "last_restart_timestamp_seconds": 0.0,
@@ -163,6 +261,7 @@ def load_state(path, config, log=None):
         if log is not None:
             log(f"WARNING: ignoring unreadable watchdog state at {path}: {error}")
     base["threshold_bytes"] = int(config["threshold_bytes"])
+    base["clear_threshold_bytes"] = resolve_clear_threshold(config)
     base["min_restart_interval_seconds"] = int(config["min_restart_interval_seconds"])
     return base
 
@@ -199,9 +298,12 @@ def decide(footprint_bytes, threshold_bytes, last_restart_ts, min_restart_interv
 
 
 def verify_restarted(old_pid, sample, timeout_seconds, poll_seconds, mono=time.monotonic,
-                     sleep=time.sleep):
-    """Poll until fseventsd is running with a new PID (and ideally a footprint sample)."""
-    deadline = mono() + timeout_seconds
+                     sleep=time.sleep, sigterm_grace_seconds=None, force_kill=None, log=None,
+                     stamp=""):
+    """Poll until fseventsd is running with a new PID, escalating to SIGKILL if wedged."""
+    started = mono()
+    deadline = started + timeout_seconds
+    escalated = False
     recovered = None
     while True:
         current = sample()
@@ -209,7 +311,21 @@ def verify_restarted(old_pid, sample, timeout_seconds, poll_seconds, mono=time.m
             recovered = current
             if "phys_footprint_bytes" in current:
                 return True, current
-        if mono() >= deadline:
+        now_mono = mono()
+        if (not escalated and force_kill is not None and sigterm_grace_seconds is not None
+                and current is not None and current.get("pid") == old_pid
+                and now_mono - started >= sigterm_grace_seconds):
+            escalated = True
+            rc, err = force_kill()
+            if log is not None:
+                prefix = f"{stamp} " if stamp else ""
+                if rc == 0:
+                    log(f"{prefix}WARNING: fseventsd pid {old_pid} still alive after "
+                        f"{sigterm_grace_seconds:.1f}s of SIGTERM; escalated to SIGKILL")
+                else:
+                    log(f"{prefix}WARNING: SIGKILL escalation for fseventsd pid {old_pid} "
+                        f"exited {rc}: {err or 'no output'}")
+        if now_mono >= deadline:
             return recovered is not None, recovered
         sleep(poll_seconds)
 
@@ -238,19 +354,31 @@ def _record_restart_failure(state, footprint, last_check_footprint=None):
     state["last_action"] = "restart_failed"
 
 
-def run_once(config, sample=sample_process, kill=kill_fseventsd, clock=time.time,
+def run_once(config, sample=sample_process, kill=kill_fseventsd, force_kill=None, clock=time.time,
              mono=time.monotonic, sleep=time.sleep, dry_run=False, verbose=False, log=None,
              persist=write_state):
     """Run one watchdog check, update state, and return the decision and state."""
-    merged = dict(DEFAULTS, **(config or {}))
+    merged = dict(DEFAULTS)
+    if config:
+        merged.update(config)
+        if "threshold_bytes" in config and "clear_threshold_bytes" not in config:
+            merged["clear_threshold_bytes"] = int(int(config["threshold_bytes"]) * DEFAULT_CLEAR_RATIO)
     threshold = int(merged["threshold_bytes"])
+    clear_threshold = resolve_clear_threshold(merged)
     min_interval = int(merged["min_restart_interval_seconds"])
+    sigterm_grace = float(merged["sigterm_grace_seconds"])
     state_file = merged["state_file"]
     if threshold <= 0:
         raise ValueError("threshold_bytes must be positive")
+    if clear_threshold <= 0 or clear_threshold > threshold:
+        raise ValueError("clear_threshold_bytes must be in (0, threshold_bytes]")
     if min_interval <= 0:
         raise ValueError("min_restart_interval_seconds must be positive")
 
+    effective_force_kill = (
+        force_kill if force_kill is not None
+        else (force_kill_fseventsd if kill is kill_fseventsd else None)
+    )
     emit = log if log is not None else (lambda line: print(line, flush=True))
     now = float(clock())
     stamp = format_utc(now)
@@ -270,7 +398,9 @@ def run_once(config, sample=sample_process, kill=kill_fseventsd, clock=time.time
         elif old_pid:
             recovered, after = verify_restarted(
                 old_pid, sample, float(merged["verify_timeout_seconds"]),
-                float(merged["verify_poll_seconds"]), mono=mono, sleep=sleep)
+                float(merged["verify_poll_seconds"]), mono=mono, sleep=sleep,
+                sigterm_grace_seconds=sigterm_grace, force_kill=effective_force_kill,
+                log=emit, stamp=stamp)
         else:
             recovered, after = False, None
         if recovered:
@@ -291,7 +421,7 @@ def run_once(config, sample=sample_process, kill=kill_fseventsd, clock=time.time
 
     if action == "unavailable":
         reason = "fseventsd is not running" if before is None else (
-            f"top gave no physical footprint for fseventsd pid {before['pid']}")
+            f"top/rusage gave no physical footprint for fseventsd pid {before['pid']}")
         state["last_check_footprint_bytes"] = None
         state["last_action"] = "unavailable"
         emit(f"{stamp} WARNING: {reason}; taking no action")
@@ -300,13 +430,19 @@ def run_once(config, sample=sample_process, kill=kill_fseventsd, clock=time.time
         return {"action": action, "state": state, "before": before, "after": None}
 
     if action == "ok":
-        state["rate_limited"] = 0
+        # Hysteresis: once rate-limited, hold the rate-limited state until the
+        # footprint drops to or below clear_threshold_bytes (rather than
+        # chattering on minor fluctuations just below threshold_bytes).
+        if state.get("rate_limited") and footprint > clear_threshold:
+            state["rate_limited"] = 1
+        else:
+            state["rate_limited"] = 0
         state["last_check_footprint_bytes"] = footprint
         state["last_action"] = "ok"
         if verbose or dry_run:
             prefix = "DRY RUN: " if dry_run else ""
             emit(f"{stamp} {prefix}ok: fseventsd pid {before['pid']}, "
-                 f"footprint {format_mib(footprint)} <= threshold {format_mib(threshold)}")
+                 f"footprint {format_memory_detail(before)} <= threshold {format_mib(threshold)}")
         if not dry_run:
             persist(state, state_file)
         return {"action": action, "state": state, "before": before, "after": None}
@@ -320,7 +456,7 @@ def run_once(config, sample=sample_process, kill=kill_fseventsd, clock=time.time
         state["last_action"] = "rate_limited"
         prefix = "DRY RUN: " if dry_run else ""
         emit(f"{stamp} {prefix}ALERT: fseventsd pid {before['pid']} footprint "
-             f"{format_mib(footprint)} exceeds threshold {format_mib(threshold)}, "
+             f"{format_memory_detail(before)} exceeds threshold {format_mib(threshold)}, "
              f"but restart is rate-limited ({elapsed:.0f}s since last restart, "
              f"min interval {min_interval}s); suppressing restart to avoid loop")
         if not dry_run:
@@ -330,7 +466,7 @@ def run_once(config, sample=sample_process, kill=kill_fseventsd, clock=time.time
     # action == "restart"
     if dry_run:
         emit(f"{stamp} DRY RUN: would restart fseventsd pid {before['pid']}, "
-             f"footprint {format_mib(footprint)} > threshold {format_mib(threshold)}")
+             f"footprint {format_memory_detail(before)} > threshold {format_mib(threshold)}")
         return {"action": action, "state": state, "before": before, "after": None}
 
     # Persist the cooldown timestamp before killall so a crash or a failed
@@ -353,23 +489,25 @@ def run_once(config, sample=sample_process, kill=kill_fseventsd, clock=time.time
         _record_restart_failure(state, footprint, last_check_footprint=footprint)
         emit(f"{stamp} ERROR: killall fseventsd failed (exit {returncode}: "
              f"{error_text or 'no output'}) for pid {before['pid']} "
-             f"at footprint {format_mib(footprint)}")
+             f"at footprint {format_memory_detail(before)}")
         persist(state, state_file)
         return {"action": "restart_failed", "state": state, "before": before, "after": None}
 
     recovered, after = verify_restarted(
         before["pid"], sample, float(merged["verify_timeout_seconds"]),
-        float(merged["verify_poll_seconds"]), mono=mono, sleep=sleep)
+        float(merged["verify_poll_seconds"]), mono=mono, sleep=sleep,
+        sigterm_grace_seconds=sigterm_grace, force_kill=effective_force_kill,
+        log=emit, stamp=stamp)
     if recovered:
         after_bytes = _record_restart_success(state, footprint, after)
         emit(f"{stamp} restarted fseventsd: pid {before['pid']} -> {after['pid']}, "
-             f"footprint {format_mib(footprint)} -> {format_mib(after_bytes)}, "
+             f"footprint {format_memory_detail(before)} -> {format_mib(after_bytes)}, "
              f"threshold {format_mib(threshold)}")
         persist(state, state_file)
         return {"action": "restarted", "state": state, "before": before, "after": after}
 
     _record_restart_failure(state, footprint)
-    emit(f"{stamp} ERROR: fseventsd pid {before['pid']} (footprint {format_mib(footprint)}) "
+    emit(f"{stamp} ERROR: fseventsd pid {before['pid']} (footprint {format_memory_detail(before)}) "
          f"did not relaunch with a new pid within {merged['verify_timeout_seconds']}s")
     persist(state, state_file)
     return {"action": "restart_failed", "state": state, "before": before, "after": after}
@@ -384,7 +522,9 @@ def main(argv=None):
     parser.add_argument("--verbose", action="store_true",
                         help="log healthy checks as well as restarts, alerts and errors")
     parser.add_argument("--threshold-mb", type=float,
-                        help="override footprint threshold in MiB")
+                        help="override footprint trigger threshold in MiB")
+    parser.add_argument("--clear-threshold-mb", type=float,
+                        help="override rate-limit clear hysteresis threshold in MiB")
     parser.add_argument("--min-restart-interval-minutes", type=float,
                         help="override minimum interval between restarts in minutes")
     args = parser.parse_args(argv)
@@ -399,6 +539,10 @@ def main(argv=None):
             config = json.load(source)
     if args.threshold_mb is not None:
         config["threshold_bytes"] = int(args.threshold_mb * (1 << 20))
+        if args.clear_threshold_mb is None and "clear_threshold_bytes" not in config:
+            config["clear_threshold_bytes"] = int(config["threshold_bytes"] * DEFAULT_CLEAR_RATIO)
+    if args.clear_threshold_mb is not None:
+        config["clear_threshold_bytes"] = int(args.clear_threshold_mb * (1 << 20))
     if args.min_restart_interval_minutes is not None:
         config["min_restart_interval_seconds"] = int(args.min_restart_interval_minutes * 60)
 
