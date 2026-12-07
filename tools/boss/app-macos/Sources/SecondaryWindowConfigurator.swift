@@ -1,42 +1,13 @@
 import AppKit
 import SwiftUI
 
-/// Enforces independent top-level `NSWindow` behavior for Boss's secondary
-/// windows (screenshot viewer, transcript viewer, design-doc viewers, review
-/// terminal, Settings, and utility windows).
-///
-/// ## Why SwiftUI's secondary-scene defaults fail under fullscreen
-///
-/// On macOS, SwiftUI's `AppWindowsController.WindowInfo.collectionBehaviors`
-/// assigns `[.primary, .fullScreenPrimary]` only to the first scene declared
-/// in `App.body` (the main kanban/workspace window) and assigns
-/// `[.auxiliary, .fullScreenAuxiliary]` to every subsequent `Window` and
-/// `WindowGroup` scene. In addition, value-keyed `WindowGroup` scenes (such as
-/// `"attachment-viewer"`, `"transcript-viewer"`, and `"design-renderer"`) leave
-/// `NSWindow.tabbingMode` at `.automatic`.
-///
-/// When any Boss window is in native fullscreen and a secondary window with
-/// `tabbingMode == .automatic` and `[.auxiliary, .fullScreenAuxiliary]` opens:
-/// - `_shouldOpenInNewFullScreenSpace` is `false` (because of `.auxiliary` /
-///   `.fullScreenAuxiliary`), and
-/// - under macOS's default "Prefer tabs when opening documents: In Full Screen"
-///   setting, AppKit's `_doTabbedWindowOrderInWithWasVisible:mode:` sees a
-///   mismatched `tabbingIdentifier` and routes the secondary window into
-///   `_NSFullScreenModalStackController` over the fullscreen Space, stretching
-///   it to screen height while leaving its windowed Close and Minimize buttons
-///   lit up even though Minimize (`miniaturize:`) becomes a no-op and opening
-///   additional viewers stacks/traps them in the fullscreen Space.
-/// - Furthermore, SwiftUI's `WindowBehaviorBridge` re-writes
-///   `window.collectionBehavior = [.auxiliary, .fullScreenAuxiliary]` whenever
-///   view preferences change (for example, when `.navigationTitle` updates to
-///   a loaded screenshot caption), clobbering any one-shot `onAppear` fix.
-///
-/// Giving every secondary window `tabbingMode = .disallowed` and replacing
-/// `[.auxiliary, .fullScreenAuxiliary]` with `[.primary, .fullScreenPrimary]`
-/// — and keeping those invariants enforced via KVO across SwiftUI preference
-/// passes — ensures every secondary window opens as a genuinely independent
-/// window with working Close, Minimize, and Zoom controls and full native
-/// fullscreen capability of its own.
+/// Keeps secondary windows untabbed without changing SwiftUI's Space placement.
+/// Automatic tabbing can route value-keyed viewers through AppKit's fullscreen
+/// modal stack. Disallow tabbing before ordering the window and after preference
+/// updates. Preserve auxiliary collection behavior, including for singleton scenes
+/// such as the description viewer (see mono#2527).
+/// Close failures have not been reproduced by the modal-state tests; the tabbing
+/// mechanism alone does not establish a cause for an unresponsive Close button.
 @MainActor
 enum SecondaryWindowConfiguration {
     static let requiredWindowedStyleMask: NSWindow.StyleMask = [
@@ -46,23 +17,9 @@ enum SecondaryWindowConfiguration {
         .resizable,
     ]
 
-    static func normalizedCollectionBehavior(
-        from current: NSWindow.CollectionBehavior
-    ) -> NSWindow.CollectionBehavior {
-        var behavior = current
-        behavior.remove([.auxiliary, .fullScreenAuxiliary, .fullScreenNone])
-        behavior.insert([.primary, .fullScreenPrimary])
-        return behavior
-    }
-
     static func apply(to window: NSWindow, isTransitioningFullScreen: Bool = false) {
         if window.tabbingMode != .disallowed {
             window.tabbingMode = .disallowed
-        }
-
-        let desiredBehavior = normalizedCollectionBehavior(from: window.collectionBehavior)
-        if window.collectionBehavior != desiredBehavior {
-            window.collectionBehavior = desiredBehavior
         }
 
         if !isTransitioningFullScreen, !window.styleMask.contains(.fullScreen) {
@@ -127,11 +84,6 @@ final class SecondaryWindowConfiguratorView: NSView {
         reapplyIfNeeded()
 
         kvoTokens = [
-            newWindow.observe(\.collectionBehavior, options: [.new]) { [weak self] _, _ in
-                MainActor.assumeIsolated {
-                    self?.reapplyIfNeeded()
-                }
-            },
             newWindow.observe(\.tabbingMode, options: [.new]) { [weak self] _, _ in
                 MainActor.assumeIsolated {
                     self?.reapplyIfNeeded()
@@ -204,7 +156,7 @@ private struct SecondaryWindowConfigurator: NSViewRepresentable {
 
 extension View {
     /// Configures the hosting `NSWindow` as an independent secondary window
-    /// (`tabbingMode = .disallowed`, `[.primary, .fullScreenPrimary]`, and
+    /// (`tabbingMode = .disallowed` and
     /// standard close/minimize/resize style mask).
     ///
     /// Attached via a zero-size non-hit-testing `.background(...)` view so a

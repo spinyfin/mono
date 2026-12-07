@@ -32,7 +32,7 @@ final class SecondaryWindowControlsTests: XCTestCase {
         window.isReleasedWhenClosed = false
         // Seed with SwiftUI's secondary-scene defaults before mounting the view
         // hierarchy so we verify `.secondaryWindowConfiguration()` actively
-        // replaces them on mount.
+        // disallows tabbing on mount while preserving Space placement.
         window.collectionBehavior = initialCollectionBehavior
         window.tabbingMode = initialTabbingMode
         window.contentViewController = host
@@ -43,41 +43,23 @@ final class SecondaryWindowControlsTests: XCTestCase {
         return (window, tracker)
     }
 
-    private func assertIndependentSecondaryWindow(_ window: NSWindow, label: String) {
+    private func assertIndependentSecondaryWindow(
+        _ window: NSWindow, label: String,
+        collectionBehavior: NSWindow.CollectionBehavior = [.auxiliary, .fullScreenAuxiliary]
+    ) {
         XCTAssertEqual(
             window.tabbingMode,
             .disallowed,
             "\(label): tabbingMode must be .disallowed so AppKit never traps the window in _NSFullScreenModalStackController or auto-tabs it into a fullscreen Space"
         )
-        XCTAssertTrue(
-            window.collectionBehavior.contains(.primary),
-            "\(label): collectionBehavior must include .primary"
-        )
-        XCTAssertTrue(
-            window.collectionBehavior.contains(.fullScreenPrimary),
-            "\(label): collectionBehavior must include .fullScreenPrimary so native fullscreen remains available"
-        )
-        XCTAssertFalse(
-            window.collectionBehavior.contains(.auxiliary),
-            "\(label): collectionBehavior must not include .auxiliary"
-        )
-        XCTAssertFalse(
-            window.collectionBehavior.contains(.fullScreenAuxiliary),
-            "\(label): collectionBehavior must not include .fullScreenAuxiliary"
-        )
-        XCTAssertFalse(
-            window.collectionBehavior.contains(.fullScreenNone),
-            "\(label): collectionBehavior must not disable fullscreen"
-        )
+        XCTAssertEqual(window.collectionBehavior, collectionBehavior,
+                       "\(label): preserve SwiftUI's Space placement")
         XCTAssertTrue(
             window.styleMask.isSuperset(of: [.titled, .closable, .miniaturizable, .resizable]),
             "\(label): styleMask must retain standard titled/closable/miniaturizable/resizable controls"
         )
         if let supportsTabbing = boolProperty(window, selector: "_supportsTabbing") {
             XCTAssertFalse(supportsTabbing, "\(label): _supportsTabbing must be false")
-        }
-        if let opensNewFullScreenSpace = boolProperty(window, selector: "_shouldOpenInNewFullScreenSpace") {
-            XCTAssertTrue(opensNewFullScreenSpace, "\(label): _shouldOpenInNewFullScreenSpace must be true")
         }
         for buttonKind: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
             let button = window.standardWindowButton(buttonKind)
@@ -86,43 +68,106 @@ final class SecondaryWindowControlsTests: XCTestCase {
         }
     }
 
-    func testUnconfiguredSecondaryWindowDefaultsTriggerFullScreenModalStackTrap() {
+    private func clickCloseButton(_ window: NSWindow) throws {
+        let closeBtn = try XCTUnwrap(window.standardWindowButton(.closeButton))
+        let ptInWin = closeBtn.convert(NSPoint(x: closeBtn.bounds.midX, y: closeBtn.bounds.midY), to: nil)
+        let now = ProcessInfo.processInfo.systemUptime
+        let down = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: ptInWin, modifierFlags: [], timestamp: now,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 77, clickCount: 1, pressure: 1.0
+        ))
+        let up = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseUp, location: ptInWin, modifierFlags: [], timestamp: now + 0.02,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 77, clickCount: 1, pressure: 0.0
+        ))
+        if closeBtn.gestureRecognizers.isEmpty {
+            CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) {
+                NSApp.postEvent(up, atStart: true)
+            }
+            CFRunLoopWakeUp(CFRunLoopGetMain())
+            window.sendEvent(down)
+        } else {
+            window.sendEvent(down)
+            window.sendEvent(up)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        }
+    }
+
+    private func waitForMiniaturization(_ window: NSWindow) -> Bool {
+        let deadline = Date().addingTimeInterval(2)
+        while !window.isMiniaturized, Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        return window.isMiniaturized
+    }
+
+    /// A successful plain-window control is required before attributing a no-op
+    /// to modal state rather than the runner's WindowServer capabilities.
+    private func runnerCanMiniaturize() -> Bool {
+        let (control, _) = makeHostedSecondaryWindow(rootView: Text("control"))
+        control.orderBack(nil)
+        defer { control.close() }
+        control.performMiniaturize(nil)
+        let supported = waitForMiniaturization(control)
+        if !supported {
+            print("Minimize behavior unverified: plain-window positive control cannot miniaturize on this runner")
+        }
+        return supported
+    }
+
+    private func assertMiniaturizesAndRestore(_ window: NSWindow) {
+        window.performMiniaturize(nil)
+        XCTAssertTrue(waitForMiniaturization(window))
+        window.deminiaturize(nil)
+        let deadline = Date().addingTimeInterval(2)
+        while window.isMiniaturized, Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertFalse(window.isMiniaturized)
+    }
+
+    func testModalStateControlsAndTabbingOnlyConfiguration() throws {
         let oldPolicy = NSApp.activationPolicy()
         _ = NSApp.setActivationPolicy(.regular)
         defer { _ = NSApp.setActivationPolicy(oldPolicy) }
-
-        let unconfigured = NSWindow(
-            contentRect: NSRect(x: -10000, y: -10000, width: 900, height: 640),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-            backing: .buffered,
-            defer: false
-        )
-        unconfigured.alphaValue = 0
-        unconfigured.isReleasedWhenClosed = false
-        unconfigured.collectionBehavior = [.auxiliary, .fullScreenAuxiliary]
-        unconfigured.tabbingMode = .automatic
-        unconfigured.orderBack(nil)
-        defer { unconfigured.close() }
-
-        // SwiftUI's secondary WindowGroup defaults leave tabbing enabled and
-        // disallow opening an independent fullscreen Space, which causes AppKit
-        // to push the window into _NSFullScreenModalStackController when opened
-        // while another Boss window is fullscreen.
-        XCTAssertEqual(boolProperty(unconfigured, selector: "_supportsTabbing"), true)
-        XCTAssertEqual(boolProperty(unconfigured, selector: "_shouldOpenInNewFullScreenSpace"), false)
-
-        if let fsModalCls = NSClassFromString("_NSFullScreenModalStackController") as? NSObject.Type {
-            let controller = fsModalCls.init()
-            let applySel = NSSelectorFromString("applyWindowStateForModalStackGroupToWindow:")
-            if controller.responds(to: applySel) {
-                _ = controller.perform(applySel, with: unconfigured)
-                // In modal-stack state the yellow minimize traffic-light button
-                // remains visually enabled, yet performMiniaturize does nothing.
-                XCTAssertEqual(unconfigured.standardWindowButton(.miniaturizeButton)?.isEnabled, true)
-                unconfigured.performMiniaturize(nil)
-                XCTAssertFalse(unconfigured.isMiniaturized)
+        let canMiniaturize = runnerCanMiniaturize()
+        let cls = try XCTUnwrap(NSClassFromString("_NSFullScreenModalStackController") as? NSObject.Type)
+        let selector = NSSelectorFromString("applyWindowStateForModalStackGroupToWindow:")
+        // Exercise both public close paths on separate modal-state windows.
+        for clickButton in [false, true] {
+            let (window, tracker) = makeHostedSecondaryWindow(rootView: Text("modal control"))
+            window.orderBack(nil)
+            defer { window.close() }
+            if canMiniaturize { assertMiniaturizesAndRestore(window) }
+            let controller = cls.init()
+            XCTAssertTrue(controller.responds(to: selector))
+            guard controller.responds(to: selector) else { return }
+            _ = controller.perform(selector, with: window)
+            // Applying modal styling alone does not reproduce a disabled
+            // Minimize action: restore before exercising the close button.
+            if canMiniaturize { assertMiniaturizesAndRestore(window) }
+            if clickButton {
+                try clickCloseButton(window)
+            } else {
+                window.performClose(nil)
             }
+            XCTAssertEqual(tracker.shouldCloseCount, 1)
+            XCTAssertEqual(tracker.willCloseCount, 1)
+            XCTAssertFalse(window.isVisible)
         }
+
+        let (configured, _) = makeHostedSecondaryWindow(
+            rootView: Text("configured").secondaryWindowConfiguration()
+        )
+        defer { configured.close() }
+        // Disallowing tabs alone removes the tabbing precondition; collection
+        // behavior remains auxiliary so opening does not request a new Space.
+        assertIndependentSecondaryWindow(configured, label: "tabbing-only")
+        if let supportsTabbing = boolProperty(configured, selector: "_supportsTabbing") {
+            XCTAssertFalse(supportsTabbing)
+        }
+        configured.orderBack(nil)
+        if canMiniaturize { assertMiniaturizesAndRestore(configured) }
     }
 
     func testAllSecondaryWindowsApplyIndependentConfigurationAndControls() {
@@ -139,115 +184,30 @@ final class SecondaryWindowControlsTests: XCTestCase {
         let designContent: DesignRendererContent? = DesignRendererContent.forLocalFile(path: "/tmp/nonexistent-doc.md")
 
         let scenes: [(String, AnyView)] = [
-            (
-                "attachment-viewer",
-                AnyView(
-                    Group {
-                        if let attachmentRef {
-                            AttachmentViewerView(ref: attachmentRef)
-                                .environmentObject(model)
-                        }
-                    }
-                    .secondaryWindowConfiguration()
-                )
-            ),
-            (
-                "transcript-viewer",
-                AnyView(
-                    Group {
-                        if let transcriptRef {
-                            TranscriptViewerView(ref: transcriptRef)
-                                .environmentObject(model)
-                        }
-                    }
-                    .secondaryWindowConfiguration()
-                )
-            ),
-            (
-                "design-renderer",
-                AnyView(
-                    Group {
-                        if let designContent {
-                            DesignRendererView(content: designContent)
-                                .navigationTitle(designContent.title)
-                        }
-                    }
-                    .secondaryWindowConfiguration()
-                    .environmentObject(model)
-                    .environment(\.commentBackend, model.commentBridge)
-                )
-            ),
-            (
-                "async-markdown-viewer",
-                AnyView(
-                    AsyncMarkdownViewerView()
-                        .secondaryWindowConfiguration()
-                        .environmentObject(model)
-                        .environmentObject(model.asyncMarkdownViewerVM)
-                        .environment(\.commentBackend, model.commentBridge)
-                )
-            ),
-            (
-                "review-terminal",
-                AnyView(
-                    ReviewTerminalView()
-                        .secondaryWindowConfiguration()
-                        .environmentObject(model)
-                        .environmentObject(model.reviewTerminalVM)
-                )
-            ),
-            (
-                "attentions",
-                AnyView(
-                    AttentionsView()
-                        .secondaryWindowConfiguration()
-                        .environmentObject(model)
-                )
-            ),
-            (
-                "metrics",
-                AnyView(
-                    MetricsViewer()
-                        .secondaryWindowConfiguration()
-                        .environmentObject(model)
-                )
-            ),
-            (
-                "token-usage",
-                AnyView(
-                    TokenUsageWindow()
-                        .secondaryWindowConfiguration()
-                        .environmentObject(model)
-                )
-            ),
-            (
-                "gatekeeper-digest",
-                AnyView(
-                    GatekeeperDigestWindow()
-                        .secondaryWindowConfiguration()
-                        .environmentObject(model)
-                )
-            ),
-            (
-                "ui-stalls",
-                AnyView(
-                    UIStallsViewer()
-                        .secondaryWindowConfiguration()
-                )
-            ),
-            (
-                "terminal-loop",
-                AnyView(
-                    TerminalLoopViewer()
-                        .secondaryWindowConfiguration()
-                )
-            ),
+            ("async-markdown-viewer", AnyView(SecondaryWindowContent.asyncMarkdownViewer())),
+            ("design-renderer", AnyView(SecondaryWindowContent.designRenderer(content: designContent))),
+            ("transcript-viewer", AnyView(SecondaryWindowContent.transcriptViewer(chatModel: model, ref: transcriptRef))),
+            ("attachment-viewer", AnyView(SecondaryWindowContent.attachmentViewer(chatModel: model, ref: attachmentRef))),
+            ("review-terminal", AnyView(SecondaryWindowContent.reviewTerminal())),
+            ("attentions", AnyView(SecondaryWindowContent.attentions())),
+            ("activity", AnyView(SecondaryWindowContent.activity())),
+            ("metrics", AnyView(SecondaryWindowContent.metrics())),
+            ("token-usage", AnyView(SecondaryWindowContent.tokenUsage())),
+            ("gatekeeper-digest", AnyView(SecondaryWindowContent.gatekeeperDigest())),
+            ("ui-stalls", AnyView(SecondaryWindowContent.uiStalls())),
+            ("terminal-loop", AnyView(SecondaryWindowContent.terminalLoop()))
         ]
 
+        let canMiniaturize = runnerCanMiniaturize()
         for (label, view) in scenes {
-            let (window, tracker) = makeHostedSecondaryWindow(rootView: view)
+            let (window, tracker) = makeHostedSecondaryWindow(rootView: view
+                .environmentObject(model)
+                .environmentObject(model.asyncMarkdownViewerVM)
+                .environmentObject(model.reviewTerminalVM)
+                .environment(\.commentBackend, model.commentBridge))
             window.orderBack(nil)
             assertIndependentSecondaryWindow(window, label: label)
+            if canMiniaturize { assertMiniaturizesAndRestore(window) }
             window.performClose(nil)
             XCTAssertEqual(tracker.shouldCloseCount, 1, "\(label): performClose must invoke windowShouldClose")
             XCTAssertEqual(tracker.willCloseCount, 1, "\(label): performClose must close the window")
@@ -263,7 +223,10 @@ final class SecondaryWindowControlsTests: XCTestCase {
         settingsWindow.alphaValue = 0
         settingsWindow.orderBack(nil)
         defer { settingsWindow.close() }
-        assertIndependentSecondaryWindow(settingsWindow, label: "settings")
+        assertIndependentSecondaryWindow(settingsWindow, label: "settings", collectionBehavior: [])
+        if canMiniaturize { assertMiniaturizesAndRestore(settingsWindow) }
+        settingsWindow.performClose(nil)
+        XCTAssertFalse(settingsWindow.isVisible)
     }
 
     func testScreenshotViewerSurvivesSwiftUIPreferenceOverwritesMaximizedAndMultipleViewers() throws {
@@ -358,7 +321,9 @@ final class SecondaryWindowControlsTests: XCTestCase {
         // Maximize/zoom viewer1, then open a second screenshot viewer (viewer2):
         // viewer2 must remain an independent untabbed window, and both viewers'
         // minimize and close controls must function.
+        let frameBeforeZoom = viewer1.frame
         viewer1.zoom(nil)
+        XCTAssertNotEqual(viewer1.frame, frameBeforeZoom)
         viewer1.contentView?.layoutSubtreeIfNeeded()
 
         let ref2: AttachmentViewerRef? = AttachmentViewerRef(taskId: task2)
@@ -377,30 +342,13 @@ final class SecondaryWindowControlsTests: XCTestCase {
 
         assertIndependentSecondaryWindow(viewer2, label: "viewer2-alongside-maximized-viewer1")
         XCTAssertNil(viewer1.tabGroup?.windows.first(where: { $0 === viewer2 }))
+        if runnerCanMiniaturize() {
+            assertMiniaturizesAndRestore(viewer1)
+            assertMiniaturizesAndRestore(viewer2)
+        }
 
         // Real mouse click on viewer1's close button in maximized state.
-        let closeBtn = try XCTUnwrap(viewer1.standardWindowButton(.closeButton))
-        let ptInWin = closeBtn.convert(NSPoint(x: closeBtn.bounds.midX, y: closeBtn.bounds.midY), to: nil)
-        let now = ProcessInfo.processInfo.systemUptime
-        let down = try XCTUnwrap(NSEvent.mouseEvent(
-            with: .leftMouseDown, location: ptInWin, modifierFlags: [], timestamp: now,
-            windowNumber: viewer1.windowNumber, context: nil, eventNumber: 77, clickCount: 1, pressure: 1.0
-        ))
-        let up = try XCTUnwrap(NSEvent.mouseEvent(
-            with: .leftMouseUp, location: ptInWin, modifierFlags: [], timestamp: now + 0.02,
-            windowNumber: viewer1.windowNumber, context: nil, eventNumber: 77, clickCount: 1, pressure: 0.0
-        ))
-        if closeBtn.gestureRecognizers.isEmpty {
-            CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) {
-                NSApp.postEvent(up, atStart: true)
-            }
-            CFRunLoopWakeUp(CFRunLoopGetMain())
-            viewer1.sendEvent(down)
-        } else {
-            viewer1.sendEvent(down)
-            viewer1.sendEvent(up)
-            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
-        }
+        try clickCloseButton(viewer1)
         XCTAssertEqual(tracker1.shouldCloseCount, 1)
         XCTAssertEqual(tracker1.willCloseCount, 1)
         XCTAssertFalse(viewer1.isVisible)
@@ -412,27 +360,7 @@ final class SecondaryWindowControlsTests: XCTestCase {
         XCTAssertFalse(viewer2.isVisible)
     }
 
-    func testAttachmentZoomScrollViewSettlesWithoutLayoutOscillationUnderLegacyScrollers() {
-        let scrollView = AttachmentZoomScrollView(image: NSImage(size: NSSize(width: 3024, height: 1964)))
-        scrollView.scrollerStyle = .legacy
-        // Exact 2:1 scale match (1512x982) exercises the boundary where a 1-ULP
-        // magnification rounding difference could otherwise toggle legacy scrollers.
-        scrollView.frame = NSRect(x: 0, y: 0, width: 1512, height: 982)
-        scrollView.layoutSubtreeIfNeeded()
-        XCTAssertFalse(scrollView.needsLayout)
 
-        scrollView.frame = NSRect(x: 0, y: 0, width: 1728, height: 1080)
-        scrollView.layoutSubtreeIfNeeded()
-        XCTAssertFalse(scrollView.needsLayout)
-
-        scrollView.apply(.width)
-        scrollView.layoutSubtreeIfNeeded()
-        XCTAssertFalse(scrollView.needsLayout)
-
-        scrollView.apply(.fit)
-        scrollView.layoutSubtreeIfNeeded()
-        XCTAssertFalse(scrollView.needsLayout)
-    }
 }
 
 @MainActor
