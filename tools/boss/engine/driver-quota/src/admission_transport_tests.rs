@@ -422,7 +422,24 @@ fn alive(pid: &str) -> bool {
         .success()
 }
 
+/// Wait until the stub has recorded its descendant pid. Call this while
+/// the probe is still in flight so a loaded worker has time to spawn
+/// the stub and write the file before the deadline fires.
+pub(crate) async fn wait_for_pid_file(path: &std::path::Path) {
+    for _ in 0..250 {
+        if std::fs::read_to_string(path)
+            .ok()
+            .is_some_and(|contents| !contents.trim().is_empty())
+        {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("descendant pid file was never created at {}", path.display());
+}
+
 pub(crate) async fn assert_gone(path: &std::path::Path) {
+    wait_for_pid_file(path).await;
     let pid = std::fs::read_to_string(path).unwrap();
     for _ in 0..250 {
         if !alive(pid.trim()) {
