@@ -452,6 +452,7 @@ pub(super) fn build_engine_health_report(server_state: &Arc<ServerState>) -> bos
         review_guide_reenqueue: server_state.review_guide_reenqueue_summary(),
         issues,
         spawn_failure_streaks,
+        conditions: conditions::build_current_conditions(server_state),
     }
 }
 

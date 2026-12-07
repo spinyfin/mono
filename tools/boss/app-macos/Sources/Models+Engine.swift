@@ -162,6 +162,66 @@ struct EngineHealthIssue: Identifiable, Hashable {
     static let automationPausedKind = "automation_paused"
 }
 
+/// Live engine-known operational condition decoded from `engine_health_result`
+/// (same read surface as `bossctl conditions`).
+struct EngineCondition: Identifiable, Hashable, Sendable {
+    var id: String { "\(kind):\(scopeKind):\(scopeTarget)" }
+    let kind: String
+    let scopeKind: String
+    let scopeTarget: String
+    let sinceEpochS: Int
+    let lastSeenEpochS: Int
+    let evidence: String
+    let recommendedHandling: String
+
+    var scopeBadge: String { "\(scopeKind):\(scopeTarget)" }
+
+    var kindTitle: String {
+        switch kind {
+        case "driver_quota_exhausted": return "Driver Quota Exhausted"
+        case "driver_quota_near_limit": return "Driver Quota Near Limit"
+        case "driver_credential_failure": return "Driver Credential Failure"
+        case "driver_spawn_failure_streak": return "Driver Spawn Failure Streak"
+        case "ci_infrastructure_failure": return "CI Infrastructure Failure"
+        case "host_disk_headroom": return "Host Disk Headroom Low"
+        default: return kind.replacingOccurrences(of: "_", with: " ").capitalized
+        }
+    }
+
+    var isErrorSeverity: Bool {
+        switch kind {
+        case "ci_infrastructure_failure", "driver_credential_failure", "driver_spawn_failure_streak":
+            return true
+        default:
+            return false
+        }
+    }
+
+    static func decode(_ payload: [String: Any]) -> EngineCondition? {
+        guard
+            let kind = payload["kind"] as? String, !kind.isEmpty,
+            let scope = payload["scope"] as? [String: Any],
+            let scopeKind = scope["kind"] as? String, !scopeKind.isEmpty,
+            let scopeTarget = scope["target"] as? String, !scopeTarget.isEmpty,
+            let sinceEpochS = (payload["since_epoch_s"] as? NSNumber)?.intValue,
+            let lastSeenEpochS = (payload["last_seen_epoch_s"] as? NSNumber)?.intValue,
+            let evidence = payload["evidence"] as? String,
+            let recommendedHandling = payload["recommended_handling"] as? String
+        else {
+            return nil
+        }
+        return EngineCondition(
+            kind: kind,
+            scopeKind: scopeKind,
+            scopeTarget: scopeTarget,
+            sinceEpochS: sinceEpochS,
+            lastSeenEpochS: lastSeenEpochS,
+            evidence: evidence,
+            recommendedHandling: recommendedHandling
+        )
+    }
+}
+
 /// Live `getQueue` smoke-check outcome against a `trunk_queue`-mechanism
 /// product's queue, decoded from a `trunk_status` response's `queue_check`.
 /// Mirrors `boss_protocol::TrunkQueueCheckDto` one-for-one. `nil` when no

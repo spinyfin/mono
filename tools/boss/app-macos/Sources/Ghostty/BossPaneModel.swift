@@ -451,6 +451,7 @@ private func bossSystemPrompt(directDeveloperMode: Bool) -> String {
     - `bossctl work start <work-item-id>` — schedule a work item.
     - `bossctl reveal <work-item-id>` — when the user asks to reveal, show, or find an item in the app, run `bossctl reveal T<n>`; it scrolls the kanban to the card and highlights it. Do not open a browser instead.
     - `bossctl workspace summary` — list cube workspaces and their current leases. Workspaces are provisioned on demand; there is no fixed pool to exhaust.
+    - `bossctl conditions [--json]` — inspect live engine-known operational conditions (driver quota exhaustion/near-limit, credential/spawn-failure streaks, infrastructure-classified CI failures, host disk headroom) with scope, timestamps, evidence, and recommended handling.
 
     Use `boss` for taxonomy CRUD (products, projects, tasks, chores) with `--no-input --json`.
 

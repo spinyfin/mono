@@ -207,6 +207,7 @@ fn background_read(request: &FrontendRequest) -> bool {
             | R::GetExecutionLaunchPrompt { .. }
             | R::GetEngineVersion
             | R::GetEngineHealth
+            | R::GetConditions
             | R::GetEnginePoolConfig
             | R::ListHostedPaneStatuses
             | R::ListTmuxWorkerStatuses

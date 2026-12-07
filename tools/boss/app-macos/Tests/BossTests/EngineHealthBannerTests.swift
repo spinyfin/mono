@@ -352,6 +352,41 @@ final class EngineHealthBannerTests: XCTestCase {
         XCTAssertTrue(expanded.contains("standard refusal"))
     }
 
+    func testEngineConditionsDecodeAppearAndExpireWithHealthReport() {
+        let raw: [String: Any] = [
+            "kind": "ci_infrastructure_failure",
+            "scope": ["kind": "host", "target": "rascal"],
+            "since_epoch_s": 1_796_590_000,
+            "last_seen_epoch_s": 1_796_590_300,
+            "evidence": "disk full (disk_full) across 2 open PR(s); latest log: No space left on device",
+            "recommended_handling": "Retry or wait for the Buildkite job retry — do not escalate.",
+        ]
+        guard let decoded = EngineCondition.decode(raw) else {
+            return XCTFail("expected EngineCondition to decode")
+        }
+        XCTAssertEqual(decoded.kindTitle, "CI Infrastructure Failure")
+        XCTAssertEqual(decoded.scopeBadge, "host:rascal")
+        XCTAssertTrue(decoded.isErrorSeverity)
+
+        let model = makeModel()
+        model.applyEventForTest(.engineHealthResult(
+            apiKeyPresent: true,
+            issues: [],
+            conditions: [decoded]
+        ))
+        XCTAssertEqual(model.engineConditions, [decoded])
+
+        let timing = CurrentConditionsSection.timingPhrase(
+            for: decoded,
+            now: Date(timeIntervalSince1970: 1_796_590_600)
+        )
+        XCTAssertTrue(timing.contains("since"), timing)
+        XCTAssertTrue(timing.contains("last seen"), timing)
+
+        model.applyEventForTest(.engineHealthResult(apiKeyPresent: true, issues: [], conditions: []))
+        XCTAssertTrue(model.engineConditions.isEmpty)
+    }
+
     private static func streakIssue(title: String, body: String) -> EngineHealthIssue {
         EngineHealthIssue(
             kind: "pre_start_spawn_failure_streak",

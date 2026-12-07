@@ -141,6 +141,17 @@ const AUTH_REFUSAL_MARKERS: &[&str] = &[
     "unauthorized",
 ];
 
+/// Whether `text` matches a provider authentication / sign-in failure marker
+/// (distinct from quota exhaustion or credit balance exhaustion).
+pub fn is_auth_refusal_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    contains_any(&lower, AUTH_REFUSAL_MARKERS) || has_status_token(&lower, "401")
+}
+
 /// Classify whether `text` from `driver_slug` at spawn or run time is a hard
 /// driver refusal (hard rate limit, auth failure, or credits exhausted).
 pub fn classify_hard_driver_refusal(driver_slug: &str, text: &str, now_epoch_s: i64) -> Option<HardDriverRefusal> {

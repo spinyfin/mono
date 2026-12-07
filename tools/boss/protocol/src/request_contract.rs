@@ -493,6 +493,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         R::DebugLiveStatusPipeline
         | R::ExecutionTranscript { .. }
         | R::GetCodexSolPercentage
+        | R::GetConditions
         | R::GetDispatchConcurrency
         | R::GetDispatchFocus
         | R::GetDispatchState

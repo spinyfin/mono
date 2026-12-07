@@ -679,6 +679,9 @@ pub enum FrontendRequest {
     /// Current share of eligible Codex executions assigned to Sol (default 100; lower values send the remainder to Astra).
     GetCodexSolPercentage,
 
+    /// Read live engine-known operational conditions; replies with [`FrontendEvent::ConditionsResult`].
+    GetConditions,
+
     /// Read-only: aggregate `conflict_diagnosis` for one product into a
     /// hotspot report (`boss engine conflicts hotspots`):
     /// per-file frequency, per-file-pair co-conflict frequency, per-class
@@ -772,13 +775,8 @@ pub enum FrontendRequest {
     /// implementation work) without changing it. Replies with
     /// [`FrontendEvent::DriverTrafficSplitResult`].
     GetDriverTrafficSplit,
-    /// One-shot snapshot of the engine's user-visible configuration
-    /// health — currently a single ANTHROPIC_API_KEY presence bit plus
-    /// any rendered [`EngineHealthIssue`]s the UI should surface as a
-    /// banner / settings-pane warning. Read-only; no side effects.
-    /// Replies with [`FrontendEvent::EngineHealthResult`]. The macOS
-    /// app calls this on session start so a missing API key cannot
-    /// silently break summarization the way it did before #699.
+    /// Snapshot of the engine's user-visible configuration health and active
+    /// operational conditions; replies with [`FrontendEvent::EngineHealthResult`].
     GetEngineHealth,
 
     /// One-shot read of the pool sizes and coordinator model the engine

@@ -223,6 +223,8 @@ enum Command {
     /// kind whose spawns keep failing, with the count and latest error).
     /// Equivalent to `bossctl pause state`.
     State,
+    /// Inspect live engine-known operational conditions (quota, spawn streaks, CI infra failures, host disk).
+    Conditions,
     /// Inspect the dispatch-pipeline event stream (file-scan only —
     /// works when the engine is wedged), and pause/resume/inspect
     /// dispatch specifically via its `pause`/`resume`/`state` subcommands
@@ -1560,6 +1562,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             pause::set_paused_for_systems(&cli.socket_path, cli.json, &targets, None, Default::default()).await
         }
         Command::State => pause::unified_state(&cli.socket_path, cli.json).await,
+        Command::Conditions => pause::run_conditions(&cli.socket_path, cli.json).await,
         Command::Dispatch {
             action: DispatchAction::Pause { reason, all_spawns },
         } => {

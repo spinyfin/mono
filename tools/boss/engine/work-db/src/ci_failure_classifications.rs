@@ -416,6 +416,47 @@ impl WorkDb {
         list_for_work_item_in_conn(&conn, work_item_id, limit)
     }
 
+    /// Active infrastructure CI failure classifications across currently open PRs.
+    ///
+    /// Seeks live open-PR tasks via `tasks_open_pr_idx` and probes
+    /// `ci_failure_classifications` via `idx_ci_failure_classifications_work_item`.
+    /// Expires a classification as soon as the owning task closes (`done` /
+    /// `archived` / deleted / unbound PR), `pr_head_sha` advances past
+    /// `c.head_sha`, `ci_required_state` reaches `'success'`, or
+    /// `ci_required_detail` lists active checks that no longer include `c.check_name`.
+    pub fn list_active_ci_infra_classifications(&self) -> Result<Vec<CiFailureClassification>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT c.id, c.work_item_id, c.pr_url, c.head_sha, c.check_name, c.build_id, c.job_id, c.host,
+                    c.verdict, c.decision, c.matched_signature, c.signal_label, c.log_excerpt, c.retry_job_id,
+                    c.retry_source_job_id, c.prior_host, c.retry_host, c.same_host_retry, c.refunded_attempt_id,
+                    c.created_at, t.ci_required_detail
+               FROM tasks t INDEXED BY tasks_open_pr_idx
+               CROSS JOIN ci_failure_classifications c
+                 ON c.work_item_id = t.id
+              WHERE t.status NOT IN ('done', 'archived')
+                AND t.deleted_at IS NULL
+                AND t.pr_url IS NOT NULL AND t.pr_url != ''
+                AND c.verdict = 'infra'
+                AND (NULLIF(t.pr_head_sha, '') IS NULL OR c.head_sha = t.pr_head_sha)
+                AND COALESCE(t.ci_required_state, '') != 'success'
+              ORDER BY c.created_at DESC, c.id DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let item = map_row(row)?;
+            let ci_detail: Option<String> = row.get(20)?;
+            Ok((item, ci_detail))
+        })?;
+        let mut active = Vec::new();
+        for row in rows {
+            let (item, ci_detail) = row?;
+            if check_still_present_in_detail(&item.check_name, ci_detail.as_deref()) {
+                active.push(item);
+            }
+        }
+        Ok(active)
+    }
+
     /// Refund the most recent budget-consuming CI-fix attempt whose follow-up
     /// build on `failing_head_sha` failed purely due to infrastructure.
     ///
@@ -487,6 +528,28 @@ impl WorkDb {
         tx.commit()?;
         Ok(Some(attempt_id))
     }
+}
+
+fn check_still_present_in_detail(check_name: &str, ci_detail: Option<&str>) -> bool {
+    let Some(raw) = ci_detail.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str(raw) else {
+        return true;
+    };
+    if items.is_empty() {
+        return true;
+    }
+    let mut saw_named_entry = false;
+    for entry in &items {
+        if let Some(name) = entry.get("name").and_then(serde_json::Value::as_str) {
+            saw_named_entry = true;
+            if name == check_name {
+                return true;
+            }
+        }
+    }
+    !saw_named_entry
 }
 
 #[cfg(test)]
@@ -614,5 +677,114 @@ mod tests {
         // Once retry_host is persisted (same or different host), neither row is outstanding.
         let outstanding = db.list_outstanding_infra_retries(&chore.id, "sha").unwrap();
         assert!(outstanding.is_empty());
+    }
+
+    #[test]
+    fn active_ci_infra_classifications_appear_and_expire_on_green_head_or_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let product = create_test_product_with_repo(&db, "mono", Some("git@github.com:spinyfin/mono.git"));
+        let chore = create_test_chore_manual(&db, product.id.clone(), "Open PR chore");
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE tasks SET status = 'in_review', pr_url = ?2, pr_head_sha = 'sha1', ci_required_state = 'fail' WHERE id = ?1",
+                params![chore.id, "https://github.com/spinyfin/mono/pull/4310"],
+            )
+            .unwrap();
+        }
+        // Deterministic rows never appear as active infra conditions.
+        db.record_ci_failure_classification(
+            CiFailureClassificationInsertInput::builder()
+                .product_id(&product.id)
+                .work_item_id(&chore.id)
+                .pr_url("https://github.com/spinyfin/mono/pull/4310")
+                .head_sha("sha1")
+                .check_name("buildkite/mono/lint")
+                .job_id("job-det")
+                .verdict("deterministic")
+                .decision("dispatch_fix")
+                .build(),
+        )
+        .unwrap();
+        assert!(db.list_active_ci_infra_classifications().unwrap().is_empty());
+
+        // Infra row appears immediately.
+        db.record_ci_failure_classification(
+            CiFailureClassificationInsertInput::builder()
+                .product_id(&product.id)
+                .work_item_id(&chore.id)
+                .pr_url("https://github.com/spinyfin/mono/pull/4310")
+                .head_sha("sha1")
+                .check_name("buildkite/mono/bazel-build-test")
+                .job_id("job-infra")
+                .host("rascal")
+                .verdict("infra")
+                .decision("retried")
+                .matched_signature("disk_full")
+                .signal_label("disk full")
+                .log_excerpt("java.io.IOException: No space left on device")
+                .build(),
+        )
+        .unwrap();
+        let active = db.list_active_ci_infra_classifications().unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].job_id, "job-infra");
+
+        // When ci_required_detail lists only another failing check, the cleared check expires.
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE tasks SET ci_required_detail = ?2 WHERE id = ?1",
+                params![chore.id, r#"[{"name":"buildkite/mono/lint","conclusion":"FAILURE"}]"#],
+            )
+            .unwrap();
+        }
+        assert!(db.list_active_ci_infra_classifications().unwrap().is_empty());
+
+        // Restoring the failing check in ci_required_detail makes it active again; green CI clears it.
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE tasks SET ci_required_detail = ?2 WHERE id = ?1",
+                params![
+                    chore.id,
+                    r#"[{"name":"buildkite/mono/bazel-build-test","conclusion":"FAILURE"}]"#
+                ],
+            )
+            .unwrap();
+        }
+        assert_eq!(db.list_active_ci_infra_classifications().unwrap().len(), 1);
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE tasks SET ci_required_state = 'success', ci_required_detail = NULL WHERE id = ?1",
+                params![chore.id],
+            )
+            .unwrap();
+        }
+        assert!(db.list_active_ci_infra_classifications().unwrap().is_empty());
+
+        // Advancing pr_head_sha expires older-head classifications even if the new head is failing.
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE tasks SET pr_head_sha = 'sha2', ci_required_state = 'fail' WHERE id = ?1",
+                params![chore.id],
+            )
+            .unwrap();
+        }
+        assert!(db.list_active_ci_infra_classifications().unwrap().is_empty());
+
+        // Closing the task (`done`) also expires classifications on that head.
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE tasks SET pr_head_sha = 'sha1', status = 'done' WHERE id = ?1",
+                params![chore.id],
+            )
+            .unwrap();
+        }
+        assert!(db.list_active_ci_infra_classifications().unwrap().is_empty());
     }
 }

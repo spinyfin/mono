@@ -1432,7 +1432,9 @@ final class EngineClient: @unchecked Sendable {
             let apiKeyPresent = (report["anthropic_api_key_present"] as? NSNumber)?.boolValue ?? false
             let rawIssues = report["issues"] as? [[String: Any]] ?? []
             let issues = rawIssues.compactMap(parseEngineHealthIssue)
-            emit(.engineHealthResult(apiKeyPresent: apiKeyPresent, issues: issues))
+            let rawConditions = report["conditions"] as? [[String: Any]] ?? []
+            let conditions = rawConditions.compactMap(EngineCondition.decode)
+            emit(.engineHealthResult(apiKeyPresent: apiKeyPresent, issues: issues, conditions: conditions))
         case "driver_traffic_split_result":
             let raw = payload["split"] as? [String: Any] ?? [:]
             // Require the complete atomic value, including zero shares.

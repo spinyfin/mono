@@ -457,9 +457,13 @@ extension ChatViewModel {
             // Lane holds depend on the whole flag set; re-list so a
             // "held by …" badge is current after this toggle.
             refreshFeatureFlags()
-        case .engineHealthResult(let apiKeyPresent, let issues):
+            if name == "current_conditions_feed" {
+                refreshEngineHealth()
+            }
+        case .engineHealthResult(let apiKeyPresent, let issues, let conditions):
             engineAnthropicApiKeyPresent = apiKeyPresent
             engineHealthIssues = issues
+            engineConditions = conditions
         case .driverTrafficSplitResult(let split, let routing):
             driverTrafficSplit = split
             driverEffectiveRouting = routing

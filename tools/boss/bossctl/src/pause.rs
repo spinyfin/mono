@@ -790,3 +790,107 @@ pub(super) fn dispatch_pause_history(json: bool, state_root: Option<PathBuf>, n:
     }
     Ok(())
 }
+
+/// Fetch and render live engine conditions (`bossctl conditions [--json]`).
+pub(super) async fn run_conditions(socket_path: &Option<String>, json: bool) -> Result<()> {
+    let mut client = connect(socket_path).await?;
+    let response = client
+        .send_request(&FrontendRequest::GetConditions)
+        .await
+        .context("sending GetConditions")?;
+    let (enabled, conditions) = match response {
+        FrontendEvent::ConditionsResult { enabled, conditions } => (enabled, conditions),
+        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
+            bail!("engine rejected GetConditions: {message}")
+        }
+        other => bail!("engine returned unexpected response: {other:?}"),
+    };
+    if json {
+        println!("{}", conditions_json(enabled, &conditions));
+    } else {
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        for line in format_conditions_lines(enabled, &conditions, now) {
+            println!("{line}");
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn conditions_json(enabled: bool, conditions: &[boss_protocol::EngineCondition]) -> serde_json::Value {
+    serde_json::json!({
+        "enabled": enabled,
+        "conditions": conditions,
+    })
+}
+
+pub(super) fn format_conditions_lines(
+    enabled: bool,
+    conditions: &[boss_protocol::EngineCondition],
+    now_epoch_s: i64,
+) -> Vec<String> {
+    if !enabled {
+        return vec!["conditions: disabled (feature flag `current_conditions_feed` is off)".to_owned()];
+    }
+    if conditions.is_empty() {
+        return vec!["conditions: none active".to_owned()];
+    }
+    let phrase = |epoch_s: i64| {
+        let p = boss_engine_utils::iso8601::format_paused_since_phrase(epoch_s, now_epoch_s);
+        if p.is_empty() { "just now".to_owned() } else { p }
+    };
+    let mut lines = vec![format!("conditions: {} active", conditions.len())];
+    for cond in conditions {
+        lines.push(format!(
+            "  [{}] scope={}  since={} ({})  last_seen={} ({})",
+            cond.kind,
+            cond.scope,
+            phrase(cond.since_epoch_s),
+            cond.since_epoch_s,
+            phrase(cond.last_seen_epoch_s),
+            cond.last_seen_epoch_s,
+        ));
+        lines.push(format!("    evidence: {}", cond.evidence));
+        lines.push(format!("    recommended_handling: {}", cond.recommended_handling));
+    }
+    lines
+}
+
+#[cfg(test)]
+mod conditions_tests {
+    use super::*;
+    use boss_protocol::{ConditionKind, ConditionScope, EngineCondition};
+
+    #[test]
+    fn conditions_cli_renders_disabled_empty_and_active_in_text_and_json() {
+        assert_eq!(
+            format_conditions_lines(false, &[], 1_000),
+            vec!["conditions: disabled (feature flag `current_conditions_feed` is off)"]
+        );
+        assert_eq!(
+            format_conditions_lines(true, &[], 1_000),
+            vec!["conditions: none active"]
+        );
+
+        let cond = EngineCondition::builder()
+            .kind(ConditionKind::CiInfrastructureFailure)
+            .scope(ConditionScope::Host("rascal".into()))
+            .since_epoch_s(1_000)
+            .last_seen_epoch_s(1_120)
+            .evidence("disk full (disk_full) across 2 open PR(s); latest log: No space left on device")
+            .recommended_handling("Retry or wait for the Buildkite job retry — do not escalate.")
+            .build();
+        let text = format_conditions_lines(true, std::slice::from_ref(&cond), 1_180);
+        assert_eq!(text[0], "conditions: 1 active");
+        assert!(text[1].contains("[ci_infrastructure_failure] scope=host:rascal"));
+        assert!(text[2].contains("No space left on device"));
+        assert!(text[3].contains("recommended_handling: Retry or wait"));
+
+        let json = conditions_json(true, &[cond]);
+        assert_eq!(json["enabled"], true);
+        assert_eq!(json["conditions"][0]["kind"], "ci_infrastructure_failure");
+        assert_eq!(json["conditions"][0]["scope"]["kind"], "host");
+        assert_eq!(json["conditions"][0]["scope"]["target"], "rascal");
+        assert_eq!(json["conditions"][0]["since_epoch_s"], 1_000);
+        assert_eq!(json["conditions"][0]["last_seen_epoch_s"], 1_120);
+    }
+}

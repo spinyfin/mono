@@ -177,6 +177,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::GetDispatchConcurrency => on_heap(|| engine_meta::handle_get_dispatch_concurrency(ctx, r)),
         r @ FrontendRequest::GetDispatchFocus => on_heap(|| dispatch_focus::handle_get_dispatch_focus(ctx, r)),
         r @ FrontendRequest::GetDispatchState => on_heap(|| engine_meta::handle_get_dispatch_state(ctx, r)),
+        r @ FrontendRequest::GetConditions => on_heap(|| conditions::handle_get_conditions(ctx, r)),
         r @ FrontendRequest::GetOffsiteBackup => on_heap(|| engine_meta::handle_get_offsite_backup(ctx, r)),
         r @ FrontendRequest::GetEngineHealth => on_heap(|| engine_meta::handle_get_engine_health(ctx, r)),
         r @ FrontendRequest::GetEnginePoolConfig => on_heap(|| engine_meta::handle_get_engine_pool_config(ctx, r)),

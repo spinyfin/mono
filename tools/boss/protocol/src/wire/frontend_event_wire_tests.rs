@@ -1477,9 +1477,27 @@ fn tag_cases() -> Vec<TagCase> {
                     review_guide_reenqueue: None,
                     issues: vec![],
                     spawn_failure_streaks: vec![],
+                    conditions: vec![],
                 },
             },
             expected_tag: "engine_health_result",
+        },
+        TagCase {
+            label: "ConditionsResult",
+            event: FrontendEvent::ConditionsResult {
+                enabled: true,
+                conditions: vec![
+                    crate::EngineCondition::builder()
+                        .kind(crate::ConditionKind::CiInfrastructureFailure)
+                        .scope(crate::ConditionScope::Host("rascal".into()))
+                        .since_epoch_s(1_796_590_000)
+                        .last_seen_epoch_s(1_796_590_300)
+                        .evidence("No space left on device")
+                        .recommended_handling("Retry the failed CI job instead of fixing or escalating.")
+                        .build(),
+                ],
+            },
+            expected_tag: "conditions_result",
         },
         TagCase {
             label: "SettingsList",
@@ -2307,6 +2325,7 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::FeatureFlagSet { .. }
         | FrontendEvent::EngineVersionResult { .. }
         | FrontendEvent::EngineHealthResult { .. }
+        | FrontendEvent::ConditionsResult { .. }
         | FrontendEvent::SettingsList { .. }
         | FrontendEvent::SettingSet { .. }
         | FrontendEvent::OffsiteBackupSettings { .. }

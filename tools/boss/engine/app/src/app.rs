@@ -83,6 +83,7 @@ mod board_progress;
 mod broadcasts;
 mod ci_remediation;
 mod comments;
+mod conditions;
 mod conflict_resolution;
 mod conflict_rules;
 mod context;
@@ -1354,6 +1355,8 @@ struct ServerState {
     /// snapshots are pushed only when the displayed view changes.
     #[builder(default)]
     driver_availability: driver_availability::PublishedAvailability,
+    #[builder(default)]
+    condition_since_tracker: conditions::ConditionSinceTracker,
 }
 
 /// Where a non-production engine places its coordinator session.
