@@ -540,6 +540,8 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
         )
 
         var grokWithCauses = grokOnly
+        grokWithCauses.estimatedUsd = nil
+        grokWithCauses.subscriptionEstimatedUsd = nil
         grokWithCauses.unpricedCauses = [UnpricedCauseCount(cause: "subscription_unpriced", runs: 2)]
         let grokEngineShaped = makeMapper(report(buckets: [(day0, [cell(measurement: grokWithCauses)])]))
         XCTAssertEqual(grokEngineShaped.hoverUsd(0).rows.first?.value, "unpriced (subscription)")
