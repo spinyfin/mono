@@ -159,6 +159,36 @@ final class CoordinatorChatFollowTests: XCTestCase {
         XCTAssertEqual(requests, ["latest"])
     }
 
+    func testNativeLayoutObserverIgnoresOffsetsAndDetaches() {
+        let follow = CoordinatorChatFollowState()
+        var changes = 0
+        follow.layoutChanged = { changes += 1 }
+        let observer = CoordinatorChatScrollLayoutCapture.Coordinator(follow: follow)
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+        let document = NSView(frame: NSRect(x: 0, y: 0, width: 200, height: 300))
+        scroll.documentView = document
+        observer.attach(scroll)
+        XCTAssertEqual(changes, 0)
+        drainFollowActions()
+        XCTAssertEqual(changes, 1)
+
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 30))
+        observer.attach(scroll)
+        drainFollowActions()
+        XCTAssertEqual(changes, 1, "Scrolling and unchanged layout must not request another scroll")
+
+        document.setFrameSize(NSSize(width: 200, height: 320))
+        document.setFrameSize(NSSize(width: 200, height: 340))
+        XCTAssertEqual(changes, 1)
+        drainFollowActions()
+        XCTAssertEqual(changes, 2, "One layout pass must publish only its final size")
+
+        observer.attach(nil)
+        document.setFrameSize(NSSize(width: 200, height: 400))
+        drainFollowActions()
+        XCTAssertEqual(changes, 2, "Detached views must not request follow corrections")
+    }
+
     private func drainFollowActions() {
         let drained = expectation(description: "Queued follow actions completed")
         DispatchQueue.main.async { drained.fulfill() }

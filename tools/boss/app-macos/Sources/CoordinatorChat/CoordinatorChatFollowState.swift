@@ -6,11 +6,13 @@ import SwiftUI
 @MainActor
 @Observable
 final class CoordinatorChatFollowState {
+    private(set) var pinVersion = 0
     private(set) var isFollowing = true
     private(set) var isUserScrolling = false
     // Pixel offsets and lazy height estimates only feed the intent state
     // machine. They are not observed, so a layout pass does not invalidate
     // views that read isFollowing or isUserScrolling.
+    @ObservationIgnored var layoutChanged: (@MainActor () -> Void)?
     @ObservationIgnored private var geometry: CoordinatorChatScrollGeometry?
 
     @ObservationIgnored private var lastIsAtBottom = true
@@ -21,6 +23,7 @@ final class CoordinatorChatFollowState {
     var shouldFollowLayout: Bool { isFollowing && !isUserScrolling }
 
     func pinToBottom() {
+        pinVersion &+= 1
         isFollowing = true
         isUserScrolling = false
         geometry = nil
@@ -98,4 +101,3 @@ struct CoordinatorChatScrollGeometry: Equatable {
         return abs(offsetY - bottomOffset) <= 20
     }
 }
-

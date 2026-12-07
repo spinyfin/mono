@@ -18,7 +18,6 @@ struct CoordinatorChatPanel: View {
     @ObservedObject var model: CoordinatorChatModel
 
     @State private var follow = CoordinatorChatFollowState()
-    @State private var scrollPosition = ScrollPosition(idType: String.self)
 
     private static let bottomAnchorID = "coordinator-chat-bottom"
 
@@ -116,6 +115,7 @@ struct CoordinatorChatPanel: View {
                         .id(Self.bottomAnchorID)
                 }
                 .scrollTargetLayout()
+                .background(CoordinatorChatScrollLayoutCapture(follow: follow))
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -123,55 +123,14 @@ struct CoordinatorChatPanel: View {
             // and plain-text rows opt in on their leaf `Text` views; applying a second
             // SwiftUI `.textSelection(.enabled)` on the outer ScrollView nests two
             // selection containers over every markdown block.
-            .scrollPosition($scrollPosition, anchor: .bottom)
-            // Geometry tracks user intent only. The bound bottom target
-            // stays visible through layout changes without scrolling
-            // again from a geometry callback.
-            .onScrollGeometryChange(for: CoordinatorChatScrollGeometry?.self) {
-                follow.isUserScrolling ? CoordinatorChatScrollGeometry($0) : nil
-            } action: { _, geometry in
-                guard let geometry else { return }
-                follow.geometryChanged(geometry)
-            }
-            .onScrollPhaseChange { _, phase, context in
-                renderProbe?.noteScrollPhase(phase)
-                let geometry = CoordinatorChatScrollGeometry(context.geometry)
-                let beginsUserScroll = (phase == .interacting || phase == .decelerating)
-                    && !follow.isUserScrolling
-                // Release the retained target before the gesture moves it.
-                if beginsUserScroll {
-                    scrollPosition = ScrollPosition(idType: String.self)
-                }
-                let wasUserScrolling = follow.isUserScrolling
-                follow.phaseChanged(phase, geometry: geometry)
-                // After traversing lazy rows, their cached target positions
-                // can lag the measured stack. Resume at the actual edge; new
-                // content requests below register the tail target again.
-                if phase == .idle, wasUserScrolling, follow.shouldFollowLayout {
-                    follow.scheduleCatchUpIfNeeded(force: true) {
-                        scrollPosition.scrollTo(edge: .bottom)
-                    }
-                }
-            }
-            .onChange(of: model.scrollVersion, initial: true) { _, _ in
-                guard follow.shouldFollowLayout else { return }
-                follow.scheduleCatchUpIfNeeded(force: true) {
-                    scrollPosition.scrollTo(id: Self.bottomAnchorID, anchor: .bottom)
-                }
-            }
-            .onChange(of: model.sendScrollVersion) { _, _ in
-                follow.pinToBottom()
-                follow.scheduleCatchUpIfNeeded(force: true) {
-                    scrollPosition.scrollTo(id: Self.bottomAnchorID, anchor: .bottom)
-                }
-            }
+            .modifier(CoordinatorChatScrollFollowing(
+                follow: follow, bottomTarget: Self.bottomAnchorID,
+                contentVersion: model.scrollVersion, sendVersion: model.sendScrollVersion
+            ))
 
             if !isFollowing {
                 Button {
                     follow.pinToBottom()
-                    follow.scheduleCatchUpIfNeeded(force: true) {
-                        scrollPosition.scrollTo(id: Self.bottomAnchorID, anchor: .bottom)
-                    }
                 } label: {
                     Label("Jump to latest", systemImage: "arrow.down.to.line")
                         .font(.caption.weight(.medium))
