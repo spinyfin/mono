@@ -487,7 +487,16 @@ async fn unattended_permissions_are_denied_on_live_and_recovered_turns() {
         tokio::time::timeout(STEP_TIMEOUT, next.into_turn_end().wait())
             .await
             .unwrap();
-        assert!(service.is_idle().await.unwrap());
+        // `is_idle()` also requires a live host. After the scripted agent
+        // emits its last `end_turn` the child exits, so a faster scheduler
+        // can drop the link before this assertion. The property under test
+        // is that auto-deny did not leave a turn or permission waiting.
+        let snapshot = service.activity_snapshot().await.unwrap();
+        assert!(
+            !snapshot.has_active_turn && snapshot.queued_prompts == 0,
+            "unattended permission denial must leave no in-flight turn: {snapshot:?}"
+        );
+        assert_ne!(snapshot.phase, CoordinatorChatConnectionPhase::WaitingForPermission);
         // No human callback or timer is involved: the reply is written from
         // the same host-frame handler that receives/replays the request.
         // Journal `seq` is the ordering authority; `ts_ms` is wall-clock and
