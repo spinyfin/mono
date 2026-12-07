@@ -287,6 +287,9 @@ struct GatekeeperEvent: Identifiable, Equatable, Hashable, Sendable {
     let resolvedAt: String?
     let resultQuestionID: String?
     let startedAt: String?
+    /// Engine-authored headline (`GatekeeperEvent.status_label`). Frontends
+    /// display this instead of keeping a second withdrawn-reason table.
+    let statusLabel: String? = nil
 
     var isPassthrough: Bool {
         disposition != .questionWithdrawn && (state == .passthrough || (disposition?.isPassthrough ?? false))
@@ -301,18 +304,14 @@ struct GatekeeperEvent: Identifiable, Equatable, Hashable, Sendable {
     }
 
     var statusBadgeLabel: String {
+        if let statusLabel, !statusLabel.isEmpty {
+            return statusLabel
+        }
         if disposition == .questionWithdrawn {
-            let reason = (decisionSummary ?? "question withdrawn: unknown reason")
+            let reason = (decisionSummary ?? "unknown reason")
                 .replacingOccurrences(of: "question withdrawn: ", with: "")
-            let readable: String
-            switch reason {
-            case "task_not_parkable": readable = "the task cannot wait for this question"
-            case "dependency_already_linked": readable = "the task already waits on that prerequisite"
-            case "task_deleted": readable = "the task was deleted"
-            case "status_edited", "reason_edited": readable = "the task changed"
-            default: readable = reason.replacingOccurrences(of: "_", with: " ")
-            }
-            return "Withdrawn: \(readable)"
+                .replacingOccurrences(of: "_", with: " ")
+            return "Withdrawn: \(reason)"
         }
         if let disposition {
             return disposition.displayLabel

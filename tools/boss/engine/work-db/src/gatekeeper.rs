@@ -918,7 +918,9 @@ pub(crate) struct GatekeeperTxSinks<'a> {
 ///   passthrough_loop_cap)` and `operator_questions(open,
 ///   original_question_json, gatekeeper_event_id)`.
 /// - Unparkable task: records a terminal withdrawn event and preserves the
-///   typed question in a fallback attention immediately.
+///   typed question in a fallback attention immediately. The coordinator is
+///   not queued and is not sent an informational notice; the human sees the
+///   question only in Notifications.
 pub(crate) fn ingress_operator_question_in_tx(
     conn: &Connection,
     execution_id: &str,
@@ -936,9 +938,7 @@ pub(crate) fn ingress_operator_question_in_tx(
     let Some(task) = query_task(conn, &execution.work_item_id)?.filter(|task| task.deleted_at.is_none()) else {
         return Ok(GatekeeperIngressOutcome::TaskMissing);
     };
-    let parkable = super::pr_flow::question_parkable(&task, execution.kind)
-        || (task.status == TaskStatus::Blocked
-            && task.blocked_reason.as_deref() == Some(BLOCKED_REASON_AWAITING_GATEKEEPER));
+    let parkable = super::pr_flow::question_parkable(&task, execution.kind);
     let other_holds_question_slot: bool = conn.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM operator_questions

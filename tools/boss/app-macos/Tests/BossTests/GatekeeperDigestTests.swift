@@ -14,9 +14,10 @@ final class GatekeeperDigestTests: XCTestCase {
         let event = makeDetail(
             id: "gk_withdrawn", createdAt: Int(referenceNow.timeIntervalSince1970) - 60,
             disposition: GatekeeperDisposition(rawValue: "question_withdrawn"),
-            decisionSummary: "question withdrawn: dependency_already_linked"
+            decisionSummary: "question withdrawn: task_not_parkable",
+            statusLabel: "Withdrawn: the task cannot wait for this question"
         )
-        XCTAssertEqual(event.event.statusBadgeLabel, "Withdrawn: the task already waits on that prerequisite")
+        XCTAssertEqual(event.event.statusBadgeLabel, "Withdrawn: the task cannot wait for this question")
         XCTAssertFalse(event.event.isPassthrough)
         let summary = GatekeeperDigestSummary.compute(from: [event], window: .hours24, now: referenceNow)
         XCTAssertEqual(summary.total, 1)
@@ -765,7 +766,8 @@ final class GatekeeperDigestTests: XCTestCase {
         createdAt: Int,
         state: GatekeeperEventState = .resolved,
         disposition: GatekeeperDisposition? = .answered,
-        decisionSummary: String? = nil
+        decisionSummary: String? = nil,
+        statusLabel: String? = nil
     ) -> GatekeeperEventDetail {
         GatekeeperEventDetail(
             event: GatekeeperEvent(
@@ -785,7 +787,8 @@ final class GatekeeperDigestTests: XCTestCase {
                 proposalID: nil,
                 resolvedAt: String(createdAt + 5),
                 resultQuestionID: nil,
-                startedAt: String(createdAt + 1)
+                startedAt: String(createdAt + 1),
+                statusLabel: statusLabel
             ),
             actions: []
         )

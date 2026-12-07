@@ -232,7 +232,7 @@ mod tests {
             .task_description_sha256("sha")
             .state(boss_protocol::GatekeeperEventState::Resolved)
             .disposition(boss_protocol::GatekeeperDisposition::QuestionWithdrawn)
-            .decision_summary("question withdrawn: dependency_already_linked")
+            .decision_summary("question withdrawn: task_not_parkable")
             .created_at("1")
             .resolved_at("2")
             .build();
@@ -244,7 +244,7 @@ mod tests {
         assert_eq!(value["events"][0]["event"]["disposition"], "question_withdrawn");
         assert_eq!(
             value["events"][0]["event"]["status_label"],
-            "Withdrawn: the task already waits on that prerequisite"
+            "Withdrawn: the task cannot wait for this question"
         );
         assert!(!value.to_string().contains("passthrough"));
     }

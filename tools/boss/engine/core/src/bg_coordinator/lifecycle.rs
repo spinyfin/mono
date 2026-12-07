@@ -43,6 +43,11 @@ impl Host {
         ctx.service_tuning.deny_permissions = true;
         ctx.service_tuning.stale_prompt_filter = Some(boss_engine_coordinator_chat::service::StalePromptFilter::new(
             move |prompt| {
+                if let Some(id) = super::dispatcher::prompt_withdrawal_event_id(prompt.text()) {
+                    return !db.get_gatekeeper_event(id).ok().flatten().is_some_and(|event| {
+                        event.disposition == Some(boss_protocol::GatekeeperDisposition::QuestionWithdrawn)
+                    });
+                }
                 super::dispatcher::prompt_event_id(prompt.text()).is_none_or(|id| {
                     !db.get_gatekeeper_event(id).ok().flatten().is_some_and(|event| {
                         event.state == boss_protocol::GatekeeperEventState::Evaluating

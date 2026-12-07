@@ -63,6 +63,32 @@ fn question(state: &ServerState, item: &Task, answer_type: Value) -> String {
 const EXPLANATION: &str = "Context:\nThe build machine needs a credential.\nYes:\nUse the replacement credential and resume the build.\nNo:\nCancel this build and keep the existing configuration.\nRecommendation:\nChoose Yes to restore the build.";
 
 #[tokio::test]
+async fn resolving_a_withdrawn_event_without_a_binding_reports_the_withdrawal_reason() {
+    let (state, _dir, _) = fixture();
+    state.bind_gatekeeper_event(None);
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE gatekeeper_events SET state = 'resolved', disposition = 'question_withdrawn',
+             decision_summary = 'question withdrawn: task_not_parkable', resolved_at = strftime('%s', 'now')
+             WHERE id = 'gk_test'",
+            [],
+        )
+        .unwrap();
+    let reply = request(
+        &state,
+        resolution(json!({"outcome": "push_back", "feedback": "Retry the worker"})),
+    )
+    .await;
+    assert_eq!(reply["type"], "gatekeeper_rejected", "{reply}");
+    assert_eq!(reply["reason"], "event_required", "{reply}");
+    assert_eq!(reply["event_id"], "gk_test", "{reply}");
+    assert_eq!(reply["message"], "question withdrawn: task_not_parkable", "{reply}");
+}
+
+#[tokio::test]
 async fn event_binding_is_engine_owned_and_terminal_or_stale_sessions_cannot_write() {
     for state_name in ["queued", "resolved", "passthrough", "wrong_session"] {
         let (state, _dir, item) = fixture();

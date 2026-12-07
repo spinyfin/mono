@@ -128,43 +128,130 @@ fn already_linked_prerequisite_answers_before_parkability_and_waits() {
 }
 
 #[test]
-fn migration_repairs_stuck_and_falsely_bypassed_withdrawals_without_erasing_history() {
-    for state in ["evaluating", "passthrough"] {
-        let (_dir, db) = open_db();
-        let product = create_test_product(&db);
-        let chore = create_test_chore(&db, product.id, "Legacy withdrawal");
-        let execution = start_chore_execution(&db, &chore.id);
-        submit_run_done_question(
-            &db,
-            &execution,
-            &chore.id,
-            &sample_question("Continue?"),
-            true,
-            "legacy",
-        );
-        let event = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
-        let conn = db.connect().unwrap();
-        conn.execute_batch("DROP TRIGGER gatekeeper_question_withdrawn")
-            .unwrap();
-        conn.execute(
-            "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'task_not_parkable' WHERE id = ?1",
+fn migration_repairs_stuck_evaluations_and_leaves_passthrough_bypasses() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, product.id, "Legacy withdrawal");
+    let execution = start_chore_execution(&db, &chore.id);
+    submit_run_done_question(
+        &db,
+        &execution,
+        &chore.id,
+        &sample_question("Continue?"),
+        true,
+        "legacy",
+    );
+    let event = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute_batch("DROP TRIGGER gatekeeper_question_withdrawn")
+        .unwrap();
+    conn.execute(
+        "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'task_not_parkable' WHERE id = ?1",
+        [event.operator_question_id.as_deref().unwrap()],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE gatekeeper_events SET state = 'evaluating', disposition = 'passthrough_unavailable' WHERE id = ?1",
+        params![event.id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO gatekeeper_events (
+             id, work_item_id, product_id, execution_id, trigger_kind, original_payload_json,
+             task_snapshot_updated_at, task_description_sha256, state, disposition,
+             operator_question_id, created_at, started_at, resolved_at)
+         VALUES (
+             'gk_passthrough_bypass', ?1, ?2, ?3, 'operator_question', '{}',
+             '1', 'sha', 'passthrough', 'passthrough_unavailable',
+             ?4, '1', '1', '1')",
+        params![
+            event.work_item_id,
+            event.product_id,
+            event.execution_id,
+            event.operator_question_id.as_deref().unwrap()
+        ],
+    )
+    .unwrap();
+    crate::schema_gatekeeper_withdrawal::migrate(&conn).unwrap();
+    drop(conn);
+    let repaired = db.get_gatekeeper_event(&event.id).unwrap().unwrap();
+    assert_eq!(repaired.state, GatekeeperEventState::Resolved);
+    assert_eq!(repaired.disposition, Some(GatekeeperDisposition::QuestionWithdrawn));
+    assert_eq!(repaired.original_payload_json, event.original_payload_json);
+    assert_eq!(
+        repaired.decision_summary.as_deref(),
+        Some("question withdrawn: task_not_parkable")
+    );
+    let bypass = db.get_gatekeeper_event("gk_passthrough_bypass").unwrap().unwrap();
+    assert_eq!(bypass.state, GatekeeperEventState::Passthrough);
+    assert_eq!(bypass.disposition, Some(GatekeeperDisposition::PassthroughUnavailable));
+}
+
+#[test]
+fn unparkable_passthrough_keeps_bypass_disposition() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, product.id, "Cannot hold card");
+    let execution = start_chore_execution(&db, &chore.id);
+    submit_run_done_question(
+        &db,
+        &execution,
+        &chore.id,
+        &sample_question("Promote while unparkable?"),
+        true,
+        "bypass-hold",
+    );
+    let event = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+    db.mark_gatekeeper_event_evaluating(&event.id, Some("session"))
+        .unwrap()
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/spinyfin/mono/pull/999' WHERE id = ?1",
+            [&chore.id],
+        )
+        .unwrap();
+    let promoted = db
+        .promote_gatekeeper_event_passthrough(&event.id, GatekeeperDisposition::PassthroughUnavailable)
+        .unwrap()
+        .expect("unparkable evaluating event must fail open");
+    assert_eq!(promoted.disposition, GatekeeperDisposition::PassthroughUnavailable);
+    assert!(promoted.question_attention.is_some());
+    let stored = db.get_gatekeeper_event(&event.id).unwrap().unwrap();
+    assert_eq!(stored.state, GatekeeperEventState::Passthrough);
+    assert_eq!(stored.disposition, Some(GatekeeperDisposition::PassthroughUnavailable));
+    let question = db.list_operator_questions(&chore.id).unwrap();
+    assert_eq!(question[0].status, OperatorQuestionStatus::Withdrawn);
+    assert_eq!(question[0].withdrawn_reason.as_deref(), Some("task_not_parkable"));
+}
+
+#[test]
+fn dismissing_an_evaluating_question_records_superseded_by_operator() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, product.id, "Human dismisses evaluating card");
+    let execution = start_chore_execution(&db, &chore.id);
+    submit_run_done_question(
+        &db,
+        &execution,
+        &chore.id,
+        &sample_question("Still evaluating?"),
+        true,
+        "dismiss-eval",
+    );
+    let event = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+    db.mark_gatekeeper_event_evaluating(&event.id, Some("session"))
+        .unwrap()
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'dismissed' WHERE id = ?1",
             [event.operator_question_id.as_deref().unwrap()],
         )
         .unwrap();
-        conn.execute(
-            "UPDATE gatekeeper_events SET state = ?2, disposition = 'passthrough_unavailable' WHERE id = ?1",
-            params![event.id, state],
-        )
-        .unwrap();
-        crate::schema_gatekeeper_withdrawal::migrate(&conn).unwrap();
-        drop(conn);
-        let repaired = db.get_gatekeeper_event(&event.id).unwrap().unwrap();
-        assert_eq!(repaired.state, GatekeeperEventState::Resolved);
-        assert_eq!(repaired.disposition, Some(GatekeeperDisposition::QuestionWithdrawn));
-        assert_eq!(repaired.original_payload_json, event.original_payload_json);
-        assert_eq!(
-            repaired.decision_summary.as_deref(),
-            Some("question withdrawn: task_not_parkable")
-        );
-    }
+    let stored = db.get_gatekeeper_event(&event.id).unwrap().unwrap();
+    assert_eq!(stored.state, GatekeeperEventState::Resolved);
+    assert_eq!(stored.disposition, Some(GatekeeperDisposition::SupersededByOperator));
 }

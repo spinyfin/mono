@@ -1,18 +1,19 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use boss_engine_coordinator_chat::{IntentRecordKind, read_intent_file_if_exists};
+use boss_engine_coordinator_chat::{IntentRecord, IntentRecordKind, read_intent_file_if_exists};
 use boss_engine_design_docs::DesignDocsService;
 use boss_engine_storage_values::HandoffState;
 use boss_protocol::{GatekeeperDisposition, GatekeeperEvent, GatekeeperEventState};
 use boss_work_db::gatekeeper_guard::GatekeeperBinding;
 
-pub use super::prompt::prompt_event_id;
+pub use super::prompt::{prompt_event_id, prompt_withdrawal_event_id};
 use super::{
     BgCoordinatorObserver,
     lifecycle::Session,
     prompt::{
-        BgStartBriefInputs, compose_bg_start_brief, compose_handoff_delta, compose_turn_prompt, handoff_write_marker,
+        BgStartBriefInputs, WITHDRAWAL_HEADER, compose_bg_start_brief, compose_handoff_delta, compose_turn_prompt,
+        handoff_write_marker,
     },
 };
 use crate::work::{GatekeeperSessionEndOutcome, WorkDb};
@@ -194,8 +195,8 @@ impl BgCoordinatorDispatcher {
     pub async fn drain(&self, session: &Session) -> Result<bool> {
         let events = self.db.active_bg_coordinator_events()?;
         let idle = session.service.is_idle().await?;
-        if self.notify_withdrawal(session, idle).await? {
-            return Ok(false);
+        if let Some(cancel_escalation) = self.notify_withdrawal(session, idle).await? {
+            return Ok(cancel_escalation);
         }
         for event in events
             .iter()
@@ -235,6 +236,9 @@ impl BgCoordinatorDispatcher {
                 .open(&session.record.generation_id)?;
             for record in read_intent_file_if_exists(&generation.intent_path())?.into_iter().rev() {
                 if let IntentRecordKind::Queued { intent_id, text, .. } = record.kind {
+                    if prompt_withdrawal_event_id(&text).is_some() {
+                        continue;
+                    }
                     let Some(event_id) = prompt_event_id(&text) else {
                         return Ok(false);
                     };
@@ -260,39 +264,83 @@ impl BgCoordinatorDispatcher {
         Ok(false)
     }
 
-    async fn notify_withdrawal(&self, session: &Session, idle: bool) -> Result<bool> {
+    async fn notify_withdrawal(&self, session: &Session, idle: bool) -> Result<Option<bool>> {
         let generation = boss_engine_coordinator_chat::GenerationStore::new(self.generations.clone())
             .open(&session.record.generation_id)?;
-        let latest = read_intent_file_if_exists(&generation.intent_path())?
-            .into_iter()
-            .rev()
-            .find_map(|record| match record.kind {
-                IntentRecordKind::Queued { intent_id, text, .. } => Some((intent_id, text)),
-                _ => None,
-            });
-        let Some((intent_id, text)) = latest else {
-            return Ok(false);
-        };
-        let Some(event_id) = prompt_event_id(&text) else {
-            return Ok(false);
-        };
+        let records = read_intent_file_if_exists(&generation.intent_path())?;
+        let latest = records.iter().rev().find_map(|record| match &record.kind {
+            IntentRecordKind::Queued { intent_id, text, .. } => Some((*intent_id, text.as_str())),
+            _ => None,
+        });
+        if let Some((intent_id, text)) = latest {
+            if let Some(event_id) = prompt_withdrawal_event_id(text) {
+                if self.intent_withdrawn_before_dispatch(&session.record.generation_id, intent_id)? {
+                    return self.emit_withdrawal_notice(session, event_id, idle, None).await;
+                }
+                return Ok(None);
+            }
+            let Some(event_id) = prompt_event_id(text) else {
+                return Ok(None);
+            };
+            return self
+                .emit_withdrawal_notice(session, event_id, idle, Some(intent_id))
+                .await;
+        }
+        if let Some(event_id) = self.withdrawn_notice_to_replay(&session.record.generation_id, &records)? {
+            return self.emit_withdrawal_notice(session, &event_id, idle, None).await;
+        }
+        Ok(None)
+    }
+
+    fn withdrawn_notice_to_replay(&self, generation_id: &str, records: &[IntentRecord]) -> Result<Option<String>> {
+        for record in records.iter().rev() {
+            let IntentRecordKind::Queued { intent_id, text, .. } = &record.kind else {
+                continue;
+            };
+            let Some(event_id) = prompt_withdrawal_event_id(text) else {
+                continue;
+            };
+            if self.intent_withdrawn_before_dispatch(generation_id, *intent_id)? {
+                return Ok(Some(event_id.to_owned()));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn emit_withdrawal_notice(
+        &self,
+        session: &Session,
+        event_id: &str,
+        idle: bool,
+        cancel_intent_id: Option<u64>,
+    ) -> Result<Option<bool>> {
         let Some(event) = self.db.get_gatekeeper_event(event_id)? else {
-            return Ok(false);
+            return Ok(None);
         };
         if event.disposition != Some(GatekeeperDisposition::QuestionWithdrawn) {
-            return Ok(false);
+            return Ok(None);
         }
         self.observer.bind(None);
-        if !idle {
-            self.cancel_intent(session, intent_id).await?;
-        }
-        // Durable queue acceptance also records delivery across engine restarts.
-        // This informational turn deliberately carries no mutation binding.
-        session.service.queue_engine_prompt(format!(
-            "Gatekeeper event {event_id} is terminal: {}. Stop resolving this event; no further action is required.",
-            event.decision_summary.as_deref().unwrap_or("question withdrawn: unknown reason"),
-        )).await?;
-        Ok(true)
+        let cancel_escalation = if let Some(intent_id) = cancel_intent_id.filter(|_| !idle) {
+            self.cancel_intent(session, intent_id).await?
+        } else {
+            false
+        };
+        // Line 1 is a durable withdrawal identity so a restart's stale-prompt
+        // filter keeps the notice (it is not an evaluating turn). Queue
+        // acceptance is not by itself delivery across restarts; a notice
+        // withdrawn before dispatch is replayed by `withdrawn_notice_to_replay`.
+        session
+            .service
+            .queue_engine_prompt(format!(
+                "{WITHDRAWAL_HEADER}{event_id}\nGatekeeper event {event_id} is terminal: {}. Stop resolving this event; no further action is required.",
+                event
+                    .decision_summary
+                    .as_deref()
+                    .unwrap_or("question withdrawn: unknown reason"),
+            ))
+            .await?;
+        Ok(Some(cancel_escalation))
     }
 
     pub(super) async fn deliver(&self, session: &Session, event: &GatekeeperEvent) -> Result<()> {
