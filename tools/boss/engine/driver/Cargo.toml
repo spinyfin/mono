@@ -14,6 +14,7 @@ boss-codex-auth = { path = "../../codex_auth" }
 boss-command-runner = { path = "../../command-runner" }
 boss-engine-codex-hook-trust = { path = "../codex-hook-trust" }
 boss-engine-codex-rollout = { path = "../codex-rollout" }
+boss-engine-driver-quota = { path = "../driver-quota" }
 boss-log-files = { path = "../../log-files" }
 boss-engine-structured-output = { path = "../structured-output" }
 boss-engine-live-status-redact = { path = "../live-status-redact" }
