@@ -128,7 +128,30 @@ impl FailureDetail {
     pub fn from_json(raw: &str) -> Option<Self> {
         serde_json::from_str(raw).ok()
     }
+
+    /// True when at least one job carries usable failure evidence (a target
+    /// error excerpt or a non-empty job log tail). Empty fallbacks and
+    /// all-fetch-failed snapshots return `false` so callers do not suppress a
+    /// stored control `log_excerpt`.
+    pub fn has_usable_evidence(&self) -> bool {
+        self.jobs.iter().any(|job| {
+            job.targets
+                .iter()
+                .any(|target| target.error.as_deref().is_some_and(|e| !e.trim().is_empty()))
+                || job.log_tail.as_deref().is_some_and(|t| !t.trim().is_empty())
+        })
+    }
+
+    /// True when at least one job in this snapshot names a failing Bazel target.
+    pub fn has_bazel_targets(&self) -> bool {
+        self.jobs.iter().any(|job| !job.targets.is_empty())
+    }
 }
+
+/// Bounded sub-timeout for the optional same-target history scan so a slow
+/// history lookup never consumes the full gather budget or discards collected
+/// jobs.
+const TARGET_HISTORY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Result of collecting logs at mint: the first job's full log (for the
 /// control 100-line tail) and the JSON snapshot for the treatment brief.
@@ -146,7 +169,8 @@ pub async fn collect_failure_detail(
     make_reader: CiLogReaderFactory,
 ) -> CollectedFailureDetail {
     let first_log = std::sync::Mutex::new(None);
-    let json = collect_failure_detail_with_sink(failures, make_reader, &first_log).await;
+    let partial_jobs = std::sync::Mutex::new(Vec::new());
+    let json = collect_failure_detail_with_sink(failures, make_reader, &first_log, Some(&partial_jobs)).await;
     CollectedFailureDetail {
         first_full_log: first_log.into_inner().ok().flatten(),
         json,
@@ -157,6 +181,7 @@ async fn collect_failure_detail_with_sink(
     failures: &[RequiredCheckFailure],
     make_reader: CiLogReaderFactory,
     first_log_out: &std::sync::Mutex<Option<String>>,
+    partial_jobs_out: Option<&std::sync::Mutex<Vec<JobDetail>>>,
 ) -> String {
     let mut jobs = Vec::new();
     let mut readers = std::collections::HashMap::new();
@@ -165,8 +190,13 @@ async fn collect_failure_detail_with_sink(
     for failure in failures.iter().take(MAX_JOBS) {
         let Some(job_id) = failure.provider_job_id.as_deref().filter(|id| !id.is_empty()) else {
             reason = Some("no_job_id");
-            let mut job = parse_job(failure, "");
+            let mut job = parse_job_cleaned(failure, "");
             job.context.fetch_error = Some("failing check has no provider job id".into());
+            if let Some(sink) = partial_jobs_out
+                && let Ok(mut guard) = sink.lock()
+            {
+                guard.push(job.clone());
+            }
             jobs.push(job);
             continue;
         };
@@ -180,42 +210,53 @@ async fn collect_failure_detail_with_sink(
         let reader = readers
             .entry(key.to_owned())
             .or_insert_with(|| make_reader(failure.provider, &failure.target_url));
-        match reader.read_log_full(job_id).await {
+        let (mut job, cleaned_log) = match reader.read_log_full(job_id).await {
             Ok(log) if !log.is_empty() => {
                 if is_first_with_job && let Ok(mut guard) = first_log_out.lock() {
                     *guard = Some(log.clone());
                 }
-                let mut job = parse_job(failure, &log);
-                if let Ok((agent, os)) = reader.read_host(job_id).await {
-                    job.agent = agent.or(job.agent);
-                    job.os = os.or(job.os);
-                }
-                if let Ok(Some(build)) = reader.read_build_record().await
-                    && let Some(record) = build.job(job_id)
-                {
-                    job.name = record.name.clone().unwrap_or(job.name);
-                    job.agent = job.agent.or_else(|| record.agent_name.clone());
-                    job.context.started_at = record.started_at.clone();
-                    job.context.finished_at = record.finished_at.clone();
-                    job.context.infrastructure = infrastructure(log.as_str(), Some(&record.outcome));
-                }
-                jobs.push(job);
+                let cleaned = super::transient::clean_buildkite_log(&log);
+                let job = parse_job_cleaned(failure, &cleaned);
+                (job, Some(cleaned))
             }
             result => {
                 reason = Some("partial_fetch_failed");
-                let mut job = parse_job(failure, "");
+                let mut job = parse_job_cleaned(failure, "");
                 job.context.fetch_error = Some(match result {
                     Err(err) => clip(&format!("{err:#}"), MAX_ERROR_CHARS),
                     Ok(_) => "provider returned an empty log".into(),
                 });
-                jobs.push(job);
+                (job, None)
             }
+        };
+        if let Ok((agent, os)) = reader.read_host(job_id).await {
+            job.agent = agent.or(job.agent);
+            job.os = os.or(job.os);
         }
+        if let Ok(Some(build)) = reader.read_build_record().await
+            && let Some(record) = build.job(job_id)
+        {
+            job.name = record.name.clone().unwrap_or(job.name);
+            job.agent = job.agent.or_else(|| record.agent_name.clone());
+            job.context.started_at = record.started_at.clone();
+            job.context.finished_at = record.finished_at.clone();
+            job.context.infrastructure = infrastructure(cleaned_log.as_deref(), Some(&record.outcome));
+        }
+        if let Some(sink) = partial_jobs_out
+            && let Ok(mut guard) = sink.lock()
+        {
+            guard.push(job.clone());
+        }
+        jobs.push(job);
     }
     if failures.is_empty() {
         reason = Some("no_job_id");
     }
-    let (recent_same_target, target_history) = collect_target_history(&jobs, make_reader).await;
+    let (recent_same_target, target_history) =
+        match tokio::time::timeout(TARGET_HISTORY_TIMEOUT, collect_target_history(&jobs, make_reader)).await {
+            Ok(result) => result,
+            Err(_) => (Vec::new(), TargetHistoryStatus::Unavailable),
+        };
     FailureDetail {
         ok: reason.is_none(),
         reason: reason.map(str::to_owned),
@@ -229,10 +270,13 @@ async fn collect_failure_detail_with_sink(
 /// Gather a persisted check snapshot at revision mint; malformed snapshots fall back.
 /// The first fetched full log is recorded into `first_log_out`
 /// immediately so a later timeout still retains the control log tail.
+/// Each collected job is also appended to `partial_jobs_out` so an outer
+/// gather timeout can keep already-collected job evidence.
 pub async fn collect_snapshot(
     raw: &str,
     make_reader: CiLogReaderFactory,
     first_log_out: &std::sync::Mutex<Option<String>>,
+    partial_jobs_out: Option<&std::sync::Mutex<Vec<JobDetail>>>,
 ) -> String {
     let Ok(entries) = serde_json::from_str::<Vec<serde_json::Value>>(raw) else {
         return FailureDetail::fallback("invalid_checks").to_json();
@@ -250,7 +294,7 @@ pub async fn collect_snapshot(
                 .build()
         })
         .collect();
-    collect_failure_detail_with_sink(&failures, make_reader, first_log_out).await
+    collect_failure_detail_with_sink(&failures, make_reader, first_log_out, partial_jobs_out).await
 }
 
 async fn collect_target_history(
@@ -343,7 +387,10 @@ fn provider_name(provider: boss_github::CiProvider) -> String {
 /// Parse one job log into a [`JobDetail`]. Public for unit tests.
 pub fn parse_job(failure: &RequiredCheckFailure, log: &str) -> JobDetail {
     let cleaned = super::transient::clean_buildkite_log(log);
-    let log = cleaned.as_str();
+    parse_job_cleaned(failure, &cleaned)
+}
+
+fn parse_job_cleaned(failure: &RequiredCheckFailure, log: &str) -> JobDetail {
     let (agent, os) = parse_agent_os(log);
     let targets = parse_targets(log);
     let log_tail = if targets.is_empty() || targets.iter().any(|target| target.error.is_none()) {
@@ -363,18 +410,18 @@ pub fn parse_job(failure: &RequiredCheckFailure, log: &str) -> JobDetail {
         log_tail,
         context: JobContext {
             build_number: super::parse_buildkite_build_id(&failure.target_url),
-            infrastructure: infrastructure(log, None),
+            infrastructure: (!log.is_empty()).then(|| infrastructure(Some(log), None)).flatten(),
             ..Default::default()
         },
     }
 }
 
-fn infrastructure(log: &str, outcome: Option<&super::JobOutcome>) -> Option<String> {
+fn infrastructure(log: Option<&str>, outcome: Option<&super::JobOutcome>) -> Option<String> {
     let evidence = super::transient::JobEvidence {
         state: outcome.map_or("failed", |o| o.state.as_str()).to_owned(),
         exit_status: outcome.and_then(|o| o.exit_status),
         signal_reason: outcome.and_then(|o| o.signal_reason.clone()),
-        log_tail: Some(log.to_owned()),
+        log_tail: log.map(str::to_owned),
     };
     match super::transient::classify_job(&evidence) {
         super::transient::Verdict::Transient {
@@ -400,14 +447,7 @@ fn capped_tail(log: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.len() <= MAX_ERROR_CHARS {
-        return Some(trimmed.to_owned());
-    }
-    let mut start = trimmed.len().saturating_sub(MAX_ERROR_CHARS.saturating_sub("…".len()));
-    while start < trimmed.len() && !trimmed.is_char_boundary(start) {
-        start += 1;
-    }
-    Some(format!("…{}", &trimmed[start..]))
+    Some(clip_suffix(trimmed, MAX_ERROR_CHARS))
 }
 
 fn parse_agent_os(log: &str) -> (Option<String>, Option<String>) {
@@ -526,7 +566,7 @@ fn test_log_excerpt(lines: &[&str], start: usize, end: usize) -> Option<String> 
     Some(format!(
         "{}\n… test output tail …\n{}",
         clip(first.as_deref().unwrap_or(lines[start]), 900),
-        clip(&tail, 500)
+        clip_suffix(&tail, 500)
     ))
 }
 
@@ -654,6 +694,20 @@ fn clip(text: &str, bytes: usize) -> String {
     format!("{}…", &text[..end])
 }
 
+fn clip_suffix(text: &str, bytes: usize) -> String {
+    if text.len() <= bytes {
+        return text.to_owned();
+    }
+    if bytes < "…".len() {
+        return String::new();
+    }
+    let mut start = text.len().saturating_sub(bytes.saturating_sub("…".len()));
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("…{}", &text[start..])
+}
+
 fn append_indented_block(section: &mut String, text: &str) {
     // Indented code cannot swallow the surrounding prompt, even if the log contains fences.
     section.push('\n');
@@ -668,10 +722,16 @@ fn append_indented_block(section: &mut String, text: &str) {
 /// Render complete bounded evidence sections, reserving guardrails and the omission notice.
 pub fn format_detailed_brief(json: &str) -> Option<String> {
     let detail = FailureDetail::from_json(json)?;
+    Some(format_detailed_brief_from_detail(&detail))
+}
+
+/// Render a parsed [`FailureDetail`] snapshot as markdown.
+pub fn format_detailed_brief_from_detail(detail: &FailureDetail) -> String {
     let mut out = String::from(
         "### Detailed failure\n\n#### Guardrails\n\n\
         - Reproduce only the failing targets named below, using the narrowest set. Do not run full Bazel or Clippy sweeps. \
-        If no target is identified, obtain the missing job evidence before attempting a local reproduction.\n\
+        When a failing job has no Bazel target (for example a lint, frontend, or contract job), run that job's own verification command instead of an unrelated sweep. \
+        If job evidence is missing, obtain it before attempting a local reproduction.\n\
         - Fix the root cause of the failing check. Do not raise budgets, thresholds or timeouts; \
         do not add retries; do not skip or tag out tests; do not bypass caches.\n\
         - If the failure looks pre-existing on main or flaky rather than caused by this PR, \
@@ -683,7 +743,7 @@ pub fn format_detailed_brief(json: &str) -> Option<String> {
             clip(detail.reason.as_deref().unwrap_or("unknown collection failure"), 300)
         ));
     }
-    out.push_str(&format_target_history(&detail));
+    out.push_str(&format_target_history(detail));
     let total: usize = detail.jobs.iter().map(|j| j.targets.len().max(1)).sum();
     let mut shown = 0;
     for job in &detail.jobs {
@@ -718,7 +778,7 @@ pub fn format_detailed_brief(json: &str) -> Option<String> {
             }
             if shown == MAX_TARGETS || out.len() + section.len() + 80 > MAX_BRIEF_CHARS {
                 out.push_str(&format!("\n({} more targets omitted)\n", total - shown));
-                return Some(out);
+                return out;
             }
             out.push_str(&section);
             shown += 1;
@@ -739,13 +799,13 @@ pub fn format_detailed_brief(json: &str) -> Option<String> {
             }
             if shown == MAX_TARGETS || out.len() + section.len() + 80 > MAX_BRIEF_CHARS {
                 out.push_str(&format!("\n({} more targets omitted)\n", total - shown));
-                return Some(out);
+                return out;
             }
             out.push_str(&section);
             shown += 1;
         }
     }
-    Some(out)
+    out
 }
 
 fn format_target_history(detail: &FailureDetail) -> String {

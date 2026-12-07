@@ -39,6 +39,7 @@ pub use boss_github::CiProvider;
 pub use failure_detail::{
     CONTROL_EXCERPT_LINES, CollectedFailureDetail, FailureDetail, JobDetail, RecentTargetFailure, TargetDetail,
     TargetHistoryStatus, collect_failure_detail, control_excerpt, format_detailed_brief,
+    format_detailed_brief_from_detail,
 };
 
 /// One prior failed job from a bounded provider history lookup.

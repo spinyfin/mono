@@ -206,3 +206,186 @@ fn recorded_buildkite_logs_retain_the_decisive_failures() {
     assert!(disk.contains("disk_full"));
     assert!(disk.contains("No space left on device"));
 }
+
+#[test]
+fn test_log_excerpt_keeps_ending_when_tail_lines_are_long() {
+    let long_payload = format!("left: {}✓", "a".repeat(300));
+    let mut lines = vec![
+        "FAIL: //pkg:long_test (Exit 101)".to_owned(),
+        "==================== Test output for //pkg:long_test:".to_owned(),
+        "thread 'tests::big' panicked at pkg/lib.rs:10:5:".to_owned(),
+        "assertion `left == right` failed".to_owned(),
+    ];
+    for i in 0..30 {
+        lines.push(format!("verbose setup line {i}"));
+    }
+    lines.push(long_payload.clone());
+    lines.push(long_payload);
+    lines.push("failures:".to_owned());
+    lines.push("    tests::big".to_owned());
+    lines.push("test result: FAILED. 0 passed; 1 failed; 0 ignored".to_owned());
+    lines.push("================================================================================".to_owned());
+    lines.push("//pkg:long_test FAILED in 1.0s".to_owned());
+
+    let log = lines.join("\n");
+    let job = parse_job(&check("job"), &log);
+    let error = job.targets[0].error.as_deref().expect("target error");
+    assert!(
+        error.contains("test result: FAILED. 0 passed; 1 failed"),
+        "suffix cap must preserve the final test summary:\n{error}"
+    );
+    assert!(
+        error.contains("tests::big"),
+        "suffix cap must preserve the failing test name:\n{error}"
+    );
+}
+
+struct EscapedWithBuildRecord;
+#[async_trait::async_trait]
+impl CiLogReader for EscapedWithBuildRecord {
+    async fn read_log_tail(&self, _: &str, _: usize) -> anyhow::Result<String> {
+        Ok(concat!(
+            "\u{1b}_bk;t=1792517979290\u{07}\u{1b}[33mWARNING:\u{1b}[0m Remote execution unavailable (retrying locally)\r\n",
+            "\u{1b}_bk;t=1792517979291\u{07}\u{1b}[31mFAIL:\u{1b}[0m //pkg:unit_test (Exit 101)\r\n",
+            "\u{1b}_bk;t=1792517979292\u{07}assertion failed\r\n",
+        )
+        .into())
+    }
+    async fn read_log_full(&self, id: &str) -> anyhow::Result<String> {
+        self.read_log_tail(id, 100).await
+    }
+    async fn read_build_record(&self) -> anyhow::Result<Option<crate::BuildkiteBuild>> {
+        Ok(Some(crate::BuildkiteBuild {
+            number: 42,
+            jobs: vec![crate::BuildkiteJob {
+                id: "job".into(),
+                name: Some("Bazel build and test".into()),
+                agent_name: Some("ci-host".into()),
+                outcome: crate::JobOutcome {
+                    state: "failed".into(),
+                    exit_status: Some(1),
+                    signal_reason: None,
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+    }
+    async fn retrigger(&self, _: &str) -> anyhow::Result<String> {
+        unreachable!()
+    }
+    fn worker_cli_invocation_hint(&self, _: &str) -> String {
+        String::new()
+    }
+}
+
+#[tokio::test]
+async fn collector_cleans_escaped_log_before_classifying_with_build_record() {
+    fn reader(_: CiProvider, _: &str) -> Box<dyn CiLogReader> {
+        Box::new(EscapedWithBuildRecord)
+    }
+    let detail = collect_failure_detail(&[check("job")], reader).await;
+    let parsed = FailureDetail::from_json(&detail.json).unwrap();
+    assert_eq!(
+        parsed.jobs[0].context.infrastructure, None,
+        "cleaned escaped WARNING/FAIL log must not misclassify as infrastructure: {:?}",
+        parsed.jobs[0].context.infrastructure
+    );
+}
+
+struct FailedLogWithBuildRecord;
+#[async_trait::async_trait]
+impl CiLogReader for FailedLogWithBuildRecord {
+    async fn read_log_tail(&self, _: &str, _: usize) -> anyhow::Result<String> {
+        anyhow::bail!("bk job log returned HTTP 500")
+    }
+    async fn read_log_full(&self, id: &str) -> anyhow::Result<String> {
+        self.read_log_tail(id, 100).await
+    }
+    async fn read_host(&self, _: &str) -> anyhow::Result<(Option<String>, Option<String>)> {
+        Ok((Some("rascal-2".into()), Some("linux".into())))
+    }
+    async fn read_build_record(&self) -> anyhow::Result<Option<crate::BuildkiteBuild>> {
+        Ok(Some(crate::BuildkiteBuild {
+            number: 42,
+            jobs: vec![crate::BuildkiteJob {
+                id: "job".into(),
+                name: Some("Bazel build and test".into()),
+                agent_name: Some("rascal-2".into()),
+                started_at: Some("2026-12-06T10:00:00Z".into()),
+                finished_at: Some("2026-12-06T10:01:00Z".into()),
+                outcome: crate::JobOutcome {
+                    state: "failed".into(),
+                    exit_status: Some(-1),
+                    signal_reason: Some("agent_stop".into()),
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+    }
+    async fn retrigger(&self, _: &str) -> anyhow::Result<String> {
+        unreachable!()
+    }
+    fn worker_cli_invocation_hint(&self, _: &str) -> String {
+        String::new()
+    }
+}
+
+#[tokio::test]
+async fn failed_log_fetch_still_enriches_host_timestamps_and_structured_outcome() {
+    fn reader(_: CiProvider, _: &str) -> Box<dyn CiLogReader> {
+        Box::new(FailedLogWithBuildRecord)
+    }
+    let detail = collect_failure_detail(&[check("job")], reader).await;
+    let parsed = FailureDetail::from_json(&detail.json).unwrap();
+    assert!(!parsed.ok);
+    let job = &parsed.jobs[0];
+    assert_eq!(job.name, "Bazel build and test");
+    assert_eq!(job.agent.as_deref(), Some("rascal-2"));
+    assert_eq!(job.os.as_deref(), Some("linux"));
+    assert_eq!(job.context.started_at.as_deref(), Some("2026-12-06T10:00:00Z"));
+    assert_eq!(job.context.finished_at.as_deref(), Some("2026-12-06T10:01:00Z"));
+    assert!(
+        job.context
+            .infrastructure
+            .as_deref()
+            .is_some_and(|s| s.contains("agent_lost")),
+        "expected structured agent_stop classification: {:?}",
+        job.context.infrastructure
+    );
+    assert!(job.context.fetch_error.is_some());
+}
+
+struct HangingHistoryReader;
+#[async_trait::async_trait]
+impl CiLogReader for HangingHistoryReader {
+    async fn read_log_tail(&self, _: &str, _: usize) -> anyhow::Result<String> {
+        Ok(COMPILE_LOG.into())
+    }
+    async fn read_log_full(&self, id: &str) -> anyhow::Result<String> {
+        self.read_log_tail(id, 100).await
+    }
+    async fn list_recent_failed_jobs(&self) -> anyhow::Result<Vec<crate::RecentFailedJob>> {
+        std::future::pending().await
+    }
+    async fn retrigger(&self, _: &str) -> anyhow::Result<String> {
+        unreachable!()
+    }
+    fn worker_cli_invocation_hint(&self, _: &str) -> String {
+        String::new()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_target_history_scan_keeps_already_collected_jobs() {
+    fn reader(_: CiProvider, _: &str) -> Box<dyn CiLogReader> {
+        Box::new(HangingHistoryReader)
+    }
+    let detail = collect_failure_detail(&[check("job")], reader).await;
+    let parsed = FailureDetail::from_json(&detail.json).unwrap();
+    assert!(parsed.ok);
+    assert_eq!(parsed.jobs.len(), 1);
+    assert_eq!(parsed.jobs[0].targets[0].label, "//pkg:lib");
+    assert_eq!(parsed.target_history, Some(TargetHistoryStatus::Unavailable));
+}

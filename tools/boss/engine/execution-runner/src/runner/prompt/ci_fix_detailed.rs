@@ -2,17 +2,47 @@
 
 use crate::work::CiRemediation;
 
+/// Rendered treated CI-fix failure detail plus structural capabilities used by
+/// the prompt composer.
+pub(super) struct RenderedDetailedFailure {
+    pub markdown: String,
+    pub has_usable_evidence: bool,
+    pub has_bazel_targets: bool,
+}
+
 /// Markdown for the treated CI-fix brief, or `None` when the snapshot is
 /// missing or malformed — the caller then keeps today's
 /// check list and log tail.
-pub(super) fn try_render_detailed_failure(attempt: &CiRemediation) -> Option<String> {
-    crate::ci_log_reader::format_detailed_brief(attempt.failure_detail.as_deref()?)
+pub(super) fn try_render_detailed_failure(attempt: &CiRemediation) -> Option<RenderedDetailedFailure> {
+    let detail = crate::ci_log_reader::FailureDetail::from_json(attempt.failure_detail.as_deref()?)?;
+    Some(RenderedDetailedFailure {
+        has_usable_evidence: detail.has_usable_evidence(),
+        has_bazel_targets: detail.has_bazel_targets(),
+        markdown: crate::ci_log_reader::format_detailed_brief_from_detail(&detail),
+    })
 }
 
-/// Step 2 evidence: point at the detailed failure when it was rendered,
-/// otherwise embed the engine-collected log tail (or say none was produced).
-pub(super) fn push_failure_evidence(out: &mut String, attempt: &CiRemediation, detailed: bool) {
-    if detailed {
+/// True when any failing check in `failed_checks_json` declares a
+/// `BOSS_CI_VERIFICATION.json` verification contract.
+pub(super) fn has_declared_contract(failed_checks_json: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        #[serde(default)]
+        verification: Vec<crate::queue_ci_contract::RequiredRun>,
+    }
+    serde_json::from_str::<Vec<Entry>>(failed_checks_json)
+        .is_ok_and(|entries| entries.iter().any(|e| !e.verification.is_empty()))
+}
+
+/// Step 2 evidence: point at the detailed failure when it carries usable job
+/// evidence, otherwise embed the engine-collected log tail (or say none was
+/// produced).
+pub(super) fn push_failure_evidence(
+    out: &mut String,
+    attempt: &CiRemediation,
+    detailed: Option<&RenderedDetailedFailure>,
+) {
+    if detailed.is_some_and(|d| d.has_usable_evidence) {
         out.push_str(
             "The gathered failure detail is in **Detailed failure** above. Classify from that \
              evidence; fetch a fuller log only if the excerpt is not decisive.\n\n",

@@ -1992,7 +1992,11 @@ fn compose_merge_order_preservation_fragment(merged_siblings: &[String]) -> Stri
     out
 }
 
-fn compose_queue_ci_fragment(attempt: &CiRemediation, bazel_workspace: Option<bool>, detailed: bool) -> String {
+fn compose_queue_ci_fragment(
+    attempt: &CiRemediation,
+    bazel_workspace: Option<bool>,
+    detailed: Option<&ci_fix_detailed::RenderedDetailedFailure>,
+) -> String {
     let mut out = format!(
         "\n## Merge-queue CI verification\n\nFailure source: the failing merge-queue build, its jobs and logs below. The PR head's checks are not evidence.\n\nPR: {}\nBranch: `{}`\nAttempt: `{}`\nQueue commit: `{}`\n\n### Failing required checks\n\n",
         attempt.pr_url,
@@ -2033,8 +2037,11 @@ fn compose_queue_ci_fragment(attempt: &CiRemediation, bazel_workspace: Option<bo
             "<command result summary with the real exit code>",
         ),
     };
-    let step3 = if detailed {
-        "3. On that main-rebased tree, reproduce only the failing targets named in Detailed failure, using the narrowest set. Use `bazel test` for failed test targets and `bazel build` (with Clippy when applicable) for failed build targets. Do not run full Bazel or Clippy sweeps. If targets or job evidence are missing, obtain that evidence first; if it is unavailable, use the evidence-unavailable escalation below instead of a broad local sweep. Include all shards of the named targets and preserve caches. Record each command, output and real exit code. A passing rerun on the old PR branch does not count."
+    let narrow_bazel_targets = bazel_workspace != Some(false)
+        && detailed.is_some_and(|d| d.has_bazel_targets)
+        && !ci_fix_detailed::has_declared_contract(&attempt.failed_checks);
+    let step3 = if narrow_bazel_targets {
+        "3. On that main-rebased tree, reproduce only the failing targets named in Detailed failure, using the narrowest set. Use `bazel test` for failed test targets and `bazel build` (with Clippy when applicable) for failed build targets. Do not run full Bazel or Clippy sweeps. For any failing non-Bazel or lint job without a Bazel target (or any job with a declared `BOSS_CI_VERIFICATION.json` contract), still run that job's own invocation (its declared contract command, npm/pnpm/yarn invocation, or `checkleft run` for lint). Include all shards of the named targets and preserve caches. Record each command, output and real exit code. A passing rerun on the old PR branch does not count."
     } else {
         step3
     };
@@ -2425,9 +2432,9 @@ fn compose_ci_remediation_fragment_with_evidence(
             Some("prompt"),
             "failure_detail_unavailable",
         );
-        let mut fragment = compose_queue_ci_fragment(attempt, bazel_workspace, detail.is_some());
+        let mut fragment = compose_queue_ci_fragment(attempt, bazel_workspace, detail.as_ref());
         if let Some(detail) = detail {
-            fragment.push_str(&detail);
+            fragment.push_str(&detail.markdown);
         }
         return fragment;
     }
@@ -2483,8 +2490,8 @@ fn compose_ci_remediation_fragment_with_evidence(
     // *may* land with empty checks when evidence enrichment misses; that
     // path returns early into the queue CI fragment, never the Trunk bail-out.
     let trunk_eviction_without_evidence = is_trunk_eviction && captured_checks.is_none();
-    if let Some(md) = detailed_section.as_deref() {
-        out.push_str(md);
+    if let Some(detail) = detailed_section.as_ref() {
+        out.push_str(&detail.markdown);
     }
     out.push_str("### Failing required checks\n\n");
     match captured_checks {
@@ -2668,7 +2675,7 @@ fn compose_ci_remediation_fragment_with_evidence(
         );
 
         out.push_str("**Step 2 — Read the log, classify, fix, push.**\n\n");
-        ci_fix_detailed::push_failure_evidence(&mut out, attempt, detailed_section.is_some());
+        ci_fix_detailed::push_failure_evidence(&mut out, attempt, detailed_section.as_ref());
         out.push_str(
             "1. Classify the failure with `\"$BOSS_BIN\" engine ci classify --attempt-id <attempt-id> --class <tractable|flaky_or_infra|unfixable>`.\n   \
                 - `tractable` → there's a clear code change that resolves it. Make it. Push.\n   ",
@@ -2754,7 +2761,7 @@ fn compose_ci_remediation_prompt(
     prompt.push_str(project_terms_directive().trim_start());
 
     if crate::work::queue_ci_evidence::queue_ci_verification_required(attempt) {
-        prompt.push_str(&compose_queue_ci_fragment(attempt, bazel_workspace, false));
+        prompt.push_str(&compose_queue_ci_fragment(attempt, bazel_workspace, None));
         prompt.push_str(check_bypass_prohibition(slim_worker_brief));
         return prompt;
     }
