@@ -1761,6 +1761,41 @@ mod tests {
                 resolved_at: None,
             })
             .unwrap();
+        let bad_origin = db
+            .create_chore(
+                boss_protocol::CreateChoreInput::builder()
+                    .product_id(&product.id)
+                    .name("Historical invalid repository override")
+                    .build(),
+            )
+            .unwrap();
+        let bad_exec = db
+            .create_execution(
+                boss_protocol::CreateExecutionInput::builder()
+                    .work_item_id(&bad_origin.id)
+                    .kind(boss_protocol::ExecutionKind::ChoreImplementation)
+                    .repo_remote_url(crate::test_support::TEST_REPO_REMOTE_URL)
+                    .build(),
+            )
+            .unwrap();
+        let bad_attention = db
+            .create_attention_item(boss_protocol::CreateAttentionItemInput {
+                execution_id: Some(bad_exec.id),
+                work_item_id: None,
+                kind: boss_engine_storage_values::attention_kinds::DEFERRED_SCOPE_ATTENTION_KIND.into(),
+                status: None,
+                title: "Unconvertible historical deferral".into(),
+                body_markdown: "[deferred-scope] summary=\"Historical scope\" reason=\"Split review\"".into(),
+                resolved_at: None,
+            })
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET repo_remote_url = 'https://github.com/other/repo' WHERE id = ?1",
+                [&bad_origin.id],
+            )
+            .unwrap();
         {
             let conn = db.connect().unwrap();
             conn.execute(
@@ -1777,6 +1812,9 @@ mod tests {
         drop(db);
 
         let upgraded = crate::WorkDb::open(path).unwrap();
+        let still_open = upgraded.get_attention_item(&bad_attention.id).unwrap();
+        assert_eq!(still_open.status, "open");
+        assert!(still_open.converted_task_id.is_none());
         let updated_attn = upgraded.get_attention_item(&attn.id).unwrap();
         assert_eq!(updated_attn.status, "converted");
         let followup_id = updated_attn.converted_task_id.expect("converted_task_id must be set");

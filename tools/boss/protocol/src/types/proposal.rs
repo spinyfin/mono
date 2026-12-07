@@ -1692,6 +1692,10 @@ pub struct ScopeDeferralRecord {
 #[builder(on(String, into))]
 #[serde(deny_unknown_fields)]
 pub struct ScopeDeferralStatus {
+    /// Disposed findings without a matching engine-owned follow-up.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub untracked_findings: Vec<String>,
     /// True when the worker's explanation, disposition evidence, or PR/task prose
     /// claimed that deferred work was filed or tracked in a record.
     #[serde(default)]

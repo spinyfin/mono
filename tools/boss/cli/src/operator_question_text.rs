@@ -81,7 +81,7 @@ pub(crate) fn operator_question_lines(record: &OperatorQuestionRecord) -> Vec<St
                 lines.push(format!("  Gives up: {}", deferral.gives_up));
             }
             if deferral.records.is_empty() {
-                lines.push("  Deferred scope tracking: no follow-up is filed (no follow-up filed)".into());
+                lines.push("  Deferred scope tracking: no follow-up is filed".into());
             } else {
                 lines.push("  Deferred scope tracking:".into());
                 for rec in &deferral.records {
@@ -540,7 +540,7 @@ mod tests {
             "{unrecorded}"
         );
         assert!(
-            unrecorded.contains("Deferred scope tracking: no follow-up is filed (no follow-up filed)"),
+            unrecorded.contains("Deferred scope tracking: no follow-up is filed"),
             "{unrecorded}"
         );
         assert!(

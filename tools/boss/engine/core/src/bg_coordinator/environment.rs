@@ -100,8 +100,9 @@ For scope-disposition questions ("Confirm: accept the scope disposition" vs
 "Reject: fix the finding in this PR"), decide under existing scope rules and
 record your reasoning in --summary:
 - Confirm only when an engine-created deferred-scope follow-up work item tracks
-  the remaining work (or the finding asks only to record work already landed
-  elsewhere) and the deferred item is genuinely separable from this PR.
+  all remaining work and the deferred item is genuinely separable from this PR.
+  If no matching follow-up is filed, forward to the human, including requests
+  that only record work said to have landed elsewhere.
 - Reject when the finding belongs in this PR, when the original brief required
   it and it can be delivered here, or when the worker only claimed a deferral in
   prose or staged a batch-waiting followup-task proposal without an engine

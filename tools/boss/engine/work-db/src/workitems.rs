@@ -855,10 +855,10 @@ impl WorkDb {
     pub fn record_deferred_scope_followup(&self, execution_id: &str, marker_line: &str) -> Result<Option<Task>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let Some(execution) = query_execution(&tx, execution_id)? else {
+        if query_execution(&tx, execution_id)?.is_none() {
             return Ok(None);
-        };
-        if crate::deferred_scope::chain_has_followup_with_marker(&tx, &execution.work_item_id, marker_line)? {
+        }
+        if crate::deferred_scope::execution_has_followup_with_marker(&tx, execution_id, marker_line)? {
             return Ok(None);
         }
         let mut pending = PendingEvents::new();
@@ -1388,6 +1388,9 @@ impl WorkDb {
             review_cache,
             &runtime_index,
         );
+        for task in tasks.iter_mut().chain(chores.iter_mut()) {
+            crate::finding_confirmation::refresh_scope_task_question(conn, task)?;
+        }
         // The Navigator projection reads every derivation above and each
         // card's runtime, so it is the last one attached.
         trace.enter_stage(segment::DB_NAVIGATOR);
@@ -1515,6 +1518,7 @@ impl WorkDb {
                     // row. Non-archived tombstones stay hidden.
                     .filter(|task| task.deleted_at.is_none() || task.status == TaskStatus::Archived)
                     .with_context(|| format!("unknown task: {id}"))?;
+                crate::finding_confirmation::refresh_scope_task_question(&conn, &mut task)?;
                 // Surface the per-task doc pointer on the single-item read
                 // path, mirroring get_work_tree's attach step. Independent
                 // of `kind`.

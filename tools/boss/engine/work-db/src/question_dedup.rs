@@ -672,7 +672,10 @@ impl WorkDb {
         for (id, _) in shareable_open_candidates(&conn, &task)? {
             questions.extend(collect_rows(stmt.query_map([&id], crate::mappers::map_question)?)?);
         }
-        Ok(questions)
+        questions
+            .into_iter()
+            .map(|record| crate::finding_confirmation::refresh_scope_question_record(&conn, record))
+            .collect()
     }
 }
 

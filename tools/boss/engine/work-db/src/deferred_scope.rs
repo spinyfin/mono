@@ -178,17 +178,18 @@ pub fn render_audit_line(epoch: i64, item: &DeferredScopeItem) -> String {
     format!("\n{DEFERRED_SCOPE_MARKER} epoch {epoch}: {fields}")
 }
 
-/// Immediately create an engine-owned follow-up work item in the same product
-/// for a declared deferred scope: autostart enabled, gated on the unfinished
-/// originating chain-root item via [`crate::work_dependencies::RELATION_BLOCKS`]
-/// so it starts automatically once the originating PR merges, and stamped with
-/// `deferred-scope:<origin_root_id>:<provenance_id>` provenance.
+/// Parse the originating chain root from a deferred-scope provenance stamp.
 pub(crate) fn deferred_scope_origin_id(created_via: &str) -> Option<&str> {
     let rest = created_via.strip_prefix(CREATED_VIA_DEFERRED_SCOPE_PREFIX)?;
     let (origin_id, _provenance) = rest.split_once(':')?;
     (!origin_id.is_empty()).then_some(origin_id)
 }
 
+/// Immediately create an engine-owned follow-up work item in the same product
+/// for a declared deferred scope: autostart enabled, gated on the unfinished
+/// originating chain-root item via [`crate::work_dependencies::RELATION_BLOCKS`]
+/// so it starts automatically once the originating PR merges, and stamped with
+/// `deferred-scope:<origin_root_id>:<source_id>:<execution_id>:<provenance_id>` provenance.
 pub(crate) fn create_followup_in_tx(
     conn: &Connection,
     pending: Option<&mut crate::event_publish::PendingEvents>,
@@ -264,7 +265,10 @@ pub(crate) fn create_followup_in_tx(
 
     let kind_override = pr_number.is_some().then_some(TaskKind::Followup);
     let depends_on = crate::dep_helpers::unfinished_origin_dependency(conn, &source_task.id)?;
-    let created_via = format!("{CREATED_VIA_DEFERRED_SCOPE_PREFIX}{root_id}:{provenance_id}");
+    let created_via = format!(
+        "{CREATED_VIA_DEFERRED_SCOPE_PREFIX}{root_id}:{}:{execution_id}:{provenance_id}",
+        source_task.id
+    );
     let repo_remote_url = origin_task
         .repo_remote_url
         .clone()
@@ -276,7 +280,7 @@ pub(crate) fn create_followup_in_tx(
             .product_id(origin_task.product_id.clone())
             .name(name)
             .maybe_description(Some(description))
-            .autostart(true)
+            .autostart(origin_task.status != boss_protocol::TaskStatus::Archived)
             .deferred(false)
             .created_via(created_via)
             .force_duplicate(true)
@@ -301,11 +305,17 @@ pub(crate) fn create_followup_in_tx(
     crate::query_task(conn, &new_task.id)?.with_context(|| format!("missing follow-up after insert: {}", new_task.id))
 }
 
-/// True when any engine-created deferred-scope follow-up linked to `work_item_id`'s
-/// chain root already carries `marker_line` verbatim in its description.
-pub(crate) fn chain_has_followup_with_marker(conn: &Connection, work_item_id: &str, marker_line: &str) -> Result<bool> {
-    let root_id = crate::chain_helpers::chain_root(conn, work_item_id)?;
-    let prefix = format!("{CREATED_VIA_DEFERRED_SCOPE_PREFIX}{root_id}:%");
+/// True when this execution already recorded `marker_line` verbatim. Other
+/// executions may declare the same scope independently.
+pub(crate) fn execution_has_followup_with_marker(
+    conn: &Connection,
+    execution_id: &str,
+    marker_line: &str,
+) -> Result<bool> {
+    let execution = crate::query_execution(conn, execution_id)?.context("execution missing")?;
+    let source_id = &execution.work_item_id;
+    let root_id = crate::chain_helpers::chain_root(conn, source_id)?;
+    let prefix = format!("{CREATED_VIA_DEFERRED_SCOPE_PREFIX}{root_id}:{source_id}:{execution_id}:%");
     let exists: bool = conn.query_row(
         "SELECT EXISTS(
              SELECT 1
@@ -384,7 +394,14 @@ pub(crate) fn migrate_open_attentions(conn: &Connection) -> Result<()> {
             .collect::<rusqlite::Result<_>>()?
     };
     for id in ids {
-        let _ = convert_attention_in_tx(conn, None, &id)?;
+        conn.execute_batch("SAVEPOINT migrate_deferred_scope_row")?;
+        match convert_attention_in_tx(conn, None, &id) {
+            Ok(_) => conn.execute_batch("RELEASE migrate_deferred_scope_row")?,
+            Err(error) => {
+                conn.execute_batch("ROLLBACK TO migrate_deferred_scope_row; RELEASE migrate_deferred_scope_row")?;
+                tracing::warn!(attention_id = %id, %error, "Leaving unconvertible deferred scope attention open");
+            }
+        }
     }
     Ok(())
 }

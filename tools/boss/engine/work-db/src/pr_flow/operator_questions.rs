@@ -215,7 +215,11 @@ impl WorkDb {
         let mut stmt = conn.prepare(&format!(
             "{OPERATOR_QUESTION_RECORD_SELECT} WHERE id = ?1 OR work_item_id = ?1 ORDER BY created_at, id"
         ))?;
-        collect_rows(stmt.query_map([id], map_question)?)
+        let records = collect_rows(stmt.query_map([id], map_question)?)?;
+        records
+            .into_iter()
+            .map(|record| crate::finding_confirmation::refresh_scope_question_record(&conn, record))
+            .collect()
     }
 
     pub fn execution_operator_question(&self, execution_id: &str) -> Result<Option<OperatorQuestion>> {
@@ -235,7 +239,13 @@ impl WorkDb {
             )
             .optional()?;
         if let Some(json) = stored {
-            return Ok(Some(serde_json::from_str(&json)?));
+            let question = serde_json::from_str(&json)?;
+            let execution = query_execution(&conn, execution_id)?.context("execution missing")?;
+            return Ok(Some(crate::finding_confirmation::resolve_scope_decision_question(
+                &conn,
+                &execution.work_item_id,
+                &question,
+            )?));
         }
         let payload: Option<String> = conn
             .query_row(
@@ -328,6 +338,7 @@ impl WorkDb {
                 }
             }
         };
+        let question = crate::finding_confirmation::refresh_scope_question_record(&tx, question)?;
         // An option named by its label ("Bypass limit") is the same answer as
         // the Yes/No it stands for, so a retry under either spelling is idempotent.
         let answer = question.question.answer_type.canonical_answer(answer);
@@ -365,6 +376,15 @@ impl WorkDb {
             .answer_type
             .check_answer(&answer)
             .map_err(|message| OperatorQuestionError::ValidationFailed { message })?;
+        let resolved_json = serde_json::to_string(&OperatorQuestion {
+            text: question.question.text.clone(),
+            answer_type: question.question.answer_type.clone(),
+            explanation: question.question.explanation.clone(),
+        })?;
+        tx.execute(
+            "UPDATE operator_questions SET question_json = ?2 WHERE id = ?1",
+            params![question.question.id, resolved_json],
+        )?;
         let now = now_string();
         let answered_at = chrono::DateTime::from_timestamp(now.parse::<i64>()?, 0)
             .context("answer timestamp is outside the supported range")?;

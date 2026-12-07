@@ -58,6 +58,16 @@ fn pending_question(
             "Only this event's pending question may be resolved.",
         ));
     }
+    let record = crate::finding_confirmation::refresh_scope_question_record(conn, record)?;
+    let question = OperatorQuestion {
+        text: record.question.text.clone(),
+        explanation: record.question.explanation.clone(),
+        answer_type: record.question.answer_type.clone(),
+    };
+    conn.execute(
+        "UPDATE operator_questions SET question_json = ?2 WHERE id = ?1",
+        params![id, serde_json::to_string(&question)?],
+    )?;
     Ok(record)
 }
 
@@ -772,11 +782,11 @@ impl WorkDb {
                         && crate::finding_confirmation::is_scope_confirm_answer(value)
                         && answer_type
                             .scope_deferral()
-                            .is_some_and(|d| d.required_by_original_brief && d.records.is_empty())
+                            .is_some_and(|d| d.records.is_empty() || !d.untracked_findings.is_empty())
                     {
                         return Err(refuse(
                             Refusal::HumanOnly,
-                            "Dropping work required by the original brief with no follow-up requires the human (reject to fix in this PR, or forward to the human).",
+                            "Dropping work with no follow-up requires the human (reject to fix in this PR, or forward to the human).",
                         ));
                     }
                     let task = query_task(tx, &event.work_item_id)?.context("asking item missing")?;

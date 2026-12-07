@@ -1265,9 +1265,7 @@ fn disposition_question_with_recorded_deferral_links_gated_autostart_followup_an
     assert_eq!(deferral.records[0].work_item_id, followup_id);
     assert!(deferral.gives_up.contains("Confirm leaves out of this PR: C1 (high)"));
     assert!(
-        deferral
-            .confirm_effect
-            .contains("autostart on, gated on this PR merging")
+        deferral.confirm_effect.contains("gated on PR merge, autostart on")
             && deferral.confirm_effect.contains("Confirm leaves it scheduled"),
         "unexpected confirm_effect: {}",
         deferral.confirm_effect
@@ -1494,7 +1492,7 @@ fn rejecting_scope_disposition_archives_followup_with_reason_and_resumes_revisio
     let (db, revision_id, execution_id, _) = fixture_for_review("reject-scope-archives", &review);
 
     let deferral_payload = serde_json::to_string(&boss_protocol::DeferredScopeProposalPayload {
-        summary: "Remaining procedures".into(),
+        summary: "Remaining geometry, data, and probability groups".into(),
         reason: "Split review".into(),
     })
     .unwrap();
@@ -1563,6 +1561,15 @@ fn rejecting_scope_disposition_archives_followup_with_reason_and_resumes_revisio
 
 #[test]
 fn scope_disposition_routes_to_gatekeeper_and_flags_required_by_original_brief() {
+    assert_scope_gatekeeper_requires_human_without_followup(true);
+}
+
+#[test]
+fn scope_disposition_without_brief_requirement_still_requires_human_when_untracked() {
+    assert_scope_gatekeeper_requires_human_without_followup(false);
+}
+
+fn assert_scope_gatekeeper_requires_human_without_followup(brief_required: bool) {
     let pr_url = "https://github.com/org/repo/pull/88";
     let review = boss_pr_review::ReviewResult {
         pr_url: pr_url.into(),
@@ -1594,8 +1601,15 @@ fn scope_disposition_routes_to_gatekeeper_and_flags_required_by_original_brief()
     {
         let conn = db.connect().unwrap();
         conn.execute(
-            "UPDATE tasks SET description = 'Implement release upload with a byte-level stall timeout so hung transfers abort.' WHERE id = ?1",
-            [&parent_id],
+            "UPDATE tasks SET description = ?2 WHERE id = ?1",
+            params![
+                &parent_id,
+                if brief_required {
+                    "Implement release upload with a byte-level stall timeout so hung transfers abort."
+                } else {
+                    "General upload improvements."
+                }
+            ],
         )
         .unwrap();
     }
@@ -1643,11 +1657,11 @@ fn scope_disposition_routes_to_gatekeeper_and_flags_required_by_original_brief()
 
     let resolved_q = db.execution_operator_question(&execution_id).unwrap().unwrap();
     let deferral = resolved_q.answer_type.scope_deferral().unwrap();
-    assert!(
-        deferral.required_by_original_brief,
-        "must detect deliverable required by originating brief"
+    assert_eq!(deferral.required_by_original_brief, brief_required);
+    assert_eq!(
+        resolved_q.explanation.contains("The original brief required this."),
+        brief_required
     );
-    assert!(resolved_q.explanation.contains("The original brief required this."));
     assert_eq!(
         deferral.confirm_effect,
         "Confirm drops this work; nothing will be filed."
@@ -1880,4 +1894,198 @@ fn negated_disclosure_is_not_treated_as_tracking_claim_and_gatekeeper_forward_re
         forwarded.question.answer_type.scope_deferral().unwrap().confirm_effect,
         "Confirm drops this work; nothing will be filed."
     );
+}
+
+fn file_scope_record(db: &WorkDb, execution: &str, provenance: &str) -> Task {
+    crate::deferred_scope::create_followup_in_tx(
+        &db.connect().unwrap(),
+        None,
+        execution,
+        provenance,
+        "[deferred-scope] summary=\"Remaining geometry, data, and probability groups\" reason=\"Split review\"",
+    )
+    .unwrap()
+}
+
+#[test]
+fn scope_card_refreshes_late_records_and_does_not_archive_earlier_deferrals() {
+    let review = scope_review_for_pr("https://github.com/org/repo/pull/274");
+    let (db, revision, execution, _) = fixture_for_review("scope-record-isolation", &review);
+    let earlier = file_scope_record(&db, &execution, "earlier");
+    // A new execution in the same chain cannot borrow even an identical deferral.
+    let current = resume_execution(&db, &revision);
+    dispose(&db, &revision, &current, "C1", FindingDisposition::ScopeDisposition).unwrap();
+    let question = worker_claimed_scope_question();
+    run_done(
+        &db,
+        &revision,
+        &current,
+        RunDoneOutcome::Blocked,
+        Some(question.clone()),
+    )
+    .unwrap();
+    db.record_worker_awaiting_operator_answer(&current, "awaiting scope confirmation", &question)
+        .unwrap();
+    let read = || db.list_operator_questions(&revision).unwrap().remove(0);
+    assert!(read().question.answer_type.scope_deferral().unwrap().records.is_empty());
+    assert!(read().question.explanation.contains("No follow-up is filed"));
+    let late = file_scope_record(&db, &current, "late");
+    assert_eq!(
+        read().question.answer_type.scope_deferral().unwrap().records[0].id,
+        late.id
+    );
+    let (boss_protocol::WorkItem::Task(projected) | boss_protocol::WorkItem::Chore(projected)) =
+        db.get_work_item(&revision).unwrap()
+    else {
+        panic!("task expected")
+    };
+    assert_eq!(
+        projected
+            .operator_question
+            .unwrap()
+            .answer_type
+            .scope_deferral()
+            .unwrap()
+            .records[0]
+            .id,
+        late.id
+    );
+    let conn = db.connect().unwrap();
+    conn.execute("UPDATE tasks SET status = 'archived' WHERE id = ?1", [&late.id])
+        .unwrap();
+    drop(conn);
+    assert!(read().question.answer_type.scope_deferral().unwrap().records.is_empty());
+    // Simulate a pre-upgrade card with no verified metadata.
+    let qid = read().question.id;
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE operator_questions SET question_json = ?2 WHERE id = ?1",
+            params![qid, serde_json::to_string(&question).unwrap()],
+        )
+        .unwrap();
+    assert!(read().question.answer_type.scope_deferral().is_some());
+    db.answer_operator_question(
+        &read().question.id,
+        OperatorAnswer::MultipleChoice {
+            value: REJECT_SCOPE.into(),
+        },
+    )
+    .unwrap();
+    assert_ne!(
+        query_task(&db.connect().unwrap(), &earlier.id).unwrap().unwrap().status,
+        TaskStatus::Archived
+    );
+}
+
+#[test]
+fn legacy_and_actioned_attention_tasks_never_get_engine_lifecycle_promises() {
+    for choice in [CONFIRM_SCOPE, REJECT_SCOPE] {
+        let review = scope_review_for_pr("https://github.com/org/repo/pull/274");
+        let (db, revision, execution, _) = fixture_for_review("legacy-attention-lifecycle", &review);
+        let legacy = file_scope_record(&db, &execution, "legacy");
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET created_via = 'attention', autostart = 0 WHERE id = ?1",
+            [&legacy.id],
+        )
+        .unwrap();
+        drop(conn);
+        let other = crate::test_support::create_test_product_named(&db, "Other follow-up product");
+        let (attention, _) = db
+            .create_attention(
+                boss_protocol::CreateAttentionInput::builder()
+                    .kind("followup")
+                    .association_task_id(&revision)
+                    .source_kind("task_transcript")
+                    .source_task_id(&revision)
+                    .proposed_name("Remaining geometry, data, and probability groups")
+                    .proposed_description("Remaining procedures")
+                    .build(),
+            )
+            .unwrap();
+        let group = db.answer_attention(&attention.id, None, false, false).unwrap();
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            attention.id,
+            boss_protocol::FollowupMemberOverride {
+                product_id: Some(other.id),
+                ..Default::default()
+            },
+        );
+        let actioned = db
+            .action_attention_group(
+                &group.id,
+                false,
+                &overrides,
+                &crate::FakePrStateChecker::always(crate::PrOpenState::Open),
+            )
+            .unwrap();
+        let actioned_id = &actioned.produced_work_item_ids[0];
+        assert!(
+            !query_task(&db.connect().unwrap(), actioned_id)
+                .unwrap()
+                .unwrap()
+                .autostart
+        );
+        dispose(&db, &revision, &execution, "C1", FindingDisposition::ScopeDisposition).unwrap();
+        let question = worker_claimed_scope_question();
+        run_done(
+            &db,
+            &revision,
+            &execution,
+            RunDoneOutcome::Blocked,
+            Some(question.clone()),
+        )
+        .unwrap();
+        db.record_worker_awaiting_operator_answer(&execution, "awaiting scope confirmation", &question)
+            .unwrap();
+        let record = db.list_operator_questions(&revision).unwrap().remove(0);
+        assert!(record.question.answer_type.scope_deferral().unwrap().records.is_empty());
+        assert!(!record.question.explanation.contains("leaves it scheduled"));
+        db.answer_operator_question(
+            &record.question.id,
+            OperatorAnswer::MultipleChoice { value: choice.into() },
+        )
+        .unwrap();
+        let unchanged = query_task(&db.connect().unwrap(), &legacy.id).unwrap().unwrap();
+        assert!(!unchanged.autostart);
+        assert_ne!(unchanged.status, TaskStatus::Archived);
+        let actioned_task = query_task(&db.connect().unwrap(), actioned_id).unwrap().unwrap();
+        assert!(!actioned_task.autostart);
+        assert_ne!(actioned_task.status, TaskStatus::Archived);
+    }
+}
+
+#[test]
+fn archived_origin_followup_does_not_autostart() {
+    let review = scope_review_for_pr("https://github.com/org/repo/pull/274");
+    let (db, revision, execution, _) = fixture_for_review("archived-origin-deferral", &review);
+    let conn = db.connect().unwrap();
+    let root = crate::chain_helpers::chain_root(&conn, &revision).unwrap();
+    conn.execute("UPDATE tasks SET status = 'archived' WHERE id = ?1", [root])
+        .unwrap();
+    drop(conn);
+    let followup = file_scope_record(&db, &execution, "archived");
+    assert!(!followup.autostart);
+}
+
+#[test]
+fn scattered_generic_words_do_not_make_a_finding_brief_required() {
+    let review = scope_review_for_pr("https://github.com/org/repo/pull/274");
+    let (db, revision, _, _) = fixture_for_review("generic-brief-words", &review);
+    let mut finding = parse_revision_findings(
+        &query_task(&db.connect().unwrap(), &revision)
+            .unwrap()
+            .unwrap()
+            .description,
+    )
+    .remove(0);
+    finding.title = "Missing error test timeout".into();
+    finding.detail.clear();
+    finding.resolution_rationale = None;
+    assert!(!finding_matches_origin_brief(
+        &finding,
+        "Report each error. Write a test for success. Set a timeout."
+    ));
 }

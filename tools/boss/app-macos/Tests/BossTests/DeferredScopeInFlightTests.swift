@@ -254,6 +254,15 @@ final class DeferredScopeInFlightTests: XCTestCase {
         )
         XCTAssertTrue(snapshot.showsDeferredScopeBadge)
         XCTAssertEqual(snapshot.deferredScopeItems.map { $0.id }, ["task_followup"])
+        XCTAssertNotNil(model.cachedDeferredWorkIndex)
+        followup.status = "archived"
+        model.choresByProductID["prod_1"] = [parent, followup]
+        XCTAssertNil(model.cachedDeferredWorkIndex)
+        XCTAssertTrue(model.deferredScopeAttentions(forWorkItemID: parent.id).isEmpty)
+        followup.status = "blocked"
+        model.choresByProductID["prod_1"] = [parent, followup]
+        XCTAssertEqual(model.deferredScopeAttentions(forWorkItemID: revision.id).count, 1)
+
     }
 
     // MARK: - Helpers
