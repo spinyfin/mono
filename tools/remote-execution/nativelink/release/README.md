@@ -6,11 +6,11 @@ The mono Buildkite pipeline builds the pinned, patched worker with [`build-worke
 
 **Merging enables release selection and builds; live deployment stays behind the Buildkite block. The repo owner must provision deployment credentials and verify the initial signed installations before approving the first rollout.**
 
-The controller uses the existing `nativelink-grafana` queue on headcrash. A single SSH controller keeps one fleet-wide lock and durable recovery state. Host-pinned Buildkite jobs would run under the wrong account on Linux (`buildkite-agent`, while workers belong to `bduff`), and separate jobs would need an additional fleet coordinator to handle cancellation and partial rollouts. SSH runs the existing unprivileged launchd/systemd user services directly.
+The controller uses the existing `nativelink-grafana` queue on headcrash, which runs under the dedicated `nativelink-publisher` account ([Grafana publishing](../../grafana/README.md#one-time-enablement-on-headcrash)). The controller enforces both the `headcrash` hostname and the `nativelink-publisher` login account (with matching `HOME`) before touching `~nativelink-publisher/nativelink-release/fleet.lock` or `pending.json`, so every CI deploy and manual recovery shares one fleet-wide lock and durable fence. Host-pinned Buildkite jobs would run under the wrong account on Linux (`buildkite-agent`, while workers belong to `bduff`), and separate jobs would need an additional fleet coordinator to handle cancellation and partial rollouts. SSH runs the existing unprivileged launchd/systemd user services directly.
 
 Required setup:
 
-1. Give the headcrash Buildkite agent Python 3.9 or newer, OpenSSH, and a writable `~/nativelink-release` directory. Keep that directory across checkouts and agent restarts. The Linux builder must use x86_64 Ubuntu 26.04, matching the inventoried workers' libc; the Mac builder uses the existing `macos-arm64` queue and matching Xcode. Builders need the same Git/Bazel prerequisites as `build-worker.sh`.
+1. Give the `nativelink-publisher` account on headcrash Python 3.9 or newer, OpenSSH, and a writable `~nativelink-publisher/nativelink-release` directory. Keep that directory across checkouts and agent restarts. The Linux builder must use x86_64 Ubuntu 26.04, matching the inventoried workers' libc; the Mac builder uses the existing `macos-arm64` queue and matching Xcode. Builders need the same Git/Bazel prerequisites as `build-worker.sh`.
 2. Keep the existing signing secrets available to the Mac build step: `BOSS_DEVELOPER_ID_P12_BASE64`, `BOSS_DEVELOPER_ID_P12_PASSWORD`, `BOSS_DEVELOPER_ID_APPLICATION`, and `BOSS_DEVELOPER_TEAM_ID`. See [Boss signing](../../../boss/docs/boss-app-signing.md). No certificate or private key belongs in this directory.
 3. Add Buildkite secrets `NATIVELINK_DEPLOY_SSH_KEY` (an OpenSSH private key) and `NATIVELINK_DEPLOY_KNOWN_HOSTS` (the independently verified host-key entries for every name in `hosts.json`). Authorize that key for `brianduff` on the Macs and `bduff` on Linux, including headcrash itself. Limit access to the trusted main deployment step. The controller uses strict host-key verification; it never learns host keys during deployment. Do not use an unverified `ssh-keyscan` result as the trust root.
 4. Permit remote SSH forwarding of loopback ports 19781 and 19782 on each worker. Each serial SSH command forwards those ports to headcrash's loopback NativeLink admin port 50071 and client port 50051 respectively. The admin API is not exposed on the network, and the health client needs only loopback access on each Mac rather than a new local-network privacy grant. A port conflict fails before the installer starts. No root or sudo is used.
@@ -40,38 +40,52 @@ The bundle includes the binary, upstream license, native health probe, host conf
 
 Inspect both build jobs and their artifacts, then unblock **Roll out NativeLink <version>?**. The deploy job selects only those artifacts from the two named build steps in that same build. Approving another build selects another version. Retry the deploy job of an existing approved build to redeploy that exact version while its artifacts remain available.
 
-The controller checks the complete scheduler inventory and stages/checks every host before draining any. It rejects missing/extra/duplicate workers, paused/draining workers, capacity/path drift, checksum failures, unexpected archive files and bad signatures. Existing release directories are reused only when their complete verified manifests match.
+The controller checks the complete scheduler inventory and stages/checks every host before draining any. It rejects missing/extra/duplicate workers, paused/draining workers, capacity/path drift, checksum failures, unexpected archive files and bad signatures. Preflight prints the full installed-versus-rendered diff of every managed config and service file on every host before any drain begins, without blocking intentional config updates. Existing release directories are reused only when their complete verified manifests match.
 
-For each host it records a pending transaction, drains existing actions (up to 45 minutes), saves and hashes the previous executable/config/service, stops the worker, installs and verifies the candidate, and starts the worker. macOS receives the rendered plist; Linux receives the rendered JSON5 and `90-release.conf`. The three capacity/path settings come directly from `hosts.json`, with no environment overrides or machine sizing heuristics.
+For each host it records a pending transaction, drains existing actions (up to 45 minutes), saves and hashes the previous executable/config/service, stops the worker, installs and verifies the candidate, and starts the worker. macOS receives the rendered plist; Linux receives the rendered JSON5 and `90-release.conf`. Per-host settings (`hub_host`, Linux `remote_cache_compression`, slots, content cap, and store path) come explicitly from `hosts.json`, with no environment overrides or machine sizing heuristics.
 
-The worker must register under a new scheduler ID with the declared slots. The native REAPI probe then stages an input, executes through that worker's action wrapper, and uploads an output whose SHA-256 must match. The response must identify that exact new worker ID. This operational action is explicitly non-cacheable; no Bazel cache is cleared or disabled. The first failure restores the saved installation and health-checks it, returns a failed job, and stops the rollout. If recovery itself fails, the pending record remains and every subsequent rollout refuses to proceed.
+The worker must register under a new scheduler ID with the declared slots. The native REAPI probe then stages an input, executes through that worker's action wrapper, and uploads an output whose SHA-256 must match. The response must identify that exact new worker ID. This operational action is explicitly non-cacheable; no Bazel cache is cleared or disabled. The first failure restores the saved installation, health-checks it (preferring the previous good release's probe when available), clears the pending fence once restore succeeds, returns a failed job, and stops the rollout. If recovery itself fails or the deploy is interrupted before restore completes, the pending record remains and every subsequent rollout refuses to proceed. Post-deploy cleanup runs after the new release is verified and saved; cleanup errors log a loud warning without failing the healthy deploy or rolling the host back.
 
 ## Roll back or recover an interruption
 
-Run the controller on headcrash from a trusted checkout. Use the deployment key and pinned host-key file from the host's credential store, or materialize the same Buildkite secrets in a private temporary directory. The expected Apple team ID is required even when recovering a Linux host; one command works for the whole fleet.
+Run the controller on headcrash **as the `nativelink-publisher` account** (`sudo -u nativelink-publisher -H ...`) from a trusted checkout so it shares `~nativelink-publisher/nativelink-release/fleet.lock` and `pending.json` with Buildkite deployments. Running as another user (such as `bduff` or `root`) or with an overridden `HOME` is rejected before touching state.
 
-To recover the host recorded in `~/nativelink-release/pending.json`:
+Materialize the deployment SSH private key and pinned `known_hosts` file (from the host's credential store or the `NATIVELINK_DEPLOY_SSH_KEY` / `NATIVELINK_DEPLOY_KNOWN_HOSTS` Buildkite secrets) in a `0700` directory owned by `nativelink-publisher` with `0600` files, and remove that directory when finished. The expected Apple team ID is required even when recovering a Linux host; one command works for the whole fleet.
+
+To recover the host recorded in `~nativelink-publisher/nativelink-release/pending.json`:
 
 ```sh
-python3 -B /absolute/mono/tools/remote-execution/nativelink/release/controller.py rollback \
-  --identity /private/credentials/nativelink-key \
-  --known-hosts /private/credentials/nativelink-known-hosts --team APPLETEAM1
+sudo -u nativelink-publisher -H python3 -B \
+  /absolute/mono/tools/remote-execution/nativelink/release/controller.py rollback \
+  --identity /tmp/nl-creds/nativelink-key \
+  --known-hosts /tmp/nl-creds/nativelink-known-hosts --team APPLETEAM1
+```
+
+If the failed candidate's installer or probe itself is defective, pass `--release` naming a known-good installed release directory on that host; the controller runs `recover_pending` from that release's runtime while still clearing the pending candidate:
+
+```sh
+sudo -u nativelink-publisher -H python3 -B \
+  /absolute/mono/tools/remote-execution/nativelink/release/controller.py rollback \
+  --release /Users/brianduff/nativelink/releases/<known-good-version> \
+  --identity /tmp/nl-creds/nativelink-key \
+  --known-hosts /tmp/nl-creds/nativelink-known-hosts --team APPLETEAM1
 ```
 
 For an intentional rollback after a successful rollout, name the host and its installed release directory (from the deploy log):
 
 ```sh
-python3 -B /absolute/mono/tools/remote-execution/nativelink/release/controller.py rollback \
+sudo -u nativelink-publisher -H python3 -B \
+  /absolute/mono/tools/remote-execution/nativelink/release/controller.py rollback \
   --host rascal --release /Users/brianduff/nativelink/releases/123-0123456789012345678901234567890123456789 \
-  --identity /private/credentials/nativelink-key \
-  --known-hosts /private/credentials/nativelink-known-hosts --team APPLETEAM1
+  --identity /tmp/nl-creds/nativelink-key \
+  --known-hosts /tmp/nl-creds/nativelink-known-hosts --team APPLETEAM1
 ```
 
-Rollback verifies the stored snapshot's checksums and Mac signature again, drains/restarts only that worker and performs the same registration/action check. Repeating rollback restores the same saved version; it does not toggle to a failed candidate. Recover a pending host before rolling back another. Do not remove the pending record to force progress. A normal termination asks the installer to restore the previous version; after a machine crash or SIGKILL the durable record is the recovery path.
+Recovery (automatic or via `pending.json`) restores the pre-deploy installation and keeps `previous` and `previous_release` pointing at the release before that, while recording the consumed recovery snapshot and failed candidate release as owned so cleanup removes them on the next successful deploy. An explicit rollback goes one release back (to `previous`) and verifies the stored snapshot's checksums and Mac signature again, draining/restarting only that worker and performing the same registration/action check. Repeating an explicit rollback restores the same saved `previous` version; it does not toggle back to a failed candidate. Recover a pending host before rolling back another. Do not remove the pending record to force progress. A normal termination asks the installer to restore the previous version; after a machine crash or SIGKILL the durable record is the recovery path.
 
 ## Retention and cleanup
 
-`~/nativelink/release-state.json` records ownership. Successful deployment keeps the current release, previous release and previous executable/config/service snapshot. It removes older recorded releases/snapshots and the superseded versioned executable only after verifying it still has the recorded digest. Stores recorded from installations replaced by this deploy are eligible only after neither current nor previous references them and only under explicit NativeLink roots. A symlink or unexpected path fails cleanup.
+`~/nativelink/release-state.json` records ownership. Successful deployment keeps the current release, previous release and previous executable/config/service snapshot. Cleanup persists state as each retired snapshot, superseded binary, or release is removed and tolerates already-removed entries so a partial failure cannot wedge later cleanups. It removes older recorded releases/snapshots and the superseded versioned executable only after verifying it still has the recorded digest. Stores recorded from installations replaced by this deploy are eligible only after neither current nor previous references them and only under explicit NativeLink roots. A symlink or unexpected path fails cleanup with a loud warning without rolling back the healthy deploy.
 
 Unknown legacy binaries and old stores are not inferred from names such as `1.6.6`, scanned or deleted. Without a recorded installation relationship the deploy cannot prove it replaced them. Inspect those once under the existing host maintenance runbook. Cleanup never touches Bazel caches, output bases, simulator data, the hub's stores or other applications' directories.
 

@@ -224,8 +224,8 @@ for line in 'MemoryHigh=16G' 'MemoryMax=18G' 'OOMScoreAdjust=300'; do
   grep -q -x -F "$line" "${hw}/nativelink-worker.service.d/memory.conf" ||
     fail "headcrash's memory.conf must contain: ${line}"
 done
-grep -q -F 'nativelink-1.8.6+stale-entry' "${hw}/nativelink-worker.service.d/60-v1.8.conf" ||
-  fail "headcrash's 60-v1.8.conf must start the pinned worker binary"
+grep -q -x -F 'ExecStart=%h/nativelink/nativelink %h/nativelink/worker.json5' "${hw}/nativelink-worker.service.d/60-v1.8.conf" ||
+  fail "headcrash's 60-v1.8.conf must start the installed worker binary"
 grep -q -x -F '        max_inflight_tasks: 12,' "${hw}/worker.json5" ||
   fail "headcrash's worker.json5 must run 12 slots"
 grep -q -F 'cpu_count: { values: ["12"] }' "${hw}/worker.json5" ||

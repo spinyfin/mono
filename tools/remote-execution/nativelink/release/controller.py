@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import shlex
 import socket
@@ -14,7 +15,11 @@ import tempfile
 from bundle import digest, unpack, verify
 from config import inventory
 from health import Scheduler
-from install import save
+from install import RESTORED_EXIT_CODE, save
+
+
+class DeployRestoredError(RuntimeError):
+    """Remote deploy failed, but restored and re-verified the previous worker."""
 
 
 class Transport:
@@ -48,9 +53,18 @@ class Transport:
                             digest(archive), destination])
         return destination
 
-    def install(self, host, command, release, team):
-        self.command(host, ["python3", "-B", release / "runtime/install.py", command,
-                            release, host["name"], team], tunnel=True)
+    def install(self, host, command, release, team, pending_release=None):
+        args = ["python3", "-B", release / "runtime/install.py", command,
+                release, host["name"], team]
+        if pending_release and pending_release != release:
+            args += ["--pending-release", pending_release]
+        try:
+            self.command(host, args, tunnel=True)
+        except subprocess.CalledProcessError as error:
+            if command == "deploy" and error.returncode == RESTORED_EXIT_CODE:
+                raise DeployRestoredError(
+                    f"Deploy failed on {host['name']} and restored the previous worker") from error
+            raise
 
 
 def fleet_ready(scheduler, hosts):
@@ -78,26 +92,69 @@ def rollout(hosts, releases, transport, scheduler, team, state_path):
         release = releases[host["name"]]
         save(state_path, {"host": host["name"], "release": str(release)})
         print(f"--- Deploying {host['name']} from {release}", flush=True)
-        transport.install(host, "deploy", release, team)
+        try:
+            transport.install(host, "deploy", release, team)
+        except DeployRestoredError:
+            state_path.unlink(missing_ok=True)
+            raise
         state_path.unlink()
 
 
-def main():
+def controller_state_dir(fleet):
+    if socket.gethostname().split(".")[0] != fleet["hub"]:
+        raise RuntimeError(f"Run the controller on the NativeLink hub ({fleet['hub']})")
+    uid = os.getuid()
+    if uid == 0:
+        raise RuntimeError(f"Run the controller as {fleet['controller_user']}, not root")
+    account = pwd.getpwuid(uid)
+    expected_user = fleet["controller_user"]
+    if account.pw_name != expected_user:
+        raise RuntimeError(
+            f"Run the controller as {expected_user} (current account is {account.pw_name})")
+    expected_home = Path(account.pw_dir).resolve()
+    if Path.home().resolve() != expected_home:
+        raise RuntimeError(
+            f"HOME ({Path.home()}) must match {expected_user}'s home directory ({expected_home})")
+    return expected_home / "nativelink-release"
+
+
+def rollback_host(fleet, args, transport, state_path):
+    pending = json.loads(state_path.read_text()) if state_path.exists() else None
+    name = args.host or (pending or {}).get("host")
+    if not name:
+        raise ValueError("No pending rollout recorded; pass --host and --release for an explicit rollback")
+    host = next((h for h in fleet["hosts"] if h["name"] == name), None)
+    if not host:
+        raise ValueError(f"Unknown host: {name}")
+    if pending and pending["host"] != name:
+        raise RuntimeError("Recover the pending host before touching another")
+    release = args.release or (pending or {}).get("release")
+    if not release:
+        raise ValueError("--release is required when no interrupted rollout exists")
+    path = Path(release)
+    if path.parent != Path(host["home"]) / "nativelink/releases":
+        raise ValueError("Rollback must name an installed release directory")
+    pending_release = Path(pending["release"]) if pending else None
+    transport.install(host, "recover_pending" if pending else "rollback",
+                      path, args.team, pending_release=pending_release)
+    if pending:
+        state_path.unlink()
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("deploy", "rollback"))
     parser.add_argument("--artifacts", type=Path)
     parser.add_argument("--host")
-    parser.add_argument("--release", help="Installed version directory for one-host rollback")
+    parser.add_argument("--release", help="Installed version directory for one-host rollback or recovery")
     parser.add_argument("--identity", required=True, type=Path)
     parser.add_argument("--known-hosts", required=True, type=Path)
     parser.add_argument("--team", required=True)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     fleet = inventory(Path(__file__).with_name("hosts.json"))
-    if socket.gethostname().split(".")[0] != fleet["hub"]:
-        raise RuntimeError("Run the controller on the NativeLink hub")
+    state_dir = controller_state_dir(fleet)
     if not re.fullmatch(r"[A-Z0-9]{10}", args.team):
         raise ValueError("Expected Apple team ID is required")
-    state_dir = Path.home() / "nativelink-release"
     state_dir.mkdir(exist_ok=True)
     state_path = state_dir / "pending.json"
     with (state_dir / "fleet.lock").open("a") as lock:
@@ -105,20 +162,7 @@ def main():
         transport = Transport(args.identity, args.known_hosts)
         scheduler = Scheduler(fleet["admin"])
         if args.command == "rollback":
-            pending = json.loads(state_path.read_text()) if state_path.exists() else None
-            name = args.host or (pending or {}).get("host")
-            host = next(h for h in fleet["hosts"] if h["name"] == name)
-            if pending and pending["host"] != name:
-                raise RuntimeError("Recover the pending host before touching another")
-            release = (pending or {}).get("release") or args.release
-            if not release:
-                raise ValueError("--release is required when no interrupted rollout exists")
-            path = Path(release)
-            if path.parent != Path(host["home"]) / "nativelink/releases":
-                raise ValueError("Rollback must name an installed release directory")
-            transport.install(host, "recover_pending" if pending else "rollback", path, args.team)
-            if pending:
-                state_path.unlink()
+            rollback_host(fleet, args, transport, state_path)
             return
         if not args.artifacts:
             raise ValueError("--artifacts is required")

@@ -8,6 +8,8 @@ import re
 
 def inventory(path):
     value = json.loads(Path(path).read_text())
+    if not re.fullmatch(r"[a-z][a-z0-9_-]*", value.get("controller_user", "")):
+        raise ValueError("Invalid or missing controller_user")
     names = set()
     for host in value["hosts"]:
         name = host["name"]
@@ -18,6 +20,11 @@ def inventory(path):
             raise ValueError(f"Invalid login user for {name}")
         if host["platform"] not in ("darwin-arm64", "linux-x86_64"):
             raise ValueError(f"Unsupported platform: {host['platform']}")
+        if not re.fullmatch(r"[a-zA-Z0-9._-]+", host.get("hub_host", "")):
+            raise ValueError(f"Invalid hub_host for {name}")
+        if not host["platform"].startswith("darwin") and not isinstance(
+                host.get("remote_cache_compression"), bool):
+            raise ValueError(f"Invalid remote_cache_compression for {name}")
         if host["slots"] <= 0 or host["store_cap"] <= 0:
             raise ValueError(f"Invalid capacity: {name}")
         for key in ("home", "data"):
@@ -33,7 +40,7 @@ def render(host, source):
     if host["platform"].startswith("darwin"):
         text = (source / "com.brianduff.nativelink.plist").read_text()
         for token, value in (("USER_HOME", home), ("WORKER_NAME", host["name"]),
-                             ("HUB_HOST", "rbe.local")):
+                             ("HUB_HOST", host["hub_host"])):
             text = text.replace(token, value)
         plist = plistlib.loads(text.encode())
         env = plist["EnvironmentVariables"]
@@ -45,7 +52,8 @@ def render(host, source):
             "service": plistlib.dumps(plist),
         }
     # The existing Linux config supplies the sandbox, timeouts, stores and
-    # routing. Only the explicitly declared per-host settings differ.
+    # routing. Per-host differences (hub address, compression, slots, cap,
+    # store path) are declared explicitly in hosts.json.
     text = (source / "headcrash-worker/worker.json5").read_text()
     text = text.replace("/mnt/ssd/nativelink-linux-worker/v1.8", host["data"])
     text = text.replace("headcrash", host["name"])
@@ -53,12 +61,12 @@ def render(host, source):
     text = text.replace('cpu_count: { values: ["12"] }',
                         f'cpu_count: {{ values: ["{host["slots"]}"] }}')
     text = text.replace("max_bytes: 150000000000", f"max_bytes: {host['store_cap']}")
-    if host["name"] != "headcrash":
-        text = text.replace("127.0.0.1", "rbe.local")
-        text = text.replace("experimental_remote_cache_compression: false",
-                            "experimental_remote_cache_compression: true")
+    text = text.replace("127.0.0.1", host["hub_host"])
+    compression = "true" if host["remote_cache_compression"] else "false"
+    text = text.replace("experimental_remote_cache_compression: false",
+                        f"experimental_remote_cache_compression: {compression}")
     # A final drop-in changes only ExecStart, retaining every host's existing
-    # resource limits and sandbox sync service.
+    # resource limits and service settings intact.
     service = f"[Service]\nExecStart=\nExecStart={home}/nativelink/nativelink {home}/nativelink/worker.json5\n"
     return {"worker.json5": text.encode(), "service": service.encode()}
 

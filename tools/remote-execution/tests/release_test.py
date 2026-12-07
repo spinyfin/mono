@@ -1,5 +1,6 @@
 """Exercise real files and transaction control with isolated service/scheduler adapters."""
 
+import contextlib
 import copy
 import io
 import json
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import types
 import unittest
 from unittest.mock import Mock, patch
 
@@ -30,17 +32,27 @@ class ReleaseTests(unittest.TestCase):
         self.root = Path(self.temp.name).resolve()
         self.fleet = config.inventory(SOURCE / "release/hosts.json")
 
-    def package(self):
-        binaries = self.root / "bin"
-        binaries.mkdir()
+    def package(self, version="123-" + "a" * 40, content="candidate", destination=None):
+        binaries = self.root / f"bin-{version}"
+        binaries.mkdir(exist_ok=True)
         for name in ("nativelink", "release-probe", "LICENSE"):
-            (binaries / name).write_text("candidate")
-        output = self.root / "artifacts"
-        bundle.pack(REPO, binaries, output, "123-" + "a" * 40, "darwin-arm64")
+            (binaries / name).write_text(content)
+        output = self.root / f"artifacts-{version}"
+        bundle.pack(REPO, binaries, output, version, "darwin-arm64")
         archive = output / "darwin-arm64.tar.gz"
-        release = self.root / "release"
+        release = destination or (self.root / f"release-{version}")
         bundle.unpack(archive, bundle.digest(archive), release)
         return archive, release
+
+    def staged_release(self, host, version, content):
+        release = Path(host["home"]) / "nativelink/releases" / version
+        _, release = self.package(version=version, content=content, destination=release)
+        for name, data in config.render(host, SOURCE).items():
+            (release / "hosts" / host["name"] / name).write_bytes(data)
+        manifest = json.loads((release / "manifest.json").read_text())
+        manifest["files"] = {name: bundle.digest(release / name) for name in manifest["files"]}
+        (release / "manifest.json").write_text(json.dumps(manifest))
+        return release
 
     def test_all_twelve_hosts_preserve_capacity_and_paths(self):
         self.assertEqual(len(self.fleet["hosts"]), 12)
@@ -298,6 +310,254 @@ class ReleaseTests(unittest.TestCase):
                                     env={**env, "NATIVELINK_RELEASE": manual, "DIFF_RESULT": diff})
             self.assertEqual(result.returncode == 0, success, result.stderr)
             self.assertEqual(log.exists(), uploaded)
+
+
+    def test_controller_rejects_wrong_account_and_home_before_touching_state(self):
+        fake_home = self.root / "publisher-home"
+        fake_home.mkdir()
+        other_home = self.root / "bduff-home"
+        other_home.mkdir()
+        wrong_pw = types.SimpleNamespace(pw_name="bduff", pw_dir=str(other_home))
+        good_pw = types.SimpleNamespace(pw_name="nativelink-publisher", pw_dir=str(fake_home))
+        with patch.object(controller.socket, "gethostname", return_value="headcrash"):
+            with patch.object(controller.os, "getuid", return_value=1001), \
+                 patch.object(controller.pwd, "getpwuid", return_value=wrong_pw), \
+                 patch.object(controller.Path, "home", return_value=other_home):
+                with self.assertRaisesRegex(RuntimeError, "nativelink-publisher"):
+                    controller.main(["rollback", "--identity", "/k", "--known-hosts", "/kh",
+                                     "--team", "ABCDE12345"])
+                self.assertFalse((other_home / "nativelink-release").exists())
+            with patch.object(controller.os, "getuid", return_value=0):
+                with self.assertRaisesRegex(RuntimeError, "not root"):
+                    controller.controller_state_dir(self.fleet)
+            with patch.object(controller.os, "getuid", return_value=1002), \
+                 patch.object(controller.pwd, "getpwuid", return_value=good_pw), \
+                 patch.object(controller.Path, "home", return_value=other_home):
+                with self.assertRaisesRegex(RuntimeError, "HOME"):
+                    controller.controller_state_dir(self.fleet)
+            with patch.object(controller.os, "getuid", return_value=1002), \
+                 patch.object(controller.pwd, "getpwuid", return_value=good_pw), \
+                 patch.object(controller.Path, "home", return_value=fake_home):
+                self.assertEqual(controller.controller_state_dir(self.fleet),
+                                 fake_home / "nativelink-release")
+
+    def test_rollback_without_host_or_pending_fails_with_clear_message(self):
+        state = self.root / "pending.json"
+        args = types.SimpleNamespace(host=None, release=None, team="ABCDE12345")
+        with self.assertRaisesRegex(ValueError, "No pending rollout recorded"):
+            controller.rollback_host(self.fleet, args, Mock(), state)
+        args.host = "no-such-host"
+        with self.assertRaisesRegex(ValueError, "Unknown host"):
+            controller.rollback_host(self.fleet, args, Mock(), state)
+
+    def test_failed_deploy_preserves_previous_rollback_target_and_owns_failed_artifacts(self):
+        instance = self.transaction()
+        host = instance.host
+        rel_a = self.staged_release(host, "1-" + "a" * 40, "version-a")
+        rel_b = self.staged_release(host, "2-" + "b" * 40, "version-b")
+        rel_c = self.staged_release(host, "3-" + "c" * 40, "version-c")
+        rel_d = self.staged_release(host, "4-" + "d" * 40, "version-d")
+
+        def make_inst(rel):
+            inst = install.Installation(rel, host, "ABCDE12345", instance.scheduler)
+            inst.signature = Mock()
+            inst.stop = Mock()
+            inst.start = Mock()
+            return inst
+
+        make_inst(rel_a).deploy()
+        inst_b = make_inst(rel_b)
+        inst_b.deploy()
+        snap_a_dir = inst_b.state["previous"]["directory"]
+        self.assertEqual((Path(snap_a_dir) / "nativelink").read_text(), "version-a")
+
+        instance.scheduler.healthy.side_effect = [RuntimeError("c failed"), "restored-b"]
+        inst_c = make_inst(rel_c)
+        with self.assertRaisesRegex(install.RestoredAfterFailure, "c failed"):
+            inst_c.deploy()
+        instance.scheduler.healthy.side_effect = None
+
+        self.assertEqual((instance.root / "nativelink").read_text(), "version-b")
+        saved = json.loads(instance.state_path.read_text())
+        self.assertEqual(saved["version"], "2-" + "b" * 40)
+        self.assertEqual(saved["release"], str(rel_b))
+        self.assertEqual(saved["previous"]["directory"], snap_a_dir)
+        self.assertEqual(saved["previous_release"], str(rel_a))
+        self.assertIn(str(rel_c), saved["owned_releases"])
+        self.assertEqual(len(saved["owned_snapshots"]), 2)
+        restored_snap = next(Path(s["directory"]) for s in saved["owned_snapshots"]
+                             if s["directory"] != snap_a_dir)
+        self.assertTrue(restored_snap.exists())
+
+        # Explicit rollback goes one release back to A, and repeating stays on A.
+        for _ in range(2):
+            make_inst(rel_b).rollback()
+            self.assertEqual((instance.root / "nativelink").read_text(), "version-a")
+
+        # Next successful deploy cleans up the failed candidate release and restored snapshot.
+        make_inst(rel_d).deploy()
+        self.assertFalse(restored_snap.exists())
+        self.assertFalse(rel_c.exists())
+
+    def test_interrupted_deploy_recovery_matches_auto_restore_and_tracks_cleanup(self):
+        instance = self.transaction()
+        host = instance.host
+        rel_a = self.staged_release(host, "1-" + "a" * 40, "version-a")
+        rel_b = self.staged_release(host, "2-" + "b" * 40, "version-b")
+        rel_c = self.staged_release(host, "3-" + "c" * 40, "version-c")
+
+        def make_inst(rel):
+            inst = install.Installation(rel, host, "ABCDE12345", instance.scheduler)
+            inst.signature = Mock()
+            inst.stop = Mock()
+            inst.start = Mock()
+            return inst
+
+        make_inst(rel_a).deploy()
+        inst_b = make_inst(rel_b)
+        inst_b.deploy()
+        snap_a_dir = inst_b.state["previous"]["directory"]
+
+        # Simulate a SIGKILL after saving pending snapshot during deploy of C.
+        inst_c = make_inst(rel_c)
+        snap_b, _ = inst_c.snapshot()
+        inst_c.state["pending"] = snap_b
+        inst_c.state["pending_release"] = str(rel_c)
+        install.save(inst_c.state_path, inst_c.state)
+        (instance.root / "nativelink").write_text("partial-c")
+
+        make_inst(rel_c).recover_pending()
+        self.assertEqual((instance.root / "nativelink").read_text(), "version-b")
+        saved = json.loads(instance.state_path.read_text())
+        self.assertNotIn("pending", saved)
+        self.assertEqual(saved["version"], "2-" + "b" * 40)
+        self.assertEqual(saved["release"], str(rel_b))
+        self.assertEqual(saved["previous"]["directory"], snap_a_dir)
+        self.assertEqual(saved["previous_release"], str(rel_a))
+        self.assertIn(str(rel_c), saved["owned_releases"])
+        self.assertTrue(any(s["directory"] == snap_b["directory"]
+                            for s in saved["owned_snapshots"]))
+
+        # Further explicit rollback restores A, and repeating stays on A.
+        for _ in range(2):
+            make_inst(rel_b).rollback()
+            self.assertEqual((instance.root / "nativelink").read_text(), "version-a")
+
+    def test_cleanup_error_does_not_fail_healthy_deploy_or_wedge_later_cleanups(self):
+        instance = self.transaction()
+        host = instance.host
+        rel_a = self.staged_release(host, "1-" + "a" * 40, "version-a")
+        rel_b = self.staged_release(host, "2-" + "b" * 40, "version-b")
+        rel_c = self.staged_release(host, "3-" + "c" * 40, "version-c")
+
+        def make_inst(rel):
+            inst = install.Installation(rel, host, "ABCDE12345", instance.scheduler)
+            inst.signature = Mock()
+            inst.stop = Mock()
+            inst.start = Mock()
+            return inst
+
+        make_inst(rel_a).deploy()
+        old_bin = instance.root / "nativelink-legacy"
+        old_bin.write_text("original")
+        state = json.loads(instance.state_path.read_text())
+        state["superseded_binaries"] = [{"path": str(old_bin), "sha256": bundle.digest(old_bin)}]
+        install.save(instance.state_path, state)
+        old_bin.write_text("tampered")
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            make_inst(rel_b).deploy()
+        self.assertIn("WARNING: post-deploy cleanup failed", stderr.getvalue())
+        self.assertEqual((instance.root / "nativelink").read_text(), "version-b")
+        saved = json.loads(instance.state_path.read_text())
+        # Earlier snapshot cleanup was already persisted before the superseded binary error.
+        self.assertEqual(len(saved["owned_snapshots"]), 1)
+
+        # Fix the binary and also simulate an already-removed snapshot entry; cleanup must not wedge.
+        old_bin.unlink()
+        missing_snap = {"directory": str(instance.root / "release-snapshots/already-gone"),
+                        "data": host["data"], "version": "old", "files": {}}
+        saved["owned_snapshots"].append(missing_snap)
+        install.save(instance.state_path, saved)
+        make_inst(rel_c).deploy()
+        final_state = json.loads(instance.state_path.read_text())
+        self.assertEqual(len(final_state["owned_snapshots"]), 1)
+        self.assertEqual(final_state["superseded_binaries"], [])
+
+    def test_rollout_clears_fence_on_restored_failure_and_keeps_fence_on_unrecovered_failure(self):
+        hosts = self.fleet["hosts"][:2]
+        paths = {h["name"]: Path("/release") for h in hosts}
+        state = self.root / "pending.json"
+        transport = Mock()
+        transport.install.side_effect = [None, None, controller.DeployRestoredError("restored")]
+        with patch.object(controller, "fleet_ready"):
+            with self.assertRaises(controller.DeployRestoredError):
+                controller.rollout(hosts, paths, transport, Mock(), "team", state)
+            self.assertFalse(state.exists())
+
+    def test_hosts_declare_hub_host_and_compression_and_preflight_prints_config_diff(self):
+        headcrash = next(h for h in self.fleet["hosts"] if h["name"] == "headcrash")
+        empiricist = next(h for h in self.fleet["hosts"] if h["name"] == "empiricist")
+        self.assertIn(b"127.0.0.1", config.render(headcrash, SOURCE)["worker.json5"])
+        self.assertIn(b"experimental_remote_cache_compression: false",
+                      config.render(headcrash, SOURCE)["worker.json5"])
+        self.assertIn(b"rbe.local", config.render(empiricist, SOURCE)["worker.json5"])
+        self.assertIn(b"experimental_remote_cache_compression: true",
+                      config.render(empiricist, SOURCE)["worker.json5"])
+        custom = copy.deepcopy(empiricist)
+        custom["hub_host"] = "hub.custom.lan"
+        custom["remote_cache_compression"] = False
+        rendered = config.render(custom, SOURCE)["worker.json5"]
+        self.assertIn(b"hub.custom.lan", rendered)
+        self.assertIn(b"experimental_remote_cache_compression: false", rendered)
+
+        instance = self.transaction()
+        plist = plistlib.loads(instance.service.read_bytes())
+        plist["EnvironmentVariables"]["NL_HUB_CLIENT_ADDRESS"] = "old-hub.local:50051"
+        instance.service.write_bytes(plistlib.dumps(plist))
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            instance.preflight()
+        output = stdout.getvalue()
+        self.assertIn("preflight config diff on anaplian (service)", output)
+        self.assertIn("-old-hub.local:50051", output.replace("\t", "").replace("<string>", "").replace("</string>", ""))
+        self.assertIn("+rbe.local:50051", output.replace("\t", "").replace("<string>", "").replace("</string>", ""))
+
+    def test_recovery_uses_previous_release_probe_and_controller_accepts_release_override(self):
+        instance = self.transaction()
+        host = instance.host
+        rel_a = self.staged_release(host, "1-" + "a" * 40, "version-a")
+        rel_b = self.staged_release(host, "2-" + "b" * 40, "version-b")
+
+        def make_inst(rel):
+            inst = install.Installation(rel, host, "ABCDE12345", instance.scheduler)
+            inst.signature = Mock()
+            inst.stop = Mock()
+            inst.start = Mock()
+            return inst
+
+        make_inst(rel_a).deploy()
+        instance.scheduler.healthy.reset_mock()
+        instance.scheduler.healthy.side_effect = [RuntimeError("b broken"), "restored-a"]
+        with self.assertRaises(install.RestoredAfterFailure):
+            make_inst(rel_b).deploy()
+        # First healthy() checked candidate B with B's probe; recovery checked A with A's probe.
+        self.assertEqual(instance.scheduler.healthy.call_args_list[0].args[1], rel_b / "release-probe")
+        self.assertEqual(instance.scheduler.healthy.call_args_list[1].args[1], rel_a / "release-probe")
+
+        # Controller honors --release override while pending.json exists.
+        state = self.root / "pending.json"
+        pending_rel = Path(self.fleet["hosts"][0]["home"]) / ("nativelink/releases/2-" + "b" * 40)
+        good_rel = Path(self.fleet["hosts"][0]["home"]) / ("nativelink/releases/1-" + "a" * 40)
+        install.save(state, {"host": self.fleet["hosts"][0]["name"], "release": str(pending_rel)})
+        transport = Mock()
+        args = types.SimpleNamespace(host=None, release=str(good_rel), team="ABCDE12345")
+        controller.rollback_host(self.fleet, args, transport, state)
+        transport.install.assert_called_once_with(
+            self.fleet["hosts"][0], "recover_pending", good_rel, "ABCDE12345",
+            pending_release=pending_rel)
+        self.assertFalse(state.exists())
 
 
 if __name__ == "__main__":

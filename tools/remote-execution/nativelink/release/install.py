@@ -1,6 +1,8 @@
 """One host's verified install, rollback and bounded release retention."""
 
 import argparse
+import copy
+import difflib
 import fcntl
 import json
 import os
@@ -12,12 +14,19 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 
 from bundle import digest, verify
 from config import capacity, inventory
 from health import Scheduler
+
+RESTORED_EXIT_CODE = 75
+
+
+class RestoredAfterFailure(RuntimeError):
+    """Deploy failed, but the previous installation was restored and verified."""
 
 
 def run(*args):
@@ -40,8 +49,9 @@ def save(path, value):
 
 
 class Installation:
-    def __init__(self, release, host, team, scheduler):
+    def __init__(self, release, host, team, scheduler, pending_release=None):
         self.release = release
+        self.pending_release = pending_release or release
         self.host = host
         self.team = team
         self.scheduler = scheduler
@@ -81,6 +91,25 @@ class Installation:
             raise RuntimeError(f"Active binary is outside the NativeLink install directory: {binary}")
         return binary
 
+    def print_config_diff(self):
+        files = self.release / "hosts" / self.host["name"]
+        for candidate in sorted(files.iterdir()):
+            name = candidate.name
+            installed = self.service if name == "service" else self.root / name
+            old_lines = (installed.read_text().splitlines(keepends=True)
+                         if installed.exists() else [])
+            new_lines = candidate.read_text().splitlines(keepends=True)
+            fromfile = (f"installed:{installed}" if installed.exists()
+                        else f"installed:{installed} (missing)")
+            diff = list(difflib.unified_diff(
+                old_lines, new_lines, fromfile=fromfile, tofile=f"rendered:{name}",
+            ))
+            if diff:
+                print(f"--- preflight config diff on {self.host['name']} ({name})", flush=True)
+                print("".join(diff), end="" if diff[-1].endswith("\n") else "\n", flush=True)
+            else:
+                print(f"preflight config unchanged on {self.host['name']}: {name}", flush=True)
+
     def preflight(self):
         if self.root.resolve() != self.root:
             raise RuntimeError("NativeLink install directory must not traverse symlinks")
@@ -100,6 +129,7 @@ class Installation:
         self.scheduler.worker(self.host)
         if not self.mac and not os.access(self.root / "action-sandbox.sh", os.X_OK):
             raise RuntimeError("Linux action sandbox is missing")
+        self.print_config_diff()
         return manifest
 
     def stop(self):
@@ -172,7 +202,33 @@ class Installation:
             raise RuntimeError("Installed service checksum mismatch")
         self.signature(self.root / "nativelink")
 
-    def recover(self, snapshot):
+    def _record_owned(self, state, snapshot=None, release=None):
+        snapshots = list(state.get("owned_snapshots", []))
+        if snapshot and all(s["directory"] != snapshot["directory"] for s in snapshots):
+            snapshots.append(snapshot)
+        state["owned_snapshots"] = snapshots
+        releases = list(state.get("owned_releases", []))
+        if release and str(release) not in releases:
+            releases.append(str(release))
+        state["owned_releases"] = sorted(releases)
+
+    def recovery_probe(self, target_release=None):
+        if target_release:
+            candidate = Path(target_release)
+            try:
+                if (candidate.parent == self.root / "releases"
+                        and not candidate.is_symlink()
+                        and candidate.exists()
+                        and candidate.resolve() == candidate):
+                    verify(candidate)
+                    probe = candidate / "release-probe"
+                    if probe.is_file() and not probe.is_symlink():
+                        return probe
+            except (OSError, ValueError, KeyError):
+                pass
+        return self.release / "release-probe"
+
+    def recover(self, snapshot, probe_release=None):
         directory = self.check_snapshot(snapshot)
         # Drain the candidate if it registered. A disconnected/unhealthy
         # candidate still needs replacement; never proceed to another host.
@@ -187,7 +243,7 @@ class Installation:
         self.stop()
         self.write_installation(directory)
         self.start()
-        self.scheduler.healthy(self.host, self.release / "release-probe", old_id)
+        self.scheduler.healthy(self.host, self.recovery_probe(probe_release), old_id)
 
     def deploy(self):
         manifest = self.preflight()
@@ -203,12 +259,13 @@ class Installation:
             self.scheduler.healthy(self.host, self.release / "release-probe", "")
             return
         previous, binary = self.snapshot()
-        old_state = dict(self.state)
+        old_state = copy.deepcopy(self.state)
         self.state["pending"] = previous
+        self.state["pending_release"] = str(self.release)
         save(self.state_path, self.state)
         try:
             old_id = self.scheduler.drain(self.host)
-        except BaseException:
+        except BaseException as error:
             try:
                 worker = self.scheduler.worker(self.host)
                 released = not worker["is_draining"] and not worker.get("is_paused", False)
@@ -218,6 +275,8 @@ class Installation:
                 self.state = old_state
                 save(self.state_path, self.state)
                 shutil.rmtree(self.check_snapshot(previous))
+                if isinstance(error, Exception):
+                    raise RestoredAfterFailure(str(error)) from error
             raise
         try:
             self.stop()
@@ -229,23 +288,29 @@ class Installation:
                 self.write_installation(staged)
             self.start()
             self.scheduler.healthy(self.host, self.release / "release-probe", old_id)
-        except BaseException:
-            self.recover(previous)
-            self.state = old_state
-            self.state["previous"] = previous
-            self.state["owned_snapshots"] = old_state.get("owned_snapshots", []) + [previous]
-            self.state["owned_releases"] = old_state.get("owned_releases", []) + [str(self.release)]
+        except BaseException as error:
+            self.recover(previous, probe_release=old_state.get("release"))
+            self.state = copy.deepcopy(old_state)
+            self._record_owned(self.state, snapshot=previous, release=self.release)
             save(self.state_path, self.state)
+            if isinstance(error, Exception):
+                raise RestoredAfterFailure(str(error)) from error
             raise
         self.state = {"version": manifest["version"], "release": str(self.release),
                       "previous_release": old_state.get("release"),
-                      "previous": previous, "owned_snapshots": old_state.get("owned_snapshots", []) + [previous],
-                      "owned_releases": old_state.get("owned_releases", []) + [str(self.release)],
-                      "superseded_binaries": old_state.get("superseded_binaries", [])}
+                      "previous": previous,
+                      "owned_snapshots": list(old_state.get("owned_snapshots", [])),
+                      "owned_releases": list(old_state.get("owned_releases", [])),
+                      "superseded_binaries": list(old_state.get("superseded_binaries", []))}
+        self._record_owned(self.state, snapshot=previous, release=self.release)
         if binary != self.root / "nativelink":
             self.state["superseded_binaries"].append({"path": str(binary), "sha256": digest(binary)})
         save(self.state_path, self.state)
-        self.cleanup()
+        try:
+            self.cleanup()
+        except Exception as error:
+            print(f"WARNING: post-deploy cleanup failed on {self.host['name']} "
+                  f"(deployment succeeded): {error}", file=sys.stderr, flush=True)
 
     def rollback(self):
         verify(self.release)
@@ -254,18 +319,29 @@ class Installation:
         if not record:
             raise RuntimeError("No previous installation recorded")
         self.check_snapshot(record)
-        self.recover(record)
+        probe_release = (self.state.get("release") if was_pending
+                         else self.state.get("previous_release"))
+        self.recover(record, probe_release=probe_release)
         self.state.pop("pending", None)
+        pending_release = self.state.pop("pending_release", None)
         self.state["version"] = record["version"]
-        if not was_pending:
+        if was_pending:
+            self._record_owned(self.state, snapshot=record,
+                               release=pending_release or self.pending_release)
+        else:
             self.state["release"] = self.state.get("previous_release")
-        # Keep the same previous snapshot: repeating rollback is safe, never
-        # toggles back to the failed candidate.
+        # Keep the same previous snapshot: repeating an explicit rollback
+        # restores the same saved version and never toggles to the candidate.
         save(self.state_path, self.state)
 
     def recover_pending(self):
         manifest = verify(self.release)
-        if self.state.get("pending") or self.state.get("version") == manifest["version"]:
+        committed_candidate = (
+            self.state.get("release") == str(self.pending_release)
+            or (self.pending_release == self.release
+                and self.state.get("version") == manifest["version"])
+        )
+        if self.state.get("pending") or committed_candidate:
             self.rollback()
         else:
             # The controller may lose the SSH connection before this host
@@ -273,20 +349,26 @@ class Installation:
             # Prove the unchanged baseline is healthy instead of requiring a
             # snapshot that could not have been created yet.
             self.signature(self.active_binary())
-            self.scheduler.healthy(self.host, self.release / "release-probe", "")
+            self.scheduler.healthy(self.host, self.recovery_probe(self.state.get("release")), "")
 
     def cleanup(self):
-        keep = self.state["previous"]["directory"]
-        retained = []
-        for record in self.state["owned_snapshots"]:
+        keep = (self.state.get("previous") or {}).get("directory")
+        for record in list(self.state.get("owned_snapshots", [])):
             if record["directory"] == keep:
-                retained.append(record)
                 continue
-            directory = self.check_snapshot(record)
-            self.cleanup_store(record["data"])
-            shutil.rmtree(directory)
-        self.state["owned_snapshots"] = retained
-        for record in self.state["superseded_binaries"]:
+            directory = Path(record["directory"])
+            if directory.parent != self.root / "release-snapshots" or directory.is_symlink():
+                raise RuntimeError("Invalid rollback snapshot directory")
+            if directory.exists():
+                directory = self.check_snapshot(record)
+                self.cleanup_store(record["data"])
+                shutil.rmtree(directory)
+            self.state["owned_snapshots"] = [
+                s for s in self.state.get("owned_snapshots", [])
+                if s["directory"] != record["directory"]
+            ]
+            save(self.state_path, self.state)
+        for record in list(self.state.get("superseded_binaries", [])):
             path = Path(record["path"])
             if path.parent != self.root or path.is_symlink() or path.name == "nativelink":
                 raise RuntimeError("Unsafe superseded binary path")
@@ -294,26 +376,32 @@ class Installation:
                 if digest(path) != record["sha256"]:
                     raise RuntimeError(f"Superseded binary changed since deployment: {path}")
                 path.unlink()
-        self.state["superseded_binaries"] = []
-        keep_releases = {self.state["release"], self.state.get("previous_release")}
-        retained_releases = []
-        for name in set(self.state["owned_releases"]):
-            path = Path(name)
+            self.state["superseded_binaries"] = [
+                b for b in self.state.get("superseded_binaries", [])
+                if b["path"] != record["path"]
+            ]
+            save(self.state_path, self.state)
+        keep_releases = {self.state.get("release"), self.state.get("previous_release")}
+        for name in sorted(set(self.state.get("owned_releases", []))):
             if name in keep_releases:
-                retained_releases.append(name)
-            else:
-                if path.parent != self.root / "releases" or path.resolve() != path:
-                    raise RuntimeError("Unsafe retired release path")
-                if path.exists():
-                    verify(path)
-                    shutil.rmtree(path)
-        self.state["owned_releases"] = sorted(retained_releases)
-        save(self.state_path, self.state)
+                continue
+            path = Path(name)
+            if (path.parent != self.root / "releases" or path.is_symlink()
+                    or (path.exists() and path.resolve() != path)):
+                raise RuntimeError("Unsafe retired release path")
+            if path.exists():
+                verify(path)
+                shutil.rmtree(path)
+            self.state["owned_releases"] = sorted(
+                r for r in set(self.state.get("owned_releases", [])) if r != name
+            )
+            save(self.state_path, self.state)
 
     def cleanup_store(self, name):
         # Only paths captured from an installation this deploy replaced are
         # eligible. Current and rollback stores are always retained.
-        if name in {self.host["data"], self.state["previous"]["data"]}:
+        prev_data = (self.state.get("previous") or {}).get("data")
+        if name in {self.host["data"], prev_data}:
             return
         path = Path(name)
         allowed = {self.root, Path(self.host["home"]) / "nativelink-data",
@@ -331,6 +419,7 @@ def main():
     parser.add_argument("host")
     parser.add_argument("team")
     parser.add_argument("--admin", default="http://127.0.0.1:19781")
+    parser.add_argument("--pending-release", type=Path, default=None)
     args = parser.parse_args()
     host = next(h for h in inventory(args.release / "hosts.json")["hosts"] if h["name"] == args.host)
     expected = "Darwin" if host["platform"].startswith("darwin") else "Linux"
@@ -348,8 +437,15 @@ def main():
             raise RuntimeError(f"Interrupted by signal {signum}; restoring previous worker")
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(sig, interrupted)
-        install = Installation(args.release.resolve(), host, args.team, Scheduler(args.admin))
-        getattr(install, args.command)()
+        pending_release = args.pending_release.resolve() if args.pending_release else None
+        install = Installation(args.release.resolve(), host, args.team, Scheduler(args.admin),
+                               pending_release=pending_release)
+        try:
+            getattr(install, args.command)()
+        except RestoredAfterFailure as error:
+            print(f"{args.command} failed and restored previous worker on {host['name']}: {error}",
+                  file=sys.stderr, flush=True)
+            sys.exit(RESTORED_EXIT_CODE)
         print(f"{args.command} succeeded: {host['name']}", flush=True)
 
 
