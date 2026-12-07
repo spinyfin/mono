@@ -194,6 +194,9 @@ impl BgCoordinatorDispatcher {
     pub async fn drain(&self, session: &Session) -> Result<bool> {
         let events = self.db.active_bg_coordinator_events()?;
         let idle = session.service.is_idle().await?;
+        if self.notify_withdrawal(session, idle).await? {
+            return Ok(false);
+        }
         for event in events
             .iter()
             .filter(|event| event.state == GatekeeperEventState::Evaluating)
@@ -231,9 +234,10 @@ impl BgCoordinatorDispatcher {
             let generation = boss_engine_coordinator_chat::GenerationStore::new(self.generations.clone())
                 .open(&session.record.generation_id)?;
             for record in read_intent_file_if_exists(&generation.intent_path())?.into_iter().rev() {
-                if let IntentRecordKind::Queued { intent_id, text, .. } = record.kind
-                    && let Some(event_id) = prompt_event_id(&text)
-                {
+                if let IntentRecordKind::Queued { intent_id, text, .. } = record.kind {
+                    let Some(event_id) = prompt_event_id(&text) else {
+                        return Ok(false);
+                    };
                     if self.within_post_resolution_grace(event_id)? {
                         return Ok(false);
                     }
@@ -254,6 +258,41 @@ impl BgCoordinatorDispatcher {
             self.deliver(session, &claimed).await?;
         }
         Ok(false)
+    }
+
+    async fn notify_withdrawal(&self, session: &Session, idle: bool) -> Result<bool> {
+        let generation = boss_engine_coordinator_chat::GenerationStore::new(self.generations.clone())
+            .open(&session.record.generation_id)?;
+        let latest = read_intent_file_if_exists(&generation.intent_path())?
+            .into_iter()
+            .rev()
+            .find_map(|record| match record.kind {
+                IntentRecordKind::Queued { intent_id, text, .. } => Some((intent_id, text)),
+                _ => None,
+            });
+        let Some((intent_id, text)) = latest else {
+            return Ok(false);
+        };
+        let Some(event_id) = prompt_event_id(&text) else {
+            return Ok(false);
+        };
+        let Some(event) = self.db.get_gatekeeper_event(event_id)? else {
+            return Ok(false);
+        };
+        if event.disposition != Some(GatekeeperDisposition::QuestionWithdrawn) {
+            return Ok(false);
+        }
+        self.observer.bind(None);
+        if !idle {
+            self.cancel_intent(session, intent_id).await?;
+        }
+        // Durable queue acceptance also records delivery across engine restarts.
+        // This informational turn deliberately carries no mutation binding.
+        session.service.queue_engine_prompt(format!(
+            "Gatekeeper event {event_id} is terminal: {}. Stop resolving this event; no further action is required.",
+            event.decision_summary.as_deref().unwrap_or("question withdrawn: unknown reason"),
+        )).await?;
+        Ok(true)
     }
 
     pub(super) async fn deliver(&self, session: &Session, event: &GatekeeperEvent) -> Result<()> {

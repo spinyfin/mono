@@ -8,6 +8,39 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[tokio::test]
+async fn dispatcher_notifies_withdrawn_turn_once_and_revokes_its_binding() {
+    let f = Fixture::new();
+    let session = f.host().launch().await.unwrap();
+    let dispatcher = f.dispatcher();
+    let event = f.event("Question to withdraw");
+    dispatcher.drain(&session).await.unwrap();
+    let (request, _) = f.wait_prompt().await;
+    f.db.mark_gatekeeper_event_resolved(
+        &event,
+        boss_protocol::GatekeeperDisposition::QuestionWithdrawn,
+        Some("question withdrawn: task_not_parkable"),
+        None,
+    )
+    .unwrap();
+    f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(request);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !session.service.is_idle().await.unwrap() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    dispatcher.drain(&session).await.unwrap();
+    eventually(|| f.prompts().len() == 2).await;
+    let notice = &f.prompts()[1].1;
+    assert!(notice.contains("question withdrawn: task_not_parkable"), "{notice}");
+    assert!(notice.contains("terminal"), "{notice}");
+    assert!(dispatcher::prompt_event_id(notice).is_none());
+    dispatcher.drain(&session).await.unwrap();
+    assert_eq!(f.prompts().len(), 2);
+}
+
 #[test]
 fn rotation_requires_an_empty_idle_generation() {
     use std::time::Duration;

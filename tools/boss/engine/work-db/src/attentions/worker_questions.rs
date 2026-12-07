@@ -4,6 +4,22 @@ use boss_protocol::{
     FileCountBypassSpec, OperatorAnswerType, OperatorQuestion, OperatorQuestionRecord, OperatorQuestionView,
 };
 
+/// A new declaration replaces this execution's earlier fallback decision.
+pub(crate) fn dismiss_superseded_in_tx(conn: &Connection, execution_id: &str) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT g.id FROM attention_groups g JOIN operator_questions q
+         ON g.grouping_key = 'worker_question|' || q.execution_id || '|' || q.id
+         WHERE q.execution_id = ?1 AND g.state NOT IN ('actioned', 'dismissed')",
+    )?;
+    let ids = stmt
+        .query_map([execution_id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in ids {
+        super::lifecycle::dismiss_group_in_tx(conn, &id, "declaration_superseded", &now_string())?;
+    }
+    Ok(())
+}
+
 /// Whether a successor continues the PR covered by the original question.
 pub(super) enum QuestionSuccessor {
     Revision,

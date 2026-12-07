@@ -10,6 +10,26 @@ final class GatekeeperDigestTests: XCTestCase {
 
     // MARK: - Zero-state hiding, normal counts, and degraded passthrough
 
+    func testWithdrawnQuestionIsTerminalWithoutDegradedPassthrough() {
+        let event = makeDetail(
+            id: "gk_withdrawn", createdAt: Int(referenceNow.timeIntervalSince1970) - 60,
+            disposition: GatekeeperDisposition(rawValue: "question_withdrawn"),
+            decisionSummary: "question withdrawn: dependency_already_linked"
+        )
+        XCTAssertEqual(event.event.statusBadgeLabel, "Withdrawn: the task already waits on that prerequisite")
+        XCTAssertFalse(event.event.isPassthrough)
+        let summary = GatekeeperDigestSummary.compute(from: [event], window: .hours24, now: referenceNow)
+        XCTAssertEqual(summary.total, 1)
+        XCTAssertEqual(summary.bypassed, 0)
+        XCTAssertFalse(GatekeeperDigestChrome.isDegraded(summary24h: summary, isUnhealthy: false))
+        XCTAssertTrue(GatekeeperDigestChrome.filteredEvents(
+            from: [event], window: .hours24, filter: .bypassed, now: referenceNow
+        ).isEmpty)
+        XCTAssertEqual(GatekeeperDigestChrome.filteredEvents(
+            from: [event], window: .hours24, filter: .all, now: referenceNow
+        ).count, 1)
+    }
+
     func testZeroEventsAndHealthyHidesToolbarButton() {
         let summary = GatekeeperDigestSummary.compute(from: [], window: .hours24, now: referenceNow)
         XCTAssertEqual(summary.total, 0)
@@ -744,7 +764,8 @@ final class GatekeeperDigestTests: XCTestCase {
         workItemID: String = "task_1",
         createdAt: Int,
         state: GatekeeperEventState = .resolved,
-        disposition: GatekeeperDisposition? = .answered
+        disposition: GatekeeperDisposition? = .answered,
+        decisionSummary: String? = nil
     ) -> GatekeeperEventDetail {
         GatekeeperEventDetail(
             event: GatekeeperEvent(
@@ -758,7 +779,7 @@ final class GatekeeperDigestTests: XCTestCase {
                 taskDescriptionSHA256: "sha",
                 taskSnapshotUpdatedAt: String(createdAt - 10),
                 triggerKind: .operatorQuestion,
-                decisionSummary: "Summary for \(id)",
+                decisionSummary: decisionSummary ?? "Summary for \(id)",
                 disposition: disposition,
                 operatorQuestionID: nil,
                 proposalID: nil,

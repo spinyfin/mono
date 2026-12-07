@@ -180,7 +180,7 @@ pub(crate) async fn run(command: GatekeeperCommand, ctx: &RunContext) -> Result<
             if notes_only {
                 serde_json::json!({"notes": digest.notes})
             } else {
-                serde_json::to_value(digest).map_err(CliError::internal)?
+                digest_value(&digest)?
             }
         }
         FrontendEvent::GatekeeperNotesWritten => serde_json::json!({"written": true}),
@@ -201,10 +201,53 @@ pub(crate) async fn run(command: GatekeeperCommand, ctx: &RunContext) -> Result<
     })
 }
 
+fn digest_value(digest: &boss_protocol::GatekeeperDigest) -> Result<serde_json::Value, CliError> {
+    let mut value = serde_json::to_value(digest).map_err(CliError::internal)?;
+    for (row, detail) in value["events"]
+        .as_array_mut()
+        .expect("digest events")
+        .iter_mut()
+        .zip(&digest.events)
+    {
+        row["event"]["status_label"] = detail.event.status_label().into();
+    }
+    Ok(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn digest_reports_withdrawal_with_plain_reason_and_no_passthrough() {
+        let event = boss_protocol::GatekeeperEvent::builder()
+            .id("gk_withdrawn")
+            .work_item_id("task_example")
+            .product_id("prod_example")
+            .execution_id("exec_example")
+            .trigger_kind(boss_protocol::GatekeeperTriggerKind::OperatorQuestion)
+            .original_payload_json("{}")
+            .task_snapshot_updated_at("1")
+            .task_description_sha256("sha")
+            .state(boss_protocol::GatekeeperEventState::Resolved)
+            .disposition(boss_protocol::GatekeeperDisposition::QuestionWithdrawn)
+            .decision_summary("question withdrawn: dependency_already_linked")
+            .created_at("1")
+            .resolved_at("2")
+            .build();
+        let digest = boss_protocol::GatekeeperDigest {
+            events: vec![boss_protocol::GatekeeperEventDetail { event, actions: vec![] }],
+            notes: String::new(),
+        };
+        let value = digest_value(&digest).unwrap();
+        assert_eq!(value["events"][0]["event"]["disposition"], "question_withdrawn");
+        assert_eq!(
+            value["events"][0]["event"]["status_label"],
+            "Withdrawn: the task already waits on that prerequisite"
+        );
+        assert!(!value.to_string().contains("passthrough"));
+    }
 
     fn parse(arguments: &[&str]) -> GatekeeperCommand {
         let cli = crate::commands::Cli::try_parse_from(arguments).unwrap();

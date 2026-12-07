@@ -1331,6 +1331,7 @@ fn apply_run_done(
         && payload.question.is_none()
         && super::conflict_mismatch::execution_has_open_mismatch_question(tx, execution_id)?;
     if !preserve_mismatch_question {
+        super::attentions::worker_questions::dismiss_superseded_in_tx(tx, execution_id)?;
         tx.execute(
             "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'declaration_superseded'
              WHERE execution_id = ?1 AND status IN ('open', 'pending_gatekeeper')",
@@ -1349,7 +1350,9 @@ fn apply_run_done(
     if let Some(question) = &stored_question {
         // Over-limit splits are applied after the execution becomes terminal; storing an
         // open question here would offer a file-count bypass, which is not a real choice.
-        if question.answer_type.over_limit_split().is_none() {
+        if question.answer_type.over_limit_split().is_none()
+            && !crate::prerequisite_edge_resolution::answer_existing_link(tx, execution_id, proposal_id, question)?
+        {
             let is_confirmation = super::finding_confirmation::is_confirmation_decision(question);
             // Non-worker engine gates (finding confirmation, over-limit split, conflict
             // mismatch) bypass the background coordinator unchanged.

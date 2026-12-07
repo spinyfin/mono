@@ -88,6 +88,7 @@ enum GatekeeperDisposition: Equatable, Hashable, Sendable {
     case forwarded
     case raisedCard
     case supersededByOperator
+    case questionWithdrawn
     case passthroughUnavailable
     case passthroughTimeout
     case passthroughLoopCap
@@ -102,6 +103,7 @@ enum GatekeeperDisposition: Equatable, Hashable, Sendable {
         case "forwarded": self = .forwarded
         case "raised_card": self = .raisedCard
         case "superseded_by_operator": self = .supersededByOperator
+        case "question_withdrawn": self = .questionWithdrawn
         case "passthrough_unavailable": self = .passthroughUnavailable
         case "passthrough_timeout": self = .passthroughTimeout
         case "passthrough_loop_cap": self = .passthroughLoopCap
@@ -118,6 +120,7 @@ enum GatekeeperDisposition: Equatable, Hashable, Sendable {
         case .forwarded: return "forwarded"
         case .raisedCard: return "raised_card"
         case .supersededByOperator: return "superseded_by_operator"
+        case .questionWithdrawn: return "question_withdrawn"
         case .passthroughUnavailable: return "passthrough_unavailable"
         case .passthroughTimeout: return "passthrough_timeout"
         case .passthroughLoopCap: return "passthrough_loop_cap"
@@ -143,6 +146,7 @@ enum GatekeeperDisposition: Equatable, Hashable, Sendable {
         case .forwarded: return "Forwarded"
         case .raisedCard: return "Raised card"
         case .supersededByOperator: return "Superseded"
+        case .questionWithdrawn: return "Withdrawn"
         case .passthroughUnavailable: return "Bypassed (unavailable)"
         case .passthroughTimeout: return "Bypassed (timeout)"
         case .passthroughLoopCap: return "Bypassed (loop cap)"
@@ -285,7 +289,7 @@ struct GatekeeperEvent: Identifiable, Equatable, Hashable, Sendable {
     let startedAt: String?
 
     var isPassthrough: Bool {
-        state == .passthrough || (disposition?.isPassthrough ?? false)
+        disposition != .questionWithdrawn && (state == .passthrough || (disposition?.isPassthrough ?? false))
     }
 
     var createdDate: Date? {
@@ -297,6 +301,19 @@ struct GatekeeperEvent: Identifiable, Equatable, Hashable, Sendable {
     }
 
     var statusBadgeLabel: String {
+        if disposition == .questionWithdrawn {
+            let reason = (decisionSummary ?? "question withdrawn: unknown reason")
+                .replacingOccurrences(of: "question withdrawn: ", with: "")
+            let readable: String
+            switch reason {
+            case "task_not_parkable": readable = "the task cannot wait for this question"
+            case "dependency_already_linked": readable = "the task already waits on that prerequisite"
+            case "task_deleted": readable = "the task was deleted"
+            case "status_edited", "reason_edited": readable = "the task changed"
+            default: readable = reason.replacingOccurrences(of: "_", with: " ")
+            }
+            return "Withdrawn: \(readable)"
+        }
         if let disposition {
             return disposition.displayLabel
         }
@@ -487,7 +504,7 @@ struct GatekeeperDigestSummary: Equatable, Sendable {
                 case .supersededByOperator: superseded += 1
                 case .passthroughUnavailable, .passthroughTimeout, .passthroughLoopCap, .passthroughRateLimit:
                     bypassed += 1
-                case .unknown:
+                case .questionWithdrawn, .unknown:
                     break
                 }
             } else if event.state.isActive {

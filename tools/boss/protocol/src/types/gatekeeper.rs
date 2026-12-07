@@ -331,6 +331,7 @@ pub enum GatekeeperDisposition {
     RaisedCard,
     SupersededByOperator,
     SupersededByNewerEvent,
+    QuestionWithdrawn,
     PassthroughUnavailable,
     PassthroughTimeout,
     PassthroughLoopCap,
@@ -346,6 +347,7 @@ impl GatekeeperDisposition {
         Self::RaisedCard,
         Self::SupersededByOperator,
         Self::SupersededByNewerEvent,
+        Self::QuestionWithdrawn,
         Self::PassthroughUnavailable,
         Self::PassthroughTimeout,
         Self::PassthroughLoopCap,
@@ -361,6 +363,7 @@ impl GatekeeperDisposition {
             Self::RaisedCard => "raised_card",
             Self::SupersededByNewerEvent => "superseded_by_newer_event",
             Self::SupersededByOperator => "superseded_by_operator",
+            Self::QuestionWithdrawn => "question_withdrawn",
             Self::PassthroughUnavailable => "passthrough_unavailable",
             Self::PassthroughTimeout => "passthrough_timeout",
             Self::PassthroughLoopCap => "passthrough_loop_cap",
@@ -403,6 +406,7 @@ impl std::str::FromStr for GatekeeperDisposition {
             "raised_card" => Ok(Self::RaisedCard),
             "superseded_by_newer_event" => Ok(Self::SupersededByNewerEvent),
             "superseded_by_operator" => Ok(Self::SupersededByOperator),
+            "question_withdrawn" => Ok(Self::QuestionWithdrawn),
             "passthrough_unavailable" => Ok(Self::PassthroughUnavailable),
             "passthrough_timeout" => Ok(Self::PassthroughTimeout),
             "passthrough_loop_cap" => Ok(Self::PassthroughLoopCap),
@@ -626,6 +630,21 @@ impl GatekeeperEvent {
     /// `state` or `state/disposition` used in activity headlines.
     pub fn status_label(&self) -> String {
         match self.disposition {
+            Some(GatekeeperDisposition::QuestionWithdrawn) => {
+                let reason = self
+                    .decision_summary
+                    .as_deref()
+                    .unwrap_or("unknown reason")
+                    .trim_start_matches("question withdrawn: ");
+                let readable = match reason {
+                    "task_not_parkable" => "the task cannot wait for this question".to_owned(),
+                    "dependency_already_linked" => "the task already waits on that prerequisite".to_owned(),
+                    "task_deleted" => "the task was deleted".to_owned(),
+                    "status_edited" | "reason_edited" => "the task changed".to_owned(),
+                    other => other.replace('_', " "),
+                };
+                format!("Withdrawn: {readable}")
+            }
             Some(disposition) => format!("{}/{disposition}", self.state),
             None => self.state.to_string(),
         }

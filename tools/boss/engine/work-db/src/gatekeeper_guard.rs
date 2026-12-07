@@ -121,6 +121,15 @@ impl WorkDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let event = load_event(&tx, &binding.event_id)?;
+        if event.disposition == Some(GatekeeperDisposition::QuestionWithdrawn) {
+            return Err(refuse(
+                GatekeeperRefusal::EventRequired,
+                event
+                    .decision_summary
+                    .as_deref()
+                    .unwrap_or("question withdrawn: unknown reason"),
+            ));
+        }
         check_active_turn(&event, binding)?;
         let task = query_task(&tx, &event.work_item_id)?;
         if task.as_ref().is_none_or(|task| {

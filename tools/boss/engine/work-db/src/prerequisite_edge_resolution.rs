@@ -13,6 +13,47 @@ use boss_protocol::{OperatorAnswer, OperatorAnswerType, OperatorQuestionView};
 /// `answered_by` recorded on a question closed by a matching dependency edge.
 pub const ANSWERED_BY_DEPENDENCY_EDGE: &str = "dependency_edge";
 
+/// An exact existing edge already supplies the decision requested by the worker.
+/// Record that fact before the generic parkability guard rejects dependency waits.
+pub(crate) fn answer_existing_link(
+    conn: &Connection,
+    execution_id: &str,
+    proposal_id: &str,
+    question: &boss_protocol::OperatorQuestion,
+) -> Result<bool> {
+    let OperatorAnswerType::LinkPrerequisiteTask {
+        work_item_id: prerequisite,
+        ..
+    } = &question.answer_type
+    else {
+        return Ok(false);
+    };
+    let execution = query_execution(conn, execution_id).require("execution", execution_id)?;
+    let Some(task) = query_task(conn, &execution.work_item_id)? else {
+        return Ok(false);
+    };
+    if task.deleted_at.is_some()
+        || !(matches!(task.status, TaskStatus::Active | TaskStatus::Todo)
+            || (task.status == TaskStatus::Blocked && task.blocked_reason.as_deref() == Some("dependency")))
+    {
+        return Ok(false);
+    }
+    let linked: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM work_item_dependencies WHERE dependent_id = ?1 AND prerequisite_id = ?2 AND relation = 'blocks')",
+        params![task.id, prerequisite], |row| row.get(0),
+    )?;
+    if !linked {
+        return Ok(false);
+    }
+    conn.execute(
+        "INSERT INTO operator_questions (id, work_item_id, execution_id, proposal_id, question_json, status, answer_json, answered_by, answered_at, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'answered', ?6, 'dependency_edge', ?7, ?7)",
+        params![next_id("oq"), task.id, execution_id, proposal_id, serde_json::to_string(question)?,
+            serde_json::to_string(&OperatorAnswer::YesNo { value: true })?, now_string()],
+    )?;
+    Ok(true)
+}
+
 /// If `dependent_id` has an open link question naming exactly `prerequisite_id`,
 /// answer it Yes and restore `todo`/`autostart` so the subsequent engine
 /// auto-block can park the dependent as `blocked`/`dependency` (or leave it
@@ -52,7 +93,7 @@ pub(crate) fn resolve_matching_link_question(
     let record = conn
         .query_row(
             &format!(
-                "{} WHERE work_item_id = ?1 AND status = 'open'",
+                "{} WHERE work_item_id = ?1 AND status IN ('open', 'pending_gatekeeper') ORDER BY created_at, id LIMIT 1",
                 crate::mappers::OPERATOR_QUESTION_RECORD_SELECT
             ),
             [dependent_id],
@@ -83,7 +124,7 @@ pub(crate) fn resolve_matching_link_question(
     let answer = OperatorAnswer::YesNo { value: true };
     let changed = conn.execute(
         "UPDATE operator_questions SET status = 'answered', answer_json = ?2,
-         answered_by = ?4, answered_at = ?3 WHERE id = ?1 AND status = 'open'",
+         answered_by = ?4, answered_at = ?3 WHERE id = ?1 AND status IN ('open', 'pending_gatekeeper')",
         params![
             record.question.id,
             serde_json::to_string(&answer)?,
@@ -94,6 +135,12 @@ pub(crate) fn resolve_matching_link_question(
     if changed != 1 {
         return Ok(None);
     }
+    conn.execute(
+        "UPDATE gatekeeper_events SET state = 'resolved', disposition = 'answered',
+         decision_summary = 'The task already waits on that prerequisite.', resolved_at = ?2
+         WHERE operator_question_id = ?1 AND state IN ('queued', 'evaluating')",
+        params![record.question.id, now_epoch],
+    )?;
     // Leave `blocked` / `awaiting_operator_answer` and restore `autostart = 1`
     // (cleared when the question parked the task) so the engine auto-block that
     // follows re-parks the task as `blocked` / `dependency` when gated, or
@@ -104,7 +151,7 @@ pub(crate) fn resolve_matching_link_question(
         actor,
         "UPDATE tasks SET status = CASE WHEN status = 'blocked' THEN 'todo' ELSE status END, blocked_reason = NULL, blocked_detail = NULL,
          autostart = 1, last_status_actor = ?2, updated_at = ?3
-         WHERE id = ?1 AND (status = 'active' OR (status = 'blocked' AND blocked_reason = 'awaiting_operator_answer'))",
+         WHERE id = ?1 AND (status = 'active' OR (status = 'blocked' AND blocked_reason IN ('awaiting_operator_answer', 'awaiting_gatekeeper')))",
         params![dependent_id, actor, now_epoch],
     )?;
     tracing::info!(

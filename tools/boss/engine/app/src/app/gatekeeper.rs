@@ -102,6 +102,26 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
         );
         return;
     }
+    // A retired turn no longer has a binding. Preserve its terminal diagnostic
+    // instead of suggesting that retrying another resolution could succeed.
+    if let FrontendRequest::ResolveGatekeeperEvent { event_id, .. } = &request
+        && let Ok(Some(event)) = ctx.work_db.get_gatekeeper_event(event_id)
+        && event.disposition == Some(boss_protocol::GatekeeperDisposition::QuestionWithdrawn)
+    {
+        send_response(
+            &ctx.sink,
+            &ctx.request_id,
+            rejection(
+                Some(event.id),
+                GatekeeperRefusal::EventRequired,
+                event
+                    .decision_summary
+                    .as_deref()
+                    .unwrap_or("question withdrawn: unknown reason"),
+            ),
+        );
+        return;
+    }
     let binding = ctx
         .server_state
         .bg_coordinator_event
