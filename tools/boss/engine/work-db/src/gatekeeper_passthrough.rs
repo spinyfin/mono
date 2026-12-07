@@ -138,7 +138,11 @@ fn materialize_existing_question_card_in_tx(
     }
 
     let promotable = status == "pending_gatekeeper"
-        || (status == "withdrawn" && withdrawn_reason.as_deref() == Some("task_not_parkable"));
+        || (status == "withdrawn"
+            && matches!(
+                withdrawn_reason.as_deref(),
+                Some("task_not_parkable" | "status_edited" | "reason_edited")
+            ));
     if !promotable {
         tracing::error!(
             event_id = %event.id,
@@ -658,23 +662,9 @@ fn extract_passthrough_reason(conn: &Connection, event: &GatekeeperEvent, task: 
 }
 
 fn extract_marker_quoted_reason(marker_line: &str) -> Option<String> {
-    let (_, after) = marker_line.split_once("reason=\"")?;
-    let mut out = String::new();
-    let mut chars = after.chars();
-    let mut escaped = false;
-    for ch in chars.by_ref() {
-        if escaped {
-            out.push(ch);
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == '"' {
-            return (!out.trim().is_empty()).then_some(out);
-        } else {
-            out.push(ch);
-        }
-    }
-    None
+    boss_engine_utils::quoted_field::extract_quoted(marker_line, "reason")
+        .filter(|reason| !reason.trim().is_empty())
+        .map(str::to_owned)
 }
 
 fn extract_marker_field(marker_line: &str, key_eq: &str) -> Option<String> {
@@ -731,7 +721,6 @@ impl WorkDb {
                  FROM gatekeeper_events ge
                  JOIN tasks t ON t.id = ge.work_item_id
                  WHERE ge.state = 'passthrough'
-                   AND ge.result_question_id IS NULL
                    AND t.deleted_at IS NULL
                    AND t.status = 'blocked'
                    AND COALESCE(t.blocked_reason, 'worker_failed') IN (
@@ -745,7 +734,7 @@ impl WorkDb {
                    AND NOT EXISTS (
                        SELECT 1 FROM operator_questions oq
                        WHERE oq.gatekeeper_event_id = ge.id
-                         AND NOT (oq.status = 'withdrawn' AND oq.withdrawn_reason = 'task_not_parkable')
+                         AND NOT (oq.status = 'withdrawn' AND oq.withdrawn_reason IN ('task_not_parkable', 'status_edited', 'reason_edited'))
                    )
                    AND ge.id = (
                        SELECT latest.id
@@ -758,6 +747,7 @@ impl WorkDb {
                        SELECT 1 FROM work_executions newer
                        WHERE newer.work_item_id = t.id
                          AND newer.id != ge.execution_id
+                         AND newer.started_at IS NOT NULL
                          AND CAST(newer.created_at AS INTEGER) > CAST(ge.created_at AS INTEGER)
                    )
                  ORDER BY CAST(ge.created_at AS INTEGER) ASC, ge.id ASC",
@@ -771,14 +761,20 @@ impl WorkDb {
         let mut pending = PendingEvents::new();
         let mut backfilled = Vec::with_capacity(candidate_ids.len());
         for event_id in candidate_ids {
-            let event = tx
-                .query_row(
-                    &format!("{GATEKEEPER_EVENT_SELECT} WHERE id = ?1"),
-                    [&event_id],
-                    map_gatekeeper_event,
-                )
-                .with_context(|| format!("backfill candidate gatekeeper event {event_id} vanished"))?;
-            let outcome = materialize_passthrough_card_in_tx(&tx, &mut pending, &event, &now)?;
+            let Some((event, outcome)) = isolate_card_event(&tx, &mut pending, &event_id, |event_pending| {
+                let event = tx
+                    .query_row(
+                        &format!("{GATEKEEPER_EVENT_SELECT} WHERE id = ?1"),
+                        [&event_id],
+                        map_gatekeeper_event,
+                    )
+                    .with_context(|| format!("backfill candidate gatekeeper event {event_id} vanished"))?;
+                let outcome = materialize_passthrough_card_in_tx(&tx, event_pending, &event, &now)?;
+                Ok((event, outcome))
+            })?
+            else {
+                continue;
+            };
             backfilled.push(
                 GatekeeperPromotionSummary::builder()
                     .event_id(event.id)
@@ -798,5 +794,29 @@ impl WorkDb {
         }
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(backfilled)
+    }
+}
+
+/// A malformed historical event must not roll back healthy cards or publish
+/// side effects from its failed attempt.
+pub(crate) fn isolate_card_event<T>(
+    conn: &Connection,
+    pending: &mut PendingEvents,
+    event_id: &str,
+    materialize: impl FnOnce(&mut PendingEvents) -> Result<T>,
+) -> Result<Option<T>> {
+    conn.execute_batch("SAVEPOINT passthrough_card_event")?;
+    let mut event_pending = PendingEvents::new();
+    match materialize(&mut event_pending) {
+        Ok(value) => {
+            conn.execute_batch("RELEASE passthrough_card_event")?;
+            pending.append(event_pending);
+            Ok(Some(value))
+        }
+        Err(error) => {
+            conn.execute_batch("ROLLBACK TO passthrough_card_event; RELEASE passthrough_card_event")?;
+            tracing::error!(event_id, error = %format!("{error:#}"), "failed to materialize passthrough card; continuing batch");
+            Ok(None)
+        }
     }
 }

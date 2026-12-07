@@ -631,8 +631,8 @@ fn promote_pending_question_to_open_in_tx(
              updated_at = ?3
          WHERE id = ?1
            AND deleted_at IS NULL
-           AND (status IN ('active', 'todo')
-                OR (status = 'blocked' AND blocked_reason IN (?4, 'awaiting_operator_answer')))",
+           AND (status IN ('active', 'todo', 'in_review')
+                OR (status = 'blocked' AND blocked_reason IN (?4, 'awaiting_operator_answer', 'dependency')))",
         params![work_item_id, question_text, now, BLOCKED_REASON_AWAITING_GATEKEEPER,],
     )?;
     Ok(true)
@@ -1958,14 +1958,18 @@ impl WorkDb {
         let mut pending = PendingEvents::new();
         let mut promoted = Vec::with_capacity(overdue_ids.len());
         for event_id in overdue_ids {
-            if let Some(summary) = promote_gatekeeper_event_passthrough_in_tx(
-                &tx,
-                &mut pending,
-                &event_id,
-                GatekeeperDisposition::PassthroughTimeout,
-                &now,
-                Some("evaluation or queue deadline elapsed"),
-            )? {
+            if let Some(Some(summary)) =
+                crate::gatekeeper_passthrough::isolate_card_event(&tx, &mut pending, &event_id, |event_pending| {
+                    promote_gatekeeper_event_passthrough_in_tx(
+                        &tx,
+                        event_pending,
+                        &event_id,
+                        GatekeeperDisposition::PassthroughTimeout,
+                        &now,
+                        Some("evaluation or queue deadline elapsed"),
+                    )
+                })?
+            {
                 promoted.push(summary);
             }
         }
@@ -2027,14 +2031,18 @@ impl WorkDb {
         let mut pending = PendingEvents::new();
         let mut promoted = Vec::with_capacity(active_ids.len());
         for event_id in active_ids {
-            if let Some(summary) = promote_gatekeeper_event_passthrough_in_tx(
-                &tx,
-                &mut pending,
-                &event_id,
-                GatekeeperDisposition::PassthroughUnavailable,
-                &now,
-                Some("background coordinator unavailable"),
-            )? {
+            if let Some(Some(summary)) =
+                crate::gatekeeper_passthrough::isolate_card_event(&tx, &mut pending, &event_id, |event_pending| {
+                    promote_gatekeeper_event_passthrough_in_tx(
+                        &tx,
+                        event_pending,
+                        &event_id,
+                        GatekeeperDisposition::PassthroughUnavailable,
+                        &now,
+                        Some("background coordinator unavailable"),
+                    )
+                })?
+            {
                 promoted.push(summary);
             }
         }

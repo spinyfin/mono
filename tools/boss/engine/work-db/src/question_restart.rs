@@ -83,6 +83,29 @@ pub(crate) fn restart_after_answer_from(
     super::super::description_guard::validate_description_update(&task.description, &description, false)?;
     let actor = attribution.actor;
     let basis = attribution.basis("restart_after_answer");
+    // A helper can ask while the primary PR is in review. Restore that
+    // review hold rather than dispatching a fresh implementation worker.
+    let parked_review: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_status_audit a
+         WHERE a.work_item_id = ?1 AND a.property = 'status'
+           AND a.old_value = 'in_review' AND a.new_value = 'blocked'
+           AND a.basis = 'gatekeeper_passthrough'
+           AND a.id = (SELECT MAX(id) FROM task_status_audit
+                       WHERE work_item_id = ?1 AND property = 'status'))",
+        [&task.id],
+        |row| row.get(0),
+    )?;
+    if parked_review && crate::dispatch_admission::primary_pr_awaits_review(tx, &task.id)? {
+        crate::task_status_audit::execute(
+            tx,
+            &basis,
+            actor,
+            "UPDATE tasks SET description = ?2, status = 'in_review', blocked_reason = NULL,
+             blocked_detail = NULL, autostart = 0, last_status_actor = ?4, updated_at = ?3 WHERE id = ?1",
+            params![task.id, description, now, actor],
+        )?;
+        return Ok(RestartAfterAnswer::none());
+    }
     // Progression consumes its own policy answers; ordinary dispatch must not
     // replace it unless the chosen disposition is an owner-executable "do this,
     // then start" or the owner explicitly selected a `resume` disposition on an

@@ -874,7 +874,13 @@ pub(super) fn apply_item_answer_in_tx(
         suppress_start,
         attribution,
     };
-    if !question.question.execution_id.is_empty() {
+    let passthrough_card: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM operator_questions oq JOIN gatekeeper_events ge
+         ON ge.id = oq.gatekeeper_event_id WHERE oq.id = ?1 AND ge.state = 'passthrough')",
+        [&question.question.id],
+        |row| row.get(0),
+    )?;
+    if passthrough_card && !question.question.execution_id.is_empty() {
         tx.execute(
             "UPDATE work_attention_items
              SET status = 'resolved', resolved_at = ?2
@@ -1262,7 +1268,14 @@ pub(super) fn apply_item_answer_in_tx(
             OperatorAnswerType::MultipleChoice { .. },
         ) => {
             let (value, guidance, _) = choice_answer.choice_parts().expect("guarded multiple choice");
-            stop_live_asking_execution(tx, pending, &mut effect, "operator unblocked work item with guidance")?;
+            if passthrough_card {
+                stop_live_asking_execution(
+                    tx,
+                    pending,
+                    &mut effect,
+                    "passthrough blocker answered; resume work item",
+                )?;
+            }
             let block = crate::proposals::choice_block_with_guidance(&question.question, value, guidance, &timestamp);
             // `ctx.disposition` gates owner-only actions (`archive` / `park`);
             // resolve `resume` directly from the chosen option's structured

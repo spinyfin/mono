@@ -3397,7 +3397,7 @@ fn startup_backfill_creates_cards_for_blocked_passthrough_items_and_is_idempoten
         )
         .unwrap();
         conn.execute(
-            "UPDATE work_executions SET status = 'failed', created_at = '200' WHERE id = ?1",
+            "UPDATE work_executions SET status = 'failed', created_at = '200', started_at = '200' WHERE id = ?1",
             [&new_exec],
         )
         .unwrap();
@@ -3444,3 +3444,6 @@ fn startup_backfill_creates_cards_for_blocked_passthrough_items_and_is_idempoten
         "dismissed backfilled card must never be resurrected on startup"
     );
 }
+
+#[path = "gatekeeper_passthrough_tests.rs"]
+mod passthrough_regressions;
