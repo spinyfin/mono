@@ -16,8 +16,8 @@ use crate::scoped_home::{HostToolPaths, worker_tool_path_directive};
 
 /// Installation source for the Boss-owned `agy` executable. Tests and deployments select a
 /// specific binary; production copies a qualified host binary into the
-/// homes-root `bin/` directory the updater cannot write. The first installation
-/// pins its bytes; later overrides must match the pinned copy.
+/// homes-root `bin/` directory the updater cannot write. Provisioning refreshes
+/// that copy when the installed binary changes.
 pub const AGY_BIN_ENV: &str = "BOSS_AGY_BIN";
 
 /// Host `agy` could not be resolved: `which agy` failed, returned empty, or
@@ -187,7 +187,7 @@ pub fn peek_agy_binary(homes_root: &Path) -> anyhow::Result<PathBuf> {
 }
 
 /// Resolve the Boss-owned `agy` executable, copying a host binary into a
-/// directory the updater cannot write when none is pinned yet.
+/// directory the updater cannot write, refreshing it when the host binary changes.
 pub fn resolve_agy_binary(homes_root: &Path) -> anyhow::Result<PathBuf> {
     if skip_binary_assert() {
         return Ok(homes_root.join("bin/agy"));
@@ -209,31 +209,42 @@ fn resolve_agy_binary_with(
         .custom_flags(libc::O_NOFOLLOW)
         .open(homes_root.join("install.lock"))?;
     lock.lock().context("locking agy installation")?;
-    if !owned.is_file() {
-        let host = crate::scoped_home::nonempty_env(AGY_BIN_ENV)
-            .map(Ok)
-            .unwrap_or_else(find_host_agy)?;
-        if !host.is_file() {
-            return Err(AgyNotInstalled(format!(
-                "agy CLI is not installed ({}); install Antigravity CLI or set {AGY_BIN_ENV}",
-                host.display()
-            ))
-            .into());
-        }
-        install_boss_owned_agy(&host, &owned, &qualify)?;
+    let host = crate::scoped_home::nonempty_env(AGY_BIN_ENV)
+        .map(Ok)
+        .unwrap_or_else(find_host_agy)?;
+    if !host.is_file() {
+        return Err(AgyNotInstalled(format!(
+            "agy CLI is not installed ({}); install Antigravity CLI or set {AGY_BIN_ENV}",
+            host.display()
+        ))
+        .into());
+    }
+    if owned.is_file() {
         assert_protected_binary(&owned)?;
-        QUALIFIED
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(owned.clone(), binary_identity(&owned)?);
-        return Ok(owned);
+    }
+    // Qualify the source even when the staged copy is already qualified. An old
+    // installed CLI must produce an actionable error rather than mask an upgrade.
+    qualify(&host).with_context(|| {
+        let staged = if owned.exists() {
+            read_agy_version(&owned).unwrap_or_else(|err| format!("unavailable ({err:#})"))
+        } else {
+            "missing".to_owned()
+        };
+        format!(
+            "installed agy {} could not be qualified; staged agy {} (version {staged}); \
+             upgrade Antigravity CLI at {} to version {} or newer, or set {AGY_BIN_ENV} to a qualified binary",
+            host.display(),
+            owned.display(),
+            host.display(),
+            MIN_QUALIFIED_AGY_VERSION
+        )
+    })?;
+    // Compare all bytes, including same-version rebuilds, rather than trusting
+    // timestamps preserved by installers. Qualification above also checks version.
+    if !owned.is_file() || fs::read(&host).context("reading installed agy binary")? != fs::read(&owned)? {
+        install_boss_owned_agy(&host, &owned, &qualify)?;
     }
     assert_protected_binary(&owned)?;
-    if let Some(source) = crate::scoped_home::nonempty_env(AGY_BIN_ENV)
-        && fs::read(&source).context("reading agy installation override")? != fs::read(&owned)?
-    {
-        bail!("{AGY_BIN_ENV} override differs from pinned copy {}", owned.display());
-    }
     qualify(&owned)?;
     Ok(owned)
 }
@@ -461,17 +472,13 @@ fn codesign_field<'a>(details: &'a str, key: &str) -> Option<&'a str> {
 }
 
 fn read_agy_version(path: &Path) -> anyhow::Result<String> {
-    let probe_home = path
-        .parent()
-        .and_then(Path::parent)
-        .context("agy version probe directory")?
-        .join(format!(
-            ".version-home-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos()
-        ));
+    let probe_home = std::env::temp_dir().join(format!(
+        ".version-home-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
     fs::create_dir(&probe_home)?;
     let mut command = Command::new(path);
     command
