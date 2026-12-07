@@ -89,6 +89,7 @@ final class WorkCardSnapshotTests: XCTestCase {
         "mergeIntent",
         "mergeBlockingState",
         "mergePopoverStatus",
+        "fileCountAllowance",
         "prMergeableState",
         "conflictResolutionDeferred",
         "reviewGuideLifecycle",
@@ -1050,6 +1051,28 @@ final class WorkCardSnapshotTests: XCTestCase {
                     t.mergePopoverStatus = WorkMergePopoverStatus(
                         summary: "Merge: resolving conflicts", detail: "Boss is fixing the conflict.", tone: "progress"
                     )
+                    return t
+                }
+            ),
+            Case(
+                name: "fileCountAllowance",
+                context: review,
+                base: {
+                    var t = Self.makeTask(
+                        id: "task_1",
+                        status: "in_review",
+                        prURL: "https://github.com/x/y/pull/4"
+                    )
+                    t.fileCountAllowance = WorkFileCountAllowance(
+                        files: 33, limit: 30, executionId: "exec_allowance",
+                        recordedAt: "2026-12-06T17:30:00Z",
+                        summary: "33 / 30 files: within small-overage allowance"
+                    )
+                    return t
+                },
+                mutate: {
+                    var t = $0
+                    t.fileCountAllowance?.summary = "32 / 30 files: within small-overage allowance"
                     return t
                 }
             ),
