@@ -110,7 +110,9 @@ pub fn spawn_bg_coordinator_supervisor(supervisor: Supervisor) -> (watch::Sender
                 // configuration takes effect after a permanent error.
                 retry_at = Instant::now();
                 stop_retrying = false;
-                started = false;
+                if session.is_none() {
+                    started = false;
+                }
                 consecutive_failures = 0;
             }
             if !enabled {

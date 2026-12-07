@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -54,6 +54,7 @@ impl MockHost {
         let serving = shared.clone();
         let handle = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
+                serving.connections.fetch_add(1, Ordering::SeqCst);
                 serve(stream, &serving).await;
             }
         });
@@ -62,6 +63,11 @@ impl MockHost {
             shared,
             handle,
         }
+    }
+
+    /// Total client connections accepted, including reconnects.
+    pub fn connection_count(&self) -> usize {
+        self.shared.connections.load(Ordering::SeqCst)
     }
 
     /// Waits until at least `expected` prompts have reached the host.
@@ -192,6 +198,8 @@ struct WireLog {
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
 struct Shared {
+    #[builder(default)]
+    connections: AtomicUsize,
     log: WireLog,
     prompts: Prompts,
     #[builder(default)]

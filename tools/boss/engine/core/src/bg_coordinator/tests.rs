@@ -612,6 +612,47 @@ fn retrying_supervisor(f: &Fixture) -> (tokio::sync::watch::Sender<bool>, tokio:
 }
 
 #[tokio::test]
+async fn supervisor_keeps_live_session_after_disable_enable_between_polls() {
+    let f = Fixture::new();
+    let event = f.event("keep evaluating through a quick toggle");
+    let (stop, task) = retrying_supervisor(&f);
+    f.wait_prompt().await;
+    let record = f.db.bg_coordinator_record().unwrap().unwrap();
+    let connections = || f.tmux.host.lock().unwrap().as_ref().unwrap().connection_count();
+    let initial_connections = connections();
+    assert!(initial_connections > 0);
+    let passes = f.observer.health_log.lock().unwrap().len();
+
+    // This test uses a single-thread runtime: neither the supervisor nor the
+    // chat service can sample the disabled state between these writes.
+    f.flags.set("background_coordinator", false).unwrap();
+    f.flags.set("background_coordinator", true).unwrap();
+    eventually(|| f.observer.health_log.lock().unwrap().len() >= passes + 3).await;
+
+    assert_eq!(
+        connections(),
+        initial_connections,
+        "a live session must not be adopted again"
+    );
+    assert_eq!(f.tmux.launches.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        f.tmux.token.lock().unwrap().as_deref(),
+        Some(record.spawn_token.as_str())
+    );
+    assert_eq!(
+        f.db.bg_coordinator_record().unwrap().unwrap().generation_id,
+        record.generation_id
+    );
+    let evaluation = f.db.get_gatekeeper_event(&event).unwrap().unwrap();
+    assert_eq!(evaluation.state, GatekeeperEventState::Evaluating);
+    assert_eq!(evaluation.evaluation_attempts, 0);
+    assert!(f.observer.failure.lock().unwrap().is_none());
+    assert!(f.observer.pid.lock().unwrap().is_some());
+    stop.send(true).unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
 async fn supervisor_retries_transient_start_failures_until_success() {
     let f = Fixture::new();
     f.tmux.remaining_launch_failures.store(5, Ordering::SeqCst);
