@@ -46,6 +46,18 @@ final class SettingsWindowConfiguratorTests: XCTestCase {
         reopened.window?.close()
     }
 
+    func testSettingsCaptureTabFlagSelectsEngineAndDefaultsToNil() {
+        XCTAssertEqual(
+            BossSettingsCapture.parseTab(from: ["Boss", "--capture-settings-tab=engine"]),
+            .engine
+        )
+        XCTAssertEqual(
+            BossSettingsCapture.parseTab(from: ["Boss", "--capture-settings-tab", "Engine"]),
+            .engine
+        )
+        XCTAssertNil(BossSettingsCapture.parseTab(from: ["Boss", "--capture-settings"]))
+    }
+
     private func largestScrollSize(_ view: NSView?) -> NSSize {
         guard let view else { return .zero }
         let sizes = view.subviews.map { largestScrollSize($0) }

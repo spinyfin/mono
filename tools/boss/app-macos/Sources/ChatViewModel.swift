@@ -614,7 +614,7 @@ final class ChatViewModel: ObservableObject {
 
     /// Current driver traffic split: how eligible, `standard`-reasoning
     /// implementation work is allocated between the `grok`, `claude`, `codex`,
-    /// and `agy` drivers. Sourced from `driver_traffic_split_result`, fetched
+    /// `agy`, and `agy-3p` drivers. Sourced from `driver_traffic_split_result`, fetched
     /// on Settings-pane appear and confirmed after every
     /// `setDriverTrafficShare` call. This is the configured split;
     /// quota holds do not edit it.

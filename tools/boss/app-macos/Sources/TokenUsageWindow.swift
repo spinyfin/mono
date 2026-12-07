@@ -69,6 +69,9 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
     case overTimeAll = "over-time-all"
     /// Over time tab with the pointer readout on the normalized card.
     case overTimeHover = "over-time-hover"
+    /// Fixture Over time tab grouped by driver, with `agy-3p` as its own
+    /// series and the USD hover showing the subscription note.
+    case overTimeAgy3p = "over-time-agy-3p"
     /// Experiments tab comparing historical `batched_search` Treatment vs Control.
     case experiments = "experiments"
     /// Cold Experiments tab selecting the first entry returned by the engine registry.
@@ -90,7 +93,7 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
 
     var isOverTime: Bool {
         switch self {
-        case .overTime, .overTimeGrouped, .overTimeByKind, .overTimeByArm, .overTimeAll, .overTimeHover: return true
+        case .overTime, .overTimeGrouped, .overTimeByKind, .overTimeByArm, .overTimeAll, .overTimeHover, .overTimeAgy3p: return true
         default: return false
         }
     }
@@ -767,6 +770,13 @@ struct TokenUsageWindow: View {
         }
     }
 
+    private func filterChipLabel(dimension: UsageDimension, value: UsageDimensionValue) -> String {
+        if dimension == .driver {
+            return TokenUsageFormatter.driverGroupLabel(value: value.value, engineLabel: value.label)
+        }
+        return value.label
+    }
+
     private func filterChip(dimension: UsageDimension, value: UsageDimensionValue) -> some View {
         let selected = selectedFilterValues[dimension, default: []].contains(value.value)
         return Button {
@@ -778,14 +788,14 @@ struct TokenUsageWindow: View {
                 selectedFilterValues[dimension] = set
             }
         } label: {
-            Text("\(value.label) \(value.runs)")
+            Text("\(filterChipLabel(dimension: dimension, value: value)) \(value.runs)")
                 .font(.caption)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
                 .background(selected ? Color.accentColor.opacity(0.22) : Color.secondary.opacity(0.12), in: Capsule())
         }
         .buttonStyle(.plain)
-        .help("\(value.label) — \(value.runs) run\(value.runs == 1 ? "" : "s")")
+        .help("\(filterChipLabel(dimension: dimension, value: value)) — \(value.runs) run\(value.runs == 1 ? "" : "s")")
     }
 
     private var stalePill: some View {

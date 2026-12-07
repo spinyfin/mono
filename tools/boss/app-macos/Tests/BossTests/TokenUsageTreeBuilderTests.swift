@@ -339,6 +339,24 @@ final class TokenUsageTreeBuilderTests: XCTestCase {
         XCTAssertEqual(nodes[1].name, "Antigravity")
     }
 
+    func testAgy3pGroupUsesShareLabelWhenEngineLabelIsTheSlug() {
+        let report = sampleReport(
+            tasks: [],
+            groups: [
+                sampleGroup(
+                    dimension: .driver,
+                    value: "agy-3p",
+                    label: "agy-3p",
+                    tasks: [sampleGrokLikeTask(id: "task_agy3p", driver: "agy-3p")]
+                ),
+            ]
+        )
+        let nodes = TokenUsageTree.build(report)
+        XCTAssertEqual(nodes.map(\.name), ["Antigravity (Claude/GPT)"])
+        let execution = nodes[0].children?.first?.children?.first
+        XCTAssertEqual(execution?.driver, "Antigravity (Claude/GPT)")
+    }
+
     func testEndReasonDimensionDecodesAndBuildsHumanReadableGroupsWithOverlapCaveats() throws {
         var overlapTask = sampleGrokLikeTask(id: "task_ov", driver: "claude", name: "Overlapping work", total: 40)
         let overlapCaveat = UsageCaveat(code: "overlapping_execution", detail: "exec_peer")
@@ -423,7 +441,7 @@ final class TokenUsageTreeBuilderTests: XCTestCase {
         XCTAssertFalse(children.isEmpty)
     }
 
-    func testDimensionValuesPassThroughAllFourDrivers() {
+    func testDimensionValuesPassThroughAllFiveDrivers() {
         let values = UsageDimensionValues(
             dimension: .driver,
             values: [
@@ -431,12 +449,17 @@ final class TokenUsageTreeBuilderTests: XCTestCase {
                 UsageDimensionValue(value: "codex", label: "Codex", runs: 3),
                 UsageDimensionValue(value: "grok", label: "Grok", runs: 1),
                 UsageDimensionValue(value: "agy", label: "Antigravity", runs: 1),
+                UsageDimensionValue(value: "agy-3p", label: "agy-3p", runs: 1),
             ]
         )
-        XCTAssertEqual(values.values.map(\.value), ["claude", "codex", "grok", "agy"])
+        XCTAssertEqual(values.values.map(\.value), ["claude", "codex", "grok", "agy", "agy-3p"])
         XCTAssertEqual(Set(values.values.map { TokenUsageFormatter.driverLabel($0.value) }), [
-            "Claude", "Codex", "Grok", "Antigravity",
+            "Claude", "Codex", "Grok", "Antigravity", "Antigravity (Claude/GPT)",
         ])
+        XCTAssertEqual(
+            TokenUsageFormatter.driverGroupLabel(value: "agy-3p", engineLabel: "agy-3p"),
+            "Antigravity (Claude/GPT)"
+        )
     }
 
     func testParseKeepsNullTokenClassesAndUsageUnavailable() throws {

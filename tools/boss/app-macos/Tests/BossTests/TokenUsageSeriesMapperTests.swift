@@ -316,6 +316,35 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
         XCTAssertEqual(mapper.groupLabels, ["Antigravity"])
     }
 
+    func testAgy3pDriverGroupGetsItsOwnLabelSeriesAndSubscriptionUsdNote() {
+        let priced = measurement(usd: 1.5, usdPartial: false)
+        var agy3p = measurement(tokens: 800, cacheWrite: nil, partial: true, usd: 0.8, usdPartial: false)
+        agy3p.subscriptionEstimatedUsd = 0.8
+        let mapper = makeMapper(report(
+            buckets: [(day0, [cell("claude", measurement: priced), cell("agy-3p", measurement: agy3p)])],
+            groups: ["claude", "agy-3p"],
+            groupBy: .driver,
+            labels: ["claude": "claude", "agy-3p": "agy-3p"]
+        ))
+        XCTAssertEqual(mapper.groupLabels, ["Claude", "Antigravity (Claude/GPT)"])
+        XCTAssertEqual(mapper.tokenBarsByGroup().map(\.series), ["Claude", "Antigravity (Claude/GPT)"])
+        XCTAssertEqual(mapper.tokenBarsByGroup().map(\.seriesKey), ["claude", "agy-3p"])
+        XCTAssertEqual(mapper.usdBars().map(\.seriesKey), ["claude", "agy-3p"])
+        XCTAssertTrue(mapper.usdFlags().isEmpty, "a subscription estimate with unreported cache writes is still priced")
+        XCTAssertEqual(
+            mapper.hoverUsd(0).rows.map(\.value),
+            ["est. $1.50", "est. $0.80 (of which $0.80 API-equivalent for subscription drivers)"]
+        )
+        XCTAssertEqual(
+            mapper.hoverUsd(0).rows.map(\.label),
+            ["Claude", "Antigravity (Claude/GPT)"]
+        )
+
+        let fixture = makeMapper(TokenUsageCapture.agy3pFixtureReport())
+        XCTAssertEqual(fixture.groupLabels, ["Claude", "Antigravity (Claude/GPT)"])
+        XCTAssertEqual(fixture.hoverUsd(0).rows.last?.value, "est. $0.80 (of which $0.80 API-equivalent for subscription drivers)")
+    }
+
     func testUnrecordedDriverGroupUsesEngineNotRecordedLabel() {
         let withEngineLabels = makeMapper(report(
             buckets: [(day0, [cell("claude"), cell("(none)")])],
@@ -695,7 +724,7 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
     }
 
     func testOverTimeCaptureScenesParse() {
-        for scene in ["over-time", "over-time-grouped", "over-time-all", "over-time-hover"] {
+        for scene in ["over-time", "over-time-grouped", "over-time-all", "over-time-hover", "over-time-agy-3p"] {
             let parsed = TokenUsageCapture.parseScene(from: ["Boss", "--capture-token-usage-scene=\(scene)"])
             XCTAssertEqual(parsed?.rawValue, scene)
             XCTAssertEqual(parsed?.isOverTime, true)

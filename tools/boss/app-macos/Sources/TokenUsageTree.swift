@@ -316,7 +316,7 @@ enum TokenUsageTree {
         return aggregateNode(
             id: id,
             kind: .group,
-            name: leaf?.label ?? "(group)",
+            name: displayGroupName(leaf),
             kindLabel: leaf?.dimension.pickerLabel ?? "Group",
             measurement: group.measurement,
             children: children.isEmpty ? nil : children,
@@ -895,6 +895,14 @@ enum TokenUsageTree {
         )
         applyMeasurementCredits(&node, measurement)
         return node
+    }
+
+    private static func displayGroupName(_ leaf: UsageGroupKey?) -> String {
+        guard let leaf else { return "(group)" }
+        if leaf.dimension == .driver {
+            return TokenUsageFormatter.driverGroupLabel(value: leaf.value, engineLabel: leaf.label)
+        }
+        return leaf.label
     }
 
     private static func taskTitle(_ task: TaskUsageNode) -> String {

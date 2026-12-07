@@ -6,6 +6,7 @@ import SwiftUI
 /// Optional `--capture-token-usage-scene=tree|grouped|end-reason|capture-boundary|inspector|
 /// by-arm|arm-then-stage|no-experiments|
 /// over-time|over-time-grouped|over-time-by-kind|over-time-by-arm|over-time-all|over-time-hover|
+/// over-time-agy-3p|
 /// experiments|experiments-registry|experiments-per-driver|experiments-sol|experiments-delta-colors|top-runs|credit-row|work-item-cost`
 /// selects which screenshot to take; default is `tree`. The Over time and
 /// Experiments scenes use a taller window so cards fit without scrolling.
@@ -57,6 +58,10 @@ enum TokenUsageCapture {
         let captureScene = Self.scene
         if captureScene == .experimentsDeltaColors {
             scheduleDeltaColorFixture(to: path, after: delay)
+            return
+        }
+        if captureScene == .overTimeAgy3p {
+            scheduleAgy3pSeriesFixture(to: path, after: delay)
             return
         }
         model.startIfNeeded()
@@ -144,6 +149,113 @@ enum TokenUsageCapture {
                 exit(1)
             }
         }
+    }
+
+    /// Host the Over time charts with a fixture series so `agy-3p` labelling
+    /// and the subscription USD note can be captured without live runs.
+    private static func scheduleAgy3pSeriesFixture(to path: String, after delay: TimeInterval) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            let appearance = parseAppearance(from: CommandLine.arguments)
+            NSApp.appearance = appearance
+            let captureWindow = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 1180, height: 1200),
+                styleMask: [.titled, .closable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            captureWindow.title = "Token Usage [agent capture]"
+            captureWindow.appearance = appearance
+            captureWindow.contentView = NSHostingView(
+                rootView: TokenUsageOverTimeView(
+                    report: agy3pFixtureReport(),
+                    loading: false,
+                    estimateUsd: true,
+                    connected: true,
+                    requestedGroupBy: .driver,
+                    initial: TokenUsageOverTimeInitial(
+                        tokensByClass: false,
+                        hover: TokenUsageHover(bucketIndex: 0, card: .usd)
+                    )
+                )
+                .frame(width: 1180, height: 1200)
+                .background(Color(nsColor: .windowBackgroundColor))
+            )
+            window = captureWindow
+            captureWindow.contentView?.layoutSubtreeIfNeeded()
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                do {
+                    try BossWindowCapture.captureWindow(captureWindow, to: path)
+                    NSApp.terminate(nil)
+                } catch {
+                    fputs("token-usage capture failed: \(error)\n", stderr)
+                    exit(1)
+                }
+            }
+        }
+    }
+
+    nonisolated static func agy3pFixtureReport() -> TokenUsageSeriesReport {
+        let day: Int64 = 86_400
+        let start: Int64 = 1_793_577_600
+        func cell(
+            _ group: String,
+            tokens: Int64,
+            usd: Double?,
+            usdPartial: Bool
+        ) -> UsageCell {
+            UsageCell(
+                distinctPrs: 1,
+                executionsCompleted: 1,
+                group: group,
+                measurement: CostMeasurement(
+                    usageUnavailable: [],
+                    tokensPartial: group == "agy-3p",
+                    agentActiveMs: 3_600_000,
+                    cacheCreationTokens: group == "agy-3p" ? nil : 100,
+                    cacheReadTokens: 200,
+                    estimatedUsdPartial: usdPartial,
+                    inputTokens: 400,
+                    outputTokens: 300,
+                    runsMeasured: 2,
+                    runsTotal: 2,
+                    runsUnmeasured: 0,
+                    runsZero: 0,
+                    totalTokens: tokens,
+                    subscriptionEstimatedUsd: group == "agy-3p" ? usd : nil,
+                    estimatedUsd: usd
+                ),
+                ratios: UsageRatios(tokensPerActiveHour: Double(tokens), tokensPerRun: Double(tokens) / 2),
+                tasksCompleted: 1,
+                tasksCompletedCost: .empty,
+                shareOfBucketTotalTokens: tokens == 1_200 ? 0.55 : 0.45
+            )
+        }
+        let claude = cell("claude", tokens: 1_200, usd: 1.5, usdPartial: false)
+        let agy3p = cell("agy-3p", tokens: 1_000, usd: 0.8, usdPartial: false)
+        return TokenUsageSeriesReport(
+            bucketSecs: day,
+            bucketWidth: .day,
+            captureStartEpochS: start,
+            coverage: UsageSeriesCoverage(
+                byCaveat: [],
+                notes: [],
+                runsExcludedFromActiveHour: 0,
+                dataFromEpochS: start,
+                dimensionFromEpochS: start
+            ),
+            generatedAtEpochS: start + day,
+            sinceEpochS: start,
+            spansCaptureBoundary: false,
+            untilEpochS: start + day,
+            buckets: [
+                UsageBucket(startEpochS: start, cells: [claude, agy3p]),
+            ],
+            groups: ["claude", "agy-3p"],
+            pricingGaps: [],
+            groupBy: .driver,
+            groupLabels: ["claude": "claude", "agy-3p": "agy-3p"]
+        )
     }
 
     /// Host the PR Family Outcomes table with a fixture snapshot so delta

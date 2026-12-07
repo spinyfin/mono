@@ -280,8 +280,8 @@ private struct EngineConfigPane: View {
 ///
 /// - there is no "apply" button and no rejected intermediate state;
 /// - every valid split is reachable by repeated single-share edits,
-///   including up to three drivers at 0 — raising a driver to 100 drains
-///   the other three to zero in donor order;
+///   including up to four drivers at 0 — raising a driver to 100 drains
+///   the other four to zero in donor order;
 /// - the engine's hard "shares must sum to exactly 100" rejection is a
 ///   backstop against a hand-written RPC, not something this UI can trip.
 ///
@@ -317,7 +317,7 @@ struct DriverTrafficSplitRow: View {
                             .fill(driver.tint)
                             .frame(width: 8, height: 8)
                         Text(driver.displayName)
-                            .frame(minWidth: 88, alignment: .leading)
+                            .frame(minWidth: 168, alignment: .leading)
                         Text("\(chatModel.driverTrafficSplit.share(for: driver))%")
                             .font(.body.monospacedDigit())
                             .frame(minWidth: 48, alignment: .leading)
@@ -355,7 +355,7 @@ struct DriverTrafficSplitRow: View {
 }
 
 /// The split rendered as one 100%-wide bar, segments in the same
-/// `codex | claude | grok | agy` order the engine lays its bucket line out in, so
+/// `codex | claude | grok | agy | agy-3p` order the engine lays its bucket line out in, so
 /// the picture matches the mechanism. A driver at 0 has a zero-width segment
 /// — visibly absent, which is the point.
 private struct DriverTrafficSplitBar: View {
