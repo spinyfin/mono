@@ -222,7 +222,8 @@ enum TokenUsageCapture {
                     runsUnmeasured: 0,
                     runsZero: 0,
                     totalTokens: tokens,
-                    estimatedUsd: usd
+                    estimatedUsd: usd,
+                    subscriptionEstimatedUsd: group == "agy-3p" ? usd : nil
                 ),
                 ratios: UsageRatios(tokensPerActiveHour: Double(tokens), tokensPerRun: Double(tokens) / 2),
                 tasksCompleted: 1,
@@ -231,7 +232,7 @@ enum TokenUsageCapture {
             )
         }
         let claude = cell("claude", tokens: 1_200, usd: 1.5, usdPartial: false)
-        let agy3p = cell("agy-3p", tokens: 1_000, usd: nil, usdPartial: false)
+        let agy3p = cell("agy-3p", tokens: 1_000, usd: 0.8, usdPartial: false)
         return TokenUsageSeriesReport(
             bucketSecs: day,
             bucketWidth: .day,
