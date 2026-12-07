@@ -109,11 +109,16 @@ impl AgyProcessEnvironment {
         &self.session_settings_path
     }
 
+    pub(crate) fn with_login_keychain(mut self, source: Option<&Path>) -> Self {
+        self.host_tools.login_keychain = source.map(Path::to_path_buf);
+        self
+    }
+
     pub fn provision_home_delegates(&self) -> anyhow::Result<()> {
         self.host_tools.provision_into(&self.process_home)
     }
 
-    pub(super) fn seed_credentials(&self) -> anyhow::Result<()> {
+    pub(crate) fn seed_credentials(&self) -> anyhow::Result<()> {
         super::credentials::seed(
             &self.process_home,
             self.host_tools.login_keychain.as_deref(),

@@ -2562,3 +2562,73 @@ fn driver_auth_failure_clears_only_after_passing_credential_check() {
         "clear_driver_auth_failure_after_check must not create new entries for healthy drivers"
     );
 }
+
+#[test]
+fn agy_routes_share_auth_failure_and_clear_from_either_route() {
+    let (_dir, db) = open_db();
+    for (failed, checked) in [("agy", "agy-3p"), ("agy-3p", "agy")] {
+        db.record_driver_auth_failure(
+            &boss_engine_driver::DriverAuthFailure::new(failed, "Please sign in to view available models"),
+            10_000,
+        )
+        .unwrap();
+        let failures = db.list_driver_auth_failures().unwrap();
+        assert_eq!(failures.len(), 1);
+        assert!(failures.contains_key("agy"));
+        let availability = db.driver_availability().unwrap();
+        for slug in ["agy", "agy-3p"] {
+            assert!(
+                availability
+                    .exclusions
+                    .iter()
+                    .any(|reason| reason.starts_with(&format!("{slug} excluded: authentication failed")))
+            );
+        }
+        let conn = db.connect().unwrap();
+        for select in [available_drivers, available_drivers_for_review_pool] {
+            let selection = select(&conn, &["agy", "agy-3p", "codex"], None).unwrap();
+            assert_eq!(selection.available, vec!["codex"]);
+            assert_eq!(selection.exhausted, vec!["agy", "agy-3p"]);
+        }
+        drop(conn);
+        assert!(
+            db.clear_driver_auth_failure_after_check(
+                checked,
+                &boss_engine_driver::DriverAuthCheckOutcome::Authenticated,
+                10_060,
+            )
+            .unwrap()
+        );
+        assert!(db.list_driver_auth_failures().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn legacy_agy_auth_entries_merge_under_one_credential() {
+    let (_dir, db) = open_db();
+    let conn = db.connect().unwrap();
+    let legacy = serde_json::json!({
+        "agy": {"driver":"agy", "failed_since_epoch_s":100, "last_checked_epoch_s":150, "reason":"old"},
+        "agy-3p": {"driver":"agy-3p", "failed_since_epoch_s":120, "last_checked_epoch_s":200, "reason":"new"}
+    });
+    conn.execute(
+        "INSERT INTO metadata(key,value) VALUES ('driver_auth_failures',?1)",
+        [legacy.to_string()],
+    )
+    .unwrap();
+    drop(conn);
+    let entries = db.list_driver_auth_failures().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries["agy"].failed_since_epoch_s, 100);
+    assert_eq!(entries["agy"].last_checked_epoch_s, 200);
+    assert_eq!(entries["agy"].reason, "new");
+    assert!(
+        db.clear_driver_auth_failure_after_check(
+            "agy-3p",
+            &boss_engine_driver::DriverAuthCheckOutcome::Authenticated,
+            250,
+        )
+        .unwrap()
+    );
+    assert!(db.list_driver_auth_failures().unwrap().is_empty());
+}

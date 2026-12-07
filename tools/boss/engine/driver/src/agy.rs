@@ -205,6 +205,7 @@ impl AgentDriver for AgyDriver {
         // generic "unauthorized", or bare `401`.
         const MARKERS: &[&str] = &[
             "host login keychain is missing",
+            "please sign in to view available models",
             "login keychain bridge is missing",
             "login keychain bridge points to a different host store",
             "login keychain bridge target is unavailable",

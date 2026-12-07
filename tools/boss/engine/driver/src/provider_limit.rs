@@ -615,6 +615,27 @@ mod tests {
     }
 
     #[test]
+    fn codex_and_grok_auth_rejections_are_hard_refusals() {
+        for (driver, errors) in [
+            (
+                "codex",
+                &[
+                    "unexpected status 401",
+                    "401 Unauthorized",
+                    "your refresh token was already used",
+                    "your refresh token has already been used",
+                ][..],
+            ),
+            ("grok", &["Error code: 401", "HTTP 401", "authentication failed"][..]),
+        ] {
+            for error in errors {
+                let refusal = classify_hard_driver_refusal(driver, error, 1000).expect(error);
+                assert_eq!(refusal.reset_epoch_s, None);
+            }
+        }
+    }
+
+    #[test]
     fn classify_hard_driver_refusal_ignores_short_rate_limits_and_ordinary_errors() {
         let now = NOW_2026;
         assert_eq!(

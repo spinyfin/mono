@@ -265,14 +265,34 @@ fn store(conn: &Connection, entries: &BTreeMap<String, DriverExhaustion>) -> Res
     Ok(())
 }
 
+/// Both Agy routes authenticate with the same Google credential.
+fn auth_credential_key(driver: &str) -> &str {
+    if driver == "agy-3p" { "agy" } else { driver }
+}
+
 pub(crate) fn load_auth_failures(conn: &Connection) -> Result<BTreeMap<String, DriverAuthFailureState>> {
     let raw: Option<String> = conn
         .query_row("SELECT value FROM metadata WHERE key=?1", [AUTH_FAILURE_KEY], |r| {
             r.get(0)
         })
         .optional()?;
-    raw.map(|raw| serde_json::from_str(&raw).map_err(Into::into))
-        .unwrap_or_else(|| Ok(BTreeMap::new()))
+    let mut entries: BTreeMap<String, DriverAuthFailureState> = raw
+        .map(|raw| serde_json::from_str(&raw))
+        .transpose()?
+        .unwrap_or_default();
+    if let Some(mut alias) = entries.remove("agy-3p") {
+        alias.driver = "agy".to_owned();
+        if let Some(existing) = entries.get_mut("agy") {
+            let since = existing.failed_since_epoch_s.min(alias.failed_since_epoch_s);
+            if alias.last_checked_epoch_s > existing.last_checked_epoch_s {
+                *existing = alias;
+            }
+            existing.failed_since_epoch_s = since;
+        } else {
+            entries.insert("agy".to_owned(), alias);
+        }
+    }
+    Ok(entries)
 }
 
 fn store_auth_failures(conn: &Connection, entries: &BTreeMap<String, DriverAuthFailureState>) -> Result<()> {
@@ -288,24 +308,25 @@ pub(crate) fn record_auth_failure_in(
     failure: &boss_engine_driver::DriverAuthFailure,
     now: i64,
 ) -> Result<DriverAuthFailureState> {
+    let driver = auth_credential_key(&failure.driver);
     let mut entries = load_auth_failures(conn)?;
     let failed_since_epoch_s = entries
-        .get(&failure.driver)
+        .get(driver)
         .map_or(now, |existing| existing.failed_since_epoch_s);
     let state = DriverAuthFailureState {
-        driver: failure.driver.clone(),
+        driver: driver.to_owned(),
         failed_since_epoch_s,
         last_checked_epoch_s: now,
         reason: boss_engine_driver::sanitize_auth_reason(&failure.reason),
     };
-    entries.insert(failure.driver.clone(), state.clone());
+    entries.insert(driver.to_owned(), state.clone());
     store_auth_failures(conn, &entries)?;
     Ok(state)
 }
 
 fn clear_auth_failure_in(conn: &Connection, driver: &str) -> Result<bool> {
     let mut entries = load_auth_failures(conn)?;
-    let removed = entries.remove(driver).is_some();
+    let removed = entries.remove(auth_credential_key(driver)).is_some();
     if removed {
         store_auth_failures(conn, &entries)?;
     }
@@ -577,7 +598,7 @@ pub(crate) fn available_drivers<'a>(
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let credentials = super::driver_credentials::active(conn)?;
     let (available, exhausted): (Vec<_>, Vec<_>) = drivers.iter().copied().partition(|driver| {
-        !auth_failures.contains_key(*driver)
+        !auth_failures.contains_key(auth_credential_key(driver))
             && !credentials.contains_key(super::driver_credentials::credential_owner(driver))
             && !refusals.contains_key(*driver)
             && driver_blocking_until(&entries, driver, probe, now).is_none()
@@ -590,7 +611,7 @@ pub(crate) fn available_drivers<'a>(
         let non_auth_drivers: Vec<&str> = drivers
             .iter()
             .copied()
-            .filter(|driver| !auth_failures.contains_key(*driver))
+            .filter(|driver| !auth_failures.contains_key(auth_credential_key(driver)))
             .collect();
         let until_epoch_s = if non_auth_drivers.is_empty() {
             now.saturating_add(DRIVER_REPROBE_SECS)
@@ -637,7 +658,7 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let credentials = super::driver_credentials::active(conn)?;
     let (available, exhausted): (Vec<_>, Vec<_>) = drivers.iter().copied().partition(|driver| {
-        !auth_failures.contains_key(*driver)
+        !auth_failures.contains_key(auth_credential_key(driver))
             && !credentials.contains_key(super::driver_credentials::credential_owner(driver))
             && !refusals.contains_key(*driver)
             && driver_refusal_blocking_until(&entries, driver, probe, now).is_none()
@@ -650,7 +671,7 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
         let non_auth_drivers: Vec<&str> = drivers
             .iter()
             .copied()
-            .filter(|driver| !auth_failures.contains_key(*driver))
+            .filter(|driver| !auth_failures.contains_key(auth_credential_key(driver)))
             .collect();
         let until_epoch_s = if non_auth_drivers.is_empty() {
             now.saturating_add(DRIVER_REPROBE_SECS)
@@ -688,7 +709,7 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
 /// active parent refusal or in-flight parent probe via `applicable_allowances`,
 /// but do not reserve or clear probes on an inherited allowance.
 pub(crate) fn reserve_review_probe(conn: &Connection, execution_id: &str, driver: &str) -> Result<bool> {
-    if load_auth_failures(conn)?.contains_key(driver) {
+    if load_auth_failures(conn)?.contains_key(auth_credential_key(driver)) {
         return Ok(false);
     }
     if super::review_quota_policy::enabled(conn)? {
@@ -762,7 +783,7 @@ fn clear_entry_refusal(entries: &mut BTreeMap<String, DriverExhaustion>, driver:
 /// parent probe via `applicable_allowances`, but do not reserve or clear
 /// probes on an inherited allowance.
 pub(crate) fn reserve_probe(conn: &Connection, execution_id: &str, driver: &str) -> Result<bool> {
-    if load_auth_failures(conn)?.contains_key(driver) {
+    if load_auth_failures(conn)?.contains_key(auth_credential_key(driver)) {
         return Ok(false);
     }
     let mut entries = load_and_reconcile_exhaustion(conn)?;
@@ -893,7 +914,7 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
     let mut exclusions = configured.zero_share_exclusions();
     let mut available = Vec::new();
     for driver in boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
-        if let Some(auth) = auth_map.get(driver) {
+        if let Some(auth) = auth_map.get(auth_credential_key(driver)) {
             exclusions.push(format!("{driver} excluded: authentication failed ({})", auth.reason));
             continue;
         }
@@ -1255,6 +1276,7 @@ impl WorkDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut pending = PendingEvents::new();
+        let driver = auth_credential_key(driver);
         let cleared = match outcome {
             boss_engine_driver::DriverAuthCheckOutcome::Authenticated => {
                 let cleared = clear_auth_failure_in(&tx, driver)?;
