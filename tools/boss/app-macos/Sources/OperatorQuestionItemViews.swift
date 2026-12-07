@@ -62,7 +62,7 @@ struct OperatorQuestionItemRow: View {
 
     var body: some View {
         let explanation = item.detail.flatMap { FindingDecisionExplanation($0, choices: choices) }
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 6) {
             if let severity = item.severity {
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
                     Text(item.id)
@@ -78,19 +78,17 @@ struct OperatorQuestionItemRow: View {
                         .padding(.vertical, 1)
                         .background(RoundedRectangle(cornerRadius: 4).fill(Self.severityColor(severity).opacity(0.14)))
                         .accessibilityIdentifier("operator-question-item-severity-\(item.id)")
-                    Text(item.label)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("operator-question-item-label-\(item.id)")
                 }
-            } else {
-                Text(item.label)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("operator-question-item-label-\(item.id)")
             }
+            // The per-finding question is the decision this row is asking;
+            // keep it larger than the card's generic heading so it is what is read first.
+            Text(item.label)
+                .font(.headline)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityIdentifier("operator-question-item-label-\(item.id)")
             if let summary = item.summary {
                 Text(summary)
                     .font(.caption)

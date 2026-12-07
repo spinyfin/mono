@@ -68,16 +68,7 @@ struct OperatorQuestionBody: View {
                 OperatorQuestionSubjectHeader(subject: subject, onOpenWorkItem: onOpenWorkItem)
             }
             if let explanation = FindingDecisionExplanation(question.explanation, choices: question.choices) {
-                Text(question.text)
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .multilineTextAlignment(.leading)
-                    .lineLimit(OperatorQuestionPresentation.inlineLineLimit)
-                    .truncationMode(.tail)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .help(question.text)
-                    .accessibilityIdentifier("operator-question-text")
+                cardQuestionText
                 FindingDecisionContent(explanation: explanation)
             } else if let explanation = OperatorQuestionExplanation(question.explanation, optionLabels: question.optionLabels, choices: question.choices) {
                 OperatorQuestionDecisionContent(question: question.text, explanation: explanation)
@@ -85,16 +76,7 @@ struct OperatorQuestionBody: View {
                 // Three lines inline; the whole text is in the tooltip and the
                 // "Why?" popover. Validation caps a question at 500 characters
                 // so the inline rendering is the common case.
-                Text(question.text)
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .multilineTextAlignment(.leading)
-                    .lineLimit(OperatorQuestionPresentation.inlineLineLimit)
-                    .truncationMode(.tail)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .help(question.text)
-                    .accessibilityIdentifier("operator-question-text")
+                cardQuestionText
             }
 
             if let provenance = question.provenance {
@@ -226,6 +208,22 @@ struct OperatorQuestionBody: View {
             .controlSize(.small)
             .disabled(question.answerInFlight)
         }
+    }
+
+    /// Card-level prompt. When each finding has its own question, this is
+    /// supporting context and the per-finding label is the headline.
+    private var cardQuestionText: some View {
+        let perFinding = !question.choiceItems.isEmpty
+        return Text(question.text)
+            .font(perFinding ? .caption : .callout.weight(.medium))
+            .foregroundStyle(perFinding ? .secondary : .primary)
+            .multilineTextAlignment(.leading)
+            .lineLimit(OperatorQuestionPresentation.inlineLineLimit)
+            .truncationMode(.tail)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .help(question.text)
+            .accessibilityIdentifier("operator-question-text")
     }
 
     private var dismissButton: some View {

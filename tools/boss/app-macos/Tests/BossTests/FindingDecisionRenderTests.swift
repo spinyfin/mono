@@ -88,6 +88,41 @@ final class FindingDecisionRenderTests: XCTestCase {
         }
     }
 
+    func testPerFindingQuestionIsTheCardHeadline() throws {
+        try withAccessibilityTree {
+            let host = hosted(
+                WorkBoardCardOperatorQuestion(
+                    slice: .init(presentation: BossOperatorQuestionCapture.scopeExampleQuestion(after: true))
+                ),
+                size: CGSize(width: 460, height: 1100)
+            )
+            let itemQuestion = try XCTUnwrap(
+                findIdentifier("operator-question-item-label-old-links", in: host),
+                "The per-finding question must render on the card"
+            )
+            XCTAssertTrue(
+                isHeading(itemQuestion),
+                "The per-finding question must be the heading, not caption text under the card title"
+            )
+            XCTAssertNotNil(
+                findIdentifier("operator-question-text", in: host),
+                "The generic card prompt stays as supporting context"
+            )
+        }
+        try withAccessibilityTree {
+            let host = hosted(
+                WorkBoardCardOperatorQuestion(
+                    slice: .init(presentation: BossOperatorQuestionCapture.scopeDispositionTwoFindingQuestion())
+                ),
+                size: CGSize(width: 460, height: 1400)
+            )
+            let first = try XCTUnwrap(findIdentifier("operator-question-item-label-C2", in: host))
+            let second = try XCTUnwrap(findIdentifier("operator-question-item-label-C3", in: host))
+            XCTAssertTrue(isHeading(first), "Each finding's question must be a heading")
+            XCTAssertTrue(isHeading(second), "Each finding's question must be a heading")
+        }
+    }
+
     func testItemRowKeepsFileLinkWithStructuredExplanation() throws {
         withAccessibilityTree {
             let item = OperatorChoiceItem(
@@ -227,6 +262,18 @@ final class FindingDecisionRenderTests: XCTestCase {
             return value
         }
         return nil
+    }
+
+    private func isHeading(_ node: NSObject) -> Bool {
+        let heading = "AXHeading"
+        if let accessible = node as? any NSAccessibilityProtocol,
+           accessible.accessibilityRole()?.rawValue == heading {
+            return true
+        }
+        if let role = property("accessibilityRole", of: node) as? String, role == heading {
+            return true
+        }
+        return false
     }
 
     private func isSelected(_ node: NSObject) -> Bool {
