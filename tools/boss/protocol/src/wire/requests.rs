@@ -2991,11 +2991,7 @@ pub enum FrontendRequest {
     /// the engine's own knowledge of which leases back which executions.
     WorkspacePoolSummary,
     WriteGatekeeperNotes {
-        event_id: String,
-        spawn_token: String,
-        body: String,
-        /// Explicitly opt into cross-cutting session state; otherwise bind to the event item.
-        #[serde(default)]
-        session: bool,
+        #[serde(flatten)]
+        input: crate::WriteGatekeeperNotesInput,
     },
 }

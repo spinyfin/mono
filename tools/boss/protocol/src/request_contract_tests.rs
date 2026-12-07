@@ -18,10 +18,12 @@ fn gatekeeper_requests_are_coordinator_only_and_writes_are_not_replayed() {
     ];
     let writes = [
         FrontendRequest::WriteGatekeeperNotes {
-            event_id: "gk_one".into(),
-            spawn_token: "secret".into(),
-            body: "notes".into(),
-            session: false,
+            input: crate::WriteGatekeeperNotesInput {
+                event_id: "gk_one".into(),
+                spawn_token: "secret".into(),
+                body: "notes".into(),
+                session: false,
+            },
         },
         FrontendRequest::ResolveGatekeeperEvent {
             event_id: "gk_one".into(),
@@ -48,6 +50,28 @@ fn gatekeeper_requests_are_coordinator_only_and_writes_are_not_replayed() {
             replay_admission(&request),
             (ReplayContract::Never, AdmissionLane::Ordered)
         );
+    }
+}
+
+#[test]
+fn gatekeeper_note_wire_fields_stay_flat_and_default_to_event_scope() {
+    for session in [None, Some(false), Some(true)] {
+        let mut wire = serde_json::json!({
+            "type": "write_gatekeeper_notes",
+            "event_id": "gk_one",
+            "spawn_token": "secret",
+            "body": "notes",
+        });
+        if let Some(session) = session {
+            wire["session"] = session.into();
+        }
+        let request: FrontendRequest = serde_json::from_value(wire.clone()).unwrap();
+        let FrontendRequest::WriteGatekeeperNotes { input } = &request else {
+            panic!("expected note request");
+        };
+        assert_eq!(input.session, session.unwrap_or(false));
+        wire["session"] = session.unwrap_or(false).into();
+        assert_eq!(serde_json::to_value(request).unwrap(), wire);
     }
 }
 
