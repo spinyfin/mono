@@ -1,0 +1,357 @@
+"""One host's verified install, rollback and bounded release retention."""
+
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import tempfile
+import time
+
+from bundle import digest, verify
+from config import capacity, inventory
+from health import Scheduler
+
+
+def run(*args):
+    return subprocess.run(args, check=True, text=True, capture_output=True).stdout.strip()
+
+
+def atomic(path, data, mode=0o644):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+        temp.write(data)
+        temp.flush()
+        os.fsync(temp.fileno())
+        name = temp.name
+    os.chmod(name, mode)
+    os.replace(name, path)
+
+
+def save(path, value):
+    atomic(path, (json.dumps(value, indent=2) + "\n").encode())
+
+
+class Installation:
+    def __init__(self, release, host, team, scheduler):
+        self.release = release
+        self.host = host
+        self.team = team
+        self.scheduler = scheduler
+        self.root = Path(host["home"]) / "nativelink"
+        self.mac = host["platform"].startswith("darwin")
+        self.config = "worker-macos.json5" if self.mac else "worker.json5"
+        self.service = (Path(host["home"]) / "Library/LaunchAgents/com.brianduff.nativelink.plist"
+                        if self.mac else Path(host["home"]) /
+                        ".config/systemd/user/nativelink-worker.service.d/90-release.conf")
+        self.state_path = self.root / "release-state.json"
+        self.state = json.loads(self.state_path.read_text()) if self.state_path.exists() else {}
+
+    def signature(self, binary):
+        if self.mac:
+            subprocess.run(["bash", str(self.release / "signer/sign-boss-app.sh"),
+                            "verify-tool", str(binary), "com.brianduff.nativelink"],
+                           check=True, env={**os.environ, "BOSS_DEVELOPER_TEAM_ID": self.team})
+
+    def active_binary(self):
+        if self.mac:
+            import plistlib
+            arguments = plistlib.loads(self.service.read_bytes())["ProgramArguments"]
+            binary = Path(arguments[0])
+        else:
+            value = run("systemctl", "--user", "show", "nativelink-worker.service", "-p", "ExecStart", "--value")
+            match = re.search(r"path=([^ ;]+)", value)
+            if not match:
+                raise RuntimeError("Cannot identify active worker binary")
+            binary = Path(match[1])
+            argv = re.search(r"argv\[\]=([^;]+)", value)
+            if not argv:
+                raise RuntimeError("Cannot identify active worker configuration")
+            arguments = shlex.split(argv[1].strip())
+        if arguments != [str(binary), str(self.root / self.config)]:
+            raise RuntimeError("Service runs an unexpected worker configuration")
+        if binary.is_symlink() or binary.parent != self.root:
+            raise RuntimeError(f"Active binary is outside the NativeLink install directory: {binary}")
+        return binary
+
+    def preflight(self):
+        if self.root.resolve() != self.root:
+            raise RuntimeError("NativeLink install directory must not traverse symlinks")
+        manifest = verify(self.release)
+        if manifest["platform"] != self.host["platform"]:
+            raise RuntimeError("Wrong release platform")
+        self.signature(self.release / "nativelink")
+        actual = capacity(self.host, (self.root / self.config).read_bytes(),
+                          self.service.read_bytes() if self.mac else b"")
+        expected = (self.host["slots"], self.host["store_cap"], self.host["data"])
+        if actual != expected:
+            raise RuntimeError(f"Capacity/path drift: installed={actual}, declared={expected}")
+        binary = self.active_binary()
+        if self.mac and binary != self.root / "nativelink":
+            raise RuntimeError("Install the signed Mac baseline at its stable nativelink path first")
+        self.signature(binary)
+        self.scheduler.worker(self.host)
+        if not self.mac and not os.access(self.root / "action-sandbox.sh", os.X_OK):
+            raise RuntimeError("Linux action sandbox is missing")
+        return manifest
+
+    def stop(self):
+        if self.mac:
+            label = f"gui/{os.getuid()}/com.brianduff.nativelink"
+            # A failed bootstrap may leave no loaded job. Check that specific
+            # job, not process-name matches or an ignored bootout failure.
+            if subprocess.run(["launchctl", "print", label], capture_output=True).returncode == 0:
+                run("launchctl", "bootout", label)
+        else:
+            run("systemctl", "--user", "stop", "nativelink-worker.service")
+
+    def start(self):
+        if self.mac:
+            run("launchctl", "bootstrap", f"gui/{os.getuid()}", str(self.service))
+        else:
+            run("systemctl", "--user", "daemon-reload")
+            run("systemctl", "--user", "start", "nativelink-worker.service")
+        if self.active_binary() != self.root / "nativelink":
+            raise RuntimeError("Service override prevented activating the installed worker")
+
+    def snapshot(self):
+        directory = self.root / "release-snapshots" / str(time.time_ns())
+        directory.mkdir(parents=True)
+        binary = self.active_binary()
+        shutil.copy2(binary, directory / "nativelink")
+        shutil.copy2(self.root / self.config, directory / self.config)
+        if self.mac:
+            shutil.copy2(self.root / "action-env.sh", directory / "action-env.sh")
+            shutil.copy2(self.service, directory / "service")
+        else:
+            # Restore through a final ExecStart drop-in, leaving all existing
+            # host resource limits and service settings intact.
+            home = self.host["home"]
+            (directory / "service").write_text(
+                f"[Service]\nExecStart=\nExecStart={home}/nativelink/nativelink {home}/nativelink/{self.config}\n")
+        record = {"directory": str(directory), "data": self.host["data"],
+                  "version": self.state.get("version", "imported"),
+                  "files": {p.name: digest(p) for p in directory.iterdir()}}
+        return record, binary
+
+    def check_snapshot(self, record):
+        directory = Path(record["directory"])
+        if (directory.parent != self.root / "release-snapshots" or directory.is_symlink()
+                or directory.resolve() != directory or not directory.is_dir()):
+            raise RuntimeError("Invalid rollback snapshot directory")
+        expected = {"nativelink", "service", self.config}
+        if self.mac:
+            expected.add("action-env.sh")
+        if set(record["files"]) != expected or {p.name for p in directory.iterdir()} != expected:
+            raise RuntimeError("Incomplete or unexpected rollback snapshot files")
+        for name, checksum in record["files"].items():
+            if name not in {"nativelink", "service", self.config, "action-env.sh"}:
+                raise RuntimeError("Invalid rollback snapshot file")
+            if digest(directory / name) != checksum or (directory / name).is_symlink():
+                raise RuntimeError(f"Rollback snapshot checksum mismatch: {name}")
+        self.signature(directory / "nativelink")
+        return directory
+
+    def write_installation(self, directory):
+        self.signature(directory / "nativelink")
+        for name in ("nativelink", self.config, "action-env.sh"):
+            path = directory / name
+            if path.exists():
+                atomic(self.root / name, path.read_bytes(), 0o755 if name != self.config else 0o644)
+                if digest(self.root / name) != digest(path):
+                    raise RuntimeError(f"Installed checksum mismatch: {name}")
+        atomic(self.service, (directory / "service").read_bytes())
+        if digest(self.service) != digest(directory / "service"):
+            raise RuntimeError("Installed service checksum mismatch")
+        self.signature(self.root / "nativelink")
+
+    def recover(self, snapshot):
+        directory = self.check_snapshot(snapshot)
+        # Drain the candidate if it registered. A disconnected/unhealthy
+        # candidate still needs replacement; never proceed to another host.
+        old_id = ""
+        try:
+            worker = self.scheduler.worker(self.host)
+            old_id = worker["id"]
+            if not worker["is_draining"]:
+                self.scheduler.drain(self.host)
+        except (RuntimeError, OSError) as error:
+            print(f"Recovery after scheduler failure: {error}", flush=True)
+        self.stop()
+        self.write_installation(directory)
+        self.start()
+        self.scheduler.healthy(self.host, self.release / "release-probe", old_id)
+
+    def deploy(self):
+        manifest = self.preflight()
+        if self.state.get("pending"):
+            raise RuntimeError("Interrupted transaction; run rollback before deploying")
+        files = self.release / "hosts" / self.host["name"]
+        installed = {name: self.service if name == "service" else self.root / name
+                     for name in (p.name for p in files.iterdir())}
+        if (self.state.get("version") == manifest["version"]
+                and digest(self.root / "nativelink") == digest(self.release / "nativelink")
+                and all(path.exists() and digest(path) == digest(files / name)
+                        for name, path in installed.items())):
+            self.scheduler.healthy(self.host, self.release / "release-probe", "")
+            return
+        previous, binary = self.snapshot()
+        old_state = dict(self.state)
+        self.state["pending"] = previous
+        save(self.state_path, self.state)
+        try:
+            old_id = self.scheduler.drain(self.host)
+        except BaseException:
+            try:
+                worker = self.scheduler.worker(self.host)
+                released = not worker["is_draining"] and not worker.get("is_paused", False)
+            except (RuntimeError, OSError):
+                released = False
+            if released:
+                self.state = old_state
+                save(self.state_path, self.state)
+                shutil.rmtree(self.check_snapshot(previous))
+            raise
+        try:
+            self.stop()
+            with tempfile.TemporaryDirectory(dir=self.root) as temp:
+                staged = Path(temp)
+                for path in (self.release / "hosts" / self.host["name"]).iterdir():
+                    shutil.copy2(path, staged / path.name)
+                shutil.copy2(self.release / "nativelink", staged / "nativelink")
+                self.write_installation(staged)
+            self.start()
+            self.scheduler.healthy(self.host, self.release / "release-probe", old_id)
+        except BaseException:
+            self.recover(previous)
+            self.state = old_state
+            self.state["previous"] = previous
+            self.state["owned_snapshots"] = old_state.get("owned_snapshots", []) + [previous]
+            self.state["owned_releases"] = old_state.get("owned_releases", []) + [str(self.release)]
+            save(self.state_path, self.state)
+            raise
+        self.state = {"version": manifest["version"], "release": str(self.release),
+                      "previous_release": old_state.get("release"),
+                      "previous": previous, "owned_snapshots": old_state.get("owned_snapshots", []) + [previous],
+                      "owned_releases": old_state.get("owned_releases", []) + [str(self.release)],
+                      "superseded_binaries": old_state.get("superseded_binaries", [])}
+        if binary != self.root / "nativelink":
+            self.state["superseded_binaries"].append({"path": str(binary), "sha256": digest(binary)})
+        save(self.state_path, self.state)
+        self.cleanup()
+
+    def rollback(self):
+        verify(self.release)
+        was_pending = bool(self.state.get("pending"))
+        record = self.state.get("pending") or self.state.get("previous")
+        if not record:
+            raise RuntimeError("No previous installation recorded")
+        self.check_snapshot(record)
+        self.recover(record)
+        self.state.pop("pending", None)
+        self.state["version"] = record["version"]
+        if not was_pending:
+            self.state["release"] = self.state.get("previous_release")
+        # Keep the same previous snapshot: repeating rollback is safe, never
+        # toggles back to the failed candidate.
+        save(self.state_path, self.state)
+
+    def recover_pending(self):
+        manifest = verify(self.release)
+        if self.state.get("pending") or self.state.get("version") == manifest["version"]:
+            self.rollback()
+        else:
+            # The controller may lose the SSH connection before this host
+            # reaches its snapshot, or after it has already restored safely.
+            # Prove the unchanged baseline is healthy instead of requiring a
+            # snapshot that could not have been created yet.
+            self.signature(self.active_binary())
+            self.scheduler.healthy(self.host, self.release / "release-probe", "")
+
+    def cleanup(self):
+        keep = self.state["previous"]["directory"]
+        retained = []
+        for record in self.state["owned_snapshots"]:
+            if record["directory"] == keep:
+                retained.append(record)
+                continue
+            directory = self.check_snapshot(record)
+            self.cleanup_store(record["data"])
+            shutil.rmtree(directory)
+        self.state["owned_snapshots"] = retained
+        for record in self.state["superseded_binaries"]:
+            path = Path(record["path"])
+            if path.parent != self.root or path.is_symlink() or path.name == "nativelink":
+                raise RuntimeError("Unsafe superseded binary path")
+            if path.exists():
+                if digest(path) != record["sha256"]:
+                    raise RuntimeError(f"Superseded binary changed since deployment: {path}")
+                path.unlink()
+        self.state["superseded_binaries"] = []
+        keep_releases = {self.state["release"], self.state.get("previous_release")}
+        retained_releases = []
+        for name in set(self.state["owned_releases"]):
+            path = Path(name)
+            if name in keep_releases:
+                retained_releases.append(name)
+            else:
+                if path.parent != self.root / "releases" or path.resolve() != path:
+                    raise RuntimeError("Unsafe retired release path")
+                if path.exists():
+                    verify(path)
+                    shutil.rmtree(path)
+        self.state["owned_releases"] = sorted(retained_releases)
+        save(self.state_path, self.state)
+
+    def cleanup_store(self, name):
+        # Only paths captured from an installation this deploy replaced are
+        # eligible. Current and rollback stores are always retained.
+        if name in {self.host["data"], self.state["previous"]["data"]}:
+            return
+        path = Path(name)
+        allowed = {self.root, Path(self.host["home"]) / "nativelink-data",
+                   Path("/mnt/ssd/nativelink-linux-worker")}
+        if path.parent not in allowed or path.resolve() != path or not path.name.startswith(("v", "worker-v")):
+            raise RuntimeError(f"Unsafe retired store path: {path}")
+        if path.exists():
+            shutil.rmtree(path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("preflight", "deploy", "rollback", "recover_pending"))
+    parser.add_argument("release", type=Path)
+    parser.add_argument("host")
+    parser.add_argument("team")
+    parser.add_argument("--admin", default="http://127.0.0.1:19781")
+    args = parser.parse_args()
+    host = next(h for h in inventory(args.release / "hosts.json")["hosts"] if h["name"] == args.host)
+    expected = "Darwin" if host["platform"].startswith("darwin") else "Linux"
+    if (socket.gethostname().split(".")[0] != host["name"] or platform.system() != expected
+            or Path.home() != Path(host["home"]) or os.getuid() == 0):
+        raise RuntimeError("Wrong host, OS, login user or home directory")
+    os.environ.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    root = Path(host["home"]) / "nativelink"
+    with (root / ".release.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        def interrupted(signum, _frame):
+            # Ignore further termination while restoring the previous version.
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                signal.signal(sig, signal.SIG_IGN)
+            raise RuntimeError(f"Interrupted by signal {signum}; restoring previous worker")
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, interrupted)
+        install = Installation(args.release.resolve(), host, args.team, Scheduler(args.admin))
+        getattr(install, args.command)()
+        print(f"{args.command} succeeded: {host['name']}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,12 @@
+[package]
+name = "nativelink-release-probe"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+prost.workspace = true
+prost-types.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["rt", "time"] }
+tonic.workspace = true

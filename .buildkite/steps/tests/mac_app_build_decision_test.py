@@ -638,11 +638,17 @@ class PipelineTest(unittest.TestCase):
         'build.source == "ui" || build.source == "api") && '
         'build.env("BOSS_SIGNING_PREFLIGHT") != "1"'
     )
-    DECIDE = RELEASE + ' && build.env("NATIVELINK_GRAFANA_PUBLISH") != "1"'
+    DECIDE = RELEASE + ' && build.env("NATIVELINK_GRAFANA_PUBLISH") != "1" && build.env("NATIVELINK_RELEASE") != "1"'
 
     def test_release_upload_and_verification_gates(self):
         bootstrap = steps('pipeline.yml')
-        self.assertEqual(len(bootstrap), 9)
+        self.assertEqual(len(bootstrap), 10)
+        native_release = bootstrap[0]
+        self.assertIn('  - label: ":package: select NativeLink release"', native_release)
+        self.assertIn('NATIVELINK_RELEASE") == "1"', condition(native_release))
+        for key in ['bazel-build-test', 'mac-app-build', 'checks']:
+            self.assertIn('      - "%s"' % key, native_release)
+        bootstrap = bootstrap[1:]
         self.assertTrue(
             any(':grafana: select NativeLink publication' in line for line in bootstrap[0]),
             bootstrap[0][:3],
@@ -738,6 +744,9 @@ class PipelineTest(unittest.TestCase):
         self.assertFalse(
             evaluate(condition(step('pipeline.yml', 'bazel-build-test')),
                      branch='main', tag=None, source='ui', env=grafana_publish))
+        self.assertFalse(
+            evaluate(condition(step('pipeline.yml', 'boss-release-decide')),
+                     branch='main', tag=None, source='api', env={'NATIVELINK_RELEASE': '1'}))
 
     def test_uploaded_step_is_the_static_step_under_another_key(self):
         static = [line.replace('key: "mac-app-build"', 'key: "mac-app-build-branch"')

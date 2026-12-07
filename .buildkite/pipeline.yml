@@ -28,6 +28,16 @@
 # mac-app-build in full, and its 15 min is above the sum of those limits.
 
 steps:
+  - label: ":package: select NativeLink release"
+    if: build.branch == "main" && build.pull_request.id == null && (build.source == "webhook" || build.env("NATIVELINK_RELEASE") == "1")
+    command: "bash .buildkite/steps/nativelink-release.sh select"
+    depends_on:
+      - "bazel-build-test"
+      - "mac-app-build"
+      - "checks"
+    agents:
+      queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"
+
   # Evaluate changes against the main commit's first parent, not origin/main
   # (which already contains this commit). Explicitly enable agent filtering.
   # A webhook main build publishes after bazel-build-test, mac-app-build and
@@ -183,7 +193,7 @@ steps:
 
   - label: ":mag: boss-release-decide"
     key: "boss-release-decide"
-    if: build.branch == "main" && (build.source == "schedule" || build.source == "ui" || build.source == "api") && build.env("BOSS_SIGNING_PREFLIGHT") != "1" && build.env("NATIVELINK_GRAFANA_PUBLISH") != "1"
+    if: build.branch == "main" && (build.source == "schedule" || build.source == "ui" || build.source == "api") && build.env("BOSS_SIGNING_PREFLIGHT") != "1" && build.env("NATIVELINK_GRAFANA_PUBLISH") != "1" && build.env("NATIVELINK_RELEASE") != "1"
     command: ".buildkite/steps/boss-release-decide.sh"
     agents:
       queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"

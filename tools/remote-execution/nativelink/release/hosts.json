@@ -1,0 +1,114 @@
+{
+  "hub": "headcrash",
+  "admin": "http://127.0.0.1:50071",
+  "hosts": [
+    {
+      "name": "anaplian",
+      "platform": "darwin-arm64",
+      "user": "brianduff",
+      "home": "/Users/brianduff",
+      "slots": 12,
+      "store_cap": 40000000000,
+      "data": "/Users/brianduff/nativelink/v1.8"
+    },
+    {
+      "name": "skaffen",
+      "platform": "darwin-arm64",
+      "user": "brianduff",
+      "home": "/Users/brianduff",
+      "slots": 12,
+      "store_cap": 40000000000,
+      "data": "/Users/brianduff/nativelink/v1.8"
+    },
+    {
+      "name": "arbitrary",
+      "platform": "darwin-arm64",
+      "user": "brianduff",
+      "home": "/Users/brianduff",
+      "slots": 10,
+      "store_cap": 40000000000,
+      "data": "/Users/brianduff/nativelink/v1.8"
+    },
+    {
+      "name": "determinist",
+      "platform": "darwin-arm64",
+      "user": "brianduff",
+      "home": "/Users/brianduff",
+      "slots": 10,
+      "store_cap": 40000000000,
+      "data": "/Users/brianduff/nativelink/v1.8"
+    },
+    {
+      "name": "rascal",
+      "platform": "darwin-arm64",
+      "user": "brianduff",
+      "home": "/Users/brianduff",
+      "slots": 10,
+      "store_cap": 40000000000,
+      "data": "/Users/brianduff/nativelink/v1.8"
+    },
+    {
+      "name": "zakalwe",
+      "platform": "darwin-arm64",
+      "user": "brianduff",
+      "home": "/Users/brianduff",
+      "slots": 12,
+      "store_cap": 25000000000,
+      "data": "/Users/brianduff/nativelink-data/v1.8"
+    },
+    {
+      "name": "gravitas",
+      "platform": "darwin-arm64",
+      "user": "brianduff",
+      "home": "/Users/brianduff",
+      "slots": 28,
+      "store_cap": 40000000000,
+      "data": "/Users/brianduff/nativelink/v1.8"
+    },
+    {
+      "name": "killingtime",
+      "platform": "darwin-arm64",
+      "user": "brianduff",
+      "home": "/Users/brianduff",
+      "slots": 28,
+      "store_cap": 40000000000,
+      "data": "/Users/brianduff/nativelink/v1.8"
+    },
+    {
+      "name": "empiricist",
+      "platform": "linux-x86_64",
+      "user": "bduff",
+      "home": "/home/bduff",
+      "slots": 20,
+      "store_cap": 150000000000,
+      "data": "/home/bduff/nativelink/worker-v1.8"
+    },
+    {
+      "name": "zoologist",
+      "platform": "linux-x86_64",
+      "user": "bduff",
+      "home": "/home/bduff",
+      "slots": 3,
+      "store_cap": 150000000000,
+      "data": "/home/bduff/nativelink/worker-v1.8"
+    },
+    {
+      "name": "diziet",
+      "platform": "linux-x86_64",
+      "user": "bduff",
+      "home": "/home/bduff",
+      "slots": 2,
+      "store_cap": 150000000000,
+      "data": "/home/bduff/nativelink/worker-v1.8"
+    },
+    {
+      "name": "headcrash",
+      "platform": "linux-x86_64",
+      "user": "bduff",
+      "home": "/home/bduff",
+      "slots": 12,
+      "store_cap": 150000000000,
+      "data": "/mnt/ssd/nativelink-linux-worker/v1.8"
+    }
+  ]
+}

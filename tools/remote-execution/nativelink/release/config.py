@@ -1,0 +1,78 @@
+"""Render reviewed host settings; never size a worker from hardware guesses."""
+
+import json
+from pathlib import Path
+import plistlib
+import re
+
+
+def inventory(path):
+    value = json.loads(Path(path).read_text())
+    names = set()
+    for host in value["hosts"]:
+        name = host["name"]
+        if not re.fullmatch(r"[a-z][a-z0-9-]*", name) or name in names:
+            raise ValueError(f"Invalid or duplicate host: {name}")
+        names.add(name)
+        if not re.fullmatch(r"[a-z][a-z0-9_-]*", host["user"]):
+            raise ValueError(f"Invalid login user for {name}")
+        if host["platform"] not in ("darwin-arm64", "linux-x86_64"):
+            raise ValueError(f"Unsupported platform: {host['platform']}")
+        if host["slots"] <= 0 or host["store_cap"] <= 0:
+            raise ValueError(f"Invalid capacity: {name}")
+        for key in ("home", "data"):
+            path = Path(host[key])
+            if not path.is_absolute() or ".." in path.parts:
+                raise ValueError(f"Invalid {key}: {path}")
+    return value
+
+
+def render(host, source):
+    """Return destination-relative files. Config settings come only from hosts.json."""
+    home = host["home"]
+    if host["platform"].startswith("darwin"):
+        text = (source / "com.brianduff.nativelink.plist").read_text()
+        for token, value in (("USER_HOME", home), ("WORKER_NAME", host["name"]),
+                             ("HUB_HOST", "rbe.local")):
+            text = text.replace(token, value)
+        plist = plistlib.loads(text.encode())
+        env = plist["EnvironmentVariables"]
+        env.update(NL_WORKER_DATA=host["data"], NL_WORKER_SLOTS=str(host["slots"]),
+                   NL_WORKER_STORE_MAX_BYTES=str(host["store_cap"]))
+        return {
+            "worker-macos.json5": (source / "worker-macos.json5").read_bytes(),
+            "action-env.sh": (source / "action-env.sh").read_bytes(),
+            "service": plistlib.dumps(plist),
+        }
+    # The existing Linux config supplies the sandbox, timeouts, stores and
+    # routing. Only the explicitly declared per-host settings differ.
+    text = (source / "headcrash-worker/worker.json5").read_text()
+    text = text.replace("/mnt/ssd/nativelink-linux-worker/v1.8", host["data"])
+    text = text.replace("headcrash", host["name"])
+    text = re.sub(r"max_inflight_tasks: 12", f"max_inflight_tasks: {host['slots']}", text)
+    text = text.replace('cpu_count: { values: ["12"] }',
+                        f'cpu_count: {{ values: ["{host["slots"]}"] }}')
+    text = text.replace("max_bytes: 150000000000", f"max_bytes: {host['store_cap']}")
+    if host["name"] != "headcrash":
+        text = text.replace("127.0.0.1", "rbe.local")
+        text = text.replace("experimental_remote_cache_compression: false",
+                            "experimental_remote_cache_compression: true")
+    # A final drop-in changes only ExecStart, retaining every host's existing
+    # resource limits and sandbox sync service.
+    service = f"[Service]\nExecStart=\nExecStart={home}/nativelink/nativelink {home}/nativelink/worker.json5\n"
+    return {"worker.json5": text.encode(), "service": service.encode()}
+
+
+def capacity(host, config, service):
+    """Read the live capacity/path before any drain; drift requires a repo edit."""
+    if host["platform"].startswith("darwin"):
+        env = plistlib.loads(service)["EnvironmentVariables"]
+        return (int(env["NL_WORKER_SLOTS"]), int(env["NL_WORKER_STORE_MAX_BYTES"]),
+                env["NL_WORKER_DATA"])
+    text = re.sub(r"//[^\n]*", "", config.decode())
+    slots = re.search(r'max_inflight_tasks\s*:\s*(\d+)', text)
+    cap = re.search(r'max_bytes\s*:\s*(\d+)', text)
+    data = re.search(r'content_path\s*:\s*"([^"\n]+)/content"', text)
+    if not slots or not cap or not data:
+        raise ValueError("Cannot read existing Linux worker capacity")
+    return int(slots[1]), int(cap[1]), data[1]
