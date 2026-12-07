@@ -735,9 +735,9 @@ final class LazyDoneSectionsTests: XCTestCase {
         client.onEvent = { event in
             if case .workTree = event { model.applyEventForTest(event); paused.fulfill() }
         }
-        _ = client.doneRequests.selection(productID: "product", requestID: "paused")
-        model.noteWorkTreeRequested(productID: "product", requestID: "paused")
-        try consume(client, requestID: "paused", update: [
+        let pausedID = try XCTUnwrap(model.boardReadFences["product"]?.trees.keys.first)
+        _ = client.doneRequests.selection(productID: "product", requestID: pausedID)
+        try consume(client, requestID: pausedID, update: [
             "product_id": "product", "sequence": 2, "base_sequence": 1,
             "changes": ["done_sections": ["upserts": [pausedSummary]]]
         ])
@@ -754,9 +754,9 @@ final class LazyDoneSectionsTests: XCTestCase {
         client.onEvent = { event in
             if case .workTree = event { model.applyEventForTest(event); resumed.fulfill() }
         }
-        _ = client.doneRequests.selection(productID: "product", requestID: "resumed")
-        model.noteWorkTreeRequested(productID: "product", requestID: "resumed")
-        try consume(client, requestID: "resumed", update: [
+        let resumedID = try XCTUnwrap(model.boardReadFences["product"]?.trees.keys.first)
+        _ = client.doneRequests.selection(productID: "product", requestID: resumedID)
+        try consume(client, requestID: resumedID, update: [
             "product_id": "product", "sequence": 3, "base_sequence": 2,
             "changes": ["done_sections": ["upserts": [summaryWire("merging", count: 1, expanded: false)]]]
         ])
@@ -809,7 +809,7 @@ final class LazyDoneSectionsTests: XCTestCase {
         defer { model.applyEventForTest(.disconnected); model.engine.outboundRecorder = nil }
 
         // A selective read was already in flight while the cached card completed.
-        let staleSelection = try XCTUnwrap(model.engine.doneRequests.current(productID: "product"))
+        let staleSelection = model.engine.doneRequests.selection(productID: "product", requestID: "cached")
         var result: EngineRevealResult?
         XCTAssertEqual(model.revealWorkCard("target", productID: "product") { result = $0 }, .deferred)
         let request = try XCTUnwrap(requests.last { $0["type"] as? String == "get_work_tree" })
