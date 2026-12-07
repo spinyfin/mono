@@ -223,6 +223,17 @@ impl WorkDb {
         Ok(ProgressionCreateBudget { used, max, window_secs })
     }
 
+    /// Remaining progression `redispatch` allowance (`0` or `1`) for
+    /// `(work_item_id, stuck_kind)`, computed by the same
+    /// [`crate::progression_verbs::redispatch_bound`] check that enforces the
+    /// `redispatch` verb.
+    pub fn progression_redispatch_remaining(&self, work_item_id: &str, stuck_kind: &str) -> Result<u32> {
+        let conn = self.connect()?;
+        Ok(u32::from(
+            crate::progression_verbs::redispatch_bound(&conn, work_item_id, stuck_kind)?.is_none(),
+        ))
+    }
+
     /// Attention items on any of `work_item_ids`, directly or through one of
     /// their executions (a declared-blocked or nudge-breaker item attaches to
     /// the execution), each paired with the id of the work item that owns it.

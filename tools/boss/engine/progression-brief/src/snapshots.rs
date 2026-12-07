@@ -919,114 +919,271 @@ fn s6_failing_only_here_is_attributed_unknown_not_this_pr() {
 
 #[test]
 fn redispatch_allowance_is_per_item_and_kind_and_resets_on_completed_work() {
-    use boss_work_db::ExecutionDiagnosis;
     let f = fixture();
-    f.db.set_metadata("progression.stuck_kind.redispatch", "S7_worker_failed")
-        .unwrap();
-    let run = |item: &str, kind: &str, status: &str, via: Option<&str>| {
-        ExecutionDiagnosis::builder()
-            .id("e")
-            .work_item_id(item)
-            .kind(kind)
-            .status(status)
-            .maybe_created_via(via)
-            .created_at("t")
-            .build()
-    };
-    let remaining = |runs: &[ExecutionDiagnosis], kind: &str| {
-        let mut producer = run("target", "progression", "completed", None);
-        producer.id = "redispatch".into();
-        let mut history = vec![producer];
-        history.extend_from_slice(runs);
-        crate::gather::redispatch_remaining(&f.db, &history, "target", kind).unwrap()
-    };
-    f.db.set_metadata("progression.stuck_kind.foreign", "S7_worker_failed")
-        .unwrap();
-    let mut foreign = run("parent", "progression", "completed", None);
-    foreign.id = "foreign".into();
+    let target = f.chore("Target item");
+    let sibling = f.chore("Sibling item");
     assert_eq!(
-        remaining(
-            &[
-                foreign,
-                run(
-                    "target",
-                    "revision_implementation",
-                    "failed",
-                    Some("progression:foreign")
-                )
-            ],
-            "S7_worker_failed"
-        ),
+        f.db.progression_redispatch_remaining(&target, "S7_worker_failed")
+            .unwrap(),
         1
     );
-    let spent = run(
-        "target",
-        "chore_implementation",
-        "failed",
-        Some("progression:redispatch"),
-    );
-    assert_eq!(remaining(std::slice::from_ref(&spent), "S7_worker_failed"), 0);
-    assert_eq!(remaining(std::slice::from_ref(&spent), "S6_ci_failure"), 1);
-    for kind in ["chore_implementation", "revision_implementation", "task_implementation"] {
-        assert_eq!(
-            remaining(
-                &[
-                    spent.clone(),
-                    run("target", kind, "completed", Some("progression:redispatch"))
-                ],
-                "S7_worker_failed"
-            ),
-            1
-        );
-        assert_eq!(
-            remaining(
-                &[spent.clone(), run("sibling", kind, "completed", None)],
-                "S7_worker_failed"
-            ),
-            0
-        );
-        assert_eq!(
-            remaining(
-                &[run("precursor", kind, "failed", Some("progression:redispatch"))],
-                "S7_worker_failed"
-            ),
-            1
-        );
-    }
+
+    let failed =
+        f.db.create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&target)
+                .kind(ExecutionKind::ChoreImplementation)
+                .status(ExecutionStatus::Failed)
+                .build(),
+        )
+        .unwrap();
+    f.sql(&format!(
+        "INSERT INTO progression_actions
+            (id, work_item_id, execution_id, proposal_id, fingerprint, stuck_kind, verb, subject, result_ref, created_at)
+         VALUES ('act-1', '{target}', 'exec-prog-1', 'prop-1', 'fp-1', 'S7_worker_failed', 'redispatch', '', '{}', '{}')",
+        failed.id, failed.created_at
+    ));
+
     assert_eq!(
-        remaining(
-            &[spent.clone(), run("target", "progression", "completed", None)],
-            "S7_worker_failed"
-        ),
+        f.db.progression_redispatch_remaining(&target, "S7_worker_failed")
+            .unwrap(),
         0
     );
     assert_eq!(
-        remaining(
-            &[spent, run("target", "pr_review", "completed", None)],
-            "S7_worker_failed"
-        ),
-        0,
-        "a completed PR review must not reset a non-review redispatch allowance"
+        f.db.progression_redispatch_remaining(&target, "S6_ci_failure").unwrap(),
+        1
     );
-    f.db.set_metadata("progression.stuck_kind.review_redispatch", "S16_review_churn")
-        .unwrap();
-    let mut review_producer = run("target", "progression", "completed", None);
-    review_producer.id = "review_redispatch".into();
-    let failed_review = run("target", "pr_review", "failed", Some("progression:review_redispatch"));
     assert_eq!(
-        crate::gather::redispatch_remaining(
-            &f.db,
-            &[
-                review_producer,
-                failed_review,
-                run("target", "pr_review", "completed", None),
-            ],
-            "target",
-            "S16_review_churn",
+        f.db.progression_redispatch_remaining(&sibling, "S7_worker_failed")
+            .unwrap(),
+        1
+    );
+
+    // A completed sibling run, a completed progression run, or a completed
+    // pr_review must not reset a non-review redispatch allowance.
+    for (item, kind) in [
+        (&sibling, ExecutionKind::ChoreImplementation),
+        (&target, ExecutionKind::Progression),
+        (&target, ExecutionKind::PrReview),
+    ] {
+        let exec =
+            f.db.create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(item)
+                    .kind(kind)
+                    .status(ExecutionStatus::Completed)
+                    .build(),
+            )
+            .unwrap();
+        f.sql(&format!(
+            "UPDATE work_executions SET created_at = CAST(created_at AS INTEGER) + 10 WHERE id = '{}'",
+            exec.id
+        ));
+    }
+    assert_eq!(
+        f.db.progression_redispatch_remaining(&target, "S7_worker_failed")
+            .unwrap(),
+        0,
+        "sibling, progression, and non-review pr_review completions must not reset the allowance"
+    );
+
+    // Completing non-review work on the target resets the allowance.
+    let completed =
+        f.db.create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&target)
+                .kind(ExecutionKind::ChoreImplementation)
+                .status(ExecutionStatus::Completed)
+                .build(),
         )
-        .unwrap(),
+        .unwrap();
+    f.sql(&format!(
+        "UPDATE work_executions SET created_at = CAST(created_at AS INTEGER) + 20 WHERE id = '{}'",
+        completed.id
+    ));
+    assert_eq!(
+        f.db.progression_redispatch_remaining(&target, "S7_worker_failed")
+            .unwrap(),
+        1
+    );
+
+    // A completed PR review still resets a review-churn redispatch allowance.
+    let failed_review =
+        f.db.create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&target)
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Failed)
+                .build(),
+        )
+        .unwrap();
+    f.sql(&format!(
+        "UPDATE work_executions SET created_at = CAST(created_at AS INTEGER) + 30 WHERE id = '{}';
+         INSERT INTO progression_actions
+            (id, work_item_id, execution_id, proposal_id, fingerprint, stuck_kind, verb, subject, result_ref, created_at)
+         VALUES ('act-2', '{target}', 'exec-prog-2', 'prop-2', 'fp-2', 'S16_review_churn', 'redispatch', '', '{}',
+                 (SELECT created_at FROM work_executions WHERE id = '{}'))",
+        failed_review.id, failed_review.id, failed_review.id
+    ));
+    assert_eq!(
+        f.db.progression_redispatch_remaining(&target, "S16_review_churn")
+            .unwrap(),
+        0
+    );
+    let completed_review =
+        f.db.create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&target)
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Completed)
+                .build(),
+        )
+        .unwrap();
+    f.sql(&format!(
+        "UPDATE work_executions SET created_at = CAST(created_at AS INTEGER) + 40 WHERE id = '{}'",
+        completed_review.id
+    ));
+    assert_eq!(
+        f.db.progression_redispatch_remaining(&target, "S16_review_churn")
+            .unwrap(),
         1,
         "a completed PR review still resets a review-churn redispatch allowance"
+    );
+}
+
+#[test]
+fn brief_redispatch_allowance_tracks_ci_fix_revision_restart_and_reset() {
+    use boss_protocol::{CreateRevisionInput, ProposalKind, ProposalState};
+    use boss_work_db::{PrOpenState, PrStateChecker, SubmitWorkerProposalInput};
+
+    struct AlwaysOpenPr;
+    impl PrStateChecker for AlwaysOpenPr {
+        fn check(&self, _pr_url: &str) -> anyhow::Result<PrOpenState> {
+            Ok(PrOpenState::Open)
+        }
+    }
+
+    let f = fixture();
+    let parent = f.chore("Merge-queue stalled PR");
+    f.bind_pr(&parent, 4407);
+    let pr_url = "https://github.com/spinyfin/mono/pull/4407".to_owned();
+    let head_sha = "02b788cc3c7c1fd3c891842799f6a80093838c30";
+    f.stick(&parent, "status = 'in_review'");
+    f.poll(
+        &parent,
+        head_sha,
+        r#"[{"name":"buildkite/mono/bazel-build-test","conclusion":"FAILURE"}]"#,
+    );
+
+    let attempt =
+        f.db.insert_ci_remediation_with_queue_base(
+            CiRemediationInsertInput {
+                product_id: f.product.clone(),
+                work_item_id: parent.clone(),
+                pr_url,
+                pr_number: 4407,
+                head_branch: "feature".into(),
+                head_sha_at_trigger: format!("mq:{head_sha}"),
+                attempt_kind: "fix".into(),
+                consumes_budget: 1,
+                failed_checks: r#"[{"name":"buildkite/mono/bazel-build-test","conclusion":"FAILURE"}]"#.into(),
+                failure_kind: "merge_queue_rebounce".into(),
+                before_commit_sha: Some("a".repeat(40)),
+            },
+            Some(&"b".repeat(40)),
+        )
+        .unwrap()
+        .unwrap();
+    let ci_fix =
+        f.db.create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(&parent)
+                .name("Fix failing CI")
+                .description("Reproduce and fix the queue failure.")
+                .created_via(format!("ci-fix:{}", attempt.id))
+                .force_duplicate(true)
+                .build(),
+            &AlwaysOpenPr,
+        )
+        .unwrap()
+        .id;
+    f.sql(&format!(
+        "UPDATE tasks SET status = 'todo', autostart = 0 WHERE id = '{ci_fix}';
+         UPDATE ci_remediations SET revision_task_id = '{ci_fix}' WHERE id = '{}';
+         DELETE FROM work_executions WHERE work_item_id = '{ci_fix}';",
+        attempt.id
+    ));
+    f.db.record_ci_failure_in_flight(&parent, &attempt.id).unwrap();
+
+    // Progression run redispatches the parent into its stalled CI-fix revision.
+    let prog =
+        f.db.create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&parent)
+                .kind(ExecutionKind::Progression)
+                .status(ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap();
+    let brief_before = gather_progression_brief(&f.db, &parent).unwrap();
+    assert_eq!(brief_before.stuck_kind, "S6_ci_failure");
+    assert_eq!(brief_before.budget.redispatch_remaining, 1);
+    f.db.record_progression_episode(&prog.id, &brief_before.fingerprint, &brief_before.stuck_kind)
+        .unwrap();
+    f.db.capture_progression_neighbourhood(&prog.id).unwrap();
+
+    let applied =
+        f.db.submit_progression_verb(
+            SubmitWorkerProposalInput {
+                execution_id: &prog.id,
+                work_item_id: &parent,
+                kind: ProposalKind::Redispatch,
+                payload_json: "{}",
+                idempotency_key: "ci-fix-restart",
+            },
+            &AlwaysOpenPr,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(applied.proposal.state, ProposalState::Applied);
+    let restarted_exec_id = applied.proposal.applied_ref.expect("result_ref recorded");
+    assert_eq!(f.db.get_execution(&restarted_exec_id).unwrap().work_item_id, ci_fix);
+
+    // The restarted CI-fix run fails and a parent PR review completes in
+    // between: the brief must still report 0 remaining redispatches.
+    f.sql(&format!(
+        "UPDATE work_executions SET status = 'failed' WHERE id = '{restarted_exec_id}';
+         UPDATE work_executions SET status = 'completed' WHERE id = '{}';",
+        prog.id
+    ));
+    let review =
+        f.db.create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&parent)
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Completed)
+                .build(),
+        )
+        .unwrap();
+    f.sql(&format!(
+        "UPDATE work_executions SET created_at = CAST(created_at AS INTEGER) + 10 WHERE id = '{}'",
+        review.id
+    ));
+    let brief_after_fail = gather_progression_brief(&f.db, &parent).unwrap();
+    assert_eq!(
+        brief_after_fail.budget.redispatch_remaining, 0,
+        "brief must report 0 remaining after CI-fix revision restart fails, even after a parent PR review completes"
+    );
+
+    // When the referenced CI-fix revision implementation completes, the
+    // allowance returns to 1.
+    f.sql(&format!(
+        "UPDATE work_executions SET status = 'completed' WHERE id = '{restarted_exec_id}'"
+    ));
+    let brief_after_complete = gather_progression_brief(&f.db, &parent).unwrap();
+    assert_eq!(
+        brief_after_complete.budget.redispatch_remaining, 1,
+        "brief must report 1 remaining once the referenced CI-fix implementation completes"
     );
 }
 

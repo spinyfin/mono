@@ -421,3 +421,163 @@ fn in_review_ci_remediation_redispatch_respects_closed_pr_and_revision_holds() {
     assert!(fx.executions(&s.parent).is_empty());
     assert_eq!(fx.executions(&s.ci_fix).len(), 1);
 }
+
+#[test]
+fn in_review_non_ci_redispatch_still_restarts_pr_review_with_pending_ci_attempt() {
+    for stuck_kind in ["S16_review_churn", "S14_worker_recovery"] {
+        let fx = fx();
+        let s = seed_stalled_merge_queue_remediation(&fx);
+        let run = fx.run(&s.parent, FINGERPRINT, stuck_kind);
+        let execution_id = fx.applied(
+            &run,
+            ProposalKind::Redispatch,
+            json!({"brief_addendum": "Restart the dead review."}),
+        );
+        let execution = fx.db.get_execution(&execution_id).unwrap();
+        assert_eq!(
+            execution.kind,
+            ExecutionKind::PrReview,
+            "{stuck_kind} must restart PR review on the parent even when a CI attempt is active"
+        );
+        assert_eq!(execution.work_item_id, s.parent);
+        assert_eq!(
+            fx.executions(&s.ci_fix).len(),
+            1,
+            "{stuck_kind} must not restart the CI-fix revision"
+        );
+        assert!(fx.task(&s.parent).description.contains("Restart the dead review."));
+        assert!(!fx.task(&s.ci_fix).description.contains("Restart the dead review."));
+    }
+
+    // Even when the active CI attempt has no linked revision, a non-S6
+    // redispatch must still restart PR review rather than refusing with a
+    // CI-failure error.
+    let fx = fx();
+    let s = seed_stalled_merge_queue_remediation(&fx);
+    fx.sql(&format!(
+        "UPDATE ci_remediations SET revision_task_id = NULL WHERE id = '{}'",
+        s.attempt_id
+    ));
+    let run = fx.run(&s.parent, FINGERPRINT, "S16_review_churn");
+    let execution_id = fx.applied(&run, ProposalKind::Redispatch, json!({}));
+    let execution = fx.db.get_execution(&execution_id).unwrap();
+    assert_eq!(execution.kind, ExecutionKind::PrReview);
+    assert_eq!(execution.work_item_id, s.parent);
+}
+
+#[test]
+fn in_review_network_retry_still_restarts_pr_review_with_pending_ci_attempt() {
+    let fx = fx();
+    let s = seed_stalled_merge_queue_remediation(&fx);
+    let failed_review = fx
+        .db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&s.parent)
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Failed)
+                .build(),
+        )
+        .unwrap();
+    let observation = NetworkObservation::builder()
+        .work_item_id(&s.parent)
+        .execution_id(&failed_review.id)
+        .host_id("local")
+        .endpoint("https://api.github.com")
+        .failure_class("network_timeout")
+        .failure_excerpt("connection reset by peer")
+        .evidence("api.github.com reachable")
+        .now(1_000)
+        .build();
+    let outcome = fx
+        .db
+        .retry_transient_network_failure(&observation, 2, &|used| i64::from(used) * 600, &fx.checker)
+        .unwrap();
+    let NetworkRetryOutcome::Retried { execution_id, .. } = outcome else {
+        panic!("expected transient network retry to succeed, got {outcome:?}");
+    };
+    let execution = fx.db.get_execution(&execution_id).unwrap();
+    assert_eq!(
+        execution.kind,
+        ExecutionKind::PrReview,
+        "network retry on an in_review item with a pending CI attempt must restart PR review"
+    );
+    assert_eq!(execution.work_item_id, s.parent);
+    assert_eq!(
+        fx.executions(&s.ci_fix).len(),
+        1,
+        "network retry must not touch the pending CI-fix revision"
+    );
+    assert!(
+        fx.task(&s.parent).description.contains("connection reset by peer"),
+        "network retry note must be on the parent whose review was retried"
+    );
+}
+
+#[test]
+fn in_review_ci_failure_redispatch_falls_back_to_older_active_attempt_with_stalled_revision() {
+    let fx = fx();
+    let s = seed_stalled_merge_queue_remediation(&fx);
+
+    // Insert a newer active attempt with no revision_task_id (e.g. a second
+    // back-to-back queue event). Redispatch must still find and restart the
+    // older active attempt's stalled CI-fix revision.
+    let newer = fx
+        .db
+        .insert_ci_remediation_with_queue_base(
+            CiRemediationInsertInput {
+                product_id: fx.product.clone(),
+                work_item_id: s.parent.clone(),
+                pr_url: s.pr_url().to_owned(),
+                pr_number: 4355,
+                head_branch: "feature".into(),
+                head_sha_at_trigger: format!("mq:second:{}", s.head_sha()),
+                attempt_kind: "fix".into(),
+                consumes_budget: 1,
+                failed_checks: json!([]).to_string(),
+                failure_kind: "merge_queue_rebounce".into(),
+                before_commit_sha: Some("d".repeat(40)),
+            },
+            Some(&"e".repeat(40)),
+        )
+        .unwrap()
+        .unwrap();
+    fx.sql(&format!(
+        "UPDATE ci_remediations SET created_at = CAST(created_at AS INTEGER) + 10 WHERE id = '{}'",
+        newer.id
+    ));
+    assert_eq!(
+        fx.db
+            .active_ci_remediation_for_work_item(&s.parent)
+            .unwrap()
+            .unwrap()
+            .id,
+        newer.id,
+        "newer attempt is first in active_ci_remediation_for_work_item"
+    );
+
+    let run = fx.run(&s.parent, FINGERPRINT, "S6_ci_failure");
+    let execution_id = fx.applied(&run, ProposalKind::Redispatch, json!({}));
+    let execution = fx.db.get_execution(&execution_id).unwrap();
+    assert_eq!(execution.kind, ExecutionKind::RevisionImplementation);
+    assert_eq!(execution.work_item_id, s.ci_fix);
+
+    // Also cover the case where the newer attempt has an in_review revision:
+    // mark the restarted execution completed so the bound resets, attach an
+    // in_review revision to the newer attempt, and verify redispatch still
+    // selects the older attempt's stalled revision.
+    fx.sql(&format!(
+        "UPDATE work_executions SET status = 'completed' WHERE id = '{execution_id}'"
+    ));
+    let newer_rev = fx.revision_of(&s.parent, "Completed CI fix", "in_review");
+    fx.sql(&format!(
+        "UPDATE ci_remediations SET revision_task_id = '{newer_rev}' WHERE id = '{}';
+         UPDATE tasks SET status = 'todo' WHERE id = '{}'",
+        newer.id, s.ci_fix
+    ));
+    let run2 = fx.run(&s.parent, "fp-2", "S6_ci_failure");
+    let execution_id2 = fx.applied(&run2, ProposalKind::Redispatch, json!({}));
+    let execution2 = fx.db.get_execution(&execution_id2).unwrap();
+    assert_eq!(execution2.kind, ExecutionKind::RevisionImplementation);
+    assert_eq!(execution2.work_item_id, s.ci_fix);
+}

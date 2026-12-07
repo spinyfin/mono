@@ -47,7 +47,7 @@ use boss_protocol::{
 mod effects;
 #[path = "progression_supersede.rs"]
 mod supersede;
-pub(crate) use effects::{refuse_restart_holds, restart_item};
+pub(crate) use effects::{redispatch_bound, refuse_restart_holds, restart_item};
 #[cfg(test)]
 #[path = "progression_verbs_tests.rs"]
 mod tests;

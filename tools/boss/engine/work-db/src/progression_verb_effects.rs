@@ -7,7 +7,7 @@
 //! | `revise` | `assert_parent_revisable_and_insert_as_actor`, the path `create_revision` runs |
 //! | `precursor` | `insert_chore_in_tx_as_actor` plus `add_dependency_edge_in_tx` |
 //! | `depend` / `undepend` | `add_dependency_edge_in_tx` / `delete_edge` plus the dependency unblock |
-//! | `redispatch` | explicit start, a revision for a blocked PR owner, or review restart for an `in_review` item |
+//! | `redispatch` | explicit start, a revision for a blocked PR owner, stalled CI-fix revision restart (or refusal when none exists) for an `in_review` `S6_ci_failure` item, or review restart for other `in_review` items |
 //! | `clear-signal` | the merge poller's retire writes (`clear_blocked_*_in_tx`) |
 //! | `archive-revision` | `archive_revision_task_as_actor` plus the dependent cascade |
 //! | `unblock` | the `blocked -> todo` (or `in_review`, when the item already owns a bound PR or is a completed revision) move |
@@ -315,7 +315,7 @@ pub(super) fn undepend(
 /// PR head, and a park or un-park all leave the bound standing; only a completed
 /// work run *after* the redispatch's execution resets it. Returns the run that
 /// spent the bound.
-fn redispatch_bound(conn: &Connection, item: &str, stuck_kind: &str) -> Result<Option<String>> {
+pub(crate) fn redispatch_bound(conn: &Connection, item: &str, stuck_kind: &str) -> Result<Option<String>> {
     let latest: Option<(String, String, Option<String>)> = conn
         .query_row(
             "SELECT execution_id, created_at, result_ref FROM progression_actions
@@ -385,62 +385,54 @@ fn append_progression_note(
     Ok(())
 }
 
-struct ActiveCiRemediation {
-    id: String,
-    pr_url: String,
-    revision_task_id: Option<String>,
-}
-
 struct RestartOpts<'a> {
     created_via: &'a str,
     stuck_kind: Option<&'a str>,
     brief_addendum: Option<(&'a str, &'a str)>,
 }
 
-fn active_ci_remediation_in_tx(conn: &Connection, work_item_id: &str) -> Result<Option<ActiveCiRemediation>> {
-    Ok(conn
-        .query_row(
-            "SELECT id, pr_url, revision_task_id FROM ci_remediations
-             WHERE work_item_id = ?1 AND status IN ('pending', 'running')
-             ORDER BY created_at DESC, id DESC LIMIT 1",
-            [work_item_id],
-            |row| {
-                Ok(ActiveCiRemediation {
-                    id: row.get(0)?,
-                    pr_url: row.get(1)?,
-                    revision_task_id: row.get(2)?,
-                })
-            },
-        )
-        .optional()?)
-}
-
 fn restart_in_review_ci_remediation_revision(
     conn: &Connection,
     pending: &mut PendingEvents,
     item: &Task,
-    attempt: &ActiveCiRemediation,
     opts: &RestartOpts<'_>,
     pr_checker: &dyn PrStateChecker,
     verb: ProposalKind,
 ) -> VerbResult<WorkExecution> {
-    let revision = match attempt.revision_task_id.as_deref() {
-        Some(rev_id) => query_task(conn, rev_id)?.filter(|rev| {
-            rev.kind == TaskKind::Revision
-                && rev.deleted_at.is_none()
-                && !rev.status.is_terminal()
-                && rev.status != TaskStatus::InReview
-        }),
-        None => None,
-    };
-    let Some(revision) = revision else {
-        return Err(ProgressionVerbRefusal::Precondition {
-            verb: verb.to_string(),
-            message: format!(
+    let attempts = crate::blocking::active_ci_remediations_in_tx(conn, &item.id)?;
+    let mut candidate = None;
+    for attempt in &attempts {
+        let revision = match attempt.revision_task_id.as_deref() {
+            Some(rev_id) => query_task(conn, rev_id)?.filter(|rev| {
+                rev.kind == TaskKind::Revision
+                    && rev.deleted_at.is_none()
+                    && !rev.status.is_terminal()
+                    && rev.status != TaskStatus::InReview
+            }),
+            None => None,
+        };
+        if let Some(revision) = revision {
+            candidate = Some((attempt, revision));
+            break;
+        }
+    }
+    let Some((attempt, revision)) = candidate else {
+        let message = if let Some(newest) = attempts.first() {
+            format!(
                 "{} has active CI remediation {} with no stalled CI-fix revision to restart; \
                  restarting PR review will not reconcile CI failure",
-                item.id, attempt.id
-            ),
+                item.id, newest.id
+            )
+        } else {
+            format!(
+                "{} is in review with failing CI and no stalled CI-fix revision to restart; \
+                 restarting PR review will not reconcile CI failure",
+                item.id
+            )
+        };
+        return Err(ProgressionVerbRefusal::Precondition {
+            verb: verb.to_string(),
+            message,
         }
         .into());
     };
@@ -587,8 +579,8 @@ pub(super) fn refuse_owner_holds(conn: &Connection, item: &Task, verb: ProposalK
 }
 
 /// Restart `item` in the shape its state calls for: a stalled CI-fix revision
-/// when an `in_review` item holds an active CI remediation, a review restart
-/// for an `in_review` item without one, a revision for a blocked PR owner, or
+/// when an `in_review` item is redispatched for `S6_ci_failure`, a review
+/// restart for other `in_review` restarts, a revision for a blocked PR owner, or
 /// an explicit start otherwise. The new work is stamped `created_via`. Shared
 /// by the `redispatch` verb and the engine's retry of a failure it verified as
 /// transient (`progression_network`), so both restart an item the same way.
@@ -618,18 +610,8 @@ fn restart_item_inner(
     verb: ProposalKind,
 ) -> VerbResult<WorkExecution> {
     let execution = if item.status == TaskStatus::InReview {
-        if let Some(attempt) = active_ci_remediation_in_tx(conn, &item.id)? {
-            restart_in_review_ci_remediation_revision(conn, pending, item, &attempt, opts, pr_checker, verb)?
-        } else if opts.stuck_kind == Some("S6_ci_failure") {
-            return Err(ProgressionVerbRefusal::Precondition {
-                verb: verb.to_string(),
-                message: format!(
-                    "{} is in review with failing CI and no stalled CI-fix revision to restart; \
-                     restarting PR review will not reconcile CI failure",
-                    item.id
-                ),
-            }
-            .into());
+        if opts.stuck_kind == Some("S6_ci_failure") {
+            restart_in_review_ci_remediation_revision(conn, pending, item, opts, pr_checker, verb)?
         } else {
             if let Some((execution_id, addendum)) = opts.brief_addendum {
                 append_progression_note(conn, item, execution_id, addendum, verb)?;
