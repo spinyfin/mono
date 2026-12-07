@@ -262,7 +262,8 @@ enum BossGatekeeperDigestCapture {
                 proposalID: "prp_1",
                 resolvedAt: String(epoch - 840),
                 resultQuestionID: "oq_1",
-                startedAt: String(epoch - 890)
+                startedAt: String(epoch - 890),
+                statusLabel: nil
             ),
             actions: [
                 GatekeeperAction(
@@ -308,7 +309,8 @@ enum BossGatekeeperDigestCapture {
                 proposalID: "prp_2",
                 resolvedAt: String(epoch - 3100),
                 resultQuestionID: nil,
-                startedAt: String(epoch - 3190)
+                startedAt: String(epoch - 3190),
+                statusLabel: nil
             ),
             actions: [
                 GatekeeperAction(
@@ -352,7 +354,8 @@ enum BossGatekeeperDigestCapture {
                 proposalID: "prp_3",
                 resolvedAt: String(epoch - 7110),
                 resultQuestionID: nil,
-                startedAt: String(epoch - 7190)
+                startedAt: String(epoch - 7190),
+                statusLabel: nil
             ),
             actions: [
                 GatekeeperAction(
@@ -411,7 +414,8 @@ enum BossGatekeeperDigestCapture {
                     proposalID: "prp_4",
                     resolvedAt: String(epoch - 120),
                     resultQuestionID: "oq_4",
-                    startedAt: String(epoch - 410)
+                    startedAt: String(epoch - 410),
+                    statusLabel: nil
                 ),
                 actions: []
             )
@@ -450,7 +454,8 @@ enum BossGatekeeperDigestCapture {
                             proposalID: nil,
                             resolvedAt: String(epoch - (offset - 50)),
                             resultQuestionID: nil,
-                            startedAt: String(epoch - (offset - 10))
+                            startedAt: String(epoch - (offset - 10)),
+                            statusLabel: nil
                         ),
                         actions: [
                             GatekeeperAction(
@@ -486,7 +491,8 @@ enum BossGatekeeperDigestCapture {
                         proposalID: nil,
                         resolvedAt: String(epoch - 21_550),
                         resultQuestionID: nil,
-                        startedAt: String(epoch - 21_590)
+                        startedAt: String(epoch - 21_590),
+                        statusLabel: nil
                     ),
                     actions: []
                 )

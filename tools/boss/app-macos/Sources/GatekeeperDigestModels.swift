@@ -289,7 +289,11 @@ struct GatekeeperEvent: Identifiable, Equatable, Hashable, Sendable {
     let startedAt: String?
     /// Engine-authored headline (`GatekeeperEvent.status_label`). Frontends
     /// display this instead of keeping a second withdrawn-reason table.
-    let statusLabel: String? = nil
+    ///
+    /// Stored as a plain optional so the memberwise initializer takes
+    /// `statusLabel:` (a `let` default of `nil` would omit the parameter
+    /// and reject the digest parser).
+    let statusLabel: String?
 
     var isPassthrough: Bool {
         disposition != .questionWithdrawn && (state == .passthrough || (disposition?.isPassthrough ?? false))
