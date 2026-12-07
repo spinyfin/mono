@@ -30,7 +30,7 @@ pub struct AiReviewSeverityCounts {
     pub low: i64,
 }
 
-/// Engine-authored card copy; clients only render this in the Review lane.
+/// Engine-authored card copy for any card with a resolved review state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct AiReviewBadge {

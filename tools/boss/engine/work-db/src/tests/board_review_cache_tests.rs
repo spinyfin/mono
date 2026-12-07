@@ -320,7 +320,8 @@ fn cached_board_matches_uncached_through_every_review_input() {
         board.card(&root).ai_review_state.as_deref(),
         Some("reviewed_with_findings")
     );
-    assert!(board.card(&root).ai_review_badge.is_none());
+    let done_badge = board.card(&root).ai_review_badge.expect("done card with findings");
+    assert!(done_badge.finding_count.is_some());
 
     // Throughout, the untouched owner (clean, green, no revisions) never
     // left the cache.

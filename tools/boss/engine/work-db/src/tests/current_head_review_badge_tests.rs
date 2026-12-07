@@ -458,7 +458,7 @@ fn current_head_review_badge_findings_revision_with_new_commit_keeps_head_rules(
 }
 
 #[test]
-fn review_badge_presentation_is_review_only_for_roots_and_revisions() {
+fn review_badge_follows_resolved_review_state_outside_the_review_lane() {
     let db = WorkDb::open(temp_db_path("review-badge-lanes")).unwrap();
     let product = make_revision_product(&db, "review-badge-lanes");
     let root = make_in_review_chore(&db, &product, "https://github.com/spinyfin/mono/pull/8010");
@@ -477,9 +477,37 @@ fn review_badge_presentation_is_review_only_for_roots_and_revisions() {
             let conn = db.connect().unwrap();
             let mut row = query_task(&conn, id).unwrap().unwrap();
             attach_ai_review_state(&conn, std::slice::from_mut(&mut row), &mut []).unwrap();
-            assert_eq!(row.ai_review_badge.is_some(), status == "in_review", "{id}: {status}");
+            let expects_badge = matches!(status, "active" | "in_review" | "done");
+            assert_eq!(row.ai_review_badge.is_some(), expects_badge, "{id}: {status}");
         }
     }
+}
+
+#[test]
+fn active_revision_inherits_current_head_findings_count() {
+    let db = WorkDb::open(temp_db_path("active-revision-findings-count")).unwrap();
+    let product = make_revision_product(&db, "active-revision-findings-count");
+    let root = make_in_review_chore(&db, &product, "https://github.com/spinyfin/mono/pull/8012");
+    let revision = insert_revision_row(&db, &product, &root);
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'active' WHERE id = ?1", [&revision])
+        .unwrap();
+    observe(&db, &root, Some("head"), "success", "mergeable");
+    verdict(&db, &root, "head", "completed_with_findings");
+    let tree = db.get_work_tree(&product).unwrap();
+    let revision_card = tree
+        .tasks
+        .iter()
+        .find(|task| task.id == revision)
+        .expect("active revision is on the board");
+    assert_eq!(revision_card.status, TaskStatus::Active);
+    assert_eq!(revision_card.ai_review_state.as_deref(), Some("reviewed_with_findings"));
+    let badge = revision_card
+        .ai_review_badge
+        .as_ref()
+        .expect("findings popover on an active revision needs a badge");
+    assert_eq!(badge.finding_count, Some(2));
 }
 
 #[test]

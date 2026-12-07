@@ -922,7 +922,7 @@ final class WorkCardStatusTests: XCTestCase {
         )
         let breakdownStatus = status(withBreakdown, .aiReview)
         XCTAssertEqual(breakdownStatus.summary, "AI review: findings, automatic revision flow")
-        XCTAssertTrue(breakdownStatus.detail.contains("3 findings (1 high, 2 medium); revision running"), breakdownStatus.detail)
+        XCTAssertTrue(breakdownStatus.detail.contains("3 findings (1 high, 2 medium); revision queued or running"), breakdownStatus.detail)
         XCTAssertFalse(breakdownStatus.detail.localizedCaseInsensitiveContains("engine"), breakdownStatus.detail)
         XCTAssertFalse(breakdownStatus.detail.localizedCaseInsensitiveContains("missing"), breakdownStatus.detail)
 
@@ -938,6 +938,34 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertTrue(singularStatus.detail.contains("1 finding"), singularStatus.detail)
         XCTAssertFalse(singularStatus.detail.contains("1 findings"), singularStatus.detail)
         XCTAssertFalse(singularStatus.detail.localizedCaseInsensitiveContains("engine"), singularStatus.detail)
+
+        var blockedOnly = task()
+        blockedOnly.aiReviewState = "reviewed_with_findings"
+        blockedOnly.hasInProgressRevision = true
+        blockedOnly.inRevisionBlockedOnly = true
+        blockedOnly.aiReviewBadge = AIReviewBadgePresentation(
+            label: "AI review: 1 findings",
+            systemImage: "exclamationmark.circle.fill",
+            tooltip: "AI review found issues on the current PR head.",
+            findingCount: 1
+        )
+        let blockedDetail = status(blockedOnly, .aiReview).detail
+        XCTAssertTrue(blockedDetail.contains("1 finding; revision blocked"), blockedDetail)
+        XCTAssertFalse(blockedDetail.contains("revision running"), blockedDetail)
+
+        var engineRunning = task()
+        engineRunning.aiReviewState = "reviewed_with_findings"
+        engineRunning.hasInProgressRevision = true
+        engineRunning.inProgressRevisionStatus = StatusReasonSummary(tone: "progress", summary: "running")
+        engineRunning.aiReviewBadge = AIReviewBadgePresentation(
+            label: "AI review: 1 findings",
+            systemImage: "exclamationmark.circle.fill",
+            tooltip: "AI review found issues on the current PR head.",
+            findingCount: 1
+        )
+        let runningDetail = status(engineRunning, .aiReview).detail
+        XCTAssertTrue(runningDetail.contains("1 finding; revision running"), runningDetail)
+        XCTAssertFalse(runningDetail.contains("queued or running"), runningDetail)
     }
 
     func testMergePopoverAgreesWithAIReviewForCleanStaleAndNoReview() throws {

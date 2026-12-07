@@ -216,9 +216,12 @@ pub(super) fn fetch_badge_histories(
     Ok(history)
 }
 
-/// Cards that carry a review badge: in Review with a resolved review state.
+/// Cards that carry a review badge: any card with a resolved review state.
+/// Findings popovers render on Active, InReview, and Done cards that inherit
+/// a current-head verdict, so count and severity have to travel with those
+/// rows too — not only Review-lane cards.
 pub(super) fn wants_review_badge(row: &Task) -> bool {
-    row.status == TaskStatus::InReview && row.ai_review_state.is_some()
+    row.ai_review_state.is_some()
 }
 
 /// Set `ai_review_badge` on every row from its resolved `ai_review_state`
@@ -247,12 +250,6 @@ pub(super) fn apply_review_badges<'h>(
             let details = verdict_badge_details(history, state)?;
             badge.findings_markdown = details.findings_markdown;
             badge.severity_counts = details.severity_counts;
-            if state == AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS && badge.finding_count.is_none() {
-                badge.finding_count = details.verdict_findings_count.and_then(|n| u32::try_from(n).ok());
-                if let Some(count) = badge.finding_count {
-                    badge.label = format!("AI review: {count} findings");
-                }
-            }
         }
         if state == AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS {
             badge.tooltip.push_str(if row.ai_review_findings_revision_id.is_some() {
@@ -319,7 +316,6 @@ fn failed_to_start_badges(
 struct VerdictBadgeDetails {
     findings_markdown: Option<String>,
     severity_counts: Option<AiReviewSeverityCounts>,
-    verdict_findings_count: Option<i64>,
 }
 
 fn severity_counts_from_verdict(verdict: &boss_pr_review::SupervisorVerdict) -> Option<AiReviewSeverityCounts> {
@@ -338,18 +334,30 @@ fn severity_counts_from_verdict(verdict: &boss_pr_review::SupervisorVerdict) -> 
     Some(counts)
 }
 
+/// Severity breakdown from the proposal payload, only when it matches the
+/// stored (post-filter) `findings_count`. Apply drops suppressed scope
+/// findings and holds back standing rejections without rewriting the payload,
+/// so an unfiltered tally can disagree with the count on the verdict row.
+fn severity_counts_matching_stored(
+    verdict: &boss_pr_review::SupervisorVerdict,
+    stored_count: Option<i64>,
+) -> Option<AiReviewSeverityCounts> {
+    let counts = severity_counts_from_verdict(verdict)?;
+    let total = counts.critical + counts.high + counts.medium + counts.low;
+    (stored_count == Some(total)).then_some(counts)
+}
+
 fn verdict_badge_details(history: &ReviewBadgeHistory, state: &str) -> Result<VerdictBadgeDetails> {
+    let stored_count = history.verdict.as_ref().map(|v| v.2);
     if let Some(payload) = &history.verdict_payload {
         let payload: boss_protocol::ReviewVerdictProposalPayload = serde_json::from_str(payload)?;
         let verdict: boss_pr_review::SupervisorVerdict = serde_json::from_value(payload.verdict)?;
-        let severity_counts = severity_counts_from_verdict(&verdict);
-        let verdict_findings_count = (!verdict.findings.is_empty()).then_some(verdict.findings.len() as i64);
+        let severity_counts = severity_counts_matching_stored(&verdict, stored_count);
         let clean = state != AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS;
         if clean && verdict.rejected.is_empty() {
             return Ok(VerdictBadgeDetails {
                 findings_markdown: None,
                 severity_counts,
-                verdict_findings_count,
             });
         }
         let origin = boss_pr_review::ReviewOrigin {
@@ -368,7 +376,6 @@ fn verdict_badge_details(history: &ReviewBadgeHistory, state: &str) -> Result<Ve
         return Ok(VerdictBadgeDetails {
             findings_markdown: Some(markdown),
             severity_counts,
-            verdict_findings_count,
         });
     }
     // Legacy verdicts predate proposals; their existing brief remains readable
@@ -378,7 +385,6 @@ fn verdict_badge_details(history: &ReviewBadgeHistory, state: &str) -> Result<Ve
             .then(|| history.revision_description.clone())
             .flatten(),
         severity_counts: None,
-        verdict_findings_count: None,
     })
 }
 
