@@ -4,8 +4,9 @@
 //! pushed repair head. The merge poller's `update_task_pr_poll_state` observes
 //! the first terminal CI result on each `(family_root, head)` (first write
 //! wins), retaining observations that arrive before worker completion so they
-//! attach when the push is recorded. Retrigger, rebase-only, and no-push
-//! completions are stored with an exclusion so green and band-aid rates omit them. Superseding
+//! attach when the push is recorded. Retrigger, rebase-only, no-push,
+//! infrastructure-refund, and coordinator fair-test-refund completions are
+//! stored with an exclusion so green and band-aid rates omit them. Superseding
 //! the remediation row does not delete the outcome. See
 //! `tools/boss/docs/ci-repair-outcomes.md`.
 
@@ -55,6 +56,10 @@ pub enum CiRepairExclusion {
     /// Follow-up CI on this attempt failed purely due to host infrastructure;
     /// the attempt was refunded and must not count as a failed repair.
     InfraRefund,
+    /// Follow-up CI on this attempt failed with at least one unclear job; the
+    /// background coordinator refunded it as an unfair test and it must not
+    /// count as a failed repair.
+    CoordinatorFairTestRefund,
 }
 
 impl CiRepairExclusion {
@@ -64,6 +69,7 @@ impl CiRepairExclusion {
             Self::Rebase => "rebase",
             Self::NoPush => "no_push",
             Self::InfraRefund => "infra_refund",
+            Self::CoordinatorFairTestRefund => "coordinator_fair_test_refund",
         }
     }
 
@@ -73,6 +79,7 @@ impl CiRepairExclusion {
             Some("rebase") => Some(Self::Rebase),
             Some("no_push") => Some(Self::NoPush),
             Some("infra_refund") => Some(Self::InfraRefund),
+            Some("coordinator_fair_test_refund") => Some(Self::CoordinatorFairTestRefund),
             _ => None,
         }
     }
@@ -169,6 +176,10 @@ pub struct CiRepairOutcomeTotals {
     /// were refunded.
     #[builder(default)]
     pub excluded_infra_refund: u64,
+    /// Attempts the background coordinator refunded as an unfair follow-up
+    /// test, counted separately from infrastructure refunds.
+    #[builder(default)]
+    pub excluded_coordinator_fair_test_refund: u64,
     #[builder(default)]
     pub next_ci_green: u64,
     #[builder(default)]
@@ -713,6 +724,7 @@ fn add_to_totals(totals: &mut CiRepairOutcomeTotals, outcome: &CiRepairOutcome) 
         Some(CiRepairExclusion::Rebase) => totals.excluded_rebase += 1,
         Some(CiRepairExclusion::NoPush) => totals.excluded_no_push += 1,
         Some(CiRepairExclusion::InfraRefund) => totals.excluded_infra_refund += 1,
+        Some(CiRepairExclusion::CoordinatorFairTestRefund) => totals.excluded_coordinator_fair_test_refund += 1,
         None => {
             totals.countable += 1;
             match outcome.ci_result {
@@ -1277,6 +1289,106 @@ mod tests {
         let totals = db.ci_repair_outcome_totals_for_roots(&[&chore]).unwrap();
         let row = totals.get(&chore).unwrap();
         assert_eq!(row.countable, 0);
+        assert_eq!(row.excluded_infra_refund, 1);
+        assert_eq!(row.next_ci_red, 0);
+        assert_eq!(row.excluded_coordinator_fair_test_refund, 0);
+    }
+
+    #[test]
+    fn coordinator_fair_test_refund_serializes_parses_and_aggregates_separately() {
+        assert_eq!(
+            CiRepairExclusion::CoordinatorFairTestRefund.as_str(),
+            "coordinator_fair_test_refund"
+        );
+        assert_eq!(
+            CiRepairExclusion::parse(Some("coordinator_fair_test_refund")),
+            Some(CiRepairExclusion::CoordinatorFairTestRefund)
+        );
+        assert_eq!(
+            CiRepairExclusion::parse(Some("infra_refund")),
+            Some(CiRepairExclusion::InfraRefund)
+        );
+
+        let (_dir, db) = open_db();
+        let product = create_test_product_with_repo(&db, "Repair", Some("git@github.com:foo/bar.git"));
+        let chore = create_test_chore_manual(&db, product.id.clone(), "fix-ci");
+        db.update_work_item(
+            &chore.id,
+            WorkItemPatch {
+                status: Some("in_review".into()),
+                pr_url: Some(PR.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let coordinator = db
+            .insert_ci_remediation(CiRemediationInsertInput {
+                product_id: product.id.clone(),
+                work_item_id: chore.id.clone(),
+                pr_url: PR.into(),
+                pr_number: 9,
+                head_branch: "feature".into(),
+                head_sha_at_trigger: "orig-coord".into(),
+                attempt_kind: "fix".into(),
+                consumes_budget: 1,
+                failed_checks: "[]".into(),
+                failure_kind: "pr_branch_ci".into(),
+                before_commit_sha: None,
+            })
+            .unwrap()
+            .unwrap();
+        let infra = db
+            .insert_ci_remediation(CiRemediationInsertInput {
+                product_id: product.id,
+                work_item_id: chore.id.clone(),
+                pr_url: PR.into(),
+                pr_number: 9,
+                head_branch: "feature".into(),
+                head_sha_at_trigger: "orig-infra".into(),
+                attempt_kind: "fix".into(),
+                consumes_budget: 1,
+                failed_checks: "[]".into(),
+                failure_kind: "pr_branch_ci".into(),
+                before_commit_sha: None,
+            })
+            .unwrap()
+            .unwrap();
+        push(&db, &coordinator, "repair-coord", None);
+        push(&db, &infra, "repair-infra", None);
+        poll(&db, &chore.id, "repair-coord", "fail");
+        poll(&db, &chore.id, "repair-infra", "fail");
+
+        db.mark_ci_repair_outcome_excluded(
+            &coordinator.id,
+            CiRepairExclusion::CoordinatorFairTestRefund,
+            Some("repair-coord"),
+        )
+        .unwrap()
+        .expect("coordinator exclusion row");
+        db.mark_ci_repair_outcome_excluded(&infra.id, CiRepairExclusion::InfraRefund, Some("repair-infra"))
+            .unwrap()
+            .expect("infra exclusion row");
+
+        let coordinator_row = db.ci_repair_outcome(&coordinator.id).unwrap().unwrap();
+        assert_eq!(
+            coordinator_row.exclusion,
+            Some(CiRepairExclusion::CoordinatorFairTestRefund)
+        );
+        let stored: String = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT exclusion FROM ci_repair_outcomes WHERE attempt_id = ?1",
+                [&coordinator.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, "coordinator_fair_test_refund");
+
+        let totals = db.ci_repair_outcome_totals_for_roots(&[&chore.id]).unwrap();
+        let row = totals.get(&chore.id).unwrap();
+        assert_eq!(row.countable, 0);
+        assert_eq!(row.excluded_coordinator_fair_test_refund, 1);
         assert_eq!(row.excluded_infra_refund, 1);
         assert_eq!(row.next_ci_red, 0);
     }
