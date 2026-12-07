@@ -17,7 +17,8 @@ use anyhow::Result;
 use boss_engine_driver::HardDriverRefusal;
 use boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_QUOTA;
 use boss_protocol::{
-    ExecutionKind, ExecutionStatus, ReviewBatch, ReviewBatchMemberStatus, ReviewBatchPhase, ReviewBatchStatus,
+    ExecutionKind, ExecutionStatus, ReviewBatch, ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase,
+    ReviewBatchStatus,
 };
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
@@ -238,11 +239,16 @@ fn reconcile_unparked_batch_in_tx(
         // A member just orphaned by `requeue_provider_limit` awaiting its
         // role-scoped retry cannot make progress while its driver is actively
         // refused; park the batch immediately instead of holding its
-        // reservation until the retry sweep runs.
+        // reservation until the retry sweep runs. Match the recovery sweep's
+        // attempt limits so a final-attempt orphan remains visible to the
+        // stale-batch reaper rather than waiting for a retry that cannot exist.
         if matches!(
             member.status,
             ReviewBatchMemberStatus::Pending | ReviewBatchMemberStatus::Running
         ) && exec.status == ExecutionStatus::Orphaned
+            && (member.attempt < 2
+                || member.role == ReviewBatchMemberRole::Supervisor
+                || (batch.single_reviewer && member.role == ReviewBatchMemberRole::ClaudeReviewer))
             && !members
                 .iter()
                 .any(|other| other.role == member.role && other.attempt > member.attempt)
@@ -407,7 +413,7 @@ fn clear_stale_non_batch_review_quota_holds_in_tx(tx: &Transaction<'_>, pending:
     let mut unblocked = 0usize;
     for (exec_id, kind_raw) in rows {
         let driver = if kind_raw == ExecutionKind::PrReviewGuide.as_str() {
-            "codex"
+            boss_engine_storage_values::pool_policy::REVIEW_GUIDE_DRIVER
         } else {
             boss_engine_storage_values::pool_policy::pool_driver_slug_for_execution_kind(&ExecutionKind::PrReview)
                 .unwrap_or("claude")

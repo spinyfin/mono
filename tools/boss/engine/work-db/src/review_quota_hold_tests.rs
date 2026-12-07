@@ -36,6 +36,28 @@ fn assert_held(db: &WorkDb, id: &str, driver: &str, reset: i64) {
     );
 }
 
+fn assert_card_quota_wait(db: &WorkDb, root: &str, reset: i64) {
+    let runtime = db.get_task_runtime(root).unwrap();
+    assert_eq!(runtime.dispatch_wait_reason.as_deref(), Some("driver_quota"));
+    let label = runtime.dispatch_wait_label.unwrap();
+    assert!(label.contains("claude"), "{label}");
+    assert!(
+        label.contains(&boss_engine_utils::iso8601::format_epoch_iso8601(reset)),
+        "{label}"
+    );
+}
+
+fn mark_card_in_review(db: &WorkDb, root: &str) {
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status='in_review', pr_url='https://github.com/example/repo/pull/42',
+         pr_head_sha='head-sha' WHERE id=?1",
+            [root],
+        )
+        .unwrap();
+}
+
 #[test]
 fn every_review_tier_holds_claude_and_keeps_codex_claimable() {
     for profile in [ReviewProfile::Light, ReviewProfile::Standard, ReviewProfile::Deep] {
@@ -43,6 +65,7 @@ fn every_review_tier_holds_claude_and_keeps_codex_claimable() {
             let (_dir, db) = open_db();
             let product = create_test_product(&db);
             let root = create_test_chore_manual(&db, &product.id, "review quota tiers");
+            mark_card_in_review(&db, &root.id);
             let reset_before = quota_before_creation.then(|| exhaust(&db, "claude"));
             let mut input = review_batch_input(&root.id);
             input.classification.profile = profile;
@@ -73,6 +96,33 @@ fn every_review_tier_holds_claude_and_keeps_codex_claimable() {
                     .unwrap(),
                 DispatchClaimOutcome::Won
             );
+            let runtime = db.get_task_runtime(&root.id).unwrap();
+            assert_eq!(runtime.dispatch_wait_reason.as_deref(), Some("dispatching"));
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE work_executions SET status='running' WHERE id=?1",
+                    [codex.execution_id.as_deref().unwrap()],
+                )
+                .unwrap();
+            let runtime = db.get_task_runtime(&root.id).unwrap();
+            assert_eq!(runtime.dispatch_wait_reason.as_deref(), Some("review_batch"));
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE work_executions SET status='completed' WHERE id=?1",
+                    [codex.execution_id.as_deref().unwrap()],
+                )
+                .unwrap();
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE pr_review_batch_members SET status='reported' WHERE id=?1",
+                    [&codex.id],
+                )
+                .unwrap();
+            db.reconcile_review_batches_for_quota().unwrap();
+            assert_card_quota_wait(&db, &root.id, reset);
         }
     }
 }
@@ -82,6 +132,7 @@ fn solo_rereview_parks_with_reset_and_runtime_kill_switch_releases_it() {
     let (_dir, db) = open_db();
     let product = create_test_product(&db);
     let root = create_test_chore_manual(&db, &product.id, "solo review quota");
+    mark_card_in_review(&db, &root.id);
     let mut input = review_batch_input(&root.id);
     input.single_reviewer_light = true;
     let ReviewBatchDispatch::Created { batch, executions } =
@@ -100,6 +151,7 @@ fn solo_rereview_parks_with_reset_and_runtime_kill_switch_releases_it() {
             .unwrap()
             .contains(&boss_engine_utils::iso8601::format_epoch_iso8601(reset))
     );
+    assert_card_quota_wait(&db, &root.id, reset);
     db.set_review_quota_hold(false).unwrap();
     assert!(
         db.review_batch(&batch.id)
@@ -257,4 +309,71 @@ fn quota_reset_readmits_the_review_and_serializes_the_first_probe() {
             .unwrap_err()
             .is::<DriverAllocationWait>()
     );
+}
+
+#[test]
+fn last_attempt_orphans_remain_reapable_during_snapshot_exhaustion() {
+    for post_merge in [false, true] {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let root = create_test_chore_manual(&db, &product.id, "last reviewer attempt");
+        let mut input = review_batch_input(&root.id);
+        let dispatch = if post_merge {
+            input.phase = boss_protocol::ReviewBatchPhase::PostMerge;
+            input.merge_sha = Some(input.target_sha.clone());
+            db.create_post_merge_review_batch(input, "example/repo")
+        } else {
+            db.create_pre_merge_review_batch(input, "example/repo")
+        }
+        .unwrap();
+        let ReviewBatchDispatch::Created { batch, .. } = dispatch else {
+            panic!("expected batch");
+        };
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE work_executions SET status='completed' WHERE id IN
+             (SELECT execution_id FROM pr_review_batch_members WHERE batch_id=?1)",
+            [&batch.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE pr_review_batch_members SET status='reported' WHERE batch_id=?1",
+            [&batch.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE pr_review_batch_members SET status='running', attempt=2
+             WHERE batch_id=?1 AND requested_driver='claude'",
+            [&batch.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE work_executions SET status='orphaned' WHERE id IN
+             (SELECT execution_id FROM pr_review_batch_members WHERE batch_id=?1
+              AND requested_driver='claude')",
+            [&batch.id],
+        )
+        .unwrap();
+        drop(conn);
+        exhaust(&db, "claude");
+        db.reconcile_review_batches_for_quota().unwrap();
+        assert!(
+            db.review_batch(&batch.id)
+                .unwrap()
+                .unwrap()
+                .quota_parked_reason
+                .is_none()
+        );
+        assert!(db.list_dead_review_batch_member_candidates().unwrap().is_empty());
+        assert!(
+            db.list_dead_post_merge_review_batch_member_candidates()
+                .unwrap()
+                .is_empty()
+        );
+        db.connect()
+            .unwrap()
+            .execute("UPDATE pr_review_batches SET updated_at='1' WHERE id=?1", [&batch.id])
+            .unwrap();
+        assert_eq!(db.reap_inert_review_batches(0).unwrap(), vec![batch.id]);
+    }
 }

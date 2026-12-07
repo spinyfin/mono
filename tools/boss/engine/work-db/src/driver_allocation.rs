@@ -561,11 +561,12 @@ pub fn pin_is_honourable(
 /// 1. A bound review-batch member, when `probe` names that execution,
 ///    records the member's `requested_driver` with reason `pool`.
 /// 2. If the execution kind dispatches on a pool with a fixed driver
-///    (`pr_review`, `automation_triage`), record that pool driver. This
-///    check runs before the tasks-row lookup, so pool-routed kinds,
+///    (`pr_review`, `pr_review_guide`, `automation_triage`), record that driver.
+///    This check runs before the tasks-row lookup, so pool-routed kinds,
 ///    including automation triage attached to a task, record `pool`.
 ///    [`boss_engine_storage_values::pool_policy::kind_always_dispatches_on_pool_driver`]
-///    covers those kinds. Their `pool` decision names the driver the
+///    covers the pool-routed kinds; review guides use their fixed Codex pin.
+///    Their `pool` decision names the driver the
 ///    worker actually runs on, matching what the events-socket resolver
 ///    ([`crate::driver_lookup::WorkDb::get_execution_driver_slug`])
 ///    independently returns — see that function's doc.
@@ -625,7 +626,10 @@ pub(crate) fn decide_execution_driver_for_probe(
     // has no task row. Revalidate that driver instead of clearing its hold
     // through the missing-task default path.
     if let Some(pool_driver) = boss_engine_storage_values::pool_policy::pool_driver_slug_for_execution_kind(&kind)
-        .or_else(|| (kind == ExecutionKind::PrReviewGuide).then_some("codex"))
+        .or_else(|| {
+            (kind == ExecutionKind::PrReviewGuide)
+                .then_some(boss_engine_storage_values::pool_policy::REVIEW_GUIDE_DRIVER)
+        })
     {
         let available = if matches!(kind, ExecutionKind::PrReview | ExecutionKind::PrReviewGuide) {
             super::driver_exhaustion::available_drivers_for_review_pool(conn, &[pool_driver], probe)?
