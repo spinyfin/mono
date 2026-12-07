@@ -169,6 +169,17 @@ impl std::str::FromStr for CandidateRejectReason {
     }
 }
 
+/// An authenticated note for the active event or cross-cutting session state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WriteGatekeeperNotesInput {
+    pub event_id: String,
+    pub spawn_token: String,
+    pub body: String,
+    /// Explicitly opt into session state; otherwise bind to the event item.
+    #[serde(default)]
+    pub session: bool,
+}
+
 /// A resolution can change presentation, but cannot replace a stored answer's
 /// options or bound actions. Raising a new card is a separate operation.
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -985,12 +985,8 @@ macro_rules! remaining_requests {
             /// Read-only cube workspace-pool snapshot. See [`FrontendEvent::WorkspacePoolSummaryResult`].
             WorkspacePoolSummary,
             WriteGatekeeperNotes {
-                event_id: String,
-                spawn_token: String,
-                body: String,
-                /// Explicitly opt into cross-cutting session state.
-                #[serde(default)]
-                session: bool,
+                #[serde(flatten)]
+                input: crate::WriteGatekeeperNotesInput,
             },
         }
     };

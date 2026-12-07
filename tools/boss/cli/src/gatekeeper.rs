@@ -523,10 +523,12 @@ pub(crate) async fn run(command: GatekeeperCommand, ctx: &RunContext) -> Result<
                     session,
                 },
         } => FrontendRequest::WriteGatekeeperNotes {
-            event_id: gatekeeper_event,
-            spawn_token,
-            body: read_file(&file)?,
-            session,
+            input: boss_protocol::WriteGatekeeperNotesInput {
+                event_id: gatekeeper_event,
+                spawn_token,
+                body: read_file(&file)?,
+                session,
+            },
         },
         GatekeeperCommand::Followup { command } => command.request()?,
         GatekeeperCommand::Bug { command } => command.request()?,
