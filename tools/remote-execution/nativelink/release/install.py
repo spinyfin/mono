@@ -63,6 +63,91 @@ class Installation:
                         ".config/systemd/user/nativelink-worker.service.d/90-release.conf")
         self.state_path = self.root / "release-state.json"
         self.state = json.loads(self.state_path.read_text()) if self.state_path.exists() else {}
+        self._bootstrap_baseline = False
+
+    def _has_signed_baseline(self):
+        return bool(self.state.get("signed_baseline") or self.state.get("release"))
+
+    def _can_bootstrap(self):
+        return self.mac and not self._has_signed_baseline()
+
+    def _verify_active_binary(self, binary):
+        if not binary.is_file() or binary.is_symlink():
+            raise RuntimeError(f"Active worker binary is missing or not a regular file: {binary}")
+        try:
+            self.signature(binary)
+            return False
+        except (subprocess.CalledProcessError, RuntimeError) as error:
+            if not self._can_bootstrap():
+                raise
+            print(
+                f"BOOTSTRAP: active Mac binary {binary} on {self.host['name']} failed signature "
+                f"verification ({error}); recording unsigned baseline for one-time bootstrap deploy",
+                file=sys.stderr, flush=True,
+            )
+            return True
+
+    def _record_bootstrap_rollback(self, state, record, failed_release):
+        state["bootstrap_rollback"] = {
+            "restored_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "failed_release": str(failed_release),
+            "snapshot": record["directory"],
+            "nativelink_sha256": record["files"]["nativelink"],
+            "files": dict(record["files"]),
+            "warning": "one-time bootstrap rollback to unsigned baseline",
+        }
+
+    def _verify_installed_matches_release(self, release_dir):
+        if release_dir.is_symlink() or not release_dir.is_dir():
+            raise RuntimeError(f"Invalid committed release directory: {release_dir}")
+        manifest = verify(release_dir)
+        if self.state.get("version") != manifest["version"]:
+            raise RuntimeError(
+                f"Installed version {self.state.get('version')!r} does not match "
+                f"committed release {manifest['version']!r}"
+            )
+        binary = self.active_binary()
+        if binary != self.root / "nativelink":
+            raise RuntimeError(f"Active worker binary does not match installed path: {binary}")
+        self.signature(binary)
+        if digest(binary) != digest(release_dir / "nativelink"):
+            raise RuntimeError("Installed binary checksum does not match committed release")
+        files = release_dir / "hosts" / self.host["name"]
+        for candidate in sorted(files.iterdir()):
+            installed = self.service if candidate.name == "service" else self.root / candidate.name
+            if not installed.is_file() or installed.is_symlink() or digest(installed) != digest(candidate):
+                raise RuntimeError(
+                    f"Installed file does not match committed release: {candidate.name}"
+                )
+
+    def _verify_bootstrap_rollback_files(self, binary):
+        rollback_record = self.state.get("bootstrap_rollback")
+        if not rollback_record:
+            return
+        expected_files = rollback_record.get("files")
+        if not expected_files:
+            snapshot_dir = rollback_record.get("snapshot")
+            for snap in self.state.get("owned_snapshots", []):
+                if snap.get("directory") == snapshot_dir and snap.get("files"):
+                    expected_files = snap["files"]
+                    break
+        if expected_files:
+            for name, checksum in expected_files.items():
+                if name == "nativelink":
+                    path = binary
+                elif name == "service":
+                    path = self.service
+                else:
+                    path = self.root / name
+                if not path.is_file() or path.is_symlink() or digest(path) != checksum:
+                    raise RuntimeError(
+                        f"Installed bootstrap baseline file does not match recorded rollback checksum: {name}"
+                    )
+        elif rollback_record.get("nativelink_sha256"):
+            if digest(binary) != rollback_record["nativelink_sha256"]:
+                raise RuntimeError(
+                    "Installed bootstrap baseline binary does not match recorded rollback checksum"
+                )
 
     def signature(self, binary):
         if self.mac:
@@ -124,8 +209,8 @@ class Installation:
             raise RuntimeError(f"Capacity/path drift: installed={actual}, declared={expected}")
         binary = self.active_binary()
         if self.mac and binary != self.root / "nativelink":
-            raise RuntimeError("Install the signed Mac baseline at its stable nativelink path first")
-        self.signature(binary)
+            raise RuntimeError("Install the Mac baseline at its stable nativelink path first")
+        self._bootstrap_baseline = self._verify_active_binary(binary)
         self.scheduler.worker(self.host)
         if not self.mac and not os.access(self.root / "action-sandbox.sh", os.X_OK):
             raise RuntimeError("Linux action sandbox is missing")
@@ -151,7 +236,7 @@ class Installation:
         if self.active_binary() != self.root / "nativelink":
             raise RuntimeError("Service override prevented activating the installed worker")
 
-    def snapshot(self):
+    def snapshot(self, bootstrap=False):
         directory = self.root / "release-snapshots" / str(time.time_ns())
         directory.mkdir(parents=True)
         binary = self.active_binary()
@@ -169,9 +254,11 @@ class Installation:
         record = {"directory": str(directory), "data": self.host["data"],
                   "version": self.state.get("version", "imported"),
                   "files": {p.name: digest(p) for p in directory.iterdir()}}
+        if bootstrap:
+            record["bootstrap"] = True
         return record, binary
 
-    def check_snapshot(self, record):
+    def check_snapshot(self, record, allow_bootstrap=False):
         directory = Path(record["directory"])
         if (directory.parent != self.root / "release-snapshots" or directory.is_symlink()
                 or directory.resolve() != directory or not directory.is_dir()):
@@ -186,11 +273,16 @@ class Installation:
                 raise RuntimeError("Invalid rollback snapshot file")
             if digest(directory / name) != checksum or (directory / name).is_symlink():
                 raise RuntimeError(f"Rollback snapshot checksum mismatch: {name}")
-        self.signature(directory / "nativelink")
+        if record.get("bootstrap"):
+            if not allow_bootstrap:
+                raise RuntimeError("Bootstrap rollback to unsigned baseline is not permitted")
+        else:
+            self.signature(directory / "nativelink")
         return directory
 
-    def write_installation(self, directory):
-        self.signature(directory / "nativelink")
+    def write_installation(self, directory, verify_signature=True):
+        if verify_signature:
+            self.signature(directory / "nativelink")
         for name in ("nativelink", self.config, "action-env.sh"):
             path = directory / name
             if path.exists():
@@ -200,7 +292,8 @@ class Installation:
         atomic(self.service, (directory / "service").read_bytes())
         if digest(self.service) != digest(directory / "service"):
             raise RuntimeError("Installed service checksum mismatch")
-        self.signature(self.root / "nativelink")
+        if verify_signature:
+            self.signature(self.root / "nativelink")
 
     def _record_owned(self, state, snapshot=None, release=None):
         snapshots = list(state.get("owned_snapshots", []))
@@ -229,7 +322,15 @@ class Installation:
         return self.release / "release-probe"
 
     def recover(self, snapshot, probe_release=None):
-        directory = self.check_snapshot(snapshot)
+        is_bootstrap = bool(snapshot.get("bootstrap")) and self._can_bootstrap()
+        directory = self.check_snapshot(snapshot, allow_bootstrap=is_bootstrap)
+        if is_bootstrap:
+            print(
+                f"WARNING: ONE-TIME BOOTSTRAP ROLLBACK on {self.host['name']}: "
+                f"restoring unsigned/ad-hoc baseline from {directory} "
+                f"(sha256={snapshot['files']['nativelink']}) without signature verification",
+                file=sys.stderr, flush=True,
+            )
         # Drain the candidate if it registered. A disconnected/unhealthy
         # candidate still needs replacement; never proceed to another host.
         old_id = ""
@@ -241,7 +342,7 @@ class Installation:
         except (RuntimeError, OSError) as error:
             print(f"Recovery after scheduler failure: {error}", flush=True)
         self.stop()
-        self.write_installation(directory)
+        self.write_installation(directory, verify_signature=not is_bootstrap)
         self.start()
         self.scheduler.healthy(self.host, self.recovery_probe(probe_release), old_id)
 
@@ -258,7 +359,7 @@ class Installation:
                         for name, path in installed.items())):
             self.scheduler.healthy(self.host, self.release / "release-probe", "")
             return
-        previous, binary = self.snapshot()
+        previous, binary = self.snapshot(bootstrap=self._bootstrap_baseline)
         old_state = copy.deepcopy(self.state)
         self.state["pending"] = previous
         self.state["pending_release"] = str(self.release)
@@ -274,7 +375,7 @@ class Installation:
             if released:
                 self.state = old_state
                 save(self.state_path, self.state)
-                shutil.rmtree(self.check_snapshot(previous))
+                shutil.rmtree(self.check_snapshot(previous, allow_bootstrap=bool(previous.get("bootstrap"))))
                 if isinstance(error, Exception):
                     raise RestoredAfterFailure(str(error)) from error
             raise
@@ -292,16 +393,22 @@ class Installation:
             self.recover(previous, probe_release=old_state.get("release"))
             self.state = copy.deepcopy(old_state)
             self._record_owned(self.state, snapshot=previous, release=self.release)
+            if previous.get("bootstrap"):
+                self._record_bootstrap_rollback(self.state, previous, self.release)
             save(self.state_path, self.state)
             if isinstance(error, Exception):
                 raise RestoredAfterFailure(str(error)) from error
             raise
+        is_bootstrap = bool(previous.get("bootstrap"))
         self.state = {"version": manifest["version"], "release": str(self.release),
-                      "previous_release": old_state.get("release"),
-                      "previous": previous,
+                      "signed_baseline": True,
+                      "previous_release": None if is_bootstrap else old_state.get("release"),
+                      "previous": None if is_bootstrap else previous,
                       "owned_snapshots": list(old_state.get("owned_snapshots", [])),
                       "owned_releases": list(old_state.get("owned_releases", [])),
                       "superseded_binaries": list(old_state.get("superseded_binaries", []))}
+        if "bootstrap_rollback" in old_state:
+            self.state["bootstrap_rollback"] = copy.deepcopy(old_state["bootstrap_rollback"])
         self._record_owned(self.state, snapshot=previous, release=self.release)
         if binary != self.root / "nativelink":
             self.state["superseded_binaries"].append({"path": str(binary), "sha256": digest(binary)})
@@ -318,7 +425,8 @@ class Installation:
         record = self.state.get("pending") or self.state.get("previous")
         if not record:
             raise RuntimeError("No previous installation recorded")
-        self.check_snapshot(record)
+        is_bootstrap = bool(record.get("bootstrap")) and was_pending and self._can_bootstrap()
+        self.check_snapshot(record, allow_bootstrap=is_bootstrap)
         probe_release = (self.state.get("release") if was_pending
                          else self.state.get("previous_release"))
         self.recover(record, probe_release=probe_release)
@@ -328,6 +436,9 @@ class Installation:
         if was_pending:
             self._record_owned(self.state, snapshot=record,
                                release=pending_release or self.pending_release)
+            if is_bootstrap:
+                self._record_bootstrap_rollback(
+                    self.state, record, pending_release or self.pending_release)
         else:
             self.state["release"] = self.state.get("previous_release")
         # Keep the same previous snapshot: repeating an explicit rollback
@@ -341,14 +452,49 @@ class Installation:
             or (self.pending_release == self.release
                 and self.state.get("version") == manifest["version"])
         )
-        if self.state.get("pending") or committed_candidate:
+        if self.state.get("pending"):
             self.rollback()
+        elif committed_candidate:
+            if self.state.get("previous"):
+                self.rollback()
+            else:
+                committed_release = (
+                    Path(self.state["release"]) if self.state.get("release") else self.release
+                )
+                self._verify_installed_matches_release(committed_release)
+                self.scheduler.healthy(
+                    self.host, self.recovery_probe(str(committed_release)), ""
+                )
+                print(
+                    f"recover_pending on {self.host['name']}: committed bootstrap release "
+                    f"{self.state.get('version')} is signed and healthy with no previous "
+                    f"snapshot to restore; clearing pending fence without rollback",
+                    file=sys.stderr, flush=True,
+                )
         else:
             # The controller may lose the SSH connection before this host
             # reaches its snapshot, or after it has already restored safely.
             # Prove the unchanged baseline is healthy instead of requiring a
             # snapshot that could not have been created yet.
-            self.signature(self.active_binary())
+            binary = self.active_binary()
+            try:
+                self.signature(binary)
+            except (subprocess.CalledProcessError, RuntimeError):
+                if not self._can_bootstrap():
+                    raise
+                self._verify_bootstrap_rollback_files(binary)
+                if self.state.get("bootstrap_rollback"):
+                    print(
+                        f"WARNING: recover_pending on {self.host['name']} verified unsigned/ad-hoc "
+                        f"baseline {binary} against recorded bootstrap rollback checksums",
+                        file=sys.stderr, flush=True,
+                    )
+                else:
+                    print(
+                        f"WARNING: recover_pending on {self.host['name']} found unsigned/ad-hoc "
+                        f"baseline {binary} before snapshot creation",
+                        file=sys.stderr, flush=True,
+                    )
             self.scheduler.healthy(self.host, self.recovery_probe(self.state.get("release")), "")
 
     def cleanup(self):
@@ -360,7 +506,7 @@ class Installation:
             if directory.parent != self.root / "release-snapshots" or directory.is_symlink():
                 raise RuntimeError("Invalid rollback snapshot directory")
             if directory.exists():
-                directory = self.check_snapshot(record)
+                directory = self.check_snapshot(record, allow_bootstrap=bool(record.get("bootstrap")))
                 self.cleanup_store(record["data"])
                 shutil.rmtree(directory)
             self.state["owned_snapshots"] = [
