@@ -70,7 +70,7 @@ On zakalwe omit `/Volumes/build-storage` from `df` (that mount does not exist); 
 
 On zakalwe, use the runtime list and mount output to identify the 18.08 GB simulator runtime, not a device's data directory. Remove that runtime with `xcrun simctl runtime delete <runtime-UUID-from-list>`; Xcode can download it again if needed. This host's disk plan moves its cache/output allocation externally before reinstalling runtimes, and the final free-space check still applies. Do not delete mounted simulator files directly.
 
-For the output-base root on each small Mac, the exact owner-run migration is below. Run it as `brianduff` (the user that Mac CI Buildkite LaunchAgents and Bazel run as, primary group `staff`) only while its Bazel servers and jobs are stopped; copying a live output base is invalid. `ditto` preserves metadata. The rsync dry-run must report no differences before removal; confirm the source and destination paths on screen. No worker executes these commands automatically.
+For the output-base root on each small Mac, the exact owner-run migration is below. Run it as `brianduff` (the user that Mac CI Buildkite LaunchAgents and Bazel run as, primary group `staff`) only while its Bazel servers and jobs are stopped; copying a live output base is invalid. `ditto` preserves metadata. The rsync dry-run must itemize no differences before removal (`-i`; `-O` drops directory-mtime-only lines). Without `-i`, openrsync (`/usr/bin/rsync`) prints nothing and still exits 0 when files are missing, extra, or different. Confirm the source and destination paths on screen. No worker executes these commands automatically.
 
 The resolved symlink target must be case-insensitive APFS: `diskutil info <volume> | grep 'Personality:'` must read plain `APFS`, not `Case-sensitive APFS`. macOS bundle loading assumes case-insensitive path lookups; a case-sensitive target fails `mac-app-build` the same way a former case-sensitive `/Volumes/ssd` did. Before pasting either block, drain the host and pause new Buildkite jobs and NativeLink actions. Keep them paused through migration and the capacity gate. Run the block in a shell as `brianduff` from the root of a `mono` checkout, setting `MONO_ROOT` to that checkout's absolute path. Each block finds every recorded CI server under the output root and selects its output base explicitly, including servers belonging to other Buildkite checkouts. It checks that each recorded process has exited before copying; a live PID aborts the block. Do not run other Bazel commands against this output root during migration.
 
@@ -109,7 +109,10 @@ sudo mkdir -p /Volumes/build-storage/ci-output-bases
 sudo chown brianduff:staff /Volumes/build-storage/ci-output-bases
 ditto /private/var/tmp/bazel_darwin_ci_output_base /Volumes/build-storage/ci-output-bases
 # Do not use diff -qr: it follows dangling Bazel convenience symlinks and exits 2.
-copy_diff=$(rsync -anc --delete /private/var/tmp/bazel_darwin_ci_output_base/ /Volumes/build-storage/ci-output-bases/)
+# -n dry-run, -c checksum, -i itemize (required: without it the dry-run is silent
+# even on a mismatch), -O omit directory mtimes. set -e aborts on a nonzero rsync
+# exit; nonempty itemized output also aborts before rm -rf.
+copy_diff=$(rsync -anciO --delete /private/var/tmp/bazel_darwin_ci_output_base/ /Volumes/build-storage/ci-output-bases/)
 if [[ -n "$copy_diff" ]]; then
   echo "$copy_diff" >&2
   echo "error: output-base copy differs from source" >&2
@@ -154,7 +157,10 @@ test ! -e /Volumes/ssd/bazel/ci-output-bases
 mkdir /Volumes/ssd/bazel/ci-output-bases
 ditto /private/var/tmp/bazel_darwin_ci_output_base /Volumes/ssd/bazel/ci-output-bases
 # Do not use diff -qr: it follows dangling Bazel convenience symlinks and exits 2.
-copy_diff=$(rsync -anc --delete /private/var/tmp/bazel_darwin_ci_output_base/ /Volumes/ssd/bazel/ci-output-bases/)
+# -n dry-run, -c checksum, -i itemize (required: without it the dry-run is silent
+# even on a mismatch), -O omit directory mtimes. set -e aborts on a nonzero rsync
+# exit; nonempty itemized output also aborts before rm -rf.
+copy_diff=$(rsync -anciO --delete /private/var/tmp/bazel_darwin_ci_output_base/ /Volumes/ssd/bazel/ci-output-bases/)
 if [[ -n "$copy_diff" ]]; then
   echo "$copy_diff" >&2
   echo "error: output-base copy differs from source" >&2
@@ -194,12 +200,15 @@ if ! echo "$info" | grep -qE 'File System Personality:[[:space:]]+APFS[[:space:]
   echo "error: /Volumes/ssd must be case-insensitive APFS" >&2
   echo "$info" | grep 'File System Personality' >&2
   exit 1
+  echo "$info" | grep 'File System Personality' >&2
+  exit 1
 fi
 # Probe a TCC-protected directory; Permission denied means Full Disk Access is missing.
 ls "$HOME/Library/Caches"/com.apple.* >/dev/null
 test ! -e /Volumes/ssd/bazel/Library-Caches
 ditto "$HOME/Library/Caches" /Volumes/ssd/bazel/Library-Caches
-copy_diff=$(rsync -anc --delete "$HOME/Library/Caches/" /Volumes/ssd/bazel/Library-Caches/)
+# Same itemized dry-run as the output-base copy: -i is required, -O omits dir mtimes.
+copy_diff=$(rsync -anciO --delete "$HOME/Library/Caches/" /Volumes/ssd/bazel/Library-Caches/)
 if [[ -n "$copy_diff" ]]; then
   echo "$copy_diff" >&2
   echo "error: Library/Caches copy differs from source" >&2
@@ -213,17 +222,19 @@ Mount the external disk before starting jobs. On arbitrary, determinist and rasc
 
 Acceptance: after migration and again after a normal build burst, `df -k /System/Volumes/Data` must show at least 64,000,000,000 bytes available on arbitrary/determinist/rascal or 68,000,000,000 on zakalwe (40 GB free + 4 GB temp + 2 GB per slot). Multiply `Available` KiB by 1024. Check with `diskutil apfs list` that the container agrees. Large hosts need 103 GB (75 + 4 + 24). Also verify external free space is at least 40 GB and `/Volumes/ssd` at least 15% free. Repeat inventory after sustained builds; these are capacity gates, not filesystem quotas.
 
-Before resuming Buildkite agents, run `mac-app-build` against the relocated output base. That is the check that failed when the output base sat on case-sensitive `/Volumes/ssd`. From a checkout whose Darwin CI startup rc points at `/private/var/tmp/bazel_darwin_ci_output_base` (now the symlink):
+Before resuming Buildkite agents, run the `//tools/boss/app-macos/...` tests locally against the relocated output base. That is the check that failed when the output base sat on case-sensitive `/Volumes/ssd`. The xctest bundle-load failure appears only when a bundle is loaded from this host's output base, so the tests must run here: `mac-app-build.sh` sets `CI_REMOTE_EXECUTION_ALLOWED=1`, and an inherited `CI_BAZEL_REMOTE_EXECUTOR` would send them to remote workers. Source `ci-env.sh` as that step does so the disk-cache GC cap is sized for this host; a bare `bazel --config=ci-darwin` uses the fleet-wide 3T cap. `--nocache_test_results` re-runs the tests and leaves the build, disk, and remote caches intact. The filesystem under the output base is host state that is not part of the test's cache key — the same reason `ci-env.sh` does not answer its Linux sandbox drift check from the action cache. From a checkout whose Darwin CI startup rc points at `/private/var/tmp/bazel_darwin_ci_output_base` (now the symlink):
 
 ```sh
-# Prefer the CI step so startup flags and the darwin rc match production:
-.buildkite/steps/mac-app-build.sh
-# Manual equivalent, still using the CI darwin output root:
-bazel --bazelrc=.ci.darwin.startup.bazelrc test --config=ci-darwin \
-  --build_tests_only --test_output=errors //tools/boss/app-macos/...
+unset CI_BAZEL_REMOTE_EXECUTOR
+CI_REMOTE_EXECUTION_ALLOWED=1
+CI_BAZEL_VERIFY_ONLY=1
+source .buildkite/steps/ci-env.sh
+tools/boss/app-macos/scripts/stub-ghosttykit-xcframework.sh
+bazel_verify_only test --nocache_test_results --build_tests_only --test_output=errors \
+  //tools/boss/app-macos/...
 ```
 
-Keep the host paused if any gate fails, including `mac-app-build`. As of 2026-12-06 no reclamation has been performed; these gates have not yet been passed on any host.
+Confirm the Bazel summary has no `(cached) PASSED` lines before resuming agents. Keep the host paused if any gate fails, including this local `app-macos` run. As of 2026-12-06 no reclamation has been performed; these gates have not yet been passed on any host.
 
 ## Reproduce the read-only inventory
 
