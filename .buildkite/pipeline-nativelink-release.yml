@@ -1,0 +1,41 @@
+# Uploaded only for relevant main changes or NATIVELINK_RELEASE=1.
+steps:
+  - label: ":apple: build and sign NativeLink"
+    key: "nativelink-build-darwin"
+    command: "bash .buildkite/steps/nativelink-release.sh build darwin-arm64"
+    agents:
+      queue: "${BUILDKITE_MACOS_QUEUE:-macos-arm64}"
+    concurrency: 1
+    concurrency_group: "mono-boss-release"
+    retry:
+      automatic: false
+
+  - label: ":linux: build NativeLink"
+    key: "nativelink-build-linux"
+    command: "bash .buildkite/steps/nativelink-release.sh build linux-x86_64"
+    agents:
+      queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"
+      os: linux
+    retry:
+      automatic: false
+
+  - block: "Roll out NativeLink ${NATIVELINK_RELEASE_VERSION}?"
+    key: "nativelink-approve"
+    prompt: "Deploy this build's signed, checksummed release to every inventoried worker, one host at a time. Stop and restore the previous installation on the first failed health check."
+    depends_on:
+      - "nativelink-build-darwin"
+      - "nativelink-build-linux"
+
+  - label: ":rocket: roll out NativeLink workers"
+    key: "nativelink-deploy"
+    command: "bash .buildkite/steps/nativelink-release.sh deploy"
+    depends_on:
+      - "nativelink-approve"
+      - "nativelink-build-darwin"
+      - "nativelink-build-linux"
+    agents:
+      queue: "nativelink-grafana"
+    concurrency: 1
+    concurrency_group: "mono-nativelink-workers"
+    retry:
+      automatic: false

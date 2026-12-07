@@ -1,0 +1,75 @@
+"""Scheduler observations and draining for a single release transaction."""
+
+import json
+import subprocess
+import time
+import urllib.parse
+import urllib.request
+
+
+class Scheduler:
+    def __init__(self, base):
+        self.base = base.rstrip("/") + "/admin/scheduler/MAIN_SCHEDULER"
+        self.http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def workers(self):
+        with self.http.open(self.base + "/workers", timeout=10) as response:
+            return json.load(response)
+
+    def worker(self, host):
+        matches = [w for w in self.workers()
+                   if w["platform_properties"].get("worker-host") == host["name"]]
+        if len(matches) != 1:
+            raise RuntimeError(f"Expected one registered worker for {host['name']}, got {len(matches)}")
+        worker = matches[0]
+        if worker["max_inflight_tasks"] != host["slots"]:
+            raise RuntimeError(f"Slot drift on {host['name']}")
+        return worker
+
+    def set_drain(self, worker_id, enabled):
+        path = f"/set_drain_worker/{urllib.parse.quote(worker_id, safe='')}/{int(enabled)}"
+        with self.http.open(urllib.request.Request(self.base + path, data=b"", method="POST"),
+                            timeout=10) as response:
+            response.read()
+
+    def drain(self, host):
+        worker = self.worker(host)
+        if worker["is_paused"] or worker["is_draining"]:
+            raise RuntimeError(f"Worker already paused or draining: {host['name']}")
+        try:
+            self.set_drain(worker["id"], True)
+            until = time.monotonic() + 2700
+            while time.monotonic() < until:
+                current = self.worker(host)
+                if current["id"] != worker["id"] or not current["is_draining"]:
+                    raise RuntimeError("Worker changed while draining")
+                if current["running_actions"] == 0:
+                    return worker["id"]
+                time.sleep(2)
+            raise RuntimeError("Worker did not drain in 45 minutes")
+        except BaseException:
+            self.set_drain(worker["id"], False)
+            raise
+
+    def healthy(self, host, probe, old_id):
+        until = time.monotonic() + 90
+        while True:
+            try:
+                worker = self.worker(host)
+                if (worker["id"] != old_id and not worker["is_paused"]
+                        and not worker["is_draining"]):
+                    break
+            except (RuntimeError, OSError):
+                pass
+            if time.monotonic() >= until:
+                raise RuntimeError(f"New worker did not register: {host['name']}")
+            time.sleep(2)
+        os_name = "macos" if host["platform"].startswith("darwin") else "linux"
+        # The controller forwards the client API as well as admin. The probe
+        # needs only loopback access on a Mac; it does not introduce another
+        # local-network privacy grant alongside the signed worker's grant.
+        endpoint = "http://127.0.0.1:19782"
+        subprocess.run([str(probe), endpoint, host["name"], os_name, worker["id"]], check=True)
+        if self.worker(host)["id"] != worker["id"]:
+            raise RuntimeError("Worker restarted during health action")
+        return worker["id"]

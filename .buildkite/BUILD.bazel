@@ -3,7 +3,10 @@
 filegroup(
     name = "pipeline_ymls",
     srcs = glob(["pipeline*.yml"]),
-    visibility = ["//.buildkite/steps/tests:__pkg__"],
+    visibility = [
+        "//.buildkite/steps/tests:__pkg__",
+        "//tools/remote-execution:__pkg__",
+    ],
 )
 
 # Applied through the Buildkite pipelines REST API, not pipeline upload.

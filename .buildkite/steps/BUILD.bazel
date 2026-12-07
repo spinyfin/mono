@@ -3,6 +3,11 @@
 # Named files keep existing tests working; the globbed filegroup lets
 # execlog_config_test see every script that might source ci-env.sh.
 exports_files(
+    ["nativelink-release.sh"],
+    visibility = ["//tools/remote-execution:__pkg__"],
+)
+
+exports_files(
     [
         "bazel-build-test.sh",
         "bazel-server-lock.sh",

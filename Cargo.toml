@@ -1,5 +1,6 @@
 [workspace]
 members = [
+  "tools/remote-execution/nativelink/release-probe",
   "lib/rust/bazel_support",
   "lib/rust/broker-robinhood",
   "lib/rust/git_utils",
