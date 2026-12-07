@@ -651,21 +651,43 @@ mod tests {
     #[test]
     fn pre_merge_review_lane_is_won_by_revision_gate_bar() {
         let ranked = rank_experiments(flags::GENERATED_EXPERIMENTS);
-        let enabled = |name: &str| {
+        let splitting = |name: &str| {
             matches!(
                 name,
-                TOKEN_EXPERIMENTS_FLAG | REVISION_GATE_BAR_EXPERIMENT | MIN_REVIEW_CHANGED_LINES_EXPERIMENT
+                TOKEN_EXPERIMENTS_FLAG
+                    | REVISION_GATE_BAR_EXPERIMENT
+                    | REVISION_GATE_BAR_AB_SPLIT_FLAG
+                    | MIN_REVIEW_CHANGED_LINES_EXPERIMENT
+                    | MIN_REVIEW_CHANGED_LINES_AB_SPLIT_FLAG
             )
         };
         assert_eq!(
-            experiment_state(&ranked, REVISION_GATE_BAR_EXPERIMENT, &enabled),
-            ExperimentState::All
+            experiment_state(&ranked, REVISION_GATE_BAR_EXPERIMENT, &splitting),
+            ExperimentState::Split
         );
         assert_eq!(
-            experiment_state(&ranked, MIN_REVIEW_CHANGED_LINES_EXPERIMENT, &enabled),
+            experiment_state(&ranked, MIN_REVIEW_CHANGED_LINES_EXPERIMENT, &splitting),
             ExperimentState::Held {
                 holder: REVISION_GATE_BAR_EXPERIMENT
             }
+        );
+
+        let all_then_split = |name: &str| {
+            matches!(
+                name,
+                TOKEN_EXPERIMENTS_FLAG
+                    | REVISION_GATE_BAR_EXPERIMENT
+                    | MIN_REVIEW_CHANGED_LINES_EXPERIMENT
+                    | MIN_REVIEW_CHANGED_LINES_AB_SPLIT_FLAG
+            )
+        };
+        assert_eq!(
+            experiment_state(&ranked, REVISION_GATE_BAR_EXPERIMENT, &all_then_split),
+            ExperimentState::All
+        );
+        assert_eq!(
+            experiment_state(&ranked, MIN_REVIEW_CHANGED_LINES_EXPERIMENT, &all_then_split),
+            ExperimentState::Split
         );
     }
 
@@ -675,10 +697,10 @@ mod tests {
         let mut entries = flags::GENERATED_EXPERIMENTS.to_vec();
         entries.push((15, early));
         let before = rank_experiments(&entries);
-        let enabled = |name: &str| !name.ends_with("_ab_split");
+        let enabled = |_: &str| true;
         assert_eq!(
             experiment_state(&before, "early_review", &enabled),
-            ExperimentState::All
+            ExperimentState::Split
         );
         assert_eq!(
             experiment_state(&before, REVISION_GATE_BAR_EXPERIMENT, &enabled),

@@ -112,7 +112,8 @@ struct FeatureFlagsViewer: View {
                     ForEach(groupedFlags, id: \.0) { (category, flagsInCategory) in
                         FeatureFlagSection(
                             category: category,
-                            flags: flagsInCategory
+                            flags: flagsInCategory,
+                            experiments: chatModel.featureFlagExperiments
                         ) { name, enabled in
                             chatModel.setFeatureFlag(name: name, enabled: enabled)
                         }
@@ -258,9 +259,23 @@ private struct AppFeatureFlagsSection: View {
     }
 }
 
+enum FeatureFlagExperimentState {
+    /// Badge for an experiment flag that is on but inert because another
+    /// experiment in its lane is splitting traffic.
+    static func heldByBadge(flagName: String, experiments: [ExperimentListEntry]) -> String? {
+        guard let entry = experiments.first(where: { $0.key == flagName }),
+              entry.state == "held"
+        else {
+            return nil
+        }
+        return "held by \(entry.heldBy ?? "another experiment")"
+    }
+}
+
 private struct FeatureFlagSection: View {
     let category: String
     let flags: [FeatureFlag]
+    let experiments: [ExperimentListEntry]
     let onToggle: (String, Bool) -> Void
 
     var body: some View {
@@ -274,7 +289,7 @@ private struct FeatureFlagSection: View {
                     if idx > 0 {
                         Divider().padding(.leading, 12)
                     }
-                    FeatureFlagRow(flag: flag) { enabled in
+                    FeatureFlagRow(flag: flag, experiments: experiments) { enabled in
                         onToggle(flag.name, enabled)
                     }
                 }
@@ -289,6 +304,7 @@ private struct FeatureFlagSection: View {
 
 private struct FeatureFlagRow: View {
     let flag: FeatureFlag
+    let experiments: [ExperimentListEntry]
     let onToggle: (Bool) -> Void
 
     var body: some View {
@@ -308,6 +324,21 @@ private struct FeatureFlagRow: View {
                                     .fill(Color.accentColor.opacity(0.2))
                             )
                             .foregroundStyle(Color.accentColor)
+                    }
+                    if let heldBy = FeatureFlagExperimentState.heldByBadge(
+                        flagName: flag.name,
+                        experiments: experiments
+                    ) {
+                        Text(heldBy)
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(Color.orange.opacity(0.2))
+                            )
+                            .foregroundStyle(Color.orange)
+                            .help("This experiment is on, but another experiment in its lane is splitting traffic, so it records no arms.")
                     }
                     if flag.enabled, flag.capabilityPresent == false {
                         Text("capability absent")
