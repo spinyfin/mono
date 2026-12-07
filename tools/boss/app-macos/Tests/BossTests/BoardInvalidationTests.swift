@@ -448,11 +448,13 @@ final class LazyDoneSectionsTests: XCTestCase {
         }
         _ = client.doneRequests.selection(productID: "product", requestID: "delta")
         model.noteWorkTreeRequested(productID: "product", requestID: "delta")
+        model.workErrorMessage = "Transient error"
         try consume(client, requestID: "delta", update: [
             "product_id": "product", "sequence": 2, "base_sequence": 1,
             "changes": ["done_sections": ["upserts": [summaryWire("earlier", count: 2701), summaryWire("last-week", count: 124)]]]
         ])
         await fulfillment(of: [changed], timeout: 3)
+        XCTAssertNil(model.workErrorMessage)
         let sections = model.workSections(in: .done)
         XCTAssertEqual(sections.first { $0.id == "done-earlier" }?.count, 2701)
         XCTAssertEqual(sections.first { $0.id == "done-last-week" }?.count, 124)
@@ -636,6 +638,215 @@ final class LazyDoneSectionsTests: XCTestCase {
         XCTAssertTrue(model.doneRevealTargets.isEmpty)
         XCTAssertTrue(model.revealHistoryProducts.isEmpty)
         XCTAssertFalse(model.engine.doneRequests.selection(productID: "product", requestID: "after").expanded.contains("earlier"))
+    }
+
+    func testRejectedTreeThenCountOnlyDeltaForcesFullRefetchWithoutDroppingRows() async throws {
+        let model = makeModel()
+        model.isConnected = true
+        model.engine.simulateConnectedForTesting = true
+        var requests: [[String: Any]] = []
+        model.engine.outboundRecorder = { requests.append($0) }
+        defer { model.applyEventForTest(.disconnected); model.engine.outboundRecorder = nil }
+
+        // Advance the revision fence so sequence 1 (revision 1) is rejected by acceptWorkTree.
+        model.noteBoardRevision(5, productID: "product")
+        let client = EngineClient(socketPath: "/tmp/boss-reject-delta-\(UUID().uuidString).sock")
+        let firstReply = expectation(description: "rejected snapshot")
+        client.onEvent = { event in
+            if case .workTree = event { model.applyEventForTest(event); firstReply.fulfill() }
+        }
+        _ = client.doneRequests.selection(productID: "product", requestID: "stale")
+        model.noteWorkTreeRequested(productID: "product", requestID: "stale")
+        let today = Int64(Date().timeIntervalSince1970)
+        let tree: [String: Any] = [
+            "product": productWire, "tasks": [], "chores": [taskWire("today", stamp: String(today))],
+            "done_sections": [summaryWire("today", count: 1, expanded: true), summaryWire("earlier", count: 10)],
+            "dependency_refs": []
+        ]
+        let staleData = try JSONSerialization.data(withJSONObject: [
+            "request_id": "stale", "revision": 1,
+            "payload": ["type": "work_tree_update", "update": ["product_id": "product", "sequence": 1, "changes": tree]]
+        ])
+        client.consumeLineForTesting(try XCTUnwrap(String(data: staleData, encoding: .utf8)))
+        await fulfillment(of: [firstReply], timeout: 3)
+        XCTAssertNil(model.task(withID: "today"))
+        XCTAssertTrue(requests.contains { $0["type"] as? String == "get_work_tree" && ($0["delta"] as? Bool) == false })
+
+        // Now deliver an empty delta based on the rejected sequence 1 with a fresh revision.
+        requests.removeAll()
+        let secondReply = expectation(description: "empty delta on unapplied base")
+        client.onEvent = { event in
+            if case .workTree = event { model.applyEventForTest(event); secondReply.fulfill() }
+        }
+        _ = client.doneRequests.selection(productID: "product", requestID: "delta")
+        model.noteWorkTreeRequested(productID: "product", requestID: "delta")
+        let deltaData = try JSONSerialization.data(withJSONObject: [
+            "request_id": "delta", "revision": 5,
+            "payload": ["type": "work_tree_update", "update": [
+                "product_id": "product", "sequence": 2, "base_sequence": 1, "changes": [:]
+            ]]
+        ])
+        client.consumeLineForTesting(try XCTUnwrap(String(data: deltaData, encoding: .utf8)))
+        await fulfillment(of: [secondReply], timeout: 3)
+        XCTAssertFalse(model.boardLoad.isLoaded("product"), "Must not mark cold-start loaded on unapplied base")
+        XCTAssertTrue(requests.contains { $0["type"] as? String == "get_work_tree" && ($0["delta"] as? Bool) == false })
+    }
+
+    func testCollapsedMergingRuntimeInvalidationRefreshesQueueWarning() async throws {
+        let model = makeModel()
+        model.isConnected = true
+        model.engine.simulateConnectedForTesting = true
+        model.refetchCoalescingPolicy = RefetchCoalescingPolicy(window: .zero, maxWait: .zero)
+        let key = WorkBoardSectionCollapse.storageKey(sectionID: "done-merging")
+        BossDefaults.store.set(true, forKey: key) // collapsed (defaultExpanded is true)
+        var requests: [[String: Any]] = []
+        model.engine.outboundRecorder = { requests.append($0) }
+        defer { model.applyEventForTest(.disconnected); model.engine.outboundRecorder = nil }
+
+        let client = EngineClient(socketPath: "/tmp/boss-merging-warning-\(UUID().uuidString).sock")
+        let initial = expectation(description: "initial collapsed merging")
+        client.onEvent = { event in
+            if case .workTree = event { model.applyEventForTest(event); initial.fulfill() }
+        }
+        _ = client.doneRequests.selection(productID: "product", requestID: "init")
+        model.noteWorkTreeRequested(productID: "product", requestID: "init")
+        try consume(client, requestID: "init", update: [
+            "product_id": "product", "sequence": 1,
+            "changes": [
+                "product": productWire, "tasks": [], "chores": [],
+                "done_sections": [summaryWire("merging", count: 1, expanded: false)],
+                "dependency_refs": []
+            ]
+        ])
+        await fulfillment(of: [initial], timeout: 3)
+        XCTAssertNil(model.workSections(in: .done).first?.queueBannerText)
+
+        // Runtime invalidation for an omitted card while Merging is collapsed triggers selective tree read.
+        model.requestRuntimePatch(productID: "product", itemIDs: ["hidden-merging"])
+        try await Task.sleep(for: .milliseconds(50))
+        let treeReq = try XCTUnwrap(requests.last { $0["type"] as? String == "get_work_tree" })
+        let expandedBuckets = (treeReq["done_sections"] as? [String: Any])?["expanded_buckets"] as? [String] ?? []
+        XCTAssertFalse(expandedBuckets.contains("merging"))
+
+        // Engine responds with updated queue_notices (paused) in done_sections.
+        var pausedSummary = summaryWire("merging", count: 1, expanded: false)
+        pausedSummary["queue_notices"] = ["hidden-merging": ["chore": true, "parked": false, "section_order": 1, "queue_state": "paused"]]
+        let paused = expectation(description: "paused delta")
+        client.onEvent = { event in
+            if case .workTree = event { model.applyEventForTest(event); paused.fulfill() }
+        }
+        _ = client.doneRequests.selection(productID: "product", requestID: "paused")
+        model.noteWorkTreeRequested(productID: "product", requestID: "paused")
+        try consume(client, requestID: "paused", update: [
+            "product_id": "product", "sequence": 2, "base_sequence": 1,
+            "changes": ["done_sections": ["upserts": [pausedSummary]]]
+        ])
+        await fulfillment(of: [paused], timeout: 3)
+        XCTAssertEqual(model.workSections(in: .done).first?.queueBannerText, "Trunk queue paused")
+        XCTAssertNil(model.task(withID: "hidden-merging"))
+
+        // Queue resumes: runtime invalidation triggers selective tree read and clears banner.
+        requests.removeAll()
+        model.requestRuntimePatch(productID: "product", itemIDs: ["hidden-merging"])
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(requests.contains { $0["type"] as? String == "get_work_tree" })
+        let resumed = expectation(description: "resumed delta")
+        client.onEvent = { event in
+            if case .workTree = event { model.applyEventForTest(event); resumed.fulfill() }
+        }
+        _ = client.doneRequests.selection(productID: "product", requestID: "resumed")
+        model.noteWorkTreeRequested(productID: "product", requestID: "resumed")
+        try consume(client, requestID: "resumed", update: [
+            "product_id": "product", "sequence": 3, "base_sequence": 2,
+            "changes": ["done_sections": ["upserts": [summaryWire("merging", count: 1, expanded: false)]]]
+        ])
+        await fulfillment(of: [resumed], timeout: 3)
+        XCTAssertNil(model.workSections(in: .done).first?.queueBannerText)
+    }
+
+    func testRevealingLoadedCardDoesNotFetchFullHistoryAndPinsDoneBucket() throws {
+        let model = makeModel()
+        model.isConnected = true
+        model.engine.simulateConnectedForTesting = true
+        let activeCard = task("active-card", stamp: "1", status: "active")
+        let doneCard = task("done-card", stamp: "1", status: "done")
+        apply(model, rows: [activeCard, doneCard], metadata: metadata("earlier", count: 1, expanded: true))
+        var requests: [[String: Any]] = []
+        model.engine.outboundRecorder = { requests.append($0) }
+        defer { model.applyEventForTest(.disconnected); model.engine.outboundRecorder = nil }
+
+        XCTAssertEqual(model.revealWorkCard(activeCard.id, productID: "product"), .revealed(cardID: activeCard.id))
+        XCTAssertTrue(model.doneRevealTargets.isEmpty)
+        XCTAssertTrue(model.revealHistoryProducts.isEmpty)
+        let activeReq = try XCTUnwrap(requests.last { $0["type"] as? String == "get_work_tree" })
+        let activeExpanded = (activeReq["done_sections"] as? [String: Any])?["expanded_buckets"] as? [String] ?? []
+        XCTAssertFalse(activeExpanded.contains("earlier"))
+        XCTAssertFalse(activeExpanded.contains("last-week"))
+
+        requests.removeAll()
+        XCTAssertEqual(model.revealWorkCard(doneCard.id, productID: "product"), .revealed(cardID: doneCard.id))
+        XCTAssertTrue(model.doneRevealTargets.isEmpty)
+        XCTAssertTrue(model.revealHistoryProducts.isEmpty)
+        XCTAssertTrue(model.engine.doneRequests.isPinned("earlier", productID: "product"))
+        let doneReq = try XCTUnwrap(requests.last { $0["type"] as? String == "get_work_tree" })
+        let doneExpanded = (doneReq["done_sections"] as? [String: Any])?["expanded_buckets"] as? [String] ?? []
+        XCTAssertTrue(doneExpanded.contains("earlier"))
+        XCTAssertFalse(doneExpanded.contains("last-week"))
+    }
+
+    func testRepositoryHistoryGetterHasNoSideEffectsAndSurvivesApply() throws {
+        let model = makeModel()
+        model.isConnected = true
+        model.engine.simulateConnectedForTesting = true
+        apply(model, rows: [], metadata: metadata("earlier", count: 1))
+        var requests: [[String: Any]] = []
+        model.engine.outboundRecorder = { requests.append($0) }
+        defer { model.applyEventForTest(.disconnected); model.engine.outboundRecorder = nil }
+
+        // Getters must never send RPCs (including for unknown products).
+        XCTAssertTrue(model.knownReposForProduct("unknown-product").isEmpty)
+        XCTAssertTrue(model.knownReposForProduct("product").isEmpty)
+        XCTAssertTrue(model.recentRepoURLs(forProduct: "product").isEmpty)
+        XCTAssertTrue(requests.isEmpty)
+
+        // Explicit trigger fetches once.
+        model.loadRepositoryHistoryIfNeeded(productID: "product")
+        XCTAssertEqual(requests.count, 1)
+        model.repositoryHistoryByProductID["product"] = ["git@example.com:org/historical.git"]
+
+        // Tree apply must not invalidate cached repository history.
+        apply(model, rows: [task("live", stamp: "10", status: "todo")], metadata: metadata("earlier", count: 1))
+        XCTAssertEqual(model.knownReposForProduct("product"), ["git@example.com:org/historical.git"])
+        model.loadRepositoryHistoryIfNeeded(productID: "product")
+        XCTAssertEqual(requests.count, 1)
+
+        // lazyDoneSections must not trigger boundary refetch; explicit trigger does.
+        let yesterday = Date().addingTimeInterval(-86400 * 2)
+        let staleSelection = WorkDoneSelection(now: yesterday)
+        apply(model, rows: [], metadata: WorkDoneMetadata(selection: staleSelection, summaries: []))
+        _ = model.workSections(in: .done)
+        XCTAssertNil(model.pendingWorkTreeRefetchTasks["product"])
+        model.refreshDoneBoundariesIfNeeded()
+        XCTAssertNotNil(model.pendingWorkTreeRefetchTasks["product"])
+    }
+
+    func testProducedTaskRevealNotFoundMarksTaskMissingAndShowsClearMessage() throws {
+        let model = makeModel()
+        model.isConnected = true
+        model.engine.simulateConnectedForTesting = true
+        var sentRequestID: String?
+        model.engine.outboundRecorder = { payload in
+            if payload["type"] as? String == "reveal_work_item" {
+                sentRequestID = model.producedTaskRevealRequestByID.keys.first
+            }
+        }
+        defer { model.applyEventForTest(.disconnected); model.engine.outboundRecorder = nil }
+
+        model.openProducedTask(id: "deleted-task")
+        let requestID = try XCTUnwrap(sentRequestID ?? model.producedTaskRevealRequestByID.keys.first)
+        model.applyEventForTest(.workError(message: "reveal_work_item: no work item found for id: deleted-task", requestId: requestID))
+        XCTAssertTrue(model.missingProducedTaskIDs.contains("deleted-task"))
+        XCTAssertEqual(model.workErrorMessage, "This task no longer exists.")
     }
 
     private var product: WorkProduct {

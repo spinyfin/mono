@@ -128,10 +128,10 @@ extension ChatViewModel {
     /// hand; no engine RPC. Returns an empty array when the product
     /// is unknown.
     func knownReposForProduct(_ productID: String) -> [String] {
-        let history = repositoryHistoryForSuggestions(productID: productID) ?? []
         guard products.contains(where: { $0.id == productID }) else {
             return []
         }
+        let history = repositoryHistoryByProductID[productID] ?? []
         var seen: Set<String> = []
         var result: [String] = []
         let productDefault = products

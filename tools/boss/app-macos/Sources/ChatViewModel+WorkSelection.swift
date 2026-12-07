@@ -327,9 +327,27 @@ extension ChatViewModel {
         setNavigationMode(.work, refreshWorkOnEntry: false)
         let switching = currentSelectedProductID != productID
         let hadProjectFilter = !selectedProjectFilterIDs.isEmpty
-        doneRevealTargets[productID] = taskID
-        revealHistoryProducts.insert(productID)
-        engine.doneRequests.setFullHistory(true, productID: productID)
+        let loadedHost = loadedRevealHost(for: taskID, productID: productID)
+        let target = task(withID: taskID)
+        let omittedHostParent = loadedHost == nil
+            && target?.parentTaskId != nil
+            && doneMetadataByProductID[productID]?.summaries.contains(where: { !$0.expanded && $0.total > 0 }) == true
+        let needsHistory = target == nil || target?.productID != productID || omittedHostParent
+        if !needsHistory {
+            doneRevealTargets.removeValue(forKey: productID)
+            revealHistoryProducts.remove(productID)
+            if let loadedHost, loadedHost.boardColumn == .done {
+                let selection = doneMetadataByProductID[productID]?.selection ?? WorkDoneSelection()
+                let bucket = doneSectionCache.bucket(for: loadedHost, selection: selection)
+                engine.doneRequests.pin(bucket, productID: productID, expanded: true)
+                invalidateWorkCache(.boardLayout)
+            }
+            updateDoneHistoryRequirement()
+        } else {
+            doneRevealTargets[productID] = taskID
+            revealHistoryProducts.insert(productID)
+            engine.doneRequests.setFullHistory(true, productID: productID)
+        }
         clearWorkFiltersForReveal()
         if switching {
             // Selecting a product resets the project filter; the user's
@@ -339,7 +357,7 @@ extension ChatViewModel {
             refreshWork()
         }
         let outcome: RevealCardResult
-        if switching || task(withID: taskID) == nil {
+        if switching || needsHistory {
             pendingRevealScrollID = taskID
             pendingRevealReconcilesProjectFilter = hadProjectFilter
             armRevealDeadline(taskID: taskID, waitingForTree: true)
@@ -349,6 +367,43 @@ extension ChatViewModel {
             outcome = prepareReveal(taskID)
         }
         return outcome
+    }
+
+    private func loadedRevealHost(for taskID: String, productID: String) -> WorkTask? {
+        guard let target = task(withID: taskID), target.productID == productID else { return nil }
+        if target.isFoldedRevision {
+            guard let parentID = target.parentTaskId,
+                  let parent = task(withID: parentID),
+                  parent.productID == productID else { return nil }
+            return parent
+        }
+        return target
+    }
+
+    func openProducedTask(id taskID: String) {
+        if let task = task(withID: taskID) {
+            revealWorkCard(taskID, productID: task.productID)
+            return
+        }
+        if let requestID = engine.sendRevealWorkItem(id: taskID) {
+            producedTaskRevealRequestByID[requestID] = taskID
+        }
+    }
+
+    func settleProducedTaskRevealError(message: String, requestId: String?) -> Bool {
+        guard let requestId, let taskID = producedTaskRevealRequestByID.removeValue(forKey: requestId) else {
+            return false
+        }
+        let missing = message.localizedCaseInsensitiveContains("no work item found")
+            || message.localizedCaseInsensitiveContains("not found")
+            || message.localizedCaseInsensitiveContains("deleted")
+        if missing {
+            missingProducedTaskIDs.insert(taskID)
+            workErrorMessage = "This task no longer exists."
+        } else {
+            workErrorMessage = message
+        }
+        return true
     }
 
     /// Reset every board filter that could hide a reveal target other than

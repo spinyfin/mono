@@ -24,7 +24,6 @@ extension ChatViewModel {
         attentionMembers: [Attention],
         plannerRuns: [PlannerRunSummary] = []
     ) {
-        if repositoryHistoryByProductID[product.id] != nil { repositoryHistoryByProductID.removeValue(forKey: product.id) }
         boardDiagnostics.record("tree-apply", ["product": boardDiagnostics.token(product.id),
             "tasks": String(tasks.count), "chores": String(chores.count)])
         // Fan-out regression counter (design entry 2): full work-tree applies.

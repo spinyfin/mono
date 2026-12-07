@@ -786,11 +786,16 @@ final class EngineClient: @unchecked Sendable {
             return
         }
         var doneCountsOnly = false
+        var deltaSequence: UInt64?
+        var deltaBaseSequence: UInt64?
         if type == "work_tree_update" {
-            if let update = payload["update"] as? [String: Any],
-               update["base_sequence"] != nil,
-               let changes = update["changes"] as? [String: Any] {
-                doneCountsOnly = Set(changes.keys).isSubset(of: ["done_sections", "dependency_refs"])
+            if let update = payload["update"] as? [String: Any] {
+                deltaSequence = update["sequence"] as? UInt64
+                if let base = update["base_sequence"] as? UInt64,
+                   let changes = update["changes"] as? [String: Any] {
+                    deltaBaseSequence = base
+                    doneCountsOnly = Set(changes.keys).isSubset(of: ["done_sections", "dependency_refs"])
+                }
             }
             guard let update = payload["update"] as? [String: Any],
                   let tree = workTreeCache.apply(update) else {
@@ -837,7 +842,7 @@ final class EngineClient: @unchecked Sendable {
             if detail["work_item_id"] == nil { detail["work_item_id"] = answeredRequest?["work_item_id"] }
             MergeRequestDiagnostics.record("reply", requestID: envelopeRequestId ?? "", direction: "engine→app", body: detail)
         }
-        if decodeBoardReply(type: type, payload: payload, envelope: envelope, answeredRequest: answeredRequest, lineRecvNanos: lineRecvNanos, lineByteCount: lineByteCount, doneCountsOnly: doneCountsOnly) { return }
+        if decodeBoardReply(type: type, payload: payload, envelope: envelope, answeredRequest: answeredRequest, lineRecvNanos: lineRecvNanos, lineByteCount: lineByteCount, doneCountsOnly: doneCountsOnly, deltaSequence: deltaSequence, deltaBaseSequence: deltaBaseSequence) { return }
         if decodeReviewReply(type: type, payload: payload, requestId: envelopeRequestId, answeredRequest: answeredRequest) { return }
         if decodeSettingsReply(type: type, payload: payload, requestId: envelopeRequestId) { return }
         _ = decodeActionReply(type: type, payload: payload, requestId: envelopeRequestId)
@@ -848,7 +853,8 @@ final class EngineClient: @unchecked Sendable {
     @inline(never)
     private func decodeBoardReply(
         type: String, payload: [String: Any], envelope: [String: Any],
-        answeredRequest: [String: Any]?, lineRecvNanos: UInt64, lineByteCount: Int, doneCountsOnly: Bool
+        answeredRequest: [String: Any]?, lineRecvNanos: UInt64, lineByteCount: Int,
+        doneCountsOnly: Bool, deltaSequence: UInt64?, deltaBaseSequence: UInt64?
     ) -> Bool {
         let envelopeRequestId = envelope["request_id"] as? String
         switch type {
@@ -905,6 +911,8 @@ final class EngineClient: @unchecked Sendable {
                     row["updated_at"] = ""
                     return parseTask(row)
                 }, countsOnly: doneCountsOnly,
+                deltaSequence: deltaSequence,
+                deltaBaseSequence: deltaBaseSequence,
                 repositoryURLs: repositoryHistory ? Self.repositoryURLs(in: payload) : nil
             )
             if doneCountsOnly || repositoryHistory {

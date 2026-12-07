@@ -58,6 +58,12 @@ struct WorkBoardView: View, @MainActor Equatable {
             }
         }
         .environment(\.kanbanBoardStyle, kanbanBoardStyle)
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+            model.refreshDoneBoundariesIfNeeded()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.refreshDoneBoundariesIfNeeded()
+        }
     }
 
     private func workColumn(_ column: WorkBoardColumnKey, layout: WorkBoardLayout, width: CGFloat = workBoardColumnWidth, boardProxy: ScrollViewProxy) -> some View {

@@ -529,8 +529,12 @@ private struct ProducedTaskLink: View {
             }
             .buttonStyle(.link)
             .help("Reveal task T\(shortID) in the kanban")
+        } else if model.missingProducedTaskIDs.contains(taskID) {
+            Text("Task no longer exists")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
         } else {
-            Button("Open task") { model.engine.sendRevealWorkItem(id: taskID) }
+            Button("Open task") { model.openProducedTask(id: taskID) }
                 .buttonStyle(.link)
                 .help("Find this task and reveal it in the kanban")
         }

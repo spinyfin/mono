@@ -953,6 +953,8 @@ struct WorkDoneMetadata {
     var summaries: [WorkDoneSummary] = []
     var references: [WorkTask] = []
     var countsOnly = false
+    var deltaSequence: UInt64?
+    var deltaBaseSequence: UInt64?
     var repositoryURLs: [String]?
 }
 

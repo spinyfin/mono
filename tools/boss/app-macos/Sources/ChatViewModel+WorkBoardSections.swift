@@ -348,17 +348,20 @@ private extension ISO8601DateFormatter {
 }
 
 extension ChatViewModel {
-    func repositoryHistoryForSuggestions(productID: String) -> [String]? {
-        if let urls = repositoryHistoryByProductID[productID] { return urls }
-        guard isConnected, doneMetadataByProductID[productID]?.summaries.contains(where: { !$0.expanded && $0.total > 0 }) == true else { return nil }
-        if repositoryHistoryRequestedAt[productID].map({ Date().timeIntervalSince($0) < 30 }) != true {
-            repositoryHistoryRequestedAt[productID] = Date()
-            // Callers are sheet bodies. Publish only after their render turn.
-            Task { @MainActor [weak self] in
-                self?.engine.sendGetWorkTree(productId: productID, flow: .itemRefetch, delta: false, repositoryHistory: true)
-            }
-        }
-        return nil
+    func loadRepositoryHistoryIfNeeded(productID: String) {
+        guard repositoryHistoryByProductID[productID] == nil else { return }
+        guard isConnected,
+              doneMetadataByProductID[productID]?.summaries.contains(where: { !$0.expanded && $0.total > 0 }) == true else { return }
+        guard repositoryHistoryRequestedAt[productID].map({ Date().timeIntervalSince($0) < 30 }) != true else { return }
+        repositoryHistoryRequestedAt[productID] = Date()
+        engine.sendGetWorkTree(productId: productID, flow: .itemRefetch, delta: false, repositoryHistory: true)
+    }
+
+    func refreshDoneBoundariesIfNeeded(now: Date = Date(), calendar: Calendar = .current) {
+        guard isConnected, let productID = currentSelectedProductID,
+              let selection = doneMetadataByProductID[productID]?.selection,
+              selection.needsBoundaryRefresh(now: now, calendar: calendar) else { return }
+        scheduleWorkTreeRefetch(productID: productID, flow: .itemRefetch)
     }
 
     /// A reveal first resolves the historical row, then retains only its
@@ -434,9 +437,6 @@ extension ChatViewModel {
     func lazyDoneSections(items: [WorkTask]) -> [WorkBoardSection] {
         let metadata = currentSelectedProductID.flatMap { doneMetadataByProductID[$0] }
         let selection = metadata?.selection ?? WorkDoneSelection()
-        if metadata?.selection != nil, selection.needsBoundaryRefresh(), let productID = currentSelectedProductID, isConnected {
-            scheduleWorkTreeRefetch(productID: productID, flow: .itemRefetch)
-        }
         let populated = doneSectionCache.sections(items: items, selection: selection)
         guard let metadata, !metadata.summaries.isEmpty else { return populated }
         let byID = Dictionary(uniqueKeysWithValues: populated.map { ($0.id, $0) })

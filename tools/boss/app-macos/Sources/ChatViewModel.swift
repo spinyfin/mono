@@ -80,12 +80,15 @@ final class ChatViewModel: ObservableObject {
     var trackedProjectIDsByProductID: [String: Set<String>] = [:]
     var doneMetadataByProductID: [String: WorkDoneMetadata] = [:]
     var doneReferencesByProductID: [String: [String: WorkTask]] = [:]
+    var appliedWorkTreeSequenceByProductID: [String: UInt64] = [:]
     let doneSectionCache = WorkDoneSectionCache()
     var runtimeIDsByProductID: [String: Set<String>] = [:]
     var revealHistoryProducts: Set<String> = []
     var doneRevealTargets: [String: String] = [:]
     @Published var repositoryHistoryByProductID: [String: [String]] = [:]
     var repositoryHistoryRequestedAt: [String: Date] = [:]
+    @Published var missingProducedTaskIDs: Set<String> = []
+    var producedTaskRevealRequestByID: [String: String] = [:]
     /// The one timer per product behind [[scheduleRefetch]], keyed by product
     /// id. A burst of invalidation-style events for the same product
     /// (bulk deletes, reorders, planner actions, `work_invalidated`)

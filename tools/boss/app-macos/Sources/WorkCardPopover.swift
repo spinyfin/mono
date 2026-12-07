@@ -54,6 +54,9 @@ struct WorkCardPopoverView: View {
                         presentingRepoPicker = false
                     }
                 )
+                .onAppear {
+                    model.loadRepositoryHistoryIfNeeded(productID: task.productID)
+                }
             }
     }
 

@@ -85,7 +85,7 @@ extension ChatViewModel {
         }
         boardReadFences[productID] = fence
         if !accepted && productID == currentSelectedProductID {
-            refetchBoard(productID: productID)
+            refetchBoard(productID: productID, delta: false)
         } else if accepted, productID == currentSelectedProductID,
                   let fence = boardReadFences[productID],
                   fence.trees.isEmpty, !fence.needsTree, !fence.queuedPatchItemIDs.isEmpty {
@@ -148,20 +148,30 @@ extension ChatViewModel {
 
     /// The whole-board answer: the tree and the product-scoped list that is
     /// not part of it, sent now. This is what a structural burst sends.
-    func refetchBoard(productID: String) {
-        engine.sendGetWorkTree(productId: productID, flow: .invalidationRefetch)
+    func refetchBoard(productID: String, delta: Bool = true) {
+        engine.sendGetWorkTree(productId: productID, flow: .invalidationRefetch, delta: delta)
         if productID == currentSelectedProductID {
             engine.sendListDeferredScopeAttentions(productId: productID)
         }
+    }
+
+    private func hasCollapsedNonEmptyMerging(productID: String) -> Bool {
+        doneMetadataByProductID[productID]?.summaries.contains {
+            $0.id == "merging" && !$0.expanded && $0.total > 0
+        } == true
     }
 
     /// Re-read `itemIDs` of the product on screen without assembling its
     /// board, or fall back to the whole board when a patch cannot be ordered
     /// safely or would not be cheaper.
     func requestRuntimePatch(productID: String, itemIDs: Set<String>) {
-        let itemIDs = doneMetadataByProductID[productID]?.selection == nil
+        let visibleIDs = doneMetadataByProductID[productID]?.selection == nil
             ? itemIDs : itemIDs.filter { task(withID: $0) != nil }
-        guard !itemIDs.isEmpty else { return }
+        if visibleIDs.count < itemIDs.count, hasCollapsedNonEmptyMerging(productID: productID) {
+            scheduleWorkTreeRefetch(productID: productID, flow: .invalidationRefetch)
+        }
+        guard !visibleIDs.isEmpty else { return }
+        let itemIDs = visibleIDs
         var fence = boardReadFences[productID] ?? BoardReadFence()
         let now = ContinuousClock.now
         fence.expire(now: now, isQueued: engine.isReadQueued(requestId:))
