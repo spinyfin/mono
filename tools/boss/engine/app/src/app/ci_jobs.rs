@@ -606,13 +606,12 @@ pub(super) async fn handle_read_ci_job_log(ctx: Dispatch, req: FrontendRequest) 
             .and_then(|j| j.agent_name.clone())
             .filter(|s| !s.is_empty());
     }
-    if parsed.agent.is_none() || parsed.os.is_none() {
-        if let Ok(Ok((agent, os))) =
+    if (parsed.agent.is_none() || parsed.os.is_none())
+        && let Ok(Ok((agent, os))) =
             tokio::time::timeout(PROVIDER_CALL_TIMEOUT, resolved.reader.read_host(&resolved.job_id)).await
-        {
-            parsed.agent = parsed.agent.or(agent);
-            parsed.os = parsed.os.or(os);
-        }
+    {
+        parsed.agent = parsed.agent.or(agent);
+        parsed.os = parsed.os.or(os);
     }
 
     let cleaned_tail = tail_lines(&clean_buildkite_log(&raw_log), LOG_TAIL_LINES);
@@ -669,11 +668,11 @@ pub(super) async fn handle_retry_ci_job(ctx: Dispatch, req: FrontendRequest) {
     };
 
     if job.trim().is_empty() {
-        send_work_error(&sink, &request_id, &anyhow!("--job is required"));
+        send_work_error(&sink, &request_id, anyhow!("--job is required"));
         return;
     }
     if reason.trim().is_empty() {
-        send_work_error(&sink, &request_id, &anyhow!("--reason is required"));
+        send_work_error(&sink, &request_id, anyhow!("--reason is required"));
         return;
     }
 
@@ -704,7 +703,7 @@ pub(super) async fn handle_retry_ci_job(ctx: Dispatch, req: FrontendRequest) {
         send_work_error(
             &sink,
             &request_id,
-            &anyhow!(
+            anyhow!(
                 "job `{}` (`{}`) is already `{}`; no retry needed",
                 resolved.job_name,
                 resolved.job_id,
@@ -738,7 +737,7 @@ pub(super) async fn handle_retry_ci_job(ctx: Dispatch, req: FrontendRequest) {
                 send_work_error(
                     &sink,
                     &request_id,
-                    &anyhow!("timed out retrying CI job `{}`", resolved.job_id),
+                    anyhow!("timed out retrying CI job `{}`", resolved.job_id),
                 );
                 return;
             }
@@ -931,7 +930,7 @@ pub(super) async fn handle_bg_retry_ci_job(
                 send_work_error(
                     &ctx.sink,
                     &ctx.request_id,
-                    &anyhow!("timed out retrying CI job `{}`", resolved.job_id),
+                    anyhow!("timed out retrying CI job `{}`", resolved.job_id),
                 );
                 return;
             }
