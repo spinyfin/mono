@@ -1628,7 +1628,7 @@ async fn ci_fix_detailed_brief_records_applied_and_specific_exclusions() {
 }
 
 #[tokio::test]
-async fn delta_rereview_records_specific_exclusion_reasons_for_non_delta_launches() {
+async fn retired_delta_key_records_retirement_for_every_review_role() {
     use crate::feature_flags::DELTA_REREVIEW_EXPERIMENT;
     use crate::work::{
         CreateExecutionInput, ReviewBatchCreateInput, ReviewBatchMemberCreateInput, TreatmentApplication,
@@ -1639,11 +1639,11 @@ async fn delta_rereview_records_specific_exclusion_reasons_for_non_delta_launche
     let mut treated_arms = ExperimentArmSet::new();
     treated_arms.insert(DELTA_REREVIEW_EXPERIMENT, ExperimentArm::Treatment);
 
-    // 1. Non-reviewer worker -> review_role.
+    // Non-reviewer worker retains the retired attribution.
     let implementer = compose_with(Some(treated_arms.clone()), workspace.path()).await;
     assert_eq!(
         implementer.applications.get(DELTA_REREVIEW_EXPERIMENT),
-        Some(&TreatmentApplication::not_applied("review_role"))
+        Some(&TreatmentApplication::not_applied("retired_adopted_unconditionally"))
     );
 
     // Helper for batch-backed PrReview executions with different phases/roles.
@@ -1721,25 +1721,25 @@ async fn delta_rereview_records_specific_exclusion_reasons_for_non_delta_launche
         }
     };
 
-    // 2. Multi-reviewer batch member (single_reviewer = false) -> review_round.
+    // Multi-reviewer batch member.
     let multi_leaf = compose_batch_review(ReviewBatchPhase::PreMerge, ReviewBatchMemberRole::CodexReviewer).await;
     assert_eq!(
         multi_leaf.applications.get(DELTA_REREVIEW_EXPERIMENT),
-        Some(&TreatmentApplication::not_applied("review_round"))
+        Some(&TreatmentApplication::not_applied("retired_adopted_unconditionally"))
     );
 
-    // 3. Post-merge reviewer -> review_phase.
+    // Post-merge reviewer.
     let post_merge = compose_batch_review(ReviewBatchPhase::PostMerge, ReviewBatchMemberRole::PostMergeReviewer).await;
     assert_eq!(
         post_merge.applications.get(DELTA_REREVIEW_EXPERIMENT),
-        Some(&TreatmentApplication::not_applied("review_phase"))
+        Some(&TreatmentApplication::not_applied("retired_adopted_unconditionally"))
     );
 
-    // 4. Supervisor -> supervisor_role.
+    // Supervisor.
     let supervisor = compose_batch_review(ReviewBatchPhase::PreMerge, ReviewBatchMemberRole::Supervisor).await;
     assert_eq!(
         supervisor.applications.get(DELTA_REREVIEW_EXPERIMENT),
-        Some(&TreatmentApplication::not_applied("supervisor_role"))
+        Some(&TreatmentApplication::not_applied("retired_adopted_unconditionally"))
     );
 }
 

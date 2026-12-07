@@ -9,9 +9,7 @@ use tempfile::tempdir;
 
 use super::*;
 use crate::ReviewBatchEnqueuer;
-use crate::feature_flags::{
-    DELTA_REREVIEW_AB_SPLIT_FLAG, DELTA_REREVIEW_EXPERIMENT, FeatureFlagsStore, TOKEN_EXPERIMENTS_FLAG,
-};
+use crate::feature_flags::{DELTA_REREVIEW_EXPERIMENT, FeatureFlagsStore, TOKEN_EXPERIMENTS_FLAG};
 use crate::review_admission::{ReviewAdmission, admit_review_with_mode};
 use crate::run_done_declaration::maybe_enqueue_declared_delivery_reviewer;
 use crate::should_use_delta_rereview;
@@ -154,8 +152,6 @@ fn delta_flags(dir: &std::path::Path) -> Arc<FeatureFlagsStore> {
     flags.load().unwrap();
     flags.set("review_batch_fanout", true).unwrap();
     flags.set(TOKEN_EXPERIMENTS_FLAG, true).unwrap();
-    flags.set(DELTA_REREVIEW_EXPERIMENT, true).unwrap();
-    flags.set(DELTA_REREVIEW_AB_SPLIT_FLAG, true).unwrap();
     flags
 }
 
@@ -307,16 +303,8 @@ fn apply_verdict(db: &WorkDb, proposal_id: &str, freshness: PreMergeTargetFreshn
     .unwrap()
 }
 
-/// Every automatic pre-merge trigger site (`finalize_pr_transition`,
-/// `maybe_enqueue_declared_delivery_reviewer`, `admit_review_with_mode` +
-/// `should_use_delta_rereview` for unpark reconcile, and deferred admission
-/// through `ReviewBatchEnqueuer::enqueue`) must agree on:
-/// - Round 1 (`review_cycle == 0`): full two-leaf batch even for treated families.
-/// - Round 2+ (`review_cycle >= 1`, `last_reviewed_sha` set):
-///   - Treated family -> 1-member Light-tier (`sonnet`, `medium`) batch.
-///   - Control family (split on) -> full two-leaf batch.
-///   - Split off -> control-bucket family also gets 1-member Light-tier batch.
-///   - `delta_rereview` or `token_experiments` off -> full two-leaf batch.
+/// Automatic triggers retain full first rounds and use a Light-tier delta
+/// reviewer for every repeat round with a prior reviewed SHA.
 #[tokio::test]
 async fn all_trigger_sites_agree_on_round_1_full_batch_and_round_2_delta_routing() {
     let (_db_dir, db) = open_db_arc();
@@ -387,29 +375,12 @@ async fn all_trigger_sites_agree_on_round_1_full_batch_and_round_2_delta_routing
             .unwrap();
     }
 
-    // 2. Predicate matrix on round 2 across flag combinations.
+    // Repeat routing is permanent, independent of historical buckets or the master switch.
     assert!(should_use_delta_rereview(&flags, &db, &treated_root));
-    assert!(!should_use_delta_rereview(&flags, &db, &control_root));
-
-    // With A/B split disabled, even a control-bucket family gets delta re-review.
-    flags.set(DELTA_REREVIEW_AB_SPLIT_FLAG, false).unwrap();
     assert!(should_use_delta_rereview(&flags, &db, &control_root));
-    flags.set(DELTA_REREVIEW_AB_SPLIT_FLAG, true).unwrap();
-
-    // With `delta_rereview` off, treated family falls back to full batch.
-    flags.set(DELTA_REREVIEW_EXPERIMENT, false).unwrap();
-    assert!(!should_use_delta_rereview(&flags, &db, &treated_root));
-    flags.set(DELTA_REREVIEW_EXPERIMENT, true).unwrap();
-
-    // With `token_experiments` master switch off, treated family falls back to full batch.
     flags.set(TOKEN_EXPERIMENTS_FLAG, false).unwrap();
-    assert!(!should_use_delta_rereview(&flags, &db, &treated_root));
+    assert!(should_use_delta_rereview(&flags, &db, &treated_root));
     flags.set(TOKEN_EXPERIMENTS_FLAG, true).unwrap();
-
-    // With required `review_batch_fanout` off, `delta_rereview` is inactive.
-    flags.set("review_batch_fanout", false).unwrap();
-    assert!(!should_use_delta_rereview(&flags, &db, &treated_root));
-    flags.set("review_batch_fanout", true).unwrap();
 
     // 3. Trigger site A: `finalize_pr_transition` on a revision of the treated root.
     let rev1 = db
@@ -461,7 +432,7 @@ async fn all_trigger_sites_agree_on_round_1_full_batch_and_round_2_delta_routing
     assert_eq!(r2_members[0].resolved_model, "sonnet");
     assert_eq!(r2_members[0].provider_effort, "medium");
 
-    // Control family on round 2 via `finalize_pr_transition` stays full 2-leaf batch.
+    // A former control family on round 2 also uses one delta reviewer.
     let ctrl_rev = db
         .create_revision(
             CreateRevisionInput::builder()
@@ -502,15 +473,15 @@ async fn all_trigger_sites_agree_on_round_1_full_batch_and_round_2_delta_routing
             pr_url: control_pr.to_owned()
         }
     );
-    assert!(!ctrl_enqueuer.last_single_reviewer.load(Ordering::SeqCst));
+    assert!(ctrl_enqueuer.last_single_reviewer.load(Ordering::SeqCst));
     let ctrl_batch = db
         .review_batches_for_cycle_root(&control_root)
         .unwrap()
         .into_iter()
         .find(|b| b.target_sha == "sha-ctrl-r2")
         .expect("control round 2 batch created");
-    assert!(!ctrl_batch.single_reviewer);
-    assert_eq!(db.review_batch_members(&ctrl_batch.id).unwrap().len(), 2);
+    assert!(ctrl_batch.single_reviewer);
+    assert_eq!(db.review_batch_members(&ctrl_batch.id).unwrap().len(), 1);
 
     // 4. Trigger site B: `maybe_enqueue_declared_delivery_reviewer` (run_done path).
     let rev2 = db
@@ -559,7 +530,7 @@ async fn all_trigger_sites_agree_on_round_1_full_batch_and_round_2_delta_routing
         .handler
         .with_feature_flags(flags.clone());
     assert!(unpark_handler.should_use_delta_rereview(&db, &treated_root));
-    assert!(!unpark_handler.should_use_delta_rereview(&db, &control_root));
+    assert!(unpark_handler.should_use_delta_rereview(&db, &control_root));
     let unpark_admission = admit_review_with_mode(
         &db,
         &treated_root,

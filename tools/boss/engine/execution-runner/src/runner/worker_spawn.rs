@@ -1658,13 +1658,6 @@ pub async fn compose_worker_spawn(
             };
             let prompt = match report_destination.as_ref() {
                 Some((ReviewBatchMemberRole::Supervisor, _, destination)) => {
-                    application::decision(
-                        &mut applications,
-                        crate::feature_flags::DELTA_REREVIEW_EXPERIMENT,
-                        false,
-                        None,
-                        "supervisor_role",
-                    );
                     let reports = load_batch_leaf_reports(work_db, &cycle_root_id, &destination.batch_id)
                         .context("loading accepted leaf reports for supervisor prompt")?;
                     let mut configured_roles = work_db
@@ -1682,13 +1675,6 @@ pub async fn compose_worker_spawn(
                     )
                 }
                 Some((ReviewBatchMemberRole::PostMergeReviewer, _, destination)) => {
-                    application::decision(
-                        &mut applications,
-                        crate::feature_flags::DELTA_REREVIEW_EXPERIMENT,
-                        false,
-                        None,
-                        "review_phase",
-                    );
                     crate::pr_review::render_post_merge_reviewer_initial_prompt(
                         &review_brief,
                         destination,
@@ -1701,13 +1687,6 @@ pub async fn compose_worker_spawn(
                     )
                 }
                 Some((_, true, destination)) => {
-                    application::decision(
-                        &mut applications,
-                        crate::feature_flags::DELTA_REREVIEW_EXPERIMENT,
-                        true,
-                        Some("prompt"),
-                        "",
-                    );
                     let prior_round = match work_db.latest_prior_pre_merge_review_round(
                         &cycle_root_id,
                         &destination.pr_url,
@@ -1740,42 +1719,21 @@ pub async fn compose_worker_spawn(
                         &reviewer_repo_slug,
                     )
                 }
-                Some((_, false, destination)) => {
-                    application::decision(
-                        &mut applications,
-                        crate::feature_flags::DELTA_REREVIEW_EXPERIMENT,
-                        false,
-                        None,
-                        "review_round",
-                    );
-                    crate::pr_review::render_batch_reviewer_initial_prompt(
-                        &review_brief,
-                        destination,
-                        scope,
-                        pr_review_context.as_ref(),
-                        &reviewer_repo_slug,
-                    )
-                }
-                None => {
-                    application::decision(
-                        &mut applications,
-                        crate::feature_flags::DELTA_REREVIEW_EXPERIMENT,
-                        false,
-                        None,
-                        "review_round",
-                    );
-                    crate::pr_review::render_reviewer_initial_prompt(
-                        &review_brief,
-                        pr_url,
-                        &crate::structured_output::default_path_string(
-                            &execution.id,
-                            StructuredOutputKind::ReviewResult,
-                        ),
-                        scope,
-                        pr_review_context.as_ref(),
-                        &reviewer_repo_slug,
-                    )
-                }
+                Some((_, false, destination)) => crate::pr_review::render_batch_reviewer_initial_prompt(
+                    &review_brief,
+                    destination,
+                    scope,
+                    pr_review_context.as_ref(),
+                    &reviewer_repo_slug,
+                ),
+                None => crate::pr_review::render_reviewer_initial_prompt(
+                    &review_brief,
+                    pr_url,
+                    &crate::structured_output::default_path_string(&execution.id, StructuredOutputKind::ReviewResult),
+                    scope,
+                    pr_review_context.as_ref(),
+                    &reviewer_repo_slug,
+                ),
             };
             with_bazel_caching_rule(prompt)
         }
@@ -1898,7 +1856,7 @@ pub async fn compose_worker_spawn(
                 member,
                 work_item_kind,
                 supervisor_standard_tier,
-                codex_review_sol::model_override(work_db, member, &experiment_arms, &mut applications)?,
+                codex_review_sol::model_override(work_db, member)?,
                 &mut applications,
             )?,
             None => resolve_main_pool_spawn_config(

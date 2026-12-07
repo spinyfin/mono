@@ -303,6 +303,20 @@ pub const RETIRED_EXPERIMENTS: &[RetiredExperiment] = &[
         outcome: RetiredExperimentOutcome::Adopted,
         successor: None,
     },
+    RetiredExperiment {
+        key: DELTA_REREVIEW_EXPERIMENT,
+        applicable_drivers: ApplicableDrivers::All,
+        on: "2026-12-06",
+        outcome: RetiredExperimentOutcome::Adopted,
+        successor: None,
+    },
+    RetiredExperiment {
+        key: CODEX_REVIEW_SOL_EXPERIMENT,
+        applicable_drivers: ApplicableDrivers::All,
+        on: "2026-12-06",
+        outcome: RetiredExperimentOutcome::Adopted,
+        successor: None,
+    },
 ];
 
 /// The retired-experiment record for `key`, if its window closed.
@@ -1867,63 +1881,31 @@ mod tests {
     }
 
     #[test]
-    fn delta_rereview_is_registered_in_pre_merge_lane_requiring_fanout() {
-        let spec = EXPERIMENT_REGISTRY
-            .iter()
-            .find(|spec| spec.key == DELTA_REREVIEW_EXPERIMENT)
-            .expect("delta_rereview is registered");
-        assert_eq!(spec.lane, Some(ExperimentLane::PreMergeReview));
-        assert_eq!(ExperimentLane::PreMergeReview.as_str(), "pre_merge_review");
-        assert_eq!(spec.requires, &["review_batch_fanout"]);
-        assert!(spec.splits);
-        assert_eq!(ab_split_flag_name(spec.key), DELTA_REREVIEW_AB_SPLIT_FLAG);
-    }
-
-    #[test]
-    fn delta_rereview_ships_inert_requires_fanout_and_splits_from_its_flags() {
+    fn adopted_review_experiments_retire_flags_and_free_the_pre_merge_lane() {
         let (_tmp, store) = store();
-        assert_eq!(store.experiment_state(DELTA_REREVIEW_EXPERIMENT), ExperimentState::Off);
-
-        // Switching delta_rereview on while review_batch_fanout is off leaves it off.
-        store.set(DELTA_REREVIEW_EXPERIMENT, true).unwrap();
-        assert_eq!(store.experiment_state(DELTA_REREVIEW_EXPERIMENT), ExperimentState::Off);
-        assert!(store.resolve_experiment_arms(|_| 10).is_empty());
-
-        // Turning on its required flag starts the half-and-half split.
-        store.set("review_batch_fanout", true).unwrap();
+        for key in [DELTA_REREVIEW_EXPERIMENT, CODEX_REVIEW_SOL_EXPERIMENT] {
+            assert!(experiment_spec(key).is_none());
+            assert_eq!(
+                retired_experiment(key).unwrap().outcome,
+                RetiredExperimentOutcome::Adopted
+            );
+            assert!(store.set(key, true).is_err());
+            assert!(store.set(&ab_split_flag_name(key), false).is_err());
+            assert!(store.resolve_experiment_arms(|_| 0).get(key).is_none());
+            let mut recorded = [(key, ExperimentArm::Control)].into_iter().collect();
+            store.stop_experiments_not_running(&mut recorded);
+            assert_eq!(recorded.get(key), Some(ExperimentArm::Control));
+        }
+        store.set(REVISION_GATE_BAR_EXPERIMENT, true).unwrap();
         assert_eq!(
-            store.experiment_state(DELTA_REREVIEW_EXPERIMENT),
+            store.experiment_state(REVISION_GATE_BAR_EXPERIMENT),
             ExperimentState::Split
         );
-        assert_eq!(
-            store.resolve_experiment_arms(|_| 10).get(DELTA_REREVIEW_EXPERIMENT),
-            Some(ExperimentArm::Treatment)
-        );
-        assert_eq!(
-            store.resolve_experiment_arms(|_| 90).get(DELTA_REREVIEW_EXPERIMENT),
-            Some(ExperimentArm::Control)
-        );
-
-        // Turning the split off treats every family.
-        store.set(DELTA_REREVIEW_AB_SPLIT_FLAG, false).unwrap();
-        assert_eq!(store.experiment_state(DELTA_REREVIEW_EXPERIMENT), ExperimentState::All);
-        assert!(
-            store
-                .resolve_experiment_arms(|_| 90)
-                .is_treated(DELTA_REREVIEW_EXPERIMENT)
-        );
-
-        // Turning the master switch or experiment flag off stops it.
-        store.set(TOKEN_EXPERIMENTS_FLAG, false).unwrap();
-        assert_eq!(store.experiment_state(DELTA_REREVIEW_EXPERIMENT), ExperimentState::Off);
-        store.set(TOKEN_EXPERIMENTS_FLAG, true).unwrap();
-        store.set(DELTA_REREVIEW_EXPERIMENT, false).unwrap();
-        assert_eq!(store.experiment_state(DELTA_REREVIEW_EXPERIMENT), ExperimentState::Off);
     }
+
     #[test]
-    fn review_gate_experiments_are_registered_in_pre_merge_lane_after_delta_rereview() {
+    fn review_gate_experiments_are_registered_in_pre_merge_lane() {
         let position = |key: &str| EXPERIMENT_REGISTRY.iter().position(|spec| spec.key == key).unwrap();
-        assert!(position(DELTA_REREVIEW_EXPERIMENT) < position(REVISION_GATE_BAR_EXPERIMENT));
         assert!(position(REVISION_GATE_BAR_EXPERIMENT) < position(MIN_REVIEW_CHANGED_LINES_EXPERIMENT));
         for key in [REVISION_GATE_BAR_EXPERIMENT, MIN_REVIEW_CHANGED_LINES_EXPERIMENT] {
             let spec = EXPERIMENT_REGISTRY.iter().find(|spec| spec.key == key).unwrap();
@@ -2073,6 +2055,8 @@ mod tests {
     #[test]
     fn every_registered_experiment_uses_its_declared_applicable_drivers() {
         let retired_expected = [
+            (DELTA_REREVIEW_EXPERIMENT, ApplicableDrivers::All),
+            (CODEX_REVIEW_SOL_EXPERIMENT, ApplicableDrivers::All),
             (TERSE_WORKER_OUTPUT_EXPERIMENT, ApplicableDrivers::All),
             (REVIEW_GUIDE_WHEN_READY_EXPERIMENT, ApplicableDrivers::All),
             (POST_MERGE_REVIEW_SLIM_EXPERIMENT, ApplicableDrivers::All),

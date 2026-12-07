@@ -547,8 +547,6 @@ mod tests {
                 TOKEN_EXPERIMENTS_FLAG,
                 TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
                 TERSE_WORKER_OUTPUT_INSTRUCTIONS_AB_SPLIT_FLAG,
-                DELTA_REREVIEW_EXPERIMENT,
-                DELTA_REREVIEW_AB_SPLIT_FLAG,
                 CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
                 CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG,
                 SUPERVISOR_STANDARD_TIER_EXPERIMENT,
@@ -632,7 +630,6 @@ mod tests {
     #[test]
     fn experiment_baseline_order_is_pinned() {
         let baseline = [
-            "delta_rereview",
             "claude_lean_environment_v2",
             "supervisor_standard_tier",
             "ci_fix_standard_tier",
@@ -678,7 +675,7 @@ mod tests {
         let mut entries = flags::GENERATED_EXPERIMENTS.to_vec();
         entries.push((15, early));
         let before = rank_experiments(&entries);
-        let enabled = |name: &str| !name.ends_with("_ab_split") && name != DELTA_REREVIEW_EXPERIMENT;
+        let enabled = |name: &str| !name.ends_with("_ab_split");
         assert_eq!(
             experiment_state(&before, "early_review", &enabled),
             ExperimentState::All
@@ -887,7 +884,7 @@ mod tests {
         let path = tmp.path().join("feature-flags.toml");
         std::fs::write(
             &path,
-            "review_guide_source_capture = true\nreview_guide_generation = false\ndetect_pr_cold_fallback = false\n",
+            "review_guide_source_capture = true\nreview_guide_generation = false\ndelta_rereview = true\ndelta_rereview_ab_split = false\ncodex_review_sol = true\ncodex_review_sol_ab_split = false\ndetect_pr_cold_fallback = false\n",
         )
         .unwrap();
         let store = FeatureFlagsStore::new(path.clone());
@@ -900,6 +897,8 @@ mod tests {
         store.set("detect_pr_cold_fallback", true).unwrap();
         let rewritten = std::fs::read_to_string(&path).unwrap();
         assert!(!rewritten.contains("review_guide"), "{rewritten}");
+        assert!(!rewritten.contains("delta_rereview"), "{rewritten}");
+        assert!(!rewritten.contains("codex_review_sol"), "{rewritten}");
     }
 
     #[test]

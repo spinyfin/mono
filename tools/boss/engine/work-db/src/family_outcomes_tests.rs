@@ -1260,3 +1260,19 @@ fn experiment_reads_unpublished_and_deleted_families_with_original_arms() {
     assert_eq!(roots.len(), 2);
     assert!(roots.iter().all(|r| r.exclusion.is_some()));
 }
+
+#[test]
+fn retired_review_experiments_still_read_recorded_family_arms() {
+    for key in ["delta_rereview", "codex_review_sol"] {
+        let (_dir, db) = open_db();
+        let product = create_product(&db);
+        for arm in ["control", "treatment"] {
+            let encoded = serde_json::json!({key: arm}).to_string();
+            let (root, _) = family(&db, &product, arm, Some(&encoded));
+            let records = db.family_outcome_records(Some(key), None, None).unwrap();
+            let record = records.iter().find(|record| record.family_root == root.id).unwrap();
+            assert_eq!(record.launch_arms, [RecordedLaunchArm::Arm(arm.to_owned())]);
+        }
+        assert_eq!(db.family_outcome_records(Some(key), None, None).unwrap().len(), 2);
+    }
+}

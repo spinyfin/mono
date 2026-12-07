@@ -834,10 +834,8 @@ pub enum StopOutcome {
 pub struct DeltaRereviewDecision {
     /// Admit a one-member Light-tier batch (`single_reviewer = true`).
     pub single_reviewer_light: bool,
-    /// The `delta_rereview` arm drawn at admission (`None` when the experiment
-    /// was not running at admission). Persisted atomically on the batch so
-    /// every leaf, supervisor, retry and restarted execution resolves the same
-    /// arm regardless of later flag changes.
+    /// Historical admission arm. New automatic admissions leave this unset
+    /// now that delta re-review is permanent.
     pub arm: Option<boss_protocol::DeltaRereviewBatchArm>,
 }
 
@@ -884,8 +882,8 @@ pub trait CompletionRequests: Send + Sync {
         DeltaRereviewDecision::default()
     }
     /// Whether an automatic pre-merge review for `work_item_id` should use the
-    /// single-reviewer Light-tier delta re-review path (round 2+ for treated
-    /// PR families under `delta_rereview`).
+    /// single-reviewer Light-tier delta re-review path (round 2+ for
+    /// PR families with a previously reviewed SHA).
     fn should_use_delta_rereview(&self, work_db: &WorkDb, work_item_id: &str) -> bool {
         self.delta_rereview_decision(work_db, work_item_id)
             .single_reviewer_light

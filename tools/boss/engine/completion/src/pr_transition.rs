@@ -18,21 +18,10 @@ struct BatchReviewPrView {
     deletions: Option<i64>,
 }
 
-/// Single routing decision for `delta_rereview`, shared across every automatic
-/// pre-merge review trigger site (`finalize_pr_transition`,
-/// `maybe_enqueue_declared_delivery_reviewer`, the merge poller's
-/// deferred-admission sweep, and unpark reconcile; the last two reach it
-/// through `CompletionRequests::delta_rereview_decision`).
-///
-/// Returns both:
-/// - `arm`: the admission-time `delta_rereview` arm for this PR family
-///   (`Treatment` / `Control` when `delta_rereview` is active in
-///   `pre_merge_review`, `None` when off or held, or on DB read error).
-/// - `single_reviewer_light`: `true` only when `arm == Some(Treatment)` AND
-///   the PR family is on round 2 or later (`review_cycle >= 1`) with a
-///   recorded `last_reviewed_sha` to compute a delta against.
+/// Shared automatic pre-merge routing: repeat rounds with a reviewed SHA use
+/// one Light-tier delta reviewer. First rounds retain the full batch.
 pub fn delta_rereview_decision(
-    feature_flags: &crate::feature_flags::FeatureFlagsStore,
+    _feature_flags: &crate::feature_flags::FeatureFlagsStore,
     work_db: &crate::work::WorkDb,
     work_item_id: &str,
 ) -> boss_observation_contracts::DeltaRereviewDecision {
@@ -49,17 +38,10 @@ pub fn delta_rereview_decision(
             return boss_observation_contracts::DeltaRereviewDecision::default();
         }
     };
-    let state = feature_flags.experiment_state(crate::feature_flags::DELTA_REREVIEW_EXPERIMENT);
-    let bucket = crate::work::experiment_bucket(&cycle_root_id, crate::feature_flags::DELTA_REREVIEW_EXPERIMENT);
-    let arm = match crate::feature_flags::assign_arm(state, bucket) {
-        Some(crate::feature_flags::ExperimentArm::Treatment) => Some(boss_protocol::DeltaRereviewBatchArm::Treatment),
-        Some(crate::feature_flags::ExperimentArm::Control) => Some(boss_protocol::DeltaRereviewBatchArm::Control),
-        _ => None,
-    };
     let is_repeat_round = review_cycle >= 1 && last_reviewed_sha.as_deref().is_some_and(|s| !s.is_empty());
     boss_observation_contracts::DeltaRereviewDecision {
-        single_reviewer_light: is_repeat_round && arm == Some(boss_protocol::DeltaRereviewBatchArm::Treatment),
-        arm,
+        single_reviewer_light: is_repeat_round,
+        arm: None,
     }
 }
 
