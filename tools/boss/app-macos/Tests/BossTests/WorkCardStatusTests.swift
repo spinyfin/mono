@@ -921,7 +921,7 @@ final class WorkCardStatusTests: XCTestCase {
             severityCounts: AIReviewSeverityCounts(critical: 0, high: 1, medium: 2, low: 0)
         )
         let breakdownStatus = status(withBreakdown, .aiReview)
-        XCTAssertEqual(breakdownStatus.summary, "AI review: findings, automatic revision flow")
+        XCTAssertEqual(breakdownStatus.summary, "AI review: 3 findings")
         XCTAssertTrue(breakdownStatus.detail.contains("3 findings (1 high, 2 medium); revision queued or running"), breakdownStatus.detail)
         XCTAssertFalse(breakdownStatus.detail.localizedCaseInsensitiveContains("engine"), breakdownStatus.detail)
         XCTAssertFalse(breakdownStatus.detail.localizedCaseInsensitiveContains("missing"), breakdownStatus.detail)
