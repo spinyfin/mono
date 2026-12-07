@@ -65,6 +65,9 @@ impl Host {
         let Some(record) = self.db.bg_coordinator_record()? else {
             return Ok(None);
         };
+        if !record.is_active() {
+            return Ok(None);
+        }
         let Some(token) = self.tmux.show_environment(SESSION, "BOSS_SPAWN_TOKEN").await? else {
             return Ok(None);
         };
@@ -209,14 +212,18 @@ impl Host {
     }
 
     pub async fn retire(&self, session: Option<Session>) -> Result<()> {
-        // Revoke RPC authority and PID trust root before cancelling or
-        // replacing the process, even if teardown later errors.
+        // Revoke RPC authority, PID trust root, and durable spawn-token
+        // ownership before cancelling or replacing the process, even if
+        // teardown later errors.
         self.observer.bind(None);
         self.observer.trust_root(None);
         if let Some(session) = session {
             session.service.shutdown().await;
         }
-        if let Some(record) = self.db.bg_coordinator_record()? {
+        let retired = self
+            .db
+            .retire_bg_coordinator_record(boss_engine_utils::epoch_time::now_epoch_secs())?;
+        if let Some(record) = retired {
             match self.tmux.kill_session_verified(SESSION, &record.spawn_token).await {
                 Ok(_) => {}
                 Err(KillSessionError::TokenMismatch { actual, .. }) => {

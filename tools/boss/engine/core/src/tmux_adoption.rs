@@ -51,8 +51,11 @@
 //!    [`crate::worker_readoption`] exists to resolve — so it is handed off
 //!    to that policy unchanged, via
 //!    [`LiveWorkerConvergence::converge_live_worker`], unless the worker
-//!    pane is dead (that must not disprove an inferred death). A token that
-//!    resolves to nothing at all is left for the husk sweep.
+//!    pane is dead (that must not disprove an inferred death). A token with no
+//!    `work_runs` row is checked against the active background coordinator
+//!    record ([`crate::work::WorkDb::bg_coordinator_spawn_token_ownership`]):
+//!    an active owned token is left untouched, while a retired or unowned token
+//!    is treated as a leak and left for the husk sweep.
 //!
 //! Best-effort throughout, matching every other startup reconciler in this
 //! crate: a DB read that fails, or a single session's `show-environment` or
@@ -388,6 +391,11 @@ pub struct TmuxAdoptionOutcome {
     /// evidence. See [`dead_pane`].
     #[builder(default)]
     pub dead_panes: usize,
+    /// Live sessions whose `BOSS_SPAWN_TOKEN` matched the active owned
+    /// background coordinator generation in `WorkDb` (left untouched, never
+    /// flagged as leaked).
+    #[builder(default)]
+    pub owned_bg_coordinator: usize,
 }
 
 /// Run the startup invocation of [`run_adoption_pass`], adding the
@@ -984,7 +992,10 @@ async fn adopt_one<S>(
 
 /// Classify a session that missed the normal non-terminal adoption set.
 ///
-/// A missing DB row is a leak. A terminal row is a contradiction for
+/// A token with no `work_runs` row is a leak only if it is also not the active
+/// background coordinator's token
+/// ([`crate::work::WorkDb::bg_coordinator_spawn_token_ownership`]). A terminal
+/// row is a contradiction for
 /// `worker_readoption` — but only once `schema_check` clears the same guard
 /// [`adopt_one`]'s callers apply, exactly as on the direct-match branch: a
 /// version-skewed session is exactly as unsafe to re-adopt via
@@ -1011,6 +1022,24 @@ async fn classify_untracked_session<S>(
     let execution_id = match work_db.execution_id_for_tmux_spawn_token(&session.spawn_token) {
         Ok(Some(id)) => id,
         Ok(None) => {
+            let leak_reason = match work_db.bg_coordinator_spawn_token_ownership(&session.spawn_token) {
+                Ok(crate::work::bg_coordinator::BgCoordinatorTokenOwnership::OwnedActive) => {
+                    outcome.owned_bg_coordinator += 1;
+                    return;
+                }
+                Ok(crate::work::bg_coordinator::BgCoordinatorTokenOwnership::Retired) => "bg_coordinator_retired",
+                Ok(crate::work::bg_coordinator::BgCoordinatorTokenOwnership::NotBgCoordinator) => {
+                    "spawn_token_not_found"
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        session = %session.session_name,
+                        error = %format!("{err:#}"),
+                        "tmux session sweep: failed to resolve background-coordinator spawn-token ownership; skipping",
+                    );
+                    return;
+                }
+            };
             dispatch_events
                 .emit(
                     // Not a real execution: the token has no `work_runs` row.
@@ -1027,7 +1056,7 @@ async fn classify_untracked_session<S>(
                     .with_details(serde_json::json!({
                         "tmux_session_name": session.session_name,
                         "spawn_token": session.spawn_token,
-                        "reason": "spawn_token_not_found",
+                        "reason": leak_reason,
                     })),
                 )
                 .await;
@@ -2939,4 +2968,7 @@ mod tests {
 
     #[path = "tmux_adoption_legacy_tests.rs"]
     mod legacy_tests;
+
+    #[path = "tmux_adoption_bg_coordinator_tests.rs"]
+    mod bg_coordinator_tests;
 }

@@ -840,13 +840,29 @@ async fn retire_clears_trust_root_on_kill_error_and_launch_replaces_mismatched_s
     assert_eq!(f.tmux.launches.load(Ordering::SeqCst), 2);
     assert!(f.observer.pid.lock().unwrap().is_some());
 
-    // A kill error during retire must still clear the PID trust root.
+    // A kill error during retire must still clear the PID trust root and
+    // revoke durable spawn-token ownership so the surviving pane is treated as
+    // retired rather than re-adopted.
+    let retired_token = replacement.record.spawn_token.clone();
     f.tmux.fail_kill.store(true, Ordering::SeqCst);
     assert!(host.retire(Some(replacement)).await.is_err());
     assert!(
         f.observer.pid.lock().unwrap().is_none(),
         "retire must clear trust root even when kill fails"
     );
+    assert_eq!(
+        f.db.bg_coordinator_spawn_token_ownership(&retired_token).unwrap(),
+        boss_work_db::bg_coordinator::BgCoordinatorTokenOwnership::Retired
+    );
+    assert!(
+        host.register_survivor().await.unwrap().is_none(),
+        "retired generation left behind by a failed kill must not be re-adopted"
+    );
+
+    // Once tmux kill succeeds again, retrying retire tears down the lingering session.
+    f.tmux.fail_kill.store(false, Ordering::SeqCst);
+    host.retire(None).await.unwrap();
+    assert!(f.tmux.token.lock().unwrap().is_none());
 }
 
 #[tokio::test]

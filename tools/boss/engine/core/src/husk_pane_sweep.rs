@@ -1,6 +1,7 @@
-//! Periodic reconciler that retires leaked tmux sessions — worker panes the
+//! Periodic reconciler that retires leaked tmux sessions — sessions the
 //! private `boss` tmux server is still hosting under a spawn token that has
-//! no durable row in this engine's DB at all.
+//! no durable `work_runs` row and is not the active background coordinator's
+//! token.
 //!
 //! ## The gap this closes
 //!
@@ -11,10 +12,13 @@
 //! [`crate::work::WorkDb::execution_id_for_tmux_spawn_token`]: a match
 //! re-adopts the session (non-terminal execution) or hands it to
 //! [`crate::worker_readoption`] (terminal execution, a live-vs-terminal
-//! contradiction). A session whose token matches **no row at all** is
-//! neither — it is a [`crate::tmux_adoption::UntrackedTmuxSession`], pushed
-//! onto [`crate::tmux_adoption::TmuxAdoptionOutcome::untracked_sessions`],
-//! and this sweep is what confirms and reaps those.
+//! contradiction). A session whose token has no `work_runs` row is then
+//! checked via [`crate::work::WorkDb::bg_coordinator_spawn_token_ownership`]:
+//! an active owned background coordinator token is left untouched, while a
+//! retired or unowned token is a leak — an
+//! [`crate::tmux_adoption::UntrackedTmuxSession`], pushed onto
+//! [`crate::tmux_adoption::TmuxAdoptionOutcome::untracked_sessions`], and this
+//! sweep is what confirms and reaps those.
 //!
 //! Historically the same shape (a pane the app still hosts that the
 //! engine's own bookkeeping no longer references) was reached from the
@@ -91,7 +95,8 @@
 //! reason: a session only reaches it as an
 //! [`crate::tmux_adoption::UntrackedTmuxSession`]
 //! after [`crate::tmux_adoption::classify_untracked_session`] has already
-//! failed to resolve its token to ANY execution, live or dead — there is no
+//! failed to resolve its token to ANY execution, live or dead, or to the
+//! active background coordinator — there is no
 //! `LiveWorkerState` for it to corroborate against in the first place.
 //!
 //! ## Corroboration when there is NO live-state entry at all
@@ -262,14 +267,25 @@ pub enum HuskDeathEvidence {
     /// registry forgot (the 2026-07-26 shape) or a run mid-transition.
     /// Either way, not confirmation.
     DbSaysNotTerminal { status: String },
-    /// The spawn token has no row in `work_runs` at all. Every candidate
+    /// The spawn token matches the engine's active, unretired background
+    /// coordinator generation (`metadata["bg_coordinator.session"]`). Never a
+    /// husk: callers that feed raw session inventories directly into the sweep
+    /// must leave this session untouched.
+    BgCoordinatorOwnedActive,
+    /// The spawn token matches a background coordinator generation that the
+    /// engine has durably retired (`retired_at` is set). Independently
+    /// confirmed dead, same as [`Self::DbConfirmedTerminal`].
+    BgCoordinatorRetired,
+    /// The spawn token has no row in `work_runs` and does not match any
+    /// stored background coordinator record. Every candidate
     /// this sweep sees reached it precisely because
     /// [`crate::tmux_adoption::classify_untracked_session`] already failed
-    /// to resolve its token to an execution — so this is not "unknown", it
+    /// to resolve its token to an execution or active background coordinator —
+    /// so this is not "unknown", it
     /// is positive: the token was never durably recorded against any
-    /// execution this engine ever dispatched, and therefore cannot belong
-    /// to a run the engine still considers live. Independently confirmed,
-    /// same as [`Self::DbConfirmedTerminal`].
+    /// execution or active coordinator this engine owns, and therefore cannot
+    /// belong to a session the engine still considers live. Independently
+    /// confirmed, same as [`Self::DbConfirmedTerminal`].
     TokenUnknownToDb,
     /// The spawn-token or execution lookup itself failed (a DB error, not a
     /// miss). No opinion, so no confirmation.
@@ -277,13 +293,17 @@ pub enum HuskDeathEvidence {
 }
 
 impl HuskDeathEvidence {
-    /// True for [`Self::DbConfirmedTerminal`] and [`Self::TokenUnknownToDb`].
+    /// True for [`Self::DbConfirmedTerminal`], [`Self::BgCoordinatorRetired`],
+    /// and [`Self::TokenUnknownToDb`].
     /// Absence of contradiction is deliberately not confirmation on its
     /// own — an unreadable DB must not be able to buy a candidate its way
-    /// past the burst limit — but a token that provably never had a row is
-    /// positive evidence, not absence of it.
+    /// past the burst limit — but a retired record or a token that provably
+    /// has no active owner is positive evidence, not absence of it.
     pub fn is_independently_confirmed(&self) -> bool {
-        matches!(self, Self::DbConfirmedTerminal { .. } | Self::TokenUnknownToDb)
+        matches!(
+            self,
+            Self::DbConfirmedTerminal { .. } | Self::BgCoordinatorRetired | Self::TokenUnknownToDb
+        )
     }
 
     /// Short stable label for logs and dispatch-event details.
@@ -291,6 +311,8 @@ impl HuskDeathEvidence {
         match self {
             Self::DbConfirmedTerminal { .. } => "db_confirmed_terminal",
             Self::DbSaysNotTerminal { .. } => "db_says_not_terminal",
+            Self::BgCoordinatorOwnedActive => "bg_coordinator_owned_active",
+            Self::BgCoordinatorRetired => "bg_coordinator_retired",
             Self::TokenUnknownToDb => "token_unknown_to_db",
             Self::Unknown { .. } => "unknown",
         }
@@ -302,21 +324,27 @@ impl HuskDeathEvidence {
             Self::DbConfirmedTerminal { status } | Self::DbSaysNotTerminal { status } => {
                 format!("execution row status `{status}`")
             }
+            Self::BgCoordinatorOwnedActive => {
+                "background coordinator generation is owned and active in this engine's DB".to_owned()
+            }
+            Self::BgCoordinatorRetired => "background coordinator generation is retired in this engine's DB".to_owned(),
             Self::TokenUnknownToDb => "spawn token has no work_runs row in this engine's DB".to_owned(),
             Self::Unknown { reason } => reason.clone(),
         }
     }
 }
 
-/// Ask the work DB whether the run behind a husk candidate is terminal.
+/// Ask the work DB whether the session behind a husk candidate is terminal or
+/// unowned.
 ///
 /// Candidates reach this sweep only after
 /// [`crate::tmux_adoption::classify_untracked_session`] already tried and
 /// failed to resolve their spawn token to an execution via
-/// [`crate::work::WorkDb::execution_id_for_tmux_spawn_token`] — a husk's
-/// `spawn_token` is NOT its execution id, so this repeats that same
-/// token-keyed lookup (rather than treating the token as an execution id)
-/// to see whether that classification still holds a pass later.
+/// [`crate::work::WorkDb::execution_id_for_tmux_spawn_token`] or to the active
+/// background coordinator via
+/// [`crate::work::WorkDb::bg_coordinator_spawn_token_ownership`] — a husk's
+/// `spawn_token` is NOT its execution id, so this repeats those token-keyed
+/// lookups to see whether that classification still holds a pass later.
 pub(crate) fn death_evidence_from_db(work_db: &WorkDb, spawn_token: &str) -> HuskDeathEvidence {
     match work_db.execution_id_for_tmux_spawn_token(spawn_token) {
         Ok(Some(execution_id)) => match work_db.get_execution(&execution_id) {
@@ -332,7 +360,20 @@ pub(crate) fn death_evidence_from_db(work_db: &WorkDb, spawn_token: &str) -> Hus
                 reason: format!("execution lookup failed: {err}"),
             },
         },
-        Ok(None) => HuskDeathEvidence::TokenUnknownToDb,
+        Ok(None) => match work_db.bg_coordinator_spawn_token_ownership(spawn_token) {
+            Ok(crate::work::bg_coordinator::BgCoordinatorTokenOwnership::OwnedActive) => {
+                HuskDeathEvidence::BgCoordinatorOwnedActive
+            }
+            Ok(crate::work::bg_coordinator::BgCoordinatorTokenOwnership::Retired) => {
+                HuskDeathEvidence::BgCoordinatorRetired
+            }
+            Ok(crate::work::bg_coordinator::BgCoordinatorTokenOwnership::NotBgCoordinator) => {
+                HuskDeathEvidence::TokenUnknownToDb
+            }
+            Err(err) => HuskDeathEvidence::Unknown {
+                reason: format!("background-coordinator lookup failed: {err}"),
+            },
+        },
         Err(err) => HuskDeathEvidence::Unknown {
             reason: format!("spawn-token lookup failed: {err}"),
         },
@@ -555,6 +596,21 @@ pub async fn run_one_pass(
             return outcome;
         }
     };
+
+    // Defence in depth behind `tmux_adoption::run_adoption_pass`: production
+    // `list_husk_candidates` already excludes the active background
+    // coordinator's spawn token, and filtering here keeps direct callers that
+    // feed raw session inventories into `run_one_pass` from flagging or
+    // retiring an owned generation.
+    let candidates: Vec<_> = candidates
+        .into_iter()
+        .filter(|session| {
+            !matches!(
+                work_db.bg_coordinator_spawn_token_ownership(&session.spawn_token),
+                Ok(crate::work::bg_coordinator::BgCoordinatorTokenOwnership::OwnedActive)
+            )
+        })
+        .collect();
 
     // Two-pass confirmation bookkeeping is shared with `terminal_work_sweep`.
     // Key on `(session_name, spawn_token)` so a newly-created session cannot
@@ -1482,6 +1538,93 @@ mod tests {
             "a token with no work_runs row at all can never belong to a live tracked run",
         );
         assert_eq!(unknown_token.label(), "token_unknown_to_db");
+    }
+
+    #[tokio::test]
+    async fn leaves_owned_bg_coordinator_alone_and_destroys_stale_or_retired_sessions() {
+        use boss_work_db::bg_coordinator::BgCoordinatorRecord;
+
+        let (_dir, db) = empty_db();
+        db.save_bg_coordinator_record(
+            &BgCoordinatorRecord::builder()
+                .spawn_token("bg-owned")
+                .generation_id("gen-1")
+                .model("opus")
+                .started_at(1_800_000_000)
+                .build(),
+        )
+        .unwrap();
+
+        let owned_candidate = crate::tmux_adoption::UntrackedTmuxSession {
+            session_name: crate::bg_coordinator::lifecycle::SESSION.to_owned(),
+            spawn_token: "bg-owned".to_owned(),
+        };
+        let owned_source = ScriptedSource::new((0..6).map(|_| Some(vec![owned_candidate.clone()])).collect());
+        let sink = RecordingDispatchEventSink::new();
+        let mut seen = HashSet::new();
+
+        for pass in 0..6 {
+            let outcome = run_one_pass(&owned_source, &db, &sink, &mut seen).await;
+            assert_eq!(outcome.pending_confirmation, 0, "pass {pass} flagged owned session");
+            assert_eq!(outcome.retired, 0, "pass {pass} retired owned session");
+        }
+        assert!(owned_source.retired().is_empty());
+        assert_eq!(
+            death_evidence_from_db(&db, "bg-owned"),
+            HuskDeathEvidence::BgCoordinatorOwnedActive
+        );
+
+        // Advancing the DB to a new generation makes `bg-owned` a stale generation token:
+        // two sweep passes confirm and destroy the leaked session.
+        db.save_bg_coordinator_record(
+            &BgCoordinatorRecord::builder()
+                .spawn_token("bg-next")
+                .generation_id("gen-2")
+                .model("opus")
+                .started_at(1_800_000_120)
+                .build(),
+        )
+        .unwrap();
+        let stale_source = ScriptedSource::new(vec![
+            Some(vec![owned_candidate.clone()]),
+            Some(vec![owned_candidate.clone()]),
+        ]);
+        let first_stale = run_one_pass(&stale_source, &db, &sink, &mut seen).await;
+        assert_eq!(first_stale.pending_confirmation, 1);
+        assert_eq!(first_stale.retired, 0);
+        let second_stale = run_one_pass(&stale_source, &db, &sink, &mut seen).await;
+        assert_eq!(second_stale.retired, 1);
+        assert_eq!(second_stale.independently_confirmed, 1);
+        assert_eq!(stale_source.retired(), vec![crate::bg_coordinator::lifecycle::SESSION]);
+        let stale_events = sink.events_for("bg-owned").await;
+        assert_eq!(stale_events.len(), 1);
+        assert_eq!(stale_events[0].details["death_evidence"], "token_unknown_to_db");
+
+        // Retiring `bg-next` revokes ownership: if its tmux session lingers, two
+        // sweep passes confirm `bg_coordinator_retired` and destroy it.
+        db.retire_bg_coordinator_record(1_800_000_240).unwrap();
+        let retired_candidate = crate::tmux_adoption::UntrackedTmuxSession {
+            session_name: crate::bg_coordinator::lifecycle::SESSION.to_owned(),
+            spawn_token: "bg-next".to_owned(),
+        };
+        let retired_source = ScriptedSource::new(vec![
+            Some(vec![retired_candidate.clone()]),
+            Some(vec![retired_candidate.clone()]),
+        ]);
+        let mut retired_seen = HashSet::new();
+        let first_retired = run_one_pass(&retired_source, &db, &sink, &mut retired_seen).await;
+        assert_eq!(first_retired.pending_confirmation, 1);
+        assert_eq!(first_retired.retired, 0);
+        let second_retired = run_one_pass(&retired_source, &db, &sink, &mut retired_seen).await;
+        assert_eq!(second_retired.retired, 1);
+        assert_eq!(second_retired.independently_confirmed, 1);
+        assert_eq!(
+            retired_source.retired(),
+            vec![crate::bg_coordinator::lifecycle::SESSION]
+        );
+        let retired_events = sink.events_for("bg-next").await;
+        assert_eq!(retired_events.len(), 1);
+        assert_eq!(retired_events[0].details["death_evidence"], "bg_coordinator_retired");
     }
 
     // ─── liveness corroboration ──────────────────────────────────────────────

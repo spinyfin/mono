@@ -40,23 +40,19 @@ impl ServerState {
             return;
         }
         let db = self.work_db.clone();
-        let live_records = boss_work_db::db_diagnostics::spawn_blocking(move || {
+        let records = boss_work_db::db_diagnostics::spawn_blocking(move || {
             let interactive = db.coordinator_tmux_record().ok().flatten();
-            let background = db
-                .bg_coordinator_record()
-                .ok()
-                .flatten()
-                .map(bg_coordinator_live_record);
-            (interactive, background)
+            let (bg_live, bg_retired) = bg_coordinator_usage_records(db.bg_coordinator_record().ok().flatten());
+            (interactive, bg_live, bg_retired)
         })
         .await
         .ok();
-        let (live_record, bg_live_record) = live_records.unwrap_or((None, None));
+        let (live_record, bg_live_record, bg_retired_record) = records.unwrap_or((None, None, None));
         if !should_sync_coordinator_usage(
             working_directory.as_deref(),
             live_record.is_some(),
             bg_working_directory.as_deref(),
-            bg_live_record.is_some(),
+            bg_live_record.is_some() || bg_retired_record.is_some(),
         ) {
             return;
         }
@@ -67,6 +63,7 @@ impl ServerState {
             .maybe_live_record(live_record)
             .maybe_bg_working_directory(bg_working_directory)
             .maybe_bg_live_record(bg_live_record)
+            .maybe_bg_retired_record(bg_retired_record)
             .now_epoch_s(boss_engine_utils::epoch_time::now_epoch_secs())
             .build();
         let outcome = match min_interval {
@@ -119,6 +116,19 @@ fn should_sync_coordinator_usage(
 ) -> bool {
     lane_has_sync_work(working_directory, has_live_record)
         || lane_has_sync_work(bg_working_directory, has_bg_live_record)
+}
+
+fn bg_coordinator_usage_records(
+    record: Option<boss_work_db::bg_coordinator::BgCoordinatorRecord>,
+) -> (
+    Option<boss_work_db::CoordinatorTmuxRecord>,
+    Option<boss_work_db::CoordinatorTmuxRecord>,
+) {
+    match record {
+        Some(record) if record.is_active() => (Some(bg_coordinator_live_record(record)), None),
+        Some(record) => (None, Some(bg_coordinator_live_record(record))),
+        None => (None, None),
+    }
 }
 
 fn bg_coordinator_live_record(
@@ -1645,5 +1655,81 @@ mod tests {
             .expect("background slot mutex poisoned")
             .paths = Some(expected.clone());
         assert_eq!(state.bg_coordinator_working_directory(), Some(expected.directory));
+    }
+
+    #[tokio::test]
+    async fn sync_coordinator_usage_attributes_bg_generation_retired_before_first_capture() {
+        let (state, _dir) = test_server_state();
+        let bg_root = tempfile::TempDir::new().unwrap();
+        let bg_paths = boss_engine_runtime::bg_coordinator::environment::Paths::under(bg_root.path());
+        std::fs::create_dir_all(&bg_paths.directory).unwrap();
+        state
+            .bg_coordinator
+            .lock()
+            .expect("background slot mutex poisoned")
+            .paths = Some(bg_paths.clone());
+
+        let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".claude")))
+            .expect("test environment must set HOME or CLAUDE_CONFIG_DIR");
+        let encoded: String = bg_paths
+            .directory
+            .to_string_lossy()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let projects_dir = config_dir.join("projects").join(encoded);
+        std::fs::create_dir_all(&projects_dir).unwrap();
+        let transcript = concat!(
+            r#"{"type":"assistant","timestamp":"2026-11-25T10:05:00Z","message":{"id":"m-cost-ret-1","model":"claude-opus-4-6","usage":{"input_tokens":60,"output_tokens":15,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+            "\n",
+        );
+        std::fs::write(projects_dir.join("sess-retired-before-sync.jsonl"), transcript).unwrap();
+
+        state
+            .work_db
+            .save_bg_coordinator_record(
+                &boss_work_db::bg_coordinator::BgCoordinatorRecord::builder()
+                    .spawn_token("tok-bg-retired-sync")
+                    .generation_id("gen-ret-1")
+                    .model("claude-opus-4-6")
+                    .started_at(1_795_514_000)
+                    .build(),
+            )
+            .unwrap();
+        state.work_db.retire_bg_coordinator_record(1_795_601_500).unwrap();
+
+        let conn = state.work_db.connect().unwrap();
+        conn.execute_batch(
+            "INSERT INTO products (id, name, slug, status, created_at, updated_at) VALUES ('p-bg', 'P', 'p-bg', 'active', '1', '1');
+             INSERT INTO tasks (id, product_id, kind, name, status, created_at, updated_at) VALUES ('t-bg', 'p-bg', 'chore', 'T', 'done', '1', '1');
+             INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at, driver)
+               VALUES ('e-bg', 't-bg', 'chore_implementation', 'completed', 'u', '1795601000', 'claude');
+             INSERT INTO gatekeeper_events (id, work_item_id, product_id, execution_id, created_at,
+               original_payload_json, state, disposition, resolved_at, task_description_sha256,
+               task_snapshot_updated_at, trigger_kind, coordinator_spawn_token)
+               VALUES ('gk-ret-sync-1', 't-bg', 'p-bg', 'e-bg', '1795601000', '{}', 'resolved', 'answered', '1795601100', 'sha', '1795601000', 'operator_question', 'tok-bg-retired-sync');",
+        )
+        .unwrap();
+        drop(conn);
+
+        state.sync_coordinator_usage_best_effort(None).await;
+        let _ = std::fs::remove_dir_all(&projects_dir);
+
+        let tokens = state.work_db.bg_coordinator_session_spawn_tokens().unwrap();
+        assert_eq!(
+            tokens.get("sess-retired-before-sync").map(String::as_str),
+            Some("tok-bg-retired-sync"),
+        );
+        let usage = state.work_db.usage_records_for_window(0, i64::MAX).unwrap();
+        let bg_run = usage
+            .runs
+            .iter()
+            .find(|r| r.execution_id.ends_with("sess-retired-before-sync"))
+            .expect("retired background session must be captured");
+        assert_eq!(bg_run.run_status, "completed");
+        assert_eq!(bg_run.inbound_turns, Some(1));
     }
 }

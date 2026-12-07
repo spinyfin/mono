@@ -405,6 +405,8 @@ pub struct ServeOverrides {
     pub tmux: Option<boss_tmux::Tmux>,
     /// Background-coordinator supervisor and ACP launch overrides.
     pub bg_coordinator: Option<BgCoordinatorOverrides>,
+    /// Override the periodic husk-pane sweep interval (`None` uses 60s).
+    pub husk_pane_sweep_interval: Option<Duration>,
 }
 
 /// Bound on the whole local-capability probe (`gh auth status` plus per-driver
@@ -1805,7 +1807,9 @@ async fn serve_scoped(
         Arc::clone(&server_state) as Arc<dyn boss_engine_runtime::husk_pane_sweep::HuskPaneSweepSource>,
         server_state.work_db.clone(),
         server_state.dispatch_events.clone(),
-        boss_engine_runtime::husk_pane_sweep::DEFAULT_INTERVAL,
+        overrides
+            .husk_pane_sweep_interval
+            .unwrap_or(boss_engine_runtime::husk_pane_sweep::DEFAULT_INTERVAL),
     );
 
     // Periodic lost-workspace reconciler: finalizes non-terminal executions
