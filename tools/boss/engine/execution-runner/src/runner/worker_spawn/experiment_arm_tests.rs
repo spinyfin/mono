@@ -1592,11 +1592,24 @@ async fn ci_fix_detailed_brief_records_applied_and_specific_exclusions() {
         Some(&TreatmentApplication::applied(Some("prompt")))
     );
 
-    // 2. Treated CI-fix revision without failure detail -> failure_detail_unavailable.
+    // 2. A newly inserted attempt carries an explicit not-gathered snapshot.
     let missing_detail = compose_for_attempt("pr_branch_ci", None, ExperimentArm::Treatment).await;
-    assert!(!missing_detail.prompt_text.contains("### Detailed failure"));
+    assert!(missing_detail.prompt_text.contains("### Detailed failure"));
+    assert!(
+        missing_detail
+            .prompt_text
+            .contains("CI log collection incomplete: not_gathered_on_path")
+    );
     assert_eq!(
         missing_detail.applications.get(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
+        Some(&TreatmentApplication::applied(Some("prompt")))
+    );
+
+    // An unparseable snapshot still cannot apply the detailed prompt.
+    let invalid_detail = compose_for_attempt("pr_branch_ci", Some("null"), ExperimentArm::Treatment).await;
+    assert!(!invalid_detail.prompt_text.contains("### Detailed failure"));
+    assert_eq!(
+        invalid_detail.applications.get(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
         Some(&TreatmentApplication::not_applied("failure_detail_unavailable"))
     );
 
