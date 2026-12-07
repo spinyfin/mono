@@ -152,18 +152,12 @@ impl Fixture {
         Self::build(ScriptedBudget::unlimited(), Some(ladder))
     }
 
-    /// The engine with review-batch fan-out and the `delta_rereview`
-    /// experiment (A/B split on) enabled.
+    /// The engine with review-batch fan-out enabled.
     pub(super) fn with_delta_rereview() -> Self {
         Self::build_with_flags(
             ScriptedBudget::unlimited(),
             None,
-            &[
-                "review_batch_fanout",
-                crate::feature_flags::TOKEN_EXPERIMENTS_FLAG,
-                crate::feature_flags::DELTA_REREVIEW_EXPERIMENT,
-                crate::feature_flags::DELTA_REREVIEW_AB_SPLIT_FLAG,
-            ],
+            &["review_batch_fanout", crate::feature_flags::TOKEN_EXPERIMENTS_FLAG],
         )
     }
 

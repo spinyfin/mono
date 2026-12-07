@@ -24,8 +24,7 @@ pub(super) fn has_pending_review_admission(work_db: &WorkDb, handler: Option<&dy
 ///
 /// `delta_rereview_decision` is the same routing decision the other trigger
 /// sites make (`CompletionRequests::delta_rereview_decision` in production):
-/// both whether to admit the single-reviewer Light-tier batch and the
-/// admission-time arm to persist on `pr_review_batches`.
+/// whether to admit the single-reviewer Light-tier batch or the full batch.
 pub(crate) async fn sweep_deferred_review_admission_with(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,

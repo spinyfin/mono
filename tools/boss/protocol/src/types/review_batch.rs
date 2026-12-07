@@ -448,11 +448,8 @@ pub struct ReviewBatch {
     #[serde(default)]
     #[builder(default = false)]
     pub single_reviewer: bool,
-    /// Admission-time `delta_rereview` experiment arm persisted with the batch
-    /// (`None` when the experiment was not running at admission or for
-    /// non-enrolled/explicit starts). Every leaf, supervisor, retry and
-    /// restarted execution of a pre-merge batch resolves its `delta_rereview`
-    /// arm from this column instead of live flags.
+    /// Historical admission-time `delta_rereview` arm. Retained for old batch
+    /// readouts; new admissions leave it unset after retirement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_rereview_arm: Option<DeltaRereviewBatchArm>,
     /// Visible reason set when a batch's pinned reviewer driver actually

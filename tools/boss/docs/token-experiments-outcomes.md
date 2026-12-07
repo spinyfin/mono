@@ -26,8 +26,8 @@ Unless a section specifies stage- or run-level evidence at a decision, figures b
 | ---------------------------------- | -------------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
 | `worker_autocompact`               | Retired (permanent)              | Adopted and made permanent, 2026-12-01                     | About −40% tokens per merged family at the decision (−30% now), quality neutral to better.                                      |
 | `batched_search`                   | retired                          | Failed, 2026-12-01; dropped from the registry              | Tokens per merged family +11% (+3.0M); the rule barely changed behaviour and the excess was Codex polling outliers.             |
-| `delta_rereview`                   | `all`                            | Adopted, on for all, 2026-12-06                            | Review runs/family −1.19; review-stage median tokens/family about −345K; first-try CI pass −4.8 pp remains under monitoring.    |
-| `codex_review_sol`                 | `all`                            | Adopted, on for all, 2026-12-06                            | Revisions/family −0.44; review-fix revision median tokens about −2.6M; merge rate flat; effectively a non-Claude-driver result. |
+| `delta_rereview`                   | Retired (permanent)              | Adopted and made permanent, 2026-12-06                     | Review runs/family −1.19; review-stage median tokens/family about −345K; first-try CI pass −4.8 pp remains under monitoring.    |
+| `codex_review_sol`                 | Retired (permanent)              | Adopted and made permanent, 2026-12-06                     | Revisions/family −0.44; review-fix revision median tokens about −2.6M; merge rate flat; effectively a non-Claude-driver result. |
 | `supervisor_standard_tier`         | `all`                            | Adopted, on for all, 2026-12-02                            | About −9% tokens per merged family (−3.8M); quality neutral. Findings per PR rose slightly without more revisions.              |
 | `claude_lean_environment`          | Retired (restarted)              | Closed 2026-12-03; no outcome decision                     | Driver mix and arm imbalance; replaced by a fresh Claude-only window.                                                           |
 | `claude_lean_environment_v2`       | `off`                            | None                                                       | Same treatment, Claude-only enrollment; ships inert.                                                                            |
@@ -108,11 +108,11 @@ Unless a section specifies stage- or run-level evidence at a decision, figures b
 
 <a id="delta_rereview"></a>
 
-### `delta_rereview` (adopted 2026-12-06)
+### `delta_rereview` (retired: adopted 2026-12-06)
 
-- **Lane:** `pre_merge_review`. Requires `review_batch_fanout`.
+- **Lane:** `pre_merge_review` (now free). Requires `review_batch_fanout`.
 - **What it is:** from the second pre-merge review round on, a treated family gets one Light-tier (Sonnet) Claude reviewer with no consolidating supervisor, briefed with the prior round's findings and the diff since the last reviewed commit, plus one whole-PR duplication check. First rounds and manual reviews are unchanged. From R2 step 1; see design section 9 and [`token-experiments.md`](token-experiments.md#delta_rereview).
-- **Status:** `all`. Every family is treated: `delta_rereview` on, `delta_rereview_ab_split` off. Flags and the control path remain; flag retirement is separate follow-up work.
+- **Status:** retired. The control path, the flags and the registry entry are gone. `boss cost experiment delta_rereview` still reads the arms recorded while it ran.
 - **Outcome at adoption** (2026-12-06 19:33 CST, from `boss cost experiment delta_rereview`; treatment minus control):
 
 | Measure                               | Treatment | Control | Delta       |
@@ -183,11 +183,11 @@ The guardrail source the experiments reference names, `boss cost review-yield`, 
 
 <a id="codex_review_sol"></a>
 
-### `codex_review_sol` (adopted 2026-12-06)
+### `codex_review_sol` (retired: adopted 2026-12-06)
 
 - **Lane:** none.
 - **What it is:** Sol for eligible Codex leaf reviewers in pre-merge Light or Standard batches, at unchanged effort; see [`token-experiments.md`](token-experiments.md#codex_review_sol).
-- **Status:** `all`. Every family is treated: `codex_review_sol` on, `codex_review_sol_ab_split` off. Flags and the control path remain; flag retirement is separate follow-up work.
+- **Status:** retired. The control path, the flags and the registry entry are gone. `boss cost experiment codex_review_sol` still reads the arms recorded while it ran.
 - **Outcome at the decision** (2026-12-06 19:33 CST, from `boss cost experiment codex_review_sol`; treatment minus control):
 
 | Measure                               | Treatment | Control | Delta          |
@@ -304,7 +304,7 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 
 - **Lane:** `pre_merge_review`.
 - **What it is:** a pre-merge finding in one of the four always-on categories mints a revision only at medium severity or above; lower findings are posted as one PR comment instead. From R2 step 3; see [`token-experiments.md`](token-experiments.md#revision_gate_bar).
-- **Status:** merged on `main` in mono#3991 on 2026-12-01 (evening CT), but not registered in the running build (boss 1.0.1184 does not list it). It shares its lane with `delta_rereview` (registered first, running) and `min_review_changed_lines`; only one of them runs at a time.
+- **Status:** merged on `main` in mono#3991 on 2026-12-01 (evening CT), but not registered in the running build (boss 1.0.1184 does not list it). `delta_rereview` is retired and no longer holds `pre_merge_review`; `revision_gate_bar` is now first in the lane ahead of `min_review_changed_lines`, and only one of them runs at a time.
 - **Outcome so far:** none.
 - **Decision:** none.
 

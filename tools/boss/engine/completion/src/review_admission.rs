@@ -45,7 +45,7 @@ where
 }
 
 /// Start a review using the configured pipeline, carrying the admission-time
-/// `delta_rereview` decision (batch shape + persisted arm).
+/// `delta_rereview` decision (single-reviewer vs. full batch).
 pub async fn admit_review_with_mode<F, Fut>(
     db: &WorkDb,
     work_item_id: &str,
@@ -76,7 +76,6 @@ where
     }
     let mut input = crate::review_batch_input_from_metadata(db, work_item_id, pr_url, metadata)?;
     input.single_reviewer_light = decision.single_reviewer_light;
-    input.delta_rereview_arm = decision.arm;
     db.request_pre_merge_review_batch_for_pool(input, pool)
         .map(|dispatch| ReviewAdmission::Batch(Box::new(dispatch)))
 }

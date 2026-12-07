@@ -587,7 +587,7 @@ impl WorkerCompletionHandler {
         work_db: &WorkDb,
         work_item_id: &str,
     ) -> boss_observation_contracts::DeltaRereviewDecision {
-        crate::delta_rereview_decision(&self.feature_flags, work_db, work_item_id)
+        crate::delta_rereview_decision(work_db, work_item_id)
     }
 
     /// Whether an automatic pre-merge review for `work_item_id` should use the

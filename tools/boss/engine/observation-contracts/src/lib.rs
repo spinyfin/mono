@@ -834,11 +834,6 @@ pub enum StopOutcome {
 pub struct DeltaRereviewDecision {
     /// Admit a one-member Light-tier batch (`single_reviewer = true`).
     pub single_reviewer_light: bool,
-    /// The `delta_rereview` arm drawn at admission (`None` when the experiment
-    /// was not running at admission). Persisted atomically on the batch so
-    /// every leaf, supervisor, retry and restarted execution resolves the same
-    /// arm regardless of later flag changes.
-    pub arm: Option<boss_protocol::DeltaRereviewBatchArm>,
 }
 
 /// Completion-side requests the merge poller makes after a probe.
@@ -878,14 +873,14 @@ pub trait CompletionRequests: Send + Sync {
     fn mechanical_rebase_enabled(&self) -> bool;
     fn review_batch_enqueuer(&self) -> &dyn ReviewBatchEnqueuer;
     /// Admission-time `delta_rereview` decision for an automatic pre-merge
-    /// review of `work_item_id`: both whether to admit the single-reviewer
-    /// Light-tier batch and the arm to persist on `pr_review_batches`.
+    /// review of `work_item_id` (whether to admit the single-reviewer
+    /// Light-tier batch).
     fn delta_rereview_decision(&self, _work_db: &WorkDb, _work_item_id: &str) -> DeltaRereviewDecision {
         DeltaRereviewDecision::default()
     }
     /// Whether an automatic pre-merge review for `work_item_id` should use the
-    /// single-reviewer Light-tier delta re-review path (round 2+ for treated
-    /// PR families under `delta_rereview`).
+    /// single-reviewer Light-tier delta re-review path (round 2+ for
+    /// PR families with a previously reviewed SHA).
     fn should_use_delta_rereview(&self, work_db: &WorkDb, work_item_id: &str) -> bool {
         self.delta_rereview_decision(work_db, work_item_id)
             .single_reviewer_light
@@ -906,7 +901,7 @@ pub trait ReviewBatchEnqueuer: Send + Sync {
     ) -> anyhow::Result<ReviewBatchDispatch>;
 
     /// Enqueue a pre-merge review batch with an explicit admission-time
-    /// `delta_rereview` decision (batch shape + persisted arm). The default
+    /// `delta_rereview` decision (single-reviewer vs. full batch). The default
     /// forwards a full-batch request to [`Self::enqueue`] so stubs that only
     /// implement `enqueue` stay source-compatible, and refuses a
     /// single-reviewer request rather than silently admitting the wrong shape.

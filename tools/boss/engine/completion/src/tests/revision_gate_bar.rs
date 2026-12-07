@@ -325,6 +325,19 @@ struct CountingEnqueuer(std::sync::atomic::AtomicUsize);
 
 #[async_trait::async_trait]
 impl crate::ReviewBatchEnqueuer for CountingEnqueuer {
+    async fn enqueue_with_mode(
+        &self,
+        work_db: &WorkDb,
+        work_item_id: &str,
+        repo_remote_url: &str,
+        pr_url: &str,
+        review_pool_size: usize,
+        _decision: boss_observation_contracts::DeltaRereviewDecision,
+    ) -> anyhow::Result<crate::work::ReviewBatchDispatch> {
+        self.enqueue(work_db, work_item_id, repo_remote_url, pr_url, review_pool_size)
+            .await
+    }
+
     async fn enqueue(
         &self,
         _work_db: &WorkDb,

@@ -48,7 +48,6 @@ impl ReviewBatchEnqueuer for FixedHeadEnqueuer {
         let mut input = batch_input(root_id.clone(), pr_url, self.head);
         input.legacy_task_id = (work_item_id != root_id).then(|| work_item_id.to_owned());
         input.single_reviewer_light = decision.single_reviewer_light;
-        input.delta_rereview_arm = decision.arm;
         work_db.create_pre_merge_review_batch_for_pool(input, repo_remote_url, review_pool_size)
     }
 }
@@ -142,18 +141,16 @@ async fn sweep(db: &WorkDb, publisher: &RecordingPublisher, head: &'static str) 
 
 /// Test double for [`CompletionRequests`] that drives the production
 /// `pass.rs` and `sweep.rs` deferred-admission wiring (`handler.delta_rereview_decision`)
-/// with a scripted arm and deterministic PR metadata (`FixedHeadEnqueuer`).
+/// with permanent repeat-round routing and deterministic PR metadata (`FixedHeadEnqueuer`).
 struct DeltaRoutingCompletionHandler {
     enqueuer: FixedHeadEnqueuer,
-    arm: Option<boss_protocol::DeltaRereviewBatchArm>,
     asked: std::sync::Mutex<Vec<String>>,
 }
 
 impl DeltaRoutingCompletionHandler {
-    fn new(head: &'static str, arm: Option<boss_protocol::DeltaRereviewBatchArm>) -> Self {
+    fn new(head: &'static str) -> Self {
         Self {
             enqueuer: FixedHeadEnqueuer { head },
-            arm,
             asked: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -212,8 +209,7 @@ impl CompletionRequests for DeltaRoutingCompletionHandler {
         let (review_cycle, last_reviewed_sha) = work_db.get_task_review_cycle_state(&root_id).unwrap_or((0, None));
         let is_repeat = review_cycle >= 1 && last_reviewed_sha.as_deref().is_some_and(|s| !s.is_empty());
         boss_observation_contracts::DeltaRereviewDecision {
-            single_reviewer_light: is_repeat && self.arm == Some(boss_protocol::DeltaRereviewBatchArm::Treatment),
-            arm: self.arm,
+            single_reviewer_light: is_repeat,
         }
     }
 }
@@ -245,44 +241,22 @@ fn seed_reaped_candidate(db: &WorkDb, review_cycle: i64, last_reviewed_sha: Opti
 }
 
 /// Drive deferred admission through the production `run_one_pass_tracked`
-/// entry (`pass.rs`) with a `CompletionRequests` double: round 1 and control
-/// round 2 admit a full two-leaf batch, and treated round 2 admits a solo
-/// Light-tier batch, persisting `delta_rereview_arm` on each batch.
+/// entry (`pass.rs`) with a `CompletionRequests` double: round 1 admits a full
+/// two-leaf batch, and repeat rounds admit a solo Light-tier batch, leaving
+/// `delta_rereview_arm` unset.
 #[tokio::test]
 async fn run_one_pass_routes_deferred_admission_through_completion_handler() {
-    use boss_protocol::DeltaRereviewBatchArm;
-    for (label, review_cycle, last_sha, arm, expected_solo, expected_members) in [
-        (
-            "round1_treated",
-            0,
-            None,
-            Some(DeltaRereviewBatchArm::Treatment),
-            false,
-            2,
-        ),
-        (
-            "round2_control",
-            1,
-            Some("head-0"),
-            Some(DeltaRereviewBatchArm::Control),
-            false,
-            2,
-        ),
-        (
-            "round2_treated",
-            1,
-            Some("head-0"),
-            Some(DeltaRereviewBatchArm::Treatment),
-            true,
-            1,
-        ),
+    for (label, review_cycle, last_sha, expected_solo, expected_members) in [
+        ("round1", 0, None, false, 2),
+        ("round2_no_sha", 1, None, false, 2),
+        ("round2_repeat", 1, Some("head-0"), true, 1),
     ] {
         let dir = tempdir().unwrap();
         let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
         let (root_id, reaped_id) = seed_reaped_candidate(&db, review_cycle, last_sha);
         let probe = StubProbe::new();
         probe.set(PR_URL, PrLifecycleState::Open(OpenPrStatus::clean()));
-        let handler = DeltaRoutingCompletionHandler::new("head-a", arm);
+        let handler = DeltaRoutingCompletionHandler::new("head-a");
         let state = PassState::default();
 
         let (outcome, _) = run_one_pass_tracked(
@@ -309,7 +283,7 @@ async fn run_one_pass_routes_deferred_admission_through_completion_handler() {
             .find(|b| b.id != reaped_id)
             .expect("batch admitted");
         assert_eq!(batch.single_reviewer, expected_solo, "{label}");
-        assert_eq!(batch.delta_rereview_arm, arm, "{label}");
+        assert_eq!(batch.delta_rereview_arm, None, "{label}");
         assert_eq!(
             db.review_batch_members(&batch.id).unwrap().len(),
             expected_members,
@@ -323,17 +297,16 @@ async fn run_one_pass_routes_deferred_admission_through_completion_handler() {
 /// sweep calls `handler.delta_rereview_decision` and admits the matching shape.
 #[tokio::test]
 async fn reconcile_batch_routes_deferred_admission_through_completion_handler() {
-    use boss_protocol::DeltaRereviewBatchArm;
-    for (label, arm, expected_solo, expected_members) in [
-        ("round2_control", Some(DeltaRereviewBatchArm::Control), false, 2),
-        ("round2_treated", Some(DeltaRereviewBatchArm::Treatment), true, 1),
+    for (label, review_cycle, last_sha, expected_solo, expected_members) in [
+        ("round1", 0, None, false, 2),
+        ("round2_repeat", 1, Some("head-0"), true, 1),
     ] {
         let dir = tempdir().unwrap();
         let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
-        let (root_id, reaped_id) = seed_reaped_candidate(&db, 1, Some("head-0"));
+        let (root_id, reaped_id) = seed_reaped_candidate(&db, review_cycle, last_sha);
         let probe = StubProbe::new();
         probe.set(PR_URL, PrLifecycleState::Open(OpenPrStatus::clean()));
-        let handler = DeltaRoutingCompletionHandler::new("head-a", arm);
+        let handler = DeltaRoutingCompletionHandler::new("head-a");
         let urls = vec![PR_URL.to_owned()];
 
         let (outcome, _) = reconcile_batch(
@@ -356,7 +329,7 @@ async fn reconcile_batch_routes_deferred_admission_through_completion_handler() 
             .find(|b| b.id != reaped_id)
             .expect("batch admitted");
         assert_eq!(batch.single_reviewer, expected_solo, "{label}");
-        assert_eq!(batch.delta_rereview_arm, arm, "{label}");
+        assert_eq!(batch.delta_rereview_arm, None, "{label}");
         assert_eq!(
             db.review_batch_members(&batch.id).unwrap().len(),
             expected_members,

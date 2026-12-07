@@ -34,13 +34,13 @@ pub(crate) enum FlagsAction {
     /// Experiments follow the `<key>_ab_split` convention. `<key>` is the
     /// experiment's own switch (off: nothing is treated). With it on,
     /// `<key>_ab_split` on is a half-and-half split and `<key>_ab_split` off
-    /// treats every family. So `bossctl flags set delta_rereview on` starts a
-    /// split, and `bossctl flags set delta_rereview_ab_split off` then moves
+    /// treats every family. So `bossctl flags set blocking_waits on` starts a
+    /// split, and `bossctl flags set blocking_waits_ab_split off` then moves
     /// it to every family. `bossctl flags set token_experiments off` stops
     /// every experiment at once. Flipping a running split mixes the families
     /// in flight; see tools/boss/docs/token-experiments.md.
     Set {
-        /// Flag key, e.g. `delta_rereview` or `delta_rereview_ab_split`.
+        /// Flag key, e.g. `blocking_waits` or `blocking_waits_ab_split`.
         key: String,
         /// New value: `on` or `off` (also `true`/`false`, `1`/`0`).
         #[arg(value_parser = parse_flag_value, value_name = "on|off", action = clap::ArgAction::Set)]
@@ -48,7 +48,7 @@ pub(crate) enum FlagsAction {
     },
     /// Clear a flag's explicit override so it reads its registry default again.
     Unset {
-        /// Flag key, e.g. `delta_rereview_ab_split`.
+        /// Flag key, e.g. `blocking_waits_ab_split`.
         key: String,
     },
 }
@@ -363,16 +363,16 @@ mod tests {
     #[test]
     fn parser_accepts_on_off_values_and_rejects_anything_else() {
         assert_eq!(
-            parse(&["set", "delta_rereview", "on"]),
+            parse(&["set", "blocking_waits", "on"]),
             FlagsAction::Set {
-                key: "delta_rereview".into(),
+                key: "blocking_waits".into(),
                 value: true
             }
         );
         assert_eq!(
-            parse(&["set", "delta_rereview_ab_split", "off"]),
+            parse(&["set", "blocking_waits_ab_split", "off"]),
             FlagsAction::Set {
-                key: "delta_rereview_ab_split".into(),
+                key: "blocking_waits_ab_split".into(),
                 value: false
             }
         );
@@ -415,7 +415,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .find(|row| row["name"] == "delta_rereview")
+            .find(|row| row["name"] == "blocking_waits")
             .unwrap();
         assert_eq!(row["section"], "experiments");
         assert_eq!(row["enabled"], false);
@@ -425,7 +425,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .find(|row| row["name"] == "delta_rereview_ab_split")
+            .find(|row| row["name"] == "blocking_waits_ab_split")
             .unwrap();
         assert_eq!(split["default"], true);
         let experiments: Vec<ExperimentListEntry> =
@@ -438,31 +438,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (socket, store) = spawn_engine(&dir);
 
-        // `delta_rereview` needs `review_batch_fanout`, so turn that on first.
         run(
             &socket,
             false,
             FlagsAction::Set {
-                key: "review_batch_fanout".into(),
-                value: true,
-            },
-        )
-        .await
-        .unwrap();
-        run(
-            &socket,
-            false,
-            FlagsAction::Set {
-                key: "delta_rereview".into(),
+                key: "blocking_waits".into(),
                 value: true,
             },
         )
         .await
         .unwrap();
         // The engine's own reader — what consumers of the flag call.
-        assert!(store.is_enabled("delta_rereview"));
+        assert!(store.is_enabled("blocking_waits"));
         assert_eq!(
-            store.experiment_state("delta_rereview"),
+            store.experiment_state("blocking_waits"),
             boss_engine::feature_flags::ExperimentState::Split
         );
 
@@ -470,22 +459,22 @@ mod tests {
             &socket,
             false,
             FlagsAction::Set {
-                key: "delta_rereview_ab_split".into(),
+                key: "blocking_waits_ab_split".into(),
                 value: false,
             },
         )
         .await
         .unwrap();
         assert_eq!(
-            store.experiment_state("delta_rereview"),
+            store.experiment_state("blocking_waits"),
             boss_engine::feature_flags::ExperimentState::All
         );
 
         // A fresh store on the same file (the engine after a restart) agrees.
         let reloaded = FeatureFlagsStore::new(store.path().to_owned());
         reloaded.load().unwrap();
-        assert!(reloaded.is_enabled("delta_rereview"));
-        assert!(!reloaded.is_enabled("delta_rereview_ab_split"));
+        assert!(reloaded.is_enabled("blocking_waits"));
+        assert!(!reloaded.is_enabled("blocking_waits_ab_split"));
 
         // `unset` hands the split flag back to its default (on) and the
         // experiment returns to a half-and-half split.
@@ -493,15 +482,15 @@ mod tests {
             &socket,
             false,
             FlagsAction::Unset {
-                key: "delta_rereview_ab_split".into(),
+                key: "blocking_waits_ab_split".into(),
             },
         )
         .await
         .unwrap();
-        assert!(store.is_enabled("delta_rereview_ab_split"));
-        assert_eq!(store.is_overridden("delta_rereview_ab_split"), Some(false));
+        assert!(store.is_enabled("blocking_waits_ab_split"));
+        assert_eq!(store.is_overridden("blocking_waits_ab_split"), Some(false));
         assert_eq!(
-            store.experiment_state("delta_rereview"),
+            store.experiment_state("blocking_waits"),
             boss_engine::feature_flags::ExperimentState::Split
         );
     }
@@ -512,7 +501,7 @@ mod tests {
         let (socket, store) = spawn_engine(&dir);
         for action in [
             FlagsAction::Set {
-                key: "delta_rereview_ab_spit".into(),
+                key: "blocking_waits_ab_spit".into(),
                 value: true,
             },
             FlagsAction::Unset {
@@ -528,7 +517,7 @@ mod tests {
             &socket,
             false,
             FlagsAction::Set {
-                key: "delta_rereview_ab".into(),
+                key: "blocking_waits_ab".into(),
                 value: true,
             },
         )
@@ -536,7 +525,7 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(
-            err.contains("did you mean:") && err.contains("delta_rereview_ab_split"),
+            err.contains("did you mean:") && err.contains("blocking_waits_ab_split"),
             "{err}"
         );
     }
@@ -592,7 +581,7 @@ mod tests {
     fn list_reuses_cost_experiment_state_wording() {
         let snapshot = FlagsSnapshot {
             flags: vec![FeatureFlagSnapshot {
-                name: "delta_rereview".into(),
+                name: "blocking_waits".into(),
                 description: String::new(),
                 category: EXPERIMENT_FLAG_CATEGORY.into(),
                 default_enabled: false,
@@ -602,7 +591,7 @@ mod tests {
             }],
             experiments: vec![
                 ExperimentListEntry::builder()
-                    .key("delta_rereview")
+                    .key("blocking_waits")
                     .state("waiting")
                     .splits(true)
                     .waiting_on(vec!["review_batch_fanout".into()])

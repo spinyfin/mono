@@ -55,9 +55,8 @@ pub struct ReviewBatchCreateInput {
     /// `classification` still stores the PR's whole-PR profile.
     #[builder(default)]
     pub single_reviewer_light: bool,
-    /// Admission-time `delta_rereview` experiment arm to persist on the batch
-    /// (`None` when not enrolled). When `single_reviewer_light` is true and
-    /// this is `None`, creation records `Some(DeltaRereviewBatchArm::Treatment)`.
+    /// Historical admission-time arm, preserved only when explicitly supplied.
+    /// New admissions leave it unset now that delta re-review is permanent.
     pub delta_rereview_arm: Option<DeltaRereviewBatchArm>,
 }
 
@@ -516,9 +515,7 @@ fn create_review_batch_in_tx(
 ) -> Result<(ReviewBatch, Vec<ReviewBatchMember>)> {
     validate_batch_input(&input, member_inputs)?;
     let classification_json = serde_json::to_string(&input.classification)?;
-    let delta_rereview_arm = input
-        .delta_rereview_arm
-        .or_else(|| input.single_reviewer_light.then_some(DeltaRereviewBatchArm::Treatment));
+    let delta_rereview_arm = input.delta_rereview_arm;
     let batch_id = next_id("rvb");
     let now = now_string();
     tx.execute(
