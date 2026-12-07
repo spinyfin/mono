@@ -41,9 +41,11 @@ import time
 import urllib.request
 from pathlib import Path
 
+from fseventsd_watchdog import DEFAULT_STATE_MAX_AGE, check_state_file
+
 LABEL = "com.brianduff.fseventsd-monitor"
 PORT = 9112
-DEFAULT_WATCHDOG_MAX_AGE = 900
+DEFAULT_WATCHDOG_MAX_AGE = DEFAULT_STATE_MAX_AGE
 NODE_EXPORTER_ARGS_PATHS = (
     Path("/opt/homebrew/etc/node_exporter.args"),
     Path("/usr/local/etc/node_exporter.args"),
@@ -210,34 +212,8 @@ def verify_host(port=PORT, watchdog_steps=None, repo_watchdog_script=None,
             f"fseventsd watchdog state file {state_file} is missing (daemon has never run); "
             f"see {log_path} or run: {repair_cmd}"
         )
-    try:
-        state = json.loads(state_file.read_text())
-        if not isinstance(state, dict):
-            raise ValueError("state root is not a JSON object")
-        ts = float(state["timestamp"])
-        last_action = str(state.get("last_action", ""))
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        raise RuntimeError(
-            f"fseventsd watchdog state file {state_file} is unreadable ({error}); "
-            f"see {log_path} or run: {repair_cmd}"
-        ) from error
-
-    current_time = float(now() if callable(now) else (time.time() if now is None else now))
-    age = current_time - ts
-    if ts <= 0 or last_action in ("", "init", "restart_pending"):
-        raise RuntimeError(
-            f"fseventsd watchdog state at {state_file} has not completed a check "
-            f"(last_action={last_action!r}); see {log_path}"
-        )
-    if last_action == "restart_failed":
-        raise RuntimeError(
-            f"fseventsd watchdog recorded restart_failed in {state_file}; inspect {log_path}"
-        )
-    if age > max_age:
-        raise RuntimeError(
-            f"fseventsd watchdog state at {state_file} is stale ({age:.0f}s old > {max_age}s max); "
-            f"daemon is stopped or wedged. Inspect {log_path} or run: {repair_cmd}"
-        )
+    clock = now if callable(now) else (time.time if now is None else lambda: float(now))
+    check_state_file(state_file, max_age=max_age, clock=clock)
 
     metrics_text = (fetch_metrics or _default_fetch_metrics)(port)
     metric_values = _parse_metric_samples(metrics_text)
@@ -265,6 +241,8 @@ def install_exporter_as_current_user(listen_address, port=PORT, overrides=None, 
     steps["plist_path"].parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(source / "fseventsd_exporter.py",
                     steps["destination"] / "fseventsd_exporter.py")
+    shutil.copyfile(source / "fseventsd_watchdog.py",
+                    steps["destination"] / "fseventsd_watchdog.py")
     steps["config_path"].write_text(json.dumps(steps["config"], indent=2) + "\n")
     with steps["plist_path"].open("wb") as output:
         plistlib.dump(steps["job"], output)

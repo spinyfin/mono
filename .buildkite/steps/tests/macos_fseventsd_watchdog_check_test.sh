@@ -46,6 +46,7 @@ run_check() {
       CI_FSEVENTSD_WATCHDOG_SCRIPT="${fixture}/fseventsd_watchdog.py" \
       CI_FSEVENTSD_WATCHDOG_STATE="${fixture}/state.json" \
       CI_FSEVENTSD_WATCHDOG_MAX_AGE_SECS="900" \
+      CI_FSEVENTSD_WATCHDOG_WAIT_SECS="2" \
       CI_FSEVENTSD_WATCHDOG_NOW="1796100500" \
       CI_MACOS_REQUIRE_FSEVENTSD_WATCHDOG="$require_flag" \
       BUILDKITE_LABEL="Mac build" \
@@ -112,6 +113,34 @@ run_check darwin "1" || rc=$?
 [[ "$rc" -eq 0 ]] || fail "healthy watchdog must exit 0, got ${rc}; stderr=$(cat "${fixture}/stderr")"
 grep -qF "fseventsd watchdog (" "${fixture}/stdout" || fail "healthy stdout line missing"
 [[ ! -s "$annotate_log" ]] || fail "healthy check should not post annotations: $(cat "$annotate_log")"
+
+# A fresh but repeatedly unmeasurable daemon is unhealthy; one miss is tolerated.
+for count in 1 2; do
+  printf '{"timestamp":1796100450,"last_action":"unavailable","consecutive_measurement_failures":%s}\n' "$count" > "${fixture}/state.json"
+  rc=0
+  run_check darwin 1 || rc=$?
+  [[ "$rc" -eq "$((count - 1))" ]] || fail "unexpected unavailable health for count=$count"
+done
+
+# Pending attempts wait for their completed outcome, and fail after a bound.
+for outcome in restarted restart_failed timeout; do
+  printf '%s\n' '{"timestamp":1796100500,"last_action":"restart_pending"}' > "${fixture}/state.json"
+  writer=""
+  if [[ "$outcome" != timeout ]]; then
+    (
+      sleep 0.5
+      printf '{"timestamp":1796100500,"last_action":"%s"}\n' "$outcome" > "${fixture}/next.json"
+      mv "${fixture}/next.json" "${fixture}/state.json"
+    ) &
+    writer=$!
+  fi
+  rc=0
+  run_check darwin 1 || rc=$?
+  if [[ -n "$writer" ]]; then wait "$writer"; fi
+  expected=1
+  if [[ "$outcome" == restarted ]]; then expected=0; fi
+  [[ "$rc" -eq "$expected" ]] || fail "pending -> $outcome returned $rc"
+done
 
 if [[ "$failures" -ne 0 ]]; then
   echo "${failures} assertion(s) failed" >&2

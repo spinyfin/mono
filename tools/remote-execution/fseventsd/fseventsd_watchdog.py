@@ -32,8 +32,11 @@ last-restart timestamp and rate-limit state without root.
 import argparse
 import ctypes
 import datetime
+import errno
 import json
+import math
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -171,15 +174,67 @@ def kill_fseventsd():
     return done.returncode, (done.stderr or done.stdout).strip()
 
 
-def force_kill_fseventsd():
-    """Send SIGKILL to fseventsd via killall if SIGTERM did not terminate it."""
+def force_kill_fseventsd(old_pid):
+    """Escalate only the old PID, leaving a newly respawned daemon alone."""
     try:
-        done = subprocess.run(["/usr/bin/killall", "-KILL", "fseventsd"],
-                              capture_output=True, text=True, timeout=30,
-                              env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"})
-    except (OSError, subprocess.SubprocessError) as error:
+        os.kill(old_pid, signal.SIGKILL)
+    except OSError as error:
+        if error.errno == errno.ESRCH:
+            return 0, ""
         return 1, str(error)
-    return done.returncode, (done.stderr or done.stdout).strip()
+    return 0, ""
+
+
+DEFAULT_STATE_MAX_AGE = 900
+DEFAULT_PENDING_WAIT = 75
+
+
+def state_health_error(state, now, max_age=DEFAULT_STATE_MAX_AGE, allow_pending=False):
+    """One health rule for exporter, installer and CI; one missed sample is tolerated.
+
+    Pending restarts are not completed healthy checks. Callers verifying a host
+    can wait for completion; the exporter reports down until it completes.
+    """
+    try:
+        timestamp = float(state["timestamp"])
+        action = state.get("last_action")
+        if not math.isfinite(timestamp) or timestamp <= 0:
+            return "invalid watchdog timestamp"
+        if not 0 <= now - timestamp <= max_age:
+            return "watchdog state is stale or has a future timestamp"
+        if action == "restart_pending" and allow_pending:
+            return None
+        if action == "restart_failed":
+            return "watchdog last restart attempt failed (restart_failed)"
+        if action == "unavailable":
+            failures = int(state.get("consecutive_measurement_failures", 2))
+            if failures != 1:
+                return "watchdog cannot measure fseventsd (unavailable)"
+        elif action not in ("ok", "rate_limited", "restarted"):
+            return f"watchdog has not completed a check (last_action={action!r})"
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return "invalid watchdog state"
+    return None
+
+
+def check_state_file(path, max_age=DEFAULT_STATE_MAX_AGE, wait_seconds=DEFAULT_PENDING_WAIT,
+                     clock=time.time, mono=time.monotonic, sleep=time.sleep):
+    """Read and validate state, waiting only for a fresh pending restart."""
+    deadline = mono() + wait_seconds
+    while True:
+        try:
+            with open(path) as source:
+                state = json.load(source)
+            error = state_health_error(state, clock(), max_age)
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"unreadable watchdog state file {path}: {exc}") from exc
+        if error is None:
+            return state
+        if (not isinstance(state, dict) or state.get("last_action") != "restart_pending"
+                or state_health_error(state, clock(), max_age, allow_pending=True) is not None
+                or mono() >= deadline):
+            raise RuntimeError(error)
+        sleep(min(0.25, max(0, deadline - mono())))
 
 
 def format_mib(num_bytes):
@@ -230,6 +285,7 @@ def empty_state(config):
         "restart_failures_total": 0,
         "pending_restart_old_pid": 0,
         "last_check_footprint_bytes": None,
+        "consecutive_measurement_failures": 0,
         "last_action": "init",
     }
 
@@ -244,7 +300,7 @@ def load_state(path, config, log=None):
             raise ValueError("state root is not an object")
         for key in ("restarts_total", "last_restart_before_bytes", "last_restart_after_bytes",
                     "rate_limited_total", "rate_limited", "restart_failures_total",
-                    "pending_restart_old_pid"):
+                    "pending_restart_old_pid", "consecutive_measurement_failures"):
             if key in raw and raw[key] is not None:
                 base[key] = int(raw[key])
         for key in ("timestamp", "last_restart_timestamp_seconds",
@@ -316,7 +372,7 @@ def verify_restarted(old_pid, sample, timeout_seconds, poll_seconds, mono=time.m
                 and current is not None and current.get("pid") == old_pid
                 and now_mono - started >= sigterm_grace_seconds):
             escalated = True
-            rc, err = force_kill()
+            rc, err = force_kill(old_pid)
             if log is not None:
                 prefix = f"{stamp} " if stamp else ""
                 if rc == 0:
@@ -387,6 +443,8 @@ def run_once(config, sample=sample_process, kill=kill_fseventsd, force_kill=None
     footprint = before.get("phys_footprint_bytes") if before else None
     after = None
     state["timestamp"] = now
+    state["consecutive_measurement_failures"] = (
+        state["consecutive_measurement_failures"] + 1 if footprint is None else 0)
 
     # A prior run persisted the cooldown timestamp and then died before the
     # outcome write. Finish that attempt without issuing another killall.
@@ -517,6 +575,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("config", nargs="?",
                         help="JSON config written by install-fseventsd-watchdog.py")
+    parser.add_argument("--check-state", metavar="PATH", help="verify state without root")
+    parser.add_argument("--max-age", type=float, default=DEFAULT_STATE_MAX_AGE)
+    parser.add_argument("--wait-seconds", type=float, default=DEFAULT_PENDING_WAIT)
+    parser.add_argument("--now", type=float, help="override verification clock")
     parser.add_argument("--dry-run", action="store_true",
                         help="check footprint and print decision without killing or writing state")
     parser.add_argument("--verbose", action="store_true",
@@ -528,6 +590,15 @@ def main(argv=None):
     parser.add_argument("--min-restart-interval-minutes", type=float,
                         help="override minimum interval between restarts in minutes")
     args = parser.parse_args(argv)
+
+    if args.check_state:
+        try:
+            state = check_state_file(args.check_state, args.max_age, args.wait_seconds,
+                                     clock=time.time if args.now is None else lambda: args.now)
+        except RuntimeError as error:
+            parser.exit(1, f"{error}\n")
+        print(f"last_action={state['last_action']}")
+        return 0
 
     if not args.dry_run and os.geteuid() != 0:
         sys.exit("this must run as root to restart fseventsd and write state "

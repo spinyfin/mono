@@ -24,6 +24,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from fseventsd_watchdog import state_health_error
+
 LABEL = "com.brianduff.fseventsd-watchdog"
 DEFAULT_THRESHOLD_MB = 512
 DEFAULT_CLEAR_RATIO = 0.75
@@ -137,11 +139,11 @@ def wait_for_completed_state(state_file, previous_ts, wait_attempts, log_path,
                 ts = float(state.get("timestamp", 0.0))
                 action = state.get("last_action")
                 if ts > previous_ts and action not in (None, "init", "restart_pending"):
-                    if action == "restart_failed":
-                        raise RuntimeError(
-                            f"watchdog check failed to restart fseventsd "
-                            f"(state={state}); see {log_path}"
-                        )
+                    # Freshness here means newer than the pre-kickstart state;
+                    # normal host checks separately enforce wall-clock age.
+                    error = state_health_error(state, now=ts)
+                    if error:
+                        raise RuntimeError(f"{error}; state={state}; see {log_path}")
                     return state
             except RuntimeError:
                 raise

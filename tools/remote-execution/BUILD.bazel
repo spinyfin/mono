@@ -6,6 +6,11 @@ load("@rules_shell//shell:sh_test.bzl", "sh_test")
 # are what keeps them honest with each other and with what reads them.
 
 exports_files(
+    ["fseventsd/fseventsd_watchdog.py"],
+    visibility = ["//.buildkite/steps/tests:__pkg__"],
+)
+
+exports_files(
     ["remote-status.sh"],
     visibility = ["//.buildkite/steps/tests:__pkg__"],
 )

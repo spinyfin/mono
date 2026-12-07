@@ -43,6 +43,8 @@ def load(relative, name, **modules):
                 sys.modules[key] = value
 
 
+sys.path.insert(0, str(ROOT / "fseventsd"))
+
 exporter = load("fseventsd/fseventsd_exporter.py", "fseventsd_exporter")
 clients = load("fseventsd/fseventsd_clients.py", "fseventsd_clients")
 watchdog = load("fseventsd/fseventsd_watchdog.py", "fseventsd_watchdog")
@@ -1044,6 +1046,82 @@ class WatchdogTest(unittest.TestCase):
             self.assertFalse(os.path.exists(dry_state))
             self.assertIn("DRY RUN:", logs[-1])
 
+    def test_unavailable_health_is_shared_by_exporter_and_installer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            steps = watchdog_installer.plan(root=root)
+            for key in ("plist_path", "script_path"):
+                steps[key].parent.mkdir(parents=True, exist_ok=True)
+                steps[key].touch()
+            steps["script_path"].chmod(0o755)
+            now = [1796100000.0]
+            config = {"state_file": str(steps["state_file"])}
+            watched = monitor({"watchdog_file": str(steps["state_file"]),
+                               "watchdog_plist": str(steps["plist_path"]),
+                               "watchdog_script": str(steps["script_path"])}, now=now)
+            def verify():
+                return installer.verify_host(
+                    watchdog_steps=steps, now=lambda: now[0],
+                    check_launchctl=lambda: (True, ""),
+                    fetch_metrics=lambda _: watched.metrics() + "fseventsd_up 1\n")
+            for count in range(1, 4):
+                state = watchdog.run_once(config, sample=lambda: None,
+                                          clock=lambda: now[0], log=lambda _: None)["state"]
+                self.assertEqual(state["consecutive_measurement_failures"], count)
+                self.assertEqual(samples(watched.metrics())["fseventsd_watchdog_up"],
+                                 1 if count == 1 else 0)
+                if count == 1:
+                    verify()
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "cannot measure"):
+                        verify()
+                now[0] += 180
+            watchdog.run_once(config, sample=lambda: {"pid": 103, "phys_footprint_bytes": 1},
+                              clock=lambda: now[0], log=lambda _: None)
+            verify()
+            steps["plist_path"].unlink()
+            self.assertEqual(samples(watched.metrics())["fseventsd_watchdog_installed"], 0)
+            # Overriding only state still checks the default installation paths.
+            from unittest.mock import patch
+            with patch.object(exporter.os.path, "isfile", return_value=False) as isfile:
+                self.assertFalse(monitor({"watchdog_file": str(steps["state_file"])}).watchdog_installed())
+                isfile.assert_called_with(exporter.DEFAULTS["watchdog_plist"])
+
+    def test_invalid_and_incomplete_state_never_reports_healthy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            plist = Path(directory) / "wd.plist"
+            script = Path(directory) / "wd.py"
+            plist.touch()
+            script.touch()
+            watched = monitor({"watchdog_file": str(path), "watchdog_plist": str(plist),
+                               "watchdog_script": str(script)}, now=[1000.0])
+            for overrides in ({"last_action": ""}, {"last_action": "restart_pending"},
+                              {"last_action": "restart_failed"}, {"timestamp": 1},
+                              {"timestamp": float("nan")}, {"timestamp": 2000},
+                              {"last_action": "unavailable"}):
+                state = dict(watchdog.empty_state(watchdog.DEFAULTS),
+                             timestamp=1000.0, last_action="ok")
+                state.update(overrides)
+                path.write_text(json.dumps(state))
+                with self.subTest(overrides=overrides):
+                    self.assertEqual(samples(watched.metrics())["fseventsd_watchdog_up"], 0)
+                    with self.assertRaises(RuntimeError):
+                        watchdog.check_state_file(path, wait_seconds=0, clock=lambda: 1000.0)
+
+    def test_force_kill_targets_old_pid_and_tolerates_exit_race(self):
+        from unittest.mock import patch
+        import errno
+        import signal
+        with patch.object(watchdog.os, "kill") as kill:
+            self.assertEqual(watchdog.force_kill_fseventsd(103), (0, ""))
+            kill.assert_called_once_with(103, signal.SIGKILL)
+        with patch.object(watchdog.os, "kill", side_effect=OSError(errno.ESRCH, "gone")):
+            self.assertEqual(watchdog.force_kill_fseventsd(103), (0, ""))
+        with patch.object(watchdog.os, "kill", side_effect=PermissionError("denied")):
+            self.assertEqual(watchdog.force_kill_fseventsd(103)[0], 1)
+
+
     def test_watchdog_state_feeds_exporter_and_corrupt_state_is_tolerated(self):
         with tempfile.TemporaryDirectory() as directory:
             state_path = os.path.join(directory, "state.json")
@@ -1057,6 +1135,13 @@ class WatchdogTest(unittest.TestCase):
             self.assertEqual(absent["fseventsd_watchdog_up"], 0)
             self.assertEqual(absent["fseventsd_watchdog_installed"], 0)
             self.assertNotIn("fseventsd_watchdog_restarts_total", watched.metrics())
+
+            plist = Path(directory) / "installed.plist"
+            script = Path(directory) / "installed.py"
+            plist.touch()
+            script.touch()
+            watched = monitor({"watchdog_file": state_path, "watchdog_plist": str(plist),
+                               "watchdog_script": str(script)}, now=now)
 
             # After a restart and a rate-limited breach, exporter serves every metric.
             seq = iter([
@@ -1166,14 +1251,14 @@ class WatchdogTest(unittest.TestCase):
                 config,
                 sample=lambda: next(samples_seq),
                 kill=lambda: signals.append("TERM") or (0, ""),
-                force_kill=lambda: signals.append("KILL") or (0, ""),
+                force_kill=lambda pid: signals.append(("KILL", pid)) or (0, ""),
                 clock=lambda: now[0],
                 mono=lambda: mono[0],
                 sleep=lambda s: mono.__setitem__(0, mono[0] + s),
                 log=logs.append,
             )
             self.assertEqual(first["action"], "restarted")
-            self.assertEqual(signals, ["TERM", "KILL"])
+            self.assertEqual(signals, ["TERM", ("KILL", 103)])
             self.assertTrue(any("escalated to SIGKILL" in line for line in logs))
             self.assertTrue(any("rss 4500.0 MiB" in line for line in logs))
 
@@ -1418,10 +1503,16 @@ class DeploymentTest(unittest.TestCase):
             )
             self.assertEqual(completed["last_action"], "restarted")
             sf.write_text(json.dumps({"timestamp": 300.0, "last_action": "restart_failed"}))
-            with self.assertRaisesRegex(RuntimeError, "failed to restart fseventsd"):
+            with self.assertRaisesRegex(RuntimeError, "restart_failed"):
                 watchdog_installer.wait_for_completed_state(
                     sf, 100.0, 2, Path("/var/log/wd.log"), sleep=lambda _s: None
                 )
+
+            sf.write_text(json.dumps({"timestamp": 400.0, "last_action": "unavailable",
+                                      "consecutive_measurement_failures": 2}))
+            with self.assertRaisesRegex(RuntimeError, "cannot measure"):
+                watchdog_installer.wait_for_completed_state(
+                    sf, 100.0, 2, Path("/var/log/wd.log"), sleep=lambda _s: None)
 
         text = (ROOT / "fseventsd/install-fseventsd-watchdog.py").read_text()
         self.assertTrue(text.split('"""')[1].startswith("ROOT ONLY"))

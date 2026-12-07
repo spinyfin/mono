@@ -321,6 +321,7 @@ sh_test(
     data = [
         "//.buildkite/steps:ci-env.sh",
         "//.buildkite/steps:macos-fseventsd-watchdog-check.sh",
+        "//tools/remote-execution:fseventsd/fseventsd_watchdog.py",
     ],
 )
 

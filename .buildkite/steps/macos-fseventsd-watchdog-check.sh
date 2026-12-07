@@ -26,7 +26,6 @@
 CI_FSEVENTSD_WATCHDOG_PLIST="${CI_FSEVENTSD_WATCHDOG_PLIST:-/Library/LaunchDaemons/com.brianduff.fseventsd-watchdog.plist}"
 CI_FSEVENTSD_WATCHDOG_SCRIPT="${CI_FSEVENTSD_WATCHDOG_SCRIPT:-/usr/local/libexec/fseventsd-monitor/fseventsd_watchdog.py}"
 CI_FSEVENTSD_WATCHDOG_STATE="${CI_FSEVENTSD_WATCHDOG_STATE:-/private/var/db/fseventsd-watchdog/state.json}"
-CI_FSEVENTSD_WATCHDOG_MAX_AGE_SECS="${CI_FSEVENTSD_WATCHDOG_MAX_AGE_SECS:-900}"
 
 _ci_fseventsd_watchdog_hostname() {
   local host
@@ -60,41 +59,33 @@ ci_macos_check_fseventsd_watchdog() {
     py_bin="python3"
   fi
 
-  local detail rc=0
+  local detail checker rc=0
+  local -a args
   detail="$(
-    "$py_bin" -c '
-import json, os, sys, time
-
-plist, script, state_path, max_age_s, now_override = sys.argv[1:6]
-max_age = float(max_age_s)
-now = float(now_override) if now_override else time.time()
-
-if not os.path.isfile(plist):
-    sys.exit(f"missing LaunchDaemon plist {plist}")
-if not os.path.isfile(script) or not os.access(script, os.X_OK):
-    sys.exit(f"missing or non-executable watchdog script {script}")
-if not os.path.isfile(state_path):
-    sys.exit(f"missing watchdog state file {state_path} (daemon has never completed a check)")
-try:
-    with open(state_path, encoding="utf-8") as fh:
-        state = json.load(fh)
-    if not isinstance(state, dict):
-        raise ValueError("state root is not an object")
-    ts = float(state["timestamp"])
-    last_action = str(state.get("last_action", ""))
-    restarts = int(state.get("restarts_total", 0))
-except (OSError, ValueError, KeyError, TypeError) as err:
-    sys.exit(f"unreadable watchdog state file {state_path}: {err}")
-
-if ts <= 0 or last_action in ("", "init", "restart_pending"):
-    sys.exit(f"watchdog state at {state_path} has not completed a check (last_action={last_action!r})")
-if last_action == "restart_failed":
-    sys.exit(f"watchdog last restart attempt failed (state={state_path}); see /private/var/log/fseventsd-watchdog.log")
-age = now - ts
-if age > max_age:
-    sys.exit(f"watchdog state at {state_path} is stale ({age:.0f}s old > {max_age:.0f}s max); com.brianduff.fseventsd-watchdog is stopped or wedged")
-print(f"last_action={last_action} age={age:.0f}s restarts_total={restarts}")
-' "$CI_FSEVENTSD_WATCHDOG_PLIST" "$CI_FSEVENTSD_WATCHDOG_SCRIPT" "$CI_FSEVENTSD_WATCHDOG_STATE" "$CI_FSEVENTSD_WATCHDOG_MAX_AGE_SECS" "${CI_FSEVENTSD_WATCHDOG_NOW:-}" 2>&1
+    if [[ ! -f "$CI_FSEVENTSD_WATCHDOG_PLIST" ]]; then
+      echo "missing LaunchDaemon plist $CI_FSEVENTSD_WATCHDOG_PLIST"
+      exit 1
+    fi
+    if [[ ! -f "$CI_FSEVENTSD_WATCHDOG_SCRIPT" || ! -x "$CI_FSEVENTSD_WATCHDOG_SCRIPT" ]]; then
+      echo "missing or non-executable watchdog script $CI_FSEVENTSD_WATCHDOG_SCRIPT"
+      exit 1
+    fi
+    if [[ ! -f "$CI_FSEVENTSD_WATCHDOG_STATE" ]]; then
+      echo "missing watchdog state file $CI_FSEVENTSD_WATCHDOG_STATE"
+      exit 1
+    fi
+    checker="$(dirname "${BASH_SOURCE[0]}")/../../tools/remote-execution/fseventsd/fseventsd_watchdog.py"
+    args=(--check-state "$CI_FSEVENTSD_WATCHDOG_STATE")
+    if [[ -n "${CI_FSEVENTSD_WATCHDOG_MAX_AGE_SECS:-}" ]]; then
+      args+=(--max-age "$CI_FSEVENTSD_WATCHDOG_MAX_AGE_SECS")
+    fi
+    if [[ -n "${CI_FSEVENTSD_WATCHDOG_NOW:-}" ]]; then
+      args+=(--now "$CI_FSEVENTSD_WATCHDOG_NOW")
+    fi
+    if [[ -n "${CI_FSEVENTSD_WATCHDOG_WAIT_SECS:-}" ]]; then
+      args+=(--wait-seconds "$CI_FSEVENTSD_WATCHDOG_WAIT_SECS")
+    fi
+    "$py_bin" "$checker" "${args[@]}" 2>&1
   )" || rc=$?
 
   if [[ "$rc" -ne 0 ]]; then

@@ -62,6 +62,8 @@ LEAVES = (b"/private/var/folders", b"/private/tmp")
 # Under these, a prefix may be `depth` components below the user or volume.
 DEEP_ROOTS = (b"Users", b"Volumes")
 
+from fseventsd_watchdog import DEFAULT_STATE_MAX_AGE, state_health_error
+
 DEFAULTS = {
     "port": 9112,
     "listen_address": "",
@@ -95,7 +97,7 @@ DEFAULTS = {
     "watchdog_script": "/usr/local/libexec/fseventsd-monitor/fseventsd_watchdog.py",
     # Well over 2x the 180 s LaunchDaemon interval, so a slow restart cannot
     # look stale, but a disabled or crashed watchdog drops the active gauge.
-    "watchdog_max_age": 900,
+    "watchdog_max_age": DEFAULT_STATE_MAX_AGE,
 }
 
 TOP_STATS = "pid,mem,cmprs,threads,ports,faults,pageins,msgsent,msgrecv"
@@ -569,9 +571,6 @@ class EventStream:
 
 class Monitor:
     def __init__(self, config, stream_class=EventStream, sample=sample_process, clock=time.time):
-        self._explicit_watchdog_install_paths = bool(
-            config and ("watchdog_plist" in config or "watchdog_script" in config)
-        )
         self.config = dict(DEFAULTS, **config)
         self.clock = clock
         self.sample = sample
@@ -670,14 +669,8 @@ class Monitor:
 
     def watchdog_installed(self):
         """True if the root LaunchDaemon plist and script are present on disk."""
-        if self._explicit_watchdog_install_paths or (
-            self.config["watchdog_file"] == DEFAULTS["watchdog_file"]
-        ):
-            return (
-                os.path.isfile(self.config["watchdog_plist"])
-                and os.path.isfile(self.config["watchdog_script"])
-            )
-        return os.path.isfile(self.config["watchdog_file"])
+        return (os.path.isfile(self.config["watchdog_plist"])
+                and os.path.isfile(self.config["watchdog_script"]))
 
     def watchdog(self):
         """The root-only watchdog's latest state, or None if absent or unreadable.
@@ -691,13 +684,9 @@ class Monitor:
             if not isinstance(state, dict):
                 return None
             timestamp = float(state["timestamp"])
-            last_action = str(state.get("last_action", ""))
-            stale = (
-                timestamp <= 0
-                or last_action == "init"
-                or self.clock() - timestamp > self.config["watchdog_max_age"]
-            )
-            healthy = (not stale) and last_action != "restart_failed"
+            healthy = state_health_error(
+                state, self.clock(), self.config["watchdog_max_age"]) is None
+            stale = not healthy
             rate_limited = 0 if stale else (1 if int(state.get("rate_limited", 0)) else 0)
             return {
                 "timestamp": timestamp,
