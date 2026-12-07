@@ -118,6 +118,7 @@ struct Observer {
     pid: Mutex<Option<libc::pid_t>>,
     binding: Mutex<Option<boss_work_db::gatekeeper_guard::GatekeeperBinding>>,
     failure: Mutex<Option<String>>,
+    health_log: Mutex<Vec<Option<String>>>,
 }
 
 impl BgCoordinatorObserver for Observer {
@@ -134,6 +135,7 @@ impl BgCoordinatorObserver for Observer {
         }
     }
     fn health(&self, failure: Option<String>) {
+        self.health_log.lock().unwrap().push(failure.clone());
         *self.failure.lock().unwrap() = failure;
     }
 }
@@ -141,12 +143,21 @@ impl BgCoordinatorObserver for Observer {
 struct Preflight {
     calls: AtomicUsize,
     fail: AtomicBool,
+    remaining_transient: AtomicUsize,
 }
 #[async_trait::async_trait]
 impl ChatPreflightProbe for Preflight {
     async fn check(&self, _: Option<&[String]>) -> anyhow::Result<ChatPreflightResult> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        anyhow::ensure!(!self.fail.load(Ordering::SeqCst), "missing adapter fixture");
+        anyhow::ensure!(
+            !self.fail.load(Ordering::SeqCst),
+            "chat backend preflight failed: bundled ACP adapter was not found; reinstall Boss"
+        );
+        let remaining = self.remaining_transient.load(Ordering::SeqCst);
+        if remaining > 0 {
+            self.remaining_transient.fetch_sub(1, Ordering::SeqCst);
+            anyhow::bail!("ACP session/new: timed out waiting for ACP response");
+        }
         Ok(ChatPreflightResult {
             agent_host_bin: "/fake/boss-agent-host".into(),
             adapter_program: "/fake/claude-agent-acp".into(),
@@ -292,6 +303,7 @@ impl Fixture {
             .preflight(Arc::new(Preflight {
                 calls: AtomicUsize::new(0),
                 fail: AtomicBool::new(false),
+                remaining_transient: AtomicUsize::new(0),
             }))
             .flags(flags)
             .design_docs(design_docs)
@@ -542,7 +554,7 @@ async fn dispatcher_fences_worker_evidence_and_adopts_an_inflight_turn_without_r
 }
 
 #[tokio::test(start_paused = true)]
-async fn supervisor_is_lazy_and_stops_at_five_failures_with_immediate_ingress_fallback() {
+async fn supervisor_is_lazy_until_demand() {
     let f = Fixture::new();
     let (stop, task) = spawn_bg_coordinator_supervisor(
         Supervisor::builder()
@@ -559,38 +571,103 @@ async fn supervisor_is_lazy_and_stops_at_five_failures_with_immediate_ingress_fa
     assert_eq!(f.tmux.launches.load(Ordering::SeqCst), 0);
     stop.send(true).unwrap();
     task.await.unwrap();
+}
 
-    f.preflight.calls.store(0, Ordering::SeqCst);
-    f.preflight.fail.store(true, Ordering::SeqCst);
+fn retrying_supervisor(f: &Fixture) -> (tokio::sync::watch::Sender<bool>, tokio::task::JoinHandle<()>) {
+    spawn_bg_coordinator_supervisor(
+        Supervisor::builder()
+            .host(f.host())
+            .feature_flags(f.flags.clone())
+            .publisher(Arc::new(crate::test_support::RecordingPublisher::default()))
+            .design_docs(f.design_docs.clone())
+            .poll_interval(Duration::from_millis(10))
+            .retry_jitter_unit(0.0)
+            .build(),
+    )
+}
+
+#[tokio::test]
+async fn supervisor_retries_transient_start_failures_until_success() {
+    let f = Fixture::new();
+    f.preflight.remaining_transient.store(5, Ordering::SeqCst);
     let (stop, task) = spawn_bg_coordinator_supervisor(
         Supervisor::builder()
             .host(f.host())
             .feature_flags(f.flags.clone())
             .publisher(Arc::new(crate::test_support::RecordingPublisher::default()))
             .design_docs(f.design_docs.clone())
+            .poll_interval(Duration::from_millis(10))
+            .retry_initial(Duration::from_millis(20))
+            .retry_max(Duration::from_millis(20))
+            .retry_jitter_unit(0.0)
             .build(),
     );
-    for _ in 0..30 {
-        tokio::time::advance(Duration::from_secs(10)).await;
+    eventually(|| f.preflight.calls.load(Ordering::SeqCst) >= 6 && f.observer.failure.lock().unwrap().is_none()).await;
+    let log = f.observer.health_log.lock().unwrap().clone();
+    let down = log
+        .iter()
+        .flatten()
+        .find(|body| body.contains("next retry"))
+        .unwrap_or_else(|| panic!("banner while down missing in {log:?}"));
+    assert!(down.contains("Attempt 1 failed"), "{down}");
+    assert!(down.contains("timed out waiting for ACP response"), "{down}");
+    assert!(
+        log.iter().any(|entry| entry.is_none()),
+        "banner must clear on the first successful start, log={log:?}"
+    );
+    let _event = f.event("worker needs help after recovery");
+    eventually(|| f.tmux.launches.load(Ordering::SeqCst) == 1).await;
+    stop.send(true).unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn supervisor_retries_immediately_after_disable_enable() {
+    let f = Fixture::new();
+    f.preflight.remaining_transient.store(8, Ordering::SeqCst);
+    let (stop, task) = retrying_supervisor(&f);
+    for _ in 0..8 {
         tokio::task::yield_now().await;
     }
-    assert_eq!(f.preflight.calls.load(Ordering::SeqCst), 5);
+    assert_eq!(f.preflight.calls.load(Ordering::SeqCst), 1);
+    f.flags.set("background_coordinator", false).unwrap();
+    tokio::time::advance(Duration::from_millis(10)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    f.flags.set("background_coordinator", true).unwrap();
+    tokio::time::advance(Duration::from_millis(10)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
     assert!(
-        f.observer
-            .failure
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .contains("missing adapter fixture")
+        f.preflight.calls.load(Ordering::SeqCst) >= 2,
+        "re-enable must not wait out the backoff, calls={}",
+        f.preflight.calls.load(Ordering::SeqCst)
     );
-    let event = f.event("worker needs help");
-    let event = f.db.get_gatekeeper_event(&event).unwrap().unwrap();
-    assert_eq!(event.state, GatekeeperEventState::Passthrough);
-    assert_eq!(
-        event.disposition,
-        Some(boss_protocol::GatekeeperDisposition::PassthroughUnavailable)
-    );
+    stop.send(true).unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn supervisor_stops_on_unambiguous_missing_binary() {
+    let f = Fixture::new();
+    f.preflight.fail.store(true, Ordering::SeqCst);
+    let (stop, task) = retrying_supervisor(&f);
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    for _ in 0..3 {
+        tokio::time::advance(supervisor::START_RETRY_MAX).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+    assert_eq!(f.preflight.calls.load(Ordering::SeqCst), 1);
+    let down = f.observer.failure.lock().unwrap().clone().expect("permanent banner");
+    assert!(down.contains("was not found"), "{down}");
+    assert!(down.contains("waiting will not fix"), "{down}");
+    assert!(!down.contains("next retry"), "{down}");
     stop.send(true).unwrap();
     task.await.unwrap();
 }

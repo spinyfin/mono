@@ -33,6 +33,7 @@ boss-host-enrollment = { path = "../../host-enrollment" }
 boss-spoke-hub = { path = "../../spoke-hub" }
 boss-task-scope = { path = "../../task-scope" }
 anyhow = { workspace = true }
+boss-backoff = { path = "../../../backoff" }
 boss-ci-log-reader = { path = "../../ci-log-reader" }
 boss-claude-client = { path = "../../../claude_client" }
 boss-codex-auth = { path = "../../../codex_auth" }

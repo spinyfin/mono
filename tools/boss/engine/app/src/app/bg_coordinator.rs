@@ -132,11 +132,14 @@ impl ServerState {
 
     pub(super) fn bg_coordinator_health_issue(&self) -> Option<boss_protocol::EngineHealthIssue> {
         let slot = self.bg_coordinator.lock().expect("background slot mutex poisoned");
-        slot.health_error.as_ref().map(|error| boss_protocol::EngineHealthIssue {
-            kind: "bg_coordinator_unhealthy".into(), severity: "warning".into(),
-            title: "Background coordinator unavailable".into(),
-            body: format!("Worker questions pass directly to you while recovery is unavailable. After five failed attempts, restart Boss or disable and re-enable the background coordinator to retry. {error}"),
-        })
+        slot.health_error
+            .as_ref()
+            .map(|error| boss_protocol::EngineHealthIssue {
+                kind: "bg_coordinator_unhealthy".into(),
+                severity: "warning".into(),
+                title: "Background coordinator unavailable".into(),
+                body: error.clone(),
+            })
     }
 }
 
@@ -158,11 +161,16 @@ mod tests {
         assert!(state.bg_coordinator_event.lock().unwrap().is_some());
         observer.unbind("event");
         assert!(state.bg_coordinator_event.lock().unwrap().is_none());
-        observer.health(Some("adapter unavailable".into()));
-        assert_eq!(
-            state.bg_coordinator_health_issue().unwrap().kind,
-            "bg_coordinator_unhealthy"
-        );
+        observer.health(Some(
+            "Worker questions pass directly to you while recovery is unavailable. \
+             Attempt 1 failed; next retry in 30s (2026-12-07 04:45:00 UTC). \
+             Last error: adapter unavailable"
+                .into(),
+        ));
+        let issue = state.bg_coordinator_health_issue().unwrap();
+        assert_eq!(issue.kind, "bg_coordinator_unhealthy");
+        assert!(issue.body.contains("next retry in 30s"), "{}", issue.body);
+        assert!(!issue.body.contains("five failed attempts"), "{}", issue.body);
         assert!(state.live_coordinator_chat_service().is_none());
         assert_eq!(state.current_boss_pid(), interactive);
         observer.health(None);

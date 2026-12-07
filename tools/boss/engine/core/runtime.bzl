@@ -143,6 +143,7 @@ def runtime_libraries():
             # `core/BUILD.bazel`, which hand the values to
             # `build_info::install_provenance` at startup. See
             # `stamped_provenance_isolation_test` in `core/BUILD.bazel`.
+            "//tools/boss/backoff",
             "//tools/boss/claude_client",
             "//tools/boss/codex_auth",
             "//tools/boss/command-runner",

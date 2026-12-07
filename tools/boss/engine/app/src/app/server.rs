@@ -1962,7 +1962,9 @@ async fn serve_scoped(
             .bg_coordinator
             .lock()
             .expect("background slot mutex poisoned")
-            .health_error = Some(format!("{error:#}"));
+            .health_error = Some(format!(
+            "Worker questions pass directly to you while recovery is unavailable. {error:#}"
+        ));
         let sweep = boss_engine_runtime::gatekeeper_timeout_sweep::GatekeeperTimeoutSweep::builder()
             .work_db(server_state.work_db.clone())
             .feature_flags(server_state.feature_flags.clone())
