@@ -283,7 +283,7 @@ async fn github_credentials() -> Outcome {
 async fn claude_credentials(program: &Path) -> Outcome {
     let result = probe(
         program.as_os_str(),
-        &["-p", "/usage", "--output-format", "json"],
+        boss_engine_driver_quota::probes::claude::CLAUDE_USAGE_ARGS,
         &[],
         boss_engine_driver_quota::probes::claude::CLAUDE_UNSET_ENV_VARS,
     )
@@ -323,7 +323,7 @@ async fn codex_credentials_with_timeout(program: &Path, timeout: Duration) -> Ou
         timeout,
     };
     let result =
-        tokio::task::spawn_blocking(move || server.request("account/rateLimits/read", serde_json::json!({}))).await;
+        tokio::task::spawn_blocking(move || boss_engine_driver_quota::probes::codex::read_rate_limits(&server)).await;
     let result = match result {
         Ok(Ok(_)) => Ok("codex is authenticated".to_owned()),
         Ok(Err(AppServerError::NotFound { .. })) => Err("codex is not installed or not on PATH".to_owned()),

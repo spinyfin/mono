@@ -13,6 +13,7 @@
 /// endpoint; Boss neither computes it nor sees the credential behind it.
 pub mod claude {
     mod admission;
+    use std::ffi::OsStr;
     use std::path::PathBuf;
     use std::process::Stdio;
 
@@ -42,12 +43,30 @@ pub mod claude {
         }
     }
 
+    /// Arguments passed to `claude` for a local, non-interactive `/usage` probe.
+    pub const CLAUDE_USAGE_ARGS: &[&str] = &["-p", "/usage", "--output-format", "json"];
+
     /// Environment variables every `claude` child Boss starts must not
     /// inherit. Kept in lockstep with `ClaudeDriver::spawn_invocation`
     /// (`EnvDirective::Unset`): the engine process holds `ANTHROPIC_API_KEY`
     /// for pane-summary LLM calls, but a stray key makes Claude Code meter
     /// API usage instead of the subscription `/usage` reports.
     pub const CLAUDE_UNSET_ENV_VARS: &[&str] = &["ANTHROPIC_API_KEY"];
+
+    /// Build a `std::process::Command` for the non-interactive `/usage` probe.
+    ///
+    /// Applies [`CLAUDE_USAGE_ARGS`], sets the working directory to `/` so a
+    /// repo's project settings cannot affect the probe, closes stdin, and
+    /// unsets [`CLAUDE_UNSET_ENV_VARS`]. Callers can configure stdout/stderr
+    /// handling or convert to `tokio::process::Command` as needed.
+    pub fn usage_command(program: impl AsRef<OsStr>) -> std::process::Command {
+        let mut command = std::process::Command::new(program);
+        command.args(CLAUDE_USAGE_ARGS).current_dir("/").stdin(Stdio::null());
+        for key in CLAUDE_UNSET_ENV_VARS {
+            command.env_remove(*key);
+        }
+        command
+    }
 
     impl ClaudeQuotaProbe {
         /// Override the executable — tests point this at a stub script.
@@ -60,19 +79,11 @@ pub mod claude {
         }
 
         fn usage_command(&self) -> tokio::process::Command {
-            let mut command = tokio::process::Command::new(&self.program);
+            let mut command = tokio::process::Command::from(usage_command(&self.program));
             command
-                .arg("-p")
-                .arg("/usage")
-                .arg("--output-format")
-                .arg("json")
                 .current_dir(&self.cwd)
-                .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            for key in CLAUDE_UNSET_ENV_VARS {
-                command.env_remove(*key);
-            }
             command
         }
     }
@@ -195,6 +206,22 @@ pub mod claude {
         fn unset_list_matches_the_driver_contract() {
             assert_eq!(CLAUDE_UNSET_ENV_VARS, &["ANTHROPIC_API_KEY"]);
         }
+
+        #[test]
+        fn usage_command_helper_applies_args_cwd_and_unset_env() {
+            let command = usage_command("claude");
+            let args: Vec<&OsStr> = command.get_args().collect();
+            let expected_args: Vec<&OsStr> = CLAUDE_USAGE_ARGS.iter().map(OsStr::new).collect();
+            assert_eq!(args, expected_args);
+            assert_eq!(command.get_current_dir(), Some(std::path::Path::new("/")));
+            let removed: Vec<&OsStr> = command
+                .get_envs()
+                .filter_map(|(k, v)| v.is_none().then_some(k))
+                .collect();
+            for key in CLAUDE_UNSET_ENV_VARS {
+                assert!(removed.contains(&OsStr::new(key)), "missing env_remove for {key}");
+            }
+        }
     }
 }
 
@@ -245,7 +272,12 @@ pub mod codex {
     }
 
     /// The app-server method carrying the plan-level rate limit.
-    const METHOD_RATE_LIMITS: &str = "account/rateLimits/read";
+    pub const METHOD_RATE_LIMITS: &str = "account/rateLimits/read";
+
+    /// Query [`METHOD_RATE_LIMITS`] against a configured Codex [`AppServer`].
+    pub fn read_rate_limits(server: &AppServer) -> Result<serde_json::Value, AppServerError> {
+        server.request(METHOD_RATE_LIMITS, serde_json::json!({}))
+    }
 
     /// Probe for the `codex` driver.
     pub struct CodexQuotaProbe {
@@ -287,7 +319,7 @@ pub mod codex {
             let program = self.program.clone();
             let timeout = self.timeout;
             let result = tokio::task::spawn_blocking(move || {
-                AppServer {
+                read_rate_limits(&AppServer {
                     program,
                     extra_env: Vec::new(),
                     cwd: None,
@@ -297,8 +329,7 @@ pub mod codex {
                         version: "1.0.0".into(),
                     },
                     timeout,
-                }
-                .request(METHOD_RATE_LIMITS, serde_json::json!({}))
+                })
             })
             .await;
 
@@ -378,6 +409,40 @@ printf '%s\n' '{"id":2,"error":{"code":-32000,"message":"Unauthorized"}}'
         #[tokio::test]
         async fn driver_slug_is_codex() {
             assert_eq!(CodexQuotaProbe::default().driver(), "codex");
+        }
+
+        #[test]
+        fn read_rate_limits_helper_sends_rate_limits_method() {
+            let dir = crate::admission_transport_tests::FixtureDir::new();
+            let program = dir.script(
+                r#"
+read -r initialize
+printf '%s\n' '{"id":1,"result":{}}'
+read -r initialized
+read -r request
+case "$request" in
+  *'"method":"account/rateLimits/read"'*)
+    printf '%s\n' '{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":12}}}}'
+    ;;
+  *)
+    printf '%s\n' '{"id":2,"error":{"code":-32601,"message":"unexpected method"}}'
+    ;;
+esac
+"#,
+            );
+            let server = AppServer {
+                program,
+                extra_env: Vec::new(),
+                cwd: None,
+                client_info: ClientInfo {
+                    name: "boss-quota-probe-test".into(),
+                    title: None,
+                    version: "1.0.0".into(),
+                },
+                timeout: DEFAULT_PROBE_TIMEOUT,
+            };
+            let value = read_rate_limits(&server).expect("read_rate_limits should succeed");
+            assert_eq!(value["rateLimits"]["primary"]["usedPercent"], 12);
         }
     }
 }
