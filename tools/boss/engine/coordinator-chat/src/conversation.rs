@@ -167,11 +167,11 @@ fn compile_patterns() -> Result<CompiledRedactorPatterns, String> {
         inline_control_lines.push(compile(&format!(r"(?i){}[^\r\n]*", regex::escape(prefix)))?);
     }
 
-    let credential_key = r#"(?:[a-z0-9_\-]*(?:password|passwd|secret|token|api[_-]?key|cookie)|pwd|authorization)"#;
+    let credential_key = boss_engine_live_status_redact::CREDENTIAL_KEY_PATTERN;
     let quoted_credentials = vec![
         (
             compile(&format!(
-                r#"(?i)("?\b{credential_key}\b["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"#
+                r#"(?i)("?\b{credential_key}\b["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')"#
             ))?,
             "${1}[redacted]",
         ),
@@ -269,112 +269,83 @@ fn parse_pasted_fence_opener(trimmed: &str) -> Option<(char, usize)> {
 }
 
 fn pasted_tag_prefix(input: &str) -> Option<&'static str> {
-    PASTED_TAG_NAMES
-        .iter()
-        .copied()
-        .find(|tag| input.len() >= tag.len() && input[..tag.len()].eq_ignore_ascii_case(tag))
+    PASTED_TAG_NAMES.iter().copied().find(|tag| {
+        input
+            .as_bytes()
+            .get(..tag.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(tag.as_bytes()))
+    })
 }
 
-fn leading_ascii_ws_len(input: &str) -> usize {
-    input
-        .bytes()
-        .take_while(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
-        .count()
+struct PastedMarker {
+    start: usize,
+    end: usize,
+    is_opener: bool,
+    tag: &'static str,
+    bracket: char,
 }
 
-fn parse_delimited_pasted_marker(rest: &str, open: char, close: char) -> Option<(usize, bool)> {
+fn parse_delimited_pasted_marker(rest: &str, open: char, close: char) -> Option<(usize, bool, &'static str)> {
     if !rest.starts_with(open) {
         return None;
     }
     let is_close = rest.get(1..).is_some_and(|s| s.starts_with('/'));
     let name_at = if is_close { 2 } else { 1 };
-    let name_src = rest.get(name_at..)?;
-    let tag = pasted_tag_prefix(name_src)?;
+    let tag = pasted_tag_prefix(rest.get(name_at..)?)?;
     let after_tag_idx = name_at + tag.len();
     let after_tag = rest.get(after_tag_idx..)?;
-    if is_close {
-        let ws = leading_ascii_ws_len(after_tag);
-        if after_tag.get(ws..).is_some_and(|s| s.starts_with(close)) {
-            Some((after_tag_idx + ws + 1, false))
-        } else {
-            None
-        }
-    } else if after_tag.starts_with(close) {
-        Some((after_tag_idx + 1, true))
+    let len = if after_tag.starts_with(close) {
+        after_tag_idx + 1
     } else if after_tag.starts_with(|c: char| c.is_whitespace()) {
-        let rel = after_tag.find(close)?;
-        Some((after_tag_idx + rel + 1, true))
+        after_tag_idx + after_tag.find(close)? + 1
     } else {
-        None
-    }
+        return None;
+    };
+    Some((len, !is_close, tag))
 }
 
-fn next_pasted_marker(input: &str, from: usize) -> Option<(usize, usize, bool)> {
-    let bytes = input.as_bytes();
-    let mut i = from;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'<' => {
-                if let Some((len, is_opener)) = parse_delimited_pasted_marker(&input[i..], '<', '>') {
-                    return Some((i, i + len, is_opener));
-                }
-            }
-            b'[' => {
-                if let Some((len, is_opener)) = parse_delimited_pasted_marker(&input[i..], '[', ']') {
-                    return Some((i, i + len, is_opener));
-                }
-            }
-            _ => {}
+fn next_pasted_marker(input: &str, from: usize) -> Option<PastedMarker> {
+    for (offset, byte) in input.as_bytes()[from..].iter().enumerate() {
+        let (open, close) = match byte {
+            b'<' => ('<', '>'),
+            b'[' => ('[', ']'),
+            _ => continue,
+        };
+        let start = from + offset;
+        if let Some((len, is_opener, tag)) = parse_delimited_pasted_marker(&input[start..], open, close) {
+            return Some(PastedMarker {
+                start,
+                end: start + len,
+                is_opener,
+                tag,
+                bracket: open,
+            });
         }
-        i += 1;
     }
     None
 }
 
-/// Redact XML and bracketed pasted blocks. Nested or unclosed markers fail
-/// closed from the first opener through the end of the message.
+/// Redact XML and bracketed pasted blocks. Nested, mismatched or unclosed
+/// markers fail closed through the end, retaining earlier redaction ranges.
 fn redact_tagged_pasted_blocks(input: &str) -> String {
-    let mut markers = Vec::new();
+    let mut ranges = Vec::new();
     let mut scan = 0;
-    while let Some((start, end, is_opener)) = next_pasted_marker(input, scan) {
-        markers.push((start, end, is_opener));
-        scan = end;
-    }
-    if markers.is_empty() {
-        return input.to_owned();
-    }
-
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    let mut depth = 0usize;
-    let mut block_start = 0usize;
-    let mut fail_closed_from = None;
-    for &(start, end, is_opener) in &markers {
-        if is_opener {
-            if depth == 0 {
-                block_start = start;
-            } else {
-                fail_closed_from = Some(block_start);
+    let mut active: Option<PastedMarker> = None;
+    while let Some(marker) = next_pasted_marker(input, scan) {
+        scan = marker.end;
+        if let Some(opener) = active.take() {
+            if marker.is_opener || marker.tag != opener.tag || marker.bracket != opener.bracket {
+                ranges.push((opener.start, input.len()));
                 break;
             }
-            depth += 1;
-        } else if depth == 0 {
-            continue;
-        } else {
-            depth -= 1;
-            if depth == 0 {
-                ranges.push((block_start, end));
-            }
+            ranges.push((opener.start, marker.end));
+        } else if marker.is_opener {
+            active = Some(marker);
         }
     }
-    if depth > 0 {
-        fail_closed_from = Some(block_start);
+    if let Some(opener) = active {
+        ranges.push((opener.start, input.len()));
     }
-    if let Some(start) = fail_closed_from {
-        let mut out = input[..start].to_owned();
-        out.push_str(PASTED_BLOCK_PLACEHOLDER);
-        return out;
-    }
-
     let mut out = input.to_owned();
     for (start, end) in ranges.into_iter().rev() {
         out.replace_range(start..end, PASTED_BLOCK_PLACEHOLDER);
@@ -1210,6 +1181,78 @@ mod tests {
         .unwrap();
         assert_eq!(grep_host.entries.len(), 1);
         assert!(!grep_host.entries[0].text.contains("correct horse"));
+    }
+
+    #[test]
+    fn malformed_later_pasted_blocks_preserve_earlier_redactions() {
+        for tail in [
+            "<pasted>PRIVATE TWO",
+            "<pasted>PRIVATE TWO <pasted>nested</pasted> tail",
+            "[paste the log here] PRIVATE TWO",
+            "<pasted>PRIVATE TWO [/paste] SECRET</pasted>",
+            "<pasted>PRIVATE TWO </paste> SECRET</pasted>",
+            "<pasted>PRIVATE TWO [/pasted] SECRET</pasted>",
+            "[pasted]PRIVATE TWO</pasted> SECRET[/pasted]",
+        ] {
+            let page = page_for(&format!("header <pasted>PRIVATE ONE</pasted> note {tail}"));
+            assert_eq!(
+                combined_text(&page),
+                "header [redacted: pasted block] note [redacted: pasted block]"
+            );
+            for secret in ["PRIVATE ONE", "PRIVATE TWO", "SECRET"] {
+                assert!(!page.fenced_text.contains(secret), "{}", page.fenced_text);
+            }
+        }
+    }
+
+    #[test]
+    fn matching_pasted_closers_accept_attributes_and_case_insensitive_names() {
+        for text in [
+            "<pasted_content id=\"x\">PRIVATE</PASTED_CONTENT id=\"x\"> keep-me",
+            "[pasted_content id=\"x\"]PRIVATE[/PASTED_CONTENT id=\"x\"] keep-me",
+        ] {
+            let page = page_for(text);
+            assert_eq!(combined_text(&page), "[redacted: pasted block] keep-me");
+            assert!(!page.fenced_text.contains("PRIVATE"));
+        }
+    }
+
+    #[test]
+    fn unicode_after_marker_delimiters_survives_page_building() {
+        for delimiter in ['[', '<'] {
+            for offset in [5, 6, 11, 12, 14] {
+                for position in [offset - 1, offset, offset + 1] {
+                    for unicode in ['—', '→', 'é', '🦀'] {
+                        let text = format!("{delimiter}{}{unicode} ordinary label]", "a".repeat(position));
+                        let page = page_for(&text);
+                        assert_eq!(combined_text(&page), text);
+                        assert!(page.fenced_text.contains(unicode));
+                    }
+                }
+            }
+            for label in ["abcd—", "Settings → General"] {
+                let text = format!("{delimiter}{label}]");
+                assert_eq!(combined_text(&page_for(&text)), text);
+            }
+        }
+    }
+
+    #[test]
+    fn unterminated_credentials_do_not_consume_later_quoted_values() {
+        for newline in ["\n", "\r\n"] {
+            for quote in ['"', '\''] {
+                let text = format!(
+                    "token={quote}abc{newline}password={quote}correct horse battery{quote}{newline}aws_access_key_id={quote}aws multi word value{quote} keep-me"
+                );
+                let page = page_for(&text);
+                let combined = combined_text(&page);
+                for secret in ["abc", "correct", "horse", "battery", "aws multi word value"] {
+                    assert!(!combined.contains(secret), "{combined}");
+                    assert!(!page.fenced_text.contains(secret), "{}", page.fenced_text);
+                }
+                assert!(combined.contains("keep-me"), "{combined}");
+            }
+        }
     }
 
     #[test]
