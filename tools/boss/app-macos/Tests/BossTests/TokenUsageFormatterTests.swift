@@ -660,6 +660,7 @@ final class TokenUsageFormatterTests: XCTestCase {
         XCTAssertEqual(TokenUsageFormatter.driverLabel("codex"), "Codex")
         XCTAssertEqual(TokenUsageFormatter.driverLabel("grok"), "Grok")
         XCTAssertEqual(TokenUsageFormatter.driverLabel("agy"), "Antigravity")
+        XCTAssertEqual(TokenUsageFormatter.driverLabel("kiro"), "Kiro")
         XCTAssertEqual(TokenUsageFormatter.driverLabel("agy-3p"), "Antigravity (Claude/GPT)")
         XCTAssertEqual(TokenUsageFormatter.driverLabel(nil), "not recorded")
         XCTAssertEqual(
