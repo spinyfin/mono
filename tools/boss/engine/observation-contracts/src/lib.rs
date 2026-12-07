@@ -834,9 +834,6 @@ pub enum StopOutcome {
 pub struct DeltaRereviewDecision {
     /// Admit a one-member Light-tier batch (`single_reviewer = true`).
     pub single_reviewer_light: bool,
-    /// Historical admission arm. New automatic admissions leave this unset
-    /// now that delta re-review is permanent.
-    pub arm: Option<boss_protocol::DeltaRereviewBatchArm>,
 }
 
 /// Completion-side requests the merge poller makes after a probe.
@@ -876,8 +873,8 @@ pub trait CompletionRequests: Send + Sync {
     fn mechanical_rebase_enabled(&self) -> bool;
     fn review_batch_enqueuer(&self) -> &dyn ReviewBatchEnqueuer;
     /// Admission-time `delta_rereview` decision for an automatic pre-merge
-    /// review of `work_item_id`: both whether to admit the single-reviewer
-    /// Light-tier batch and the arm to persist on `pr_review_batches`.
+    /// review of `work_item_id` (whether to admit the single-reviewer
+    /// Light-tier batch).
     fn delta_rereview_decision(&self, _work_db: &WorkDb, _work_item_id: &str) -> DeltaRereviewDecision {
         DeltaRereviewDecision::default()
     }
@@ -904,7 +901,7 @@ pub trait ReviewBatchEnqueuer: Send + Sync {
     ) -> anyhow::Result<ReviewBatchDispatch>;
 
     /// Enqueue a pre-merge review batch with an explicit admission-time
-    /// `delta_rereview` decision (batch shape + persisted arm). The default
+    /// `delta_rereview` decision (single-reviewer vs. full batch). The default
     /// forwards a full-batch request to [`Self::enqueue`] so stubs that only
     /// implement `enqueue` stay source-compatible, and refuses a
     /// single-reviewer request rather than silently admitting the wrong shape.

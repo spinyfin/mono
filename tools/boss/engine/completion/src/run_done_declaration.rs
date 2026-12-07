@@ -1413,7 +1413,7 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
         return;
     }
 
-    let decision = super::pr_transition::delta_rereview_decision(feature_flags, work_db, work_item_id);
+    let decision = super::pr_transition::delta_rereview_decision(work_db, work_item_id);
     match review_batch_enqueuer
         .enqueue_with_mode(
             work_db,

@@ -438,17 +438,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (socket, store) = spawn_engine(&dir);
 
-        // Enable batched reviews for this fixture.
-        run(
-            &socket,
-            false,
-            FlagsAction::Set {
-                key: "review_batch_fanout".into(),
-                value: true,
-            },
-        )
-        .await
-        .unwrap();
         run(
             &socket,
             false,

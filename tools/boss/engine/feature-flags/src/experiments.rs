@@ -1896,9 +1896,25 @@ mod tests {
             store.stop_experiments_not_running(&mut recorded);
             assert_eq!(recorded.get(key), Some(ExperimentArm::Control));
         }
-        store.set(REVISION_GATE_BAR_EXPERIMENT, true).unwrap();
+        // Reconstruct the post-adoption flags file that previously held the
+        // `pre_merge_review` lane with `delta_rereview` on (`all`), and verify
+        // that `revision_gate_bar` now resolves to `Split` instead of being held.
+        let flags_path = _tmp.path().join("post-adoption-flags.toml");
+        std::fs::write(
+            &flags_path,
+            concat!(
+                "token_experiments = true\n",
+                "review_batch_fanout = true\n",
+                "delta_rereview = true\n",
+                "delta_rereview_ab_split = false\n",
+                "revision_gate_bar = true\n",
+            ),
+        )
+        .unwrap();
+        let reloaded = FeatureFlagsStore::new(flags_path);
+        reloaded.load().unwrap();
         assert_eq!(
-            store.experiment_state(REVISION_GATE_BAR_EXPERIMENT),
+            reloaded.experiment_state(REVISION_GATE_BAR_EXPERIMENT),
             ExperimentState::Split
         );
     }

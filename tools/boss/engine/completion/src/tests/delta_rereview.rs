@@ -127,7 +127,6 @@ impl ReviewBatchEnqueuer for ModeAwareStubEnqueuer {
             .store(decision.single_reviewer_light, Ordering::SeqCst);
         let mut input = crate::review_batch_input_from_metadata(work_db, work_item_id, pr_url, self.metadata_json())?;
         input.single_reviewer_light = decision.single_reviewer_light;
-        input.delta_rereview_arm = decision.arm;
         work_db.create_pre_merge_review_batch_for_pool(input, repo_remote_url, review_pool_size)
     }
 }
@@ -320,7 +319,7 @@ async fn all_trigger_sites_agree_on_round_1_full_batch_and_round_2_delta_routing
 
     // 1. Round 1 (review_cycle == 0): treated family MUST still take the full batch.
     assert!(
-        !should_use_delta_rereview(&flags, &db, &treated_root),
+        !should_use_delta_rereview(&db, &treated_root),
         "round 1 must stay on the full batch even for a treated family"
     );
     let r1_exec = start_running_execution(&db, &treated_root, ExecutionKind::ChoreImplementation, workspace.path());
@@ -376,10 +375,10 @@ async fn all_trigger_sites_agree_on_round_1_full_batch_and_round_2_delta_routing
     }
 
     // Repeat routing is permanent, independent of historical buckets or the master switch.
-    assert!(should_use_delta_rereview(&flags, &db, &treated_root));
-    assert!(should_use_delta_rereview(&flags, &db, &control_root));
+    assert!(should_use_delta_rereview(&db, &treated_root));
+    assert!(should_use_delta_rereview(&db, &control_root));
     flags.set(TOKEN_EXPERIMENTS_FLAG, false).unwrap();
-    assert!(should_use_delta_rereview(&flags, &db, &treated_root));
+    assert!(should_use_delta_rereview(&db, &treated_root));
     flags.set(TOKEN_EXPERIMENTS_FLAG, true).unwrap();
 
     // 3. Trigger site A: `finalize_pr_transition` on a revision of the treated root.
@@ -675,7 +674,7 @@ async fn cycle_counting_and_prior_findings_carry_seamlessly_across_fanout_and_de
     assert_eq!(prior_for_r2.findings[0].title, "Missing empty-input guard");
 
     // Round 2: revision 1 completes -> one-member delta batch created.
-    assert!(should_use_delta_rereview(&flags, &db, &rev1_id));
+    assert!(should_use_delta_rereview(&db, &rev1_id));
     let r2_input = ReviewBatchCreateInput::builder()
         .cycle_root_id(root_id.clone())
         .base_sha("base-0")
@@ -1034,7 +1033,7 @@ async fn solo_delta_batch_persists_whole_pr_deep_classification_for_post_merge_e
             REPO,
             pr_url,
             16,
-            crate::delta_rereview_decision(&flags, &db, &root_id),
+            crate::delta_rereview_decision(&db, &root_id),
         )
         .await
         .unwrap();
