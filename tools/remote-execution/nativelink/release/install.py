@@ -93,8 +93,61 @@ class Installation:
             "failed_release": str(failed_release),
             "snapshot": record["directory"],
             "nativelink_sha256": record["files"]["nativelink"],
+            "files": dict(record["files"]),
             "warning": "one-time bootstrap rollback to unsigned baseline",
         }
+
+    def _verify_installed_matches_release(self, release_dir):
+        if release_dir.is_symlink() or not release_dir.is_dir():
+            raise RuntimeError(f"Invalid committed release directory: {release_dir}")
+        manifest = verify(release_dir)
+        if self.state.get("version") != manifest["version"]:
+            raise RuntimeError(
+                f"Installed version {self.state.get('version')!r} does not match "
+                f"committed release {manifest['version']!r}"
+            )
+        binary = self.active_binary()
+        if binary != self.root / "nativelink":
+            raise RuntimeError(f"Active worker binary does not match installed path: {binary}")
+        self.signature(binary)
+        if digest(binary) != digest(release_dir / "nativelink"):
+            raise RuntimeError("Installed binary checksum does not match committed release")
+        files = release_dir / "hosts" / self.host["name"]
+        for candidate in sorted(files.iterdir()):
+            installed = self.service if candidate.name == "service" else self.root / candidate.name
+            if not installed.is_file() or installed.is_symlink() or digest(installed) != digest(candidate):
+                raise RuntimeError(
+                    f"Installed file does not match committed release: {candidate.name}"
+                )
+
+    def _verify_bootstrap_rollback_files(self, binary):
+        rollback_record = self.state.get("bootstrap_rollback")
+        if not rollback_record:
+            return
+        expected_files = rollback_record.get("files")
+        if not expected_files:
+            snapshot_dir = rollback_record.get("snapshot")
+            for snap in self.state.get("owned_snapshots", []):
+                if snap.get("directory") == snapshot_dir and snap.get("files"):
+                    expected_files = snap["files"]
+                    break
+        if expected_files:
+            for name, checksum in expected_files.items():
+                if name == "nativelink":
+                    path = binary
+                elif name == "service":
+                    path = self.service
+                else:
+                    path = self.root / name
+                if not path.is_file() or path.is_symlink() or digest(path) != checksum:
+                    raise RuntimeError(
+                        f"Installed bootstrap baseline file does not match recorded rollback checksum: {name}"
+                    )
+        elif rollback_record.get("nativelink_sha256"):
+            if digest(binary) != rollback_record["nativelink_sha256"]:
+                raise RuntimeError(
+                    "Installed bootstrap baseline binary does not match recorded rollback checksum"
+                )
 
     def signature(self, binary):
         if self.mac:
@@ -203,7 +256,6 @@ class Installation:
                   "files": {p.name: digest(p) for p in directory.iterdir()}}
         if bootstrap:
             record["bootstrap"] = True
-            record["baseline_binary"] = str(binary)
         return record, binary
 
     def check_snapshot(self, record, allow_bootstrap=False):
@@ -311,8 +363,6 @@ class Installation:
         old_state = copy.deepcopy(self.state)
         self.state["pending"] = previous
         self.state["pending_release"] = str(self.release)
-        if previous.get("bootstrap"):
-            self.state["bootstrap_target"] = previous
         save(self.state_path, self.state)
         try:
             old_id = self.scheduler.drain(self.host)
@@ -357,6 +407,8 @@ class Installation:
                       "owned_snapshots": list(old_state.get("owned_snapshots", [])),
                       "owned_releases": list(old_state.get("owned_releases", [])),
                       "superseded_binaries": list(old_state.get("superseded_binaries", []))}
+        if "bootstrap_rollback" in old_state:
+            self.state["bootstrap_rollback"] = copy.deepcopy(old_state["bootstrap_rollback"])
         self._record_owned(self.state, snapshot=previous, release=self.release)
         if binary != self.root / "nativelink":
             self.state["superseded_binaries"].append({"path": str(binary), "sha256": digest(binary)})
@@ -380,7 +432,6 @@ class Installation:
         self.recover(record, probe_release=probe_release)
         self.state.pop("pending", None)
         pending_release = self.state.pop("pending_release", None)
-        self.state.pop("bootstrap_target", None)
         self.state["version"] = record["version"]
         if was_pending:
             self._record_owned(self.state, snapshot=record,
@@ -401,8 +452,25 @@ class Installation:
             or (self.pending_release == self.release
                 and self.state.get("version") == manifest["version"])
         )
-        if self.state.get("pending") or committed_candidate:
+        if self.state.get("pending"):
             self.rollback()
+        elif committed_candidate:
+            if self.state.get("previous"):
+                self.rollback()
+            else:
+                committed_release = (
+                    Path(self.state["release"]) if self.state.get("release") else self.release
+                )
+                self._verify_installed_matches_release(committed_release)
+                self.scheduler.healthy(
+                    self.host, self.recovery_probe(str(committed_release)), ""
+                )
+                print(
+                    f"recover_pending on {self.host['name']}: committed bootstrap release "
+                    f"{self.state.get('version')} is signed and healthy with no previous "
+                    f"snapshot to restore; clearing pending fence without rollback",
+                    file=sys.stderr, flush=True,
+                )
         else:
             # The controller may lose the SSH connection before this host
             # reaches its snapshot, or after it has already restored safely.
@@ -414,11 +482,19 @@ class Installation:
             except (subprocess.CalledProcessError, RuntimeError):
                 if not self._can_bootstrap():
                     raise
-                print(
-                    f"WARNING: recover_pending on {self.host['name']} found unsigned/ad-hoc "
-                    f"baseline {binary} before snapshot creation",
-                    file=sys.stderr, flush=True,
-                )
+                self._verify_bootstrap_rollback_files(binary)
+                if self.state.get("bootstrap_rollback"):
+                    print(
+                        f"WARNING: recover_pending on {self.host['name']} verified unsigned/ad-hoc "
+                        f"baseline {binary} against recorded bootstrap rollback checksums",
+                        file=sys.stderr, flush=True,
+                    )
+                else:
+                    print(
+                        f"WARNING: recover_pending on {self.host['name']} found unsigned/ad-hoc "
+                        f"baseline {binary} before snapshot creation",
+                        file=sys.stderr, flush=True,
+                    )
             self.scheduler.healthy(self.host, self.recovery_probe(self.state.get("release")), "")
 
     def cleanup(self):
