@@ -145,3 +145,279 @@ fn in_review_revision_redispatch_refuses_when_the_chain_roots_pr_is_closed() {
     assert!(fx.executions(&revision).is_empty());
     assert!(fx.actions(&revision).is_empty());
 }
+
+/// Seed the exact retained merge-queue CI reconciliation shape:
+/// parent `in_review` without `blocked_reason`, `ci_required_state = 'fail'`,
+/// active merge authorization on `head_sha`, pending `merge_queue_rebounce`
+/// remediation, and its automatic `ci-fix:` revision parked in backlog
+/// (`todo`, `autostart = 0`) after a cancelled implementation.
+struct StalledMergeQueueRemediation {
+    parent: String,
+    ci_fix: String,
+    attempt_id: String,
+    merge_intent: boss_protocol::MergeIntent,
+}
+
+impl StalledMergeQueueRemediation {
+    fn pr_url(&self) -> &str {
+        &self.merge_intent.pr_url
+    }
+
+    fn head_sha(&self) -> &str {
+        self.merge_intent
+            .approved_head_sha
+            .as_deref()
+            .expect("approved head sha set")
+    }
+}
+
+fn seed_stalled_merge_queue_remediation(fx: &Fx) -> StalledMergeQueueRemediation {
+    let head_sha = "02b788cc3c7c1fd3c891842799f6a80093838c30".to_owned();
+    let parent = fx.pr_item("Merge-queue stalled PR", "fail");
+    let pr_url = fx.task(&parent).pr_url.expect("pr_item binds a PR");
+    let merge_intent = fx.db.record_merge_intent(&parent, &pr_url, Some(&head_sha)).unwrap();
+    fx.sql(&format!(
+        "UPDATE tasks SET pr_head_sha = '{head_sha}', pr_mergeable_state = 'mergeable' WHERE id = '{parent}'"
+    ));
+    let attempt = fx
+        .db
+        .insert_ci_remediation_with_queue_base(
+            CiRemediationInsertInput {
+                product_id: fx.product.clone(),
+                work_item_id: parent.clone(),
+                pr_url: pr_url.clone(),
+                pr_number: 4355,
+                head_branch: "feature".into(),
+                head_sha_at_trigger: format!("mq:{head_sha}"),
+                attempt_kind: "fix".into(),
+                consumes_budget: 1,
+                failed_checks: json!([{
+                    "name": "buildkite/mono/bazel-build-test",
+                    "conclusion": "FAILURE",
+                    "target_url": "https://buildkite.com/flunge/mono/builds/32631#failed-job"
+                }])
+                .to_string(),
+                failure_kind: "merge_queue_rebounce".into(),
+                before_commit_sha: Some("a".repeat(40)),
+            },
+            Some(&"b".repeat(40)),
+        )
+        .unwrap()
+        .unwrap();
+    let ci_fix = fx.revision_of(&parent, "Fix failing CI: bazel-build-test", "todo");
+    fx.sql(&format!(
+        "UPDATE tasks SET autostart = 0, created_via = 'ci-fix:{}', last_status_actor = 'engine' WHERE id = '{ci_fix}';
+         UPDATE ci_remediations SET revision_task_id = '{ci_fix}' WHERE id = '{}';",
+        attempt.id, attempt.id
+    ));
+    fx.db.record_ci_failure_in_flight(&parent, &attempt.id).unwrap();
+    fx.db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&ci_fix)
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Cancelled)
+                .build(),
+        )
+        .unwrap();
+    StalledMergeQueueRemediation {
+        parent,
+        ci_fix,
+        attempt_id: attempt.id,
+        merge_intent,
+    }
+}
+
+#[test]
+fn in_review_ci_remediation_redispatch_restarts_stalled_ci_fix_without_review_loop() {
+    let fx = fx();
+    let s = seed_stalled_merge_queue_remediation(&fx);
+
+    // 1. Clean PR-head checks must NEVER clear a genuine queue-side failure.
+    assert!(
+        matches!(
+            fx.db.clear_resolved_pr_signal(&s.parent, s.pr_url(), true).unwrap(),
+            ClearResolvedSignal::QueueSideUnresolved { .. }
+        ),
+        "head-CI clean must retain an unresolved merge-queue failure"
+    );
+
+    // 2. Progression nominates the parent as S6_ci_failure (not the backlog revision).
+    let parent_clauses = fx.db.progression_clauses(&s.parent).unwrap().unwrap();
+    assert_eq!(parent_clauses.stuck_kind.as_deref(), Some("S6_ci_failure"));
+    assert!(parent_clauses.no_live_work);
+    assert!(parent_clauses.no_inflight_ladder);
+    let rev_clauses = fx.db.progression_clauses(&s.ci_fix).unwrap().unwrap();
+    assert_eq!(rev_clauses.stuck_kind, None);
+
+    // 3. Progression redispatch restarts the stalled CI-fix revision instead of
+    //    spawning a PR review on the parent.
+    let run1 = fx.run(&s.parent, FINGERPRINT, "S6_ci_failure");
+    let restarted_exec_id = fx.applied(
+        &run1,
+        ProposalKind::Redispatch,
+        json!({"brief_addendum": "Verify merge-queue failure on rebased tree."}),
+    );
+    let restarted = fx.db.get_execution(&restarted_exec_id).unwrap();
+    assert_eq!(restarted.kind, ExecutionKind::RevisionImplementation);
+    assert_eq!(restarted.work_item_id, s.ci_fix);
+    assert_eq!(restarted.status, ExecutionStatus::Ready);
+    assert_eq!(restarted.pr_url.as_deref(), Some(s.pr_url()));
+    assert_eq!(fx.created_via(&restarted_exec_id), Some(format!("progression:{run1}")));
+    assert!(
+        fx.task(&s.ci_fix)
+            .description
+            .contains("Verify merge-queue failure on rebased tree."),
+        "brief_addendum must reach the restarted CI-fix revision"
+    );
+    assert!(
+        fx.executions(&s.parent)
+            .iter()
+            .all(|e| e.kind != ExecutionKind::PrReview),
+        "redispatch must not spawn a PR review for S6_ci_failure"
+    );
+    assert_eq!(
+        fx.db.get_ci_remediation(&s.attempt_id).unwrap().unwrap().status,
+        "pending",
+        "restarting the revision must retain the queue remediation until verified"
+    );
+
+    // 4. Even if the restarted revision fails/cancels and a clean PR review
+    //    completes on the parent in between, the redispatch bound stays spent
+    //    (eliminating the review-only retry loop).
+    fx.sql(&format!(
+        "UPDATE work_executions SET status = 'failed' WHERE id = '{restarted_exec_id}'"
+    ));
+    let review_exec = fx
+        .db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&s.parent)
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Completed)
+                .build(),
+        )
+        .unwrap();
+    fx.sql(&format!(
+        "UPDATE work_executions SET created_at = CAST(created_at AS INTEGER) + 10 WHERE id = '{}'",
+        review_exec.id
+    ));
+    let run2 = fx.run(&s.parent, "fp-2", "S6_ci_failure");
+    let refusal = fx.refused(&run2, ProposalKind::Redispatch, json!({}));
+    assert!(
+        refusal.contains("redispatch"),
+        "a completed PR review must not reset the S6_ci_failure redispatch bound: {refusal}"
+    );
+
+    // 5. Once the restarted CI-fix revision delivers valid merge-queue
+    //    verification evidence under existing merge authorization, the
+    //    remediation retires and ordinary queue continuation can proceed.
+    fx.sql(&format!(
+        "UPDATE work_executions SET status = 'running' WHERE id = '{restarted_exec_id}'"
+    ));
+    let evidence = json!({
+        "outcome": "delivered",
+        "summary": "Verified buildkite/mono/bazel-build-test on rebased origin/main; disk exhaustion did not reproduce.",
+        "queue_ci_evidence": {
+            "main_sha": "c".repeat(40),
+            "verified_head_sha": s.head_sha(),
+            "queue_sha": "a".repeat(40),
+            "queue_base_sha": "b".repeat(40),
+            "runs": [{
+                "check_name": "buildkite/mono/bazel-build-test",
+                "source_url": "https://buildkite.com/flunge/mono/builds/32631#failed-job",
+                "command": "bazel test //tools/boss/engine/...",
+                "exit_code": 0,
+                "output": "PASSED",
+                "coverage": "full job verification on rebased tree"
+            }]
+        }
+    });
+    let delivered = done(&fx, &restarted_exec_id, evidence, "deliver-verified-queue");
+    assert_eq!(
+        delivered.proposal.state,
+        ProposalState::Applied,
+        "{:?}",
+        delivered.proposal.decision_reason
+    );
+    fx.sql(&format!(
+        "UPDATE work_executions SET status = 'completed' WHERE id = '{restarted_exec_id}'"
+    ));
+    let retired = fx.db.get_ci_remediation(&s.attempt_id).unwrap().unwrap();
+    assert_eq!(retired.status, "abandoned");
+    assert_eq!(retired.failure_reason.as_deref(), Some("verified_requeue"));
+    assert_eq!(retired.head_sha_after.as_deref(), Some(s.head_sha()));
+    assert!(
+        fx.db.active_blocked_signals(&s.parent).unwrap().is_empty(),
+        "ci_failure signal clears once verified queue delivery retires the remediation"
+    );
+    assert!(
+        !fx.db.merge_intent_repair_pending(&s.merge_intent).unwrap(),
+        "merge intent is no longer held waiting on repair"
+    );
+    assert!(
+        fx.db.merge_intent_repaired_head(&s.merge_intent, s.head_sha()).unwrap(),
+        "standing merge authorization recognizes the verified head for ordinary queue re-submission"
+    );
+}
+
+#[test]
+fn in_review_ci_failure_redispatch_refuses_instead_of_spawning_review_when_no_stalled_revision_exists() {
+    let fx = fx();
+    // Case A: active ci_remediation with no linked revision.
+    let s = seed_stalled_merge_queue_remediation(&fx);
+    fx.sql(&format!(
+        "UPDATE ci_remediations SET revision_task_id = NULL WHERE id = '{}'",
+        s.attempt_id
+    ));
+    let run = fx.run(&s.parent, FINGERPRINT, "S6_ci_failure");
+    let refusal = fx.refused(&run, ProposalKind::Redispatch, json!({}));
+    assert!(
+        refusal.contains("restarting PR review will not reconcile CI failure"),
+        "{refusal}"
+    );
+    assert!(fx.executions(&s.parent).is_empty());
+
+    // Case B: no active ci_remediation, but item is in_review with S6_ci_failure.
+    fx.sql(&format!(
+        "UPDATE ci_remediations SET status = 'failed' WHERE id = '{}'",
+        s.attempt_id
+    ));
+    let run2 = fx.run(&s.parent, "fp-2", "S6_ci_failure");
+    let refusal2 = fx.refused(&run2, ProposalKind::Redispatch, json!({}));
+    assert!(
+        refusal2.contains("restarting PR review will not reconcile CI failure"),
+        "{refusal2}"
+    );
+    assert!(fx.executions(&s.parent).is_empty());
+}
+
+#[test]
+fn in_review_ci_remediation_redispatch_respects_closed_pr_and_revision_holds() {
+    for state in [PrOpenState::ClosedUnmerged, PrOpenState::Merged] {
+        let mut fx = fx();
+        let s = seed_stalled_merge_queue_remediation(&fx);
+        let run = fx.run(&s.parent, FINGERPRINT, "S6_ci_failure");
+        fx.checker = FakePrStateChecker::always(state);
+        let refusal = fx.refused(&run, ProposalKind::Redispatch, json!({}));
+        assert!(
+            refusal.contains("closed") || refusal.contains("merged"),
+            "closed/merged PR must refuse atomically: {refusal}"
+        );
+        assert!(fx.executions(&s.parent).is_empty());
+        assert_eq!(fx.executions(&s.ci_fix).len(), 1);
+    }
+
+    // Parked CI-fix revision refuses instead of falling back to PR review.
+    let fx = fx();
+    let s = seed_stalled_merge_queue_remediation(&fx);
+    fx.sql(&format!(
+        "UPDATE tasks SET parked_at = '1', parked_by = 'human' WHERE id = '{}'",
+        s.ci_fix
+    ));
+    let run = fx.run(&s.parent, FINGERPRINT, "S6_ci_failure");
+    let refusal = fx.refused(&run, ProposalKind::Redispatch, json!({}));
+    assert!(refusal.contains("parked"), "{refusal}");
+    assert!(fx.executions(&s.parent).is_empty());
+    assert_eq!(fx.executions(&s.ci_fix).len(), 1);
+}

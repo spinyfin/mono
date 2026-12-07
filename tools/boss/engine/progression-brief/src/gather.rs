@@ -174,33 +174,51 @@ pub fn gather_progression_brief(db: &WorkDb, work_item_id: &str) -> Result<Progr
 }
 
 /// One redispatch per item and stuck kind, reset by any completed work run on
-/// that item, including work started by progression.
+/// that item, including work started by progression. A completed `pr_review`
+/// resets only a review redispatch, matching
+/// `progression_verb_effects::redispatch_bound`.
 pub(crate) fn redispatch_remaining(
     db: &WorkDb,
     executions: &[ExecutionDiagnosis],
     item: &str,
     kind: &str,
 ) -> Result<u32> {
+    let mut completed_review_seen = false;
     for row in executions
         .iter()
         .rev()
         .filter(|row| row.work_item_id == item && row.kind != ExecutionKind::Progression.as_str())
     {
-        if row.status == "completed" {
-            return Ok(1);
-        }
-        if let Some(origin) = row
+        let minted = row
             .created_via
             .as_deref()
             .and_then(|via| via.strip_prefix("progression:"))
-            && executions.iter().any(|producer| {
-                producer.id == origin
-                    && producer.work_item_id == item
-                    && producer.kind == ExecutionKind::Progression.as_str()
-            })
-            && db.get_metadata(&format!("progression.stuck_kind.{origin}"))?.as_deref() == Some(kind)
-        {
-            return Ok(0);
+            .is_some_and(|origin| {
+                executions.iter().any(|producer| {
+                    producer.id == origin
+                        && producer.work_item_id == item
+                        && producer.kind == ExecutionKind::Progression.as_str()
+                }) && db
+                    .get_metadata(&format!("progression.stuck_kind.{origin}"))
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    == Some(kind)
+            });
+        if row.status == "completed" {
+            if row.kind == ExecutionKind::PrReview.as_str() {
+                if minted {
+                    return Ok(1);
+                }
+                completed_review_seen = true;
+                continue;
+            }
+            return Ok(1);
+        }
+        if minted {
+            return Ok(u32::from(
+                completed_review_seen && row.kind == ExecutionKind::PrReview.as_str(),
+            ));
         }
     }
     Ok(1)

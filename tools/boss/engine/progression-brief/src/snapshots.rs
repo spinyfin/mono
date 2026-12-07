@@ -995,10 +995,38 @@ fn redispatch_allowance_is_per_item_and_kind_and_resets_on_completed_work() {
     }
     assert_eq!(
         remaining(
-            &[spent, run("target", "progression", "completed", None)],
+            &[spent.clone(), run("target", "progression", "completed", None)],
             "S7_worker_failed"
         ),
         0
+    );
+    assert_eq!(
+        remaining(
+            &[spent, run("target", "pr_review", "completed", None)],
+            "S7_worker_failed"
+        ),
+        0,
+        "a completed PR review must not reset a non-review redispatch allowance"
+    );
+    f.db.set_metadata("progression.stuck_kind.review_redispatch", "S16_review_churn")
+        .unwrap();
+    let mut review_producer = run("target", "progression", "completed", None);
+    review_producer.id = "review_redispatch".into();
+    let failed_review = run("target", "pr_review", "failed", Some("progression:review_redispatch"));
+    assert_eq!(
+        crate::gather::redispatch_remaining(
+            &f.db,
+            &[
+                review_producer,
+                failed_review,
+                run("target", "pr_review", "completed", None),
+            ],
+            "target",
+            "S16_review_churn",
+        )
+        .unwrap(),
+        1,
+        "a completed PR review still resets a review-churn redispatch allowance"
     );
 }
 
