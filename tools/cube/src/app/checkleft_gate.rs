@@ -143,11 +143,14 @@ pub(super) fn run_checkleft_gate_impl(
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
     args.push("run".to_string());
-    // Explicitly clear CHECKS_PR_DESCRIPTION (when None) and Bazel's
-    // `bazel run` directory variables: checkleft honours
-    // BUILD_WORKING_DIRECTORY over cwd, so an inherited variable (for example
-    // from a `bazel run`-launched Boss engine or wrapper) would silently run
-    // checkleft against a different checkout instead of `cwd`.
+    // Explicitly clear CHECKS_PR_DESCRIPTION rather than merely not-setting it
+    // when `pr_description` is `None`: an inherited CHECKS_PR_DESCRIPTION in
+    // cube's environment would silently override checkleft's own branch->PR
+    // lookup. Also clear Bazel's `bazel run` directory variables because
+    // checkleft honours BUILD_WORKING_DIRECTORY over cwd, so an inherited
+    // variable (for example from a `bazel run`-launched Boss engine or
+    // wrapper) would silently run checkleft against a different checkout
+    // instead of `cwd`.
     let env = pr_description
         .map(|pr_description| vec![("CHECKS_PR_DESCRIPTION".to_string(), pr_description.to_string())])
         .unwrap_or_default();

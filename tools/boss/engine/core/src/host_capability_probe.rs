@@ -225,7 +225,7 @@ fn local_driver_override_path(binary: &str) -> Option<std::path::PathBuf> {
     None
 }
 
-fn is_executable_file(path: &std::path::Path) -> bool {
+pub(crate) fn is_executable_file(path: &std::path::Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };
