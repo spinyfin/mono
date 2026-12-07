@@ -11,15 +11,17 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use boss_ci_log_reader::failure_detail::parse_job;
 use boss_ci_log_reader::transient::{JobEvidence, LOG_TAIL_LINES, Verdict, classify_job, clean_buildkite_log};
-use boss_ci_log_reader::{
-    BuildkiteBuild, BuildkiteJob, CiLogReader, parse_buildkite_build_id, parse_buildkite_job_id, tail_lines,
-};
+use boss_ci_log_reader::{BuildkiteBuild, BuildkiteJob, CiLogReader, parse_buildkite_build_id, tail_lines};
 use boss_github::{CiProvider, RequiredCheckFailure, pr_url};
 use boss_protocol::{
     CiFailureClassification, CiJobFailureClassification, CiJobLogExcerpt, CiJobRetryReceipt, CiJobTargetDetail,
     FrontendEvent, FrontendRequest, GatekeeperRefusal,
 };
 use boss_work_db::gatekeeper_guard::{GatekeeperBinding, GatekeeperError};
+
+use boss_ci_log_reader::{
+    follow_retry_chain, is_in_flight_or_passed_state, is_terminal_failure_state, parse_retry_job_id,
+};
 
 use super::*;
 
@@ -180,34 +182,6 @@ fn fallback_stored_failures(work_db: &WorkDb, pr_url: &str, head_sha: Option<&st
         }
     }
     out
-}
-
-fn is_terminal_failure_state(state: &str) -> bool {
-    matches!(state, "failed" | "timed_out" | "expired" | "canceled" | "cancelled")
-}
-
-fn is_in_flight_or_passed_state(state: &str) -> bool {
-    matches!(
-        state,
-        "scheduled" | "assigned" | "accepted" | "running" | "waiting" | "passed" | "soft_failed"
-    )
-}
-
-fn follow_retry_chain<'a>(build: &'a BuildkiteBuild, start_job_id: &str) -> Option<&'a BuildkiteJob> {
-    let mut current = build.job(start_job_id)?;
-    let mut hops = 0usize;
-    while current.retry.superseded && hops < 16 {
-        let Some(next) = build
-            .jobs
-            .iter()
-            .find(|j| j.retry.source_job_id.as_deref() == Some(current.id.as_str()))
-        else {
-            break;
-        };
-        current = next;
-        hops += 1;
-    }
-    Some(current)
 }
 
 fn selector_matches_check(failure: &RequiredCheckFailure, selector: &str) -> bool {
@@ -382,14 +356,24 @@ async fn resolve_target_job(
             else {
                 continue;
             };
-            if let Some(job) = build
+            let matches: Vec<_> = build
                 .jobs
                 .iter()
-                .find(|j| !j.retry.superseded && selector_matches_bk_job(j, sel))
+                .filter(|j| !j.retry.superseded && selector_matches_bk_job(j, sel))
                 .cloned()
-            {
+                .collect();
+            if matches.len() > 1 {
+                bail!("job selector `{sel}` matched multiple Buildkite jobs; specify a unique job id");
+            }
+            if let Some(job) = matches.into_iter().next() {
+                if found.as_ref().is_some_and(
+                    |(_, _, prior): &(RequiredCheckFailure, Option<BuildkiteBuild>, Option<BuildkiteJob>)| {
+                        prior.as_ref().is_some_and(|prior| prior.id != job.id)
+                    },
+                ) {
+                    bail!("job selector `{sel}` matched multiple Buildkite jobs");
+                }
                 found = Some((candidate.clone(), Some(build), Some(job)));
-                break;
             }
         }
         match found {
@@ -424,24 +408,29 @@ async fn resolve_target_job(
             (raw_id.to_owned(), None)
         }
     } else if let Some(ref b) = preloaded_build {
-        let picked = b
+        let selectors = [
+            job_selector,
+            failure.job_key.as_deref(),
+            Some(failure.name.as_str()),
+            failure.name.rsplit_once('/').map(|(_, suffix)| suffix),
+        ];
+        let matches: Vec<_> = b
             .jobs
             .iter()
-            .find(|j| {
+            .filter(|j| {
                 !j.retry.superseded
                     && is_terminal_failure_state(&j.outcome.state)
-                    && failure
-                        .job_key
-                        .as_deref()
-                        .is_none_or(|key| j.step_key.as_deref() == Some(key))
+                    && selectors.iter().flatten().any(|sel| selector_matches_bk_job(j, sel))
             })
-            .or_else(|| {
-                b.jobs
-                    .iter()
-                    .find(|j| !j.retry.superseded && is_terminal_failure_state(&j.outcome.state))
-            })
-            .cloned()
-            .ok_or_else(|| anyhow!("no failed Buildkite script job found for check `{}`", failure.name))?;
+            .collect();
+        if matches.len() != 1 {
+            bail!(
+                "check `{}` matched {} failed Buildkite jobs; specify a unique job id or step key",
+                failure.name,
+                matches.len()
+            );
+        }
+        let picked = matches[0].clone();
         (picked.id.clone(), Some(picked))
     } else {
         bail!(
@@ -540,18 +529,6 @@ fn classify_resolved_job(
             .evidence(reason)
             .build(),
     }
-}
-
-fn parse_retry_job_id(stdout: &str) -> Option<String> {
-    if let Some(id) = parse_buildkite_job_id(stdout.trim()) {
-        return Some(id);
-    }
-    for token in stdout.split_whitespace() {
-        if let Some(id) = parse_buildkite_job_id(token) {
-            return Some(id);
-        }
-    }
-    None
 }
 
 pub(super) async fn handle_read_ci_job_log(ctx: Dispatch, req: FrontendRequest) {
@@ -854,6 +831,19 @@ pub(super) async fn handle_bg_retry_ci_job(
         }
     };
 
+    if resolved
+        .job_record
+        .as_ref()
+        .and_then(|job| job.step_key.as_deref())
+        .is_none_or(|key| key.trim().is_empty())
+    {
+        reject(
+            GatekeeperRefusal::InvalidResolution,
+            "Background retries require Buildkite metadata with a stable step key.".to_owned(),
+        );
+        return;
+    }
+
     // Validate active-event PR scope and rate limit BEFORE touching Buildkite.
     if let Err(err) = ctx
         .work_db
@@ -919,10 +909,49 @@ pub(super) async fn handle_bg_retry_ci_job(
         return;
     }
 
+    let evidence = classification
+        .evidence
+        .clone()
+        .or_else(|| classification.signal_label.clone())
+        .unwrap_or_else(|| "infrastructure failure".to_owned());
+
+    let detail = serde_json::json!({
+        "pr_url": pr_url,
+        "head_sha": ci.head_sha,
+        "job_key": resolved.job_key,
+        "job_name": resolved.job_name,
+        "job_id": resolved.job_id,
+        "build_id": resolved.build_id,
+        "verdict": classification.verdict,
+        "classification_source": classification.source,
+        "matched_signature": classification.matched_signature,
+        "signal_label": classification.signal_label,
+        "evidence": evidence,
+        "reason": reason,
+    });
+
+    let action_id = match ctx
+        .work_db
+        .reserve_gatekeeper_ci_retry(&binding, &pr_url, &resolved.job_key, detail.clone())
+    {
+        Ok(id) => id,
+        Err(err) => {
+            send_gatekeeper_error(&ctx, &binding, err);
+            return;
+        }
+    };
+
     let provider_output =
         match tokio::time::timeout(PROVIDER_CALL_TIMEOUT, resolved.reader.retry_job(&resolved.job_id)).await {
             Ok(Ok(out)) => out,
             Ok(Err(err)) => {
+                if let Err(audit_err) = ctx.work_db.complete_gatekeeper_ci_retry(
+                    &action_id,
+                    serde_json::json!({"status": "failed", "error": format!("{err:#}")}),
+                ) {
+                    send_work_error(&ctx.sink, &ctx.request_id, &audit_err);
+                    return;
+                }
                 send_work_error(&ctx.sink, &ctx.request_id, &err);
                 return;
             }
@@ -937,38 +966,13 @@ pub(super) async fn handle_bg_retry_ci_job(
         };
 
     let retry_job_id = parse_retry_job_id(&provider_output);
-    let evidence = classification
-        .evidence
-        .clone()
-        .or_else(|| classification.signal_label.clone())
-        .unwrap_or_else(|| "infrastructure failure".to_owned());
-
-    let detail = serde_json::json!({
-        "pr_url": pr_url,
-        "head_sha": ci.head_sha,
-        "job_key": resolved.job_key,
-        "job_name": resolved.job_name,
-        "job_id": resolved.job_id,
-        "build_id": resolved.build_id,
-        "retry_job_id": retry_job_id,
-        "verdict": classification.verdict,
-        "classification_source": classification.source,
-        "matched_signature": classification.matched_signature,
-        "signal_label": classification.signal_label,
-        "evidence": evidence,
-        "reason": reason,
-    });
-
-    let action_id = match ctx
-        .work_db
-        .record_gatekeeper_ci_retry(&binding, &pr_url, &resolved.job_key, detail.clone())
-    {
-        Ok(id) => id,
-        Err(err) => {
-            send_gatekeeper_error(&ctx, &binding, err);
-            return;
-        }
-    };
+    if let Err(err) = ctx.work_db.complete_gatekeeper_ci_retry(
+        &action_id,
+        serde_json::json!({"status": "succeeded", "retry_job_id": retry_job_id}),
+    ) {
+        send_work_error(&ctx.sink, &ctx.request_id, &err);
+        return;
+    }
 
     boss_engine_runtime::audit::record_event(
         "bg_coordinator_ci_job_retried",

@@ -47,6 +47,25 @@ pub(crate) fn load_event(conn: &Connection, id: &str) -> Result<GatekeeperEvent>
     .ok_or_else(|| refuse(GatekeeperRefusal::EventRequired, "No active gatekeeper event exists."))
 }
 
+pub(crate) fn check_active_turn(event: &GatekeeperEvent, binding: &GatekeeperBinding) -> Result<()> {
+    if event.disposition == Some(GatekeeperDisposition::SupersededByOperator) {
+        return Err(refuse(
+            GatekeeperRefusal::SupersededByOperator,
+            "A human or interactive coordinator edit superseded this event.",
+        ));
+    }
+    if event.state != GatekeeperEventState::Evaluating
+        || binding.spawn_token.is_empty()
+        || event.coordinator_spawn_token.as_deref() != Some(binding.spawn_token.as_str())
+    {
+        return Err(refuse(
+            GatekeeperRefusal::EventRequired,
+            "The event is not evaluating in the current coordinator session.",
+        ));
+    }
+    Ok(())
+}
+
 /// Mutations may affect the asking item or the one item this event created.
 /// Existing shared prerequisites can be linked, but not silently rewritten.
 pub(crate) fn scoped_task(conn: &Connection, event: &GatekeeperEvent, id: &str) -> Result<Task> {
@@ -102,21 +121,7 @@ impl WorkDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let event = load_event(&tx, &binding.event_id)?;
-        if event.disposition == Some(GatekeeperDisposition::SupersededByOperator) {
-            return Err(refuse(
-                GatekeeperRefusal::SupersededByOperator,
-                "A human or interactive coordinator edit superseded this event.",
-            ));
-        }
-        if event.state != GatekeeperEventState::Evaluating
-            || binding.spawn_token.is_empty()
-            || event.coordinator_spawn_token.as_deref() != Some(binding.spawn_token.as_str())
-        {
-            return Err(refuse(
-                GatekeeperRefusal::EventRequired,
-                "The event is not evaluating in the current coordinator session.",
-            ));
-        }
+        check_active_turn(&event, binding)?;
         let task = query_task(&tx, &event.work_item_id)?;
         if task.as_ref().is_none_or(|task| {
             task.deleted_at.is_some() || task_description_sha256(&task.description) != event.task_description_sha256

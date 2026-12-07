@@ -73,7 +73,7 @@ fn fail_reply(op: &str, event: FrontendEvent) -> Result<()> {
             bail!("{op} refused ({reason:?}): {message}")
         }
         FrontendEvent::GatekeeperSupersededByOperator { event_id } => {
-            bail!("{op} refused: gatekeeper event {event_id} was superseded by operator")
+            bail!("{op} refused: gatekeeper event {event_id} was superseded by human")
         }
         FrontendEvent::WorkerTierDenied { denial } => {
             bail!("{op} denied ({:?}): {}", denial.reason, denial.message)

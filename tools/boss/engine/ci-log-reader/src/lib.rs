@@ -1209,6 +1209,50 @@ pub async fn retry_buildkite_job(binary: &str, job_id: &str) -> Result<String> {
     Ok(out.trim().to_owned())
 }
 
+/// Whether Buildkite reports a terminal job failure.
+pub fn is_terminal_failure_state(state: &str) -> bool {
+    matches!(state, "failed" | "timed_out" | "expired" | "canceled" | "cancelled")
+}
+
+/// Whether retrying would duplicate work or rerun a successful job.
+pub fn is_in_flight_or_passed_state(state: &str) -> bool {
+    matches!(
+        state,
+        "scheduled" | "assigned" | "accepted" | "running" | "waiting" | "passed" | "soft_failed"
+    )
+}
+
+/// Follow retry lineage to its newest known job, bounded to 16 hops.
+pub fn follow_retry_chain<'a>(build: &'a BuildkiteBuild, start_job_id: &str) -> Option<&'a BuildkiteJob> {
+    let mut current = build.job(start_job_id)?;
+    let mut hops = 0usize;
+    while current.retry.superseded && hops < 16 {
+        let Some(next) = build
+            .jobs
+            .iter()
+            .find(|j| j.retry.source_job_id.as_deref() == Some(current.id.as_str()))
+        else {
+            break;
+        };
+        current = next;
+        hops += 1;
+    }
+    Some(current)
+}
+
+/// Extract the retried job id from CLI output containing a Buildkite URL.
+pub fn parse_retry_job_id(stdout: &str) -> Option<String> {
+    if let Some(id) = parse_buildkite_job_id(stdout.trim()) {
+        return Some(id);
+    }
+    for token in stdout.split_whitespace() {
+        if let Some(id) = parse_buildkite_job_id(token) {
+            return Some(id);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

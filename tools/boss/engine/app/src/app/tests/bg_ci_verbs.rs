@@ -32,10 +32,19 @@ impl MergeProbe for StubMergeProbe {
 }
 
 struct StubCiLogReader {
+    behavior: Arc<ReaderBehavior>,
     log: String,
     build: Option<BuildkiteBuild>,
     retry_calls: Arc<AtomicUsize>,
     retried_job_ids: Arc<StdMutex<Vec<String>>>,
+}
+
+#[derive(Default)]
+struct ReaderBehavior {
+    metadata_missing: std::sync::atomic::AtomicBool,
+    retry_delay: bool,
+    retry_error: bool,
+    on_retry: StdMutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 #[async_trait]
@@ -49,12 +58,23 @@ impl CiLogReader for StubCiLogReader {
     }
 
     async fn read_build_record(&self) -> anyhow::Result<Option<BuildkiteBuild>> {
+        anyhow::ensure!(
+            !self.behavior.metadata_missing.load(Ordering::SeqCst),
+            "metadata unavailable"
+        );
         Ok(self.build.clone())
     }
 
     async fn retry_job(&self, job_id: &str) -> anyhow::Result<String> {
         self.retry_calls.fetch_add(1, Ordering::SeqCst);
         self.retried_job_ids.lock().unwrap().push(job_id.to_owned());
+        if let Some(hook) = &*self.behavior.on_retry.lock().unwrap() {
+            hook();
+        }
+        if self.behavior.retry_delay {
+            tokio::time::sleep(std::time::Duration::from_secs(21)).await;
+        }
+        anyhow::ensure!(!self.behavior.retry_error, "provider refused retry");
         Ok(format!("https://buildkite.com/spinyfin/mono/builds/500#{job_id}-retry"))
     }
 
@@ -128,6 +148,16 @@ struct BgCiFixture {
 
 impl BgCiFixture {
     fn new(log: &str, exit_status: i64, failures: Vec<RequiredCheckFailure>, jobs: Vec<BuildkiteJob>) -> Self {
+        Self::with_behavior(log, exit_status, failures, jobs, Arc::new(ReaderBehavior::default()))
+    }
+
+    fn with_behavior(
+        log: &str,
+        exit_status: i64,
+        failures: Vec<RequiredCheckFailure>,
+        jobs: Vec<BuildkiteJob>,
+        behavior: Arc<ReaderBehavior>,
+    ) -> Self {
         let pr_url = "https://github.com/spinyfin/mono/pull/42".to_owned();
         let other_pr_url = "https://github.com/spinyfin/mono/pull/99".to_owned();
         let mut probes = std::collections::HashMap::new();
@@ -148,6 +178,7 @@ impl BgCiFixture {
             merge_probe: Some(Arc::new(StubMergeProbe { probes })),
             ci_log_reader: Some(Arc::new(move |_provider, _url| {
                 Box::new(StubCiLogReader {
+                    behavior: behavior.clone(),
                     log: log_owned.clone(),
                     build: build.clone(),
                     retry_calls: calls_for_factory.clone(),
@@ -466,19 +497,19 @@ async fn kill_switch_blocks_bg_ci_verbs_and_scope_blocks_unrelated_pr() {
     assert_eq!(denied_retry["type"], "worker_tier_denied", "{denied_retry}");
     assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 0);
 
-    // Non-background operator can still read & retry even with the bg kill-switch off.
+    // Non-background caller can still read & retry even with the bg kill-switch off.
     fx.state.set_bg_coordinator_pid(None);
-    let operator_read = fx.send(json!({"type": "read_ci_job_log", "pr": "mono#42"})).await;
-    assert_eq!(operator_read["type"], "ci_job_log", "{operator_read}");
-    let operator_retry = fx
+    let caller_read = fx.send(json!({"type": "read_ci_job_log", "pr": "mono#42"})).await;
+    assert_eq!(caller_read["type"], "ci_job_log", "{caller_read}");
+    let caller_retry = fx
         .send(json!({
             "type": "retry_ci_job",
             "pr": "mono#42",
             "job": "bazel-build-test",
-            "reason": "operator retry"
+            "reason": "non-background retry"
         }))
         .await;
-    assert_eq!(operator_retry["type"], "ci_job_retried", "{operator_retry}");
+    assert_eq!(caller_retry["type"], "ci_job_retried", "{caller_retry}");
     assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 1);
 }
 
@@ -554,4 +585,173 @@ async fn bg_retry_reuses_stored_ci_failure_classification_verdict() {
         .await;
     assert_eq!(retry_reply["type"], "ci_job_retried", "{retry_reply}");
     assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 1);
+}
+
+mod retry_safety {
+    use super::*;
+
+    fn fixture(behavior: Arc<ReaderBehavior>) -> BgCiFixture {
+        BgCiFixture::with_behavior(
+            DISK_FULL_LOG,
+            36,
+            vec![bk_failure("buildkite/mono/bazel-build-test", "job-disk")],
+            vec![bk_job("job-disk", "bazel-build-test", "rascal", 36)],
+            behavior,
+        )
+    }
+
+    async fn retry(fx: &BgCiFixture) -> Value {
+        fx.send(json!({"type": "retry_ci_job", "pr": "mono#42", "job": "bazel-build-test", "reason": "Disk full"}))
+            .await
+    }
+
+    async fn resolve(fx: &BgCiFixture) -> Value {
+        fx.send(json!({"type": "resolve_gatekeeper_event", "event_id": "gk_ci", "decision_summary": "Retry handled CI", "resolution": {"outcome": "answer"}})).await
+    }
+
+    fn retry_status(fx: &BgCiFixture) -> String {
+        fx.state.work_db.connect().unwrap().query_row(
+        "SELECT json_extract(detail_json, '$.status') FROM gatekeeper_actions WHERE action_kind = 'retry_ci_job' AND gatekeeper_event_id = 'gk_ci'",
+        [], |row| row.get(0)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn timeout_after_acceptance_keeps_pending_reservation_and_blocks_resolution() {
+        let fx = fixture(Arc::new(ReaderBehavior {
+            retry_delay: true,
+            ..Default::default()
+        }));
+        let reply = retry(&fx).await;
+        assert_eq!(reply["type"], "work_error", "{reply}");
+        assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(retry_status(&fx), "pending");
+        assert_ne!(resolve(&fx).await["type"], "gatekeeper_event");
+        let again = retry(&fx).await;
+        assert!(again.to_string().contains("rate_limited"), "{again}");
+        assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn definite_provider_failure_records_failed_and_blocks_resolution() {
+        let fx = fixture(Arc::new(ReaderBehavior {
+            retry_error: true,
+            ..Default::default()
+        }));
+        assert_eq!(retry(&fx).await["type"], "work_error");
+        assert_eq!(retry_status(&fx), "failed");
+        assert_ne!(resolve(&fx).await["type"], "gatekeeper_event");
+    }
+
+    #[tokio::test]
+    async fn superseded_event_still_records_provider_success() {
+        let behavior = Arc::new(ReaderBehavior::default());
+        let fx = fixture(behavior.clone());
+        let db_path = fx.state.work_db.connect().unwrap().path().unwrap().to_owned();
+        *behavior.on_retry.lock().unwrap() = Some(Box::new(move || {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let status: String = conn.query_row("SELECT json_extract(detail_json, '$.status') FROM gatekeeper_actions WHERE gatekeeper_event_id = 'gk_ci' AND action_kind = 'retry_ci_job'", [], |row| row.get(0)).unwrap();
+            assert_eq!(status, "pending", "reservation must precede provider side effects");
+            conn.execute("UPDATE gatekeeper_events SET state = 'resolved', disposition = 'superseded_by_operator' WHERE id = 'gk_ci'", []).unwrap();
+        }));
+        let reply = retry(&fx).await;
+        assert_eq!(reply["type"], "ci_job_retried", "{reply}");
+        assert_eq!(retry_status(&fx), "succeeded");
+        assert_ne!(resolve(&fx).await["type"], "gatekeeper_event");
+    }
+
+    #[tokio::test]
+    async fn metadata_failure_cannot_change_rate_limit_identity() {
+        let behavior = Arc::new(ReaderBehavior::default());
+        let fx = fixture(behavior.clone());
+        behavior.metadata_missing.store(true, Ordering::SeqCst);
+        assert_ne!(retry(&fx).await["type"], "ci_job_retried");
+        behavior.metadata_missing.store(false, Ordering::SeqCst);
+        assert_eq!(retry(&fx).await["type"], "ci_job_retried");
+        behavior.metadata_missing.store(true, Ordering::SeqCst);
+        assert_ne!(retry(&fx).await["type"], "ci_job_retried");
+        behavior.metadata_missing.store(false, Ordering::SeqCst);
+        let again = retry(&fx).await;
+        assert!(again.to_string().contains("rate_limited"), "{again}");
+        assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn build_only_check_selects_second_job_and_rejects_unknown_key() {
+        let failure = RequiredCheckFailure::builder()
+            .name("buildkite/mono/second")
+            .conclusion("FAILURE")
+            .target_url("https://buildkite.com/spinyfin/mono/builds/500")
+            .provider(CiProvider::Buildkite)
+            .build();
+        let fx = BgCiFixture::new(
+            DISK_FULL_LOG,
+            36,
+            vec![failure],
+            vec![
+                bk_job("first-id", "first", "rascal", 36),
+                bk_job("second-id", "second", "rascal", 36),
+            ],
+        );
+        let reply = fx
+            .send(json!({"type": "retry_ci_job", "pr": "mono#42", "job": "second", "reason": "Disk full"}))
+            .await;
+        assert_eq!(reply["receipt"]["job_id"], "second-id", "{reply}");
+        assert_eq!(*fx.retried_job_ids.lock().unwrap(), vec!["second-id"]);
+        let ambiguous = RequiredCheckFailure::builder()
+            .name("buildkite/mono/shared")
+            .conclusion("FAILURE")
+            .target_url("https://buildkite.com/spinyfin/mono/builds/500")
+            .provider(CiProvider::Buildkite)
+            .build();
+        let ambiguous_fx = BgCiFixture::new(
+            DISK_FULL_LOG,
+            36,
+            vec![ambiguous],
+            vec![bk_job("a", "shared", "rascal", 36), bk_job("b", "shared", "rascal", 36)],
+        );
+        let reply = ambiguous_fx
+            .send(json!({"type": "retry_ci_job", "pr": "mono#42", "job": "shared", "reason": "Disk full"}))
+            .await;
+        assert!(reply.to_string().contains("matched 2"), "{reply}");
+        assert_eq!(ambiguous_fx.retry_calls.load(Ordering::SeqCst), 0);
+        let unknown = RequiredCheckFailure::builder()
+            .name("buildkite/mono/missing")
+            .job_key("missing")
+            .conclusion("FAILURE")
+            .target_url("https://buildkite.com/spinyfin/mono/builds/500")
+            .provider(CiProvider::Buildkite)
+            .build();
+        let fx = BgCiFixture::new(
+            DISK_FULL_LOG,
+            36,
+            vec![unknown],
+            vec![bk_job("first-id", "first", "rascal", 36)],
+        );
+        assert_ne!(
+            fx.send(json!({"type": "retry_ci_job", "pr": "mono#42", "job": "missing", "reason": "Disk full"}))
+                .await["type"],
+            "ci_job_retried"
+        );
+        assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn execution_only_pr_cannot_resolve_blocker_without_card() {
+        let fx = fixture(Arc::new(ReaderBehavior::default()));
+        {
+            let conn = fx.state.work_db.connect().unwrap();
+            conn.execute("UPDATE work_executions SET pr_url = ?1 WHERE id = (SELECT execution_id FROM gatekeeper_events WHERE id = 'gk_ci')", [&fx.pr_url]).unwrap();
+            conn.execute(
+                "UPDATE tasks SET pr_url = NULL WHERE product_id = ?1",
+                [&fx.item.product_id],
+            )
+            .unwrap();
+            conn.execute("UPDATE tasks SET kind = 'chore' WHERE id = ?1", [&fx.item.id])
+                .unwrap();
+        }
+        assert_eq!(retry(&fx).await["type"], "ci_job_retried");
+        assert_ne!(resolve(&fx).await["type"], "gatekeeper_event");
+        let detail = fx.state.work_db.gatekeeper_event_detail("gk_ci").unwrap();
+        assert_eq!(detail.event.state, boss_protocol::GatekeeperEventState::Evaluating);
+    }
 }

@@ -338,45 +338,33 @@ impl WorkDb {
     /// active evaluating turn ownership, verifies `pr_url` belongs to the
     /// active event's work item or PR revision chain, and enforces the
     /// per-PR/job rate limit (1 background retry per job per hour).
-    pub fn check_bg_ci_retry_allowed(
-        &self,
-        binding: &GatekeeperBinding,
-        pr_url: &str,
-        job_key: &str,
-    ) -> Result<String> {
+    pub fn check_bg_ci_retry_allowed(&self, binding: &GatekeeperBinding, pr_url: &str, job_key: &str) -> Result<()> {
         let conn = self.connect()?;
         let event = crate::gatekeeper_guard::load_event(&conn, &binding.event_id)?;
-        if event.disposition == Some(boss_protocol::GatekeeperDisposition::SupersededByOperator) {
-            return Err(refuse(
-                Refusal::SupersededByOperator,
-                "A human or interactive coordinator edit superseded this event.",
-            ));
-        }
-        if event.state != boss_protocol::GatekeeperEventState::Evaluating
-            || binding.spawn_token.is_empty()
-            || event.coordinator_spawn_token.as_deref() != Some(binding.spawn_token.as_str())
-        {
-            return Err(refuse(
-                Refusal::EventRequired,
-                "The event is not evaluating in the current coordinator session.",
-            ));
-        }
+        crate::gatekeeper_guard::check_active_turn(&event, binding)?;
         check_bg_ci_retry_pr_scope(&conn, &event, pr_url)?;
         check_bg_ci_retry_rate_limit(&conn, pr_url, job_key, boss_engine_utils::epoch_time::now_epoch_secs())?;
-        Ok(event.work_item_id)
+        Ok(())
     }
 
-    /// Atomically audit a completed background coordinator CI job retry in
+    /// Atomically reserve a background coordinator CI job retry in
     /// `gatekeeper_actions` (visible in `boss gatekeeper digest`) under the
     /// active gatekeeper turn, re-checking PR scope and the 1-retry-per-hour
     /// rate limit inside the transaction.
-    pub fn record_gatekeeper_ci_retry(
+    pub fn reserve_gatekeeper_ci_retry(
         &self,
         binding: &GatekeeperBinding,
         pr_url: &str,
         job_key: &str,
-        detail: serde_json::Value,
+        mut detail: serde_json::Value,
     ) -> Result<String> {
+        let reservation = next_id("ci_retry");
+        detail["pr_url"] = serde_json::json!(
+            boss_github::pr_url::canonical_pr_url(pr_url).unwrap_or_else(|| pr_url.to_ascii_lowercase())
+        );
+        detail["job_key"] = serde_json::json!(job_key.trim().to_ascii_lowercase());
+        detail["reservation"] = serde_json::json!(reservation);
+        detail["status"] = serde_json::json!("pending");
         self.gatekeeper_transaction(binding, |tx, _, event| {
             check_bg_ci_retry_pr_scope(tx, event, pr_url)?;
             check_bg_ci_retry_rate_limit(tx, pr_url, job_key, boss_engine_utils::epoch_time::now_epoch_secs())?;
@@ -386,14 +374,26 @@ impl WorkDb {
         let action_id: String = conn
             .query_row(
                 "SELECT id FROM gatekeeper_actions
-                  WHERE gatekeeper_event_id = ?1 AND action_kind = 'retry_ci_job'
+                  WHERE gatekeeper_event_id = ?1 AND action_kind = 'retry_ci_job' AND json_extract(detail_json, '$.reservation') = ?2
                   ORDER BY CAST(created_at AS INTEGER) DESC, rowid DESC
                   LIMIT 1",
-                [&binding.event_id],
+                params![binding.event_id, reservation],
                 |row| row.get(0),
             )
             .context("reading recorded retry_ci_job gatekeeper action")?;
         Ok(action_id)
+    }
+    /// Complete a reserved provider call even if its gatekeeper turn was superseded.
+    pub fn complete_gatekeeper_ci_retry(&self, action_id: &str, outcome: serde_json::Value) -> Result<()> {
+        let conn = self.connect()?;
+        let changed = conn.execute(
+            "UPDATE gatekeeper_actions SET detail_json = json_patch(detail_json, ?2)
+             WHERE id = ?1 AND action_kind = 'retry_ci_job'
+             AND json_extract(detail_json, '$.status') = 'pending'",
+            params![action_id, outcome.to_string()],
+        )?;
+        anyhow::ensure!(changed == 1, "pending CI retry reservation missing");
+        Ok(())
     }
 }
 

@@ -590,7 +590,12 @@ impl GatekeeperAction {
                 .and_then(serde_json::Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            let mut out = format!("retried {job} ({signal})");
+            let outcome = match parsed.get("status").and_then(serde_json::Value::as_str) {
+                Some("pending") => "retry pending for",
+                Some("failed") => "retry failed for",
+                _ => "retried",
+            };
+            let mut out = format!("{outcome} {job} ({signal})");
             if !reason.is_empty() {
                 out.push_str(&format!(": {reason}"));
             }
@@ -764,6 +769,30 @@ mod tests {
             retry.detail_summary().as_deref(),
             Some("retried bazel-build-test (disk full): CI host disk full [evidence: No space left on device]")
         );
+    }
+
+    #[test]
+    fn retry_summary_distinguishes_pending_failed_and_succeeded() {
+        for (status, expected) in [
+            ("pending", "retry pending for"),
+            ("failed", "retry failed for"),
+            ("succeeded", "retried"),
+        ] {
+            let action = GatekeeperAction::builder()
+                .id("gka_retry")
+                .gatekeeper_event_id("gk_retry")
+                .action_kind(GatekeeperActionKind::RetryCiJob)
+                .target_id("task_retry")
+                .detail_json(
+                    serde_json::json!({"status": status, "job_name": "build", "signal_label": "disk full"}).to_string(),
+                )
+                .created_at("1")
+                .build();
+            assert_eq!(
+                action.detail_summary().unwrap(),
+                format!("{expected} build (disk full)")
+            );
+        }
     }
 
     #[test]
