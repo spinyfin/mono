@@ -447,7 +447,6 @@ impl WorkDb {
         &self,
         work_item_id: &str,
         pr_url: &str,
-        head_sha: &str,
     ) -> Result<Option<CiCoordinatorExtraAttempt>> {
         let conn = self.connect()?;
         Ok(conn
@@ -457,13 +456,31 @@ impl WorkDb {
                    FROM ci_coordinator_extra_attempts
                   WHERE work_item_id = ?1
                     AND pr_url = ?2
-                    AND head_sha = ?3
                     AND granted = 1
-                    AND consumed_attempt_id IS NULL",
-                params![work_item_id, pr_url, head_sha],
+                    AND (consumed_attempt_id IS NULL OR EXISTS (
+                        SELECT 1 FROM ci_remediations c WHERE c.id = consumed_attempt_id
+                          AND c.revision_task_id IS NULL AND c.status IN ('pending', 'running')
+                    ))",
+                params![work_item_id, pr_url],
                 map_extra_attempt,
             )
             .optional()?)
+    }
+
+    /// Grants whose remediation row is reserved but has no revision yet: the
+    /// dispatch was interrupted between the two.
+    pub fn list_reserved_coordinator_extra_attempts(&self) -> Result<Vec<CiCoordinatorExtraAttempt>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT g.id, g.product_id, g.work_item_id, g.pr_url, g.head_sha, g.gatekeeper_event_id,
+                    g.granted, g.focus, g.reason, g.consumed_attempt_id, g.created_at
+               FROM ci_coordinator_extra_attempts g
+               JOIN ci_remediations c ON c.id = g.consumed_attempt_id
+              WHERE g.granted = 1
+                AND c.revision_task_id IS NULL
+                AND c.status IN ('pending', 'running')",
+        )?;
+        collect_rows(stmt.query_map([], map_extra_attempt)?)
     }
 
     /// Atomically consume a coordinator-granted extra attempt and insert its
@@ -477,6 +494,21 @@ impl WorkDb {
     ) -> Result<Option<CiRemediation>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let reserved: Option<String> = tx
+            .query_row(
+                "SELECT consumed_attempt_id FROM ci_coordinator_extra_attempts
+              WHERE id = ?1 AND granted = 1",
+                [grant_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(id) = reserved {
+            let attempt = query_ci_remediation(&tx, &id)?
+                .filter(|a| a.revision_task_id.is_none() && matches!(a.status.as_str(), "pending" | "running"));
+            tx.commit()?;
+            return Ok(attempt);
+        }
         let eligible: bool = tx.query_row(
             "SELECT EXISTS (
                  SELECT 1 FROM ci_coordinator_extra_attempts
@@ -489,60 +521,21 @@ impl WorkDb {
             tx.commit()?;
             return Ok(None);
         }
-        let id = next_id("cir");
-        let now = now_string();
-        let rows = tx.execute(
-            "INSERT OR IGNORE INTO ci_remediations
-                (id, product_id, work_item_id, pr_url, pr_number,
-                 head_branch, head_sha_at_trigger, attempt_kind,
-                 consumes_budget, failed_checks, status, created_at,
-                 failure_kind, before_commit_sha, queue_base_sha, failure_check, failure_detail)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14,
-                CASE WHEN ?12 = 'pr_branch_ci' AND ?8 = 'fix' AND json_valid(?10)
-                     THEN 'coordinator-extra:' || COALESCE(json_extract(?10, '$[0].name'), '')
-                     ELSE 'coordinator-extra' END,
-                '{\"ok\":false,\"reason\":\"not_gathered_on_path\"}')",
-            params![
-                id,
-                input.product_id,
-                input.work_item_id,
-                input.pr_url,
-                input.pr_number,
-                input.head_branch,
-                input.head_sha_at_trigger,
-                input.attempt_kind,
-                input.consumes_budget,
-                input.failed_checks,
-                now,
-                input.failure_kind,
-                input.before_commit_sha,
-                queue_base_sha,
-            ],
-        )?;
-        if rows == 0 {
+        let Some(inserted) = crate::ci_remediation_insert::insert_ci_remediation_row(
+            &tx,
+            &input,
+            queue_base_sha,
+            crate::ci_remediation_insert::CiRemediationInsertKind::CoordinatorExtra,
+        )?
+        else {
             tx.commit()?;
             return Ok(None);
-        }
+        };
         tx.execute(
-            "UPDATE ci_coordinator_extra_attempts
-                SET consumed_attempt_id = ?2
+            "UPDATE ci_coordinator_extra_attempts SET consumed_attempt_id = ?2
               WHERE id = ?1 AND consumed_attempt_id IS NULL",
-            params![grant_id, id],
+            params![grant_id, inserted.id],
         )?;
-        tx.execute(
-            "UPDATE task_blocked_signals
-                SET cleared_at = ?2
-              WHERE work_item_id = ?1
-                AND reason = ?3
-                AND cleared_at IS NULL",
-            params![
-                input.work_item_id,
-                now,
-                boss_protocol::BLOCKED_REASON_CI_FLAKY_RETRIGGERED
-            ],
-        )?;
-        let inserted =
-            query_ci_remediation(&tx, &id)?.with_context(|| format!("unknown ci_remediation after insert: {id}"))?;
         tx.commit()?;
         Ok(Some(inserted))
     }

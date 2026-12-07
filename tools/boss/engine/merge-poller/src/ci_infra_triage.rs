@@ -239,19 +239,6 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
         if failure.provider != CiProvider::Buildkite {
             unclassifiable_or_prior_fallback += 1;
             record_tally(&mut tallies, &failure.name).unclassifiable += 1;
-            if coordinator_enabled {
-                unclear_jobs.push(
-                    CiUnclearJobSummary::builder()
-                        .job_id(failure.provider_job_id.clone().unwrap_or_else(|| failure.name.clone()))
-                        .check_name(failure.name.clone())
-                        .verdict("indeterminate")
-                        .reason(format!(
-                            "non-Buildkite check failed with conclusion {}",
-                            failure.conclusion
-                        ))
-                        .build(),
-                );
-            }
             continue;
         }
 
@@ -802,7 +789,7 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
             .await;
     }
 
-    if pending_coordinator_count > 0 {
+    if pending_coordinator_count > 0 && !saw_concrete_code_failure {
         return InfraTriageOutcome::HandledByInfraRetry;
     }
 
@@ -810,7 +797,7 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
         return InfraTriageOutcome::HandledByInfraRetry;
     }
 
-    // Question 2 (`ci_fair_test_judgement`): when a budget-consuming CI-fix
+    // Trigger (`ci_fair_test_judgement`): when a budget-consuming CI-fix
     // attempt pushed `head_sha` and the follow-up build failed unclearly (with
     // no concrete code failure and no in-flight auto-retry), ask the background
     // coordinator whether to refund the preceding attempt before `ci_watch`
@@ -1038,6 +1025,17 @@ async fn evaluate_ambiguous_with_coordinator(
         }
     }
 
+    // Another job's active judgement already owns the item's coordinator slot.
+    // Defer before spending provider time collecting an event we cannot enqueue.
+    if work_db
+        .get_active_gatekeeper_event_for_item(&candidate.work_item_id)
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return AmbiguousCoordinatorStep::Pending;
+    }
+
     let recent_job_history = gather_job_history(
         work_db,
         &candidate.product_id,
@@ -1190,6 +1188,10 @@ pub(crate) async fn gather_job_history(
     let mut provider_ok = false;
 
     if let Some(reader) = reader {
+        let current_branch = match provider_call(sweep_deadline, || reader.read_build_record()).await {
+            Some(Ok(Some(build))) => Some(build.branch),
+            _ => None,
+        };
         let step_key = job_record.and_then(|j| j.step_key.as_deref());
         let job_name = job_record.and_then(|j| j.name.as_deref()).or(Some(check_name));
         if let Some(Ok(runs)) =
@@ -1197,8 +1199,11 @@ pub(crate) async fn gather_job_history(
         {
             provider_ok = true;
             for run in runs {
+                if current_branch.as_deref() == Some(run.branch.as_str()) {
+                    continue;
+                }
                 let entry = CiRecentJobRun::builder()
-                    .job_id(run.build_number.clone())
+                    .job_id(run.job_id)
                     .branch(run.branch.clone())
                     .state(run.state)
                     .url(run.web_url.unwrap_or_default())

@@ -738,6 +738,9 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
             // `i64::MAX` sentinel. Free (0 GraphQL points) and best-effort.
             gh_scope(callers::MERGE_POLLER_BUDGET_REFRESH, refresh_rate_limit_budget()).await;
             pass_state.set_active_products(active_products.active_product_ids().await);
+            // Ahead of the pass so its stranded-attempt rescue never hands a
+            // granted attempt to a worker without the coordinator's focus.
+            crate::resume_reserved_coordinator_attempts(work_db.as_ref(), publisher.as_ref(), &GhPrStateChecker).await;
             // Scoped so every GitHub call this pass makes — including the
             // ones inside helpers the adaptive path also uses — is
             // attributed to the batched full sweep rather than blended

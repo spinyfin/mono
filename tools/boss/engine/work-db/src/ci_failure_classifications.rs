@@ -252,6 +252,7 @@ pub(crate) fn refund_ci_attempt_by_id_in_tx(
     work_item_id: &str,
     attempt_id: &str,
     reason: &str,
+    exclusion: CiRepairExclusion,
 ) -> Result<bool> {
     let rows = tx.execute(
         "UPDATE ci_remediations
@@ -276,7 +277,7 @@ pub(crate) fn refund_ci_attempt_by_id_in_tx(
         params![work_item_id],
     )?;
     if let Some(attempt) = query_ci_remediation(tx, attempt_id)? {
-        ci_repair_outcomes::mark_exclusion_in_tx(tx, attempt_id, CiRepairExclusion::InfraRefund, &attempt)?;
+        ci_repair_outcomes::mark_exclusion_in_tx(tx, attempt_id, exclusion, &attempt)?;
     }
     Ok(true)
 }
@@ -577,7 +578,13 @@ impl WorkDb {
             tx.commit()?;
             return Ok(None);
         };
-        if !refund_ci_attempt_by_id_in_tx(&tx, work_item_id, &attempt_id, "infra_failure_refunded")? {
+        if !refund_ci_attempt_by_id_in_tx(
+            &tx,
+            work_item_id,
+            &attempt_id,
+            "infra_failure_refunded",
+            CiRepairExclusion::InfraRefund,
+        )? {
             tx.commit()?;
             return Ok(None);
         }

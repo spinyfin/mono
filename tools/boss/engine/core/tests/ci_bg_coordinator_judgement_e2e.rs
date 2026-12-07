@@ -1,11 +1,11 @@
 //! Isolated-engine acceptance tests for background-coordinator CI judgements:
-//! - Question 1 (`ci_ambiguous_classification`): ambiguous Buildkite failures
+//! - Trigger (`ci_ambiguous_classification`): ambiguous Buildkite failures
 //!   classified as `infrastructure` / `code` / `unclear`, with Buildkite retry,
 //!   `gatekeeper_actions` audit, CI popover display summary, and single-action
 //!   RPC confinement.
-//! - Question 2 (`ci_fair_test_judgement`): refunding a prior budget-consuming
+//! - Trigger (`ci_fair_test_judgement`): refunding a prior budget-consuming
 //!   CI-fix attempt whose follow-up build failed unclearly.
-//! - Question 3 (`ci_exhausted_budget`): granting at most one extra attempt per
+//! - Trigger (`ci_exhausted_budget`): granting at most one extra attempt per
 //!   PR with a seeded coordinator diagnosis focus line, staying exhausted once
 //!   that extra attempt is spent, while preserving manual `RetryCiRemediation`.
 //! - Unavailable and timeout fallbacks (always deterministic, never `"pass"`),
@@ -32,6 +32,7 @@ use boss_engine::merge_poller::{
     CiProvider, MergeProbe, OpenPrCiStatus, OpenPrMergeability, OpenPrStatus, PrLifecycleProbe, PrLifecycleState,
     PrReviewState, RequiredCheckFailure,
 };
+use boss_engine::work::gatekeeper_guard::GatekeeperBinding;
 use boss_engine::work::{CiRemediationInsertInput, WorkDb};
 use boss_engine_coordinator_chat::GenerationStore;
 use boss_engine_coordinator_chat_mock_host::MockHost;
@@ -437,6 +438,7 @@ impl CiTestRig {
         let bk = Arc::new(Mutex::new(StubBuildkiteState {
             history: vec![
                 RecentJobRun {
+                    job_id: "j-main".into(),
                     build_number: "898".into(),
                     branch: "main".into(),
                     state: "passed".into(),
@@ -444,6 +446,7 @@ impl CiTestRig {
                     web_url: Some("https://buildkite.com/spinyfin/mono/builds/898#j-main".into()),
                 },
                 RecentJobRun {
+                    job_id: "j-other".into(),
                     build_number: "899".into(),
                     branch: "boss/other-pr".into(),
                     state: "failed".into(),
@@ -510,6 +513,7 @@ impl CiTestRig {
         guard.builds_by_url.insert(
             web_url.clone(),
             BuildkiteBuild {
+                commit: String::new(),
                 number: build_number,
                 branch: "feature/ci-judgement".into(),
                 state: "failed".into(),
@@ -814,6 +818,19 @@ async fn ambiguous_classification_infrastructure_retries_job_and_enforces_single
         other => return Err(anyhow!("expected Scope refusal on WriteGatekeeperNotes, got {other:?}")),
     }
 
+    // CI job retries are refused too, at both the pre-flight check and the
+    // reservation, even though the PR is the event's own.
+    let binding = GatekeeperBinding {
+        event_id: event_id.clone(),
+        spawn_token: db.bg_coordinator_record()?.expect("bg record").spawn_token,
+    };
+    let preflight = db.check_bg_ci_retry_allowed(&binding, pr_url, "bazel-build-test");
+    let reserve = db.reserve_gatekeeper_ci_retry(&binding, pr_url, "bazel-build-test", serde_json::json!({}));
+    for refusal in [preflight.err(), reserve.err()] {
+        let message = refusal.expect("CI retry must be refused").to_string();
+        assert!(message.contains("CI judgement events permit only"), "{message}");
+    }
+
     // Confinement check 3: mismatched resolution kind (`CiRefund` on `CiAmbiguousClassification`) is refused.
     match bg
         .send_request(&FrontendRequest::ResolveGatekeeperEvent {
@@ -1018,6 +1035,126 @@ async fn fair_test_judgement_refunds_attempt_when_followup_build_is_unclear() ->
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+
+    // The replacement attempt's follow-up build is unclear as well. A PR gets
+    // at most one coordinator refund, so a second `refund: true` is declined.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let replacement = loop {
+        if let Some(attempt) = db
+            .list_ci_remediations(Some(&product_id), &[], Some(&chore.id), None)?
+            .into_iter()
+            .find(|a| a.id != prior_attempt.id && a.revision_task_id.is_some())
+        {
+            break attempt;
+        }
+        if Instant::now() >= deadline {
+            return Err(anyhow!("replacement attempt never got a revision"));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    // Its revision finishes, freeing the PR for the next detection.
+    db.connect()?.execute(
+        "UPDATE tasks SET status = 'done' WHERE id = ?1",
+        [&replacement.revision_task_id],
+    )?;
+    db.connect()?.execute(
+        "UPDATE ci_remediations SET status = 'failed', head_sha_after = 'sha-fix-2' WHERE id = ?1",
+        [&replacement.id],
+    )?;
+    let job2_url = rig.seed_buildkite_job(
+        721,
+        "job-unclear-2",
+        "rascal",
+        137,
+        "TIMEOUT: //tools/boss/engine/core:integration_test (Summary)\nFAILED: Build did NOT complete successfully",
+    );
+    rig.probe
+        .set_failing(pr_url, "sha-fix-2", "bazel-build-test", &job2_url, "job-unclear-2");
+
+    let (host, req_3, event_3, _) = rig.wait_for_turn(3).await?;
+    bg.send_request(&FrontendRequest::ResolveGatekeeperEvent {
+        event_id: event_3,
+        decision_summary: "same timeout again".into(),
+        resolution: GatekeeperResolution::CiClassify {
+            classification: CiCoordinatorClassification::Unclear,
+        },
+    })
+    .await?;
+    host.finish_prompt(req_3);
+    let (host, req_4, event_4, _) = rig.wait_for_turn(4).await?;
+    assert_eq!(
+        db.get_gatekeeper_event(&event_4)?.unwrap().trigger_kind,
+        GatekeeperTriggerKind::CiFairTestJudgement
+    );
+    bg.send_request(&FrontendRequest::ResolveGatekeeperEvent {
+        event_id: event_4,
+        decision_summary: "refund again".into(),
+        resolution: GatekeeperResolution::CiRefund { refund: true },
+    })
+    .await?;
+    host.finish_prompt(req_4);
+    assert_eq!(
+        db.get_ci_remediation(&replacement.id)?
+            .expect("replacement row")
+            .consumes_budget,
+        1,
+        "second coordinator refund on the same PR must be declined"
+    );
+    assert!(
+        db.list_ci_failure_classifications_for_work_item(&chore.id, 20)?
+            .iter()
+            .any(|c| c.decision == "attempt_not_refunded")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn ambiguous_classification_code_spawns_normal_fix_without_fair_test_question() -> Result<()> {
+    let rig = CiTestRig::spawn(BgCoordinatorOverrides::default(), true).await?;
+    let mut human = connect_paused_human(&rig.engine).await?;
+    rig.set_ci_flag(&mut human, true).await?;
+    let db = rig.db()?;
+    let product_id = create_product(&mut human).await?;
+
+    let pr_url = "https://github.com/spinyfin/mono/pull/715";
+    let job_url = rig.seed_buildkite_job(
+        715,
+        "job-code-1",
+        "rascal",
+        137,
+        "TIMEOUT: //tools/boss/engine/core:integration_test (Summary)\nFAILED: Build did NOT complete successfully",
+    );
+    rig.probe
+        .set_failing(pr_url, "sha-code-1", "bazel-build-test", &job_url, "job-code-1");
+    let chore = seed_in_review_chore(&mut human, &db, &product_id, "Code verdict item", pr_url, "sha-code-1").await?;
+
+    let (host, req_id, event_id, _) = rig.wait_for_turn(1).await?;
+    let mut bg = BossClient::connect_socket(rig.engine.socket_str()).await?;
+    bg.send_request(&FrontendRequest::ResolveGatekeeperEvent {
+        event_id: event_id.clone(),
+        decision_summary: "the PR's own change hangs this test".into(),
+        resolution: GatekeeperResolution::CiClassify {
+            classification: CiCoordinatorClassification::Code,
+        },
+    })
+    .await?;
+    host.finish_prompt(req_id);
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let attempts = db.list_ci_remediations(Some(&product_id), &[], Some(&chore.id), None)?;
+        if attempts.len() == 1 && attempts[0].revision_task_id.is_some() && db.get_ci_attempts_used(&chore.id)? == 1 {
+            assert_eq!(attempts[0].consumes_budget, 1);
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(anyhow!("code verdict never spawned a CI-fix revision: {attempts:?}"));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let events = db.list_gatekeeper_events_for_item(&chore.id)?;
+    assert_eq!(events.len(), 1, "no fair-test question may follow a code verdict");
+    assert!(rig.bk.lock().unwrap().retried_jobs.is_empty());
     Ok(())
 }
 
@@ -1068,8 +1205,8 @@ async fn exhausted_budget_grants_at_most_one_extra_attempt_seeds_focus_and_prese
     }
     assert_eq!(db.get_ci_attempts_used(&chore.id)?, 2);
 
-    // Unambiguous code failure on `sha-exhaust-2` so Question 1 & Question 2 are skipped,
-    // hitting `used (2) >= budget (2)` -> Question 3 (`ci_exhausted_budget`)!
+    // Unambiguous code failure on `sha-exhaust-2` so ambiguous classification and fair-test judgement are skipped,
+    // hitting `used (2) >= budget (2)` -> `ci_exhausted_budget`.
     let job_url = rig.seed_buildkite_job(
         730,
         "job-code-exhaust",
@@ -1115,7 +1252,7 @@ async fn exhausted_budget_grants_at_most_one_extra_attempt_seeds_focus_and_prese
     }
     host.finish_prompt(req_1);
 
-    // Wait for the 3rd (extra) CI-fix revision to spawn with the coordinator diagnosis focus seeded!
+    // Wait for the 3rd (extra) CI-fix revision to spawn with the coordinator diagnosis focus seeded.
     let extra_revision = {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {

@@ -892,15 +892,7 @@ pub async fn on_ci_failure_detected(
             a,
             coordinator_extra_grant
                 .as_ref()
-                .and_then(|g| g.focus.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|focus| {
-                    format!(
-                        "{}\n\nCoordinator diagnosis focus: {focus}",
-                        ci_revision_description(failures, a.failure_kind.as_deref())
-                    )
-                }),
+                .and_then(|g| coordinator_focus_description(g, failures, a.failure_kind.as_deref())),
         )
         .await
         .is_ok()
@@ -986,7 +978,7 @@ pub async fn on_ci_failure_detected(
 /// directive (log excerpt, failed-check table, rebase recipe) is injected at
 /// dispatch by `compose_revision_directive`, keyed off the `ci-fix:`
 /// `created_via` (Phase 2).
-fn ci_revision_description(failures: &[RequiredCheckFailure], failure_kind: Option<&str>) -> String {
+pub(crate) fn ci_revision_description(failures: &[RequiredCheckFailure], failure_kind: Option<&str>) -> String {
     const MAX_NAMES: usize = 3;
     let names: Vec<&str> = failures
         .iter()
@@ -1024,7 +1016,7 @@ fn ci_revision_description(failures: &[RequiredCheckFailure], failure_kind: Opti
 /// as a `pending` attempt with no fix vehicle. The parent stays
 /// `blocked: ci_failure`; the poller's merged/closed handling reconciles it
 /// on a later sweep.
-async fn maybe_spawn_ci_revision(
+pub(crate) async fn maybe_spawn_ci_revision(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
     pr_checker: &dyn PrStateChecker,
@@ -1196,14 +1188,14 @@ async fn maybe_spawn_ci_revision(
 
 #[path = "ci_watch_grant.rs"]
 mod grant;
-pub(crate) use grant::encode_failed_checks;
-pub use grant::{GrantedCiFixAttempt, grant_ci_fix_attempt};
 #[cfg(test)]
-pub(crate) use grant::{decode_failed_checks, failing_checks_hooks};
+pub(crate) use grant::failing_checks_hooks;
+pub use grant::{GrantedCiFixAttempt, grant_ci_fix_attempt};
+pub(crate) use grant::{decode_failed_checks, encode_failed_checks};
 
 pub(crate) use crate::{
-    ExhaustedBudgetStep, evaluate_exhausted_budget_with_coordinator, fetch_pr_diff_summary,
-    try_task_ci_log_reader_factory,
+    ExhaustedBudgetStep, coordinator_focus_description, evaluate_exhausted_budget_with_coordinator,
+    fetch_pr_diff_summary, try_task_ci_log_reader_factory,
 };
 pub use crate::{PrDiffSummaryFetcher, SharedCiLogReaderFactory, with_poller_ci_overrides};
 
@@ -1552,7 +1544,20 @@ async fn on_queue_side_failure_detected(
 
     let used = work_db.get_ci_attempts_used(&candidate.work_item_id).unwrap_or(0);
     let budget = work_db.effective_ci_budget(&candidate.work_item_id).unwrap_or(3);
-    if used >= budget {
+    let mut coordinator_extra_grant = None;
+    if used >= budget
+        && budget > 0
+        && publisher.feature_flag_enabled(boss_feature_flags::CI_BG_COORDINATOR_JUDGEMENT_FLAG)
+    {
+        match evaluate_exhausted_budget_with_coordinator(work_db, candidate, discriminator, failures, used, budget)
+            .await
+        {
+            ExhaustedBudgetStep::Deferred => return false,
+            ExhaustedBudgetStep::ConsumeExtraAttempt(grant) => coordinator_extra_grant = Some(grant),
+            ExhaustedBudgetStep::Exhaust => {}
+        }
+    }
+    if used >= budget && coordinator_extra_grant.is_none() {
         match work_db.mark_chore_blocked_queue_ci_failure_exhausted(&candidate.work_item_id, &candidate.pr_url) {
             Ok(Some(_)) => {
                 publisher
@@ -1643,22 +1648,24 @@ async fn on_queue_side_failure_detected(
             return false;
         }
     };
-    let insert_result = work_db.insert_ci_remediation_with_queue_base(
-        CiRemediationInsertInput {
-            product_id: candidate.product_id.clone(),
-            work_item_id: candidate.work_item_id.clone(),
-            pr_url: candidate.pr_url.clone(),
-            pr_number,
-            head_branch: head_ref_name.unwrap_or_default().to_owned(),
-            head_sha_at_trigger: discriminator.to_owned(),
-            attempt_kind: "fix".to_owned(),
-            consumes_budget: 1,
-            failed_checks,
-            failure_kind: failure_kind.to_owned(),
-            before_commit_sha: before_commit_sha.map(str::to_owned),
-        },
-        queue_base_sha,
-    );
+    let input = CiRemediationInsertInput {
+        product_id: candidate.product_id.clone(),
+        work_item_id: candidate.work_item_id.clone(),
+        pr_url: candidate.pr_url.clone(),
+        pr_number,
+        head_branch: head_ref_name.unwrap_or_default().to_owned(),
+        head_sha_at_trigger: discriminator.to_owned(),
+        attempt_kind: "fix".to_owned(),
+        consumes_budget: 1,
+        failed_checks,
+        failure_kind: failure_kind.to_owned(),
+        before_commit_sha: before_commit_sha.map(str::to_owned),
+    };
+    let insert_result = if let Some(ref grant) = coordinator_extra_grant {
+        work_db.consume_coordinator_extra_attempt_and_insert_remediation(&grant.id, input, queue_base_sha)
+    } else {
+        work_db.insert_ci_remediation_with_queue_base(input, queue_base_sha)
+    };
     let attempt = match insert_result {
         Ok(Some(row)) => row,
         Ok(None) => {
@@ -1769,7 +1776,9 @@ async fn on_queue_side_failure_detected(
             candidate,
             failures,
             &attempt,
-            None,
+            coordinator_extra_grant
+                .as_ref()
+                .and_then(|g| coordinator_focus_description(g, failures, attempt.failure_kind.as_deref())),
         )
         .await
         .is_ok()

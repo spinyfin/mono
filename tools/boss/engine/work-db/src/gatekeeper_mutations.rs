@@ -414,6 +414,12 @@ impl WorkDb {
 pub const BG_CI_RETRY_RATE_LIMIT_WINDOW_SECS: i64 = 3600;
 
 fn check_bg_ci_retry_pr_scope(conn: &Connection, event: &boss_protocol::GatekeeperEvent, pr_url: &str) -> Result<()> {
+    if event.trigger_kind.is_ci_judgement() {
+        return Err(refuse(
+            Refusal::Scope,
+            "CI judgement events permit only the matching gatekeeper resolution.",
+        ));
+    }
     let mut allowed_prs: Vec<String> = Vec::new();
     if let Some(task) = query_task(conn, &event.work_item_id)?
         && let Some(url) = task.pr_url.filter(|u| !u.trim().is_empty())

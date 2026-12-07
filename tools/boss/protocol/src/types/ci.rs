@@ -136,7 +136,7 @@ pub struct CiPrDiffSummary {
     pub title: Option<String>,
 }
 
-/// Question 1 payload (`ci_ambiguous_classification`) stored in `gatekeeper_events.original_payload_json`.
+/// Payload (`ci_ambiguous_classification`) stored in `gatekeeper_events.original_payload_json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct CiAmbiguousClassificationRequest {
@@ -179,7 +179,7 @@ pub struct CiUnclearJobSummary {
     pub reason: Option<String>,
 }
 
-/// Question 2 payload (`ci_fair_test_judgement`) stored in `gatekeeper_events.original_payload_json`.
+/// Payload (`ci_fair_test_judgement`) stored in `gatekeeper_events.original_payload_json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct CiFairTestJudgementRequest {
@@ -233,7 +233,7 @@ pub struct CiCurrentFailureSummary {
     pub log_excerpt: Option<String>,
 }
 
-/// Question 3 payload (`ci_exhausted_budget`) stored in `gatekeeper_events.original_payload_json`.
+/// Payload (`ci_exhausted_budget`) stored in `gatekeeper_events.original_payload_json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct CiExhaustedBudgetRequest {

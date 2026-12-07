@@ -51,8 +51,10 @@ pub struct RecentFailedJob {
 }
 
 /// One recent execution of a pipeline step on `main` or another PR branch.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 pub struct RecentJobRun {
+    pub job_id: String,
     pub build_number: String,
     pub branch: String,
     pub state: String,
@@ -113,6 +115,7 @@ pub trait CiLogReader: Send + Sync {
         Ok(failed
             .into_iter()
             .map(|f| RecentJobRun {
+                job_id: f.url.split_once('#').map(|(_, id)| id.to_owned()).unwrap_or_default(),
                 build_number: parse_buildkite_build_id(&f.url)
                     .or_else(|| parse_gha_run_id(&f.url))
                     .unwrap_or_default(),
@@ -831,6 +834,7 @@ pub fn parse_buildkite_recent_job_runs(
                 None
             };
             out.push(RecentJobRun {
+                job_id: job_id.to_owned(),
                 build_number: number.clone(),
                 branch: branch.clone(),
                 state: state.to_owned(),

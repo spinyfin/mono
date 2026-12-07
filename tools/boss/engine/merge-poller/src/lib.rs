@@ -283,9 +283,113 @@ pub(crate) async fn evaluate_exhausted_budget_with_coordinator(
     used: i64,
     budget: i64,
 ) -> ExhaustedBudgetStep {
-    if let Ok(Some(grant)) =
-        work_db.unconsumed_coordinator_extra_attempt(&candidate.work_item_id, &candidate.pr_url, head_sha)
-    {
+    let step = decide_exhausted_budget(work_db, candidate, head_sha, failures, used, budget).await;
+    // The Trunk poller records an eviction before handing it over and never
+    // revisits a recorded one, so a deferred decision must un-record it.
+    if matches!(step, ExhaustedBudgetStep::Deferred) && head_sha.starts_with("trunk:") {
+        let forgotten =
+            work_db
+                .get_active_trunk_merge_intent(&candidate.work_item_id)
+                .and_then(|intent| match intent {
+                    Some(intent) => work_db.forget_trunk_merge_intent_eviction(&intent.id),
+                    None => Ok(false),
+                });
+        if let Err(err) = forgotten {
+            tracing::warn!(
+                work_item_id = %candidate.work_item_id,
+                ?err,
+                "ci_watch: failed to keep a deferred trunk eviction eligible for the next sweep"
+            );
+        }
+    }
+    step
+}
+
+/// The revision brief for a coordinator-granted attempt, carrying its focus.
+pub(crate) fn coordinator_focus_description(
+    grant: &work::CiCoordinatorExtraAttempt,
+    failures: &[RequiredCheckFailure],
+    failure_kind: Option<&str>,
+) -> Option<String> {
+    let focus = grant.focus.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+    Some(format!(
+        "{}\n\nCoordinator diagnosis focus: {focus}",
+        ci_watch::ci_revision_description(failures, failure_kind)
+    ))
+}
+
+/// Create the focused revision for every granted extra attempt whose dispatch
+/// was interrupted after its remediation row was reserved. Queue-side episodes
+/// are not re-detected once that row exists, so this cannot rely on detection.
+pub(crate) async fn resume_reserved_coordinator_attempts(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    pr_checker: &dyn PrStateChecker,
+) -> usize {
+    if !publisher.feature_flag_enabled(boss_feature_flags::CI_BG_COORDINATOR_JUDGEMENT_FLAG) {
+        return 0;
+    }
+    let grants = match work_db.list_reserved_coordinator_extra_attempts() {
+        Ok(grants) => grants,
+        Err(err) => {
+            tracing::warn!(?err, "ci_watch: failed to list reserved coordinator attempts");
+            return 0;
+        }
+    };
+    let mut resumed = 0;
+    for grant in grants {
+        let Some(Ok(Some(attempt))) = grant
+            .consumed_attempt_id
+            .as_deref()
+            .map(|id| work_db.get_ci_remediation(id))
+        else {
+            continue;
+        };
+        let candidate = PendingMergeCheck {
+            work_item_id: grant.work_item_id.clone(),
+            product_id: grant.product_id.clone(),
+            pr_url: grant.pr_url.clone(),
+        };
+        let failures = ci_watch::decode_failed_checks(&attempt.failed_checks);
+        if let Err(err) = work_db.mark_chore_blocked_ci_failure(&grant.work_item_id, &grant.pr_url, Some(&attempt.id)) {
+            tracing::warn!(attempt_id = %attempt.id, ?err, "ci_watch: failed to block parent while resuming");
+            continue;
+        }
+        let description = coordinator_focus_description(&grant, &failures, attempt.failure_kind.as_deref());
+        let spawned = ci_watch::maybe_spawn_ci_revision(
+            work_db,
+            publisher,
+            pr_checker,
+            &candidate,
+            &failures,
+            &attempt,
+            description,
+        )
+        .await;
+        let reason = match spawned {
+            Ok(_) => {
+                resumed += 1;
+                blocking_signal::unblock_for_revision(work_db, SignalKind::CiFailure, &candidate, &attempt.id);
+                "ci_revision_in_flight"
+            }
+            Err(_) => "blocked_ci_failure",
+        };
+        publisher
+            .publish_work_item_changed(&candidate.product_id, &candidate.work_item_id, reason)
+            .await;
+    }
+    resumed
+}
+
+async fn decide_exhausted_budget(
+    work_db: &WorkDb,
+    candidate: &PendingMergeCheck,
+    head_sha: &str,
+    failures: &[RequiredCheckFailure],
+    used: i64,
+    budget: i64,
+) -> ExhaustedBudgetStep {
+    if let Ok(Some(grant)) = work_db.unconsumed_coordinator_extra_attempt(&candidate.work_item_id, &candidate.pr_url) {
         return ExhaustedBudgetStep::ConsumeExtraAttempt(Box::new(grant));
     }
     if work_db
@@ -526,5 +630,363 @@ mod coordinator_exhausted_grant_tests {
         assert_eq!(db.count_granted_ci_attempts(&chore).unwrap(), 1);
         assert_eq!(db.get_ci_attempts_used(&chore).unwrap(), 5);
         assert!(!granted.revision_task_id.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod coordinator_judgement_routing_tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use boss_protocol::{FrontendEvent, GatekeeperResolution, GatekeeperTriggerKind};
+
+    use super::*;
+    use crate::ci_log_reader::{BuildkiteBuild, BuildkiteJob, CiLogReader, JobOutcome, JobRetry, RecentJobRun};
+    use crate::test_support::{create_test_chore_manual, create_test_product};
+    use crate::work::gatekeeper_guard::GatekeeperBinding;
+    use crate::work::{PrOpenState, StaticPrStateChecker, TrunkMergeIntentInsertInput};
+
+    const PR: &str = "https://github.com/spinyfin/mono/pull/4402";
+
+    struct CoordinatorOn;
+
+    #[async_trait]
+    impl ExecutionPublisher for CoordinatorOn {
+        async fn publish(&self, _: &str, _: &str, _: &str, _: &str) {}
+        async fn publish_work_item_changed(&self, _: &str, _: &str, _: &str) {}
+        async fn publish_frontend_event_on_product(&self, _: &str, _: FrontendEvent) {}
+        fn feature_flag_enabled(&self, flag: &str) -> bool {
+            flag == boss_feature_flags::CI_BG_COORDINATOR_JUDGEMENT_FLAG
+        }
+    }
+
+    static HISTORY_READS: AtomicUsize = AtomicUsize::new(0);
+
+    struct StubReader;
+
+    fn stub_factory(_: CiProvider, _: &str) -> Box<dyn CiLogReader> {
+        Box::new(StubReader)
+    }
+
+    fn job(id: &str, exit_status: i64) -> BuildkiteJob {
+        BuildkiteJob::builder()
+            .id(id)
+            .name(id)
+            .step_key(id)
+            .outcome(JobOutcome {
+                state: "failed".into(),
+                exit_status: Some(exit_status),
+                signal_reason: None,
+            })
+            .retry(JobRetry {
+                superseded: false,
+                source_job_id: None,
+            })
+            .build()
+    }
+
+    fn run(branch: &str, job_id: &str) -> RecentJobRun {
+        RecentJobRun::builder()
+            .job_id(job_id)
+            .build_number("1")
+            .branch(branch)
+            .state("failed")
+            .build()
+    }
+
+    #[async_trait]
+    impl CiLogReader for StubReader {
+        async fn read_log_tail(&self, job_id: &str, _: usize) -> Result<String> {
+            Ok(match job_id {
+                "compile" => "error[E0308]: mismatched types\nerror: could not compile `engine`",
+                _ => "FATAL: bazel crashed due to an internal error",
+            }
+            .to_owned())
+        }
+        async fn read_log_full(&self, job_id: &str) -> Result<String> {
+            self.read_log_tail(job_id, 0).await
+        }
+        async fn read_build_record(&self) -> Result<Option<BuildkiteBuild>> {
+            Ok(Some(BuildkiteBuild {
+                commit: String::new(),
+                number: 9,
+                branch: "boss/this-pr".into(),
+                state: "failed".into(),
+                web_url: "https://buildkite.com/spinyfin/mono/builds/9".into(),
+                jobs: vec![job("compile", 1), job("crash", 137), job("crash-2", 137)],
+            }))
+        }
+        async fn read_recent_job_history(&self, _: Option<&str>, _: Option<&str>) -> Result<Vec<RecentJobRun>> {
+            HISTORY_READS.fetch_add(1, Ordering::SeqCst);
+            let mut runs = vec![run("main", "j-main")];
+            runs.extend((0..9).map(|i| run("boss/this-pr", &format!("j-own-{i}"))));
+            runs.push(run("boss/other-pr", "j-other"));
+            Ok(runs)
+        }
+        async fn retrigger(&self, id: &str) -> Result<String> {
+            Ok(id.to_owned())
+        }
+        fn worker_cli_invocation_hint(&self, job_id: &str) -> String {
+            format!("bk job log {job_id}")
+        }
+    }
+
+    fn failure(job_id: &str) -> RequiredCheckFailure {
+        RequiredCheckFailure::builder()
+            .name(job_id)
+            .conclusion("FAILURE")
+            .target_url(format!("https://buildkite.com/spinyfin/mono/builds/9#{job_id}"))
+            .provider(CiProvider::Buildkite)
+            .provider_job_id(job_id)
+            .build()
+    }
+
+    /// An `in_review` chore on [`PR`] with `used` of its CI-fix budget spent.
+    fn seed(used: usize) -> (WorkDb, PendingMergeCheck) {
+        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let product_id = create_test_product(&db).id;
+        let work_item_id = create_test_chore_manual(&db, product_id.clone(), "Coordinator routing").id;
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET pr_url = ?2, pr_head_sha = 'head-1', status = 'in_review' WHERE id = ?1",
+                rusqlite::params![work_item_id, PR],
+            )
+            .unwrap();
+        for _ in 0..used {
+            db.increment_ci_attempts_used(&work_item_id).unwrap();
+        }
+        let candidate = PendingMergeCheck {
+            work_item_id,
+            product_id,
+            pr_url: PR.into(),
+        };
+        (db, candidate)
+    }
+
+    async fn evict(db: &WorkDb, candidate: &PendingMergeCheck, entry: &str) -> bool {
+        ci_watch::on_trunk_queue_eviction_detected(
+            db,
+            queue_ci_contract::test_context(&CoordinatorOn),
+            candidate,
+            Some("boss/this-pr"),
+            entry,
+            "2026-12-07T00:00:00Z",
+            &[failure("crash")],
+        )
+        .await
+    }
+
+    /// Answer the single queued exhausted-budget question.
+    fn answer(db: &WorkDb, candidate: &PendingMergeCheck, grant: bool) {
+        let events = db.list_gatekeeper_events_for_item(&candidate.work_item_id).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].trigger_kind, GatekeeperTriggerKind::CiExhaustedBudget);
+        db.mark_gatekeeper_event_evaluating(&events[0].id, Some("spawn"))
+            .unwrap()
+            .expect("event evaluating");
+        let binding = GatekeeperBinding {
+            event_id: events[0].id.clone(),
+            spawn_token: "spawn".into(),
+        };
+        db.resolve_gatekeeper_event(
+            &binding,
+            "judged",
+            GatekeeperResolution::CiGrantExtraAttempt {
+                grant,
+                focus: grant.then(|| "fix the Linux argv limit".to_owned()),
+            },
+        )
+        .unwrap();
+    }
+
+    fn blocked_reason(db: &WorkDb, candidate: &PendingMergeCheck) -> Option<String> {
+        db.connect()
+            .unwrap()
+            .query_row(
+                "SELECT blocked_reason FROM tasks WHERE id = ?1",
+                [&candidate.work_item_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn description(db: &WorkDb, task_id: &str) -> String {
+        db.connect()
+            .unwrap()
+            .query_row("SELECT description FROM tasks WHERE id = ?1", [task_id], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn queue_exhaustion_grant_spawns_focused_revision_and_shares_the_per_pr_cap() {
+        let (db, candidate) = seed(3);
+        assert!(!evict(&db, &candidate, "entry-1").await, "waits for the coordinator");
+        assert_eq!(blocked_reason(&db, &candidate), None);
+
+        answer(&db, &candidate, true);
+        assert!(evict(&db, &candidate, "entry-1").await);
+        let attempt = db
+            .active_ci_remediation_for_work_item(&candidate.work_item_id)
+            .unwrap()
+            .expect("granted attempt");
+        assert_eq!(attempt.failure_kind.as_deref(), Some("trunk_queue_eviction"));
+        assert_eq!(attempt.head_sha_at_trigger, "trunk:entry-1@2026-12-07T00:00:00Z");
+        let revision = attempt.revision_task_id.expect("revision spawned");
+        assert!(description(&db, &revision).contains("fix the Linux argv limit"));
+
+        // The PR's one extra attempt is spent for branch and queue failures alike.
+        for episode in ["head-2", "trunk:entry-2@later"] {
+            assert!(matches!(
+                evaluate_exhausted_budget_with_coordinator(&db, &candidate, episode, &[failure("crash")], 4, 3).await,
+                ExhaustedBudgetStep::Exhaust
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn queue_exhaustion_declined_or_unavailable_stays_exhausted() {
+        let (db, candidate) = seed(3);
+        assert!(!evict(&db, &candidate, "entry-1").await);
+        answer(&db, &candidate, false);
+        assert!(evict(&db, &candidate, "entry-1").await);
+        assert_eq!(blocked_reason(&db, &candidate).as_deref(), Some("ci_failure_exhausted"));
+
+        let (db, candidate) = seed(3);
+        db.set_bg_coordinator_available(false).unwrap();
+        assert!(evict(&db, &candidate, "entry-1").await, "no coordinator, no waiting");
+        assert_eq!(blocked_reason(&db, &candidate).as_deref(), Some("ci_failure_exhausted"));
+    }
+
+    #[tokio::test]
+    async fn deferred_trunk_judgement_leaves_the_eviction_to_be_revisited() {
+        let (db, candidate) = seed(3);
+        let intent = db
+            .insert_trunk_merge_intent(TrunkMergeIntentInsertInput {
+                work_item_id: candidate.work_item_id.clone(),
+                pr_url: PR.into(),
+                pr_number: 4402,
+                repo: "spinyfin/mono".into(),
+                target_branch: "main".into(),
+                adopted_at_head_sha: None,
+                adopted_at_check_completed_at: None,
+                initial_trunk_state: None,
+            })
+            .unwrap()
+            .expect("intent");
+        db.record_trunk_merge_intent_state(&intent.id, "failed").unwrap();
+
+        assert!(!evict(&db, &candidate, "entry-1").await);
+
+        let intent = db
+            .get_active_trunk_merge_intent(&candidate.work_item_id)
+            .unwrap()
+            .expect("intent stays active");
+        assert_eq!(intent.last_trunk_state, None);
+    }
+
+    #[tokio::test]
+    async fn interrupted_grant_resumes_after_the_head_moves() {
+        let (db, candidate) = seed(3);
+        assert!(!evict(&db, &candidate, "entry-1").await);
+        answer(&db, &candidate, true);
+
+        // The head has moved since the grant; it is still honoured.
+        let ExhaustedBudgetStep::ConsumeExtraAttempt(grant) =
+            evaluate_exhausted_budget_with_coordinator(&db, &candidate, "head-moved", &[failure("crash")], 3, 3).await
+        else {
+            panic!("unconsumed grant must survive a head change");
+        };
+        // Reserve, then stop before any revision is created.
+        let reserved = db
+            .consume_coordinator_extra_attempt_and_insert_remediation(
+                &grant.id,
+                crate::work::CiRemediationInsertInput {
+                    product_id: candidate.product_id.clone(),
+                    work_item_id: candidate.work_item_id.clone(),
+                    pr_url: PR.into(),
+                    pr_number: 4402,
+                    head_branch: "boss/this-pr".into(),
+                    head_sha_at_trigger: "head-moved".into(),
+                    attempt_kind: "fix".into(),
+                    consumes_budget: 1,
+                    failed_checks: ci_watch::encode_failed_checks(&[failure("crash")]),
+                    failure_kind: "pr_branch_ci".into(),
+                    before_commit_sha: None,
+                },
+                None,
+            )
+            .unwrap()
+            .expect("reserved attempt");
+        assert!(reserved.revision_task_id.is_none());
+
+        let checker = StaticPrStateChecker(PrOpenState::Open);
+        assert_eq!(
+            resume_reserved_coordinator_attempts(&db, &CoordinatorOn, &checker).await,
+            1
+        );
+        let linked = db.get_ci_remediation(&reserved.id).unwrap().unwrap();
+        let revision = linked.revision_task_id.expect("revision linked on resume");
+        assert!(description(&db, &revision).contains("fix the Linux argv limit"));
+        assert_eq!(db.get_ci_attempts_used(&candidate.work_item_id).unwrap(), 4);
+        assert_eq!(
+            resume_reserved_coordinator_attempts(&db, &CoordinatorOn, &checker).await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn history_omits_this_prs_earlier_builds_before_capping() {
+        let (db, candidate) = seed(0);
+        let history = ci_infra_triage::gather_job_history(
+            &db,
+            &candidate.product_id,
+            &candidate.work_item_id,
+            "crash",
+            None,
+            Some(&StubReader),
+            Instant::now() + Duration::from_secs(30),
+        )
+        .await;
+        let ids = |runs: &[boss_protocol::CiRecentJobRun]| runs.iter().map(|r| r.job_id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&history.on_main), ["j-main"]);
+        assert_eq!(ids(&history.on_other_prs), ["j-other"]);
+    }
+
+    #[tokio::test]
+    async fn concrete_code_failure_is_not_held_for_an_ambiguous_job() {
+        let (db, candidate) = seed(0);
+        let triage = |failures: Vec<RequiredCheckFailure>| {
+            let (db, candidate) = (&db, &candidate);
+            async move {
+                ci_infra_triage::triage_infra_failures_before_dispatch(
+                    db,
+                    &CoordinatorOn,
+                    candidate,
+                    "head-1",
+                    &failures,
+                    stub_factory,
+                )
+                .await
+            }
+        };
+        let outcome = triage(vec![failure("crash"), failure("compile")]).await;
+        assert!(matches!(
+            outcome,
+            ci_infra_triage::InfraTriageOutcome::FallbackToFix { .. }
+        ));
+        assert_eq!(
+            db.list_gatekeeper_events_for_item(&candidate.work_item_id)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // A second ambiguous job finds that question active and gathers nothing.
+        let reads = HISTORY_READS.load(Ordering::SeqCst);
+        let outcome = triage(vec![failure("crash-2")]).await;
+        assert_eq!(outcome, ci_infra_triage::InfraTriageOutcome::HandledByInfraRetry);
+        assert_eq!(HISTORY_READS.load(Ordering::SeqCst), reads);
     }
 }
