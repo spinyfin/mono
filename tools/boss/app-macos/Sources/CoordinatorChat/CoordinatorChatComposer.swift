@@ -343,6 +343,7 @@ struct CoordinatorChatOutgoingRow: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
                 .accessibilityIdentifier("coordinator-chat-outgoing-queued")
         case let .failed(reason):
             VStack(alignment: .leading, spacing: 6) {
@@ -350,6 +351,7 @@ struct CoordinatorChatOutgoingRow: View {
                     .font(.caption)
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
                     .accessibilityIdentifier("coordinator-chat-outgoing-failed")
                 HStack(spacing: 8) {
                     Button("Retry", action: onRetry)

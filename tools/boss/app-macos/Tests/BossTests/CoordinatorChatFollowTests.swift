@@ -113,21 +113,96 @@ final class CoordinatorChatFollowTests: XCTestCase {
         try checkHostedPanel(scrollUp: false)
     }
 
+    func testElasticOverscrollPastBottomKeepsFollowing() {
+        let follow = CoordinatorChatFollowState()
+        follow.geometryChanged(geometry(600))
+        follow.phaseChanged(.interacting, geometry: geometry(600))
+        follow.geometryChanged(geometry(660))
+        XCTAssertTrue(geometry(660).isAtBottom)
+        XCTAssertTrue(follow.isFollowing)
+        // Elastic rebound decreases offsetY while still past the bottom edge.
+        follow.geometryChanged(geometry(630))
+        XCTAssertTrue(geometry(630).isAtBottom)
+        XCTAssertTrue(follow.isFollowing)
+        follow.phaseChanged(.decelerating, geometry: geometry(625))
+        XCTAssertTrue(follow.isFollowing)
+        // Content growth coinciding with the final rebound sample must not leave follow paused.
+        follow.phaseChanged(.idle, geometry: geometry(625, height: 1100))
+        XCTAssertTrue(follow.isFollowing)
+        XCTAssertTrue(follow.shouldFollowLayout)
+    }
+
+    func testInformationalNoticeCanBeSelectedAndCopied() throws {
+        let noticeText = "Engine notice: selectable informational message"
+        let model = CoordinatorChatModel()
+        model.appSessionRegistered()
+        model.loadFixture(items: [
+            CoordinatorChatItem(
+                id: "notice-info",
+                seq: 1,
+                updatedSeq: 1,
+                tsMs: 0,
+                kind: .notice(CoordinatorChatNoticeItem(
+                    noticeKind: .info,
+                    text: noticeText,
+                    postTokens: nil,
+                    preTokens: nil,
+                    trigger: nil
+                ))
+            ),
+        ])
+        let host = NSHostingView(rootView: CoordinatorChatPanel(model: model).frame(width: 420, height: 320))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 320),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = host
+        defer { window.contentView = nil }
+        settle(host)
+
+        func descendants(_ view: NSView) -> [NSView] {
+            [view] + view.subviews.flatMap(descendants)
+        }
+        let scroll = try XCTUnwrap(CoordinatorChatFollowFixture.findScroll(in: host))
+        let candidates = descendants(scroll).filter { view in
+            !(view is CoordinatorChatComposerNSTextView)
+                && view.responds(to: #selector(NSText.selectAll(_:)))
+                && view.responds(to: #selector(NSText.copy(_:)))
+        }
+        let target = try XCTUnwrap(
+            candidates.first,
+            "Informational notice must render a selectable responder view inside the conversation list"
+        )
+        XCTAssertTrue(window.makeFirstResponder(target))
+        target.perform(#selector(NSText.selectAll(_:)), with: nil)
+        let copyItem = NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "")
+        if let validator = target as? NSUserInterfaceValidations {
+            XCTAssertTrue(validator.validateUserInterfaceItem(copyItem))
+        }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        target.perform(#selector(NSText.copy(_:)), with: nil)
+        XCTAssertEqual(pasteboard.string(forType: .string), noticeText)
+    }
+
     func testCatchUpCoalescesAndRechecksUserIntent() {
         let tracker = CoordinatorChatFollowState()
-        tracker.geometryChanged(geometry(400))
-        var scrolls = 0
-        for _ in 0..<5 {
-            tracker.scheduleCatchUpIfNeeded { scrolls += 1 }
+        tracker.geometryChanged(geometry(600))
+        var requests: [String] = []
+        for label in ["first", "second", "latest"] {
+            tracker.scheduleCatchUpIfNeeded { requests.append(label) }
         }
-        XCTAssertEqual(scrolls, 0, "Follow corrections must never scroll synchronously")
+        XCTAssertTrue(requests.isEmpty, "Follow corrections must never scroll synchronously")
         drainFollowActions()
-        XCTAssertEqual(scrolls, 1)
-        tracker.scheduleCatchUpIfNeeded { scrolls += 1 }
-        tracker.phaseChanged(.interacting, geometry: geometry(400))
-        tracker.geometryChanged(geometry(300))
+        XCTAssertEqual(requests, ["latest"])
+
+        tracker.scheduleCatchUpIfNeeded { requests.append("cancelled") }
+        tracker.phaseChanged(.interacting, geometry: geometry(600))
+        tracker.geometryChanged(geometry(400))
         drainFollowActions()
-        XCTAssertEqual(scrolls, 1, "A queued follow must not override a new user scroll")
+        XCTAssertEqual(requests, ["latest"], "A queued follow must not override a new user scroll")
     }
 
     func testLaterLayoutGrowthCanFollowAfterReachingBottom() {
@@ -141,22 +216,6 @@ final class CoordinatorChatFollowTests: XCTestCase {
             XCTAssertEqual(scrolls, index + 1)
             tracker.geometryChanged(geometry(height - 400, height: height))
         }
-    }
-
-    func testExplicitCorrectionCoalescesAndStillYieldsToUserScroll() {
-        let tracker = CoordinatorChatFollowState()
-        var requests: [String] = []
-        tracker.scheduleCatchUpIfNeeded(force: true) { requests.append("old") }
-        tracker.scheduleCatchUpIfNeeded(force: true) { requests.append("latest") }
-        XCTAssertTrue(requests.isEmpty)
-        drainFollowActions()
-        XCTAssertEqual(requests, ["latest"])
-
-        tracker.scheduleCatchUpIfNeeded(force: true) { requests.append("cancelled") }
-        tracker.phaseChanged(.interacting, geometry: geometry(600))
-        tracker.geometryChanged(geometry(400))
-        drainFollowActions()
-        XCTAssertEqual(requests, ["latest"])
     }
 
     func testNativeLayoutObserverIgnoresOffsetsAndDetaches() {

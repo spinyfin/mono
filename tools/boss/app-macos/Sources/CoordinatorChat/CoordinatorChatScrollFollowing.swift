@@ -44,9 +44,9 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
             .onChange(of: follow.pinVersion) { _, _ in requestTarget(resetToTarget: true) }
     }
 
-    private func requestTarget(force: Bool = true, resetToTarget: Bool = false) {
+    private func requestTarget(resetToTarget: Bool = false) {
         if resetToTarget { followsMeasuredEdge = false }
-        follow.scheduleCatchUpIfNeeded(force: force) {
+        follow.scheduleCatchUpIfNeeded {
             if followsMeasuredEdge {
                 position.scrollTo(edge: .bottom)
             } else {

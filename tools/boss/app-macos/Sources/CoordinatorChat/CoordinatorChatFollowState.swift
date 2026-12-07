@@ -15,9 +15,7 @@ final class CoordinatorChatFollowState {
     @ObservationIgnored var layoutChanged: (@MainActor () -> Void)?
     @ObservationIgnored private var geometry: CoordinatorChatScrollGeometry?
 
-    @ObservationIgnored private var lastIsAtBottom = true
     @ObservationIgnored private var catchUpScheduled = false
-    @ObservationIgnored private var forcePending = false
     @ObservationIgnored private var pendingScroll: (@MainActor () -> Void)?
 
     var shouldFollowLayout: Bool { isFollowing && !isUserScrolling }
@@ -39,7 +37,6 @@ final class CoordinatorChatFollowState {
     }
 
     func geometryChanged(_ next: CoordinatorChatScrollGeometry) {
-        lastIsAtBottom = next.isAtBottom
         defer { geometry = next }
         guard isUserScrolling, let previous = geometry,
               previous.contentSize == next.contentSize,
@@ -57,20 +54,17 @@ final class CoordinatorChatFollowState {
 
     // Commit only the latest requested follow outside the view update, and
     // recheck user intent before applying it. Queue bookkeeping is unobserved.
-    func scheduleCatchUpIfNeeded(force: Bool = false, scrollToBottom: @escaping @MainActor () -> Void) {
-        guard shouldFollowLayout, force || !lastIsAtBottom else { return }
-        if force || pendingScroll == nil { pendingScroll = scrollToBottom }
-        forcePending = forcePending || force
+    func scheduleCatchUpIfNeeded(scrollToBottom: @escaping @MainActor () -> Void) {
+        guard shouldFollowLayout else { return }
+        pendingScroll = scrollToBottom
         guard !catchUpScheduled else { return }
         catchUpScheduled = true
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.catchUpScheduled = false
-            let force = self.forcePending
             let scroll = self.pendingScroll
-            self.forcePending = false
             self.pendingScroll = nil
-            guard self.shouldFollowLayout, force || !self.lastIsAtBottom else { return }
+            guard self.shouldFollowLayout else { return }
             scroll?()
         }
     }
@@ -98,6 +92,6 @@ struct CoordinatorChatScrollGeometry: Equatable {
 
     var isAtBottom: Bool {
         let bottomOffset = max(0, contentSize.height + bottomInset - containerSize.height)
-        return abs(offsetY - bottomOffset) <= 20
+        return offsetY >= bottomOffset - 20
     }
 }

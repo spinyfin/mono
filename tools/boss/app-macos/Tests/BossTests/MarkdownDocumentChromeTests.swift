@@ -922,6 +922,26 @@ final class MarkdownDocumentChromeTests: XCTestCase {
         )
     }
 
+    func testInitialLayoutTimingLogsOncePerViewIdentity() {
+        let start = Date(timeIntervalSinceReferenceDate: 1_000)
+        let timing = MarkdownInitialLayoutTiming()
+        XCTAssertNil(timing.viewAppeared(canLog: true, at: start))
+        XCTAssertEqual(timing.heightMeasured(true, canLog: true, at: start.addingTimeInterval(0.042)), 42)
+        XCTAssertTrue(timing.hasLogged)
+        // Reappearing with the same view identity must not emit a spurious ~0 ms log.
+        XCTAssertNil(timing.viewAppeared(canLog: true, at: start.addingTimeInterval(5)))
+        XCTAssertNil(timing.heightMeasured(true, canLog: true, at: start.addingTimeInterval(5.001)))
+    }
+
+    func testInitialLayoutTimingHandlesHeightBeforeAppear() {
+        let start = Date(timeIntervalSinceReferenceDate: 2_000)
+        let timing = MarkdownInitialLayoutTiming()
+        XCTAssertNil(timing.heightMeasured(true, canLog: true, at: start))
+        XCTAssertEqual(timing.viewAppeared(canLog: true, at: start.addingTimeInterval(0.01)), 0)
+        XCTAssertTrue(timing.hasLogged)
+        XCTAssertNil(timing.viewAppeared(canLog: true, at: start.addingTimeInterval(10)))
+    }
+
     /// Minimal Review-lane `WorkTask` with a resolved PR URL, for
     /// `ReviewGuideViewerHeader` hosting tests above.
     private static func makeReviewGuideTestTask(id: String) -> WorkTask {

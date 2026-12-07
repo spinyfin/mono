@@ -7,11 +7,31 @@ import Textual
 private let designDocTimingLog = Logger(subsystem: "com.boss.app", category: "DesignDocTiming")
 
 /// Timing instrumentation must not invalidate the layout it is measuring.
+/// Records initial layout timing at most once per view identity so a view
+/// reappearing later does not emit a spurious ~0 ms parse log.
 @MainActor
-private final class MarkdownInitialLayoutTiming {
-    var startTime: Date?
-    var hasHeight = false
-    var hasLogged = false
+final class MarkdownInitialLayoutTiming {
+    private var startTime: Date?
+    private var hasHeight = false
+    private(set) var hasLogged = false
+
+    func viewAppeared(canLog: Bool, at now: Date = Date()) -> Int? {
+        guard !hasLogged else { return nil }
+        if startTime == nil { startTime = now }
+        return completeIfReady(canLog: canLog, at: now)
+    }
+
+    func heightMeasured(_ hasHeight: Bool, canLog: Bool, at now: Date = Date()) -> Int? {
+        self.hasHeight = hasHeight
+        return completeIfReady(canLog: canLog, at: now)
+    }
+
+    private func completeIfReady(canLog: Bool, at now: Date) -> Int? {
+        guard !hasLogged, canLog, hasHeight, let start = startTime else { return nil }
+        hasLogged = true
+        startTime = nil
+        return Int(now.timeIntervalSince(start) * 1000)
+    }
 }
 
 /// Selects how wide the document scroll column clamps to. Prose-only
@@ -440,7 +460,11 @@ private struct MarkdownDocumentColumn: View {
                             .onGeometryChange(for: Bool.self) { proxy in
                                 proxy.size.height > DocumentStructuredText.placeholderHeight
                             } action: { hasHeight in
-                                if hasHeight { recordInitialParseIfNeeded(hasHeight: true) }
+                                if hasHeight {
+                                    recordInitialParseIfNeeded(
+                                        durationMs: parseTiming.heightMeasured(true, canLog: !projectShortID.isEmpty)
+                                    )
+                                }
                             }
                     }
                 }
@@ -481,10 +505,10 @@ private struct MarkdownDocumentColumn: View {
             .foregroundStyle(viewerForeground)
         }
         .onAppear {
-            parseTiming.startTime = Date()
-            parseTiming.hasLogged = false
             // Geometry and appearance callbacks can arrive in either order.
-            recordInitialParseIfNeeded(hasHeight: parseTiming.hasHeight)
+            recordInitialParseIfNeeded(
+                durationMs: parseTiming.viewAppeared(canLog: !projectShortID.isEmpty)
+            )
             if matchingPrepared == nil {
                 refreshCachedChunks(source: source, headings: collapsedByDefaultHeadings)
                 highlightGeneration &+= 1
@@ -561,13 +585,8 @@ private struct MarkdownDocumentColumn: View {
         }
     }
 
-    private func recordInitialParseIfNeeded(hasHeight: Bool) {
-        parseTiming.hasHeight = hasHeight
-        guard !parseTiming.hasLogged, hasHeight, let start = parseTiming.startTime,
-              !projectShortID.isEmpty else { return }
-        parseTiming.hasLogged = true
-        parseTiming.startTime = nil
-        let ms = Int(Date().timeIntervalSince(start) * 1000)
+    private func recordInitialParseIfNeeded(durationMs: Int?) {
+        guard let ms = durationMs, !projectShortID.isEmpty else { return }
         let bytes = source.utf8.count
         designDocTimingLog.info("phase=parse project=\(projectShortID, privacy: .public) duration_ms=\(ms, privacy: .public) bytes=\(bytes, privacy: .public)")
         if let clickStart = clickStartTime {
