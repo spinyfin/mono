@@ -6,7 +6,7 @@ import SwiftUI
 /// Optional `--capture-token-usage-scene=tree|grouped|end-reason|capture-boundary|inspector|
 /// by-arm|arm-then-stage|no-experiments|
 /// over-time|over-time-grouped|over-time-by-kind|over-time-by-arm|over-time-all|over-time-hover|
-/// experiments|experiments-registry|experiments-per-driver|experiments-sol|experiments-delta-colors|top-runs|work-item-cost`
+/// experiments|experiments-registry|experiments-per-driver|experiments-sol|experiments-delta-colors|top-runs|credit-row|work-item-cost`
 /// selects which screenshot to take; default is `tree`. The Over time and
 /// Experiments scenes use a taller window so cards fit without scrolling.
 /// `work-item-cost` captures the work-item cost section alone, for the item
@@ -73,8 +73,9 @@ enum TokenUsageCapture {
             } else {
                 height = 720
             }
+            let width: CGFloat = captureScene == .creditRow ? 2000 : 1180
             let captureWindow = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 1180, height: height),
+                contentRect: NSRect(x: 0, y: 0, width: width, height: height),
                 styleMask: [.titled, .closable, .resizable],
                 backing: .buffered,
                 defer: false

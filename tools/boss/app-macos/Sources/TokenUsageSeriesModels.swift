@@ -58,6 +58,45 @@ struct UsageSeriesCoverage: Codable, Equatable, Hashable, Sendable {
     var runsExcludedFromActiveHour: UInt32
     var dataFromEpochS: Int64?
     var dimensionFromEpochS: Int64?
+    var runsExcludedCreditBilled: UInt32
+    var executionsExcludedCreditBilled: UInt32
+    var tasksExcludedCreditBilled: UInt32
+    var excludedCreditTotals: [ProviderCreditTotals]
+
+    init(
+        byCaveat: [UsageCaveatCount],
+        notes: [UsageSeriesNote],
+        runsExcludedFromActiveHour: UInt32,
+        dataFromEpochS: Int64? = nil,
+        dimensionFromEpochS: Int64? = nil,
+        runsExcludedCreditBilled: UInt32 = 0,
+        executionsExcludedCreditBilled: UInt32 = 0,
+        tasksExcludedCreditBilled: UInt32 = 0,
+        excludedCreditTotals: [ProviderCreditTotals] = []
+    ) {
+        self.byCaveat = byCaveat
+        self.notes = notes
+        self.runsExcludedFromActiveHour = runsExcludedFromActiveHour
+        self.dataFromEpochS = dataFromEpochS
+        self.dimensionFromEpochS = dimensionFromEpochS
+        self.runsExcludedCreditBilled = runsExcludedCreditBilled
+        self.executionsExcludedCreditBilled = executionsExcludedCreditBilled
+        self.tasksExcludedCreditBilled = tasksExcludedCreditBilled
+        self.excludedCreditTotals = excludedCreditTotals
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        byCaveat = try c.decodeIfPresent([UsageCaveatCount].self, forKey: .byCaveat) ?? []
+        notes = try c.decodeIfPresent([UsageSeriesNote].self, forKey: .notes) ?? []
+        runsExcludedFromActiveHour = try c.decodeIfPresent(UInt32.self, forKey: .runsExcludedFromActiveHour) ?? 0
+        dataFromEpochS = try c.decodeIfPresent(Int64.self, forKey: .dataFromEpochS)
+        dimensionFromEpochS = try c.decodeIfPresent(Int64.self, forKey: .dimensionFromEpochS)
+        runsExcludedCreditBilled = try c.decodeIfPresent(UInt32.self, forKey: .runsExcludedCreditBilled) ?? 0
+        executionsExcludedCreditBilled = try c.decodeIfPresent(UInt32.self, forKey: .executionsExcludedCreditBilled) ?? 0
+        tasksExcludedCreditBilled = try c.decodeIfPresent(UInt32.self, forKey: .tasksExcludedCreditBilled) ?? 0
+        excludedCreditTotals = try c.decodeIfPresent([ProviderCreditTotals].self, forKey: .excludedCreditTotals) ?? []
+    }
 }
 
 struct TokenUsageSeriesReport: Codable, Equatable, Hashable, Sendable {

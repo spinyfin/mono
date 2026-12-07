@@ -181,6 +181,73 @@ struct CallStats: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+/// Per-run provider credits in a non-token unit (for example Kiro credits).
+/// Main, auxiliary and delegated portions stay separate; an unrecorded portion
+/// is nil (unknown, never zero).
+struct RunProviderCredits: Codable, Equatable, Hashable, Sendable {
+    var unit: String
+    var main: Double?
+    var auxiliary: Double?
+    var delegated: Double?
+    var basis: String?
+}
+
+/// Credit-only aggregate in one provider unit across a set of runs.
+/// Portions are never combined with each other, with tokens, or with dollars.
+struct ProviderCreditTotals: Codable, Equatable, Hashable, Sendable {
+    var unit: String
+    var runsWithCredits: UInt32
+    var main: Double?
+    var runsWithMain: UInt32
+    var auxiliary: Double?
+    var runsWithAuxiliary: UInt32
+    var delegated: Double?
+    var runsWithDelegated: UInt32
+
+    init(
+        unit: String,
+        runsWithCredits: UInt32,
+        main: Double? = nil,
+        runsWithMain: UInt32 = 0,
+        auxiliary: Double? = nil,
+        runsWithAuxiliary: UInt32 = 0,
+        delegated: Double? = nil,
+        runsWithDelegated: UInt32 = 0
+    ) {
+        self.unit = unit
+        self.runsWithCredits = runsWithCredits
+        self.main = main
+        self.runsWithMain = runsWithMain
+        self.auxiliary = auxiliary
+        self.runsWithAuxiliary = runsWithAuxiliary
+        self.delegated = delegated
+        self.runsWithDelegated = runsWithDelegated
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        unit = try c.decode(String.self, forKey: .unit)
+        runsWithCredits = try c.decode(UInt32.self, forKey: .runsWithCredits)
+        main = try c.decodeIfPresent(Double.self, forKey: .main)
+        runsWithMain = try c.decodeIfPresent(UInt32.self, forKey: .runsWithMain) ?? 0
+        auxiliary = try c.decodeIfPresent(Double.self, forKey: .auxiliary)
+        runsWithAuxiliary = try c.decodeIfPresent(UInt32.self, forKey: .runsWithAuxiliary) ?? 0
+        delegated = try c.decodeIfPresent(Double.self, forKey: .delegated)
+        runsWithDelegated = try c.decodeIfPresent(UInt32.self, forKey: .runsWithDelegated) ?? 0
+    }
+
+    var mainPartial: Bool { runsWithMain > 0 && runsWithMain < runsWithCredits }
+    var auxiliaryPartial: Bool { runsWithAuxiliary > 0 && runsWithAuxiliary < runsWithCredits }
+    var delegatedPartial: Bool { runsWithDelegated > 0 && runsWithDelegated < runsWithCredits }
+}
+
+/// How many runs folded into a measurement were left unpriced under a named
+/// cause (`subscription_unpriced`, `credit_billed_unpriced`).
+struct UnpricedCauseCount: Codable, Equatable, Hashable, Sendable {
+    var cause: String
+    var runs: UInt32
+}
+
 struct CostMeasurement: Codable, Equatable, Hashable, Sendable {
     var usageUnavailable: [String]
     var tokensPartial: Bool
@@ -199,6 +266,25 @@ struct CostMeasurement: Codable, Equatable, Hashable, Sendable {
     var totalTokens: Int64
     var estimatedUsd: Double?
     var subscriptionEstimatedUsd: Double?
+    /// Credit-billed runs left out of every token total (never counted as zero).
+    /// Included in `runsTotal` (`runsTotal == runsMeasured + runsUnmeasured + runsExcludedCreditBilled`).
+    var runsExcludedCreditBilled: UInt32
+    /// Credit-only totals grouped by unit; never mixed with tokens or dollars.
+    var providerCredits: [ProviderCreditTotals]
+    /// Named unpriced causes when a USD estimate was requested.
+    var unpricedCauses: [UnpricedCauseCount]
+
+    var hasCredits: Bool {
+        runsExcludedCreditBilled > 0 || !providerCredits.isEmpty
+    }
+
+    /// Runs eligible for token coverage (`runsTotal` minus credit-billed runs
+    /// that are intentionally excluded from token totals).
+    var tokenApplicableRuns: UInt32 {
+        runsTotal >= runsExcludedCreditBilled
+            ? runsTotal - runsExcludedCreditBilled
+            : runsMeasured + runsUnmeasured
+    }
 
     init(
         usageUnavailable: [String],
@@ -216,8 +302,11 @@ struct CostMeasurement: Codable, Equatable, Hashable, Sendable {
         runsUnmeasured: UInt32,
         runsZero: UInt32,
         totalTokens: Int64,
+        subscriptionEstimatedUsd: Double? = nil,
         estimatedUsd: Double?,
-        subscriptionEstimatedUsd: Double? = nil
+        runsExcludedCreditBilled: UInt32 = 0,
+        providerCredits: [ProviderCreditTotals] = [],
+        unpricedCauses: [UnpricedCauseCount] = []
     ) {
         self.usageUnavailable = usageUnavailable
         self.tokensPartial = tokensPartial
@@ -236,6 +325,9 @@ struct CostMeasurement: Codable, Equatable, Hashable, Sendable {
         self.totalTokens = totalTokens
         self.estimatedUsd = estimatedUsd
         self.subscriptionEstimatedUsd = subscriptionEstimatedUsd
+        self.runsExcludedCreditBilled = runsExcludedCreditBilled
+        self.providerCredits = providerCredits
+        self.unpricedCauses = unpricedCauses
     }
 
     init(from decoder: Decoder) throws {
@@ -257,6 +349,9 @@ struct CostMeasurement: Codable, Equatable, Hashable, Sendable {
         totalTokens = try c.decode(Int64.self, forKey: .totalTokens)
         estimatedUsd = try c.decodeIfPresent(Double.self, forKey: .estimatedUsd)
         subscriptionEstimatedUsd = try c.decodeIfPresent(Double.self, forKey: .subscriptionEstimatedUsd)
+        runsExcludedCreditBilled = try c.decodeIfPresent(UInt32.self, forKey: .runsExcludedCreditBilled) ?? 0
+        providerCredits = try c.decodeIfPresent([ProviderCreditTotals].self, forKey: .providerCredits) ?? []
+        unpricedCauses = try c.decodeIfPresent([UnpricedCauseCount].self, forKey: .unpricedCauses) ?? []
     }
 
     static let empty = CostMeasurement(
@@ -313,8 +408,17 @@ struct RunUsageRow: Codable, Equatable, Hashable, Sendable, Identifiable {
     /// Coordinator slices: inbound-message turns, or resolved questions on
     /// the background coordinator.
     var inboundTurns: Int64? = nil
+    /// Provider credits for this run, in their own unit. Absent when the run
+    /// recorded none; never mixed with token classes.
+    var providerCredits: RunProviderCredits? = nil
 
     var id: String { runId }
+
+    /// Whether the engine classified this run as credit-billed (left out of
+    /// token totals rather than scored as zero tokens).
+    var isCreditBilled: Bool {
+        caveats.contains { $0.code == "credit_billed" }
+    }
 }
 
 /// One coordinator session's context shape on one UTC day.
@@ -465,6 +569,44 @@ struct UsageCoverage: Codable, Equatable, Hashable, Sendable {
     var byCaveat: [UsageCaveatCount]
     var notes: [UsageNote]
     var runsPriceable: UInt32?
+    /// Credit-billed runs left out of the token coverage breakdown rather than
+    /// counted as zero tokens. Omitted on the wire when zero.
+    var runsExcludedCreditBilled: UInt32
+
+    init(
+        runsComplete: UInt32,
+        runsPartial: UInt32,
+        runsTotal: UInt32,
+        runsUnmeasured: UInt32,
+        runsZero: UInt32,
+        byCaveat: [UsageCaveatCount],
+        notes: [UsageNote],
+        runsPriceable: UInt32?,
+        runsExcludedCreditBilled: UInt32 = 0
+    ) {
+        self.runsComplete = runsComplete
+        self.runsPartial = runsPartial
+        self.runsTotal = runsTotal
+        self.runsUnmeasured = runsUnmeasured
+        self.runsZero = runsZero
+        self.byCaveat = byCaveat
+        self.notes = notes
+        self.runsPriceable = runsPriceable
+        self.runsExcludedCreditBilled = runsExcludedCreditBilled
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        runsComplete = try c.decode(UInt32.self, forKey: .runsComplete)
+        runsPartial = try c.decode(UInt32.self, forKey: .runsPartial)
+        runsTotal = try c.decode(UInt32.self, forKey: .runsTotal)
+        runsUnmeasured = try c.decode(UInt32.self, forKey: .runsUnmeasured)
+        runsZero = try c.decode(UInt32.self, forKey: .runsZero)
+        byCaveat = try c.decodeIfPresent([UsageCaveatCount].self, forKey: .byCaveat) ?? []
+        notes = try c.decodeIfPresent([UsageNote].self, forKey: .notes) ?? []
+        runsPriceable = try c.decodeIfPresent(UInt32.self, forKey: .runsPriceable)
+        runsExcludedCreditBilled = try c.decodeIfPresent(UInt32.self, forKey: .runsExcludedCreditBilled) ?? 0
+    }
 }
 
 struct TokenUsageRowsReport: Codable, Equatable, Hashable, Sendable {

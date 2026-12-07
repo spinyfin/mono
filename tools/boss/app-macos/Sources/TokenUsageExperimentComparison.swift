@@ -943,6 +943,14 @@ enum ExperimentComparisonBuilder {
         if TokenUsageTree.mixesInputConventions(allArmNodes) {
             warnings.append("Totals mix net and gross input; Codex input already includes cache reads, so totals across drivers are not directly comparable.")
         }
+        if let creditNote = usageReport.coverage.notes.first(where: { $0.code == "credit_billed_excluded" }) {
+            warnings.append(creditNote.detail)
+        } else if usageReport.coverage.runsExcludedCreditBilled > 0 {
+            let count = usageReport.coverage.runsExcludedCreditBilled
+            warnings.append(
+                "\(count) credit-billed run\(count == 1 ? "" : "s") are left out of token totals and token coverage (reported separately in credits, never counted as zero tokens)"
+            )
+        }
 
         return (rows, warnings)
     }

@@ -538,6 +538,26 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
                 "est. $0.40 (of which $0.40 API-equivalent for subscription drivers)",
             ]
         )
+
+        var grokWithCauses = grokOnly
+        grokWithCauses.estimatedUsd = nil
+        grokWithCauses.subscriptionEstimatedUsd = nil
+        grokWithCauses.unpricedCauses = [UnpricedCauseCount(cause: "subscription_unpriced", runs: 2)]
+        let grokEngineShaped = makeMapper(report(buckets: [(day0, [cell(measurement: grokWithCauses)])]))
+        XCTAssertEqual(grokEngineShaped.hoverUsd(0).rows.first?.value, "unpriced (subscription)")
+
+        var mixedPricedAndKiro = claudePriced
+        mixedPricedAndKiro.unpricedCauses = [UnpricedCauseCount(cause: "credit_billed_unpriced", runs: 1)]
+        let mixedMapper = makeMapper(report(buckets: [(day0, [cell(measurement: mixedPricedAndKiro)])]))
+        XCTAssertEqual(
+            mixedMapper.hoverUsd(0).rows.first?.value,
+            "est. $1.50 (excl. credit_billed_unpriced ×1)"
+        )
+
+        var mixedPricedAndGrok = claudePriced
+        mixedPricedAndGrok.unpricedCauses = [UnpricedCauseCount(cause: "subscription_unpriced", runs: 2)]
+        let mixedGrokMapper = makeMapper(report(buckets: [(day0, [cell(measurement: mixedPricedAndGrok)])]))
+        XCTAssertEqual(mixedGrokMapper.hoverUsd(0).rows.first?.value, "est. $1.50")
     }
 
     // MARK: - Shading
@@ -681,5 +701,41 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
             XCTAssertEqual(parsed?.isOverTime, true)
         }
         XCTAssertEqual(TokenUsageCaptureScene.tree.isOverTime, false)
+    }
+
+    func testCreditRowCaptureSceneParsesOntoBreakdown() {
+        let parsed = TokenUsageCapture.parseScene(from: ["Boss", "--capture-token-usage-scene=credit-row"])
+        XCTAssertEqual(parsed, .creditRow)
+        XCTAssertEqual(parsed?.initialTab, .breakdown)
+        XCTAssertEqual(parsed?.isOverTime, false)
+    }
+
+    func testSeriesCoverageDecodesCreditExclusionsAndLeftOutSentence() throws {
+        let json = """
+        {
+          "bucket_secs": 86400, "bucket_width": "day", "capture_start_epoch_s": 5,
+          "coverage": {
+            "by_caveat": [], "notes": [], "runs_excluded_from_active_hour": 0,
+            "runs_excluded_credit_billed": 2,
+            "executions_excluded_credit_billed": 1,
+            "tasks_excluded_credit_billed": 1,
+            "excluded_credit_totals": [{
+              "unit": "kiro_credit", "runs_with_credits": 2, "main": 0.1, "runs_with_main": 2
+            }],
+            "data_from_epoch_s": null, "dimension_from_epoch_s": null
+          },
+          "generated_at_epoch_s": 9, "since_epoch_s": 1, "spans_capture_boundary": false,
+          "until_epoch_s": 9, "groups": [], "pricing_gaps": [], "buckets": []
+        }
+        """
+        let object = try JSONSerialization.jsonObject(with: Data(json.utf8))
+        let parsed = try XCTUnwrap(TokenUsageSeriesReport.parse(object))
+        XCTAssertEqual(parsed.coverage.runsExcludedCreditBilled, 2)
+        XCTAssertEqual(parsed.coverage.executionsExcludedCreditBilled, 1)
+        XCTAssertEqual(parsed.coverage.tasksExcludedCreditBilled, 1)
+        XCTAssertEqual(parsed.coverage.excludedCreditTotals.first?.unit, "kiro_credit")
+        let mapper = UsageSeriesMapper(report: parsed)
+        XCTAssertTrue(mapper.noteDetails.contains { $0.contains("2 runs") && $0.contains("credit-billed") })
+        XCTAssertTrue(mapper.noteDetails.contains { $0.contains("Credits:") && $0.contains("kiro_credit") })
     }
 }

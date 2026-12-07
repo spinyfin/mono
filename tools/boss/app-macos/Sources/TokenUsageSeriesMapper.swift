@@ -396,9 +396,32 @@ struct UsageSeriesMapper {
         return shades
     }
 
-    /// Engine note text for the footer, in report order.
+    /// Engine note text for the footer, in report order, plus a left-out
+    /// sentence when credit-billed counts are present without that note.
     var noteDetails: [String] {
-        report.coverage.notes.map(\.detail)
+        var details = report.coverage.notes.map(\.detail)
+        let coverage = report.coverage
+        let hasCreditNote = report.coverage.notes.contains { $0.code == "credit_billed_excluded" }
+        if !hasCreditNote, let leftOut = Self.creditBilledLeftOutSentence(coverage) {
+            details.append(leftOut)
+        }
+        details.append(contentsOf: TokenUsageFormatter.creditTotalsSummary(coverage.excludedCreditTotals))
+        return details
+    }
+
+    static func creditBilledLeftOutSentence(_ coverage: UsageSeriesCoverage) -> String? {
+        var parts: [String] = []
+        if coverage.runsExcludedCreditBilled > 0 {
+            parts.append("\(coverage.runsExcludedCreditBilled) run\(coverage.runsExcludedCreditBilled == 1 ? "" : "s")")
+        }
+        if coverage.executionsExcludedCreditBilled > 0 {
+            parts.append("\(coverage.executionsExcludedCreditBilled) execution\(coverage.executionsExcludedCreditBilled == 1 ? "" : "s")")
+        }
+        if coverage.tasksExcludedCreditBilled > 0 {
+            parts.append("\(coverage.tasksExcludedCreditBilled) task\(coverage.tasksExcludedCreditBilled == 1 ? "" : "s")")
+        }
+        guard !parts.isEmpty else { return nil }
+        return "Left out of token series: \(parts.joined(separator: ", ")) credit-billed (not counted as zero tokens)."
     }
 
     // MARK: - Tokens card
@@ -670,19 +693,23 @@ struct UsageSeriesMapper {
     func hoverUsd(_ index: Int) -> UsageHoverReadout {
         readout(index) { cell in
             let label = groupLabel(cell.group)
+            let fallbackCause: String?
+            if cell.measurement.runsExcludedCreditBilled > 0 {
+                fallbackCause = "credit_billed_unpriced"
+            } else if cell.measurement.runsMeasured > 0 && !cell.measurement.estimatedUsdPartial {
+                fallbackCause = "subscription_unpriced"
+            } else {
+                fallbackCause = nil
+            }
             let value: String
-            if let usd = cell.measurement.estimatedUsd {
-                var text = TokenUsageFormatter.usdAmount(usd)
-                if let subscription = cell.measurement.subscriptionEstimatedUsd {
-                    text += String(
-                        format: " (of which $%.2f API-equivalent for subscription drivers)",
-                        subscription
-                    )
-                }
-                if cell.measurement.estimatedUsdPartial {
-                    text += " (partial)"
-                }
-                value = text
+            if let figure = TokenUsageFormatter.usd(
+                estimated: cell.measurement.estimatedUsd,
+                partial: cell.measurement.estimatedUsdPartial,
+                unpriceableCause: fallbackCause,
+                unpricedCauses: cell.measurement.unpricedCauses,
+                subscriptionEstimated: cell.measurement.subscriptionEstimatedUsd
+            ) {
+                value = figure.isUnknown ? (figure.annotation ?? "not priced") : figure.display
             } else {
                 value = "not priced"
             }

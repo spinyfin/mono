@@ -77,6 +77,21 @@ struct TokenUsageTableNode: Identifiable, Hashable {
     var coordinatorContext: CoordinatorContextFigures? = nil
     var toolCalls: ToolCallStats? = nil
     var runToolCalls: RunToolCalls? = nil
+    var providerCredits: [ProviderCreditTotals] = []
+    var runsExcludedCreditBilled: UInt32 = 0
+    var runProviderCredits: RunProviderCredits? = nil
+    var unpricedCauses: [UnpricedCauseCount] = []
+
+    var creditBilled: Bool {
+        if kind == .run {
+            return caveats.contains { $0.code == "credit_billed" }
+        }
+        return runsExcludedCreditBilled > 0
+    }
+
+    var hasCredits: Bool {
+        creditBilled || !providerCredits.isEmpty || runProviderCredits != nil
+    }
 
     var activeTimeDisplay: String {
         TokenUsageFormatter.activeTime(
@@ -130,6 +145,11 @@ struct TokenUsageTableNode: Identifiable, Hashable {
     }
     var sortInboundTurns: Int64 {
         coordinatorContext?.inboundTurns ?? Int64.min
+    }
+    var sortCredits: Double {
+        if let main = runProviderCredits?.main { return main }
+        if let main = providerCredits.first?.main { return main }
+        return hasCredits ? 0 : -1
     }
 }
 
@@ -196,6 +216,10 @@ enum TokenUsageTree {
 
     static func containsGrossInput(_ nodes: [TokenUsageTableNode]) -> Bool {
         firstNode(in: nodes, where: { $0.inputConvention == .gross }) != nil
+    }
+
+    static func containsCredits(_ nodes: [TokenUsageTableNode]) -> Bool {
+        firstNode(in: nodes, where: { $0.hasCredits }) != nil
     }
 
     static func mixesInputConventions(_ nodes: [TokenUsageTableNode]) -> Bool {
@@ -314,7 +338,7 @@ enum TokenUsageTree {
         let revisionNodes = task.revisions.map { taskNode($0, path: id, isRevision: true) }
         let children = executionNodes + revisionNodes
         let convention = convention(of: executionNodes)
-        return TokenUsageTableNode(
+        var node = TokenUsageTableNode(
             id: id,
             kind: isRevision ? .revision : .task,
             children: children.isEmpty ? nil : children,
@@ -343,7 +367,7 @@ enum TokenUsageTree {
             agentActiveMs: task.direct.agentActiveMs,
             estimatedUsd: task.direct.estimatedUsd,
             estimatedUsdPartial: task.direct.estimatedUsdPartial,
-            unpriceableCause: nil,
+            unpriceableCause: aggregateUnpriceableCause(of: executionNodes, measurement: task.direct),
             inputConvention: convention,
             containsGross: executionNodes.contains(where: \.containsGross),
             inclusiveContainsGross: containsGrossInput(children),
@@ -374,12 +398,15 @@ enum TokenUsageTree {
             experimentArms: nil,
             toolCalls: task.toolCalls
         )
+        applyMeasurementCredits(&node, task.direct)
+        return node
     }
 
     // MARK: - Executions and runs
 
     private static func executionNode(_ execution: ExecutionUsageNode, path: String) -> TokenUsageTableNode {
         var node = baseExecutionNode(execution, path: path)
+        applyMeasurementCredits(&node, execution.measurement)
         let days = execution.coordinatorDays ?? []
         if let summary = execution.coordinatorContext {
             node.coordinatorContext = CoordinatorContextFigures(
@@ -446,7 +473,7 @@ enum TokenUsageTree {
             agentActiveMs: execution.measurement.agentActiveMs,
             estimatedUsd: execution.measurement.estimatedUsd,
             estimatedUsdPartial: execution.measurement.estimatedUsdPartial,
-            unpriceableCause: nil,
+            unpriceableCause: aggregateUnpriceableCause(of: children, measurement: execution.measurement),
             inputConvention: convention,
             containsGross: children.contains(where: \.containsGross),
             inclusiveContainsGross: false,
@@ -482,6 +509,10 @@ enum TokenUsageTree {
     private static func runNode(_ run: RunUsageRow, execution: ExecutionUsageNode, path: String) -> TokenUsageTableNode {
         var node = baseRunNode(run, execution: execution, path: path)
         node.runToolCalls = run.toolCalls
+        node.runProviderCredits = run.providerCredits
+        if run.isCreditBilled {
+            node.runsExcludedCreditBilled = 1
+        }
         if isCoordinatorUsageKind(execution.kind) {
             node.coordinatorContext = CoordinatorContextFigures(
                 peakContextTokens: run.peakContextTokens,
@@ -610,7 +641,7 @@ enum TokenUsageTree {
             agentActiveMs: effective.agentActiveMs,
             estimatedUsd: effective.estimatedUsd,
             estimatedUsdPartial: effective.estimatedUsdPartial,
-            unpriceableCause: nil,
+            unpriceableCause: aggregateUnpriceableCause(of: children, measurement: effective),
             inputConvention: convention(of: children),
             containsGross: containsGrossInput(children),
             inclusiveContainsGross: false,
@@ -640,6 +671,7 @@ enum TokenUsageTree {
             compactions: nil,
             experimentArms: nil
         )
+        applyMeasurementCredits(&node, effective)
         node.coordinatorContext = context.map {
             CoordinatorContextFigures(
                 peakContextTokens: $0.peakContextTokens,
@@ -801,7 +833,7 @@ enum TokenUsageTree {
         toolCalls: ToolCallStats? = nil
     ) -> TokenUsageTableNode {
         let childList = children ?? []
-        return TokenUsageTableNode(
+        var node = TokenUsageTableNode(
             id: id,
             kind: kind,
             children: children,
@@ -830,7 +862,7 @@ enum TokenUsageTree {
             agentActiveMs: measurement.agentActiveMs,
             estimatedUsd: measurement.estimatedUsd,
             estimatedUsdPartial: measurement.estimatedUsdPartial,
-            unpriceableCause: nil,
+            unpriceableCause: aggregateUnpriceableCause(of: childList, measurement: measurement),
             inputConvention: inputConvention,
             containsGross: containsGrossInput(childList),
             inclusiveContainsGross: false,
@@ -861,6 +893,8 @@ enum TokenUsageTree {
             experimentArms: nil,
             toolCalls: toolCalls
         )
+        applyMeasurementCredits(&node, measurement)
+        return node
     }
 
     private static func taskTitle(_ task: TaskUsageNode) -> String {
@@ -896,6 +930,40 @@ enum TokenUsageTree {
         let values = Set(nodes.compactMap(\.inputConvention))
         if values.count == 1 { return values.first }
         return nil
+    }
+
+    private static func applyMeasurementCredits(_ node: inout TokenUsageTableNode, _ measurement: CostMeasurement) {
+        node.providerCredits = measurement.providerCredits
+        node.runsExcludedCreditBilled = measurement.runsExcludedCreditBilled
+        node.unpricedCauses = measurement.unpricedCauses
+    }
+
+    private static func aggregateUnpriceableCause(
+        of nodes: [TokenUsageTableNode],
+        measurement: CostMeasurement? = nil
+    ) -> String? {
+        if let measurement,
+           measurement.unpricedCauses.count == 1,
+           measurement.estimatedUsd == nil,
+           measurement.runsTotal > 0,
+           measurement.unpricedCauses[0].runs == measurement.runsTotal
+        {
+            return measurement.unpricedCauses[0].cause
+        }
+        var sawRun = false
+        var causes = Set<String>()
+        func walk(_ node: TokenUsageTableNode) {
+            if node.kind == .run {
+                sawRun = true
+                causes.insert(node.unpriceableCause ?? "")
+            }
+            node.children?.forEach(walk)
+        }
+        nodes.forEach(walk)
+        guard sawRun, causes.count == 1, let cause = causes.first, !cause.isEmpty else {
+            return nil
+        }
+        return cause
     }
 
     private static func dominantCaveatCode(of nodes: [TokenUsageTableNode]) -> String? {

@@ -40,8 +40,12 @@ enum TokenUsageFormatter {
     static func tokenClass(
         _ value: Int64?,
         coverage: RunCoverage,
-        spansCaptureBoundary: Bool = false
+        spansCaptureBoundary: Bool = false,
+        creditBilled: Bool = false
     ) -> Figure {
+        if creditBilled {
+            return .unknown("(credit-billed)")
+        }
         switch coverage {
         case .unmeasured:
             return .unknown("not recorded")
@@ -60,8 +64,12 @@ enum TokenUsageFormatter {
         coverage: RunCoverage,
         caveats: [UsageCaveat],
         inputConvention: InputConvention,
-        spansCaptureBoundary: Bool = false
+        spansCaptureBoundary: Bool = false,
+        creditBilled: Bool = false
     ) -> Figure {
+        if creditBilled {
+            return .unknown("(credit-billed)")
+        }
         switch coverage {
         case .unmeasured:
             return .unknown(unmeasuredReason(caveats: caveats))
@@ -89,6 +97,9 @@ enum TokenUsageFormatter {
         dominantCaveat: String? = nil
     ) -> Figure {
         if measurement.runsMeasured == 0 {
+            if measurement.runsExcludedCreditBilled > 0 && measurement.runsUnmeasured == 0 {
+                return .unknown("(credit-billed)")
+            }
             return .unknown(noMeasuredReason(measurement, dominantCaveat: dominantCaveat))
         }
         guard let value else {
@@ -104,10 +115,13 @@ enum TokenUsageFormatter {
         dominantCaveat: String? = nil
     ) -> Figure {
         if measurement.runsMeasured == 0 {
+            if measurement.runsExcludedCreditBilled > 0 && measurement.runsUnmeasured == 0 {
+                return .unknown("(credit-billed)")
+            }
             return .unknown(noMeasuredReason(measurement, dominantCaveat: dominantCaveat))
         }
         var annotation: String?
-        let hasUnmeasured = measurement.runsUnmeasured > 0 || measurement.runsMeasured < measurement.runsTotal
+        let hasUnmeasured = measurement.runsUnmeasured > 0 || measurement.runsMeasured < measurement.tokenApplicableRuns
         if measurement.tokensPartial || hasUnmeasured || spansCaptureBoundary {
             annotation = "floor"
         }
@@ -275,6 +289,8 @@ enum TokenUsageFormatter {
         usd(
             estimated: node.estimatedUsd,
             partial: node.estimatedUsdPartial,
+            unpriceableCause: node.unpriceableCause,
+            unpricedCauses: node.unpricedCauses,
             subscriptionEstimated: node.measurement?.subscriptionEstimatedUsd
                 ?? (node.caveats.contains { $0.code == "subscription_estimate" } ? node.estimatedUsd : nil)
         )
@@ -284,6 +300,8 @@ enum TokenUsageFormatter {
         usd(
             estimated: measurement.estimatedUsd,
             partial: measurement.estimatedUsdPartial,
+            unpriceableCause: nil,
+            unpricedCauses: measurement.unpricedCauses,
             subscriptionEstimated: measurement.subscriptionEstimatedUsd
         )
     }
@@ -291,7 +309,9 @@ enum TokenUsageFormatter {
     static func usd(
         estimated: Double?,
         partial: Bool,
-        subscriptionEstimated: Double?
+        unpriceableCause: String? = nil,
+        unpricedCauses: [UnpricedCauseCount] = [],
+        subscriptionEstimated: Double? = nil
     ) -> Figure? {
         if let estimated {
             var text = usdAmount(estimated)
@@ -301,12 +321,54 @@ enum TokenUsageFormatter {
                     subscriptionEstimated
                 )
             }
+            var qualifiers: [String] = []
             if partial {
-                text += " (partial)"
+                qualifiers.append("partial")
+            }
+            let creditBilledUnpriced = creditBilledUnpricedCauses(unpricedCauses)
+            if !creditBilledUnpriced.isEmpty {
+                qualifiers.append("excl. \(formatUnpricedCauses(creditBilledUnpriced))")
+            }
+            if !qualifiers.isEmpty {
+                text += " (\(qualifiers.joined(separator: ", ")))"
             }
             return .known(text)
         }
+        if !unpricedCauses.isEmpty {
+            if unpricedCauses.count == 1 && unpricedCauses[0].cause == "subscription_unpriced" {
+                return .unknown("unpriced (subscription)")
+            }
+            return .unknown("unpriced (\(formatUnpricedCauses(unpricedCauses)))")
+        }
+        if let cause = unpriceableCause {
+            switch cause {
+            case "subscription_unpriced":
+                return .unknown("unpriced (subscription)")
+            case "credit_billed_unpriced":
+                return .unknown("unpriced (credit_billed_unpriced)")
+            default:
+                break
+            }
+        }
         return nil
+    }
+
+    static func unpricedCauseLabel(_ cause: String) -> String {
+        switch cause {
+        case "subscription_unpriced": return "subscription"
+        default: return cause
+        }
+    }
+
+    /// Compact `cause ×N` list used for USD cells and notes.
+    static func formatUnpricedCauses(_ causes: [UnpricedCauseCount]) -> String {
+        causes.map { "\(unpricedCauseLabel($0.cause)) ×\($0.runs)" }.joined(separator: ", ")
+    }
+
+    /// Causes that belong on a dollar figure's `excl.` qualifier. Subscription
+    /// unpriced runs sit beside a priced estimate without renaming it.
+    static func creditBilledUnpricedCauses(_ causes: [UnpricedCauseCount]) -> [UnpricedCauseCount] {
+        causes.filter { $0.cause == "credit_billed_unpriced" }
     }
 
     static func usdAmount(_ value: Double) -> String {
@@ -365,6 +427,9 @@ enum TokenUsageFormatter {
         if let priceable = coverage.runsPriceable {
             parts.append("\(priceable) priceable")
         }
+        if coverage.runsExcludedCreditBilled > 0 {
+            parts.append("\(coverage.runsExcludedCreditBilled) credit-billed")
+        }
         return parts.joined(separator: " · ")
     }
 
@@ -408,16 +473,20 @@ enum TokenUsageFormatter {
         if measurement.runsTotal == 0 {
             return "none"
         }
-        if measurement.runsUnmeasured == measurement.runsTotal {
+        let applicable = measurement.tokenApplicableRuns
+        if applicable == 0 {
+            return "credit-billed"
+        }
+        if measurement.runsUnmeasured == applicable {
             return reason.map { "none (\($0))" } ?? "none"
         }
         if measurement.tokensPartial {
-            return "partial \(measurement.runsMeasured)/\(measurement.runsTotal)"
+            return "partial \(measurement.runsMeasured)/\(applicable)"
         }
-        if measurement.runsMeasured == measurement.runsTotal {
+        if measurement.runsMeasured == applicable {
             return "complete"
         }
-        return "partial \(measurement.runsMeasured)/\(measurement.runsTotal)"
+        return "partial \(measurement.runsMeasured)/\(applicable)"
     }
 
     static func coverageBadge(
@@ -441,7 +510,10 @@ enum TokenUsageFormatter {
         return "partial \(measured)/\(total)"
     }
 
-    static func runCoverageBadge(_ coverage: RunCoverage, reason: String? = nil) -> String {
+    static func runCoverageBadge(_ coverage: RunCoverage, reason: String? = nil, creditBilled: Bool = false) -> String {
+        if creditBilled {
+            return "credit-billed"
+        }
         switch coverage {
         case .measured, .zero: return "complete"
         case .partial: return "partial"
@@ -449,8 +521,16 @@ enum TokenUsageFormatter {
         }
     }
 
-    static func runsRatio(measured: UInt32, total: UInt32, outsideWindow: UInt32 = 0) -> String {
+    static func runsRatio(
+        measured: UInt32,
+        total: UInt32,
+        outsideWindow: UInt32 = 0,
+        creditBilled: UInt32 = 0
+    ) -> String {
         var text = "\(measured)/\(total)"
+        if creditBilled > 0 {
+            text += " (\(creditBilled) credit-billed)"
+        }
         if outsideWindow > 0 {
             text += " (+\(outsideWindow) outside)"
         }
@@ -570,6 +650,7 @@ enum TokenUsageFormatter {
         case "codex": name = "Codex"
         case "grok": name = "Grok"
         case "agy": name = "Antigravity"
+        case "kiro": name = "Kiro"
         case nil, .some(""):
             name = "not recorded"
         case let other?:
@@ -674,5 +755,124 @@ enum TokenUsageFormatter {
 
     private static func runsOver(_ count: UInt32) -> String {
         count == 1 ? "1 run" : "\(count) runs"
+    }
+
+    // MARK: - Provider credits
+
+    /// Format a credit quantity without truncating small sub-cent credits to
+    /// zero or emitting trailing decimal noise. Matches `boss cost`.
+    static func creditAmount(_ value: Double) -> String {
+        guard value.isFinite else { return "unknown" }
+        if value == 0 { return "0" }
+        let formatted = String(format: "%.6f", value)
+        var trimmed = formatted
+        while trimmed.last == "0" {
+            trimmed.removeLast()
+        }
+        if trimmed.last == "." {
+            trimmed.removeLast()
+        }
+        if trimmed.isEmpty || trimmed == "-0" {
+            return "0"
+        }
+        return trimmed
+    }
+
+    static func creditPortion(_ label: String, amount: Double?, runsWith: UInt32, runsTotal: UInt32) -> String {
+        switch amount {
+        case let value? where runsWith > 0 && runsWith < runsTotal:
+            return "\(label)=\(creditAmount(value)) (partial \(runsWith)/\(runsTotal) runs)"
+        case let value?:
+            return "\(label)=\(creditAmount(value))"
+        case nil:
+            return "\(label)=unknown"
+        }
+    }
+
+    /// One summary line for one credit unit across a set of runs.
+    static func creditTotalsLine(_ totals: ProviderCreditTotals) -> String {
+        let runWord = totals.runsWithCredits == 1 ? "run" : "runs"
+        return "\(totals.unit) (\(totals.runsWithCredits) \(runWord)): "
+            + "\(creditPortion("main", amount: totals.main, runsWith: totals.runsWithMain, runsTotal: totals.runsWithCredits)), "
+            + "\(creditPortion("auxiliary", amount: totals.auxiliary, runsWith: totals.runsWithAuxiliary, runsTotal: totals.runsWithCredits)), "
+            + "\(creditPortion("delegated", amount: totals.delegated, runsWith: totals.runsWithDelegated, runsTotal: totals.runsWithCredits))"
+    }
+
+    /// Compact cell for a Credits column on a measurement. Never combines
+    /// distinct units or blends auxiliary/delegated into main.
+    static func measurementCreditsCell(_ measurement: CostMeasurement) -> String {
+        if measurement.providerCredits.isEmpty {
+            return measurement.runsExcludedCreditBilled > 0 ? "unknown" : "—"
+        }
+        return measurement.providerCredits.map(totalsCompact).joined(separator: "; ")
+    }
+
+    /// Compact cell for one run's provider credits.
+    static func runCreditsCell(_ credits: RunProviderCredits?, creditBilled: Bool) -> String {
+        guard let credits else {
+            return creditBilled ? "unknown" : "—"
+        }
+        let main = credits.main.map(creditAmount) ?? "main=unknown"
+        var extras: [String] = []
+        if let aux = credits.auxiliary {
+            extras.append("aux \(creditAmount(aux))")
+        }
+        if let del = credits.delegated {
+            extras.append("del \(creditAmount(del))")
+        }
+        if let basis = credits.basis, !basis.isEmpty {
+            extras.append(basis)
+        }
+        if extras.isEmpty {
+            return "\(main) \(credits.unit)"
+        }
+        return "\(main) \(credits.unit) (\(extras.joined(separator: ", ")))"
+    }
+
+    static func creditsCell(for node: TokenUsageTableNode) -> String {
+        if let credits = node.runProviderCredits {
+            return runCreditsCell(credits, creditBilled: node.creditBilled)
+        }
+        if let measurement = node.measurement {
+            return measurementCreditsCell(measurement)
+        }
+        if node.creditBilled {
+            return "unknown"
+        }
+        return "—"
+    }
+
+    static func creditTotalsSummary(_ totals: [ProviderCreditTotals]) -> [String] {
+        totals.map { "Credits: \(creditTotalsLine($0))" }
+    }
+
+    private static func totalsCompact(_ totals: ProviderCreditTotals) -> String {
+        let main: String
+        if let value = totals.main {
+            if totals.mainPartial {
+                main = "\(creditAmount(value)) (partial \(totals.runsWithMain)/\(totals.runsWithCredits))"
+            } else {
+                main = creditAmount(value)
+            }
+        } else {
+            main = "main=unknown"
+        }
+        var extras: [String] = []
+        if let aux = totals.auxiliary {
+            let suffix = totals.auxiliaryPartial
+                ? " (\(totals.runsWithAuxiliary)/\(totals.runsWithCredits))"
+                : ""
+            extras.append("aux \(creditAmount(aux))\(suffix)")
+        }
+        if let del = totals.delegated {
+            let suffix = totals.delegatedPartial
+                ? " (\(totals.runsWithDelegated)/\(totals.runsWithCredits))"
+                : ""
+            extras.append("del \(creditAmount(del))\(suffix)")
+        }
+        if extras.isEmpty {
+            return "\(main) \(totals.unit)"
+        }
+        return "\(main) \(totals.unit) (\(extras.joined(separator: ", ")))"
     }
 }
