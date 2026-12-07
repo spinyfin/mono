@@ -571,6 +571,10 @@ pub struct LoopServices<C> {
     /// Where the loop reports that full detection passes are being
     /// abandoned, for the engine health report.
     pub detection_stall: Arc<DetectionStallSignal>,
+    /// Optional per-loop CI log reader factory override for isolated-engine tests.
+    pub ci_log_reader_factory: Option<crate::ci_watch::SharedCiLogReaderFactory>,
+    /// Optional per-loop PR diff summary fetcher override for isolated-engine tests.
+    pub pr_diff_fetcher: Option<crate::ci_watch::PrDiffSummaryFetcher>,
 }
 
 /// Services for the keyed request path, also used by event-driven regressions.
@@ -706,10 +710,12 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
         host,
         active_products,
         detection_stall,
+        ci_log_reader_factory,
+        pr_diff_fetcher,
     } = services;
     let (kick, mut pr_reconcile_requests) = kicks;
-    boss_task_scope::spawn(async move {
-        let quiesce_window = Duration::from_secs(15);
+    let poll_loop = async move {
+        let quiesce_window = Duration::from_secs(15).min(interval / 4);
         let mut schedule = PrPollSchedule::default();
         // Phase timing and the walk rotations, kept across passes and
         // outside each pass future so both survive a pass dropped at its
@@ -1054,5 +1060,10 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
                 }
             }
         }
-    })
+    };
+    boss_task_scope::spawn(crate::ci_watch::with_poller_ci_overrides(
+        ci_log_reader_factory,
+        pr_diff_fetcher,
+        Box::pin(poll_loop),
+    ))
 }

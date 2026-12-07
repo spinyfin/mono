@@ -76,11 +76,21 @@ pub fn spawn_loop_with_interval(
 }
 
 impl GatekeeperTimeoutSweep {
-    /// Boot-time crash recovery: promote overdue events (or all active events
-    /// if `background_coordinator` is disabled / unavailable) and return any
-    /// surviving `queued` / `evaluating` rows for dispatch or turn adoption.
+    /// Whether the feature flag governing `trigger_kind` is enabled.
+    pub fn is_feature_enabled(&self, trigger_kind: boss_protocol::GatekeeperTriggerKind) -> bool {
+        if trigger_kind.is_ci_judgement() {
+            self.feature_flags
+                .is_enabled(boss_feature_flags::CI_BG_COORDINATOR_JUDGEMENT_FLAG)
+        } else {
+            self.feature_flags.is_enabled("background_coordinator")
+        }
+    }
+
+    /// Boot-time crash recovery: promote overdue events (or active events
+    /// whose governing feature flag is disabled / coordinator unavailable) and
+    /// return surviving `queued` / `evaluating` rows for dispatch or adoption.
     pub async fn run_startup_reconciliation(&self, now_epoch: i64) -> GatekeeperStartupReconciliation {
-        if !self.is_gatekeeper_active() {
+        if !self.is_any_gatekeeper_active() {
             let promoted = match self.work_db.promote_all_active_gatekeeper_events_unavailable() {
                 Ok(promoted) => promoted,
                 Err(err) => {
@@ -96,6 +106,7 @@ impl GatekeeperTimeoutSweep {
             };
         }
 
+        let mut disabled_promoted = self.promote_disabled_feature_events();
         let mut reconciliation = match self.work_db.reconcile_gatekeeper_events_on_startup(
             now_epoch,
             self.queued_deadline_secs,
@@ -104,7 +115,12 @@ impl GatekeeperTimeoutSweep {
             Ok(reconciliation) => reconciliation,
             Err(err) => {
                 tracing::warn!(?err, "gatekeeper startup recovery: failed to reconcile active events");
-                return GatekeeperStartupReconciliation::default();
+                self.notify_promoted(&disabled_promoted).await;
+                return GatekeeperStartupReconciliation {
+                    promoted: disabled_promoted,
+                    surviving_queued: Vec::new(),
+                    surviving_evaluating: Vec::new(),
+                };
             }
         };
         if !self.is_followup_triage_active() {
@@ -127,6 +143,8 @@ impl GatekeeperTimeoutSweep {
                 "gatekeeper startup recovery: failed to enqueue pending follow-up batches"
             );
         }
+        disabled_promoted.append(&mut reconciliation.promoted);
+        reconciliation.promoted = disabled_promoted;
         self.notify_promoted(&reconciliation.promoted).await;
         if !reconciliation.surviving_queued.is_empty() || !reconciliation.surviving_evaluating.is_empty() {
             tracing::info!(
@@ -141,7 +159,7 @@ impl GatekeeperTimeoutSweep {
     /// Execute one sweep pass at `now_epoch`. Returns the number of events
     /// promoted to passthrough.
     pub async fn run_pass(&self, now_epoch: i64) -> usize {
-        let promoted = if !self.is_gatekeeper_active() {
+        let promoted = if !self.is_any_gatekeeper_active() {
             match self.work_db.promote_all_active_gatekeeper_events_unavailable() {
                 Ok(promoted) => promoted,
                 Err(err) => {
@@ -150,15 +168,20 @@ impl GatekeeperTimeoutSweep {
                 }
             }
         } else {
-            let mut promoted = match self.work_db.promote_overdue_gatekeeper_events(
+            let mut promoted = self.promote_disabled_feature_events();
+            promoted = match self.work_db.promote_overdue_gatekeeper_events(
                 now_epoch,
                 self.queued_deadline_secs,
                 self.evaluation_deadline_secs,
             ) {
-                Ok(promoted) => promoted,
+                Ok(mut overdue) => {
+                    promoted.append(&mut overdue);
+                    promoted
+                }
                 Err(err) => {
                     tracing::error!(?err, "gatekeeper timeout sweep: overdue promotion failed");
-                    return 0;
+                    self.notify_promoted(&promoted).await;
+                    return promoted.len();
                 }
             };
             if !self.is_followup_triage_active() {
@@ -183,8 +206,38 @@ impl GatekeeperTimeoutSweep {
         promoted.len()
     }
 
-    fn is_gatekeeper_active(&self) -> bool {
-        self.feature_flags.is_enabled("background_coordinator") && (self.is_available)()
+    fn is_any_gatekeeper_active(&self) -> bool {
+        (self.is_available)()
+            && (self.feature_flags.is_enabled("background_coordinator")
+                || self
+                    .feature_flags
+                    .is_enabled(boss_feature_flags::CI_BG_COORDINATOR_JUDGEMENT_FLAG))
+    }
+
+    fn promote_disabled_feature_events(&self) -> Vec<GatekeeperPromotionSummary> {
+        let mut promoted = Vec::new();
+        if !self.feature_flags.is_enabled("background_coordinator") {
+            match self
+                .work_db
+                .promote_active_gatekeeper_events_unavailable_matching(false)
+            {
+                Ok(mut items) => promoted.append(&mut items),
+                Err(err) => tracing::error!(
+                    ?err,
+                    "gatekeeper timeout sweep: worker-event unavailable promotion failed"
+                ),
+            }
+        }
+        if !self
+            .feature_flags
+            .is_enabled(boss_feature_flags::CI_BG_COORDINATOR_JUDGEMENT_FLAG)
+        {
+            match self.work_db.promote_active_gatekeeper_events_unavailable_matching(true) {
+                Ok(mut items) => promoted.append(&mut items),
+                Err(err) => tracing::error!(?err, "gatekeeper timeout sweep: ci-event unavailable promotion failed"),
+            }
+        }
+        promoted
     }
 
     fn is_followup_triage_active(&self) -> bool {

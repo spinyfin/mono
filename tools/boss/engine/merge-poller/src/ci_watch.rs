@@ -90,7 +90,7 @@ const NEVER_STARTS_ALERT_THRESHOLD_SECS: i64 = 2 * 60 * 60;
 /// Info-level record for every early return from [`on_ci_failure_detected`].
 /// A red PR that gets no CI-fix revision has to be explainable from the
 /// engine log: the gate name, and the blocking attempt id when one exists.
-fn log_ci_failure_deferred(candidate: &PendingMergeCheck, gate: &'static str, attempt_id: Option<&str>) {
+pub(crate) fn log_ci_failure_deferred(candidate: &PendingMergeCheck, gate: &'static str, attempt_id: Option<&str>) {
     tracing::info!(
         work_item_id = %candidate.work_item_id,
         pr_url = %candidate.pr_url,
@@ -303,7 +303,7 @@ pub(crate) async fn retire_superseded_merge_queue_attempt(
 /// the attention body. Pass `&[]` when the names are not available (e.g.
 /// merge-queue rebounce path where the failing SHA belongs to the
 /// synthetic merge commit rather than the PR head).
-async fn emit_exhausted_attention(
+pub(crate) async fn emit_exhausted_attention(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
     candidate: &PendingMergeCheck,
@@ -677,85 +677,65 @@ pub async fn on_ci_failure_detected(
     // insert an attempt row.
     let used = work_db.get_ci_attempts_used(&candidate.work_item_id).unwrap_or(0);
     let budget = work_db.effective_ci_budget(&candidate.work_item_id).unwrap_or(3);
+    let mut coordinator_extra_grant = None;
     if used >= budget {
-        match work_db.mark_chore_blocked_ci_failure_exhausted(&candidate.work_item_id, &candidate.pr_url) {
-            Ok(Some(_)) => {
-                if let Some(reason) = post_rebase_reason.as_deref()
-                    && let Err(err) =
-                        work_db.set_ci_failure_blocked_detail(&candidate.work_item_id, &candidate.pr_url, reason)
-                {
-                    tracing::warn!(work_item_id = %candidate.work_item_id, ?err, "ci_watch: failed to stamp post-rebase blocked_detail");
+        if budget > 0 && publisher.feature_flag_enabled(boss_feature_flags::CI_BG_COORDINATOR_JUDGEMENT_FLAG) {
+            match evaluate_exhausted_budget_with_coordinator(work_db, candidate, head_sha, failures, used, budget).await
+            {
+                ExhaustedBudgetStep::Deferred => return false,
+                ExhaustedBudgetStep::ConsumeExtraAttempt(grant) => {
+                    coordinator_extra_grant = Some(grant);
                 }
-                publisher
-                    .publish_work_item_changed(
-                        &candidate.product_id,
-                        &candidate.work_item_id,
-                        "blocked_ci_failure_exhausted",
-                    )
-                    .await;
-                publisher
-                    .publish_frontend_event_on_product(
-                        &candidate.product_id,
-                        FrontendEvent::CiRemediationExhausted {
-                            product_id: candidate.product_id.clone(),
-                            work_item_id: candidate.work_item_id.clone(),
-                            pr_url: candidate.pr_url.clone(),
-                            attempts_used: used,
-                            budget,
-                        },
-                    )
-                    .await;
-                let check_names: Vec<&str> = failures.iter().map(|f| f.name.as_str()).collect();
-                emit_exhausted_attention(work_db, publisher, candidate, used, budget, &check_names).await;
-                tracing::info!(
-                    work_item_id = %candidate.work_item_id,
-                    pr_url = %candidate.pr_url,
-                    used,
-                    budget,
-                    "ci_watch: budget exhausted; parent flipped to blocked: ci_failure_exhausted",
-                );
-                return true;
+                ExhaustedBudgetStep::Exhaust => {}
             }
-            Ok(None) => {
-                log_ci_failure_deferred(candidate, "ci_failure_exhausted_guard_missed", None);
-                return false;
-            }
-            Err(err) => {
-                tracing::warn!(
-                    work_item_id = %candidate.work_item_id,
-                    pr_url = %candidate.pr_url,
-                    ?err,
-                    "ci_watch: failed to flip row to blocked: ci_failure_exhausted",
-                );
-                log_ci_failure_deferred(candidate, "ci_failure_exhausted_flip_failed", None);
-                return false;
-            }
+        }
+        if coordinator_extra_grant.is_none() {
+            return crate::mark_parent_ci_failure_exhausted(
+                work_db,
+                publisher,
+                candidate,
+                failures,
+                (used, budget),
+                post_rebase_reason.as_deref(),
+            )
+            .await;
         }
     }
 
     // Work on one distinct failing check at a time. Include terminal attempts
     // in deduplication so re-observing a failure cannot mint another revision.
     // The budget gate above still surfaces genuine exhaustion on a red head.
-    let attempt_kind = classify_pre_triage(failures);
+    let attempt_kind = if coordinator_extra_grant.is_some() {
+        "fix"
+    } else {
+        classify_pre_triage(failures)
+    };
     let mut selected = None;
-    for failure in failures {
-        if attempt_kind == "retrigger" {
-            selected = Some(failure);
-            break;
-        }
-        if classify_pre_triage(std::slice::from_ref(failure)) == "retrigger" {
-            continue;
-        }
-        match work_db.ci_check_attempted(&candidate.work_item_id, head_sha, &failure.name) {
-            Ok(false) => {
+    if coordinator_extra_grant.is_some() {
+        selected = failures
+            .iter()
+            .find(|f| classify_pre_triage(std::slice::from_ref(f)) != "retrigger")
+            .or_else(|| failures.first());
+    } else {
+        for failure in failures {
+            if attempt_kind == "retrigger" {
                 selected = Some(failure);
                 break;
             }
-            Ok(true) => {}
-            Err(err) => {
-                tracing::warn!(?err, "ci_watch: cannot read failure identity; deferring");
-                log_ci_failure_deferred(candidate, "failure_identity_check_failed", None);
-                return false;
+            if classify_pre_triage(std::slice::from_ref(failure)) == "retrigger" {
+                continue;
+            }
+            match work_db.ci_check_attempted(&candidate.work_item_id, head_sha, &failure.name) {
+                Ok(false) => {
+                    selected = Some(failure);
+                    break;
+                }
+                Ok(true) => {}
+                Err(err) => {
+                    tracing::warn!(?err, "ci_watch: cannot read failure identity; deferring");
+                    log_ci_failure_deferred(candidate, "failure_identity_check_failed", None);
+                    return false;
+                }
             }
         }
     }
@@ -779,20 +759,23 @@ pub async fn on_ci_failure_detected(
     // present and `INSERT OR IGNORE` updates zero rows; we still want
     // to flip the parent to `blocked: ci_failure` if it isn't already
     // there (e.g. the engine restarted mid-cycle).
-    let insert_result = if selected.is_some() {
-        work_db.insert_ci_remediation(CiRemediationInsertInput {
-            product_id: candidate.product_id.clone(),
-            work_item_id: candidate.work_item_id.clone(),
-            pr_url: candidate.pr_url.clone(),
-            pr_number,
-            head_branch: probe.head_ref_name.clone().unwrap_or_default(),
-            head_sha_at_trigger: head_sha.to_owned(),
-            attempt_kind: attempt_kind.to_owned(),
-            consumes_budget,
-            failed_checks: failed_checks_json,
-            failure_kind: "pr_branch_ci".to_owned(),
-            before_commit_sha: None,
-        })
+    let remediation_input = || CiRemediationInsertInput {
+        product_id: candidate.product_id.clone(),
+        work_item_id: candidate.work_item_id.clone(),
+        pr_url: candidate.pr_url.clone(),
+        pr_number,
+        head_branch: probe.head_ref_name.clone().unwrap_or_default(),
+        head_sha_at_trigger: head_sha.to_owned(),
+        attempt_kind: attempt_kind.to_owned(),
+        consumes_budget,
+        failed_checks: failed_checks_json,
+        failure_kind: "pr_branch_ci".to_owned(),
+        before_commit_sha: None,
+    };
+    let insert_result = if let Some(ref grant) = coordinator_extra_grant {
+        work_db.consume_coordinator_extra_attempt_and_insert_remediation(&grant.id, remediation_input(), None)
+    } else if selected.is_some() {
+        work_db.insert_ci_remediation(remediation_input())
     } else {
         // Terminal attempts still block a red parent without minting or charging again.
         Ok(None)
@@ -900,9 +883,27 @@ pub async fn on_ci_failure_detected(
         && a.attempt_kind == "fix"
         && a.status == "pending"
         && a.revision_task_id.is_none()
-        && maybe_spawn_ci_revision(work_db, publisher, pr_checker, candidate, failures, a, None)
-            .await
-            .is_ok()
+        && maybe_spawn_ci_revision(
+            work_db,
+            publisher,
+            pr_checker,
+            candidate,
+            failures,
+            a,
+            coordinator_extra_grant
+                .as_ref()
+                .and_then(|g| g.focus.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|focus| {
+                    format!(
+                        "{}\n\nCoordinator diagnosis focus: {focus}",
+                        ci_revision_description(failures, a.failure_kind.as_deref())
+                    )
+                }),
+        )
+        .await
+        .is_ok()
     {
         task_unblocked_for_revision =
             blocking_signal::unblock_for_revision(work_db, SignalKind::CiFailure, candidate, &a.id);
@@ -1200,6 +1201,12 @@ pub use grant::{GrantedCiFixAttempt, grant_ci_fix_attempt};
 #[cfg(test)]
 pub(crate) use grant::{decode_failed_checks, failing_checks_hooks};
 
+pub(crate) use crate::{
+    ExhaustedBudgetStep, evaluate_exhausted_budget_with_coordinator, fetch_pr_diff_summary,
+    try_task_ci_log_reader_factory,
+};
+pub use crate::{PrDiffSummaryFetcher, SharedCiLogReaderFactory, with_poller_ci_overrides};
+
 /// Resolve the [`crate::ci_log_reader::CiLogReaderFactory`] used by the
 /// pre-spawn log-excerpt path.
 ///
@@ -1277,7 +1284,10 @@ async fn fetch_and_store_log_excerpt(
     // (`reader_for` in production) parses both out of `target_url`
     // internally and falls back to a reader that errors cleanly if either
     // is unparseable.
-    let reader = make_reader(first_with_job.provider, &first_with_job.target_url);
+    let reader = match try_task_ci_log_reader_factory() {
+        Some(f) => f(first_with_job.provider, &first_with_job.target_url),
+        None => make_reader(first_with_job.provider, &first_with_job.target_url),
+    };
     match reader.read_log_tail(job_id, 100).await {
         Ok(log) if !log.is_empty() => {
             if let Err(err) = work_db.set_ci_remediation_log_excerpt(&attempt.id, &log) {

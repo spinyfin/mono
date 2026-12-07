@@ -1616,6 +1616,10 @@ mod floor_tests {
             Box::new(|c| super::super::ci_failure_classifications::migrate(c).unwrap()),
         ));
         steps.push((
+            super::super::ci_coordinator_judgement::MIGRATION_ID,
+            Box::new(|c| super::super::ci_coordinator_judgement::migrate(c).unwrap()),
+        ));
+        steps.push((
             super::super::bg_coordinator::MIGRATION_ID,
             Box::new(|c| super::super::bg_coordinator::migrate(c).unwrap()),
         ));

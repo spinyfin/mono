@@ -279,6 +279,12 @@ impl WorkDb {
             return Err(refuse(Refusal::Scope, "Notes are at most 8 KiB."));
         }
         self.gatekeeper_transaction(binding, |tx, _, event| {
+            if event.trigger_kind.is_ci_judgement() {
+                return Err(refuse(
+                    Refusal::Scope,
+                    "CI judgement turns allow only their single resolution action.",
+                ));
+            }
             tx.execute(
                 "INSERT INTO metadata (key, value) VALUES (?1, ?2)
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -570,6 +576,20 @@ impl WorkDb {
         self.gatekeeper_transaction(binding, |tx, pending, event| {
             let now = now_string();
             let resolution_detail = serde_json::to_value(&resolution)?;
+            if event.trigger_kind.is_ci_judgement() {
+                let (disposition, result_question, kind, target) =
+                    resolve_ci_judgement_in_tx(tx, pending, event, summary, &resolution, &now)?;
+                tx.execute(
+                    "UPDATE gatekeeper_events SET state = 'resolved', disposition = ?2, decision_summary = ?3, result_question_id = ?4, resolved_at = ?5 WHERE id = ?1",
+                    params![event.id, disposition.as_str(), summary.trim(), result_question, now],
+                )?;
+                return Ok((
+                    (),
+                    kind,
+                    target,
+                    serde_json::json!({"disposition": disposition, "summary": summary.trim(), "resolution": resolution_detail}),
+                ));
+            }
             let autonomous = matches!(resolution, GatekeeperResolution::Answer { .. } | GatekeeperResolution::PushBack { .. } | GatekeeperResolution::ReBrief { .. });
             if autonomous
                 && event.trigger_kind != GatekeeperTriggerKind::FollowupProposals
@@ -787,6 +807,14 @@ impl WorkDb {
                     self.gatekeeper_rebrief_in_tx(tx, pending, event, description)?;
                     (Disposition::ReBriefed, None, Kind::ResolveEvent, event.work_item_id.clone())
                 }
+                GatekeeperResolution::CiClassify { .. }
+                | GatekeeperResolution::CiRefund { .. }
+                | GatekeeperResolution::CiGrantExtraAttempt { .. } => {
+                    return Err(refuse(
+                        Refusal::InvalidResolution,
+                        "CI judgement resolutions are only valid on CI judgement events.",
+                    ));
+                }
             }
             };
             tx.execute("UPDATE gatekeeper_events SET state = 'resolved', disposition = ?2, decision_summary = ?3, result_question_id = ?4, resolved_at = ?5 WHERE id = ?1",
@@ -848,5 +876,197 @@ impl WorkDb {
             crate::prerequisite_question::queue_ready_execution(tx, &task, &view)?;
         }
         Ok(())
+    }
+}
+
+fn resolve_ci_judgement_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    pending: &mut PendingEvents,
+    event: &boss_protocol::GatekeeperEvent,
+    summary: &str,
+    resolution: &GatekeeperResolution,
+    now: &str,
+) -> Result<(Disposition, Option<String>, Kind, String)> {
+    use boss_protocol::{
+        BG_COORDINATOR_CI_SIGNATURE, CiAmbiguousClassificationRequest, CiCoordinatorClassification,
+        CiExhaustedBudgetRequest, CiFairTestJudgementRequest, GatekeeperTriggerKind,
+    };
+
+    let reason = summary.trim();
+    match (event.trigger_kind, resolution) {
+        (GatekeeperTriggerKind::CiAmbiguousClassification, GatekeeperResolution::CiClassify { classification }) => {
+            let req: CiAmbiguousClassificationRequest = serde_json::from_str(&event.original_payload_json)
+                .context("invalid ci_ambiguous_classification payload")?;
+            match classification {
+                CiCoordinatorClassification::Infrastructure => {
+                    // Leave `ci_failure_classifications` unrecorded here so the
+                    // next `ci_infra_triage` pass reserves `pending_retry`,
+                    // calls Buildkite `retry_job`, and records `retried` /
+                    // `retried_and_refunded` with `matched_signature = "bg_coordinator"`.
+                }
+                CiCoordinatorClassification::Code | CiCoordinatorClassification::Unclear => {
+                    crate::ci_failure_classifications::insert_classification_in_tx(
+                        tx,
+                        crate::ci_failure_classifications::CiFailureClassificationInsertInput::builder()
+                            .product_id(event.product_id.clone())
+                            .work_item_id(event.work_item_id.clone())
+                            .pr_url(req.pr_url.clone())
+                            .head_sha(req.head_sha)
+                            .check_name(req.check_name)
+                            .maybe_build_id(req.build_id)
+                            .job_id(req.job_id)
+                            .maybe_host(req.host)
+                            .verdict(classification.as_str())
+                            .decision("dispatch_fix")
+                            .matched_signature(BG_COORDINATOR_CI_SIGNATURE)
+                            .signal_label(reason)
+                            .maybe_log_excerpt(req.log_excerpt)
+                            .maybe_provider_url((!req.provider_url.is_empty()).then_some(req.provider_url))
+                            .build(),
+                    )?;
+                    stage_task_board_change(pending, tx, &event.work_item_id)?;
+                }
+            }
+            if !req.pr_url.is_empty() {
+                pending.push(boss_event_bus::Event::PrReconcileRequested { pr_url: req.pr_url });
+            }
+            Ok((
+                Disposition::Judged,
+                None,
+                Kind::ClassifyCiFailure,
+                event.work_item_id.clone(),
+            ))
+        }
+        (GatekeeperTriggerKind::CiFairTestJudgement, GatekeeperResolution::CiRefund { refund }) => {
+            let req: CiFairTestJudgementRequest =
+                serde_json::from_str(&event.original_payload_json).context("invalid ci_fair_test_judgement payload")?;
+            let actually_refunded = if *refund {
+                crate::ci_failure_classifications::refund_ci_attempt_by_id_in_tx(
+                    tx,
+                    &event.work_item_id,
+                    &req.attempt_id,
+                    "coordinator_fair_test_refunded",
+                )?
+            } else {
+                false
+            };
+            let check_name = req
+                .unclear_jobs
+                .first()
+                .map(|j| j.check_name.clone())
+                .or_else(|| req.prior_failed_checks.first().cloned())
+                .unwrap_or_else(|| "CI".to_owned());
+            crate::ci_failure_classifications::insert_classification_in_tx(
+                tx,
+                crate::ci_failure_classifications::CiFailureClassificationInsertInput::builder()
+                    .product_id(event.product_id.clone())
+                    .work_item_id(event.work_item_id.clone())
+                    .pr_url(req.pr_url.clone())
+                    .head_sha(req.head_sha)
+                    .check_name(check_name)
+                    .job_id(format!("fair-test:{}", req.attempt_id))
+                    .verdict("unclear")
+                    .decision(if actually_refunded {
+                        "attempt_refunded"
+                    } else {
+                        "attempt_not_refunded"
+                    })
+                    .matched_signature(BG_COORDINATOR_CI_SIGNATURE)
+                    .signal_label(reason)
+                    .maybe_refunded_attempt_id(actually_refunded.then(|| req.attempt_id.clone()))
+                    .build(),
+            )?;
+            stage_task_board_change(pending, tx, &event.work_item_id)?;
+            if !req.pr_url.is_empty() {
+                pending.push(boss_event_bus::Event::PrReconcileRequested { pr_url: req.pr_url });
+            }
+            Ok((
+                Disposition::Judged,
+                None,
+                Kind::RefundCiAttempt,
+                event.work_item_id.clone(),
+            ))
+        }
+        (GatekeeperTriggerKind::CiExhaustedBudget, GatekeeperResolution::CiGrantExtraAttempt { grant, focus }) => {
+            let req: CiExhaustedBudgetRequest =
+                serde_json::from_str(&event.original_payload_json).context("invalid ci_exhausted_budget payload")?;
+            let normalized_focus = if *grant {
+                let raw = focus.as_deref().unwrap_or_default();
+                let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+                if collapsed.is_empty() || collapsed.len() > 500 {
+                    return Err(refuse(
+                        Refusal::InvalidResolution,
+                        "Granting one extra CI attempt requires a concise single-line diagnosis focus (at most 500 characters).",
+                    ));
+                }
+                if crate::ci_coordinator_judgement::has_granted_extra_attempt_in_tx(
+                    tx,
+                    &event.work_item_id,
+                    &req.pr_url,
+                )? {
+                    return Err(refuse(
+                        Refusal::CreationLimit,
+                        "At most one extra coordinator-granted CI attempt is allowed per PR.",
+                    ));
+                }
+                Some(collapsed)
+            } else {
+                if focus.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    return Err(refuse(
+                        Refusal::InvalidResolution,
+                        "Declining an extra CI attempt must not supply a diagnosis focus.",
+                    ));
+                }
+                None
+            };
+            crate::ci_coordinator_judgement::record_extra_attempt_in_tx(
+                tx,
+                event,
+                &req,
+                *grant,
+                normalized_focus.as_deref(),
+                reason,
+                now,
+            )?;
+            let check_name = req
+                .current_failures
+                .first()
+                .map(|f| f.check_name.clone())
+                .unwrap_or_else(|| "CI".to_owned());
+            crate::ci_failure_classifications::insert_classification_in_tx(
+                tx,
+                crate::ci_failure_classifications::CiFailureClassificationInsertInput::builder()
+                    .product_id(event.product_id.clone())
+                    .work_item_id(event.work_item_id.clone())
+                    .pr_url(req.pr_url.clone())
+                    .head_sha(req.head_sha.clone())
+                    .check_name(check_name)
+                    .job_id(format!("budget-exhausted:{}", req.head_sha))
+                    .verdict("code")
+                    .decision(if *grant {
+                        "extra_attempt_granted"
+                    } else {
+                        "extra_attempt_declined"
+                    })
+                    .matched_signature(BG_COORDINATOR_CI_SIGNATURE)
+                    .signal_label(reason)
+                    .maybe_log_excerpt(normalized_focus)
+                    .build(),
+            )?;
+            stage_task_board_change(pending, tx, &event.work_item_id)?;
+            if !req.pr_url.is_empty() {
+                pending.push(boss_event_bus::Event::PrReconcileRequested { pr_url: req.pr_url });
+            }
+            Ok((
+                Disposition::Judged,
+                None,
+                Kind::GrantCiExtraAttempt,
+                event.work_item_id.clone(),
+            ))
+        }
+        _ => Err(refuse(
+            Refusal::InvalidResolution,
+            "This CI judgement event only accepts its matching single resolution action.",
+        )),
     }
 }

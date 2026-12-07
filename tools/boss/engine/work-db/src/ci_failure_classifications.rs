@@ -162,7 +162,9 @@ pub(super) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
            FROM (SELECT DISTINCT value AS id FROM json_each(?1)) r
            CROSS JOIN tasks t ON t.id = r.id
            CROSS JOIN ci_failure_classifications c ON c.work_item_id = t.id
-          WHERE (NULLIF(t.pr_head_sha, '') IS NULL OR c.head_sha = t.pr_head_sha)
+          WHERE (NULLIF(t.pr_head_sha, '') IS NULL
+                 OR c.head_sha = t.pr_head_sha
+                 OR c.decision IN ('extra_attempt_granted', 'attempt_refunded'))
           ORDER BY c.work_item_id, c.created_at DESC, c.id DESC";
     let result: Result<HashMap<String, Vec<CiFailureClassification>>> = (|| {
         let mut stmt = conn.prepare(SQL)?;
@@ -189,6 +191,96 @@ pub(super) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
     }
 }
 
+pub(crate) fn insert_classification_in_tx(
+    tx: &Connection,
+    input: CiFailureClassificationInsertInput,
+) -> Result<CiFailureClassification> {
+    let id = next_id("cfc");
+    let now = now_string();
+    let retry_requested = input.retry_requested
+        || matches!(
+            input.decision.as_str(),
+            "pending_retry" | "retried" | "retried_and_refunded"
+        );
+    tx.execute(
+        "INSERT OR IGNORE INTO ci_failure_classifications
+            (id, product_id, work_item_id, pr_url, head_sha, check_name,
+             build_id, job_id, host, verdict, decision, matched_signature,
+             signal_label, log_excerpt, retry_job_id, retry_source_job_id,
+             prior_host, retry_host, retry_requested, same_host_retry,
+             refunded_attempt_id, provider_url, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+        params![
+            id,
+            input.product_id,
+            input.work_item_id,
+            input.pr_url,
+            input.head_sha,
+            input.check_name,
+            input.build_id,
+            input.job_id,
+            input.host,
+            input.verdict,
+            input.decision,
+            input.matched_signature,
+            input.signal_label,
+            input.log_excerpt,
+            input.retry_job_id,
+            input.retry_source_job_id,
+            input.prior_host,
+            input.retry_host,
+            i64::from(retry_requested),
+            i64::from(input.same_host_retry),
+            input.refunded_attempt_id,
+            input.provider_url,
+            now,
+        ],
+    )?;
+    Ok(tx.query_row(
+        &format!(
+            "SELECT {SELECT_COLUMNS}
+               FROM ci_failure_classifications
+              WHERE work_item_id = ?1 AND head_sha = ?2 AND job_id = ?3"
+        ),
+        params![input.work_item_id, input.head_sha, input.job_id],
+        map_row,
+    )?)
+}
+
+pub(crate) fn refund_ci_attempt_by_id_in_tx(
+    tx: &Connection,
+    work_item_id: &str,
+    attempt_id: &str,
+    reason: &str,
+) -> Result<bool> {
+    let rows = tx.execute(
+        "UPDATE ci_remediations
+            SET consumes_budget = 0,
+                failure_reason  = COALESCE(failure_reason, ?2)
+          WHERE id = ?1
+            AND work_item_id = ?3
+            AND consumes_budget = 1",
+        params![attempt_id, reason, work_item_id],
+    )?;
+    if rows == 0 {
+        return Ok(false);
+    }
+    tx.execute(
+        "UPDATE tasks
+            SET ci_attempts_used = CASE
+                    WHEN ci_attempts_used > 0 THEN ci_attempts_used - 1
+                    ELSE 0
+                END
+          WHERE id = ?1
+            AND deleted_at IS NULL",
+        params![work_item_id],
+    )?;
+    if let Some(attempt) = query_ci_remediation(tx, attempt_id)? {
+        ci_repair_outcomes::mark_exclusion_in_tx(tx, attempt_id, CiRepairExclusion::InfraRefund, &attempt)?;
+    }
+    Ok(true)
+}
+
 impl WorkDb {
     /// Persist one pre-dispatch CI failure classification decision. Idempotent
     /// on `(work_item_id, head_sha, job_id)`: a repeat insert returns the
@@ -199,56 +291,7 @@ impl WorkDb {
     ) -> Result<CiFailureClassification> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let id = next_id("cfc");
-        let now = now_string();
-        let retry_requested = input.retry_requested
-            || matches!(
-                input.decision.as_str(),
-                "pending_retry" | "retried" | "retried_and_refunded"
-            );
-        tx.execute(
-            "INSERT OR IGNORE INTO ci_failure_classifications
-                (id, product_id, work_item_id, pr_url, head_sha, check_name,
-                 build_id, job_id, host, verdict, decision, matched_signature,
-                 signal_label, log_excerpt, retry_job_id, retry_source_job_id,
-                 prior_host, retry_host, retry_requested, same_host_retry,
-                 refunded_attempt_id, provider_url, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
-            params![
-                id,
-                input.product_id,
-                input.work_item_id,
-                input.pr_url,
-                input.head_sha,
-                input.check_name,
-                input.build_id,
-                input.job_id,
-                input.host,
-                input.verdict,
-                input.decision,
-                input.matched_signature,
-                input.signal_label,
-                input.log_excerpt,
-                input.retry_job_id,
-                input.retry_source_job_id,
-                input.prior_host,
-                input.retry_host,
-                i64::from(retry_requested),
-                i64::from(input.same_host_retry),
-                input.refunded_attempt_id,
-                input.provider_url,
-                now,
-            ],
-        )?;
-        let stored = tx.query_row(
-            &format!(
-                "SELECT {SELECT_COLUMNS}
-                   FROM ci_failure_classifications
-                  WHERE work_item_id = ?1 AND head_sha = ?2 AND job_id = ?3"
-            ),
-            params![input.work_item_id, input.head_sha, input.job_id],
-            map_row,
-        )?;
+        let stored = insert_classification_in_tx(&tx, input)?;
         tx.commit()?;
         Ok(stored)
     }
@@ -465,6 +508,32 @@ impl WorkDb {
         Ok(active)
     }
 
+    /// Recent classifications recorded for `check_name` across other PRs in the
+    /// same product, freshest first.
+    pub fn list_recent_product_ci_classifications(
+        &self,
+        product_id: &str,
+        check_name: &str,
+        exclude_work_item_id: &str,
+        limit: usize,
+    ) -> Result<Vec<CiFailureClassification>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {SELECT_COLUMNS}
+               FROM ci_failure_classifications
+              WHERE product_id = ?1
+                AND check_name = ?2
+                AND work_item_id != ?3
+              ORDER BY created_at DESC, id DESC
+              LIMIT ?4"
+        ))?;
+        let rows = stmt.query_map(
+            params![product_id, check_name, exclude_work_item_id, limit as i64],
+            map_row,
+        )?;
+        collect_rows(rows)
+    }
+
     /// Refund the most recent budget-consuming CI-fix attempt whose follow-up
     /// build on `failing_head_sha` failed purely due to infrastructure.
     ///
@@ -508,30 +577,9 @@ impl WorkDb {
             tx.commit()?;
             return Ok(None);
         };
-        let rows = tx.execute(
-            "UPDATE ci_remediations
-                SET consumes_budget = 0,
-                    failure_reason  = COALESCE(failure_reason, 'infra_failure_refunded')
-              WHERE id = ?1
-                AND consumes_budget = 1",
-            params![attempt_id],
-        )?;
-        if rows == 0 {
+        if !refund_ci_attempt_by_id_in_tx(&tx, work_item_id, &attempt_id, "infra_failure_refunded")? {
             tx.commit()?;
             return Ok(None);
-        }
-        tx.execute(
-            "UPDATE tasks
-                SET ci_attempts_used = CASE
-                        WHEN ci_attempts_used > 0 THEN ci_attempts_used - 1
-                        ELSE 0
-                    END
-              WHERE id = ?1
-                AND deleted_at IS NULL",
-            params![work_item_id],
-        )?;
-        if let Some(attempt) = query_ci_remediation(&tx, &attempt_id)? {
-            ci_repair_outcomes::mark_exclusion_in_tx(&tx, &attempt_id, CiRepairExclusion::InfraRefund, &attempt)?;
         }
         tx.commit()?;
         Ok(Some(attempt_id))

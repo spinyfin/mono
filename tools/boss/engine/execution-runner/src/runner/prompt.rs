@@ -1913,6 +1913,20 @@ fn compose_revision_directive(
             slim_worker_brief,
             applications,
         ));
+        if let WorkItem::Task(task) | WorkItem::Chore(task) = work_item
+            && let Some(focus) = task
+                .description
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("Coordinator diagnosis focus:"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            out.push_str(&format!(
+                "\n### Coordinator diagnosis focus (final extra CI-repair attempt)\n\n\
+                 > {focus}\n\n\
+                 Address this specific diagnosis before pushing — this is the PR's single coordinator-granted extra CI-repair attempt.\n"
+            ));
+        }
     }
     out
 }

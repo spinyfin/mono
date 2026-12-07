@@ -916,6 +916,8 @@ pub mod board_runtime_cache;
 mod boothby;
 mod cached_task_runtimes;
 mod chain_helpers;
+mod ci_coordinator_judgement;
+pub use ci_coordinator_judgement::{CiCoordinatorExtraAttempt, CiJudgementLookup, ResolvedAmbiguousClassification};
 mod ci_failure_classifications;
 pub use ci_failure_classifications::{CiFailureClassificationInsertInput, CiFailureClassificationPatch};
 mod ci_failure_identity;

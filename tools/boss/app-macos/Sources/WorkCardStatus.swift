@@ -257,7 +257,9 @@ struct WorkCardStatus: Equatable, Identifiable {
         }
         var detailLines: [String] = []
         let visibleClassifications = task.ciRequiredState == "success"
-            ? task.ciFailureClassifications.filter { $0.isAutoRetry || $0.sameHostRetry }
+            ? task.ciFailureClassifications.filter {
+                $0.isAutoRetry || $0.sameHostRetry || $0.matchedSignature == "bg_coordinator"
+            }
             : task.ciFailureClassifications
         for classification in visibleClassifications {
             let line = classification.summaryLine

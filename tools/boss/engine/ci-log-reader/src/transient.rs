@@ -832,6 +832,51 @@ pub fn retry_allowed(retries_used: u32, additional: u32, budget: u32) -> bool {
     retries_used.saturating_add(additional) <= budget
 }
 
+/// Whether a non-transient failing job is ambiguous enough to ask the
+/// background coordinator (`ci_bg_coordinator_judgement`) before spending a
+/// CI-fix attempt.
+///
+/// Returns `true` when the job matched no deterministic infrastructure
+/// signature (`!matches!(verdict, Verdict::Transient { .. })`), was not
+/// explicitly cancelled, and its log contains no unambiguous change-caused
+/// defect (compiler error, non-timeout test failure, Xcode build/test failure,
+/// checkleft finding, in-repo BUILD/visibility error, or permanent download
+/// error). Covers timeouts (`TIMEOUT: //`, `state == "timed_out"`), flaky
+/// network errors outside the deterministic allowlist, crashes in tooling, and
+/// missing/truncated logs.
+pub fn is_ambiguous_for_coordinator(evidence: &JobEvidence, verdict: &Verdict) -> bool {
+    if matches!(verdict, Verdict::Transient { .. }) {
+        return false;
+    }
+    if evidence.state == "canceled" || evidence.signal_reason.as_deref() == Some("cancel") {
+        return false;
+    }
+    if let Some(log) = evidence.log_tail.as_deref()
+        && has_unambiguous_code_defect(log)
+    {
+        return false;
+    }
+    true
+}
+
+fn has_unambiguous_code_defect(log: &str) -> bool {
+    for line in log.lines() {
+        let trimmed = line.trim();
+        if is_loading_change_defect(trimmed)
+            || is_check_finding_line(trimmed)
+            || is_permanent_download_failure(trimmed)
+            || trimmed.contains("FAIL: //")
+            || trimmed.contains("error[E")
+            || trimmed.contains("error: could not compile ")
+            || trimmed.contains("** TEST FAILED **")
+            || trimmed.contains("** BUILD FAILED **")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1496,5 +1541,45 @@ FAILED: Build did NOT complete successfully
         );
         assert!(!retry_allowed(2, 1, budget), "budget exhausted after two retries");
         assert!(!retry_allowed(0, 3, budget));
+    }
+
+    #[test]
+    fn ambiguous_for_coordinator_matches_timeouts_network_flakes_and_crashes_not_code_defects() {
+        let timeout_ev = failed(
+            3,
+            "TIMEOUT: //tools/boss/engine/core:integration_test (Summary)\nFAILED: Build did NOT complete successfully",
+        );
+        let timeout_v = classify_job(&timeout_ev);
+        assert!(is_ambiguous_for_coordinator(&timeout_ev, &timeout_v));
+
+        let network_ev = failed(
+            1,
+            "error sending request for url (https://static.crates.io/crates/foo): connection closed before message completed\nFAILED: Build did NOT complete successfully",
+        );
+        let network_v = classify_job(&network_ev);
+        assert!(is_ambiguous_for_coordinator(&network_ev, &network_v));
+
+        let crash_ev = failed(137, "FATAL: bazel crashed due to an internal error");
+        let crash_v = classify_job(&crash_ev);
+        assert!(is_ambiguous_for_coordinator(&crash_ev, &crash_v));
+
+        let compile_ev = failed(
+            1,
+            "error[E0308]: mismatched types\nFAILED: Build did NOT complete successfully",
+        );
+        let compile_v = classify_job(&compile_ev);
+        assert!(!is_ambiguous_for_coordinator(&compile_ev, &compile_v));
+
+        let test_fail_ev = failed(3, "FAIL: //tools/boss/engine/core:unit_test (see /tmp/test.log)");
+        let test_fail_v = classify_job(&test_fail_ev);
+        assert!(!is_ambiguous_for_coordinator(&test_fail_ev, &test_fail_v));
+
+        let lint_ev = failed(1, "error[boss-ism/file-text-leakage]: internal id leaked");
+        let lint_v = classify_job(&lint_ev);
+        assert!(!is_ambiguous_for_coordinator(&lint_ev, &lint_v));
+
+        let infra_ev = failed(1, "java.io.IOException: No space left on device");
+        let infra_v = classify_job(&infra_ev);
+        assert!(!is_ambiguous_for_coordinator(&infra_ev, &infra_v));
     }
 }

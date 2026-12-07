@@ -407,6 +407,12 @@ pub struct ServeOverrides {
     pub bg_coordinator: Option<BgCoordinatorOverrides>,
     /// Override the periodic husk-pane sweep interval (`None` uses 60s).
     pub husk_pane_sweep_interval: Option<Duration>,
+    /// Optional merge-poller full-sweep cadence override for isolated-engine tests.
+    pub merge_poll_interval: Option<Duration>,
+    /// Optional per-poller CI log reader factory override for isolated-engine tests.
+    pub ci_log_reader_factory: Option<boss_engine_merge_poller::ci_watch::SharedCiLogReaderFactory>,
+    /// Optional per-poller PR diff summary fetcher override for isolated-engine tests.
+    pub pr_diff_fetcher: Option<boss_engine_merge_poller::ci_watch::PrDiffSummaryFetcher>,
 }
 
 /// Bound on the whole local-capability probe (`gh auth status` plus per-driver
@@ -476,7 +482,7 @@ pub async fn serve_with_overrides(
     watched_parent_pid: Option<libc::pid_t>,
     overrides: ServeOverrides,
 ) -> Result<()> {
-    let result = boss_task_scope::run(serve_scoped(
+    let result = boss_task_scope::run(Box::pin(serve_scoped(
         cfg,
         socket_path,
         pid_file_path,
@@ -484,7 +490,7 @@ pub async fn serve_with_overrides(
         control_token_path,
         watched_parent_pid,
         overrides,
-    ))
+    )))
     .await;
     if result.is_ok() {
         tracing::info!("engine shutdown complete");
@@ -1699,8 +1705,10 @@ async fn serve_scoped(
                 &server_state,
             ))))
             .detection_stall(server_state.merge_detection_stall.clone())
+            .maybe_ci_log_reader_factory(overrides.ci_log_reader_factory)
+            .maybe_pr_diff_fetcher(overrides.pr_diff_fetcher)
             .build(),
-        Duration::from_secs(60),
+        overrides.merge_poll_interval.unwrap_or(Duration::from_secs(60)),
         server_state.metrics.clone(),
         (server_state.pr_reconciler_kick.clone(), pr_reconcile_requests),
     );
