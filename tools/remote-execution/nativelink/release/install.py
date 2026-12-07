@@ -19,7 +19,7 @@ import tempfile
 import time
 
 from bundle import digest, verify
-from config import capacity, inventory
+from config import capacity, check_rendered_macos_service, inventory
 from health import Scheduler
 
 RESTORED_EXIT_CODE = 75
@@ -215,6 +215,13 @@ class Installation:
         if not self.mac and not os.access(self.root / "action-sandbox.sh", os.X_OK):
             raise RuntimeError("Linux action sandbox is missing")
         self.print_config_diff()
+        if self.mac:
+            files = self.release / "hosts" / self.host["name"]
+            try:
+                check_rendered_macos_service(
+                    (files / "service").read_bytes(), (files / self.config).read_text())
+            except ValueError as error:
+                raise RuntimeError(str(error)) from error
         return manifest
 
     def stop(self):

@@ -34,20 +34,54 @@ def inventory(path):
     return value
 
 
+def macos_config_env_refs(text):
+    """Environment variables worker-macos.json5 expands as ${NL_...}."""
+    return set(re.findall(r"\$\{(NL_[A-Z0-9_]+)\}", text))
+
+
+def check_macos_plist_env(plist, required):
+    env = plist.get("EnvironmentVariables") or {}
+    missing = [key for key in sorted(required) if key not in env]
+    if missing:
+        raise ValueError(
+            "Rendered macOS plist is missing required worker env keys: " + ", ".join(missing))
+
+
+def check_rendered_macos_service(service, config_text):
+    check_macos_plist_env(plistlib.loads(service), macos_config_env_refs(config_text))
+
+
+def _replace_in_strings(value, token, replacement):
+    """Rewrite token only in string values, never in dict keys."""
+    if isinstance(value, dict):
+        return {key: _replace_in_strings(item, token, replacement) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_replace_in_strings(item, token, replacement) for item in value]
+    if isinstance(value, str):
+        return value.replace(token, replacement)
+    return value
+
+
 def render(host, source):
     """Return destination-relative files. Config settings come only from hosts.json."""
     home = host["home"]
     if host["platform"].startswith("darwin"):
-        text = (source / "com.brianduff.nativelink.plist").read_text()
-        for token, value in (("USER_HOME", home), ("WORKER_NAME", host["name"]),
-                             ("HUB_HOST", host["hub_host"])):
-            text = text.replace(token, value)
-        plist = plistlib.loads(text.encode())
+        # Parse first, then set per-host fields on the dict. Blind XML substring
+        # replace rewrites keys such as NL_WORKER_NAME when the token is WORKER_NAME.
+        plist = _replace_in_strings(
+            plistlib.loads((source / "com.brianduff.nativelink.plist").read_bytes()),
+            "USER_HOME", home)
         env = plist["EnvironmentVariables"]
-        env.update(NL_WORKER_DATA=host["data"], NL_WORKER_SLOTS=str(host["slots"]),
+        env.update(NL_WORKER_NAME=host["name"],
+                   NL_HUB_CLIENT_ADDRESS=f"{host['hub_host']}:50051",
+                   NL_HUB_WORKER_ADDRESS=f"{host['hub_host']}:50061",
+                   NL_WORKER_HOME=f"{home}/nativelink",
+                   NL_WORKER_DATA=host["data"], NL_WORKER_SLOTS=str(host["slots"]),
                    NL_WORKER_STORE_MAX_BYTES=str(host["store_cap"]))
+        worker = source / "worker-macos.json5"
+        check_macos_plist_env(plist, macos_config_env_refs(worker.read_text()))
         return {
-            "worker-macos.json5": (source / "worker-macos.json5").read_bytes(),
+            "worker-macos.json5": worker.read_bytes(),
             "action-env.sh": (source / "action-env.sh").read_bytes(),
             "service": plistlib.dumps(plist),
         }

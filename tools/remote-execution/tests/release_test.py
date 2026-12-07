@@ -66,6 +66,44 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(zakalwe["store_cap"], 25000000000)
         self.assertEqual(zakalwe["data"], "/Users/brianduff/nativelink-data/v1.8")
 
+    def test_macos_plist_render_preserves_env_keys_and_worker_name(self):
+        template = plistlib.loads((SOURCE / "com.brianduff.nativelink.plist").read_bytes())
+        template_keys = set(template)
+        template_env_keys = set(template["EnvironmentVariables"])
+        macs = [host for host in self.fleet["hosts"] if host["platform"].startswith("darwin")]
+        self.assertEqual([host["name"] for host in macs],
+                         ["anaplian", "skaffen", "arbitrary", "determinist", "rascal",
+                          "zakalwe", "gravitas", "killingtime"])
+        required = config.macos_config_env_refs((SOURCE / "worker-macos.json5").read_text())
+        self.assertIn("NL_WORKER_NAME", required)
+        for host in macs:
+            plist = plistlib.loads(config.render(host, SOURCE)["service"])
+            env = plist["EnvironmentVariables"]
+            self.assertEqual(env["NL_WORKER_NAME"], host["name"])
+            self.assertEqual(set(plist), template_keys)
+            self.assertEqual(set(env), template_env_keys)
+            self.assertNotIn(f"NL_{host['name']}", env)
+            self.assertEqual(env["NL_HUB_CLIENT_ADDRESS"], f"{host['hub_host']}:50051")
+            self.assertEqual(plist["ProgramArguments"][0], f"{host['home']}/nativelink/nativelink")
+            config.check_macos_plist_env(plist, required)
+
+    def test_preflight_fails_when_rendered_macos_plist_drops_config_env(self):
+        instance = self.transaction()
+        path = instance.release / "hosts" / instance.host["name"] / "service"
+        plist = plistlib.loads(path.read_bytes())
+        env = plist["EnvironmentVariables"]
+        env[f"NL_{instance.host['name']}"] = env.pop("NL_WORKER_NAME")
+        path.write_bytes(plistlib.dumps(plist))
+        manifest = json.loads((instance.release / "manifest.json").read_text())
+        manifest["files"] = {name: bundle.digest(instance.release / name) for name in manifest["files"]}
+        (instance.release / "manifest.json").write_text(json.dumps(manifest))
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            with self.assertRaisesRegex(RuntimeError, "NL_WORKER_NAME"):
+                instance.preflight()
+        self.assertIn("preflight config diff on anaplian (service)", stdout.getvalue())
+        instance.stop.assert_not_called()
+
     def test_artifacts_verify_roundtrip_and_idempotent_stage(self):
         archive, release = self.package()
         bundle.unpack(archive, bundle.digest(archive), release)
