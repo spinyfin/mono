@@ -45,8 +45,11 @@ for version in one two; do
   codesign -d -r- "${root}/${version}" >"${root}/${version}.req"
 done
 assert_same_bytes "${root}/one.req" "${root}/two.req"
-grep -qF -- '--force --options runtime --timestamp --identifier com.brianduff.nativelink --requirements designated =>' "${FAKE_STATE}/log"
-grep -qF -- '--verify --strict --verbose=2 -R identifier' "${FAKE_STATE}/log"
+grep -qF -- '--force --options runtime --timestamp --identifier com.brianduff.nativelink --requirements =designated =>' "${FAKE_STATE}/log"
+grep -qF -- '--verify --strict --verbose=2 -R =identifier' "${FAKE_STATE}/log"
+# Literal requirements need the source prefix; otherwise codesign reads a file.
+reject 'requirement source must start with =' codesign --requirements 'designated => anchor apple' "${root}/one"
+reject 'requirement source must start with =' codesign --verify -R 'anchor apple' "${root}/one"
 reject 'not a Mach-O' bash "${signer}" sign-tool "${FAKE_STATE}/identities" "${id}"
 reject 'BOSS_DEVELOPER_ID_APPLICATION is not set' env -u BOSS_DEVELOPER_ID_APPLICATION \
   bash "${signer}" sign-tool "${root}/one" "${id}"

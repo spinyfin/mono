@@ -66,7 +66,6 @@ The [macOS remote-execution investigation](../../docs/investigations/nativelink-
 
 Use the [signed-worker install and SSD migration runbook](nativelink/macos-worker-signing.md) to return zakalwe’s `NL_WORKER_DATA` to `/Volumes/ssd/nativelink/v1.8` after the one-time access grant; historical external-disk stalls still warrant the volume monitoring below.
 
-
 The Linux workers are the hosts in [`.buildkite/linux-agents-runbook.md`](../../.buildkite/linux-agents-runbook.md), "Remote execution workers".
 
 ### Disk budgets to install
@@ -748,7 +747,6 @@ export BOSS_DEVELOPER_TEAM_ID=<the same ten-character team as Boss>
 bash "$REPO/install-macos-worker.sh" "$HOME/nativelink/nativelink-1.8.6"
 cd ~/nativelink
 ./nativelink --version                                    # nativelink 1.8.6+macos-clonefile.stale-entry
-REPO=<checkout>/tools/remote-execution/nativelink
 copy_if_changed() {
   src=$1 dest=$2 mode=$3
   if [[ -e "$dest" ]] && cmp -s "$src" "$dest"; then

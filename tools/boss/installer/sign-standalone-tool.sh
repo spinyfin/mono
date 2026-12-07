@@ -22,11 +22,11 @@ cmd_tool() {
     probe_private_key
     # Native executables need no JIT, library-validation or sandbox exceptions.
     codesign --force --options runtime --timestamp --identifier "${identifier}" \
-      --requirements "designated => ${requirement}" \
+      --requirements "=designated => ${requirement}" \
       ${KEYCHAIN_ARGS[@]+"${KEYCHAIN_ARGS[@]}"} -s "${IDENTITY_HASH}" "${binary}" ||
       die "codesign failed for ${binary}."
   fi
-  codesign --verify --strict --verbose=2 -R "${requirement}" "${binary}" ||
+  codesign --verify --strict --verbose=2 -R "=${requirement}" "${binary}" ||
     die "codesign --verify --strict rejected ${binary}."
   verify_signature "${binary}" "${identifier}" "${binary##*/}"
   # Also reject extra per-build constraints that would pass today's signature

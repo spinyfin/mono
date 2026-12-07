@@ -23,6 +23,8 @@ bash "$REPO/tools/remote-execution/nativelink/build-worker.sh" \
   --src "$HOME/nativelink-src" --out "$HOME/nativelink-1.8.6"
 ```
 
+On each host, retain the previous verified signed build and its `nativelink.sha256` in a separate, versioned staging directory until the upgrade is validated; use that retained input with the installer for rollback.
+
 Copy the resulting `nativelink` and `nativelink.sha256` together into a staging directory on each Mac. The digest is of the signed bytes. Check it with `shasum -a 256 -c /absolute/staging/nativelink.sha256` from that staging directory. Drain jobs before stopping a worker; don't interrupt active remote actions. Then, as the worker's login user:
 
 ```sh
