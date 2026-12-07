@@ -93,6 +93,7 @@ pub fn spawn_bg_coordinator_supervisor(supervisor: Supervisor) -> (watch::Sender
         let mut started = false;
         let mut demand = false;
         let mut was_enabled = false;
+        let mut flag_generation = None;
         let mut stop_retrying = false;
         let mut cancelled_at: Option<Instant> = None;
         sweep
@@ -103,10 +104,10 @@ pub fn spawn_bg_coordinator_supervisor(supervisor: Supervisor) -> (watch::Sender
         let timeout_task =
             crate::gatekeeper_timeout_sweep::spawn_loop_with_interval(sweep.clone(), supervisor.sweep_interval);
         loop {
-            let enabled = supervisor.feature_flags.is_enabled("background_coordinator");
-            if enabled && !was_enabled {
-                // A disable/enable toggle retries immediately, including after a
-                // permanent configuration error the operator has since fixed.
+            let (enabled, generation) = supervisor.feature_flags.value_and_generation("background_coordinator");
+            if enabled && (!was_enabled || flag_generation != Some(generation)) {
+                // A disable/enable toggle retries immediately, so corrected
+                // configuration takes effect after a permanent error.
                 retry_at = Instant::now();
                 stop_retrying = false;
                 started = false;
@@ -117,7 +118,7 @@ pub fn spawn_bg_coordinator_supervisor(supervisor: Supervisor) -> (watch::Sender
                 let _ = supervisor.host.db.set_bg_coordinator_available(false);
                 if was_enabled || session.is_some() || !started {
                     if let Err(error) = supervisor.host.retire(session.take()).await {
-                        supervisor.host.observer.health(Some(format!("{error:#}")));
+                        supervisor.host.observer.health(Some(format!("Worker questions pass directly to you. Tearing down the background coordinator failed: {error:#}")));
                         started = false;
                     } else {
                         supervisor.host.observer.health(None);
@@ -154,13 +155,15 @@ pub fn spawn_bg_coordinator_supervisor(supervisor: Supervisor) -> (watch::Sender
                         .await
                 };
                 match result {
-                    Ok(_) => {
+                    Ok(healthy) => {
                         available.store(true, Ordering::Release);
                         if let Err(error) = supervisor.host.db.set_bg_coordinator_available(true) {
                             tracing::error!(?error, "background ingress availability update failed");
                         }
                         supervisor.host.observer.health(None);
-                        consecutive_failures = 0;
+                        if healthy {
+                            consecutive_failures = 0;
+                        }
                     }
                     Err(error) => {
                         if let Some(live) = session.as_ref() {
@@ -194,7 +197,7 @@ pub fn spawn_bg_coordinator_supervisor(supervisor: Supervisor) -> (watch::Sender
                         }
                         consecutive_failures = consecutive_failures.saturating_add(1);
                         let message = format!("{error:#}");
-                        if is_permanent_start_error(&message) {
+                        if is_permanent_start_error(&error) {
                             stop_retrying = true;
                             tracing::error!(
                                 attempt = consecutive_failures,
@@ -237,6 +240,7 @@ pub fn spawn_bg_coordinator_supervisor(supervisor: Supervisor) -> (watch::Sender
                 }
             }
             was_enabled = enabled;
+            flag_generation = Some(generation);
             tokio::select! {
                 _ = stop.changed() => break,
                 Some(event) = cancels.recv() => {
@@ -345,20 +349,10 @@ pub fn start_retry_delay(
 
 /// Unambiguous missing-binary / invalid-config errors. Timeouts and other
 /// spawn failures keep retrying even when the message mentions preflight.
-pub fn is_permanent_start_error(error: &str) -> bool {
-    let text = error.to_ascii_lowercase();
-    if text.contains("timed out") || text.contains("timeout") {
-        return false;
-    }
-    const MARKERS: &[&str] = &[
-        "binary not found",
-        "was not found",
-        "is not an executable",
-        "does not exist or is not executable",
-        "is empty",
-        "not an executable file",
-    ];
-    MARKERS.iter().any(|marker| text.contains(marker))
+pub fn is_permanent_start_error(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<crate::coordinator_tmux::chat_backend::PreflightConfigurationError>()
+        .is_some()
 }
 
 pub fn unavailable_health_body(attempt: u32, error: &str, retry_in: Option<Duration>, permanent: bool) -> String {
@@ -374,9 +368,11 @@ pub fn unavailable_health_body(attempt: u32, error: &str, retry_in: Option<Durat
         Some(delay) => {
             format!(
                 "Worker questions pass directly to you while recovery is unavailable. \
-                 Attempt {attempt} failed; next retry in {} ({} UTC). {last}",
+                 Attempt {attempt} failed; next retry in {} ({}). {last}",
                 format_delay(delay),
-                retry_deadline_utc(delay)
+                boss_engine_utils::format_local::format_local_epoch(
+                    boss_engine_utils::epoch_time::now_epoch_secs().saturating_add(delay.as_secs() as i64)
+                )
             )
         }
         None => format!(
@@ -393,16 +389,6 @@ fn format_delay(delay: Duration) -> String {
         (m, 0) => format!("{m}m"),
         (m, s) => format!("{m}m {s}s"),
     }
-}
-
-fn retry_deadline_utc(delay: Duration) -> String {
-    let secs = boss_engine_utils::epoch_time::now_epoch_secs().saturating_add(delay.as_secs() as i64);
-    use chrono::TimeZone as _;
-    chrono::Utc
-        .timestamp_opt(secs, 0)
-        .single()
-        .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
-        .unwrap_or_else(|| secs.to_string())
 }
 
 #[cfg(test)]
@@ -433,19 +419,19 @@ mod retry_tests {
 
     #[test]
     fn timeouts_keep_retrying_and_missing_binaries_do_not() {
-        assert!(!is_permanent_start_error(
-            "ACP session/new: timed out waiting for ACP response"
-        ));
-        assert!(!is_permanent_start_error(
-            "chat backend preflight failed: `/usr/bin/claude --version` timed out"
-        ));
-        assert!(is_permanent_start_error(
-            "chat backend preflight failed: bundled ACP adapter was not found; reinstall Boss"
-        ));
-        assert!(is_permanent_start_error(
-            "chat backend preflight failed: `claude` executable was not found on PATH"
-        ));
-        assert!(!is_permanent_start_error("missing adapter fixture"));
+        for message in [
+            "ACP session/new: timed out waiting for ACP response",
+            "ACP session/new: model was not found",
+            "health check: response is empty",
+            "chat backend preflight failed: `claude --version` exited with 1: config is empty",
+        ] {
+            assert!(!is_permanent_start_error(&anyhow::anyhow!(message)));
+        }
+        let error = anyhow::Error::new(crate::coordinator_tmux::chat_backend::PreflightConfigurationError(
+            "bundled ACP adapter was not found".into(),
+        ))
+        .context("launch");
+        assert!(is_permanent_start_error(&error));
     }
 
     #[test]
@@ -458,7 +444,8 @@ mod retry_tests {
         );
         assert!(body.contains("Attempt 5 failed"));
         assert!(body.contains("next retry in 30s"));
-        assert!(body.contains("UTC"));
+        let deadline = body.split('(').nth(1).unwrap().split(')').next().unwrap();
+        assert!(chrono::DateTime::parse_from_rfc3339(deadline).is_ok());
         assert!(body.contains("timed out waiting for ACP response"));
         let permanent = unavailable_health_body(1, "bundled ACP adapter was not found", None, true);
         assert!(permanent.contains("waiting will not fix"));

@@ -39,19 +39,18 @@ impl MockHost {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let socket_path = dir.join("host.sock");
         let listener = UnixListener::bind(&socket_path).unwrap();
-        let shared = Arc::new(Shared {
-            log: WireLog {
-                journal: Arc::new(Mutex::new(initial_records)),
-                wire_path,
-            },
-            prompts: Prompts {
-                auto_reply: AtomicBool::new(auto_reply),
-                ..Prompts::default()
-            },
-            reads: ReadGate::default(),
-            echo: EchoGate::default(),
-            reject_effort: AtomicBool::new(false),
-        });
+        let shared = Arc::new(
+            Shared::builder()
+                .log(WireLog {
+                    journal: Arc::new(Mutex::new(initial_records)),
+                    wire_path,
+                })
+                .prompts(Prompts {
+                    auto_reply: AtomicBool::new(auto_reply),
+                    ..Prompts::default()
+                })
+                .build(),
+        );
         let serving = shared.clone();
         let handle = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -167,6 +166,11 @@ impl MockHost {
         rec
     }
 
+    /// Simulate an adapter failing session creation after tmux has started.
+    pub fn set_reject_session_new(&self, reject: bool) {
+        self.shared.reject_session_new.store(reject, Ordering::SeqCst);
+    }
+
     /// Configures whether `session/set_config_option` with `configId: "effort"`
     /// returns JSON-RPC `-32602` (invalid params / unknown option).
     pub fn set_reject_effort(&self, reject: bool) {
@@ -185,12 +189,19 @@ struct WireLog {
     wire_path: PathBuf,
 }
 
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
 struct Shared {
     log: WireLog,
     prompts: Prompts,
+    #[builder(default)]
     reads: ReadGate,
+    #[builder(default)]
     echo: EchoGate,
+    #[builder(default)]
     reject_effort: AtomicBool,
+    #[builder(default)]
+    reject_session_new: AtomicBool,
 }
 
 /// Prompts the host has received and how it answers them.
@@ -328,6 +339,12 @@ async fn serve(stream: tokio::net::UnixStream, shared: &Shared) {
                     } } }
                 }
             })),
+            Some("session/new") if shared.reject_session_new.load(Ordering::SeqCst) => {
+                reply(json!({
+                    "jsonrpc": "2.0", "id": req_id,
+                    "error": { "code": -32603, "message": "session state was not found; response is empty" }
+                }));
+            }
             Some("session/new") => reply(json!({
                 "jsonrpc": "2.0",
                 "id": req_id,

@@ -149,10 +149,12 @@ struct Preflight {
 impl ChatPreflightProbe for Preflight {
     async fn check(&self, _: Option<&[String]>) -> anyhow::Result<ChatPreflightResult> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        anyhow::ensure!(
-            !self.fail.load(Ordering::SeqCst),
-            "chat backend preflight failed: bundled ACP adapter was not found; reinstall Boss"
-        );
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(crate::coordinator_tmux::chat_backend::PreflightConfigurationError(
+                "bundled ACP adapter was not found; reinstall Boss".into(),
+            )
+            .into());
+        }
         let remaining = self.remaining_transient.load(Ordering::SeqCst);
         if remaining > 0 {
             self.remaining_transient.fetch_sub(1, Ordering::SeqCst);
@@ -182,9 +184,13 @@ struct FakeTmux {
     #[builder(default)]
     dead: AtomicBool,
     #[builder(default)]
+    flap: AtomicBool,
+    #[builder(default)]
     reject_effort: AtomicBool,
     #[builder(default)]
     fail_kill: AtomicBool,
+    #[builder(default)]
+    remaining_launch_failures: AtomicUsize,
 }
 
 #[async_trait::async_trait]
@@ -211,9 +217,21 @@ impl boss_tmux::CommandRunner for FakeTmux {
             Some("display-message") => match args.last().map(String::as_str) {
                 Some("#{pane_pid}") => std::process::id().to_string(),
                 Some("#{pane_id}") => "%1".into(),
-                _ => if self.dead.load(Ordering::SeqCst) { "1" } else { "0" }.into(),
+                _ => if if self.flap.load(Ordering::SeqCst) {
+                    self.dead.swap(true, Ordering::SeqCst)
+                } else {
+                    self.dead.load(Ordering::SeqCst)
+                } {
+                    "1"
+                } else {
+                    "0"
+                }
+                .into(),
             },
             Some("new-session") => {
+                if self.flap.load(Ordering::SeqCst) {
+                    self.dead.store(false, Ordering::SeqCst);
+                }
                 assert!(args.iter().any(|arg| arg == lifecycle::SESSION));
                 assert!(args.last().unwrap().contains("boss-agent-host"));
                 assert!(args.last().unwrap().contains("claude-agent-acp"));
@@ -231,6 +249,13 @@ impl boss_tmux::CommandRunner for FakeTmux {
                     vec![],
                     false,
                 );
+                if self
+                    .remaining_launch_failures
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    mock.set_reject_session_new(true);
+                }
                 mock.set_reject_effort(self.reject_effort.load(Ordering::SeqCst));
                 *self.token.lock().unwrap() = Some(record.spawn_token);
                 *self.host.lock().unwrap() = Some(mock);
@@ -589,7 +614,8 @@ fn retrying_supervisor(f: &Fixture) -> (tokio::sync::watch::Sender<bool>, tokio:
 #[tokio::test]
 async fn supervisor_retries_transient_start_failures_until_success() {
     let f = Fixture::new();
-    f.preflight.remaining_transient.store(5, Ordering::SeqCst);
+    f.tmux.remaining_launch_failures.store(5, Ordering::SeqCst);
+    let _event = f.event("worker needs help during recovery");
     let (stop, task) = spawn_bg_coordinator_supervisor(
         Supervisor::builder()
             .host(f.host())
@@ -602,7 +628,7 @@ async fn supervisor_retries_transient_start_failures_until_success() {
             .retry_jitter_unit(0.0)
             .build(),
     );
-    eventually(|| f.preflight.calls.load(Ordering::SeqCst) >= 6 && f.observer.failure.lock().unwrap().is_none()).await;
+    eventually(|| f.tmux.launches.load(Ordering::SeqCst) == 6 && f.observer.failure.lock().unwrap().is_none()).await;
     let log = f.observer.health_log.lock().unwrap().clone();
     let down = log
         .iter()
@@ -610,13 +636,77 @@ async fn supervisor_retries_transient_start_failures_until_success() {
         .find(|body| body.contains("next retry"))
         .unwrap_or_else(|| panic!("banner while down missing in {log:?}"));
     assert!(down.contains("Attempt 1 failed"), "{down}");
-    assert!(down.contains("timed out waiting for ACP response"), "{down}");
+    assert!(down.contains("session state was not found"), "{down}");
     assert!(
         log.iter().any(|entry| entry.is_none()),
         "banner must clear on the first successful start, log={log:?}"
     );
-    let _event = f.event("worker needs help after recovery");
-    eventually(|| f.tmux.launches.load(Ordering::SeqCst) == 1).await;
+    assert!(f.tmux.token.lock().unwrap().is_some());
+    assert!(f.observer.pid.lock().unwrap().is_some());
+    assert!(log.iter().flatten().any(|body| body.contains("Attempt 5 failed")));
+    stop.send(true).unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn supervisor_preserves_evaluation_during_a_session_restart() {
+    let f = Fixture::new();
+    let event = f.event("worker needs help across a session restart");
+    let (stop, task) = spawn_bg_coordinator_supervisor(
+        Supervisor::builder()
+            .host(f.host())
+            .feature_flags(f.flags.clone())
+            .publisher(Arc::new(crate::test_support::RecordingPublisher::default()))
+            .design_docs(f.design_docs.clone())
+            .poll_interval(Duration::from_millis(10))
+            .retry_initial(Duration::from_secs(1))
+            .retry_jitter_unit(0.0)
+            .build(),
+    );
+    f.wait_prompt().await;
+    f.tmux.dead.store(true, Ordering::SeqCst);
+    eventually(|| f.observer.failure.lock().unwrap().is_some()).await;
+    assert_eq!(
+        f.db.get_gatekeeper_event(&event).unwrap().unwrap().state,
+        GatekeeperEventState::Queued
+    );
+    f.tmux.dead.store(false, Ordering::SeqCst);
+    eventually(|| f.tmux.launches.load(Ordering::SeqCst) == 2 && !f.prompts().is_empty()).await;
+    let redelivered = f.db.get_gatekeeper_event(&event).unwrap().unwrap();
+    assert_eq!(redelivered.state, GatekeeperEventState::Evaluating);
+    assert_eq!(redelivered.evaluation_attempts, 1);
+    stop.send(true).unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn supervisor_backs_off_when_each_fresh_launch_dies_before_the_next_pass() {
+    let f = Fixture::new();
+    f.tmux.flap.store(true, Ordering::SeqCst);
+    let _event = f.event("worker needs help while sessions flap");
+    let (stop, task) = spawn_bg_coordinator_supervisor(
+        Supervisor::builder()
+            .host(f.host())
+            .feature_flags(f.flags.clone())
+            .publisher(Arc::new(crate::test_support::RecordingPublisher::default()))
+            .design_docs(f.design_docs.clone())
+            .poll_interval(Duration::from_millis(10))
+            .retry_initial(Duration::from_secs(1))
+            .retry_max(Duration::from_secs(4))
+            .retry_jitter_unit(0.0)
+            .build(),
+    );
+    eventually(|| {
+        f.observer
+            .health_log
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .any(|body| body.contains("Attempt 3 failed") && body.contains("next retry in 3s"))
+    })
+    .await;
+    assert_eq!(f.tmux.launches.load(Ordering::SeqCst), 3);
     stop.send(true).unwrap();
     task.await.unwrap();
 }
@@ -631,10 +721,6 @@ async fn supervisor_retries_immediately_after_disable_enable() {
     }
     assert_eq!(f.preflight.calls.load(Ordering::SeqCst), 1);
     f.flags.set("background_coordinator", false).unwrap();
-    tokio::time::advance(Duration::from_millis(10)).await;
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
     f.flags.set("background_coordinator", true).unwrap();
     tokio::time::advance(Duration::from_millis(10)).await;
     for _ in 0..8 {
@@ -668,6 +754,13 @@ async fn supervisor_stops_on_unambiguous_missing_binary() {
     assert!(down.contains("was not found"), "{down}");
     assert!(down.contains("waiting will not fix"), "{down}");
     assert!(!down.contains("next retry"), "{down}");
+    f.flags.set("background_coordinator", false).unwrap();
+    f.flags.set("background_coordinator", true).unwrap();
+    tokio::time::advance(Duration::from_millis(10)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(f.preflight.calls.load(Ordering::SeqCst), 2);
     stop.send(true).unwrap();
     task.await.unwrap();
 }

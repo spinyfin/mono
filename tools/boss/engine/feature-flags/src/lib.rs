@@ -286,6 +286,7 @@ struct FileShape {
 pub struct FeatureFlagsStore {
     path: PathBuf,
     state: Mutex<HashMap<String, bool>>,
+    generations: Mutex<HashMap<String, u64>>,
 }
 
 impl FeatureFlagsStore {
@@ -296,6 +297,7 @@ impl FeatureFlagsStore {
         Self {
             path,
             state: Mutex::new(HashMap::new()),
+            generations: Mutex::new(HashMap::new()),
         }
     }
 
@@ -360,6 +362,24 @@ impl FeatureFlagsStore {
         self.get(name).unwrap_or(false)
     }
 
+    /// Read a flag and its change generation together. Successful value changes
+    /// remain observable even when a flag is toggled twice between reads.
+    pub fn value_and_generation(&self, name: &str) -> (bool, u64) {
+        let state = self.state.lock().expect("feature-flags lock poisoned");
+        let generations = self
+            .generations
+            .lock()
+            .expect("feature-flags generations lock poisoned");
+        let default = REGISTRY
+            .iter()
+            .find(|spec| spec.name == name)
+            .is_some_and(|spec| spec.default_enabled);
+        (
+            state.get(name).copied().unwrap_or(default),
+            generations.get(name).copied().unwrap_or(0),
+        )
+    }
+
     /// The just-in-time conflict-resolution arm `pr_number` is in right
     /// now, from the live values of the two deferral flags.
     pub fn conflict_deferral_arm(&self, pr_number: Option<u64>) -> ConflictDeferralArm {
@@ -384,6 +404,17 @@ impl FeatureFlagsStore {
         let mut proposed = guard.clone();
         proposed.insert(name.to_owned(), enabled);
         self.write_map_to_disk(&proposed)?;
+        let default = REGISTRY
+            .iter()
+            .find(|spec| spec.name == name)
+            .is_some_and(|spec| spec.default_enabled);
+        if guard.get(name).copied().unwrap_or(default) != enabled {
+            let mut generations = self
+                .generations
+                .lock()
+                .expect("feature-flags generations lock poisoned");
+            *generations.entry(name.to_owned()).or_default() += 1;
+        }
         *guard = proposed;
         Ok(())
     }
@@ -405,6 +436,17 @@ impl FeatureFlagsStore {
         let mut proposed = guard.clone();
         proposed.remove(name);
         self.write_map_to_disk(&proposed)?;
+        let default = REGISTRY
+            .iter()
+            .find(|spec| spec.name == name)
+            .is_some_and(|spec| spec.default_enabled);
+        if guard.get(name).copied() != Some(default) {
+            let mut generations = self
+                .generations
+                .lock()
+                .expect("feature-flags generations lock poisoned");
+            *generations.entry(name.to_owned()).or_default() += 1;
+        }
         *guard = proposed;
         Ok(true)
     }

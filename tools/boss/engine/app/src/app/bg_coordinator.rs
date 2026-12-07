@@ -104,6 +104,7 @@ impl ServerState {
                 .feature_flags(self.feature_flags.clone())
                 .publisher(self.publisher.clone())
                 .design_docs(self.design_docs.clone())
+                .maybe_retry_initial(overrides.retry_initial)
                 .maybe_poll_interval(overrides.poll_interval)
                 .maybe_sweep_interval(overrides.sweep_interval)
                 .maybe_queued_deadline_secs(overrides.queued_deadline_secs)
