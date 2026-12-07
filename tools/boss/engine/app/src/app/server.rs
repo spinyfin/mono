@@ -370,10 +370,13 @@ fn stamped_frontend_socket_path(_existing: Option<&Path>, bound: &Path) -> std::
 }
 
 /// Optional background-coordinator overrides for in-process integration tests.
-#[derive(Default, Clone)]
+#[derive(Default, Clone, bon::Builder)]
+#[builder(on(String, into))]
 pub struct BgCoordinatorOverrides {
     /// Override the chat launch context (for example a fake preflight probe).
     pub chat: Option<boss_engine_runtime::coordinator_tmux::chat_backend::ChatLaunchContext>,
+    /// Override the initial retry delay for failed starts.
+    pub retry_initial: Option<Duration>,
     /// Override the supervisor poll interval.
     pub poll_interval: Option<Duration>,
     /// Override the timeout-sweep loop interval.
@@ -1962,7 +1965,9 @@ async fn serve_scoped(
             .bg_coordinator
             .lock()
             .expect("background slot mutex poisoned")
-            .health_error = Some(format!("{error:#}"));
+            .health_error = Some(format!(
+            "Worker questions pass directly to you while recovery is unavailable. {error:#}"
+        ));
         let sweep = boss_engine_runtime::gatekeeper_timeout_sweep::GatekeeperTimeoutSweep::builder()
             .work_db(server_state.work_db.clone())
             .feature_flags(server_state.feature_flags.clone())

@@ -732,6 +732,7 @@ async fn enabling_the_flag_without_acp_fails_open_unavailable() -> Result<()> {
 #[tokio::test]
 async fn killing_running_coordinator_mid_turn_redelivers_and_resolves() -> Result<()> {
     let stack = FullStackEngine::spawn(BgCoordinatorOverrides {
+        retry_initial: Some(Duration::from_millis(100)),
         poll_interval: Some(Duration::from_millis(50)),
         sweep_interval: Some(Duration::from_millis(50)),
         ..Default::default()

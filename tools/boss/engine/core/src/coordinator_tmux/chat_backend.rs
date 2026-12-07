@@ -462,13 +462,25 @@ pub async fn run_preflight(chat_ctx: Option<&ChatLaunchContext>) -> Result<ChatP
     }
 }
 
+/// A preflight configuration failure that cannot recover merely by waiting.
+#[derive(Debug)]
+pub struct PreflightConfigurationError(pub String);
+
+impl std::fmt::Display for PreflightConfigurationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "chat backend preflight failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for PreflightConfigurationError {}
+
 async fn run_real_preflight(adapter_cmd: Option<&[String]>) -> Result<ChatPreflightResult> {
     let agent_host_bin = boss_engine_worker_bin::resolve_boss_agent_host_from_process().ok_or_else(|| {
-        anyhow!(
-            "chat backend preflight failed: bundled boss-agent-host binary not found \
+        anyhow!(PreflightConfigurationError(format!(
+            "bundled boss-agent-host binary not found \
              (set {} or launch from a build that bundles //tools/boss/agent-host:boss-agent-host)",
             boss_engine_worker_bin::BOSS_AGENT_HOST_BIN_ENV
-        )
+        )))
     })?;
     ensure_executable(&agent_host_bin, "boss-agent-host")?;
 
@@ -498,22 +510,22 @@ fn resolve_adapter_command(
     match adapter_cmd {
         Some(argv) => {
             let Some((program, args)) = argv.split_first() else {
-                bail!("chat backend preflight failed: {COORDINATOR_ACP_ADAPTER_CMD_ENV} is empty");
+                return Err(PreflightConfigurationError(format!("{COORDINATOR_ACP_ADAPTER_CMD_ENV} is empty")).into());
             };
             let resolved = resolve_executable_path(program).ok_or_else(|| {
-                anyhow!(
-                    "chat backend preflight failed: configured ACP adapter {program:?} \
+                anyhow!(PreflightConfigurationError(format!(
+                    "configured ACP adapter {program:?} \
                      (from {COORDINATOR_ACP_ADAPTER_CMD_ENV}) is not an executable file"
-                )
+                )))
             })?;
             Ok((resolved, args.to_vec()))
         }
         None => {
             let resolved = resolve_bundled().ok_or_else(|| {
-                anyhow!(
-                    "chat backend preflight failed: bundled ACP adapter `{DEFAULT_ADAPTER_PROGRAM}` was not found; \
+                anyhow!(PreflightConfigurationError(format!(
+                    "bundled ACP adapter `{DEFAULT_ADAPTER_PROGRAM}` was not found; \
                      reinstall Boss or set {COORDINATOR_ACP_ADAPTER_CMD_ENV} to an adapter command (>= 0.110.0)"
-                )
+                )))
             })?;
             ensure_executable(&resolved, "bundled ACP adapter")?;
             Ok((resolved, Vec::new()))
@@ -527,13 +539,17 @@ fn resolve_claude_executable() -> Result<PathBuf> {
         if is_executable_file(&path) {
             return Ok(path);
         }
-        bail!(
-            "chat backend preflight failed: CLAUDE_CODE_EXECUTABLE={} is not an executable file",
+        return Err(PreflightConfigurationError(format!(
+            "CLAUDE_CODE_EXECUTABLE={} is not an executable file",
             path.display()
-        );
+        ))
+        .into());
     }
-    resolve_executable_path("claude")
-        .ok_or_else(|| anyhow!("chat backend preflight failed: `claude` executable was not found on PATH"))
+    resolve_executable_path("claude").ok_or_else(|| {
+        anyhow!(PreflightConfigurationError(
+            "`claude` executable was not found on PATH".into()
+        ))
+    })
 }
 
 fn resolve_executable_path(program: &str) -> Option<PathBuf> {
@@ -557,10 +573,11 @@ fn is_executable_file(path: &Path) -> bool {
 
 fn ensure_executable(path: &Path, label: &str) -> Result<()> {
     if !is_executable_file(path) {
-        bail!(
-            "chat backend preflight failed: {label} at {} does not exist or is not executable",
+        return Err(PreflightConfigurationError(format!(
+            "{label} at {} does not exist or is not executable",
             path.display()
-        );
+        ))
+        .into());
     }
     Ok(())
 }

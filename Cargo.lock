@@ -1267,6 +1267,7 @@ dependencies = [
  "async-trait",
  "bazel-support",
  "bon",
+ "boss-backoff",
  "boss-ci-log-reader",
  "boss-claude-client",
  "boss-codex-auth",
