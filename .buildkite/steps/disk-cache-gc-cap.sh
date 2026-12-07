@@ -36,7 +36,11 @@
 #     Non-cache usage = 245 - 20 - 3.9 = 221 GB (macOS, the unbounded repo
 #     cache, output bases, and everything else).
 #     Remaining for (disk cache + free-space reserve) = 24 GB.
-#     Explicit free-space reserve = 13 GB → disk-cache budget = 11 GB.
+#     Historical incident reserve = 13 GB → disk-cache budget = 11 GB.
+#     This is not the whole-container headroom target. The current plan in
+#     tools/remote-execution/disk-budget.md requires max(40 GB, 15%) free,
+#     plus work/temp reserves. Keep the 11G cache cap; reclaim or relocate
+#     other consumers to meet that larger target. Repository cache is unbounded.
 #     11 / 245 ≈ 4.5%, rounded up to CI_DISK_CACHE_GC_PERCENT_DARWIN_SMALL
 #     (5%) so 245e9 bytes / 1024 = 239257812 KB → 11G. That is below the
 #     20 GB cache that filled the host, so idle GC evicts ~9 GB and restores

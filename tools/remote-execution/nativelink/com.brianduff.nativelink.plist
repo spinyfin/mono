@@ -7,10 +7,10 @@
   (../README.md, "Cutover") has the steps. The scheduler and shared cache are
   the hub (hub.json5) on another host; this host only runs actions.
 
-  The placeholders are the only things to edit after copying the file:
+  After copying the file, edit the placeholders and host slot count:
   USER_HOME (launchd does not expand ~ or $HOME in a plist), WORKER_NAME,
-  HUB_HOST, and the slots and store size, which the runbook's host table
-  lists. worker-macos.json5 says what each variable is for.
+  HUB_HOST. Set NL_WORKER_SLOTS by hand from the README host table (10 or 12);
+  worker_disk_budget.py only enforces the content cap. worker-macos.json5 describes them.
 
   launchd runs the nativelink binary directly, with no wrapper script, so that
   macOS attributes permissions to nativelink itself. It needs "Developer Tools"
@@ -52,7 +52,8 @@
          one is left alone until there is no going back to it. -->
     <key>NL_WORKER_DATA</key>
     <string>USER_HOME/nativelink/v1.8</string>
-    <!-- Slots, and the size of the local copy of inputs in bytes. -->
+    <!-- Set slots by hand from the host table. Content and executable variants
+         share APFS blocks; work and transient writes need separate reserves. -->
     <key>NL_WORKER_SLOTS</key>
     <string>10</string>
     <key>NL_WORKER_STORE_MAX_BYTES</key>

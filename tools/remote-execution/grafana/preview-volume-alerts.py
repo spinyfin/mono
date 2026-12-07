@@ -6,8 +6,7 @@ Usage on the Grafana host with PyYAML:
 """
 
 import sys
-
-import yaml
+import re
 
 import alert_preview
 
@@ -20,9 +19,49 @@ def preview(rule, substitutions, expected, name):
     print(f"{name}: {'Alerting' if expected else 'Normal'}")
 
 
+def disk_cases(rule):
+    """Exercise both limits, equality, and unavailable per-host metrics."""
+    if rule["uid"] == "nl-mac-disk-headroom":
+        samples = (
+            ("healthy", 80e9, 245e9, 0),
+            ("absolute boundary", 40e9, 245e9, 0),
+            ("absolute low", 39e9, 245e9, 1),
+            ("ratio boundary", 75e9, 500e9, 0),
+            ("ratio low", 74e9, 500e9, 1),
+            ("healthy 40 GB quota", 23e9, 40e9, 0),
+            ("quota ratio boundary", 6e9, 40e9, 0),
+            ("quota exhausted", 5e9, 40e9, 1),
+            ("exhausted", 0, 245e9, 1),
+        )
+        cases = [(name, {"node_filesystem_avail_bytes": f"vector({avail})",
+                         "node_filesystem_size_bytes": f"vector({size})"}, expected)
+                 for name, avail, size, expected in samples]
+    else:
+        cases = [
+            ("healthy monitor", {"up": "vector(1)",
+                                 "node_filesystem_avail_bytes": "vector(80e9)"}, 0),
+            ("scrape failed", {"up": "vector(0)",
+                               "node_filesystem_avail_bytes": "disk_preview_absent"}, 1),
+            ("filesystem missing", {"up": "vector(1)",
+                                    "node_filesystem_avail_bytes": "disk_preview_absent"}, 1),
+        ]
+    for name, values, expected in cases:
+        expr = rule["data"][0]["model"]["expr"]
+        for metric, value in values.items():
+            expr = re.sub(r"\b" + metric + r"\{[^}]*\}", value, expr)
+        yield name, expr, expected
+
+
 if __name__ == "__main__":
+    import yaml
+
     with open(sys.argv[1]) as source:
         rules = {r["uid"]: r for r in yaml.safe_load(source)["groups"][0]["rules"]}
+    for uid in ("nl-mac-disk-headroom", "nl-mac-disk-monitor-missing"):
+        rule = rules[uid]
+        for name, expr, expected in disk_cases(rule):
+            alert_preview.evaluate(sys.argv[2], rule, expr, expected)
+            print(f"{name}: {'Alerting' if expected else 'Normal'}")
     stall = rules["nl-mac-volume-stalled"]
     for age, expected in ((10, 0), (60, 0), (61, 1)):
         preview(stall, {"nativelink_volume_seconds_since_response": f"vector({age})"},

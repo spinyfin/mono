@@ -24,7 +24,9 @@
 //                              action directory, and a clone cannot cross
 //                              volumes.
 //   NL_WORKER_SLOTS            How many actions run at once.
-//   NL_WORKER_STORE_MAX_BYTES  Size of the local store in bytes.
+//   NL_WORKER_STORE_MAX_BYTES   Indexed content eviction cap (../disk-budget.md).
+//                              APFS executable variants share content blocks;
+//                              work and transient writes need separate reserves.
 {
   stores: [
     {
