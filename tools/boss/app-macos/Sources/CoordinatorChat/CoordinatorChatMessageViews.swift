@@ -82,11 +82,13 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
 // MARK: - Message Card
 
 private struct CoordinatorChatMessageCard: View {
+    @Environment(\.coordinatorChatRenderProbe) private var renderProbe
     let message: CoordinatorChatMessageItem
     var peerAgent: CoordinatorChatAgentItem? = nil
     var generation: String? = nil
 
     var body: some View {
+        let _ = renderProbe.map { $0.messageEvaluations += 1 }
         switch message.role {
         case .operator:
             VStack(alignment: .leading, spacing: 6) {

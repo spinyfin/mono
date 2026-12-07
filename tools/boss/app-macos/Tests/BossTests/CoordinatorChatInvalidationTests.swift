@@ -1,0 +1,130 @@
+import AppKit
+import SwiftUI
+import XCTest
+@testable import Boss
+
+@MainActor
+final class CoordinatorChatInvalidationTests: XCTestCase {
+    func testTypingAfterVisitingHandoffDoesNotEvaluateTranscript() throws {
+        let model = CoordinatorChatPerformanceFixture.model()
+        XCTAssertGreaterThan(CoordinatorChatPerformanceFixture.brief.utf8.count, 25_000)
+        XCTAssertLessThan(CoordinatorChatPerformanceFixture.brief.utf8.count, 30_000)
+        let probe = CoordinatorChatRenderProbe()
+        let host = NSHostingView(rootView: CoordinatorChatPanel(model: model)
+            .environment(\.coordinatorChatRenderProbe, probe).frame(width: 480, height: 720))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 720),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil }
+        settle(host)
+        let scroll = try XCTUnwrap(CoordinatorChatFollowFixture.findScroll(in: host))
+        try CoordinatorChatPerformanceFixture.scroll(scroll, delta: 100_000)
+        settleScroll(host, probe: probe)
+        XCTAssertLessThan(scroll.documentVisibleRect.minY, 20)
+        XCTAssertGreaterThan(probe.messageEvaluations, 0)
+        let editor = try XCTUnwrap(CoordinatorChatPerformanceFixture.textView(in: host))
+        // Check at the expensive first card as well as after returning to the tail.
+        for position in ["handoff", "tail"] {
+            if position == "tail" {
+                try CoordinatorChatPerformanceFixture.scroll(scroll, delta: -100_000)
+                settleScroll(host, probe: probe)
+                XCTAssertGreaterThanOrEqual(scroll.documentVisibleRect.maxY,
+                    (scroll.documentView?.frame.height ?? 0) - 20)
+            }
+            let messages = probe.messageEvaluations
+            let panels = probe.panelEvaluations
+            for _ in 0..<50 {
+                editor.insertText("x", replacementRange: NSRange(location: NSNotFound, length: 0))
+                settle(host, delay: 0.01)
+            }
+            XCTAssertEqual(probe.messageEvaluations, messages, "Typing at \(position) re-evaluated message views")
+            XCTAssertEqual(probe.panelEvaluations, panels, "Typing at \(position) dirtied the transcript owner")
+        }
+        XCTAssertEqual(model.draft, String(repeating: "x", count: 100))
+        // A real transcript update must still be delivered through the boundary.
+        let messages = probe.messageEvaluations
+        model.loadFixture(items: [CoordinatorChatItem(id: "new", seq: 1, updatedSeq: 1, tsMs: 0,
+            kind: .message(CoordinatorChatMessageItem(role: .engine, text: "Updated handoff",
+                clientMessageId: nil, messageId: nil, sender: nil)))])
+        settle(host)
+        XCTAssertGreaterThan(probe.messageEvaluations, messages)
+    }
+
+    private func settleScroll(_ host: NSView, probe: CoordinatorChatRenderProbe) {
+        // Native wheel gestures finish asynchronously. Their final idle phase
+        // legitimately changes follow intent; finish it before measuring edits.
+        // The probe starts at `.idle`, so wait for a non-idle callback first
+        // or a vacuous pass would treat "never started" as "already settled".
+        settle(host)
+        let deadline = Date().addingTimeInterval(2)
+        while probe.nonIdleScrollPhases == 0, Date() < deadline {
+            settle(host, delay: 0.01)
+        }
+        XCTAssertGreaterThan(probe.nonIdleScrollPhases, 0, "wheel gesture never left idle")
+        while probe.scrollPhase != .idle, Date() < deadline {
+            settle(host, delay: 0.01)
+        }
+        XCTAssertEqual(probe.scrollPhase, .idle)
+        var previousOffset: CGFloat?
+        var previousHeight: CGFloat?
+        var stableTurns = 0
+        let scroll = CoordinatorChatFollowFixture.findScroll(in: host)
+        while stableTurns < 3, Date() < deadline {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            let offset = scroll?.documentVisibleRect.minY ?? 0
+            let height = scroll?.documentView?.frame.height ?? 0
+            if let previousOffset, let previousHeight,
+               abs(previousOffset - offset) < 0.5, abs(previousHeight - height) < 0.5 {
+                stableTurns += 1
+            } else {
+                stableTurns = 0
+                previousOffset = offset
+                previousHeight = height
+            }
+        }
+        host.layoutSubtreeIfNeeded()
+    }
+
+    func testMainThreadSampleCountsTreatRunLoopWaitAsIdle() throws {
+        let dump = """
+        Call graph:
+            100 Thread_1   DispatchQueue_1: com.apple.main-thread  (serial)
+              90 start
+                90 __CFRunLoopRun
+                  85 __CFRunLoopServiceMachPort
+                  5  someBusyFrame
+            12 Thread_2
+              12 worker
+                12 __CFRunLoopServiceMachPort
+        """
+        let counts = try XCTUnwrap(BossCoordinatorChatPerformanceCapture.mainThreadSample(from: dump))
+        XCTAssertEqual(counts.total, 100)
+        XCTAssertEqual(counts.idle, 85)
+        XCTAssertEqual(counts.busyPercent, 15.0)
+        XCTAssertNil(BossCoordinatorChatPerformanceCapture.mainThreadSample(from: "no graph"))
+    }
+
+    func testMainThreadSampleCountsReadSampleTreeAndMainThreadLabel() throws {
+        let dump = """
+        Call graph:
+            6466 Thread_1: Main Thread   DispatchQueue_<multiple>
+            + 6309 start
+            + ! 6300 _CFRunLoopRunSpecificWithOptions
+            + !                             : | 6074 __CFRunLoopServiceMachPort
+            + !                             : 200 __CFRunLoopRun
+            6466 Thread_2: com.apple.NSEventThread
+            + 6466 __CFRunLoopServiceMachPort
+        """
+        let counts = try XCTUnwrap(BossCoordinatorChatPerformanceCapture.mainThreadSample(from: dump))
+        XCTAssertEqual(counts.total, 6466)
+        XCTAssertEqual(counts.idle, 6074)
+        XCTAssertEqual(counts.busyPercent, 6.1)
+    }
+
+    private func settle(_ host: NSView, delay: TimeInterval = 0.2) {
+        host.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(delay))
+        host.layoutSubtreeIfNeeded()
+    }
+}

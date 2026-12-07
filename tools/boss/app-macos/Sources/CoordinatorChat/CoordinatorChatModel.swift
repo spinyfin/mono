@@ -636,14 +636,22 @@ final class CoordinatorChatModel: ObservableObject {
     /// Product + title actions when a short id still matches more than one row.
     @Published private(set) var revealChoices: [WorkItemRevealChoice] = []
 
-    /// The composer's text. Held here rather than in the view so it survives
-    /// the panel being unmounted while collapsed and app-side reconnects.
-    @Published var draft: String = "" {
-        didSet { reportDraftStateIfChanged() }
+    /// Draft changes notify only the composer, never transcript observers.
+    let composerDraft = CoordinatorChatDraft()
+    var draft: String {
+        get { composerDraft.text }
+        set {
+            composerDraft.text = newValue
+            reportDraftStateIfChanged()
+        }
     }
     /// Images staged in the composer (paste, drop, or a Stop/Edit restore).
-    @Published var draftAttachments: [CoordinatorChatDraftAttachment] = [] {
-        didSet { reportDraftStateIfChanged() }
+    var draftAttachments: [CoordinatorChatDraftAttachment] {
+        get { composerDraft.attachments }
+        set {
+            composerDraft.attachments = newValue
+            reportDraftStateIfChanged()
+        }
     }
     /// Messages sent from this app that the conversation has not yet echoed:
     /// pending, queued, or failed. Delivered messages leave this list and
