@@ -629,6 +629,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         | R::GitHubAuthDisconnect
         | R::GitHubAuthStart
         | R::GraduateIdea { .. }
+        | R::GrantCiFixAttempt(_)
         | R::HoldRun { .. }
         | R::KickPrReconcilers
         | R::MergeWhenReady { .. }

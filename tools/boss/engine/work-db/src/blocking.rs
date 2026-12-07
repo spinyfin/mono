@@ -1,4 +1,5 @@
 use super::*;
+use crate::ci_remediation_insert::{CiRemediationInsertKind, insert_ci_remediation_row};
 
 /// Raw row read by [`WorkDb::ci_budget_snapshot`]:
 /// `(per_pr_override, product_default, attempts_used, status, blocked_reason)`.
@@ -1129,39 +1130,12 @@ impl WorkDb {
     ) -> Result<Option<CiRemediation>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let id = next_id("cir");
-        let now = now_string();
-        let rows = tx.execute(
-            "INSERT OR IGNORE INTO ci_remediations
-                (id, product_id, work_item_id, pr_url, pr_number,
-                 head_branch, head_sha_at_trigger, attempt_kind,
-                 consumes_budget, failed_checks, status, created_at,
-                 failure_kind, before_commit_sha, queue_base_sha, failure_check, failure_detail)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14,
-                CASE WHEN ?12 = 'pr_branch_ci' AND ?8 = 'fix' AND json_valid(?10)
-                     THEN COALESCE(json_extract(?10, '$[0].name'), '') ELSE '' END,
-                '{\"ok\":false,\"reason\":\"not_gathered_on_path\"}')",
-            params![
-                id,
-                input.product_id,
-                input.work_item_id,
-                input.pr_url,
-                input.pr_number,
-                input.head_branch,
-                input.head_sha_at_trigger,
-                input.attempt_kind,
-                input.consumes_budget,
-                input.failed_checks,
-                now,
-                input.failure_kind,
-                input.before_commit_sha,
-                queue_base_sha,
-            ],
-        )?;
-        if rows == 0 {
+        let Some(inserted) =
+            insert_ci_remediation_row(&tx, &input, queue_base_sha, CiRemediationInsertKind::Automatic)?
+        else {
             tx.commit()?;
             return Ok(None);
-        }
+        };
         // Adopt legacy queue authorization once; history, including withdrawal,
         // is authoritative and must never be replaced by an automatic repair.
         if input.failure_kind == "merge_queue_rebounce" && input.before_commit_sha.is_some() {
@@ -1172,23 +1146,6 @@ impl WorkDb {
                 crate::merge_queue_rebounce_pr_head(&input.head_sha_at_trigger),
             )?;
         }
-        // A fresh remediation attempt supersedes any prior flaky-retrigger
-        // verdict for this work item: the failure is being looked at again,
-        // so the stale `ci_flaky_retriggered` tag must not linger.
-        tx.execute(
-            "UPDATE task_blocked_signals
-                SET cleared_at = ?2
-              WHERE work_item_id = ?1
-                AND reason = ?3
-                AND cleared_at IS NULL",
-            params![
-                input.work_item_id,
-                now,
-                boss_protocol::BLOCKED_REASON_CI_FLAKY_RETRIGGERED
-            ],
-        )?;
-        let inserted =
-            query_ci_remediation(&tx, &id)?.with_context(|| format!("unknown ci_remediation after insert: {id}"))?;
         tx.commit()?;
         Ok(Some(inserted))
     }

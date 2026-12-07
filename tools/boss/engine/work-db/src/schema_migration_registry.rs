@@ -324,6 +324,18 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
+            id: "20261205_1800_ci_granted_attempt".into(),
+            legacy_version: None,
+            apply: |conn| {
+                if !table_has_column(conn, "ci_remediations", "human_granted")? {
+                    conn.execute_batch(
+                        "ALTER TABLE ci_remediations ADD COLUMN human_granted INTEGER NOT NULL DEFAULT 0",
+                    )?;
+                }
+                Ok(())
+            },
+        },
+        Migration {
             id: ci_merge_rebase::MIGRATION_ID.into(),
             legacy_version: None,
             apply: ci_merge_rebase::migrate,

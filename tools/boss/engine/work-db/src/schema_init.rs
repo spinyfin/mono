@@ -1444,6 +1444,13 @@ mod floor_tests {
             }),
         ));
         steps.push((
+            "20261205_1800_ci_granted_attempt",
+            Box::new(|c| {
+                c.execute_batch("ALTER TABLE ci_remediations ADD COLUMN human_granted INTEGER NOT NULL DEFAULT 0")
+                    .unwrap();
+            }),
+        ));
+        steps.push((
             super::super::review_scope_gate::PR_LINKS_MIGRATION_ID,
             Box::new(|c| super::super::review_scope_gate::migrate_review_scope_decision_pr_links(c).unwrap()),
         ));

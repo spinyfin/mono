@@ -22,6 +22,8 @@ struct WorkBoardCardStatusRow: View, @MainActor Equatable {
     var onRevealFindings: (() -> Void)? = nil
     var onRevealRevision: (() -> Void)? = nil
     var onRevisionHover: ((Bool) -> Void)? = nil
+    /// Grant one extra CI-fix attempt from the exhausted popover.
+    var onGrantCiFixAttempt: ((String) -> Void)? = nil
     /// Optional counter for tooltip-bearing button body evaluations.
     var didEvaluateStatus: ((WorkCardStatus.Kind) -> Void)? = nil
     @State private var presented: WorkCardStatus.Kind?
@@ -35,6 +37,7 @@ struct WorkBoardCardStatusRow: View, @MainActor Equatable {
                     status: status, isPresented: presented == status.id, presented: $presented,
                     onCheckWorker: onCheckWorker, onFocusAgent: onFocusAgent, onRevealFindings: onRevealFindings,
                     onRevealRevision: onRevealRevision, onRevisionHover: onRevisionHover,
+                    onGrantCiFixAttempt: onGrantCiFixAttempt,
                     didEvaluateStatus: didEvaluateStatus
                 )
                 .equatable()
@@ -57,6 +60,7 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
     let onRevealFindings: (() -> Void)?
     let onRevealRevision: (() -> Void)?
     let onRevisionHover: ((Bool) -> Void)?
+    let onGrantCiFixAttempt: ((String) -> Void)?
     let didEvaluateStatus: ((WorkCardStatus.Kind) -> Void)?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -97,7 +101,8 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
                 status: status,
                 onFocusAgent: onFocusAgent.map { action in { runId in presented = nil; action(runId) } },
                 onRevealFindings: onRevealFindings.map { action in { presented = nil; action() } },
-                onRevealRevision: onRevealRevision.map { action in { presented = nil; action() } }
+                onRevealRevision: onRevealRevision.map { action in { presented = nil; action() } },
+                onGrantCiFixAttempt: onGrantCiFixAttempt
             )
         }
         .onHover { hovering in
@@ -112,6 +117,7 @@ struct WorkCardStatusPopoverContent: View {
     var onFocusAgent: ((String) -> Void)? = nil
     var onRevealFindings: (() -> Void)? = nil
     var onRevealRevision: (() -> Void)? = nil
+    var onGrantCiFixAttempt: ((String) -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -153,6 +159,40 @@ struct WorkCardStatusPopoverContent: View {
             }
             if status.id == .revision, status.tone != .neutral, let onRevealRevision {
                 Button("Show revisions", action: onRevealRevision)
+            }
+            if let workItemID = status.grantCiFixWorkItemID {
+                if let revisionStatus = status.ciFixRevisionStatus, !revisionStatus.isEmpty {
+                    Text(revisionStatus)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let error = status.grantCiFixError {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let reason = status.grantCiFixDisabledReason {
+                    Text(reason)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Try again") {}
+                        .disabled(true)
+                } else if status.grantCiFixPending {
+                    Button("Starting…") {}
+                        .disabled(true)
+                } else {
+                    Button("Try again") {
+                        onGrantCiFixAttempt?(workItemID)
+                    }
+                }
+            } else if let revisionStatus = status.ciFixRevisionStatus, !revisionStatus.isEmpty {
+                Text(revisionStatus)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(14)

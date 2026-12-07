@@ -101,7 +101,8 @@ extension ChatViewModel {
         let badge = CiFailureBadge(
             state: row.status == "exhausted" ? .exhausted : .inFlight,
             attemptsUsed: Int(row.extra["attempts_used"] ?? "") ?? 0,
-            budget: Int(row.extra["budget"] ?? "") ?? 0
+            budget: Int(row.extra["budget"] ?? "") ?? 0,
+            attemptsGranted: Int(row.extra["attempts_granted"] ?? "") ?? 0
         )
         if row.kind == "ci_state" {
             if row.status == "clear" {
@@ -126,7 +127,8 @@ extension ChatViewModel {
             recentlyClearedCIPRs.removeValue(forKey: row.prURL)
             switch row.extra["card_state"] {
             case "exhausted": ciFailureBadges[row.prURL] = CiFailureBadge(
-                state: .exhausted, attemptsUsed: badge.attemptsUsed, budget: badge.budget)
+                state: .exhausted, attemptsUsed: badge.attemptsUsed, budget: badge.budget,
+                attemptsGranted: badge.attemptsGranted)
             case "in_flight": ciFailureBadges[row.prURL] = badge
             case "clear": ciFailureBadges.removeValue(forKey: row.prURL)
             default: break
@@ -143,5 +145,52 @@ extension ChatViewModel {
         recentlyClearedConflictPRs.removeAll()
         for row in rows { reconcileRemediationBadge(row) }
         replayRemediationEvents(for: requestID)
+    }
+
+    func grantCiFixAttempt(workItemID: String) {
+        let prURL = grantBadgeKey(forWorkItemID: workItemID)
+        var badge = ciFailureBadges[prURL] ?? CiFailureBadge(state: .exhausted, attemptsUsed: 0, budget: 0)
+        badge.grantWorkItemID = workItemID
+        if let requestID = engine.sendGrantCiFixAttempt(workItemID: workItemID) {
+            badge.grantRequestID = requestID
+            badge.grantError = nil
+        } else {
+            badge.grantRequestID = nil
+            badge.grantError = "Could not send the extra CI-fix attempt. Reconnect and try again."
+        }
+        ciFailureBadges[prURL] = badge
+    }
+
+    func settleGrantCiFixWorkError(message: String, requestId: String?) -> Bool {
+        guard let requestId,
+              let prURL = ciFailureBadges.first(where: { $0.value.grantRequestID == requestId })?.key
+        else { return false }
+        failGrantCiFixBadge(prURL: prURL, message: message)
+        return true
+    }
+
+    func failPendingGrantCiFixAttempts(message: String) {
+        for (prURL, badge) in ciFailureBadges where badge.grantIsPending {
+            failGrantCiFixBadge(prURL: prURL, message: message)
+        }
+    }
+
+    func hasPendingGrantCiFixAttempt() -> Bool {
+        ciFailureBadges.values.contains { $0.grantRequestID != nil }
+    }
+
+    private func grantBadgeKey(forWorkItemID workItemID: String) -> String {
+        if let url = task(withID: workItemID)?.prURL { return url }
+        if let url = ciFailureBadges.first(where: { $0.value.grantWorkItemID == workItemID })?.key {
+            return url
+        }
+        return workItemID
+    }
+
+    private func failGrantCiFixBadge(prURL: String, message: String) {
+        var badge = ciFailureBadges[prURL] ?? CiFailureBadge(state: .exhausted, attemptsUsed: 0, budget: 0)
+        badge.grantRequestID = nil
+        badge.grantError = message
+        ciFailureBadges[prURL] = badge
     }
 }

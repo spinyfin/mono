@@ -142,12 +142,11 @@ struct CIFailureChip: View {
     private var label: String {
         switch badge.state {
         case .inFlight:
-            if badge.budget > 0 {
-                return "ci failing (\(badge.attemptsUsed)/\(badge.budget))"
-            }
-            return "ci failing"
+            let count = badge.attemptCountLabel
+            return count.isEmpty ? "ci failing" : "ci failing (\(count))"
         case .exhausted:
-            return "ci failing (exhausted)"
+            let count = badge.attemptCountLabel
+            return count.isEmpty ? "ci failing (exhausted)" : "ci failing (\(count))"
         }
     }
 
@@ -168,9 +167,15 @@ struct CIFailureChip: View {
     private var tooltip: String {
         switch badge.state {
         case .inFlight:
+            if badge.attemptsGranted > 0 {
+                return "The engine is auto-fixing a CI failure on this PR. \(badge.attemptsUsed) attempts used (\(badge.attemptsGranted) granted)."
+            }
             return "The engine is auto-fixing a CI failure on this PR. \(badge.attemptsUsed) of \(badge.budget) attempts used."
         case .exhausted:
-            return "The engine has exhausted its CI auto-fix budget for this PR. Run `boss engine ci retry <work-item>` to try again."
+            if badge.attemptsGranted > 0 {
+                return "Automatic CI repair is exhausted. \(badge.attemptsUsed) attempts used (\(badge.attemptsGranted) granted)."
+            }
+            return "The engine has exhausted its CI auto-fix budget for this PR. Open the CI popover to try again."
         }
     }
 

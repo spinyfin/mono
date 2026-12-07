@@ -1525,6 +1525,16 @@ pub enum FrontendEvent {
         budget: CiBudgetSnapshot,
         was_exhausted: bool,
     },
+    /// Response to [`FrontendRequest::GrantCiFixAttempt`]: the granted
+    /// attempt, the spawned revision id, and the parent's CI budget after
+    /// the extra attempt was charged.
+    #[worker(passthrough)]
+    CiFixAttemptGranted {
+        work_item_id: String,
+        attempt: CiRemediation,
+        revision_task_id: String,
+        budget: CiBudgetSnapshot,
+    },
     /// Response to [`FrontendRequest::AbandonCiRemediation`]: the row
     /// after the flip to `abandoned`.
     #[worker(passthrough)]

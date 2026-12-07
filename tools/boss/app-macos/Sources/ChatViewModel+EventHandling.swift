@@ -116,6 +116,7 @@ extension ChatViewModel {
             // permanently disabled since no work_error will ever arrive.
             deferredScopeActionInFlightIDs.removeAll()
             operatorAnswerInFlightByTaskID.removeAll()
+            failPendingGrantCiFixAttempts(message: "Lost connection while starting the extra CI-fix attempt.")
             operatorAnswerTimingByTaskID.removeAll()
             attentionRequestGroupByRequestID.removeAll()
             // An archive in flight gets no reply either; drop its pending
@@ -255,6 +256,7 @@ extension ChatViewModel {
         case .workItemRefused(let id, let code, let message, let suggestedAction, let requestId):
             handleWorkItemRefused(id: id, code: code, message: message, suggestedAction: suggestedAction, requestId: requestId)
         case .workError(let message, let requestId):
+            if settleGrantCiFixWorkError(message: message, requestId: requestId) { return }
             if liveWorkerStates.finishCheck(requestID: requestId, error: message) { return }
             if settleMergeRequestError(message: message, requestID: requestId) { return }
             if let requestId, reviewGuideOpenRequests.remove(requestId) != nil {
@@ -358,6 +360,9 @@ extension ChatViewModel {
             refreshUnsentActions()
             showDisconnectedActionNotice()
         case .notConnected(let requestKind):
+            if requestKind == "grant_ci_fix_attempt" {
+                failPendingGrantCiFixAttempts(message: "Not connected to the engine; the extra CI-fix attempt was not sent.")
+            }
             if requestKind == "merge_when_ready" {
                 failOutstandingMergeRequests(message: "This PR’s merge request could not be sent; reconnect to Boss and try again.")
             }
@@ -401,6 +406,7 @@ extension ChatViewModel {
             if affected.isEmpty { handle(.error(message: message)); return }
             for id in affected { bounceBackAdmissionCheck(taskID: id, message: message) }
         case .error(let message, let requestId):
+            if settleGrantCiFixWorkError(message: message, requestId: requestId) { return }
             if let requestId { reviewTerminalVM.fail(message, requestID: requestId) }
             if liveWorkerStates.finishCheck(requestID: requestId, error: message) { return }
             if coordinatorChat.handleRequestError(message, requestId: requestId) { return }
@@ -661,6 +667,7 @@ extension ChatViewModel {
                 ciFailureBadges[prURL] = CiFailureBadge(state: .inFlight, attemptsUsed: 0, budget: 0)
             } else if var existing = ciFailureBadges[prURL] {
                 existing.state = .inFlight
+                existing.clearGrantPending()
                 ciFailureBadges[prURL] = existing
             }
         case .ciRemediationSucceeded(_, _, _, let prURL, let attempt):
@@ -687,7 +694,12 @@ extension ChatViewModel {
             // cannot help further. Any prior "ci auto-fixed" claim is now
             // stale.
             recentlyClearedCIPRs.removeValue(forKey: prURL)
-            ciFailureBadges[prURL] = CiFailureBadge(state: .exhausted, attemptsUsed: used, budget: budget)
+            var exhausted = CiFailureBadge(state: .exhausted, attemptsUsed: used, budget: budget)
+            if let prior = ciFailureBadges[prURL] {
+                exhausted.grantWorkItemID = prior.grantWorkItemID
+                exhausted.grantError = prior.grantError
+            }
+            ciFailureBadges[prURL] = exhausted
         case .attentionItemsForWorkItemList(let workItemID, let items):
             attentionItemsByWorkItemID[workItemID] = items
         case .attentionItemCreated, .attentionItemUpdated, .attentionItemConverted, .deferredScopeAttentionsList:
@@ -986,6 +998,7 @@ extension ChatViewModel {
         if !plannerActionInFlightProjectIDs.isEmpty { return true }
         if !deferredScopeActionInFlightIDs.isEmpty { return true }
         if !operatorAnswerInFlightByTaskID.isEmpty { return true }
+        if hasPendingGrantCiFixAttempt() { return true }
         if !pendingMoveOriginByTaskID.isEmpty { return true }
         if !pendingDragAdmissionChecks.isEmpty { return true }
         if engineAttemptDetailRequestID != nil { return true }

@@ -34,13 +34,13 @@
 //! mechanical rung) is actually running it. A leftover `pending`
 //! conflict row on a mergeable PR does not suppress CI remediation.
 
+use anyhow::Result;
 #[cfg(test)]
 use boss_protocol::TaskKind;
 use boss_protocol::{
     CREATED_VIA_CI_FIX_PREFIX, CreateAttentionItemInput, CreateRevisionInput, ExecutionKind, ExecutionStatus,
     FrontendEvent, ReasoningMode,
 };
-use serde::Serialize;
 
 use crate::blocking_signal::{self, SignalKind};
 use crate::work::{
@@ -185,22 +185,6 @@ pub fn auto_pr_maintenance_disabled(work_db: &WorkDb, candidate: &PendingMergeCh
             false
         }
     }
-}
-
-/// JSON-encodable snapshot of one failing check; the wire shape of
-/// each entry in `ci_remediations.failed_checks`. Kept here rather
-/// than on the protocol crate because it's an engine-internal
-/// detection-time record — the protocol `CiRemediation` exposes the
-/// list as a raw `failed_checks: String` so the schema can roll
-/// forward without bumping the wire type.
-#[derive(Debug, Clone, Serialize, bon::Builder)]
-struct FailedCheckRecord<'a> {
-    name: &'a str,
-    conclusion: &'a str,
-    target_url: &'a str,
-    provider: &'a str,
-    provider_job_id: Option<&'a str>,
-    job_key: Option<&'a str>,
 }
 
 pub use boss_engine_storage_values::attention_kinds::CI_REMEDIATION_EXHAUSTED_ATTENTION_KIND;
@@ -916,7 +900,9 @@ pub async fn on_ci_failure_detected(
         && a.attempt_kind == "fix"
         && a.status == "pending"
         && a.revision_task_id.is_none()
-        && maybe_spawn_ci_revision(work_db, publisher, pr_checker, candidate, failures, a).await
+        && maybe_spawn_ci_revision(work_db, publisher, pr_checker, candidate, failures, a, None)
+            .await
+            .is_ok()
     {
         task_unblocked_for_revision =
             blocking_signal::unblock_for_revision(work_db, SignalKind::CiFailure, candidate, &a.id);
@@ -1044,8 +1030,10 @@ async fn maybe_spawn_ci_revision(
     candidate: &PendingMergeCheck,
     failures: &[RequiredCheckFailure],
     attempt: &CiRemediation,
-) -> bool {
-    let description = ci_revision_description(failures, attempt.failure_kind.as_deref());
+    description_override: Option<String>,
+) -> Result<boss_protocol::Task> {
+    let description =
+        description_override.unwrap_or_else(|| ci_revision_description(failures, attempt.failure_kind.as_deref()));
     let created_via = format!("{CREATED_VIA_CI_FIX_PREFIX}{}", attempt.id);
 
     let reasoning = if failures.is_empty() {
@@ -1140,7 +1128,7 @@ async fn maybe_spawn_ci_revision(
             }
             // Spawn refused (parent no longer revisable). Parent stays
             // `blocked: ci_failure` — the human-attention terminal.
-            return false;
+            return Err(err);
         }
     };
 
@@ -1188,8 +1176,15 @@ async fn maybe_spawn_ci_revision(
     // Nudge the scheduler so the reconcile loop dispatches the revision's
     // `revision_implementation` execution promptly.
     publisher.kick_scheduler();
-    true
+    Ok(revision)
 }
+
+#[path = "ci_watch_grant.rs"]
+mod grant;
+pub(crate) use grant::encode_failed_checks;
+pub use grant::{GrantedCiFixAttempt, grant_ci_fix_attempt};
+#[cfg(test)]
+pub(crate) use grant::{decode_failed_checks, failing_checks_hooks};
 
 /// Resolve the [`crate::ci_log_reader::CiLogReaderFactory`] used by the
 /// pre-spawn log-excerpt path.
@@ -1750,8 +1745,10 @@ async fn on_queue_side_failure_detected(
             candidate,
             failures,
             &attempt,
+            None,
         )
         .await
+        .is_ok()
     {
         task_unblocked_for_revision =
             blocking_signal::unblock_for_revision(work_db, SignalKind::CiFailure, candidate, &attempt.id);
@@ -2681,30 +2678,6 @@ pub fn classify_noop_validation(probe: &PrLifecycleProbe) -> NoopValidation {
             head_sha,
             status: "PR is closed and unmerged — not a validated-green state".to_owned(),
         },
-    }
-}
-
-pub(crate) fn encode_failed_checks(failures: &[RequiredCheckFailure]) -> String {
-    let records: Vec<FailedCheckRecord<'_>> = failures
-        .iter()
-        .map(|f| FailedCheckRecord {
-            name: &f.name,
-            conclusion: &f.conclusion,
-            target_url: &f.target_url,
-            provider: provider_str(f.provider),
-            provider_job_id: f.provider_job_id.as_deref(),
-            job_key: f.job_key.as_deref(),
-        })
-        .collect();
-    serde_json::to_string(&records).unwrap_or_else(|_| "[]".to_owned())
-}
-
-fn provider_str(p: crate::CiProvider) -> &'static str {
-    use crate::CiProvider::*;
-    match p {
-        Buildkite => "buildkite",
-        GithubActions => "github_actions",
-        Other => "other",
     }
 }
 

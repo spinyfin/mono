@@ -928,6 +928,15 @@ extension EngineClient {
         return sendLine(payload)
     }
 
+    /// Grant one extra CI-fix attempt after automatic repair is exhausted.
+    @discardableResult
+    func sendGrantCiFixAttempt(workItemID: String) -> String? {
+        sendLine([
+            "type": "grant_ci_fix_attempt",
+            "work_item_id": workItemID,
+        ])
+    }
+
     func sendRegisterAppSession() {
         sendLine([
             "type": "register_app_session",

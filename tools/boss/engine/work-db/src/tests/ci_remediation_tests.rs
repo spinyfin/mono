@@ -694,3 +694,126 @@ fn merge_conflict_block_mark_clear_rearm_lifecycle() {
     );
     assert_eq!(active_signal_reasons(&db, &chore), vec!["merge_conflict"]);
 }
+
+/// Human-granted extra attempts use a distinct `failure_check` so they do not
+/// collide with the last automatic attempt on the same head, and only count
+/// toward the chip once a revision is stamped.
+#[test]
+fn insert_granted_ci_remediation_records_distinct_failure_check() {
+    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let product = create_test_product_with_repo(&db, "P-grant", Some("git@github.com:foo/bar.git"));
+    let chore = create_test_chore_manual(&db, product.id.clone(), "chore-grant");
+    let input = CiRemediationInsertInput {
+        product_id: product.id.clone(),
+        work_item_id: chore.id.clone(),
+        pr_url: "https://github.com/foo/bar/pull/4299".into(),
+        pr_number: 4299,
+        head_branch: "feature".into(),
+        head_sha_at_trigger: "head-same".into(),
+        attempt_kind: "fix".into(),
+        consumes_budget: 1,
+        failed_checks: r#"[{"name":"ci/test","conclusion":"FAILURE"}]"#.into(),
+        failure_kind: "pr_branch_ci".into(),
+        before_commit_sha: None,
+    };
+    db.insert_ci_remediation(input.clone())
+        .unwrap()
+        .expect("automatic insert");
+    let granted = db.insert_granted_ci_remediation(input.clone()).unwrap();
+    let refused = db
+        .insert_granted_ci_remediation(input.clone())
+        .expect_err("pending unstamped grant must refuse a second insert");
+    assert!(
+        refused.to_string().contains("already queued or running"),
+        "refusal must name the live grant: {refused:#}"
+    );
+
+    {
+        let conn = db.connect().unwrap();
+        let (human_granted, failure_check): (i64, String) = conn
+            .query_row(
+                "SELECT human_granted, failure_check FROM ci_remediations WHERE id = ?1",
+                rusqlite::params![granted.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(human_granted, 1);
+        assert_eq!(failure_check, "human-granted:1");
+    }
+    assert_eq!(
+        db.count_granted_ci_attempts(&chore.id).unwrap(),
+        0,
+        "abandoned grants (no revision stamp) are excluded from the chip count",
+    );
+
+    db.set_ci_remediation_revision_task_id(&granted.id, "task_rev_granted")
+        .unwrap()
+        .expect("stamp");
+    assert_eq!(db.count_granted_ci_attempts(&chore.id).unwrap(), 1);
+
+    let second = db
+        .insert_granted_ci_remediation(input)
+        .expect("a later grant is allowed after the first revision is stamped");
+    let second_check: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT failure_check FROM ci_remediations WHERE id = ?1",
+            rusqlite::params![second.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(second_check, "human-granted:2");
+}
+
+#[test]
+fn insert_granted_ci_remediation_abandons_stale_unstamped_grant() {
+    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let product = create_test_product_with_repo(&db, "P-grant-stale", Some("git@github.com:foo/bar.git"));
+    let chore = create_test_chore_manual(&db, product.id.clone(), "chore-grant-stale");
+    let input = CiRemediationInsertInput {
+        product_id: product.id.clone(),
+        work_item_id: chore.id.clone(),
+        pr_url: "https://github.com/foo/bar/pull/4350".into(),
+        pr_number: 4350,
+        head_branch: "feature".into(),
+        head_sha_at_trigger: "head-same".into(),
+        attempt_kind: "fix".into(),
+        consumes_budget: 1,
+        failed_checks: r#"[{"name":"ci/test","conclusion":"FAILURE"}]"#.into(),
+        failure_kind: "pr_branch_ci".into(),
+        before_commit_sha: None,
+    };
+    let first = db.insert_granted_ci_remediation(input.clone()).unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE ci_remediations SET created_at = CAST(CAST(created_at AS INTEGER) - 46 AS TEXT) WHERE id = ?1",
+            rusqlite::params![first.id],
+        )
+        .unwrap();
+    let second = db
+        .insert_granted_ci_remediation(input)
+        .expect("stale unstamped grant must be abandoned so a new grant can insert");
+    let first_status: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT status FROM ci_remediations WHERE id = ?1",
+            rusqlite::params![first.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let first_reason: Option<String> = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT failure_reason FROM ci_remediations WHERE id = ?1",
+            rusqlite::params![first.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(first_status, "abandoned");
+    assert_eq!(first_reason.as_deref(), Some("grant_interrupted"));
+    assert_eq!(second.status, "pending");
+}

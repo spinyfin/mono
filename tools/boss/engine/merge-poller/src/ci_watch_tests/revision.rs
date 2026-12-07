@@ -495,3 +495,456 @@ async fn detection_allowed_after_prior_revision_pushes() {
         .unwrap();
     assert_eq!(revisions, 2, "second revision must be spawned for the new CI failure");
 }
+
+const GRANTED_FAILED_CHECKS: &str = r#"[{"name":"buildkite/mono/bazel-build-test","conclusion":"FAILURE","target_url":"https://buildkite.com/foo/bar/builds/42#job","provider":"buildkite"}]"#;
+const GRANTED_LOG_EXCERPT: &str = "thread 'permissions_tests' panicked at tools/boss/engine/driver/src/kiro/permissions_tests.rs:1274:\nOs { code: 7, kind: ArgumentListTooLong }";
+
+fn seed_exhausted_ci(db: &WorkDb, product: &str, chore: &str, pr: &str) {
+    for i in 1..=3 {
+        let attempt = db
+            .insert_ci_remediation(crate::work::CiRemediationInsertInput {
+                product_id: product.to_owned(),
+                work_item_id: chore.to_owned(),
+                pr_url: pr.into(),
+                pr_number: 4299,
+                head_branch: "feature".into(),
+                head_sha_at_trigger: format!("head-{i}"),
+                attempt_kind: "fix".into(),
+                consumes_budget: 1,
+                failed_checks: GRANTED_FAILED_CHECKS.into(),
+                failure_kind: "pr_branch_ci".into(),
+                before_commit_sha: None,
+            })
+            .unwrap()
+            .expect("insert exhausted attempt");
+        db.mark_ci_remediation_failed(&attempt.id, &format!("attempt {i} did not fix CI"))
+            .unwrap();
+        db.increment_ci_attempts_used(chore).unwrap();
+        if i == 3 {
+            db.set_ci_remediation_log_excerpt(&attempt.id, GRANTED_LOG_EXCERPT)
+                .unwrap();
+        }
+    }
+    db.mark_chore_blocked_ci_failure_exhausted(chore, pr)
+        .unwrap()
+        .expect("flip to exhausted");
+}
+
+#[tokio::test]
+async fn grant_ci_fix_attempt_records_extra_attempt_and_seeds_brief() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("boss.db");
+    let db = WorkDb::open(db_path).unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/4299";
+    let (product, chore) = make_in_review(&db, "C-grant-extra", pr);
+    seed_exhausted_ci(&db, &product, &chore, pr);
+    let pub_ = Arc::new(RecordingPublisher::default());
+
+    let granted = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore)
+        .await
+        .expect("grant");
+
+    assert_eq!(db.get_ci_attempts_used(&chore).unwrap(), 4);
+    assert_eq!(db.count_granted_ci_attempts(&chore).unwrap(), 1);
+    assert_eq!(
+        granted.revision_task_id,
+        granted.attempt.revision_task_id.clone().unwrap()
+    );
+
+    let revision = match db.get_work_item(&granted.revision_task_id).unwrap() {
+        WorkItem::Task(t) => t,
+        other => panic!("expected revision task, got {other:?}"),
+    };
+    assert_eq!(revision.kind, TaskKind::Revision);
+    assert!(
+        revision.description.contains(GRANTED_LOG_EXCERPT),
+        "brief must contain the latest failure excerpt: {}",
+        revision.description
+    );
+    assert!(
+        revision.description.contains("attempt 1 did not fix CI"),
+        "brief must list previous attempt outcomes: {}",
+        revision.description
+    );
+    assert!(
+        revision.description.contains("human-granted extra"),
+        "brief must mark this as a human-granted extra attempt: {}",
+        revision.description
+    );
+
+    let (status, reason) = chore_state(&db, &chore);
+    assert_eq!(status, TaskStatus::InReview);
+    assert!(reason.is_none(), "grant must unblock the exhausted parent");
+}
+
+#[tokio::test]
+async fn grant_ci_fix_attempt_refuses_when_ci_fix_revision_is_live() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("boss.db");
+    let db = WorkDb::open(db_path).unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/4300";
+    let (product, chore) = make_in_review(&db, "C-grant-live", pr);
+    seed_exhausted_ci(&db, &product, &chore, pr);
+    let pub_ = Arc::new(RecordingPublisher::default());
+
+    grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore)
+        .await
+        .expect("first grant");
+    let err = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore)
+        .await
+        .expect_err("second grant while live");
+    assert!(
+        err.to_string().contains("already queued or running"),
+        "refusal must name the live revision: {err:#}"
+    );
+    assert_eq!(db.count_granted_ci_attempts(&chore).unwrap(), 1);
+}
+
+#[tokio::test]
+async fn grant_ci_fix_attempt_refuses_when_not_exhausted() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("boss.db");
+    let db = WorkDb::open(db_path).unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/4301";
+    let (product, chore) = make_in_review(&db, "C-grant-budget", pr);
+    db.insert_ci_remediation(crate::work::CiRemediationInsertInput {
+        product_id: product,
+        work_item_id: chore.clone(),
+        pr_url: pr.into(),
+        pr_number: 4301,
+        head_branch: "feature".into(),
+        head_sha_at_trigger: "head-1".into(),
+        attempt_kind: "fix".into(),
+        consumes_budget: 1,
+        failed_checks: GRANTED_FAILED_CHECKS.into(),
+        failure_kind: "pr_branch_ci".into(),
+        before_commit_sha: None,
+    })
+    .unwrap()
+    .expect("insert");
+    db.increment_ci_attempts_used(&chore).unwrap();
+    let pub_ = Arc::new(RecordingPublisher::default());
+    let err = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore)
+        .await
+        .expect_err("grant before exhaustion");
+    assert!(
+        err.to_string().contains("not exhausted"),
+        "refusal must name the budget: {err:#}"
+    );
+}
+
+#[tokio::test]
+async fn grant_ci_fix_attempt_refuses_when_pr_is_closed() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("boss.db");
+    let db = WorkDb::open(db_path).unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/4302";
+    let (product, chore) = make_in_review(&db, "C-grant-closed", pr);
+    seed_exhausted_ci(&db, &product, &chore, pr);
+    let pub_ = Arc::new(RecordingPublisher::default());
+    let checker = crate::work::FakePrStateChecker::always(crate::work::PrOpenState::ClosedUnmerged);
+    let err = grant_ci_fix_attempt(&db, pub_.as_ref(), &checker, &chore)
+        .await
+        .expect_err("grant on closed PR");
+    assert!(
+        err.to_string().contains("closed"),
+        "refusal must name the closed PR: {err:#}"
+    );
+}
+
+const CURRENT_HEAD_B: &str = "head-B-current";
+const HEAD_B_PANIC: &str = "thread 'linux_host' panicked at unique-b-panic-marker";
+const HEAD_B_FAILED_CHECKS: &str = r#"[{"name":"linux-host-test","conclusion":"FAILURE","target_url":"https://buildkite.com/foo/bar/builds/99#job-b","provider":"buildkite","provider_job_id":"job-b"}]"#;
+
+fn head_b_log_reader(
+    _provider: crate::ci_log_reader::CiProvider,
+    _target_url: &str,
+) -> Box<dyn crate::ci_log_reader::CiLogReader> {
+    Box::new(crate::ci_log_reader::FixedContentLogReader::new(HEAD_B_PANIC))
+}
+
+#[tokio::test]
+async fn grant_ci_fix_attempt_targets_current_head_not_last_recorded_attempt() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("boss.db");
+    let db = WorkDb::open(db_path).unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/4342";
+    let (product, chore) = make_in_review(&db, "C-grant-current-head", pr);
+    seed_exhausted_ci(&db, &product, &chore, pr);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_head_sha = ?2, ci_required_state = 'fail', ci_required_detail = ?3 WHERE id = ?1",
+            rusqlite::params![
+                &chore,
+                CURRENT_HEAD_B,
+                r#"[{"name":"linux-host-test","conclusion":"FAILURE"}]"#
+            ],
+        )
+        .unwrap();
+    crate::ci_watch::failing_checks_hooks::set_commit_failures(Some(vec![crate::RequiredCheckFailure {
+        job_key: None,
+        name: "linux-host-test".into(),
+        conclusion: "FAILURE".into(),
+        target_url: "https://buildkite.com/foo/bar/builds/99#job-b".into(),
+        provider: crate::CiProvider::Buildkite,
+        provider_job_id: Some("job-b".into()),
+    }]));
+    crate::ci_watch::ci_log_reader_hooks::set_factory(Some(head_b_log_reader));
+    let pub_ = Arc::new(RecordingPublisher::default());
+
+    let granted = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore)
+        .await
+        .expect("grant on current head");
+    crate::ci_watch::failing_checks_hooks::reset();
+    crate::ci_watch::ci_log_reader_hooks::reset();
+
+    assert_eq!(
+        granted.attempt.head_sha_at_trigger, CURRENT_HEAD_B,
+        "granted attempt must target the PR's current head, not the last recorded attempt"
+    );
+    assert!(
+        granted.attempt.failed_checks.contains("linux-host-test"),
+        "granted attempt must carry the current failing check: {}",
+        granted.attempt.failed_checks
+    );
+    let revision = match db.get_work_item(&granted.revision_task_id).unwrap() {
+        WorkItem::Task(t) => t,
+        other => panic!("expected revision task, got {other:?}"),
+    };
+    assert!(
+        revision.description.contains(HEAD_B_PANIC),
+        "brief must contain the current head's failure excerpt: {}",
+        revision.description
+    );
+    assert!(
+        !revision.description.contains(GRANTED_LOG_EXCERPT),
+        "brief must not reuse the previous attempt's excerpt: {}",
+        revision.description
+    );
+    let tree = db.get_work_tree(&product).unwrap();
+    let parent = tree
+        .chores
+        .iter()
+        .find(|item| item.id == chore)
+        .expect("parent chore on work tree");
+    assert!(
+        parent.has_in_progress_ci_fix_revision,
+        "grant targeting the current head must count as an in-progress CI-fix revision"
+    );
+}
+
+struct HangTailLogReader;
+
+#[async_trait::async_trait]
+impl crate::ci_log_reader::CiLogReader for HangTailLogReader {
+    async fn read_log_tail(&self, _: &str, _: usize) -> anyhow::Result<String> {
+        std::future::pending::<()>().await;
+        unreachable!()
+    }
+    async fn read_log_full(&self, _: &str) -> anyhow::Result<String> {
+        std::future::pending::<()>().await;
+        unreachable!()
+    }
+    async fn retrigger(&self, _: &str) -> anyhow::Result<String> {
+        unreachable!()
+    }
+    fn worker_cli_invocation_hint(&self, _: &str) -> String {
+        String::new()
+    }
+}
+
+fn hang_tail_factory(_: crate::ci_log_reader::CiProvider, _: &str) -> Box<dyn crate::ci_log_reader::CiLogReader> {
+    Box::new(HangTailLogReader)
+}
+
+#[tokio::test]
+async fn grant_ci_fix_attempt_refuses_second_grant_while_first_is_gathering() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("boss.db");
+    let db = WorkDb::open(db_path).unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/4343";
+    let (product, chore) = make_in_review(&db, "C-grant-atomic", pr);
+    seed_exhausted_ci(&db, &product, &chore, pr);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_head_sha = ?2, ci_required_state = 'fail', ci_required_detail = ?3 WHERE id = ?1",
+            rusqlite::params![&chore, CURRENT_HEAD_B, HEAD_B_FAILED_CHECKS],
+        )
+        .unwrap();
+    crate::ci_watch::ci_log_reader_hooks::set_factory(Some(hang_tail_factory));
+    let pub_ = Arc::new(RecordingPublisher::default());
+    let grant1 = tokio::spawn({
+        let db = db.clone();
+        let pub_ = Arc::clone(&pub_);
+        let chore = chore.clone();
+        async move { grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore).await }
+    });
+    let mut inserted = false;
+    for _ in 0..10_000 {
+        tokio::task::yield_now().await;
+        let rows = db.list_ci_remediations(None, &[], Some(&chore), None).unwrap();
+        if rows.len() >= 4 {
+            inserted = true;
+            break;
+        }
+    }
+    assert!(
+        inserted,
+        "first grant must insert a pending row before hanging on log fetch"
+    );
+    let err = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore)
+        .await
+        .expect_err("second grant while the first is gathering");
+    assert!(
+        err.to_string().contains("already queued or running"),
+        "concurrent grant must refuse: {err:#}"
+    );
+    grant1.abort();
+    let _ = grant1.await;
+    crate::ci_watch::ci_log_reader_hooks::reset();
+    let recovered = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore)
+        .await
+        .expect("grant after the interrupted gather is abandoned");
+    assert!(
+        recovered.attempt.revision_task_id.is_some(),
+        "recovery must stamp a revision on the new grant"
+    );
+}
+
+const REQUIRED_NAME_ONLY: &str = r#"[{"name":"buildkite/mono/bazel-build-test","conclusion":"FAILURE"}]"#;
+const OPTIONAL_GHA_FAILURE: &str = "optional-gha-lint";
+const REQUIRED_BK_FAILURE: &str = "buildkite/mono/bazel-build-test";
+
+fn optional_and_required_fetched() -> Vec<crate::RequiredCheckFailure> {
+    vec![
+        crate::RequiredCheckFailure {
+            job_key: None,
+            name: OPTIONAL_GHA_FAILURE.into(),
+            conclusion: "FAILURE".into(),
+            target_url: "https://github.com/spinyfin/mono/actions/runs/1/job/optional".into(),
+            provider: crate::CiProvider::GithubActions,
+            provider_job_id: Some("optional".into()),
+        },
+        crate::RequiredCheckFailure {
+            job_key: None,
+            name: REQUIRED_BK_FAILURE.into(),
+            conclusion: "FAILURE".into(),
+            target_url: "https://buildkite.com/foo/bar/builds/42#job-required".into(),
+            provider: crate::CiProvider::Buildkite,
+            provider_job_id: Some("job-required".into()),
+        },
+    ]
+}
+
+#[tokio::test]
+async fn grant_ci_fix_attempt_enriches_required_failures_without_optional_checks() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/4344";
+    let (product, chore) = make_in_review(&db, "C-grant-required-only", pr);
+    seed_exhausted_ci(&db, &product, &chore, pr);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_head_sha = ?2, ci_required_state = 'fail', ci_required_detail = ?3 WHERE id = ?1",
+            rusqlite::params![&chore, CURRENT_HEAD_B, REQUIRED_NAME_ONLY],
+        )
+        .unwrap();
+    crate::ci_watch::failing_checks_hooks::set_commit_failures(Some(optional_and_required_fetched()));
+    crate::ci_watch::ci_log_reader_hooks::set_factory(Some(head_b_log_reader));
+    let pub_ = Arc::new(RecordingPublisher::default());
+
+    let granted = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore)
+        .await
+        .expect("grant");
+    crate::ci_watch::failing_checks_hooks::reset();
+    crate::ci_watch::ci_log_reader_hooks::reset();
+
+    assert!(
+        granted.attempt.failed_checks.contains(REQUIRED_BK_FAILURE),
+        "required check must stay selected: {}",
+        granted.attempt.failed_checks
+    );
+    assert!(
+        granted.attempt.failed_checks.contains("job-required"),
+        "fetched identity must enrich the required check: {}",
+        granted.attempt.failed_checks
+    );
+    assert!(
+        !granted.attempt.failed_checks.contains(OPTIONAL_GHA_FAILURE),
+        "optional failing checks must not replace the required set: {}",
+        granted.attempt.failed_checks
+    );
+}
+
+#[tokio::test]
+async fn grant_ci_fix_attempt_falls_back_to_ledger_identity_when_fetch_is_empty() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/4345";
+    let (product, chore) = make_in_review(&db, "C-grant-ledger-fallback", pr);
+    seed_exhausted_ci(&db, &product, &chore, pr);
+    let last_head = "head-3";
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_head_sha = ?2, ci_required_state = 'fail', ci_required_detail = ?3 WHERE id = ?1",
+            rusqlite::params![&chore, last_head, REQUIRED_NAME_ONLY],
+        )
+        .unwrap();
+    crate::ci_watch::failing_checks_hooks::set_commit_failures(Some(Vec::new()));
+    let pub_ = Arc::new(RecordingPublisher::default());
+
+    let granted = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore)
+        .await
+        .expect("grant");
+    crate::ci_watch::failing_checks_hooks::reset();
+
+    assert!(
+        granted.attempt.failed_checks.contains("job"),
+        "same-head fallback must restore ledger job identity: {}",
+        granted.attempt.failed_checks
+    );
+    assert_eq!(
+        granted.attempt.log_excerpt.as_deref(),
+        Some(GRANTED_LOG_EXCERPT),
+        "same-head fallback must keep the ledger excerpt"
+    );
+}
+
+#[tokio::test]
+async fn grant_ci_fix_attempt_works_with_zero_automatic_budget_and_no_prior_row() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/4346";
+    let (_product, chore) = make_in_review(&db, "C-grant-zero-budget", pr);
+    db.set_ci_attempt_budget(&chore, Some(0)).unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_head_sha = ?2, ci_required_state = 'fail', ci_required_detail = ?3 WHERE id = ?1",
+            rusqlite::params![&chore, CURRENT_HEAD_B, REQUIRED_NAME_ONLY],
+        )
+        .unwrap();
+    db.mark_chore_blocked_ci_failure_exhausted(&chore, pr)
+        .unwrap()
+        .expect("flip to exhausted");
+    crate::ci_watch::failing_checks_hooks::set_commit_failures(Some(optional_and_required_fetched()));
+    crate::ci_watch::ci_log_reader_hooks::set_factory(Some(head_b_log_reader));
+    let pub_ = Arc::new(RecordingPublisher::default());
+
+    let granted = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore)
+        .await
+        .expect("grant with zero automatic budget");
+    crate::ci_watch::failing_checks_hooks::reset();
+    crate::ci_watch::ci_log_reader_hooks::reset();
+
+    assert_eq!(db.get_ci_attempts_used(&chore).unwrap(), 1);
+    assert_eq!(db.count_granted_ci_attempts(&chore).unwrap(), 1);
+    let snap = db.ci_budget_snapshot(&chore).unwrap().expect("snapshot");
+    assert_eq!(snap.effective, 0);
+    assert_eq!(snap.per_pr_override, Some(0));
+    assert!(granted.attempt.revision_task_id.is_some());
+}

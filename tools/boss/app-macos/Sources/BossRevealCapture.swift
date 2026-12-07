@@ -127,6 +127,10 @@ enum BossRevealCapture {
             BossCardStatusCapture.startWaitReasons(path: path)
             return
         }
+        if state == "ci-exhausted-popover" {
+            BossCardStatusCapture.startCiExhaustedPopover(path: path)
+            return
+        }
         if state == "badge-width" {
             BossBadgeWidthCapture.start(path: path)
             return

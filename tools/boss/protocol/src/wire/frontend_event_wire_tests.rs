@@ -1586,6 +1586,16 @@ fn tag_cases() -> Vec<TagCase> {
             expected_tag: "ci_remediation_retry_done",
         },
         TagCase {
+            label: "CiFixAttemptGranted",
+            event: FrontendEvent::CiFixAttemptGranted {
+                work_item_id: "task_1".into(),
+                attempt: ci_remediation(),
+                revision_task_id: "task_rev_1".into(),
+                budget: ci_budget(),
+            },
+            expected_tag: "ci_fix_attempt_granted",
+        },
+        TagCase {
             label: "CiRemediationMarkedAbandoned",
             event: FrontendEvent::CiRemediationMarkedAbandoned {
                 attempt: ci_remediation(),
@@ -2297,6 +2307,7 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::CiRemediationsList { .. }
         | FrontendEvent::CiRemediation { .. }
         | FrontendEvent::CiRemediationRetryDone { .. }
+        | FrontendEvent::CiFixAttemptGranted { .. }
         | FrontendEvent::CiRemediationMarkedAbandoned { .. }
         | FrontendEvent::CiBudget { .. }
         | FrontendEvent::CiBudgetUpdated { .. }
@@ -2391,6 +2402,27 @@ fn variants_round_trip_structurally() {
             "{} did not survive a serde round-trip structurally",
             case.label
         );
+    }
+}
+
+#[test]
+fn grant_ci_fix_attempt_request_inlines_fields() {
+    let req = FrontendRequest::GrantCiFixAttempt(crate::GrantCiFixAttempt {
+        work_item_id: "task_1".into(),
+    });
+    let v = serde_json::to_value(&req).unwrap();
+    assert_eq!(v["type"], "grant_ci_fix_attempt");
+    assert_eq!(v["work_item_id"], "task_1");
+    assert!(v.get("note").is_none());
+    assert!(v.get("GrantCiFixAttempt").is_none());
+
+    let omitted: FrontendRequest =
+        serde_json::from_str(r#"{"type":"grant_ci_fix_attempt","work_item_id":"task_1"}"#).unwrap();
+    match omitted {
+        FrontendRequest::GrantCiFixAttempt(grant) => {
+            assert_eq!(grant.work_item_id, "task_1");
+        }
+        other => panic!("expected GrantCiFixAttempt, got {other:?}"),
     }
 }
 
