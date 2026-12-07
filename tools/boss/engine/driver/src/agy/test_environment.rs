@@ -89,9 +89,8 @@ pub(crate) fn env_for_provision_with_home_override(homes: &Path) -> EnvGuard {
 ///   default. `queuedMessages: "queue"` is one. The real CLI does this in
 ///   `validateCliSettings` on every start, before `models` runs (read from
 ///   the 1.5.9 binary; see `restore_private_cli_settings_after_cli_start`).
-/// - `models` needs a credential, and the only one a scoped home can hold is
-///   the bridged login keychain. Without it the CLI prints its sign-in error
-///   and exits 1 (pane study, scoped-home evidence). It does not sign in.
+/// - `models` requires a private credential and file-only storage. Without
+///   them it fails admission; it does not sign in through the tool bridge.
 ///
 /// Each start appends one JSON line (`argv`, `home`, `dropped`) to
 /// `<binary>.starts`; read it back with [`fake_agy_starts`].
@@ -127,7 +126,9 @@ with open(os.path.abspath(sys.argv[0]) + ".starts", "a") as trace:
 if sys.argv[-1:] != ["models"]:
     sys.exit("fake agy: only `models` is implemented")
 print("Fetching available models...")
-if not os.path.exists(os.path.join(home, "Library", "Keychains", "login.keychain-db")):
+if os.environ.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE") != "1":
+    sys.exit("fake agy: worker must use file token storage")
+if not os.path.isfile(os.path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token")):
     sys.exit("Error: Please sign in to view available models. Launch the CLI without arguments to sign in.")
 with open(sys.argv[sys.argv.index("--log-file") + 1], "a") as log:
     log.write("ChainedAuth: authenticated via keyring\n")

@@ -14,7 +14,7 @@
 //! traffic split (0% is off). Retention preserves transcript
 //! evidence in the per-run HOME.
 //!
-//! Qualified against `agy` 1.5.7 or later. `auto_approve` hook verdicts
+//! Qualified against `agy` 1.5.23 or later. `auto_approve` hook verdicts
 //! were not measured on 1.5.5 (permission / shared-HOME studies,
 //! 2026-11-14).
 
@@ -373,7 +373,7 @@ impl AgentDriver for AgyDriver {
             return refuse_agy_plan(env, &format!("agy spawn refused: private HOME posture: {error:#}"));
         }
         if !home::skip_posture_assert()
-            && let Err(error) = environment.validate_credentials_bridge()
+            && let Err(error) = environment.validate_private_credentials()
         {
             return refuse_agy_plan(env, &format!("{error:#}"));
         }
@@ -1128,7 +1128,7 @@ mod tests {
         );
         let owned = homes.join("bin/agy");
         fs::create_dir_all(owned.parent().unwrap()).unwrap();
-        fs::write(&owned, "#!/bin/sh\necho 1.5.7\n").unwrap();
+        fs::write(&owned, "#!/bin/sh\necho 1.5.23\n").unwrap();
         fs::set_permissions(&owned, fs::Permissions::from_mode(0o555)).unwrap();
         environment::verify_agy_binary_with(&owned, |_| Ok(())).unwrap();
         fs::set_permissions(owned.parent().unwrap(), fs::Permissions::from_mode(0o555)).unwrap();

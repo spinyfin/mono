@@ -1433,6 +1433,10 @@ mod purge_verification {
         use crate::cli::Cli;
         use clap::Parser;
 
+        // Leasing reads the pool config, which other tests override process-wide.
+        let _env = super::super::support::ENV_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for unreadable in [false, true] {
             for nonempty in [false, true] {
                 let (tempdir, database_path) = with_database_path();

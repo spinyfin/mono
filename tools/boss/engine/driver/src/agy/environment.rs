@@ -1,10 +1,8 @@
 //! Process environment for a scoped Antigravity (`agy`) worker `HOME`.
 //!
-//! `agy` has no `GROK_AUTH_PATH`-style override. The OAuth token lives in the
-//! login keychain and is reached through the shared filesystem bridge in
-//! [`crate::scoped_home`]. Host-tool identity (`gh`, Cube, jj, git, ssh) and
-//! Bazel cache locations are delegated the same way. The vendor CLI is the
-//! only process that may touch the keychain item.
+//! Workers force private file token storage; [`super::credentials`] seeds it
+//! from a locked owner. Host-tool identity and caches still use the delegates
+//! in [`crate::scoped_home`], including the keychain bridge for other tools.
 
 use std::fs;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -42,8 +40,8 @@ impl std::error::Error for AgyNotInstalled {}
 /// `BOSS_AGY_SKIP_POSTURE_ASSERT` is the switch for that.
 pub const AGY_SKIP_BINARY_ASSERT_ENV: &str = "BOSS_AGY_SKIP_BINARY_ASSERT";
 
-/// Minimum qualified `agy` version. `auto_approve` was measured on 1.5.7.
-pub const MIN_QUALIFIED_AGY_VERSION: &str = "1.5.7";
+/// Minimum version with the qualified file-only credential override.
+pub const MIN_QUALIFIED_AGY_VERSION: &str = "1.5.23";
 
 /// Vendor codesign identity for the macOS `agy` CLI.
 #[cfg(any(target_os = "macos", test))]
@@ -115,8 +113,16 @@ impl AgyProcessEnvironment {
         self.host_tools.provision_into(&self.process_home)
     }
 
-    pub(super) fn validate_credentials_bridge(&self) -> anyhow::Result<()> {
-        super::credentials::validate_bridge(&self.process_home, self.host_tools.login_keychain.as_deref())
+    pub(super) fn seed_credentials(&self) -> anyhow::Result<()> {
+        super::credentials::seed(
+            &self.process_home,
+            self.host_tools.login_keychain.as_deref(),
+            &self.agy_binary,
+        )
+    }
+
+    pub(super) fn validate_private_credentials(&self) -> anyhow::Result<()> {
+        super::credentials::validate_private_token(&self.process_home)
     }
 
     /// Arguments shared by model probing and the pane launch composer.
@@ -138,6 +144,7 @@ impl AgyProcessEnvironment {
             EnvDirective::Set("HOME".to_owned(), self.process_home.display().to_string()),
             EnvDirective::Set(DISABLE_AUTO_UPDATE_ENV.to_owned(), DISABLE_AUTO_UPDATE_VALUE.to_owned()),
             EnvDirective::Set(HIDE_ACCOUNT_INFO_ENV.to_owned(), "true".to_owned()),
+            EnvDirective::Set(super::credentials::FILE_TOKEN_STORAGE.to_owned(), "1".to_owned()),
         ];
         directives.extend(self.host_tools.env_directives());
         if let Some(tool_path) = worker_tool_path_directive() {

@@ -1,4 +1,5 @@
-//! Provider usage via the vendor CLI and the worker login-keychain bridge.
+//! Provider usage via the vendor CLI and the owner-seeded private token.
+//! See `tools/boss/docs/agy-worker-credentials.md`.
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};

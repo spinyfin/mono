@@ -47,7 +47,7 @@ fn signature_integrity_and_vendor_requirement_precede_display() {
 fn concurrent_resolution_publishes_one_protected_complete_binary() {
     let tmp = TempDir::new().unwrap();
     let source = tmp.path().join("source");
-    fs::write(&source, "#!/bin/sh\ntest \"$AGY_CLI_DISABLE_AUTO_UPDATE\" = true || exit 9\ntest \"$HOME\" != \"$HOST_HOME\" || exit 8\necho 1.5.7\n").unwrap();
+    fs::write(&source, "#!/bin/sh\ntest \"$AGY_CLI_DISABLE_AUTO_UPDATE\" = true || exit 9\ntest \"$HOME\" != \"$HOST_HOME\" || exit 8\necho 1.5.23\n").unwrap();
     fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).unwrap();
     let _guard = EnvGuard::set(&[
         (AGY_SKIP_BINARY_ASSERT_ENV, "0"),
@@ -109,8 +109,8 @@ fn disable_auto_update_value_is_the_measured_true_literal() {
 
 #[test]
 fn version_gate_accepts_qualified_releases() {
-    assert!(version_at_least("1.5.7", MIN_QUALIFIED_AGY_VERSION));
-    assert!(version_at_least("1.5.9", MIN_QUALIFIED_AGY_VERSION));
+    assert!(version_at_least("1.5.23", MIN_QUALIFIED_AGY_VERSION));
+    assert!(version_at_least("1.5.25", MIN_QUALIFIED_AGY_VERSION));
     assert!(version_at_least("1.6.0", MIN_QUALIFIED_AGY_VERSION));
     assert!(!version_at_least("1.5.5", MIN_QUALIFIED_AGY_VERSION));
     assert!(!version_at_least("1.1.12", MIN_QUALIFIED_AGY_VERSION));
@@ -130,6 +130,7 @@ fn directives_scope_home_and_disable_the_updater() {
     let _guard = EnvGuard::set(&[
         ("HOME", host_home.to_str().unwrap()),
         ("BOSS_WORKER_TOOL_PATH", "/opt/boss-worker-tools"),
+        (super::super::credentials::FILE_TOKEN_STORAGE, "0"),
     ]);
     let env = AgyProcessEnvironment::resolve(
         Path::new("/run/process-home"),
@@ -144,6 +145,11 @@ fn directives_scope_home_and_disable_the_updater() {
         Path::new("/run/control/session-settings.json")
     );
     let directives = env.directives();
+    let mut command = Command::new("agy");
+    env.apply_to_command(&mut command);
+    assert!(command.get_envs().any(|(key, value)| {
+        key == super::super::credentials::FILE_TOKEN_STORAGE && value == Some(std::ffi::OsStr::new("1"))
+    }));
     assert_eq!(
         env.launch_args(),
         vec![
