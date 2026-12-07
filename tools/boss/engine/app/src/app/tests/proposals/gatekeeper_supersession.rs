@@ -1,6 +1,6 @@
 use super::*;
 
-/// Cross-execution supersession of an active unparkable gatekeeper question
+/// Cross-execution supersession after an active gatekeeper question becomes unparkable
 /// preserves the superseded question as a Notifications attention and must
 /// publish `FrontendEvent::AttentionCreated` to subscribed clients once the
 /// transaction commits — and must publish nothing if the transaction rolls back.
@@ -20,18 +20,6 @@ async fn cross_execution_supersession_publishes_attention_created_and_suppresses
         .product_id()
         .to_owned();
 
-    // Put the chore in `in_review` (unparkable) so supersession preserves the first
-    // execution's question as a Notifications attention.
-    fx.server_state
-        .work_db
-        .connect()
-        .unwrap()
-        .execute(
-            "UPDATE tasks SET status = 'in_review' WHERE id = ?1",
-            [&fx.work_item_id],
-        )
-        .unwrap();
-
     let push_session = "supersession-listener";
     let push_sink = make_session_sink();
     fx.server_state
@@ -43,7 +31,7 @@ async fn cross_execution_supersession_publishes_attention_created_and_suppresses
         .subscribe(push_session, &[boss_protocol::work_product_topic(&product_id)])
         .await;
 
-    // 1. Execution 1 submits an unparkable question -> queued in gatekeeper_events.
+    // 1. Execution 1 submits a parkable question, then the task moves to review.
     let q1_payload = json!({
         "outcome": "blocked",
         "summary": "First execution needs an answer",
@@ -61,8 +49,17 @@ async fn cross_execution_supersession_publishes_attention_created_and_suppresses
         .work_db
         .get_active_gatekeeper_event_for_item(&fx.work_item_id)
         .unwrap()
-        .expect("first unparkable question must queue a gatekeeper event");
+        .expect("first parkable question must queue a gatekeeper event");
     let oq1_id = ev1.operator_question_id.clone().expect("question id");
+    fx.server_state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'in_review' WHERE id = ?1",
+            [&fx.work_item_id],
+        )
+        .unwrap();
 
     // 2. Register a second execution on the same item and force a rollback after
     //    `preserve_superseded_questions` has already run inside the transaction.
