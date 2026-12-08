@@ -179,6 +179,8 @@ private struct EngineConfigPane: View {
 
             DriverQuotaSection()
 
+            CurrentConditionsSection(conditions: chatModel.engineConditions)
+
             if !chatModel.engineHealthIssues.isEmpty {
                 Section {
                     // Keyed by position: several issues can share a kind
@@ -212,6 +214,7 @@ private struct EngineConfigPane: View {
             // "Stored" indicator reflects edits that happened outside
             // this pane (another session, manual Keychain Access edit).
             hasStoredApiKey = APIKeyStore.readAnthropicApiKey() != nil
+            chatModel.refreshEngineHealth()
         }
     }
 
@@ -569,5 +572,75 @@ private struct PermissionModePickerRow: View {
             .labelsHidden()
         }
         .padding(.vertical, 2)
+    }
+}
+
+/// Section in the Engine state pane showing live operational conditions
+/// aggregated by the engine (`bossctl conditions`).
+struct CurrentConditionsSection: View {
+    let conditions: [EngineCondition]
+
+    var body: some View {
+        Section {
+            if conditions.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Text("No active conditions")
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                ForEach(conditions) { condition in
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Image(systemName: condition.isErrorSeverity
+                                  ? "exclamationmark.octagon.fill"
+                                  : "exclamationmark.triangle.fill")
+                                .foregroundStyle(condition.isErrorSeverity ? .red : .orange)
+                            Text(condition.kindTitle)
+                                .font(.body.weight(.medium))
+                            Text(condition.scopeBadge)
+                                .font(.caption.monospaced())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.secondary.opacity(0.15), in: Capsule())
+                            Spacer()
+                            Text(Self.timingPhrase(for: condition))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Text(condition.evidence)
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("Recommended: \(condition.recommendedHandling)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        } header: {
+            Text("Current Conditions")
+        } footer: {
+            Text("Live operational conditions shared with the coordinators (`bossctl conditions`). Entries clear automatically when the underlying signal resolves.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    static func timingPhrase(for condition: EngineCondition, now: Date = Date()) -> String {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .abbreviated
+        let sinceDate = Date(timeIntervalSince1970: TimeInterval(condition.sinceEpochS))
+        let since = formatter.localizedString(for: sinceDate, relativeTo: now)
+        if condition.lastSeenEpochS > condition.sinceEpochS {
+            let seenDate = Date(timeIntervalSince1970: TimeInterval(condition.lastSeenEpochS))
+            let seen = formatter.localizedString(for: seenDate, relativeTo: now)
+            return "since \(since), last seen \(seen)"
+        }
+        return "since \(since)"
     }
 }

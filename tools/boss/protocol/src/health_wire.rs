@@ -61,6 +61,93 @@ pub struct EngineHealthReport {
     #[serde(default)]
     #[builder(default)]
     pub spawn_failure_streaks: Vec<SpawnFailureStreak>,
+    /// Active operational conditions aggregated from live engine signals (same
+    /// list returned by [`crate::FrontendRequest::GetConditions`]). Empty when
+    /// no condition is active or `current_conditions_feed` is disabled.
+    #[serde(default)]
+    #[builder(default)]
+    pub conditions: Vec<EngineCondition>,
+}
+
+/// Kind of a live operational condition reported by the engine.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ConditionKind {
+    DriverQuotaExhausted,
+    DriverQuotaNearLimit,
+    DriverCredentialFailure,
+    DriverSpawnFailureStreak,
+    CiInfrastructureFailure,
+    HostDiskHeadroom,
+}
+
+impl ConditionKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DriverQuotaExhausted => "driver_quota_exhausted",
+            Self::DriverQuotaNearLimit => "driver_quota_near_limit",
+            Self::DriverCredentialFailure => "driver_credential_failure",
+            Self::DriverSpawnFailureStreak => "driver_spawn_failure_streak",
+            Self::CiInfrastructureFailure => "ci_infrastructure_failure",
+            Self::HostDiskHeadroom => "host_disk_headroom",
+        }
+    }
+}
+
+impl std::fmt::Display for ConditionKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Scope of an [`EngineCondition`]: driver, host, repo, or queue.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(tag = "kind", content = "target", rename_all = "snake_case")]
+pub enum ConditionScope {
+    Driver(String),
+    Host(String),
+    Repo(String),
+    Queue(String),
+}
+
+impl ConditionScope {
+    pub const fn kind_str(&self) -> &'static str {
+        match self {
+            Self::Driver(_) => "driver",
+            Self::Host(_) => "host",
+            Self::Repo(_) => "repo",
+            Self::Queue(_) => "queue",
+        }
+    }
+
+    pub fn target(&self) -> &str {
+        match self {
+            Self::Driver(t) | Self::Host(t) | Self::Repo(t) | Self::Queue(t) => t,
+        }
+    }
+}
+
+impl std::fmt::Display for ConditionScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.kind_str(), self.target())
+    }
+}
+
+/// One live, engine-known operational condition aggregated from runtime and
+/// database signals. Expires automatically when its backing signal clears.
+#[derive(bon::Builder, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[builder(on(String, into))]
+pub struct EngineCondition {
+    pub kind: ConditionKind,
+    pub scope: ConditionScope,
+    /// Unix epoch seconds when this condition first became active.
+    pub since_epoch_s: i64,
+    /// Unix epoch seconds when this condition's signal was last observed.
+    pub last_seen_epoch_s: i64,
+    /// Concrete engine evidence backing this condition.
+    pub evidence: String,
+    /// Recommended handling for coordinators while this condition is active.
+    pub recommended_handling: String,
 }
 
 /// One fleet-level alert: a (driver, worker kind) combination has failed

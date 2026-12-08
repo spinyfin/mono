@@ -605,6 +605,9 @@ final class ChatViewModel: ObservableObject {
     /// "missing config" surface) is impossible to miss (#699).
     @Published var engineHealthIssues: [EngineHealthIssue] = []
 
+    /// Active operational conditions aggregated by the engine (`bossctl conditions`).
+    @Published var engineConditions: [EngineCondition] = []
+
     /// Top-level mirror of the same `get_engine_health` reply. Surfaced
     /// in the Settings pane next to the (future) API-key field so
     /// "key set" / "key missing" is legible without parsing the

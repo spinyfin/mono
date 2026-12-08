@@ -17,17 +17,23 @@ pub(super) struct PublishedAvailability {
     last: StdMutex<Option<AvailabilityFingerprint>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(bon::Builder, Debug, Clone, PartialEq, Eq)]
+#[builder(on(String, into))]
 struct AvailabilityFingerprint {
     configured: DriverTrafficSplit,
     effective: Option<DriverTrafficSplit>,
     all_unavailable: bool,
     exclusions: Vec<String>,
     issues: Vec<(String, String)>,
+    conditions: Vec<(boss_protocol::ConditionKind, boss_protocol::ConditionScope, String)>,
 }
 
 impl AvailabilityFingerprint {
-    fn of(availability: &DriverAvailability, issues: &[EngineHealthIssue]) -> Self {
+    fn of(
+        availability: &DriverAvailability,
+        issues: &[EngineHealthIssue],
+        conditions: &[boss_protocol::EngineCondition],
+    ) -> Self {
         Self {
             configured: availability.configured,
             effective: availability.effective,
@@ -36,6 +42,10 @@ impl AvailabilityFingerprint {
             issues: issues
                 .iter()
                 .map(|issue| (issue.title.clone(), issue.body.clone()))
+                .collect(),
+            conditions: conditions
+                .iter()
+                .map(|c| (c.kind, c.scope.clone(), c.evidence.clone()))
                 .collect(),
         }
     }
@@ -145,7 +155,8 @@ impl ServerState {
             }
         };
         let issues = quota_health_issues(&availability, boss_engine_utils::epoch_time::now_epoch_secs());
-        let fingerprint = AvailabilityFingerprint::of(&availability, &issues);
+        let current_conditions = conditions::build_current_conditions(self);
+        let fingerprint = AvailabilityFingerprint::of(&availability, &issues, &current_conditions);
         {
             let mut last = self
                 .driver_availability
@@ -193,6 +204,9 @@ impl ServerState {
                     EventKind::ExecutionTerminal,
                     EventKind::ExecutionStatusChanged,
                     EventKind::DispatchReady,
+                    EventKind::WorkItemChanged,
+                    EventKind::TaskTerminal,
+                    EventKind::PrMerged,
                     EventKind::Timer,
                 ]));
                 state.publish_driver_availability_if_changed().await;

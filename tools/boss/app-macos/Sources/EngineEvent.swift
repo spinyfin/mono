@@ -247,7 +247,11 @@ enum EngineEvent {
     /// any element drives the top-of-window banner and the Settings
     /// pane warning. Introduced after #699 where a missing API key
     /// silently broke summarization with no UI affordance.
-    case engineHealthResult(apiKeyPresent: Bool, issues: [EngineHealthIssue])
+    case engineHealthResult(
+        apiKeyPresent: Bool,
+        issues: [EngineHealthIssue],
+        conditions: [EngineCondition] = []
+    )
     /// Response to `get_driver_traffic_split` / `set_driver_traffic_split`
     /// — `split` is the stored configured allocation (shares always sum
     /// to 100). `routing` is additive: older engines omit it, in which

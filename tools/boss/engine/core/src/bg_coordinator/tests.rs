@@ -41,6 +41,11 @@ fn environment_refuses_other_sessions_and_installs_the_guard_inline() {
         std::fs::read_to_string(paths.directory.join("CLAUDE.md")).unwrap(),
         environment::SYSTEM_PROMPT
     );
+    assert!(
+        environment::SYSTEM_PROMPT.contains("bossctl conditions --json")
+            && environment::SYSTEM_PROMPT.contains("recommended_handling"),
+        "background coordinator prompt must instruct checking conditions before escalating"
+    );
     assert_eq!(
         std::fs::read_to_string(paths.directory.join(".claude/settings.local.json")).unwrap(),
         settings
@@ -82,6 +87,11 @@ with tempfile.TemporaryDirectory() as directory:
         'bossctl health',
         'bossctl status',
         'bossctl status --json',
+        'bossctl probe run-1 conditions',
+        'bossctl conditions',
+        'bossctl conditions --json',
+        'bossctl --json conditions',
+        'bossctl conditions --no-retry',
         'bossctl probe run-1 "check build"',
         'bossctl probe run-1 "check build" --no-interrupt',
         'bossctl agents stop run-1',
@@ -106,6 +116,8 @@ with tempfile.TemporaryDirectory() as directory:
                     'gh pr view 1 --web', 'boss --socket /tmp/other task show x',
                     'bossctl --socket-path /tmp/other.sock agents stop run-1',
                     'bossctl agents stop run-1 --socket-path /tmp/other.sock',
+                    'bossctl conditions --socket-path /tmp/other.sock',
+                    'bossctl conditions unexpected-arg',
                     'bossctl work start item-1 --force',
                     'bossctl executions cancel --state-root /tmp/db exec_1',
                     'bossctl agents launch item-1',

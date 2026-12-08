@@ -39,6 +39,10 @@ pub struct DriverExhaustion {
     pub refusal_message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal_probe_execution_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_seen_epoch_s: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_epoch_s: Option<i64>,
 }
 
 impl DriverExhaustion {
@@ -147,6 +151,8 @@ pub(crate) fn record_exhaustion(
         .reset_epoch_s
         .unwrap_or_else(|| now.saturating_add(DRIVER_REPROBE_SECS))
         .max(now.saturating_add(DRIVER_PROBE_HOLD_SECS));
+    let active_old = entries.get(driver).filter(|old| old.until_epoch_s > now);
+    let first_seen = active_old.and_then(|old| old.first_seen_epoch_s).unwrap_or(now);
     let longer = entries.get(driver).filter(|old| old.until_epoch_s > refusal_until);
     let reset_reported = longer.map_or(signal.reset_epoch_s.is_some(), |old| old.reset_reported);
     let window_label = longer.and_then(|old| old.window_label.clone());
@@ -163,6 +169,8 @@ pub(crate) fn record_exhaustion(
             .maybe_window_label(window_label)
             .refusal_until_epoch_s(refusal_until)
             .refusal_message(signal.provider_message.clone())
+            .first_seen_epoch_s(first_seen)
+            .last_seen_epoch_s(now)
             .build(),
     );
     store(conn, &entries)
@@ -184,6 +192,8 @@ pub(crate) fn record_hard_driver_refusal_in(
         .reset_epoch_s
         .unwrap_or_else(|| now.saturating_add(DRIVER_REPROBE_SECS))
         .max(now.saturating_add(DRIVER_PROBE_HOLD_SECS));
+    let active_old = entries.get(driver).filter(|old| old.until_epoch_s > now);
+    let first_seen = active_old.and_then(|old| old.first_seen_epoch_s).unwrap_or(now);
     let longer = entries.get(driver).filter(|old| old.until_epoch_s > refusal_until);
     let reset_reported = longer.map_or(refusal.reset_epoch_s.is_some(), |old| old.reset_reported);
     let window_label = longer.and_then(|old| old.window_label.clone());
@@ -200,6 +210,8 @@ pub(crate) fn record_hard_driver_refusal_in(
             .maybe_window_label(window_label)
             .refusal_until_epoch_s(refusal_until)
             .refusal_message(refusal.reason.clone())
+            .first_seen_epoch_s(first_seen)
+            .last_seen_epoch_s(now)
             .build(),
     );
     store(conn, &entries)?;
@@ -717,6 +729,10 @@ fn apply_quota_windows<'a>(
         .max_by_key(|(_, until)| *until);
     let old = entries.get(driver);
     if let Some((window, until)) = binding {
+        let first_seen = old
+            .filter(|old| old.until_epoch_s > now)
+            .and_then(|old| old.first_seen_epoch_s)
+            .unwrap_or(observed_at_epoch_s);
         let label = window
             .model_group
             .as_ref()
@@ -730,6 +746,8 @@ fn apply_quota_windows<'a>(
             // A fresh exhausted reading revokes the old reservation.
             // Its worker must not bypass or clear this new evidence.
             preserved.probe_execution_id = None;
+            preserved.first_seen_epoch_s = Some(first_seen);
+            preserved.last_seen_epoch_s = Some(observed_at_epoch_s);
             if until > preserved.until_epoch_s {
                 preserved.until_epoch_s = until;
                 preserved.window_label = Some(label.clone());
@@ -747,6 +765,8 @@ fn apply_quota_windows<'a>(
                 .source(DriverExhaustionSource::QuotaRead)
                 .window_label(label)
                 .reset_reported(window.resets_at_epoch_s.is_some())
+                .first_seen_epoch_s(first_seen)
+                .last_seen_epoch_s(observed_at_epoch_s)
                 .build(),
         );
     } else if windows.clone().next().is_some()

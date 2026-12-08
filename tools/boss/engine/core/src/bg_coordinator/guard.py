@@ -88,6 +88,12 @@ def permitted(payload, root):
             return False
         if rest in (["health"], ["status"], ["health", "--json"], ["status", "--json"]):
             return True
+        positional = [arg for arg in rest if not arg.startswith("-")]
+        if positional[:1] == ["conditions"]:
+            allowed_flags = {"--json", "--no-retry", "--help"}
+            flags = [arg for arg in rest if arg.startswith("-")]
+            positional = [arg for arg in rest if not arg.startswith("-")]
+            return positional == ["conditions"] and all(flag in allowed_flags for flag in flags)
         if rest and rest[0] == "probe":
             allowed_flags = {"--urgent", "--no-interrupt", "--json", "--no-retry", "--help"}
             flags = [arg for arg in rest[1:] if arg.startswith("-")]

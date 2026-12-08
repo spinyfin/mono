@@ -1334,6 +1334,13 @@ pub enum FrontendEvent {
     /// render the banner / settings-pane warning.
     #[worker(passthrough)]
     EngineHealthResult { report: EngineHealthReport },
+    /// Response to [`FrontendRequest::GetConditions`]: live engine-known
+    /// operational conditions and whether `current_conditions_feed` is enabled.
+    #[worker(passthrough)]
+    ConditionsResult {
+        enabled: bool,
+        conditions: Vec<crate::health_wire::EngineCondition>,
+    },
     /// Response to [`FrontendRequest::GetSettings`]: a snapshot of every
     /// registered per-installation setting and its current value.
     #[worker(passthrough)]

@@ -70,7 +70,7 @@ pub struct QuotaCache {
 /// named fields (the giant-structs check) without collapsing the two
 /// locks into one — cached reads must not wait on a running cycle.
 struct QuotaLocks {
-    state: tokio::sync::Mutex<CacheState>,
+    state: std::sync::Mutex<CacheState>,
     cycle: tokio::sync::Mutex<()>,
 }
 
@@ -92,10 +92,22 @@ impl QuotaCache {
             min_refresh_interval: DEFAULT_MIN_REFRESH_INTERVAL,
             probe_timeout: DEFAULT_PROBE_TIMEOUT,
             locks: QuotaLocks {
-                state: tokio::sync::Mutex::new(CacheState::default()),
+                state: std::sync::Mutex::new(CacheState::default()),
                 cycle: tokio::sync::Mutex::new(()),
             },
         }
+    }
+
+    /// Return the latest cached snapshot in memory without running a probe or
+    /// updating refresh flags. Synchronous so health and condition aggregators
+    /// can read already-collected provider figures in O(1).
+    pub fn cached_snapshot(&self) -> DriverQuotaSnapshot {
+        self.locks
+            .state
+            .lock()
+            .expect("quota cache mutex poisoned")
+            .snapshot
+            .clone()
     }
 
     /// Override the timing policy. Tests use this to avoid sleeping.
@@ -126,7 +138,7 @@ impl QuotaCache {
     /// request loop and, when `should_probe` is set, runs [`Self::snapshot`]
     /// on a background task so other app RPCs are not stalled.
     pub async fn lookup(&self, refresh: bool) -> QuotaLookup {
-        let mut state = self.locks.state.lock().await;
+        let mut state = self.locks.state.lock().expect("quota cache mutex poisoned");
         let (should_probe, throttled) = self.decide(state.snapshot.generated_at_epoch_s, refresh, now_epoch_s());
         // The flag describes *this* request's decision, so it is rewritten on
         // every lookup rather than left holding an earlier decline.
@@ -168,7 +180,7 @@ impl QuotaCache {
         progress: impl Fn(DriverQuotaSnapshot),
     ) -> DriverQuotaSnapshot {
         {
-            let mut state = self.locks.state.lock().await;
+            let mut state = self.locks.state.lock().expect("quota cache mutex poisoned");
             let (should_probe, throttled) = self.decide(state.snapshot.generated_at_epoch_s, refresh, now_epoch_s());
             state.snapshot.refresh_throttled = throttled;
             if !should_probe {
@@ -177,7 +189,7 @@ impl QuotaCache {
         }
         let _cycle = self.locks.cycle.lock().await;
         {
-            let mut state = self.locks.state.lock().await;
+            let mut state = self.locks.state.lock().expect("quota cache mutex poisoned");
             let (should_probe, _) = self.decide(state.snapshot.generated_at_epoch_s, refresh, now_epoch_s());
             if !should_probe {
                 state.snapshot.refresh_throttled = false;
@@ -186,7 +198,7 @@ impl QuotaCache {
             state.pending = pending_slugs(self.probes.iter().map(|probe| probe.driver()));
         }
         let new_snapshot = self.run_cycle(&progress).await;
-        let mut state = self.locks.state.lock().await;
+        let mut state = self.locks.state.lock().expect("quota cache mutex poisoned");
         state.snapshot = new_snapshot;
         state.pending.clear();
         state.snapshot.clone()
@@ -219,7 +231,7 @@ impl QuotaCache {
             match joined {
                 Ok(entry) => {
                     let expanded = crate::agy::fanout_entry(entry);
-                    let partial = self.record_landed(&expanded).await;
+                    let partial = self.record_landed(&expanded);
                     entries.extend(expanded);
                     progress(partial);
                 }
@@ -259,8 +271,8 @@ impl QuotaCache {
 
     /// Fold landed probe entries into the running cycle's state and return the
     /// partial snapshot to publish.
-    async fn record_landed(&self, landed: &[DriverQuotaEntry]) -> DriverQuotaSnapshot {
-        let mut state = self.locks.state.lock().await;
+    fn record_landed(&self, landed: &[DriverQuotaEntry]) -> DriverQuotaSnapshot {
+        let mut state = self.locks.state.lock().expect("quota cache mutex poisoned");
         for entry in landed {
             match state
                 .snapshot
@@ -615,7 +627,7 @@ mod tests {
 
         // Age the cached cycle past the floor instead of sleeping through it.
         {
-            let mut state = cache.locks.state.lock().await;
+            let mut state = cache.locks.state.lock().unwrap();
             let generated = state.snapshot.generated_at_epoch_s.expect("cycle ran");
             state.snapshot.generated_at_epoch_s = Some(generated - 7200);
         }
