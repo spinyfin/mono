@@ -57,6 +57,12 @@ revision tasks (`core/src/conflict_watch.rs`, `merge-poller/src/ci_watch.rs`).
 `work-db/src/dispatch_helpers.rs::reconcile_revision_execution` dispatches these
 as `revision_implementation`, which follows ordinary driver allocation.
 The specialized execution-kind restriction does not apply to those revisions.
+CI retrigger attempts and stranded-attempt recovery in
+`merge-poller/src/ci_watch.rs` still create `ci_remediation` executions
+(`on_ci_failure_detected` for `retrigger`,
+`rescue_stranded_ci_remediation_attempt` for pending attempts with no
+revision task), so the Claude-only capability pin and quota hold still
+apply to that live work. Only `fix` attempts ride `revision_implementation`.
 
 ## Quota exhaustion and effective routing
 

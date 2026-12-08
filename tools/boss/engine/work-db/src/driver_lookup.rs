@@ -112,7 +112,7 @@ fn resolve_task_bound_driver(
     }
     // Allocation and capability decisions route. An `explicit` one is an audit
     // record of a pin that the branch above reads live, so honouring it here
-    // would resurrect a pin the operator removed.
+    // would resurrect a removed pin.
     if let Some(allocated) = allocation
         .filter(|d| {
             matches!(
