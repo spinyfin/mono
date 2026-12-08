@@ -290,11 +290,13 @@ On a worker this produces, for example, `(allow process-exec (subpath "/Applicat
 
 One more input differs remotely. The wrapper also grants every executable in the target's runfiles `MANIFEST`, resolved to its physical path. A remote executor stages the runfiles tree itself and no `MANIFEST`. When that file is absent the wrapper reads the staged tree instead: files inside it are already covered by the `TEST_SRCDIR` grant, so what it adds are declared symlinks that leave the tree, such as `@checkleft_node_test_tools//:runtime`'s `bin/tar`. Nothing in this step reads a path that was recorded on the client.
 
+On Linux the repository records the first available stable path (`/usr/bin/<tool>`, falling back to `/bin/<tool>`) without resolving symlinks. For example, `/usr/bin/awk` can follow `/etc/alternatives/awk` to gawk on the client and mawk on the executor. The Linux action sandbox binds the executor's root filesystem read-only, so each action follows that executor's alternatives. macOS retains resolved tool paths, including the Xcode and Homebrew runtime trees.
+
 ### The fingerprint
 
 The source-file symlinks carried each tool's content digest into every test action's cache key, so a host OS update invalidated cached test results. A declared symlink carries only its target path. `fingerprint` restores the property explicitly: the repository rule writes the OS build and a sha256 for every resolved tool, and the file is one of the runtime's inputs. Nothing executes or parses it. The repository rule also `watch`es each resolved tool, so replacing one under a running Bazel server refetches the repository and rewrites the file.
 
-It describes the machine that configured the repository, which is the client. A worker's OS update does not change it. Treat a remote cache hit for a test accordingly, and use `--nocache_test_results` for any run whose point is the worker.
+It explicitly records `scope=repository-client`: it describes the machine that configured the repository, which is the client. On Linux the digest command follows the stable tool path on that client; the digest does not identify the implementation chosen by an executor's alternatives. A worker's OS update does not change it. Treat a remote cache hit for a test accordingly, and use `--nocache_test_results` for any run whose point is the worker.
 
 ### The gate
 
