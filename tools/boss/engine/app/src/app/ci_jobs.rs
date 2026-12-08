@@ -5,7 +5,8 @@
 //! and error excerpt extraction and `boss_ci_log_reader::transient::classify_job`
 //! (plus stored `ci_failure_classifications`) for infrastructure classification.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -18,6 +19,7 @@ use boss_protocol::{
     FrontendEvent, FrontendRequest, GatekeeperRefusal,
 };
 use boss_work_db::gatekeeper_guard::{GatekeeperBinding, GatekeeperError};
+use tokio::sync::Mutex;
 
 use boss_ci_log_reader::{
     follow_retry_chain, is_in_flight_or_passed_state, is_terminal_failure_state, parse_retry_job_id,
@@ -27,6 +29,23 @@ use super::*;
 
 /// Bound on individual external GitHub/Buildkite CLI calls made by CI verbs.
 const PROVIDER_CALL_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Per-PR/job async mutexes so two retries of the same job serialize around
+/// reserve-then-retry without blocking retries of a different job behind a
+/// slow provider call. The map lock is never held across an `.await`.
+#[derive(Default)]
+pub(super) struct BgCiRetryLocks {
+    inner: StdMutex<HashMap<(String, String), Arc<Mutex<()>>>>,
+}
+
+impl BgCiRetryLocks {
+    fn lock_for(&self, pr_url: &str, job_key: &str) -> Arc<Mutex<()>> {
+        let canonical_pr = pr_url::canonical_pr_url(pr_url).unwrap_or_else(|| pr_url.to_ascii_lowercase());
+        let key = (canonical_pr, job_key.trim().to_ascii_lowercase());
+        let mut map = self.inner.lock().expect("bg_ci_retry_locks map poisoned");
+        Arc::clone(map.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+    }
+}
 
 /// Injectable provider-reader factory stored on [`ServerState`].
 pub(super) type DynamicCiLogReaderFactory = Arc<dyn Fn(CiProvider, &str) -> Box<dyn CiLogReader> + Send + Sync>;
@@ -807,8 +826,6 @@ pub(super) async fn handle_bg_retry_ci_job(
         return;
     }
 
-    let _guard = ctx.server_state.bg_ci_retry_lock.lock().await;
-
     let pr_url = match resolve_pr_url(&ctx.work_db, &pr) {
         Ok(url) => url,
         Err(err) => {
@@ -843,6 +860,11 @@ pub(super) async fn handle_bg_retry_ci_job(
         );
         return;
     }
+
+    // Per-PR/job lock: PR probe and job resolution already ran without it,
+    // and a slow provider on this job cannot block a retry of a different job.
+    let retry_lock = ctx.server_state.bg_ci_retry_locks.lock_for(&pr_url, &resolved.job_key);
+    let _guard = retry_lock.lock().await;
 
     // Validate active-event PR scope and rate limit BEFORE touching Buildkite.
     if let Err(err) = ctx

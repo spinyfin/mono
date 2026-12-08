@@ -72,7 +72,10 @@ impl CiLogReader for StubCiLogReader {
             hook();
         }
         if self.behavior.retry_delay {
-            tokio::time::sleep(std::time::Duration::from_secs(21)).await;
+            // Never completes; the handler's provider-call timeout is what
+            // settles this case. Paired with `start_paused` so virtual time
+            // advances instead of waiting out the real 20s bound.
+            std::future::pending::<()>().await;
         }
         anyhow::ensure!(!self.behavior.retry_error, "provider refused retry");
         Ok(format!("https://buildkite.com/spinyfin/mono/builds/500#{job_id}-retry"))
@@ -147,13 +150,12 @@ struct BgCiFixture {
 }
 
 impl BgCiFixture {
-    fn new(log: &str, exit_status: i64, failures: Vec<RequiredCheckFailure>, jobs: Vec<BuildkiteJob>) -> Self {
-        Self::with_behavior(log, exit_status, failures, jobs, Arc::new(ReaderBehavior::default()))
+    fn new(log: &str, failures: Vec<RequiredCheckFailure>, jobs: Vec<BuildkiteJob>) -> Self {
+        Self::with_behavior(log, failures, jobs, Arc::new(ReaderBehavior::default()))
     }
 
     fn with_behavior(
         log: &str,
-        exit_status: i64,
         failures: Vec<RequiredCheckFailure>,
         jobs: Vec<BuildkiteJob>,
         behavior: Arc<ReaderBehavior>,
@@ -252,7 +254,6 @@ impl BgCiFixture {
             )
             .unwrap();
         }
-        let _ = exit_status;
         state.set_bg_coordinator_pid(Some(std::process::id() as libc::pid_t));
         state.bind_gatekeeper_event(Some(GatekeeperBinding {
             event_id: "gk_ci".into(),
@@ -293,7 +294,6 @@ FAILED: Build did NOT complete successfully
 async fn confinement_allows_bg_read_and_infra_retry_records_audit_and_allows_resolve() {
     let fx = BgCiFixture::new(
         DISK_FULL_LOG,
-        36,
         vec![bk_failure("buildkite/mono/bazel-build-test", "job-disk")],
         vec![bk_job("job-disk", "bazel-build-test", "rascal", 36)],
     );
@@ -366,7 +366,6 @@ async fn confinement_allows_bg_read_and_infra_retry_records_audit_and_allows_res
 async fn confinement_refuses_non_infra_retry_for_background_coordinator() {
     let fx = BgCiFixture::new(
         DETERMINISTIC_TEST_LOG,
-        1,
         vec![bk_failure("buildkite/mono/bazel-build-test", "job-det")],
         vec![bk_job("job-det", "bazel-build-test", "empiricist", 1)],
     );
@@ -408,7 +407,6 @@ async fn confinement_refuses_non_infra_retry_for_background_coordinator() {
 async fn bg_retry_enforces_per_pr_job_hourly_rate_limit() {
     let fx = BgCiFixture::new(
         DISK_FULL_LOG,
-        36,
         vec![
             bk_failure("buildkite/mono/bazel-build-test", "job-a"),
             bk_failure("buildkite/mono/checks", "job-b"),
@@ -461,7 +459,6 @@ async fn bg_retry_enforces_per_pr_job_hourly_rate_limit() {
 async fn kill_switch_blocks_bg_ci_verbs_and_scope_blocks_unrelated_pr() {
     let fx = BgCiFixture::new(
         DISK_FULL_LOG,
-        36,
         vec![bk_failure("buildkite/mono/bazel-build-test", "job-disk")],
         vec![bk_job("job-disk", "bazel-build-test", "rascal", 36)],
     );
@@ -517,7 +514,6 @@ async fn kill_switch_blocks_bg_ci_verbs_and_scope_blocks_unrelated_pr() {
 async fn bg_retry_without_active_event_is_denied() {
     let fx = BgCiFixture::new(
         DISK_FULL_LOG,
-        36,
         vec![bk_failure("buildkite/mono/bazel-build-test", "job-disk")],
         vec![bk_job("job-disk", "bazel-build-test", "rascal", 36)],
     );
@@ -541,7 +537,6 @@ async fn bg_retry_reuses_stored_ci_failure_classification_verdict() {
     // an `infra` verdict for `(parent, head_sha, job-stored)`.
     let fx = BgCiFixture::new(
         "build exited without specific text\n",
-        1,
         vec![bk_failure("buildkite/mono/bazel-build-test", "job-stored")],
         vec![bk_job("job-stored", "bazel-build-test", "rascal", 1)],
     );
@@ -593,7 +588,6 @@ mod retry_safety {
     fn fixture(behavior: Arc<ReaderBehavior>) -> BgCiFixture {
         BgCiFixture::with_behavior(
             DISK_FULL_LOG,
-            36,
             vec![bk_failure("buildkite/mono/bazel-build-test", "job-disk")],
             vec![bk_job("job-disk", "bazel-build-test", "rascal", 36)],
             behavior,
@@ -615,7 +609,7 @@ mod retry_safety {
         [], |row| row.get(0)).unwrap()
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn timeout_after_acceptance_keeps_pending_reservation_and_blocks_resolution() {
         let fx = fixture(Arc::new(ReaderBehavior {
             retry_delay: true,
@@ -685,7 +679,6 @@ mod retry_safety {
             .build();
         let fx = BgCiFixture::new(
             DISK_FULL_LOG,
-            36,
             vec![failure],
             vec![
                 bk_job("first-id", "first", "rascal", 36),
@@ -705,7 +698,6 @@ mod retry_safety {
             .build();
         let ambiguous_fx = BgCiFixture::new(
             DISK_FULL_LOG,
-            36,
             vec![ambiguous],
             vec![bk_job("a", "shared", "rascal", 36), bk_job("b", "shared", "rascal", 36)],
         );
@@ -723,7 +715,6 @@ mod retry_safety {
             .build();
         let fx = BgCiFixture::new(
             DISK_FULL_LOG,
-            36,
             vec![unknown],
             vec![bk_job("first-id", "first", "rascal", 36)],
         );
