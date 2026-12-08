@@ -64,10 +64,11 @@ pub fn head_status_key(key: &str) -> &str {
     }
 }
 
-/// Equivalent real steps that may verify a captured queue job on a PR head.
-pub fn head_step_matches(key: &str, step: &str) -> bool {
+/// Select the active head step; branch builds retain an excluded native step.
+pub fn head_step_key(key: &str, branch_step_present: bool) -> Option<&str> {
     match head_status_key(key) {
-        "mono/mac-app-build" => matches!(step, "mac-app-build" | "mac-app-build-branch"),
-        _ => key.split_once('/').is_some_and(|(_, captured)| captured == step),
+        "mono/mac-app-build" if branch_step_present => Some("mac-app-build-branch"),
+        "mono/mac-app-build" => Some("mac-app-build"),
+        _ => key.split_once('/').map(|(_, step)| step),
     }
 }

@@ -197,6 +197,36 @@ fn head_ci_requires_the_captured_step_and_every_current_shard() {
         )
         .is_ok()
     );
+    let excluded = job("excluded-native", "mac-app-build", "broken", 0, false);
+    assert!(
+        super::verify_passed_step(
+            &build(serde_json::json!([excluded, replacement])),
+            &format!("{url}#replacement"),
+            "mono/mac-app-build",
+            "verified-head"
+        )
+        .is_ok()
+    );
+    let failed_branch_shard = job("failed-branch-shard", "mac-app-build-branch", "failed", 1, false);
+    assert!(
+        super::verify_passed_step(
+            &build(serde_json::json!([excluded, replacement, failed_branch_shard])),
+            url,
+            "mono/mac-app-build",
+            "verified-head"
+        )
+        .is_err()
+    );
+    replacement["command"] = "echo skipped".into();
+    assert!(
+        super::verify_passed_step(
+            &build(serde_json::json!([excluded, replacement])),
+            url,
+            "mono/mac-app-build",
+            "verified-head"
+        )
+        .is_err()
+    );
     assert!(super::verify_passed_step(&build(serde_json::json!([passed])), url, key, "older-head").is_err());
     assert!(
         super::verify_passed_step(

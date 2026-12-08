@@ -59,24 +59,24 @@ fn verify_passed_step(
         boss_ci_log_reader::parse_buildkite_pipeline_slug(url).as_deref() == Some(pipeline),
         "CI pipeline differs from captured job"
     );
+    // Buildkite retains an `if: false` native job as `broken` on PR builds.
+    // Select the branch equivalent before checking every shard of that step.
+    let branch_step_present = build
+        .jobs
+        .iter()
+        .any(|job| job.step_key.as_deref() == Some("mac-app-build-branch") && !job.retry.superseded);
+    let step = boss_engine_storage_values::ci_contract::head_step_key(job_key, branch_step_present)
+        .context("invalid captured job key")?;
     if let Some((_, id)) = url.split_once('#') {
         anyhow::ensure!(
-            build.job(id).is_some_and(|job| job
-                .step_key
-                .as_deref()
-                .is_some_and(|step| boss_engine_storage_values::ci_contract::head_step_matches(job_key, step))),
+            build.job(id).is_some_and(|job| job.step_key.as_deref() == Some(step)),
             "CI result links to a different Buildkite step"
         );
     }
     let jobs: Vec<_> = build
         .jobs
         .iter()
-        .filter(|job| {
-            job.step_key
-                .as_deref()
-                .is_some_and(|step| boss_engine_storage_values::ci_contract::head_step_matches(job_key, step))
-                && !job.retry.superseded
-        })
+        .filter(|job| job.step_key.as_deref() == Some(step) && !job.retry.superseded)
         .collect();
     anyhow::ensure!(
         !jobs.is_empty()
