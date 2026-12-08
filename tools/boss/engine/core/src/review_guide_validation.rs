@@ -71,7 +71,7 @@ pub fn submit_worker_proposal_with_flags(
         input,
         ProposalApplyFlags {
             pr_created_proposals_seam: pr_created_proposals_seam_enabled,
-            background_coordinator: false,
+            ..ProposalApplyFlags::default()
         },
     )
 }

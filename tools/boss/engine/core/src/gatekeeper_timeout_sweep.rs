@@ -246,8 +246,8 @@ mod tests {
                     idempotency_key: "done-1",
                 },
                 ProposalApplyFlags {
-                    pr_created_proposals_seam: false,
                     background_coordinator: true,
+                    ..ProposalApplyFlags::default()
                 },
             )
             .unwrap()
@@ -437,8 +437,8 @@ mod tests {
                         idempotency_key: "completion-timeout",
                     },
                     ProposalApplyFlags {
-                        pr_created_proposals_seam: false,
                         background_coordinator: true,
+                        ..ProposalApplyFlags::default()
                     },
                 )
                 .unwrap()
