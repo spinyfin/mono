@@ -1,6 +1,6 @@
 # NativeLink Prometheus config and node_exporter setup
 
-`prometheus.yml` is the versioned `/etc/prometheus/prometheus.yml` for `headcrash`, covering Prometheus self-scraping, NativeLink OTLP metrics (`nativelink`), hub admin pool metrics (`nativelink-pool`), per-host `node_exporter` targets (`node`), Mac volume probes (`nativelink-volume` on port 9111), and the Mac fseventsd exporter (`fseventsd` on port 9112). The two Mac exporter jobs reuse the `node` job's macOS inventory.
+`prometheus.yml` is the versioned `/etc/prometheus/prometheus.yml` for `headcrash`, covering Prometheus self-scraping, NativeLink OTLP metrics (`nativelink`), hub admin pool metrics (`nativelink-pool`), per-host `node_exporter` targets (`node`), Mac volume probes (`nativelink-volume` on port 9111), and the Mac fseventsd exporter (`fseventsd` on port 9112). The validator checks the Mac and Linux targets against `../nativelink/release/hosts.json` and checks that both Mac exporter jobs use the same addresses as `node`.
 
 ## Publishing
 
@@ -13,7 +13,7 @@ The root-owned helper `install.py` validates the incoming config with both `vali
 **Until a host administrator imports any unversioned live jobs and installs the Prometheus helper and sudoers rule on `headcrash`, `publish.sh` publishes Grafana dashboards and skips Prometheus with a message on stderr. Prometheus config is not published until these steps are done:**
 
 1. **Diff the live `/etc/prometheus/prometheus.yml` on `headcrash` against `tools/remote-execution/prometheus/prometheus.yml` and version any missing live jobs first.** In particular, `grafana/dashboards/buildkite-pipelines.json` reads metrics from the live `buildkite` and `buildkite-agents` scrape jobs on `headcrash`, whose targets, scrape intervals, and labels are not yet checked into this repository. Copy those jobs (and any other live jobs present on `headcrash`) into `tools/remote-execution/prometheus/prometheus.yml`, add `buildkite` and `buildkite-agents` to `REQUIRED_JOBS` in `tools/remote-execution/prometheus/validate.py`, remove them from `UNVERSIONED_LIVE_JOBS` in `tools/remote-execution/prometheus/test_prometheus.py`, and merge that change to `main` **before** enabling the helper below. Enabling the helper first would atomically replace `/etc/prometheus/prometheus.yml`, stop scraping those exporters, and blank the Buildkite Pipelines dashboard.
-2. From a reviewed `mono` checkout on `headcrash`, install `install.py` (`0755`), `validate.py` (`0644`), and `../root_fs.py` (`0644`) into `/usr/local/libexec/nativelink-prometheus/`, owned by `root:root` in a `0755` `root:root` directory.
+2. From a reviewed `mono` checkout on `headcrash`, install `install.py` (`0755`), `validate.py` (`0644`), and `../root_fs.py` (`0644`) into `/usr/local/libexec/nativelink-prometheus/`, owned by `root:root` in a `0755` `root:root` directory. Also install `../nativelink/release/hosts.json` there as `hosts.json` (`0644`, `root:root`), and refresh it from the same reviewed checkout whenever the inventory changes; validation fails closed if it is missing.
 3. Confirm `/etc/prometheus` is `root:root` and not group/world writable, `/usr/local/bin/promtool` exists, and `systemctl show -p CanReload --value prometheus.service` returns `yes` (if not, define `ExecReload=/bin/kill -HUP $MAINPID` in `prometheus.service` and run `systemctl daemon-reload`).
 4. Add this rule via `visudo` (empty argument string forbids arguments):
 
@@ -32,7 +32,7 @@ The root-owned helper `install.py` validates the incoming config with both `vali
    curl -fsS "http://$(tailscale ip -4 | head -n1):9100/metrics" | head -n 5
    ```
 
-3. **Register the host in `tools/remote-execution/prometheus/prometheus.yml`:** add a `static_configs` entry under the `node` job with its Tailscale IPv4 on port `9100` and labels (`instance`, `platform`, `pool`, plus `worker_id` for macOS workers). For a macOS worker, add the same Tailscale IPv4 to `nativelink-volume` (`:9111`) and `fseventsd` (`:9112`) with `labels: { instance: <name> }` in the same change. `validate.py` requires those jobs' Mac inventories to match the `node` job.
+3. **Register the host in `tools/remote-execution/prometheus/prometheus.yml`:** add a `static_configs` entry under the `node` job with its Tailscale IPv4 on port `9100` and labels (`instance`, `platform`, `pool`, plus `worker_id` for macOS workers). For a macOS worker, add the same Tailscale IPv4 to `nativelink-volume` (`:9111`) and `fseventsd` (`:9112`) with `labels: { instance: <name> }` in the same change. `validate.py` requires the Mac and Linux hosts to match `../nativelink/release/hosts.json` exactly and the Mac exporter addresses to match the `node` job.
 4. **Validate locally and open a PR:**
 
    ```sh

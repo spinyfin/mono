@@ -2045,7 +2045,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Workers connected to MAIN_SCHEDULER from the hub admin API (expected pool size: 10 \u2014 6 macOS + 4 Linux).",
+      "description": "Workers connected to MAIN_SCHEDULER as a share of the expected pool size reported by the hub health exporter. Green when all expected workers are connected.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -2060,11 +2060,11 @@
               },
               {
                 "color": "green",
-                "value": 10
+                "value": 1
               }
             ]
           },
-          "unit": "none"
+          "unit": "percentunit"
         }
       },
       "gridPos": {
@@ -2084,12 +2084,12 @@
       },
       "targets": [
         {
-          "expr": "nativelink_hub_connected_workers",
+          "expr": "nativelink_hub_connected_workers / nativelink_hub_expected_workers",
           "instant": true,
           "refId": "A"
         }
       ],
-      "title": "Connected workers",
+      "title": "Connected workers / expected",
       "type": "stat"
     },
     {

@@ -1,6 +1,7 @@
 """NativeLink Prometheus configuration validator (stdlib only)."""
 
 import ipaddress
+import json
 import os
 from pathlib import Path
 import shutil
@@ -225,7 +226,17 @@ def _split_host_port(target):
     return host, port
 
 
-def validate_config(text):
+def load_inventory():
+    # In a checkout/runfiles tree use the release inventory. The root-owned
+    # installed helper keeps a copy beside validate.py, updated on deployment.
+    here = Path(__file__).resolve().parent
+    path = here.parent / "nativelink" / "release" / "hosts.json"
+    if not path.is_file():
+        path = here / "hosts.json"
+    return json.loads(path.read_text())
+
+
+def validate_config(text, inventory=None):
     """Validate Prometheus YAML structure, jobs, targets, and security invariants."""
     config = parse_yaml(text)
     if not isinstance(config, dict):
@@ -283,6 +294,8 @@ def validate_config(text):
             raise ValueError(f"node {instance!r}: platform must be 'macos' or 'linux'")
         if pool != platform:
             raise ValueError(f"node {instance!r}: pool {pool!r} must match platform {platform!r}")
+        if len(sc["targets"]) != 1:
+            raise ValueError(f"node {instance!r}: expected exactly one target")
         for target in sc["targets"]:
             if target in seen_targets:
                 raise ValueError(f"duplicate node target: {target}")
@@ -298,6 +311,21 @@ def validate_config(text):
                     raise ValueError(f"macOS node {instance!r}: {host} must be a Tailscale IPv4")
             elif host != "127.0.0.1" and addr not in TAILSCALE_NET:
                 raise ValueError(f"Linux node {instance!r}: {host} must be 127.0.0.1 or Tailscale IPv4")
+
+    if inventory is None:
+        inventory = load_inventory()
+    for platform, prefix in (("macos", "darwin-"), ("linux", "linux-")):
+        expected = {host["name"] for host in inventory["hosts"] if host["platform"].startswith(prefix)}
+        actual = {
+            sc["labels"]["instance"]
+            for sc in jobs["node"]["static_configs"]
+            if sc["labels"]["platform"] == platform
+        }
+        if actual != expected:
+            raise ValueError(
+                f"node {platform}: hosts must match release/hosts.json; "
+                f"missing={sorted(expected - actual)}, unexpected={sorted(actual - expected)}"
+            )
 
     macos_inventory = []
     for sc in jobs["node"]["static_configs"]:
@@ -334,7 +362,7 @@ def _validate_mac_exporter_job(job, name, spec, inventory):
         if ipaddress.IPv4Address(host) not in TAILSCALE_NET:
             raise ValueError(f"{name} {instance!r}: {host} must be a Tailscale IPv4")
         seen.append((instance, host))
-    if seen != inventory:
+    if sorted(seen) != sorted(inventory):
         raise ValueError(f"{name}: Mac targets must match the node job's macOS inventory")
 
 

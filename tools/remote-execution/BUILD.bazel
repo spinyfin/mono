@@ -264,3 +264,8 @@ sh_test(
         "//tools/remote-execution/grafana:provisioning/nativelink.yaml",
     ],
 )
+
+exports_files(
+    ["nativelink/release/hosts.json"],
+    visibility = ["//tools/remote-execution/prometheus:__pkg__"],
+)
