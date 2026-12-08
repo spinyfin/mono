@@ -158,6 +158,7 @@ pub(crate) fn effort_escalation_directive(boss: &str) -> String {
          Read the returned decision to learn whether effort changed or the run was released. \
          Attention-only outcome: Submission does not change effort or release the run. \
          Attention-only decisions require acknowledgement and pause auto-nudges until acknowledged. \
+         Unless the response explicitly says effort was changed, treat the submission as attention-only and continue the work. \
          Follow that response for what to do next. Never print a text marker for effort escalation.\n"
     )
 }

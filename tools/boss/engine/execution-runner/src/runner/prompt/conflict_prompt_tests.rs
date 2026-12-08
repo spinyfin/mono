@@ -196,6 +196,11 @@ fn every_worker_kind_and_driver_teaches_effort_proposals_without_retired_markers
                         .slim_worker_brief(slim)
                         .build(),
                 );
+                assert_eq!(
+                    prompt.matches("## If the work is bigger than estimated").count(),
+                    1,
+                    "prompt for {kind:?} (seam={seam}, slim={slim}) must teach effort proposals exactly once:\n{prompt}",
+                );
                 assert!(
                     !prompt.contains("[effort-escalation]"),
                     "prompt for {kind:?} (seam={seam}, slim={slim}) must not contain retired [effort-escalation] marker:\n{prompt}",
@@ -240,6 +245,7 @@ fn every_worker_kind_and_driver_teaches_effort_proposals_without_retired_markers
                     rules.contains("the response states whether effort was applied or attention was filed")
                         && rules
                             .contains("Attention-only outcome: Submission does not change effort or release the run")
+                        && rules.contains("Unless the response explicitly says effort was changed, treat the submission as attention-only and continue the work")
                         && rules.contains("Follow that response for what to do next"),
                     "worker rules must defer to the submission outcome:\n{rules}",
                 );
