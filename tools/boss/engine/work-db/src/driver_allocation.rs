@@ -1,4 +1,4 @@
-//! Five-way driver traffic allocation (experiment, configured through Settings).
+//! Six-way driver traffic allocation (experiment, configured through Settings).
 //!
 //! One persisted [`DriverTrafficSplit`] — five shares summing to exactly
 //! 100 — decides how work that dispatches on its own row's driver is divided
