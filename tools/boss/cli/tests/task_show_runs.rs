@@ -435,7 +435,10 @@ async fn task_executions_surface_wait_reason_and_failure_text() -> Result<()> {
             "{human}"
         );
         // The flag-history section below the executions has its own format.
-        let executions_text = human.split("Flag and abandonment history").next().unwrap_or(&human);
+        let executions_text = human
+            .split("Flag, abandonment and reconciliation history")
+            .next()
+            .unwrap_or(&human);
         let epoch_free = executions_text
             .split_whitespace()
             .all(|word| !(word.len() >= 9 && word.chars().all(|c| c.is_ascii_digit())));
