@@ -2011,6 +2011,7 @@ mod tests {
             finding_count: Some(4),
             findings_revision_title: Some("Fix review findings".to_owned()),
             findings_revision_status: Some("running".to_owned()),
+            severity_counts: None,
         }));
 
         let state = resolve(&t, None).expect("merge_paused state");

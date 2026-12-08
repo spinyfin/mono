@@ -629,3 +629,156 @@ fn review_badge_distinguishes_a_head_whose_reviewers_failed_to_start() {
     let badge = badge_presentation("not_reviewed", None, None, "card");
     assert_eq!(badge.label, "Not reviewed: latest commit");
 }
+
+#[test]
+fn review_badge_populates_findings_count_and_severity_counts() {
+    let verdict = serde_json::json!({
+        "batch_id": "batch",
+        "pr_url": "https://github.com/spinyfin/mono/pull/1",
+        "target_sha": "head",
+        "phase": "pre_merge",
+        "summary": "Review found 3 issues.",
+        "revision_warranted": true,
+        "findings": [
+            {
+                "id": "f1", "severity": "high", "category": "correctness",
+                "confidence": "high", "file": "src/a.rs", "title": "High issue",
+                "detail": "Fix high issue", "sources": ["c1"]
+            },
+            {
+                "id": "f2", "severity": "medium", "category": "readability",
+                "confidence": "medium", "file": "src/b.rs", "title": "Medium issue 1",
+                "detail": "Fix medium 1", "sources": ["c2"]
+            },
+            {
+                "id": "f3", "severity": "medium", "category": "tests",
+                "confidence": "high", "file": "src/c.rs", "title": "Medium issue 2",
+                "detail": "Fix medium 2", "sources": ["c3"]
+            }
+        ],
+        "contradictions": [],
+        "rejected": []
+    });
+    let history = ReviewBadgeHistory::builder()
+        .verdict(("completed_with_findings".to_string(), "0".to_string(), 3))
+        .verdict_payload(serde_json::json!({"batch_id": "batch", "verdict": verdict}).to_string())
+        .build();
+    let task = Task::builder()
+        .id("card")
+        .product_id("prod_1")
+        .kind(TaskKind::Chore)
+        .name("Card")
+        .description("")
+        .status(TaskStatus::InReview)
+        .created_at("")
+        .updated_at("")
+        .ai_review_state(AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS)
+        .build();
+    let mut tasks = vec![task];
+    apply_review_badges(&mut tasks, &mut [], |_| Some(&history)).unwrap();
+    let badge = tasks[0].ai_review_badge.as_ref().expect("badge");
+    assert_eq!(badge.finding_count, Some(3));
+    assert_eq!(
+        badge.severity_counts,
+        Some(boss_protocol::AiReviewSeverityCounts {
+            critical: 0,
+            high: 1,
+            medium: 2,
+            low: 0,
+        })
+    );
+}
+
+fn findings_payload(findings: serde_json::Value) -> String {
+    let verdict = serde_json::json!({
+        "batch_id": "batch",
+        "pr_url": "https://github.com/spinyfin/mono/pull/1",
+        "target_sha": "head",
+        "phase": "pre_merge",
+        "summary": "Review found issues.",
+        "revision_warranted": true,
+        "findings": findings,
+        "contradictions": [],
+        "rejected": []
+    });
+    serde_json::json!({"batch_id": "batch", "verdict": verdict}).to_string()
+}
+
+fn findings_task(status: TaskStatus) -> Task {
+    Task::builder()
+        .id("card")
+        .product_id("prod_1")
+        .kind(TaskKind::Revision)
+        .name("Card")
+        .description("")
+        .status(status)
+        .created_at("")
+        .updated_at("")
+        .ai_review_state(AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS)
+        .build()
+}
+
+#[test]
+fn review_badge_omits_severity_when_payload_is_larger_than_stored_count() {
+    let findings = serde_json::json!([
+        {
+            "id": "f1", "severity": "high", "category": "correctness",
+            "confidence": "high", "file": "src/a.rs", "title": "High issue",
+            "detail": "Fix high issue", "sources": ["c1"]
+        },
+        {
+            "id": "f2", "severity": "medium", "category": "readability",
+            "confidence": "medium", "file": "src/b.rs", "title": "Medium issue 1",
+            "detail": "Fix medium 1", "sources": ["c2"]
+        },
+        {
+            "id": "f3", "severity": "medium", "category": "tests",
+            "confidence": "high", "file": "src/c.rs", "title": "Medium issue 2",
+            "detail": "Fix medium 2", "sources": ["c3"]
+        }
+    ]);
+    let history = ReviewBadgeHistory::builder()
+        .verdict(("completed_with_findings".to_string(), "0".to_string(), 1))
+        .verdict_payload(findings_payload(findings))
+        .build();
+    let mut tasks = vec![findings_task(TaskStatus::InReview)];
+    apply_review_badges(&mut tasks, &mut [], |_| Some(&history)).unwrap();
+    let badge = tasks[0].ai_review_badge.as_ref().expect("badge");
+    assert_eq!(badge.finding_count, Some(1));
+    assert_eq!(badge.label, "AI review: 1 findings");
+    assert!(
+        badge.severity_counts.is_none(),
+        "unfiltered payload tally must not contradict the stored count"
+    );
+}
+
+#[test]
+fn review_badge_supplies_findings_count_on_active_revision() {
+    let findings = serde_json::json!([
+        {
+            "id": "f1", "severity": "high", "category": "correctness",
+            "confidence": "high", "file": "src/a.rs", "title": "High issue",
+            "detail": "Fix high issue", "sources": ["c1"]
+        }
+    ]);
+    let history = ReviewBadgeHistory::builder()
+        .verdict(("completed_with_findings".to_string(), "0".to_string(), 1))
+        .verdict_payload(findings_payload(findings))
+        .build();
+    let mut tasks = vec![findings_task(TaskStatus::Active)];
+    apply_review_badges(&mut tasks, &mut [], |_| Some(&history)).unwrap();
+    let badge = tasks[0]
+        .ai_review_badge
+        .as_ref()
+        .expect("active revision with findings");
+    assert_eq!(badge.finding_count, Some(1));
+    assert_eq!(
+        badge.severity_counts,
+        Some(boss_protocol::AiReviewSeverityCounts {
+            critical: 0,
+            high: 1,
+            medium: 0,
+            low: 0,
+        })
+    );
+}

@@ -6,6 +6,7 @@ import os
 /// state is present on the card.
 enum MergePopoverDiagnostics {
     private static let log = Logger(subsystem: "dev.spinyfin.bossmacapp", category: "merge-popover")
+    private static let reporter = OncePerCardReporter<UnknownReviewRecord>()
 
     struct UnknownReviewRecord: Equatable, Sendable {
         let taskID: String
@@ -15,28 +16,15 @@ enum MergePopoverDiagnostics {
         let reviewRequiredState: String?
     }
 
-    private struct Key: Hashable, Sendable {
-        let taskID: String
-        let prURL: String
-    }
-
-    private static let reportedKeys = OSAllocatedUnfairLock(initialState: Set<Key>())
-    private static let observer = OSAllocatedUnfairLock<(@Sendable (UnknownReviewRecord) -> Void)?>(initialState: nil)
-
     static func setObserverForTesting(_ handler: (@Sendable (UnknownReviewRecord) -> Void)?) {
-        observer.withLock { $0 = handler }
+        reporter.setObserverForTesting(handler)
     }
 
     static func resetForTesting() {
-        reportedKeys.withLock { $0.removeAll() }
+        reporter.resetForTesting()
     }
 
     static func reportUnknownReviewState(task: WorkTask, pr: URL) {
-        let isFirstReport = reportedKeys.withLock { keys in
-            if keys.count >= 2048 { keys.removeAll() }
-            return keys.insert(Key(taskID: task.id, prURL: pr.absoluteString)).inserted
-        }
-        guard isFirstReport else { return }
         let record = UnknownReviewRecord(
             taskID: task.id,
             prURL: pr.absoluteString,
@@ -44,17 +32,18 @@ enum MergePopoverDiagnostics {
             aiReviewState: task.aiReviewState,
             reviewRequiredState: task.reviewRequiredState
         )
-        observer.withLock { $0 }?(record)
-        log.notice(
-            """
-            Merge popover review state unknown: no AI or GitHub review signal on card \
-            id=\(task.id, privacy: .public) \
-            pr=\(pr.absoluteString, privacy: .public) \
-            status=\(task.status, privacy: .public) \
-            ai_review_state=\(task.aiReviewState ?? "nil", privacy: .public) \
-            review_required_state=\(task.reviewRequiredState ?? "nil", privacy: .public)
-            """
-        )
+        reporter.report(taskID: task.id, prURL: pr.absoluteString, record: record) {
+            log.notice(
+                """
+                Merge popover review state unknown: no AI or GitHub review signal on card \
+                id=\(task.id, privacy: .public) \
+                pr=\(pr.absoluteString, privacy: .public) \
+                status=\(task.status, privacy: .public) \
+                ai_review_state=\(task.aiReviewState ?? "nil", privacy: .public) \
+                review_required_state=\(task.reviewRequiredState ?? "nil", privacy: .public)
+                """
+            )
+        }
     }
 }
 
@@ -62,6 +51,7 @@ enum MergePopoverDiagnostics {
 /// with no engine-reported block reason.
 enum RevisionPopoverDiagnostics {
     private static let log = Logger(subsystem: "dev.spinyfin.bossmacapp", category: "revision-popover")
+    private static let reporter = OncePerCardReporter<UnknownRevisionBlockRecord>()
 
     struct UnknownRevisionBlockRecord: Equatable, Sendable {
         let taskID: String
@@ -71,29 +61,15 @@ enum RevisionPopoverDiagnostics {
         let hasEngineSummary: Bool
     }
 
-    private struct Key: Hashable, Sendable {
-        let taskID: String
-        let prURL: String
-    }
-
-    private static let reportedKeys = OSAllocatedUnfairLock(initialState: Set<Key>())
-    private static let observer = OSAllocatedUnfairLock<(@Sendable (UnknownRevisionBlockRecord) -> Void)?>(initialState: nil)
-
     static func setObserverForTesting(_ handler: (@Sendable (UnknownRevisionBlockRecord) -> Void)?) {
-        observer.withLock { $0 = handler }
+        reporter.setObserverForTesting(handler)
     }
 
     static func resetForTesting() {
-        reportedKeys.withLock { $0.removeAll() }
+        reporter.resetForTesting()
     }
 
     static func reportUnknownRevisionBlock(task: WorkTask, pr: URL?, hasEngineSummary: Bool) {
-        let key = Key(taskID: task.id, prURL: pr?.absoluteString ?? "")
-        let isFirstReport = reportedKeys.withLock { keys in
-            if keys.count >= 2048 { keys.removeAll() }
-            return keys.insert(key).inserted
-        }
-        guard isFirstReport else { return }
         let record = UnknownRevisionBlockRecord(
             taskID: task.id,
             prURL: pr?.absoluteString,
@@ -101,16 +77,59 @@ enum RevisionPopoverDiagnostics {
             inRevisionBlockedOnly: task.inRevisionBlockedOnly,
             hasEngineSummary: hasEngineSummary
         )
-        observer.withLock { $0 }?(record)
-        log.notice(
-            """
-            Revision popover block reason unknown: \
-            id=\(task.id, privacy: .public) \
-            pr=\(pr?.absoluteString ?? "nil", privacy: .public) \
-            status=\(task.status, privacy: .public) \
-            has_engine_summary=\(hasEngineSummary, privacy: .public)
-            """
+        reporter.report(taskID: task.id, prURL: pr?.absoluteString ?? "", record: record) {
+            log.notice(
+                """
+                Revision popover block reason unknown: \
+                id=\(task.id, privacy: .public) \
+                pr=\(pr?.absoluteString ?? "nil", privacy: .public) \
+                status=\(task.status, privacy: .public) \
+                has_engine_summary=\(hasEngineSummary, privacy: .public)
+                """
+            )
+        }
+    }
+}
+
+/// Logs PR cards whose AI review popover is in `reviewed_with_findings` without
+/// a numeric finding count on `aiReviewBadge`.
+enum AIReviewPopoverDiagnostics {
+    private static let log = Logger(subsystem: "dev.spinyfin.bossmacapp", category: "ai-review-popover")
+    private static let reporter = OncePerCardReporter<MissingFindingCountRecord>()
+
+    struct MissingFindingCountRecord: Equatable, Sendable {
+        let taskID: String
+        let prURL: String?
+        let status: String
+        let hasBadge: Bool
+    }
+
+    static func setObserverForTesting(_ handler: (@Sendable (MissingFindingCountRecord) -> Void)?) {
+        reporter.setObserverForTesting(handler)
+    }
+
+    static func resetForTesting() {
+        reporter.resetForTesting()
+    }
+
+    static func reportMissingFindingCount(task: WorkTask, pr: URL?) {
+        let record = MissingFindingCountRecord(
+            taskID: task.id,
+            prURL: pr?.absoluteString,
+            status: task.status,
+            hasBadge: task.aiReviewBadge != nil
         )
+        reporter.report(taskID: task.id, prURL: pr?.absoluteString ?? "", record: record) {
+            log.notice(
+                """
+                AI review popover missing finding count: \
+                id=\(task.id, privacy: .public) \
+                pr=\(pr?.absoluteString ?? "nil", privacy: .public) \
+                status=\(task.status, privacy: .public) \
+                has_badge=\(task.aiReviewBadge != nil, privacy: .public)
+                """
+            )
+        }
     }
 }
 
@@ -417,16 +436,39 @@ struct WorkCardStatus: Equatable, Identifiable {
                 }
             }
         }
-        // The wire carries prose on `aiReviewBadge`, not a numeric finding-count field;
-        // tone and freshness come strictly from `aiReviewState` and `lastReviewedSha`.
+        // Tone and freshness come strictly from `aiReviewState` and `lastReviewedSha`;
+        // structured finding counts and severity breakdowns come from `aiReviewBadge`.
         var detailLines = (waitDetailLines + [task.reviewBlockedReason, task.aiReviewBadge?.tooltip].compactMap { $0 })
             .filter { !$0.isEmpty && $0 != result.summary }
         if task.aiReviewState == "reviewed_with_findings" {
-            detailLines.append("Finding count is not supplied by the engine.")
+            let revisionSuffix = findingsRevisionSuffix(task)
+            if let count = task.aiReviewBadge?.findingCount, count > 0 {
+                let countLabel = "\(count) \(count == 1 ? "finding" : "findings")"
+                let breakdownSuffix = task.aiReviewBadge?.severityCounts?.formattedBreakdown.map { " (\($0))" } ?? ""
+                detailLines.append("\(countLabel)\(breakdownSuffix)\(revisionSuffix)")
+            } else {
+                AIReviewPopoverDiagnostics.reportMissingFindingCount(task: task, pr: pr)
+                detailLines.append("Findings: see review\(revisionSuffix)")
+            }
         }
         result.detail = detailLines.uniquedLines().joined(separator: "\n")
         result.link = pr
         return ResolvedReview(status: result, hasSignal: hasSignal)
+    }
+
+    /// Open-revision suffix for the findings popover. Prefers the engine's
+    /// revision status; otherwise distinguishes blocked from queued work.
+    private static func findingsRevisionSuffix(_ task: WorkTask) -> String {
+        if let engineStatus = task.inProgressRevisionStatus {
+            return "; revision \(engineStatus.summary)"
+        }
+        if task.inRevisionBlockedOnly {
+            return "; revision blocked"
+        }
+        if task.hasInProgressRevision {
+            return "; revision queued or running"
+        }
+        return ""
     }
 
     private struct RequestedMergeReadiness {

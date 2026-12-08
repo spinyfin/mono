@@ -13,7 +13,24 @@ use super::review_section::ReviewSection;
 use super::work_item::WorkItemExternalRef;
 use serde::{Deserialize, Serialize};
 
-/// Engine-authored card copy; clients only render this in the Review lane.
+fn is_zero_i64(value: &i64) -> bool {
+    *value == 0
+}
+
+/// Per-severity breakdown of findings from the selected persisted review verdict.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiReviewSeverityCounts {
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub critical: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub high: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub medium: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub low: i64,
+}
+
+/// Engine-authored card copy for any card with a resolved review state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct AiReviewBadge {
@@ -33,6 +50,9 @@ pub struct AiReviewBadge {
     /// `"blocked"`, `"in review"`, `"done"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub findings_revision_status: Option<String>,
+    /// Per-severity finding counts from the selected persisted verdict, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity_counts: Option<AiReviewSeverityCounts>,
 }
 
 /// Boss is resolving a merge conflict (`MergeBlockingState::kind`).

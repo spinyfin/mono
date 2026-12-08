@@ -863,6 +863,34 @@ struct ResolvingCIFailureBadge: View {
     }
 }
 
+/// Per-severity finding counts from the selected persisted review verdict.
+struct AIReviewSeverityCounts: Hashable {
+    var critical: Int = 0
+    var high: Int = 0
+    var medium: Int = 0
+    var low: Int = 0
+
+    static func parse(_ value: Any?) -> Self? {
+        guard let value = value as? [String: Any] else { return nil }
+        let critical = (value["critical"] as? NSNumber)?.intValue ?? 0
+        let high = (value["high"] as? NSNumber)?.intValue ?? 0
+        let medium = (value["medium"] as? NSNumber)?.intValue ?? 0
+        let low = (value["low"] as? NSNumber)?.intValue ?? 0
+        guard critical + high + medium + low > 0 else { return nil }
+        return Self(critical: critical, high: high, medium: medium, low: low)
+    }
+
+    var formattedBreakdown: String? {
+        let parts: [String] = [
+            critical > 0 ? "\(critical) critical" : nil,
+            high > 0 ? "\(high) high" : nil,
+            medium > 0 ? "\(medium) medium" : nil,
+            low > 0 ? "\(low) low" : nil,
+        ].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: ", ")
+    }
+}
+
 /// Displays the engine's current-head AI review projection. The visible
 /// label distinguishes this result from the separate CI indicator.
 struct AIReviewBadgePresentation: Hashable {
@@ -873,6 +901,7 @@ struct AIReviewBadgePresentation: Hashable {
     var findingCount: Int? = nil
     var findingsRevisionTitle: String? = nil
     var findingsRevisionStatus: String? = nil
+    var severityCounts: AIReviewSeverityCounts? = nil
 
     static func parse(_ value: Any?) -> Self? {
         guard let value = value as? [String: Any],
@@ -884,7 +913,8 @@ struct AIReviewBadgePresentation: Hashable {
             findingsMarkdown: value["findings_markdown"] as? String,
             findingCount: (value["finding_count"] as? NSNumber)?.intValue,
             findingsRevisionTitle: value["findings_revision_title"] as? String,
-            findingsRevisionStatus: value["findings_revision_status"] as? String
+            findingsRevisionStatus: value["findings_revision_status"] as? String,
+            severityCounts: AIReviewSeverityCounts.parse(value["severity_counts"])
         )
     }
 }

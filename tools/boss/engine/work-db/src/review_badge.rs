@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use super::*;
-use boss_protocol::{AiReviewBadge, ReviewStage};
+use boss_protocol::{AiReviewBadge, AiReviewSeverityCounts, ReviewStage};
 
 /// What an id list handed to the review queries names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,9 +216,12 @@ pub(super) fn fetch_badge_histories(
     Ok(history)
 }
 
-/// Cards that carry a review badge: in Review with a resolved review state.
+/// Cards that carry a review badge: any card with a resolved review state.
+/// Findings popovers render on Active, InReview, and Done cards that inherit
+/// a current-head verdict, so count and severity have to travel with those
+/// rows too — not only Review-lane cards.
 pub(super) fn wants_review_badge(row: &Task) -> bool {
-    row.status == TaskStatus::InReview && row.ai_review_state.is_some()
+    row.ai_review_state.is_some()
 }
 
 /// Set `ai_review_badge` on every row from its resolved `ai_review_state`
@@ -244,7 +247,9 @@ pub(super) fn apply_review_badges<'h>(
                 | AI_REVIEW_STATE_REVIEWED_CLEAN_PENDING
         ) && let Some(history) = history
         {
-            badge.findings_markdown = findings_markdown(history, state)?;
+            let details = verdict_badge_details(history, state)?;
+            badge.findings_markdown = details.findings_markdown;
+            badge.severity_counts = details.severity_counts;
         }
         if state == AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS {
             badge.tooltip.push_str(if row.ai_review_findings_revision_id.is_some() {
@@ -308,13 +313,52 @@ fn failed_to_start_badges(
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-fn findings_markdown(history: &ReviewBadgeHistory, state: &str) -> Result<Option<String>> {
+struct VerdictBadgeDetails {
+    findings_markdown: Option<String>,
+    severity_counts: Option<AiReviewSeverityCounts>,
+}
+
+fn severity_counts_from_verdict(verdict: &boss_pr_review::SupervisorVerdict) -> Option<AiReviewSeverityCounts> {
+    if verdict.findings.is_empty() {
+        return None;
+    }
+    let mut counts = AiReviewSeverityCounts::default();
+    for finding in &verdict.findings {
+        match finding.severity {
+            boss_pr_review::ReviewFindingSeverity::Critical => counts.critical += 1,
+            boss_pr_review::ReviewFindingSeverity::High => counts.high += 1,
+            boss_pr_review::ReviewFindingSeverity::Medium => counts.medium += 1,
+            boss_pr_review::ReviewFindingSeverity::Low => counts.low += 1,
+        }
+    }
+    Some(counts)
+}
+
+/// Severity breakdown from the proposal payload, only when it matches the
+/// stored (post-filter) `findings_count`. Apply drops suppressed scope
+/// findings and holds back standing rejections without rewriting the payload,
+/// so an unfiltered tally can disagree with the count on the verdict row.
+fn severity_counts_matching_stored(
+    verdict: &boss_pr_review::SupervisorVerdict,
+    stored_count: Option<i64>,
+) -> Option<AiReviewSeverityCounts> {
+    let counts = severity_counts_from_verdict(verdict)?;
+    let total = counts.critical + counts.high + counts.medium + counts.low;
+    (stored_count == Some(total)).then_some(counts)
+}
+
+fn verdict_badge_details(history: &ReviewBadgeHistory, state: &str) -> Result<VerdictBadgeDetails> {
+    let stored_count = history.verdict.as_ref().map(|v| v.2);
     if let Some(payload) = &history.verdict_payload {
         let payload: boss_protocol::ReviewVerdictProposalPayload = serde_json::from_str(payload)?;
         let verdict: boss_pr_review::SupervisorVerdict = serde_json::from_value(payload.verdict)?;
+        let severity_counts = severity_counts_matching_stored(&verdict, stored_count);
         let clean = state != AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS;
         if clean && verdict.rejected.is_empty() {
-            return Ok(None);
+            return Ok(VerdictBadgeDetails {
+                findings_markdown: None,
+                severity_counts,
+            });
         }
         let origin = boss_pr_review::ReviewOrigin {
             pr_number: verdict.pr_url.rsplit('/').next().and_then(|value| value.parse().ok()),
@@ -329,13 +373,24 @@ fn findings_markdown(history: &ReviewBadgeHistory, state: &str) -> Result<Option
             markdown.push_str("\n\n### Rejected leaf findings\n\n");
             markdown.push_str(&rejected.join("\n"));
         }
-        return Ok(Some(markdown));
+        return Ok(VerdictBadgeDetails {
+            findings_markdown: Some(markdown),
+            severity_counts,
+        });
     }
     // Legacy verdicts predate proposals; their existing brief remains readable
     // even on the findings revision itself, where the self-link is suppressed.
-    Ok((state == AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS)
-        .then(|| history.revision_description.clone())
-        .flatten())
+    Ok(VerdictBadgeDetails {
+        findings_markdown: (state == AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS)
+            .then(|| history.revision_description.clone())
+            .flatten(),
+        severity_counts: None,
+    })
+}
+
+#[cfg(test)]
+fn findings_markdown(history: &ReviewBadgeHistory, state: &str) -> Result<Option<String>> {
+    Ok(verdict_badge_details(history, state)?.findings_markdown)
 }
 
 /// One owner's badge evidence: the ranked verdict, the head it reviewed, and
@@ -509,6 +564,7 @@ fn badge_presentation(
         finding_count,
         findings_revision_title,
         findings_revision_status,
+        severity_counts: None,
     };
     let Some(history) = history else { return badge };
     let short = |sha: &str| sha.chars().take(7).collect::<String>();

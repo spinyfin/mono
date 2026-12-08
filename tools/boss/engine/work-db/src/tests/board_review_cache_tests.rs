@@ -320,7 +320,8 @@ fn cached_board_matches_uncached_through_every_review_input() {
         board.card(&root).ai_review_state.as_deref(),
         Some("reviewed_with_findings")
     );
-    assert!(board.card(&root).ai_review_badge.is_none());
+    let done_badge = board.card(&root).ai_review_badge.expect("done card with findings");
+    assert!(done_badge.finding_count.is_some());
 
     // Throughout, the untouched owner (clean, green, no revisions) never
     // left the cache.
@@ -380,9 +381,10 @@ fn chain_leaving_the_board_falls_back_to_the_sql_walk() {
     board.verdict(&root, "h1", "completed_clean");
     board.sql("UPDATE tasks SET status = 'archived' WHERE id = ?1", &[&root]);
     board.sql("UPDATE tasks SET status = 'active' WHERE id = ?1", &[&revision]);
-    // No owner on the board: skip the epoch read. Only the card-keyed
-    // state and history queries and the live probe run.
-    assert_eq!(board.assert_equivalent(), Pass { misses: 0, queries: 3 });
+    // No owner on the board: skip the epoch read. The Active revision still
+    // carries a resolved review state, so the card-keyed state query, live
+    // probe, and badge-history fetch (history plus failed-to-start) all run.
+    assert_eq!(board.assert_equivalent(), Pass { misses: 0, queries: 4 });
     let card = board.card(&revision);
     assert_eq!(card.kind, TaskKind::Revision);
     assert_eq!(card.ai_review_state.as_deref(), Some("reviewed_clean_pending"));
