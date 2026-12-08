@@ -2519,8 +2519,8 @@ mod tests {
 
     /// A second `followup_task` submission for the same originating task
     /// joins the same group as a second member — the group reconciliation
-    /// path (`resolve_or_create_group`) is shared with the legacy
-    /// `FOLLOWUPS:` sentinel path, so both land in one card.
+    /// path (`resolve_or_create_group`) is shared with the structured-output
+    /// follow-ups artifact path, so both land in one card.
     #[test]
     fn a_second_followup_task_for_the_same_origin_joins_the_same_group() {
         let (_dir, db) = open_db();

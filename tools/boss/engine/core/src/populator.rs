@@ -83,7 +83,8 @@ pub const CALLER_OPERATOR: &str = "operator";
 /// Populator raises against the design task. Explicit (rather than the
 /// default `followup|{task_id}` derivation) so a populate outcome never
 /// collapses into — or reopens — a group formed by the design worker's own
-/// `FOLLOWUPS:` block on the same task; the two are unrelated sources.
+/// follow-up proposals or structured-output artifact on the same task; the
+/// two are unrelated sources.
 pub const ATTENTION_GROUP_KEY_PREFIX: &str = "followup|populate";
 
 /// Fallback ref when the project's `design_doc_branch` pointer is unset. The

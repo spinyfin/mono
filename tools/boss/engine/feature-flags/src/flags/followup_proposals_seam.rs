@@ -15,8 +15,8 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
          as a counted fallback (worker_proposals.fallback_hit.followup_task) for entries a \
          proposal did not already cover. Transcript `FOLLOWUPS:` blocks and the LLM \
          extraction backstop are not used. DEFAULT OFF: enable per operator once the \
-         proposal path is validated in staging. Kill switch: set false to restore the \
-         pre-migration prompt wording.",
+         proposal path is validated in staging; this flag only gates prompt teaching and \
+         does not re-enable transcript scanning.",
     category: "attentions",
     default_enabled: false,
     capability_id: None,

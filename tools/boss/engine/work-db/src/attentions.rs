@@ -57,7 +57,7 @@ const DISMISSED_GROUP_CANNOT_BE_ACTIONED: &str = "a dismissed group cannot be ac
 /// Stable content key used by [`WorkDb::reconcile_attentions`] for
 /// member-level dedup. Two members with the same key are "the same
 /// question / followup re-emitted" and the second is skipped, so a
-/// re-detected PR or a re-emitted `FOLLOWUPS:` block never appends
+/// re-detected PR or a re-read structured-output artifact never appends
 /// duplicate members within a generation. The unit separator (`\u{1f}`)
 /// keeps the joined fields unambiguous.
 ///
@@ -539,17 +539,17 @@ impl WorkDb {
     }
 
     /// Reconcile a batch of structured attentions — a design-doc question
-    /// manifest or a transcript `FOLLOWUPS:` block — into a single group.
+    /// manifest or a follow-ups structured-output artifact — into a single group.
     ///
     /// This is the content-idempotent counterpart to [`Self::create_attention`]
     /// that the creation-pipeline detectors (design `<slug>.attentions.json`,
-    /// the followups sentinel) call. Group reconciliation is identical: the
+    /// the follow-ups structured-output artifact) call. Group reconciliation is identical: the
     /// batch joins the latest open / partially-answered group for its grouping
     /// key, or — if that group is already `actioned`/`dismissed` (terminal) —
     /// starts a fresh generation. On top of the group's
     /// `(grouping_key, generation)` idempotency, member-level dedup keys on
     /// [`content_key`] so re-running the same source (a re-detected PR, a
-    /// re-emitted block) does **not** append duplicate members.
+    /// re-read artifact) does **not** append duplicate members.
     ///
     /// All `inputs` must share the same grouping identity
     /// (kind + association + source); the group is resolved from the first

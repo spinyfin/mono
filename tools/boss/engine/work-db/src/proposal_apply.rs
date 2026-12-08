@@ -883,9 +883,9 @@ fn apply_deferred_scope(tx: &Transaction<'_>, execution_id: &str, payload_json: 
 ///
 /// Reuses [`crate::attentions::create_attention_in_tx`], which shares
 /// only the `(grouping_key, generation)` group-resolution logic
-/// [`crate::attentions::reconcile_attentions`] uses for the legacy
-/// `FOLLOWUPS:` sentinel — so a proposal-submitted followup and a
-/// detector-submitted one land in the same group, keyed on the originating
+/// [`crate::attentions::reconcile_attentions`] uses for the structured-output
+/// follow-ups artifact — so a proposal-submitted followup and an
+/// artifact-submitted one land in the same group, keyed on the originating
 /// task. Unlike `reconcile_attentions`, `create_attention_in_tx` does not
 /// dedup by content: a bare create is a one-shot, not content-idempotent
 /// (see `WorkDb::create_attention`'s own docs). A second submission of

@@ -644,10 +644,6 @@ fn strip_markdown_bold(s: &str) -> String {
     out
 }
 
-// Followups supervisor extraction was deleted: workers propose follow-ups with
-// `boss propose followup-task`, and `reconcile_task_followups` reads only the
-// structured-output artifact. Transcripts are not scanned.
-
 #[cfg(test)]
 mod tests {
     use super::*;

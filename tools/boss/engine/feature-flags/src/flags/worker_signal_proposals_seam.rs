@@ -12,8 +12,8 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
          worker-proposal-api-replace-fragile-worker-to-engine-seams.md). SubmitProposal's \
          synchronous apply pipeline files the attention item at submission time. Transcript \
          markers and guidance-ask prose are not scanned. DEFAULT OFF: enable per operator \
-         once the proposal path is validated in staging. Kill switch: set false to restore \
-         the pre-migration prompt wording.",
+         once the proposal path is validated in staging; this flag only gates prompt \
+         teaching and does not re-enable transcript scanning.",
     category: "completion",
     default_enabled: false,
     capability_id: None,
