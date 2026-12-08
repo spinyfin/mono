@@ -844,6 +844,19 @@ fn done_declaration_is_kind_gated_for_outcomes_question_types_and_build_gate_exc
             .unwrap_or(run_done);
 
         // Outcome syntax & bullet gating.
+        let supports_prerequisite_wait = matches!(
+            kind,
+            ExecutionKind::TaskImplementation
+                | ExecutionKind::ChoreImplementation
+                | ExecutionKind::InvestigationImplementation
+                | ExecutionKind::RevisionImplementation
+        );
+        assert_eq!(
+            run_done.contains("waiting-prerequisites"),
+            supports_prerequisite_wait,
+            "[{}] waiting-prerequisites in run_done expected={supports_prerequisite_wait}\n{run_done}",
+            case.label,
+        );
         assert_eq!(
             run_done.contains("no-changes-needed"),
             supports_no_op,

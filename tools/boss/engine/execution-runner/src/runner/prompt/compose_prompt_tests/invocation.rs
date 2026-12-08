@@ -327,6 +327,52 @@ fn run_done_directive_omits_question_contract_for_non_standard_kinds() {
             !prompt.contains("--question"),
             "{kind:?} fallback must not teach question flags it cannot file:\n{prompt}",
         );
+        assert!(
+            !prompt.contains("waiting-prerequisites"),
+            "{kind:?} fallback must not teach an outcome the engine refuses:\n{prompt}",
+        );
+    }
+}
+
+#[test]
+fn run_done_directive_gates_waiting_prerequisites_by_execution_kind() {
+    for (kind, allowed) in [
+        (ExecutionKind::ChoreImplementation, true),
+        (ExecutionKind::TaskImplementation, true),
+        (ExecutionKind::InvestigationImplementation, true),
+        (ExecutionKind::RevisionImplementation, true),
+        (ExecutionKind::ProductDesign, false),
+        (ExecutionKind::ProjectDesign, false),
+        (ExecutionKind::ConflictResolution, false),
+        (ExecutionKind::CiRemediation, false),
+    ] {
+        let mut execution = base_execution();
+        execution.kind = kind.clone();
+        let prompt = compose_execution_prompt(
+            ExecutionPromptParams::builder()
+                .review_signal_checks(|_| &[])
+                .execution(&execution)
+                .work_item(&chore_without_pr())
+                .workspace_path(std::path::Path::new("/tmp/workspace"))
+                .pr_template_set(&crate::pr_template::PrTemplateSet::default())
+                .run_done_proposals_seam_enabled(true)
+                .build(),
+        );
+        assert_eq!(
+            prompt.contains("waiting-prerequisites"),
+            allowed,
+            "{kind:?} waiting-prerequisites expected={allowed}:\n{prompt}"
+        );
+        if allowed {
+            assert!(
+                prompt.contains("`delivered`, `blocked`, or `waiting-prerequisites`"),
+                "{kind:?} must teach that waiting-prerequisites ends the run:\n{prompt}"
+            );
+            assert!(
+                prompt.contains("`--outcome waiting-prerequisites` ends the"),
+                "{kind:?} must teach that waiting-prerequisites releases the slot:\n{prompt}"
+            );
+        }
     }
 }
 

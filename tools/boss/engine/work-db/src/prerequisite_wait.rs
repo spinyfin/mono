@@ -23,14 +23,9 @@ pub(crate) fn validate(conn: &Connection, execution: &WorkExecution) -> Result<(
     );
     let task = query_task(conn, &execution.work_item_id)?.context("task missing")?;
     ensure!(can_wait(&task), "task is no longer eligible to wait for prerequisites");
-    let has_edges: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM work_item_dependencies WHERE dependent_id = ?1 AND relation = 'blocks')",
-        [&task.id],
-        |row| row.get(0),
-    )?;
     ensure!(
-        has_edges,
-        "waiting-prerequisites requires recorded prerequisite edges; use blocked with link-prerequisite-task to name missing prerequisites"
+        !deps::gating_prereqs_for(conn, &task.id)?.is_empty(),
+        "waiting-prerequisites requires unmet recorded prerequisites; use blocked with link-prerequisite-task or create-prerequisite-task"
     );
     Ok(())
 }
@@ -77,31 +72,44 @@ impl WorkDb {
             params![execution_id, now],
         )?;
         let mut pending = PendingEvents::new();
-        if let Some(task) = query_task(&tx, &execution.work_item_id)?.filter(can_wait) {
-            let gated = !deps::gating_prereqs_for(&tx, &task.id)?.is_empty();
-            crate::task_status_audit::execute(
-                &tx,
-                "record_prerequisite_wait",
-                "engine",
-                "UPDATE tasks SET status = ?2, blocked_reason = ?3, blocked_detail = NULL, autostart = 1, last_status_actor = 'engine', updated_at = ?4 WHERE id = ?1",
-                params![
-                    task.id,
-                    if gated { "blocked" } else { "todo" },
-                    gated.then_some("dependency"),
-                    now
-                ],
-            )?;
-            crate::prerequisite_question::queue_continuation_for_execution(
-                &tx,
-                &task,
-                execution_id,
-                if gated {
-                    ExecutionStatus::WaitingDependency
-                } else {
-                    ExecutionStatus::Ready
-                },
-            )?;
-            stage_task_board_change(&mut pending, &tx, &task.id)?;
+        if let Some(task) = query_task(&tx, &execution.work_item_id)? {
+            if can_wait(&task) {
+                let gated = !deps::gating_prereqs_for(&tx, &task.id)?.is_empty();
+                crate::task_status_audit::execute(
+                    &tx,
+                    "record_prerequisite_wait",
+                    "engine",
+                    "UPDATE tasks SET status = ?2, blocked_reason = ?3, blocked_detail = NULL, autostart = 1, last_status_actor = 'engine', updated_at = ?4 WHERE id = ?1",
+                    params![
+                        task.id,
+                        if gated { "blocked" } else { "todo" },
+                        gated.then_some("dependency"),
+                        now
+                    ],
+                )?;
+                crate::prerequisite_question::queue_continuation_for_execution(
+                    &tx,
+                    &task,
+                    execution_id,
+                    if gated {
+                        ExecutionStatus::WaitingDependency
+                    } else {
+                        ExecutionStatus::Ready
+                    },
+                )?;
+                stage_task_board_change(&mut pending, &tx, &task.id)?;
+            } else if task.status == TaskStatus::Active && task.deleted_at.is_none() {
+                // The attempt is gone and no continuation will be minted.
+                // Leave the row in todo so it does not look like a live worker.
+                crate::task_status_audit::execute(
+                    &tx,
+                    "record_prerequisite_wait",
+                    "engine",
+                    "UPDATE tasks SET status = 'todo', last_status_actor = 'engine', updated_at = ?2 WHERE id = ?1 AND status = 'active'",
+                    params![task.id, now],
+                )?;
+                stage_task_board_change(&mut pending, &tx, &task.id)?;
+            }
         }
         let task = query_task(&tx, &execution.work_item_id)?;
         let updated = query_execution(&tx, execution_id).require("execution", execution_id)?;
@@ -393,5 +401,144 @@ mod tests {
         db.reconcile_product_executions(&task.product_id).unwrap();
         assert_eq!(db.get_execution(&execution.id).unwrap().status, ExecutionStatus::Failed);
         assert_eq!(db.list_executions(Some(&task.id)).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn wait_is_refused_when_recorded_edges_are_already_satisfied() {
+        let (_dir, db, task, prerequisite, execution) = fixture();
+        insert_edge(&db, &task, &prerequisite);
+        settle(&db, &prerequisite);
+        run(&db, &task, &execution);
+        let outcome = db
+            .submit_worker_proposal(SubmitWorkerProposalInput {
+                execution_id: &execution.id,
+                work_item_id: &task.id,
+                kind: boss_protocol::ProposalKind::RunDone,
+                payload_json: &serde_json::json!({
+                    "outcome": "waiting_prerequisites",
+                    "summary": "Recorded dependencies must settle"
+                })
+                .to_string(),
+                idempotency_key: "waiting_prerequisites",
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.proposal.state, boss_protocol::ProposalState::Rejected);
+        let reason = outcome.proposal.decision_reason.unwrap_or_default();
+        assert!(
+            reason.contains("unmet recorded prerequisites"),
+            "rejection must name the empty gating set: {reason}"
+        );
+        assert!(
+            reason.contains("link-prerequisite-task") && reason.contains("create-prerequisite-task"),
+            "rejection must point at the structured prerequisite questions: {reason}"
+        );
+        assert_eq!(
+            db.get_execution(&execution.id).unwrap().status,
+            ExecutionStatus::Running
+        );
+        assert_eq!(db.list_executions(Some(&task.id)).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn wait_finalization_does_not_leave_active_without_a_live_execution() {
+        let (_dir, db, task, prerequisite, execution) = fixture();
+        insert_edge(&db, &task, &prerequisite);
+        run(&db, &task, &execution);
+        assert_eq!(
+            declare(&db, &task, &execution, "waiting_prerequisites"),
+            boss_protocol::ProposalState::Applied
+        );
+        db.connect()
+            .unwrap()
+            .execute("UPDATE tasks SET human_driven = 1 WHERE id = ?1", [&task.id])
+            .unwrap();
+        db.record_prerequisite_wait(&execution.id).unwrap();
+        let row = query_task(&db.connect().unwrap(), &task.id).unwrap().unwrap();
+        assert_eq!(row.status, TaskStatus::Todo);
+        assert_eq!(
+            db.get_execution(&execution.id).unwrap().status,
+            ExecutionStatus::Cancelled
+        );
+        assert_eq!(db.list_executions(Some(&task.id)).unwrap().len(), 1);
+    }
+
+    const PARENT_PR_URL: &str = "https://github.com/spinyfin/mono/pull/4457";
+
+    fn revision_fixture() -> (tempfile::TempDir, WorkDb, Task, Task, WorkExecution) {
+        let (dir, db) = open_db();
+        let product = create_test_product(&db);
+        let parent = create_test_chore_manual(&db, &product.id, "Parent PR");
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'in_review', pr_url = ?2 WHERE id = ?1",
+                params![&parent.id, PARENT_PR_URL],
+            )
+            .unwrap();
+        let revision = db
+            .create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(parent.id)
+                    .description("Wait for the methods PR")
+                    .autostart(false)
+                    .build(),
+                &FakePrStateChecker::always(PrOpenState::Open),
+            )
+            .unwrap();
+        let prerequisite = create_test_chore(&db, &product.id, "Land methods");
+        let execution = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&revision.id)
+                    .kind(ExecutionKind::RevisionImplementation)
+                    .status(ExecutionStatus::Ready)
+                    .build(),
+            )
+            .unwrap();
+        assert!(
+            execution.pr_url.is_none(),
+            "the asking run must not already carry the parent PR URL"
+        );
+        (dir, db, revision, prerequisite, execution)
+    }
+
+    #[test]
+    fn revision_wait_stamps_chain_root_pr_url_on_waiting_continuation() {
+        let (_dir, db, revision, prerequisite, execution) = revision_fixture();
+        insert_edge(&db, &revision, &prerequisite);
+        run(&db, &revision, &execution);
+        assert_eq!(
+            declare(&db, &revision, &execution, "waiting_prerequisites"),
+            boss_protocol::ProposalState::Applied
+        );
+        db.record_prerequisite_wait(&execution.id).unwrap();
+        let pending = query_latest_execution_for_work_item(&db.connect().unwrap(), &revision.id)
+            .unwrap()
+            .unwrap();
+        assert_ne!(pending.id, execution.id);
+        assert_eq!(pending.kind, ExecutionKind::RevisionImplementation);
+        assert_eq!(pending.status, ExecutionStatus::WaitingDependency);
+        assert_eq!(pending.pr_url.as_deref(), Some(PARENT_PR_URL));
+    }
+
+    #[test]
+    fn revision_wait_stamps_chain_root_pr_url_on_ready_continuation() {
+        let (_dir, db, revision, prerequisite, execution) = revision_fixture();
+        insert_edge(&db, &revision, &prerequisite);
+        run(&db, &revision, &execution);
+        assert_eq!(
+            declare(&db, &revision, &execution, "waiting_prerequisites"),
+            boss_protocol::ProposalState::Applied
+        );
+        settle(&db, &prerequisite);
+        db.record_prerequisite_wait(&execution.id).unwrap();
+        let pending = query_latest_execution_for_work_item(&db.connect().unwrap(), &revision.id)
+            .unwrap()
+            .unwrap();
+        assert_ne!(pending.id, execution.id);
+        assert_eq!(pending.kind, ExecutionKind::RevisionImplementation);
+        assert_eq!(pending.status, ExecutionStatus::Ready);
+        assert_eq!(pending.pr_url.as_deref(), Some(PARENT_PR_URL));
     }
 }

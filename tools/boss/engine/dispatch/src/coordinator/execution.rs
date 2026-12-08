@@ -554,9 +554,9 @@ impl ExecutionCoordinator {
                     .map(|e| e.status.to_string())
                     .unwrap_or_else(|_| "unknown".to_owned());
                 if status == ExecutionStatus::WaitingDependency.as_str() {
-                    // The transactional gate now precedes host selection. Keep
-                    // its terminal timeline event so the claim is not reported
-                    // as a stalled launch while prerequisites are outstanding.
+                    // The claim transaction rejects gated rows, so emit the
+                    // terminal timeline event here to keep the claim from being
+                    // reported as a stalled launch.
                     self.dispatch_events
                         .emit(
                             DispatchEvent::new(Stage::HostSelected, DispatchOutcome::Error, &execution.id)

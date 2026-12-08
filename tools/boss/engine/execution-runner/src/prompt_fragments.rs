@@ -152,6 +152,18 @@ pub(crate) fn execution_kind_supports_file_count_protocol(execution_kind: &str) 
     )
 }
 
+/// Whether `waiting-prerequisites` is a valid terminal outcome for this kind.
+/// Matches `prerequisite_wait::validate`: implementation runs only.
+pub(crate) fn execution_kind_supports_prerequisite_wait(kind: &boss_protocol::ExecutionKind) -> bool {
+    matches!(
+        kind,
+        boss_protocol::ExecutionKind::TaskImplementation
+            | boss_protocol::ExecutionKind::ChoreImplementation
+            | boss_protocol::ExecutionKind::InvestigationImplementation
+            | boss_protocol::ExecutionKind::RevisionImplementation
+    )
+}
+
 /// Whether a Standard execution kind can legitimately block on another code PR
 /// landing first (`create-prerequisite-task` / `link-prerequisite-task`).
 pub(crate) fn execution_kind_supports_prerequisite_questions(execution_kind: &str) -> bool {

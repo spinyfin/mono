@@ -783,6 +783,15 @@ pub(crate) fn queue_continuation_for_execution(
         None => blocked_workspace::blocked_workspace_predecessor(conn, &task.id, "")?
             .and_then(|prior| prior.preferred_workspace_id),
     };
+    // Revisions never own a PR: stamp the chain-root URL so a Ready
+    // continuation dispatched before reconcile still briefs the parent PR.
+    let pr_url = if kind == ExecutionKind::RevisionImplementation {
+        get_chain_root_task(conn, &task.id)?
+            .and_then(|root| root.pr_url)
+            .filter(|url| !url.is_empty())
+    } else {
+        None
+    };
     insert_execution(
         conn,
         CreateExecutionInput::builder()
@@ -793,6 +802,7 @@ pub(crate) fn queue_continuation_for_execution(
             .allow_dirty(preferred.is_some())
             .prefer_is_soft(preferred.is_some())
             .maybe_preferred_workspace_id(preferred)
+            .maybe_pr_url(pr_url)
             .build(),
     )?;
     Ok(())
