@@ -149,10 +149,12 @@ sh_test(
     name = "engine_binary_name_swift_up_to_date_test",
     # A byte comparison of two small files in bash; about one second on CI.
     size = "small",
-    srcs = ["engine_binary_name_swift_up_to_date_test.sh"],
+    srcs = ["swift_source_up_to_date_test.sh"],
     args = [
         "$(location Sources/EngineBinaryName.swift)",
         "$(location :engine_binary_name_swift)",
+        "//tools/boss/app-macos:engine_binary_name_swift",
+        "tools/boss/app-macos/Sources/EngineBinaryName.swift",
     ],
     data = [
         "Sources/EngineBinaryName.swift",
@@ -591,16 +593,26 @@ genrule(
     name = "driver_routing_labels_swift",
     srcs = ["//tools/boss/protocol:src/types/driver_split.rs"],
     outs = ["DriverRoutingLabels.swift"],
-    cmd = """sed -n 's/^pub const DRIVER_LABEL_AGY_3P: &str = \\(.*\\);$$/enum DriverRoutingLabels { static let agy3p = \\1 }/p' $(SRCS) > $@""",
+    cmd = """set -eu
+tmp="$@.tmp"
+trap 'rm -f "$$tmp"' EXIT
+sed -n 's/^pub const DRIVER_LABEL_AGY_3P: &str = \\(.*\\);$$/enum DriverRoutingLabels { static let agy3p = \\1 }/p' $(SRCS) > "$$tmp"
+if [ ! -s "$$tmp" ]; then
+    echo "error: failed to extract DRIVER_LABEL_AGY_3P from $(SRCS) (expected single-line 'pub const DRIVER_LABEL_AGY_3P: &str = \"...\";' in tools/boss/protocol/src/types/driver_split.rs)" >&2
+    exit 1
+fi
+mv "$$tmp" $@""",
 )
 
 sh_test(
     name = "driver_routing_labels_swift_up_to_date_test",
     size = "small",
-    srcs = ["driver_routing_labels_swift_up_to_date_test.sh"],
+    srcs = ["swift_source_up_to_date_test.sh"],
     args = [
         "$(location Sources/DriverRoutingLabels.swift)",
         "$(location :driver_routing_labels_swift)",
+        "//tools/boss/app-macos:driver_routing_labels_swift",
+        "tools/boss/app-macos/Sources/DriverRoutingLabels.swift",
     ],
     data = [
         "Sources/DriverRoutingLabels.swift",
