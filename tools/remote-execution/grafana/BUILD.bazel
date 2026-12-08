@@ -1,5 +1,10 @@
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
+exports_files(
+    ["validate.py"],
+    visibility = ["//tools/remote-execution/buildkite-metrics:__pkg__"],
+)
+
 # Parent-package tests (config_test, fseventsd_monitor_test, volume_probe_test)
 # read these through runfiles at tools/remote-execution/grafana/...
 exports_files(
