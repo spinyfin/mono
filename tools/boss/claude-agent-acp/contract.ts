@@ -937,4 +937,131 @@ console.log("PASS: SDK duration mapping and emitted lifecycle sequences match re
   console.log("PASS: late launch A completion enriches A while resumed launch B stays running");
 }
 
+// Stale task_notification summaries must not label a later unrelated autonomous turn,
+// while a notification whose own follow-up request follows an owed idle keeps its summary.
+{
+  const f = makeLiveFixture(async () => ({}));
+  await f.agent.initialize({
+    protocolVersion: 1,
+    clientCapabilities: {
+      _meta: {
+        jetbrains: {
+          air: { version: 1, capabilities: ["asyncTasks", "nativeSubagentSessions"] },
+        },
+      },
+    },
+  });
+  const iter = f.input[Symbol.asyncIterator]();
+  let serial = 0;
+  const send = (message: Record<string, unknown>) =>
+    f.sendSdk({ uuid: `nt-${++serial}`, session_id: "s1", ...message });
+  const resultFrame = () => ({
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    duration_ms: 1,
+    duration_api_ms: 1,
+    num_turns: 1,
+    result: "ok",
+    stop_reason: "end_turn",
+    total_cost_usd: 0,
+    usage: { input_tokens: 1, output_tokens: 1 },
+    modelUsage: {},
+  });
+  const runUserPrompt = async (text: string) => {
+    const promptPromise = f.agent.prompt({
+      sessionId: "s1",
+      prompt: [{ type: "text", text }],
+    });
+    const sent = await iter.next();
+    assert(!sent.done);
+    await send({
+      type: "user",
+      uuid: sent.value.uuid,
+      parent_tool_use_id: null,
+      isReplay: true,
+      message: sent.value.message,
+    });
+    await send({ type: "system", subtype: "session_state_changed", state: "running" });
+    await send(resultFrame());
+    await promptPromise;
+  };
+  const autonomousSpawns = () =>
+    f.updates
+      .map((e) => e.update)
+      .filter(
+        (
+          u,
+        ): u is Extract<
+          AcpSessionNotification["update"],
+          { sessionUpdate: "async_task_spawned" }
+        > => u.sessionUpdate === "async_task_spawned" && u.taskType === "turn",
+      );
+
+  // Case 1: Transcript-only notification before a user prompt is discarded when the prompt activates.
+  await runUserPrompt("first");
+  await send({
+    type: "system",
+    subtype: "task_notification",
+    task_id: "bg-1",
+    status: "completed",
+    summary: "stale summary from transcript-only wake",
+  });
+  await send({ type: "system", subtype: "session_state_changed", state: "idle" });
+  await runUserPrompt("second");
+  await send({ type: "system", subtype: "session_state_changed", state: "idle" });
+  await send({ type: "system", subtype: "status", status: "requesting" });
+  assert.equal(autonomousSpawns().length, 1);
+  assert.equal(
+    autonomousSpawns().at(-1)?.description,
+    "Claude Code started a turn without a prompt.",
+  );
+  await send({ ...resultFrame(), origin: { kind: "task-notification" } });
+  await send({ type: "system", subtype: "session_state_changed", state: "idle" });
+
+  // Case 2: Transcript-only notification followed by an un-owed idle is discarded when the cycle ends.
+  await send({ type: "system", subtype: "session_state_changed", state: "running" });
+  await send({
+    type: "system",
+    subtype: "task_notification",
+    task_id: "bg-2",
+    status: "completed",
+    summary: "stale summary ended by idle",
+  });
+  await send({ type: "system", subtype: "session_state_changed", state: "idle" });
+  await send({ type: "system", subtype: "status", status: "requesting" });
+  assert.equal(autonomousSpawns().length, 2);
+  assert.equal(
+    autonomousSpawns().at(-1)?.description,
+    "Claude Code started a turn without a prompt.",
+  );
+  await send({ ...resultFrame(), origin: { kind: "task-notification" } });
+  await send({ type: "system", subtype: "session_state_changed", state: "idle" });
+
+  // Case 3: Notification whose own follow-up request starts after an owed idle keeps its summary.
+  await runUserPrompt("third");
+  await send({
+    type: "system",
+    subtype: "task_notification",
+    task_id: "bg-3",
+    status: "completed",
+    summary: "follow-up summary preserved across owed idle",
+  });
+  await send({ type: "system", subtype: "session_state_changed", state: "idle" });
+  await send({ type: "system", subtype: "session_state_changed", state: "running" });
+  await send({ type: "system", subtype: "status", status: "requesting" });
+  assert.equal(autonomousSpawns().length, 3);
+  assert.equal(
+    autonomousSpawns().at(-1)?.description,
+    "follow-up summary preserved across owed idle",
+  );
+  await send({ ...resultFrame(), origin: { kind: "task-notification" } });
+  await send({ type: "system", subtype: "session_state_changed", state: "idle" });
+
+  f.stream.end();
+  console.log(
+    "PASS: stale notification summaries are discarded across prompts and un-owed idles while follow-ups keep theirs",
+  );
+}
+
 process.exit(0);
