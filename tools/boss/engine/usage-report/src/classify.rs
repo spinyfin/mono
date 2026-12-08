@@ -22,6 +22,10 @@ use crate::record::{UsageRunRecord, UsageTaskRecord};
 /// knows and shows an unknown code verbatim, so adding a code is a one-line
 /// change for the client rather than a layout change.
 pub mod caveat {
+    /// No provider token class has been measured for this run.
+    pub const UNMEASURED: &str = "unmeasured";
+    /// The run is still live and its token measurement may arrive later.
+    pub const IN_FLIGHT: &str = "in_flight";
     /// The run was created before per-run token capture existed. Its token
     /// columns are NULL by construction, not by data loss.
     pub const PRE_CAPTURE: &str = "pre_capture";

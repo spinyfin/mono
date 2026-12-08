@@ -15,13 +15,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use boss_protocol::{
-    CostBucket, CostCreditTopRow, CostTopRow, CostUnmeasuredCoordinatorRow, ExecutionCostRow, RunProviderCredits,
-    TaskCostReport, TopCostReport, UsageCaveat, WindowCostReport,
+    CostBucket, CostCreditTopRow, CostTopRow, CostUnmeasuredCoordinatorRow, ExecutionCostRow, ExecutionStatus,
+    RunProviderCredits, TaskCostReport, TopCostReport, UsageCaveat, WindowCostReport,
 };
 
 use boss_usage_report::{
     CaveatInput, RunFold, RunSample, RunTokens, UsdOutcome, cause,
-    classify::{effective_usage_unavailable, is_credit_billed_run, is_driver_unpriced_cause},
+    classify::{caveat, effective_usage_unavailable, is_credit_billed_run, is_driver_unpriced_cause},
     fold::CreditFold,
     input_convention, normalise_run_tokens, price_run_tokens, run_caveats,
 };
@@ -489,20 +489,16 @@ fn record_caveats(record: &CostRunRecord, usd: UsdOutcome) -> Vec<UsageCaveat> {
     )
 }
 
-/// Live `work_runs.status` / execution statuses: tokens may still arrive.
+/// A spawn run may already be completed while its pane worker is still live.
+/// Only the latest run can inherit liveness from the execution.
 fn run_is_in_flight(record: &CostRunRecord) -> bool {
-    matches!(
-        record.run_status.as_str(),
-        "active"
-            | "running"
-            | "queued"
-            | "claimed"
-            | "ready"
-            | "waiting_human"
-            | "waiting_dependency"
-            | "waiting_review"
-            | "waiting_merge"
-    )
+    record.run_status == "active"
+        || (record.run_status == "completed"
+            && record.is_latest_run
+            && record
+                .execution_status
+                .parse::<ExecutionStatus>()
+                .is_ok_and(|status| status.is_live()))
 }
 
 /// Unmeasured token-billed records, newest start (falling back to created_at)
@@ -539,7 +535,7 @@ fn cost_top_row(record: &CostRunRecord, want_usd: bool) -> CostTopRow {
         caveats.insert(
             0,
             UsageCaveat {
-                code: "unmeasured".to_owned(),
+                code: caveat::UNMEASURED.to_owned(),
                 detail: None,
             },
         );
@@ -547,7 +543,7 @@ fn cost_top_row(record: &CostRunRecord, want_usd: bool) -> CostTopRow {
             caveats.insert(
                 1,
                 UsageCaveat {
-                    code: "in_flight".to_owned(),
+                    code: caveat::IN_FLIGHT.to_owned(),
                     detail: Some("tokens not reported yet".to_owned()),
                 },
             );
@@ -564,7 +560,11 @@ fn cost_top_row(record: &CostRunRecord, want_usd: bool) -> CostTopRow {
         .kind(record.execution_kind.clone())
         .name(record.work_item_name.as_deref().unwrap_or(NO_TASK_NAME))
         .maybe_output_tokens(record.output_tokens)
-        .status(record.run_status.clone())
+        .status(if in_flight && record.run_status == "completed" {
+            record.execution_status.clone()
+        } else {
+            record.run_status.clone()
+        })
         .maybe_total_tokens(total_tokens)
         .tokens_partial(
             measured
@@ -819,10 +819,10 @@ pub fn build_window_cost_report(
 /// Build the `boss cost top` report: the `limit` highest-`total_tokens`
 /// runs in `records`, descending, then every unmeasured token-billed run
 /// (newest start first). Unmeasured rows carry null token fields plus
-/// `unmeasured` / `in_flight` so a per-driver run count over `rows` includes
+/// `unmeasured` / `in_flight` so a per-driver token-billed run count over `rows` includes
 /// in-flight work. Known tokens on a partially measured run still rank;
 /// missing categories make `tokens_partial` true and keep USD absent.
-/// `--limit` truncates only the measured ranking.
+/// `--limit` truncates the measured token ranking and the separate credit ranking.
 pub fn build_top_cost_report(
     since_epoch_s: i64,
     until_epoch_s: i64,
@@ -1153,17 +1153,42 @@ mod tests {
         assert!(report.rows[1].total_tokens.is_none());
         assert!(report.rows[1].input_tokens.is_none());
         assert!(
-            report.rows[1].caveats.iter().any(|c| c.code == "unmeasured"),
+            report.rows[1].caveats.iter().any(|c| c.code == caveat::UNMEASURED),
             "got {:?}",
             report.rows[1].caveats
         );
     }
 
     #[test]
+    fn top_report_liveness_tracks_only_the_latest_completed_spawn_run() {
+        for status in ["running", "waiting_human", "completed", "failed", "waiting_merge"] {
+            let mut latest = record("latest", "exec");
+            latest.execution_status = status.to_owned();
+            latest.is_latest_run = true;
+            let mut earlier = latest.clone();
+            earlier.run_id = "earlier".to_owned();
+            earlier.is_latest_run = false;
+            let report = build_top_cost_report(0, i64::MAX, 10, &[earlier, latest], false, 0);
+            let live = matches!(status, "running" | "waiting_human");
+            let latest = report.rows.iter().find(|row| row.run_id == "latest").unwrap();
+            assert_eq!(latest.in_flight, live, "{status}");
+            assert_eq!(latest.status, if live { status } else { "completed" });
+            assert_eq!(latest.caveats.iter().any(|c| c.code == caveat::IN_FLIGHT), live);
+            let earlier = report.rows.iter().find(|row| row.run_id == "earlier").unwrap();
+            assert!(!earlier.in_flight);
+            assert_eq!(earlier.status, "completed");
+        }
+        let mut active = record("active", "exec");
+        active.run_status = "active".to_owned();
+        assert!(run_is_in_flight(&active));
+    }
+
+    #[test]
     fn top_report_keeps_in_flight_unmeasured_runs_when_limit_truncates_measured() {
         let mut live = record("run_grok", "exec_grok");
         live.driver = Some(DRIVER_SLUG_GROK.to_owned());
-        live.run_status = "active".to_owned();
+        live.execution_status = "running".to_owned();
+        live.is_latest_run = true;
         live.started_at_epoch_s = Some(200);
         live.model = Some("grok-4.6-build".to_owned());
         let mut older_failed = record("run_old", "exec_old");
@@ -1186,12 +1211,12 @@ mod tests {
         let grok = report.rows.iter().find(|r| r.run_id == "run_grok").unwrap();
         assert_eq!(grok.driver.as_deref(), Some(DRIVER_SLUG_GROK));
         assert_eq!(grok.kind, "chore_implementation");
-        assert_eq!(grok.status, "active");
+        assert_eq!(grok.status, "running");
         assert_eq!(grok.model.as_deref(), Some("grok-4.6-build"));
         assert!(grok.unmeasured);
         assert!(grok.in_flight);
         assert!(grok.total_tokens.is_none());
-        assert!(grok.caveats.iter().any(|c| c.code == "in_flight"));
+        assert!(grok.caveats.iter().any(|c| c.code == caveat::IN_FLIGHT));
         let old = report.rows.iter().find(|r| r.run_id == "run_old").unwrap();
         assert!(old.unmeasured);
         assert!(!old.in_flight);

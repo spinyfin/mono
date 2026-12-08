@@ -1729,6 +1729,7 @@ fn map_cost_record(row: &Row) -> rusqlite::Result<CostRunRecord> {
         execution_kind: kind,
         execution_status: status.clone(),
         run_status: status,
+        is_latest_run: false,
         created_at_epoch_s: row.get(3)?,
         work_item_short_id: None,
         model: row.get(5)?,

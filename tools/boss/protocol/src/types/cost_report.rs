@@ -440,7 +440,8 @@ pub struct CostCreditTopRow {
 /// recorded in `[since_epoch_s, until_epoch_s)`, ranked descending by
 /// `total_tokens`, followed by unmeasured runs (newest start first).
 /// `--limit` caps only the measured ranking; unmeasured rows are always
-/// included so a per-driver or per-kind run count over `rows` is complete.
+/// included so counts over `rows` retain all unmeasured token-billed runs.
+/// Credit-billed runs are in `credit_rows`, which is separately limited.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct TopCostReport {

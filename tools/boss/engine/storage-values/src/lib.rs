@@ -85,6 +85,9 @@ pub struct CostRunRecord {
     pub execution_kind: String,
     pub execution_status: String,
     pub run_status: String,
+    /// Whether this is the execution's latest persisted run, including runs outside the report window.
+    #[builder(default)]
+    pub is_latest_run: bool,
     pub created_at_epoch_s: i64,
     pub work_item_short_id: Option<i64>,
     pub model: Option<String>,
