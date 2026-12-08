@@ -341,11 +341,18 @@ class Installation:
                    ["systemctl", "--user", "is-active", "nativelink-worker.service"])
         return subprocess.run(command, capture_output=True).returncode == 0
 
+    def _ensure_logger_started(self):
+        if (self.mac and log_service.uses_logger(self.service.read_bytes())
+                and not log_service.is_ready(self.root)):
+            log_service.start(self)
+
     def _ensure_registered_service_started(self):
         if not self._service_active():
             # Recovery may precede the first managed Linux release, whose
             # existing unit can legitimately use a different binary filename.
             self.start(expected_binary=self.active_binary())
+        else:
+            self._ensure_logger_started()
 
     def grant_local_network(self):
         if not self.mac:
@@ -396,53 +403,55 @@ class Installation:
                 )
             time.sleep(LAUNCHD_POLL_SECONDS)
 
+    def _start_macos_service(self, target, plist_path):
+        domain = self._macos_domain()
+        subprocess.run(["launchctl", "enable", target], capture_output=True, text=True)
+        last_result = None
+        for attempt in range(LAUNCHD_BOOTSTRAP_ATTEMPTS):
+            result = subprocess.run(
+                ["launchctl", "bootstrap", domain, str(plist_path)],
+                capture_output=True, text=True,
+            )
+            if result.returncode == 0:
+                last_result = None
+                break
+            last_result = result
+            if attempt == LAUNCHD_BOOTSTRAP_ATTEMPTS - 1:
+                break
+            if subprocess.run(["launchctl", "print", target], capture_output=True).returncode == 0:
+                subprocess.run(["launchctl", "bootout", target], capture_output=True, text=True)
+            time.sleep(LAUNCHD_POLL_SECONDS)
+        if last_result is not None:
+            detail = (last_result.stderr or last_result.stdout).strip()
+            domain_check = subprocess.run(
+                ["launchctl", "print", domain], capture_output=True, text=True
+            )
+            if domain_check.returncode != 0:
+                domain_detail = (domain_check.stderr or domain_check.stdout).strip()
+                raise RuntimeError(
+                    f"launchctl bootstrap {domain} {plist_path} failed "
+                    f"(exit {last_result.returncode}): {detail or 'no output'}; "
+                    f"domain {domain} is unavailable "
+                    f"(exit {domain_check.returncode}: {domain_detail or 'no active GUI login session'})"
+                )
+            suffix = f": {detail}" if detail else ""
+            raise RuntimeError(
+                f"launchctl bootstrap {domain} {plist_path} failed "
+                f"(exit {last_result.returncode}){suffix}"
+            )
+        # A RunAtLoad job may remain a pending speculative launch on an idle Mac over SSH.
+        run("launchctl", "kickstart", target)
+        run("launchctl", "print", target)
+
     def start(self, expected_binary=None):
         if self.mac:
-            log_service.start(self, run)
+            log_service.start(self)
             plist = plistlib.loads(self.service.read_bytes())
             for key in ("StandardOutPath", "StandardErrorPath"):
                 log_path = plist.get(key)
                 if isinstance(log_path, str) and log_path.startswith("/"):
                     Path(log_path).parent.mkdir(parents=True, exist_ok=True)
-            domain = self._macos_domain()
-            target = self._macos_target()
-            subprocess.run(["launchctl", "enable", target], capture_output=True, text=True)
-            last_result = None
-            for attempt in range(LAUNCHD_BOOTSTRAP_ATTEMPTS):
-                result = subprocess.run(
-                    ["launchctl", "bootstrap", domain, str(self.service)],
-                    capture_output=True, text=True,
-                )
-                if result.returncode == 0:
-                    last_result = None
-                    break
-                last_result = result
-                if attempt == LAUNCHD_BOOTSTRAP_ATTEMPTS - 1:
-                    break
-                if subprocess.run(["launchctl", "print", target], capture_output=True).returncode == 0:
-                    subprocess.run(["launchctl", "bootout", target], capture_output=True, text=True)
-                time.sleep(LAUNCHD_POLL_SECONDS)
-            if last_result is not None:
-                detail = (last_result.stderr or last_result.stdout).strip()
-                domain_check = subprocess.run(
-                    ["launchctl", "print", domain], capture_output=True, text=True
-                )
-                if domain_check.returncode != 0:
-                    domain_detail = (domain_check.stderr or domain_check.stdout).strip()
-                    raise RuntimeError(
-                        f"launchctl bootstrap {domain} {self.service} failed "
-                        f"(exit {last_result.returncode}): {detail or 'no output'}; "
-                        f"domain {domain} is unavailable "
-                        f"(exit {domain_check.returncode}: {domain_detail or 'no active GUI login session'})"
-                    )
-                suffix = f": {detail}" if detail else ""
-                raise RuntimeError(
-                    f"launchctl bootstrap {domain} {self.service} failed "
-                    f"(exit {last_result.returncode}){suffix}"
-                )
-            # A RunAtLoad job may remain a pending speculative launch on an idle Mac over SSH.
-            run("launchctl", "kickstart", target)
-            run("launchctl", "print", target)
+            self._start_macos_service(self._macos_target(), self.service)
         else:
             run("systemctl", "--user", "daemon-reload")
             run("systemctl", "--user", "start", "nativelink-worker.service")
@@ -608,6 +617,7 @@ class Installation:
                 and digest(self.root / "nativelink") == digest(self.release / "nativelink")
                 and all(path.exists() and digest(path) == digest(files / name)
                         for name, path in installed.items())):
+            self._ensure_logger_started()
             self.scheduler.healthy(self.host, self.release / "release-probe", "")
             return
         previous, binary = self.snapshot(bootstrap=self._bootstrap_baseline)

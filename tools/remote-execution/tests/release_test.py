@@ -294,6 +294,7 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
         instance.stop = Mock()
         instance.start = Mock()
         instance._service_active = Mock(return_value=True)
+        instance._ensure_logger_started = Mock()
         return instance
 
     def scheduler_worker_row(self, host_name, slots, worker_id, draining=False, running=0,
@@ -977,6 +978,7 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
             inst.stop = Mock()
             inst.start = Mock()
             inst._service_active = Mock(return_value=True)
+            inst._ensure_logger_started = Mock()
             return inst
 
         make_inst(rel_a).deploy()
@@ -1026,6 +1028,7 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
             inst.stop = Mock()
             inst.start = Mock()
             inst._service_active = Mock(return_value=True)
+            inst._ensure_logger_started = Mock()
             return inst
 
         make_inst(rel_a).deploy()
@@ -1071,6 +1074,7 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
             inst.stop = Mock()
             inst.start = Mock()
             inst._service_active = Mock(return_value=True)
+            inst._ensure_logger_started = Mock()
             return inst
 
         make_inst(rel_a).deploy()
@@ -1152,6 +1156,7 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
             inst.stop = Mock()
             inst.start = Mock()
             inst._service_active = Mock(return_value=True)
+            inst._ensure_logger_started = Mock()
             return inst
 
         make_inst(rel_a).deploy()
@@ -1292,6 +1297,7 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
             inst.stop = Mock()
             inst.start = Mock()
             inst._service_active = Mock(return_value=True)
+            inst._ensure_logger_started = Mock()
             return inst
 
         make_inst(rel_a).deploy()
@@ -1335,6 +1341,7 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
             inst.stop = Mock()
             inst.start = Mock()
             inst._service_active = Mock(return_value=True)
+            inst._ensure_logger_started = Mock()
             return inst
 
         make_inst(rel_a).deploy()
@@ -1379,6 +1386,7 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
             inst.stop = Mock()
             inst.start = Mock()
             inst._service_active = Mock(return_value=True)
+            inst._ensure_logger_started = Mock()
             return inst
 
         inst_deploy = make_inst(rel_a)
@@ -1417,6 +1425,7 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
             inst.stop = Mock()
             inst.start = Mock()
             inst._service_active = Mock(return_value=True)
+            inst._ensure_logger_started = Mock()
             return inst
 
         # Before any snapshot or bootstrap_rollback exists, recover_pending accepts the unsigned baseline.

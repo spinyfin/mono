@@ -28,9 +28,9 @@ def render(host, source, worker_plist):
         "ProgramArguments": ["/usr/bin/env", "python3", "-B", str(root / "log_writer.py"),
                              str(root / "log-config.json")],
         "EnvironmentVariables": {"PATH": worker_plist["EnvironmentVariables"]["PATH"]},
-        # launchd opens and retains this read endpoint for the loaded job,
-        # including between KeepAlive restarts, preventing EPIPE in writers.
-        "StandardInPath": settings["fifo"],
+        # xpcproxy opens the worker's StandardOutPath/StandardErrorPath FIFO
+        # with O_RDWR, keeping a read endpoint across logger restarts; the
+        # consumer opens the FIFO directly rather than reading stdin.
         "RunAtLoad": True,
         "KeepAlive": True,
         "ThrottleInterval": 1,
@@ -57,26 +57,38 @@ def remove_endpoint(home):
         path.unlink(missing_ok=True)
 
 
-def start(installation, run):
+def _ready_lock_held(ready):
+    if not ready.exists():
+        return False
+    with ready.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
+def is_ready(root):
+    config_path = root / "log-config.json"
+    if not config_path.is_file():
+        return False
+    settings = json.loads(config_path.read_text())
+    return _ready_lock_held(Path(settings["fifo"] + ".ready"))
+
+
+def start(installation):
     if not uses_logger(installation.service.read_bytes()):
+        return
+    if is_ready(installation.root):
         return
     prepare(installation.root)
     domain = installation._macos_domain()
     target = f"{domain}/{LABEL}"
-    run("launchctl", "enable", target)
-    # Recovery can encounter a logger already loaded while the worker is not.
-    try:
-        run("launchctl", "print", target)
-    except RuntimeError:
-        run("launchctl", "bootstrap", domain, service_path(installation.host["home"]))
-    run("launchctl", "kickstart", target)
+    installation._start_macos_service(target, service_path(installation.host["home"]))
     settings = json.loads((installation.root / "log-config.json").read_text())
     ready = Path(settings["fifo"] + ".ready")
     for _ in range(100):
-        with ready.open("a") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return
+        if _ready_lock_held(ready):
+            return
         time.sleep(0.1)
     raise RuntimeError(f"NativeLink log writer did not become ready: {target}; inspect unified log")
