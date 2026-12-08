@@ -6,8 +6,8 @@
 //!   startup never triggers a cycle, and opening Preferences on a warm cache
 //!   does not either.
 //! - **TTL [`DEFAULT_TTL`] (15 minutes).** An ordinary read older than this
-//!   runs one cycle; anything fresher is served straight from memory. Three
-//!   provider calls per quarter-hour of active looking is not hammering.
+//!   runs one cycle; anything fresher is served straight from memory. One
+//!   provider call per probe per quarter-hour of active looking is not hammering.
 //! - **Explicit refresh bypasses the TTL but not the floor.** An explicit
 //!   refresh is honoured unless a cycle ran within
 //!   [`DEFAULT_MIN_REFRESH_INTERVAL`] (60 seconds); a refusal is reported as
@@ -18,14 +18,14 @@
 //!   cached snapshot immediately and says whether a cycle is due; the RPC
 //!   handler replies with that and, if needed, runs [`QuotaCache::snapshot`]
 //!   on a background task. Opening Preferences does not stall other app
-//!   RPCs behind three child-process probes.
+//!   RPCs behind the child-process probes.
 //! - **Concurrent cycles coalesce.** A dedicated mutex serializes
 //!   [`QuotaCache::snapshot`] so two windows opening at once produce one set
 //!   of probes, not two. The snapshot mutex is not held while probes run.
 //!
 //! # Not a dispatch slot
 //!
-//! A cycle is three futures owned by this struct. It allocates no worker
+//! A cycle has one future per probe owned by this struct. It allocates no worker
 //! slot, creates no execution row, opens no pane, and never consults the
 //! dispatcher — the engine's concurrency accounting is derived from execution
 //! rows, and this code cannot create one (it does not depend on the crate

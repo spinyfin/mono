@@ -365,8 +365,8 @@ extension DriverQuotaSnapshot {
 ///
 /// # A thin renderer, on purpose
 ///
-/// Everything hard — invoking each CLI, parsing three different output
-/// formats, caching, rate-limiting — happens in the engine
+/// Everything hard — invoking each CLI, parsing each provider's output
+/// format, caching, rate-limiting — happens in the engine
 /// (`boss-engine-driver-quota`). This view only decides how to phrase what it
 /// was handed. It never shells out and never computes a percentage.
 ///
