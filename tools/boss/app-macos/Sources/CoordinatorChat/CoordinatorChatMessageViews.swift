@@ -94,7 +94,7 @@ private struct CoordinatorChatMessageCard: View {
             VStack(alignment: .leading, spacing: 6) {
                 roleHeader(label: "You", icon: "person.fill", tint: .accentColor)
                 if !message.text.isEmpty {
-                    CoordinatorChatMarkdownBlockView(markdown: message.text)
+                    CoordinatorChatCollapsibleMessageBody(rawText: message.text)
                 }
                 CoordinatorChatSentImageStrip(urls: storedImageURLs)
             }
@@ -114,9 +114,7 @@ private struct CoordinatorChatMessageCard: View {
                 HStack(spacing: 6) {
                     roleHeader(label: "Coordinator", icon: "sparkles", tint: .secondary)
                 }
-                CoordinatorChatMarkdownBlockView(
-                    markdown: CoordinatorChatLinks.linkify(message.text)
-                )
+                CoordinatorChatCollapsibleMessageBody(rawText: message.text, linkify: true)
             }
             .padding(.vertical, 4)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -124,7 +122,7 @@ private struct CoordinatorChatMessageCard: View {
         case .engine:
             VStack(alignment: .leading, spacing: 6) {
                 roleHeader(label: "Engine", icon: "gearshape", tint: .secondary)
-                CoordinatorChatMarkdownBlockView(markdown: message.text)
+                CoordinatorChatCollapsibleMessageBody(rawText: message.text)
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -146,7 +144,7 @@ private struct CoordinatorChatMessageCard: View {
         case .unknown:
             VStack(alignment: .leading, spacing: 6) {
                 roleHeader(label: "Message", icon: "text.bubble", tint: .secondary)
-                CoordinatorChatMarkdownBlockView(markdown: message.text)
+                CoordinatorChatCollapsibleMessageBody(rawText: message.text)
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -173,6 +171,57 @@ private struct CoordinatorChatMessageCard: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(tint)
         }
+    }
+}
+
+/// Renders a message's markdown body, collapsing messages above
+/// `CoordinatorChatLargeMessagePresentation` thresholds behind a
+/// "Show full message (N KB)" / "Collapse message" control.
+struct CoordinatorChatCollapsibleMessageBody: View {
+    let rawText: String
+    var linkify = false
+
+    @State private var isExpanded = false
+
+    var body: some View {
+        let presentation = CoordinatorChatLargeMessagePresentation(text: rawText)
+        if !presentation.isCollapsible {
+            CoordinatorChatMarkdownBlockView(markdown: formattedMarkdown(rawText))
+        } else {
+            let displayed = isExpanded ? rawText : presentation.previewText
+            VStack(alignment: .leading, spacing: 8) {
+                CoordinatorChatMarkdownBlockView(markdown: formattedMarkdown(displayed))
+                Button {
+                    isExpanded.toggle()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                        Text(isExpanded ? "Collapse message" : presentation.expandLabel)
+                            .font(.caption.weight(.medium))
+                    }
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.accentColor.opacity(0.08))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .stroke(Color.accentColor.opacity(0.22), lineWidth: 1)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("coordinator-chat-message-toggle")
+                .accessibilityLabel(isExpanded ? "Collapse message" : presentation.expandLabel)
+            }
+        }
+    }
+
+    private func formattedMarkdown(_ text: String) -> String {
+        linkify ? CoordinatorChatLinks.linkify(text) : text
     }
 }
 
