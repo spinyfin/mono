@@ -144,7 +144,10 @@ impl InterruptedResume {
 
     async fn startup(&self, occupancy: &dyn WorkspaceOccupancy) {
         let report = classify_unverified_local_workers(&self.db).unwrap();
-        assert_eq!(report.interrupted_execution_ids, [self.execution.id.clone()]);
+        assert_eq!(
+            report.interrupted_execution_ids.as_slice(),
+            std::slice::from_ref(&self.execution.id)
+        );
         let reaped = report
             .reap(
                 &self.db,
