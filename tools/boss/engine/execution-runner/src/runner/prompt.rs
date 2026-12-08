@@ -1035,7 +1035,7 @@ fn pr_terminal_directive() -> String {
     let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
     let cube = boss_engine_worker_bin::WORKER_CUBE_INVOCATION;
     let terminal = format!(
-        "## Important: declaring done is your terminal act\nFinish everything, open or update the PR with `{cube} pr create` / `{cube} pr update`, then call `{boss} propose done` as your last tool call (see \"Declaring your run finished\" below).\n"
+        "## Important: declaring done is your terminal act\nFor a delivered outcome, finish everything and open or update the PR with `{cube} pr create` / `{cube} pr update`, then call `{boss} propose done` as your last tool call (see \"Declaring your run finished\" below).\n"
     );
     format!(
         "\n{terminal}Do not plan followup commits or defer work until after the PR: do not open the PR until every gate, build, test run, review and sub-agent run you started has returned its real result. Consume review/self-review findings and address them before publishing. If you don't intend to wait for a review, don't start it.\n"
@@ -1787,6 +1787,8 @@ For both routes, keep queue_sha and queue_base_sha from the original failure and
 For local-only verification of a failing lint job (the captured check name's last `/` segment is the Buildkite job label), record `checkleft run` and its output as that job's verification command. For the local-only route, include every failing check name and job URL and every required build/test invocation; exact contract matching applies only to that route. Only successful verification of this tree permits claiming the repair or recording a CI verdict. The engine rejects such a claim on missing, incomplete, wrong-queue or failing evidence every time; repeating the declaration does not waive the gate. Do not classify from old PR-head checks, hand resubmission back to someone else, or use branch-CI noop/retrigger shortcuts for this queue failure. Delivery may use the engine-verified head CI route above. `engine ci classify` requires `--queue-ci-evidence-file` for every class except `tractable`; `tractable` is metadata and can be recorded before verification.
 
 If a genuine external blocker prevents recovery, declare `"$BOSS_BIN" propose done --outcome blocked --summary <reason>`. It claims no repair, so it is accepted without verification evidence; when another PR must land first, declare it as a `link-prerequisite-task` question so the work waits for that PR and resumes when it merges. `"$BOSS_BIN" engine ci mark-failed --attempt-id <attempt> --reason <reason> --queue-ci-evidence-file /tmp/queue-ci-evidence.json` records a CI verdict and still requires that evidence. State the main SHA, targets and results in the summary where you have them. An unsatisfied gate must stay loud; do not claim the repair.
+If an infrastructure command prevents verification, write JSON with its exact `command`, nonzero `exit_code`, and full error `output`; submit `"$BOSS_BIN" propose done --outcome blocked --summary <reason> --blocked-command-evidence-file <path>`. Blocked decision requests, including splits and prerequisites, use the appropriate question/prerequisite flags and do not require successful queue verification.
+For an undeclared job with no accepted evidence command, use the evidence-unavailable escalation above; it records no verification verdict.
 "#
     ));
     if attempt.failure_kind.as_deref() == Some("merge_queue_rebounce") {
