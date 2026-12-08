@@ -164,7 +164,8 @@ pub(crate) fn clear_resolved_signal_in_tx(
     }) {
         let concluded = match attempt.revision_task_id.as_deref() {
             Some(id) => match query_task(conn, id)? {
-                Some(t) if matches!(t.status, TaskStatus::InReview | TaskStatus::Done) => {
+                Some(t) if t.status == TaskStatus::Done => true,
+                Some(t) if t.status == TaskStatus::InReview => {
                     !crate::conflict_res::has_active_or_queued_writer_execution_on(conn, id, &t.created_via)?
                 }
                 _ => false,
