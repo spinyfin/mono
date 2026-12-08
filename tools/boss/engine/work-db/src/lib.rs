@@ -1136,6 +1136,9 @@ pub use progression_brief_reads::{ExecutionDiagnosis, ProductPrCiSnapshot, Progr
 mod conflict_resume;
 mod github_dequeue_identity;
 mod merge_blocking;
+mod reconcile_history;
+#[cfg(test)]
+mod reconcile_history_tests;
 mod sweep_reads;
 mod task_insert;
 mod task_status_audit;
@@ -1244,6 +1247,7 @@ pub use review_section::*;
 pub use review_verdict_apply::ReviewVerdictApplyStats;
 pub use review_verdict_apply::*;
 pub use revision_helpers::*;
+pub use task_status_audit::RECONCILIATION_PROPERTY;
 pub use task_targets::*;
 
 pub use attachments::{SubmitAttachmentInput, SubmitAttachmentOutcome, check_attachment_caps};
