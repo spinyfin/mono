@@ -182,3 +182,45 @@ async fn ordinary_revision_cannot_deliver_when_mergeability_times_out() {
     );
     assert_eq!(db.get_execution(&execution_id).unwrap().status, ExecutionStatus::Failed);
 }
+
+#[tokio::test]
+async fn repaired_publication_requests_reconciliation_at_both_completion_boundaries() {
+    for declared in [false, true] {
+        let workspace = tempdir().unwrap();
+        let pr = "https://github.com/spinyfin/mono/pull/4415";
+        let (_dir, db, _, _, execution) = revision_fixture(workspace.path(), pr, "old-head");
+        let verifier = StubBranchVerifier::ok("feature");
+        verifier.set_head_oid(Ok("repaired-head".into())).await;
+        let harness = TestHarness::new(db, StubPrDetector::ok(None));
+        let publisher = harness.publisher.clone();
+        let handler = harness
+            .handler
+            .with_branch_verifier(verifier)
+            .with_merge_probe(Arc::new(FixedMergeabilityProbe {
+                mergeability: OpenPrMergeability::Clean,
+            }));
+        let outcome = if declared {
+            handler
+                .finalize_declared_run_done(&execution, boss_protocol::RunDoneOutcome::Delivered)
+                .await
+        } else {
+            handler
+                .finalize_pr_transition(&execution, pr.into(), WorkerPrCompletionTarget::InReview, "test")
+                .await
+        };
+        assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
+        // Declared delivery finishes admission in its post-effects task. A
+        // bounded yield observes that task, without waiting for a poll tick.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if !publisher.pr_reconcile_requests.lock().await.is_empty() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("completion must wake reconciliation without a poll tick");
+        assert_eq!(*publisher.pr_reconcile_requests.lock().await, vec![pr.to_owned()]);
+    }
+}

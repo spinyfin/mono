@@ -381,7 +381,11 @@ pub async fn settle_after_clean_probe(
                 "merge intent: item is mergeable again; request kept and merge requested again",
             );
             publisher
-                .publish_work_item_changed(&candidate.product_id, &candidate.work_item_id, "merge_intent_remerged")
+                .publish_work_item_runtime_changed(
+                    &candidate.product_id,
+                    &candidate.work_item_id,
+                    "merge_intent_remerged",
+                )
                 .await;
         }
         Ok(Some(Settled::ReviewProgress)) => {

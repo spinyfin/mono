@@ -612,8 +612,9 @@ pub struct LoopServices<C> {
 /// result in repeated GitHub API calls.
 ///
 /// `pr_reconcile_requests` is the keyed companion to the broad `kick`:
-/// a subscription to the [`Event::PrReconcileRequested`] topic. Same
-/// quiesce window as the broad kick, but each received event reconciles
+/// a subscription to the [`Event::PrReconcileRequested`] topic. Local writes
+/// can follow a sweep immediately, so these requests are never discarded by
+/// the broad kick's quiesce window. Each received event reconciles
 /// just its named PR via [`reconcile_one`] rather than triggering a full
 /// sweep.
 ///
@@ -969,71 +970,62 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
                             Some(Event::PrReconcileRequested { pr_url }) => {
                                 let now = Instant::now();
                                 let since_last = now.saturating_duration_since(last_run_at);
-                                if !kick_clears_quiesce(last_run_at, now, quiesce_window) {
-                                    tracing::debug!(
-                                        pr_url,
-                                        since_last_ms = since_last.as_millis(),
-                                        quiesce_ms = quiesce_window.as_millis(),
-                                        "merge poller: PrReconcileRequested within quiesce window, absorbing",
-                                    );
-                                } else {
-                                    tracing::debug!(
-                                        pr_url,
-                                        since_last_ms = since_last.as_millis(),
-                                        "merge poller: PrReconcileRequested → reconciling named PR",
-                                    );
-                                    // A keyed request names one PR, but anything
-                                    // already due rides along for free: the batch
-                                    // costs the same two round trips either way,
-                                    // and the passengers would otherwise each have
-                                    // cost their own pair moments later.
-                                    let mut requested = vec![pr_url.clone()];
-                                    requested.extend(
-                                        schedule
-                                            .drain_due_within(Instant::now(), ADAPTIVE_COALESCE_WINDOW)
-                                            .into_iter()
-                                            .filter(|url| url != &pr_url),
-                                    );
-                                    let Some((outcome, observations)) = reconcile_batch_within_budget(
-                                        &metrics,
-                                        gh_scope(
-                                            callers::MERGE_POLLER_REQUESTED,
-                                            reconcile_batch(
-                                                work_db.as_ref(),
-                                                probe.as_ref(),
-                                                publisher.as_ref(),
-                                                Some(cube_client.as_ref()),
-                                                Some(completion_handler.as_ref()),
-                                                Some(host.as_ref()),
-                                                &requested,
-                                            ),
+                                tracing::debug!(
+                                    pr_url,
+                                    since_last_ms = since_last.as_millis(),
+                                    "merge poller: PrReconcileRequested → reconciling named PR",
+                                );
+                                // A keyed request names one PR, but anything
+                                // already due rides along for free: the batch
+                                // costs the same two round trips either way,
+                                // and the passengers would otherwise each have
+                                // cost their own pair moments later.
+                                let mut requested = vec![pr_url.clone()];
+                                requested.extend(
+                                    schedule
+                                        .drain_due_within(Instant::now(), ADAPTIVE_COALESCE_WINDOW)
+                                        .into_iter()
+                                        .filter(|url| url != &pr_url),
+                                );
+                                let Some((outcome, observations)) = reconcile_batch_within_budget(
+                                    &metrics,
+                                    gh_scope(
+                                        callers::MERGE_POLLER_REQUESTED,
+                                        reconcile_batch(
+                                            work_db.as_ref(),
+                                            probe.as_ref(),
+                                            publisher.as_ref(),
+                                            Some(cube_client.as_ref()),
+                                            Some(completion_handler.as_ref()),
+                                            Some(host.as_ref()),
+                                            &requested,
                                         ),
-                                        &requested,
-                                    )
-                                    .await
-                                    else {
-                                        continue;
-                                    };
-                                    record_sweep_metrics(&metrics, &outcome);
-                                    if outcome.total_transitions() > 0 {
-                                        tracing::info!(
-                                            pr_url,
-                                            pr_count = requested.len(),
-                                            merged = outcome.merged,
-                                            conflict_flagged = outcome.conflict_flagged,
-                                            conflict_cleared = outcome.conflict_cleared,
-                                            ci_flagged = outcome.ci_flagged,
-                                            ci_cleared = outcome.ci_cleared,
-                                            merge_queue_rebounced = outcome.merge_queue_rebounced,
-                                            "merge poller: PrReconcileRequested reconcile transitions",
-                                        );
-                                    }
-                                    let now = Instant::now();
-                                    for (url, tier) in &observations {
-                                        schedule.reschedule(url, *tier, now, interval);
-                                    }
-                                    ADAPTIVE_TRACKED.set(&metrics, schedule.tracked() as i64);
+                                    ),
+                                    &requested,
+                                )
+                                .await
+                                else {
+                                    continue;
+                                };
+                                record_sweep_metrics(&metrics, &outcome);
+                                if outcome.total_transitions() > 0 {
+                                    tracing::info!(
+                                        pr_url,
+                                        pr_count = requested.len(),
+                                        merged = outcome.merged,
+                                        conflict_flagged = outcome.conflict_flagged,
+                                        conflict_cleared = outcome.conflict_cleared,
+                                        ci_flagged = outcome.ci_flagged,
+                                        ci_cleared = outcome.ci_cleared,
+                                        merge_queue_rebounced = outcome.merge_queue_rebounced,
+                                        "merge poller: PrReconcileRequested reconcile transitions",
+                                    );
                                 }
+                                let now = Instant::now();
+                                for (url, tier) in &observations {
+                                    schedule.reschedule(url, *tier, now, interval);
+                                }
+                                ADAPTIVE_TRACKED.set(&metrics, schedule.tracked() as i64);
                             }
                             Some(_) => {
                                 tracing::warn!(

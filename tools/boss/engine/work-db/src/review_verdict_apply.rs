@@ -56,6 +56,8 @@ pub struct ReviewVerdictObservation {
 /// What one apply pass did beyond the remediation it may have minted.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ReviewVerdictApplication {
+    /// PR whose readiness changed in the committed verdict.
+    pub changed_pr: Option<crate::PendingMergeCheck>,
     /// Attentions from committed writes, for post-commit frontend publication.
     pub attentions: Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>,
     /// The remediation work item the verdict minted or already had, if any.
@@ -84,8 +86,11 @@ struct ReviewVerdictCommitExtras<'a> {
 }
 
 /// Count from one apply pass.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 pub struct ReviewVerdictApplyStats {
+    #[builder(default)]
+    pub changed_prs: Vec<crate::PendingMergeCheck>,
     /// Attentions from committed writes, for post-commit frontend publication.
     pub attentions: Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>,
     pub applied: usize,
@@ -174,6 +179,7 @@ impl WorkDb {
         before_commit: impl FnOnce(),
     ) -> Result<ReviewVerdictApplication> {
         let nothing = ReviewVerdictApplication {
+            changed_pr: None,
             attentions: Vec::new(),
             remediation_id: None,
             below_bar_comment: None,
@@ -556,6 +562,11 @@ impl WorkDb {
         };
 
         Ok(ReviewVerdictApplication {
+            changed_pr: applied_by_this_call.then(|| crate::PendingMergeCheck {
+                work_item_id: batch.cycle_root_id.clone(),
+                product_id: origin_task.product_id.clone(),
+                pr_url: batch.pr_url.clone(),
+            }),
             attentions: scope_decision.map(|(_, attentions)| attentions).unwrap_or_default(),
             remediation_id: applied_ref,
             below_bar_comment,

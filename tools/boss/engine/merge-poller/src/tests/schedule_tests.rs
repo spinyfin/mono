@@ -137,13 +137,13 @@ fn activation_kick_after_quiesce_window_triggers_pass() {
 
 /// Acceptance test for the `pr_reconcile_requests` arm of [`spawn_loop`]'s
 /// `'wait` select loop: this reimplements that arm's exact guard logic
-/// (`if !pr_requests_closed`, quiesce check, `pr_requests_closed = true`
+/// (`if !pr_requests_closed`, `pr_requests_closed = true`
 /// on `None`) against a real [`boss_event_bus::EventBus`] subscription —
 /// the same harness pattern the kick tests above use rather than driving
 /// the full `spawn_loop` task, which would need fake `WorkDb`/`MergeProbe`/
 /// `ExecutionPublisher`/`CubeClient` wiring unrelated to this arm.
 ///
-/// Covers: (a) an event published after the quiesce window reconciles its
+/// Covers: (a) an event published immediately after a sweep reconciles its
 /// named PR exactly once; (b) once the subscription closes, the arm's
 /// `None` branch fires exactly once and the guard then stops the arm from
 /// being polled again — the busy-spin regression an unguarded `recv()`
@@ -156,9 +156,6 @@ async fn pr_reconcile_requests_arm_reconciles_once_and_parks_after_close() {
     let bus = EventBus::new();
     let mut sub = bus.subscribe(TopicFilter::kind(EventKind::PrReconcileRequested));
 
-    let quiesce_window = Duration::from_millis(1);
-    let now = Instant::now() + Duration::from_secs(1);
-    let last_run_at = now - Duration::from_millis(100);
     let mut pr_requests_closed = false;
     let mut reconciled: Vec<String> = Vec::new();
     let mut none_branch_hits = 0u32;
@@ -182,9 +179,7 @@ async fn pr_reconcile_requests_arm_reconciles_once_and_parks_after_close() {
             event = sub.recv(), if !pr_requests_closed => {
                 match event {
                     Some(Event::PrReconcileRequested { pr_url }) => {
-                        if kick_clears_quiesce(last_run_at, now, quiesce_window) {
-                            reconciled.push(pr_url);
-                        }
+                        reconciled.push(pr_url);
                     }
                     Some(_) => {}
                     None => {

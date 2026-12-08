@@ -686,6 +686,18 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
     // resolution already matched rule 1.
     if !live_github_submission {
         if has_github_conflict_eviction {
+            if task.pr_mergeable_state.as_deref() == Some("mergeable")
+                && !is_conflict_blocked
+                && task.merge_intent.as_ref().is_some_and(|intent| {
+                    intent.is_active()
+                        && matches!(
+                            (intent.approved_head_sha.as_deref(), signals.and_then(|s| s.pr_head_sha.as_deref())),
+                            (Some(approved), Some(current)) if !same_head_sha(approved, current)
+                        )
+                })
+            {
+                return Some(waiting_after_conflict(task));
+            }
             return Some(queue_rejected_conflict());
         }
         if has_github_ci_eviction {
@@ -1059,6 +1071,28 @@ fn annotate_older_head_detail(detail: &str, decided: &str, current: &str) -> Str
         }
     }
     format!("For older head {decided_short} (current head {current_short}): {detail}")
+}
+
+fn waiting_after_conflict(task: &Task) -> MergeBlockingState {
+    let status = if task.ci_required_state.as_deref() == Some("in_progress") {
+        "Merge requested: waiting for required checks"
+    } else if task.has_in_progress_revision
+        || task.ai_reviewing
+        || matches!(task.ai_review_state.as_deref(), Some("reviewing" | "review_queued"))
+    {
+        "Merge requested: waiting for repair review"
+    } else {
+        "Merge requested: checking the repaired pull request"
+    };
+    MergeBlockingState {
+        kind: MERGE_BLOCKING_KIND_MERGE_PAUSED.to_owned(),
+        badge_label: "Merge requested".to_owned(),
+        status_line: status.to_owned(),
+        tooltip: status.to_owned(),
+        next_actor: Some(MERGE_NEXT_ACTOR_BOSS.to_owned()),
+        next_step: Some("Boss will request the merge again when the repaired pull request is ready.".to_owned()),
+        popover_title: None,
+    }
 }
 
 fn resolving_conflict(standing_request: bool) -> MergeBlockingState {
@@ -2224,6 +2258,63 @@ mod tests {
         assert_eq!(blocking.kind, MERGE_BLOCKING_KIND_MERGE_BLOCKED);
         assert!(item.ready_for_review);
         assert_eq!(item.review_section, Some(ReviewSection::Ready));
+    }
+
+    #[test]
+    fn repaired_conflict_waits_for_checks_then_rearm_updates_a_warm_board_immediately() {
+        use crate::board_caches::BoardCaches;
+        use boss_metrics::population_timing::PopulationTrace;
+        let db = test_db();
+        let (product_id, id) = seed_review_chore(&db, "repair-readiness");
+        let intent = db.record_merge_intent(&id, PR, Some("original")).unwrap();
+        db.note_merge_intent_left_queue_at_head(&id, PR, "merge_conflict", i64::MAX / 2, Some("original"))
+            .unwrap();
+        let mut model = None;
+        let caches = BoardCaches::default();
+        let mut card = || {
+            db.refresh_board_projection(&product_id, &mut model, &mut PopulationTrace::disabled(), &caches, 100)
+                .unwrap()
+                .0
+                .chores
+                .into_iter()
+                .find(|c| c.id == id)
+                .unwrap()
+        };
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET pr_mergeable_state = 'conflicting' WHERE id = ?1",
+                [&id],
+            )
+            .unwrap();
+        assert_eq!(
+            card().merge_blocking_state.unwrap().kind,
+            MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT
+        );
+        db.connect().unwrap().execute(
+            "UPDATE tasks SET pr_mergeable_state = 'mergeable', pr_head_sha = 'repaired', ci_required_state = 'in_progress' WHERE id = ?1", [&id],
+        ).unwrap();
+        let waiting = card();
+        let badge = waiting.merge_blocking_state.unwrap();
+        assert_eq!(badge.next_actor.as_deref(), Some(MERGE_NEXT_ACTOR_BOSS));
+        assert!(badge.status_line.contains("waiting for required checks"));
+        assert!(!waiting.ready_for_review);
+        db.connect()
+            .unwrap()
+            .execute("UPDATE tasks SET ci_required_state = 'success' WHERE id = ?1", [&id])
+            .unwrap();
+        assert!(
+            card()
+                .merge_blocking_state
+                .unwrap()
+                .status_line
+                .contains("checking the repaired")
+        );
+        db.record_merge_intent_rearm(&intent.id, "repaired").unwrap();
+        let merged = card();
+        assert_eq!(merged.merge_queue_state.as_deref(), Some("queued"));
+        assert!(merged.merge_blocking_state.is_none());
+        assert_eq!(merged.review_section, None, "queued cards leave the Review sections");
     }
 
     #[test]

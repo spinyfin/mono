@@ -16,6 +16,7 @@ use super::TopicBroker;
 #[derive(bon::Builder)]
 pub(super) struct BrokerExecutionPublisher {
     work_db: Arc<WorkDb>,
+    event_bus: Arc<boss_event_bus::EventBus>,
     topic_broker: Arc<TopicBroker>,
     work_revision: Arc<AtomicU64>,
     metrics: Arc<boss_metrics::Registry>,
@@ -95,6 +96,12 @@ impl BrokerExecutionPublisher {
 
 #[async_trait]
 impl ExecutionPublisher for BrokerExecutionPublisher {
+    async fn request_pr_reconcile(&self, pr_url: &str) {
+        self.event_bus.publish(boss_event_bus::Event::PrReconcileRequested {
+            pr_url: pr_url.to_owned(),
+        });
+    }
+
     async fn publish(&self, execution_id: &str, work_item_id: &str, status: &str, reason: &str) {
         let revision = self.work_revision.fetch_add(1, Ordering::SeqCst) + 1;
         let topic = execution_topic(execution_id);

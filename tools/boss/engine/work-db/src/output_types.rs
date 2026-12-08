@@ -278,7 +278,7 @@ pub struct ProgressionCompletion {
 
 /// One row from [`WorkDb::list_chores_pending_merge_check`]: a chore
 /// or project_task the merge poller still needs to ask GitHub about.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingMergeCheck {
     pub work_item_id: String,
     pub product_id: String,

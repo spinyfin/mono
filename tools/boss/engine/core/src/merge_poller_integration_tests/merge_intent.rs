@@ -301,7 +301,22 @@ async fn run_repair_sequence(number: i64, ci_fix: bool, ai_review: bool) {
             reviewed(&db, &id, after);
         }
         probe.set_with_base_head(pr, PrLifecycleState::Open(OpenPrStatus::clean()), "new-base", after);
-        run_one_pass(&db, probe.as_ref(), &publisher, None, None, Some(&host)).await;
+        // The completion/review event reconciles just this PR. It must submit
+        // and publish Merging in this call, before any later queue observation.
+        boss_engine_merge_poller::reconcile_one(&db, probe.as_ref(), &publisher, None, None, Some(&host), pr).await;
+        let card = db.get_work_item(&id).unwrap();
+        let (boss_protocol::WorkItem::Task(card) | boss_protocol::WorkItem::Chore(card)) = card else {
+            panic!("expected repaired card");
+        };
+        assert_eq!(card.merge_queue_state.as_deref(), Some("queued"));
+        assert!(card.merge_blocking_state.is_none(), "{card:?}");
+        assert!(
+            publisher
+                .runtime_reasons()
+                .await
+                .iter()
+                .any(|reason| reason == "merge_intent_remerged")
+        );
         let held = db.active_merge_intent(&id, pr).unwrap().unwrap();
         assert_eq!(held.id, request.id);
         assert_eq!(held.requested_at, (epoch_base + 100).to_string());

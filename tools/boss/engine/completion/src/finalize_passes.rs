@@ -1762,6 +1762,7 @@ impl WorkerCompletionHandler {
             trigger,
             "pr_review pass finalised; producing task advanced to in_review",
         );
+        self.publisher.request_pr_reconcile(&pr_url).await;
         StopOutcome::ReviewPassCompleted { pr_url }
     }
 

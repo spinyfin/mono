@@ -132,6 +132,21 @@ pub fn apply_review_verdict_proposal_with(
     Ok(applied)
 }
 
+/// Publish committed review state before waking the PR's merge continuation.
+pub async fn notify_review_readiness_changed(
+    publisher: &dyn boss_execution_contracts::ExecutionPublisher,
+    candidate: &crate::work::PendingMergeCheck,
+) {
+    publisher
+        .publish_work_item_changed(
+            &candidate.product_id,
+            &candidate.work_item_id,
+            "pr_review_verdict_applied",
+        )
+        .await;
+    publisher.request_pr_reconcile(&candidate.pr_url).await;
+}
+
 pub fn observe_merge_parent_deletions(input: &MergeParentComparison) -> Vec<String> {
     crate::merge_parent_deletion::compute_merged_parent_deletions_blocking(
         &input.repo_slug,
@@ -157,6 +172,7 @@ pub(crate) fn apply_pending_review_verdicts_with(
         match apply_review_verdict_proposal_with(db, &proposal.id, pr_checker, observe, experiments) {
             Ok(created) => {
                 stats.attentions.extend(created.attentions);
+                stats.changed_prs.extend(created.changed_pr);
                 // A successful apply can also return no remediation
                 // for a proposal it deliberately left `proposed` for
                 // retry (e.g. the batch hasn't reached `applying` yet)
@@ -279,6 +295,9 @@ pub async fn run_one_pass(
         }
     };
     publisher.publish_attention_batch(&stats.attentions).await;
+    for candidate in &stats.changed_prs {
+        notify_review_readiness_changed(publisher.as_ref(), candidate).await;
+    }
     if stats.created_work > 0 {
         coordinator.kick();
     }
@@ -388,6 +407,49 @@ mod observation_tests {
             .unwrap()
             .proposal;
         (root, proposal)
+    }
+
+    #[tokio::test]
+    async fn committed_repair_review_publishes_the_card_and_requests_its_pr_immediately() {
+        let (_dir, db) = open_db();
+        let (root, proposal) = stage_conflict_resolution_verdict(&db);
+        let checker = FakePrStateChecker::always(PrOpenState::Open).with_head_sha("head");
+        let applied = apply_review_verdict_proposal_with(
+            &db,
+            &proposal.id,
+            &checker,
+            &|_| vec![],
+            &ReviewVerdictExperiments::default(),
+        )
+        .unwrap();
+        let candidate = applied.changed_pr.expect("committed review has a notification");
+        assert_eq!(candidate.work_item_id, root);
+        let publisher = crate::test_support::RecordingPublisher::default();
+        notify_review_readiness_changed(&publisher, &candidate).await;
+        assert_eq!(
+            *publisher.pr_reconcile_requests.lock().await,
+            vec![candidate.pr_url.clone()]
+        );
+        assert!(
+            publisher
+                .events
+                .lock()
+                .await
+                .iter()
+                .any(|(_, id, reason)| id == &root && reason == "pr_review_verdict_applied")
+        );
+        let repeated = apply_review_verdict_proposal_with(
+            &db,
+            &proposal.id,
+            &checker,
+            &|_| vec![],
+            &ReviewVerdictExperiments::default(),
+        )
+        .unwrap();
+        assert!(
+            repeated.changed_pr.is_none(),
+            "an already committed verdict does not wake again"
+        );
     }
 
     /// Counts the GitHub head lookups a sweep pass makes.

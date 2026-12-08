@@ -1248,14 +1248,23 @@ fn sweep_entry_point_applies_every_proposed_verdict_and_skips_already_applied_on
         "batch 3's proposal must already be applied before the sweep runs"
     );
 
-    let stats = apply_pending(
+    let mut stats = apply_pending(
         &db,
         &FakePrStateChecker::always(PrOpenState::Open).with_head_sha("head-sha"),
     )
     .unwrap();
+    let mut changed: Vec<_> = std::mem::take(&mut stats.changed_prs)
+        .into_iter()
+        .map(|p| p.work_item_id)
+        .collect();
+    changed.sort();
+    let mut expected = vec![clean_root.id.clone(), findings_root.id.clone()];
+    expected.sort();
+    assert_eq!(changed, expected, "only committed verdicts publish readiness changes");
     assert_eq!(
         stats,
         ReviewVerdictApplyStats {
+            changed_prs: Vec::new(),
             attentions: Vec::new(),
             applied: 2,
             failed: 0,
@@ -1717,6 +1726,7 @@ fn persistent_not_applying_bail_files_attention_once_and_is_not_counted_applied(
     assert_eq!(
         stats,
         ReviewVerdictApplyStats {
+            changed_prs: Vec::new(),
             attentions: Vec::new(),
             applied: 0,
             failed: 0,
@@ -1748,6 +1758,7 @@ fn sweep_does_not_list_an_already_superseded_proposal() {
     assert_eq!(
         stats,
         ReviewVerdictApplyStats {
+            changed_prs: Vec::new(),
             attentions: Vec::new(),
             applied: 0,
             failed: 0,
@@ -1885,10 +1896,19 @@ fn sweep_counts_a_proposal_superseded_during_apply() {
         db: db.clone(),
         proposal_id: first.proposal.id,
     };
-    let stats = apply_pending(&db, &checker).unwrap();
+    let mut stats = apply_pending(&db, &checker).unwrap();
+    let mut changed: Vec<_> = std::mem::take(&mut stats.changed_prs)
+        .into_iter()
+        .map(|p| p.work_item_id)
+        .collect();
+    changed.sort();
+    let mut expected = vec![applied_root.id.clone()];
+    expected.sort();
+    assert_eq!(changed, expected, "only committed verdicts publish readiness changes");
     assert_eq!(
         stats,
         ReviewVerdictApplyStats {
+            changed_prs: Vec::new(),
             attentions: Vec::new(),
             applied: 1,
             failed: 0,

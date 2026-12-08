@@ -1660,6 +1660,7 @@ impl ServerState {
         let publisher_impl = Arc::new(
             BrokerExecutionPublisher::builder()
                 .work_db(work_db.clone())
+                .event_bus(event_bus.clone())
                 .topic_broker(topic_broker.clone())
                 .work_revision(work_revision.clone())
                 .metrics(metrics_registry.clone())

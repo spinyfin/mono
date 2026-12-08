@@ -1235,6 +1235,9 @@ impl WorkerCompletionHandler {
         self.publisher
             .publish_work_item_changed(&product_id, &work_item_id, publish_reason)
             .await;
+        if !merged && !binding_mismatch {
+            self.publisher.request_pr_reconcile(&pr_url).await;
+        }
         self.spawn_ci_repair_bandaid_fill(&completion.execution, &pr_url);
         // Doc-link auto-population. Two independent pointers:
         //  - every leaf work item -> the TASK's own `doc_*` pointer
