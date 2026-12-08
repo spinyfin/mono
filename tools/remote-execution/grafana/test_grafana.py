@@ -90,6 +90,31 @@ class DashboardsTest(unittest.TestCase):
         for panel in (latency, probe):
             self.assertNotIn("decimals", panel["fieldConfig"]["defaults"])
 
+    def test_sub_millisecond_histogram_durations_have_visible_labels(self):
+        for name, panel_ids in (
+            ("nativelink-overview.json", (123,)),
+            ("nativelink-workers.json", (9, 10, 11)),
+        ):
+            for panel_id in panel_ids:
+                with self.subTest(dashboard=name, panel_id=panel_id):
+                    panel = next(p for p in self.bundle[name]["panels"] if p["id"] == panel_id)
+                    defaults = panel["fieldConfig"]["defaults"]
+                    self.assertEqual("dtdurations", defaults["unit"])
+                    self.assertEqual([{
+                        "type": "range",
+                        "options": {
+                            "from": 1e-9,
+                            "to": 0.000999999,
+                            "result": {"text": "<1 ms"},
+                        },
+                    }], defaults["mappings"])
+                    bounds = defaults["mappings"][0]["options"]
+                    for seconds in (0.0005, 0.0009, 0.00099):
+                        self.assertLessEqual(bounds["from"], seconds)
+                        self.assertLessEqual(seconds, bounds["to"])
+                    self.assertGreater(bounds["from"], 0)
+                    self.assertLess(bounds["to"], 0.001)
+
     def test_decimal_duration_regressions_are_rejected(self):
         for unit in ("s", "m", "ms"):
             for config in (

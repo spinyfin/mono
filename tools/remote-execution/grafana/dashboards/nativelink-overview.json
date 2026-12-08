@@ -386,6 +386,18 @@
             "spanNulls": false
           },
           "decimals": 1,
+          "mappings": [
+            {
+              "options": {
+                "from": 1e-9,
+                "result": {
+                  "text": "<1 ms"
+                },
+                "to": 0.000999999
+              },
+              "type": "range"
+            }
+          ],
           "unit": "dtdurations"
         }
       },
