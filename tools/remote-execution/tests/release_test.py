@@ -1946,6 +1946,72 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
             self._uuid_patch.start()
         instance.stop.assert_not_called()
 
+    def test_run_verification_emits_verdict_when_cleanup_leaves_job_loaded(self):
+        script_path = SOURCE / "verify-launchdaemon-network.py"
+        spec = importlib.util.spec_from_file_location(
+            "verify_launchdaemon_network_leftover", script_path
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        home = self.root / "lnp-home-run"
+        (home / "nativelink").mkdir(parents=True)
+        ok_endpoints = [
+            {"port": "50051", "ok": True, "errno": 0, "http_status": "HTTP/1.1 200 OK"},
+            {"port": "50061", "ok": True, "errno": 0, "http_status": ""},
+        ]
+        blocked_endpoints = [
+            {"port": "50051", "ok": False, "errno": errno.EHOSTUNREACH, "error": "No route to host"},
+            {"port": "50061", "ok": False, "errno": errno.EHOSTUNREACH, "error": "No route to host"},
+        ]
+        case_results = {
+            "agent_user": {"uid": 501, "euid": 501, "endpoints": blocked_endpoints},
+            "daemon_root": {"uid": 0, "euid": 0, "endpoints": ok_endpoints},
+            "daemon_user": {"uid": 501, "euid": 501, "endpoints": ok_endpoints},
+        }
+
+        def fake_compile(stage_dir, _identifier, **_kwargs):
+            binary = Path(stage_dir) / "probe"
+            binary.write_bytes(b"fake-probe")
+            return binary
+
+        def fake_run_case(case, _gid, **_kwargs):
+            return case_results[case["name"]]
+
+        def still_loaded(argv, **_kwargs):
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        real_mkdtemp = tempfile.mkdtemp
+
+        def fake_mkdtemp(prefix="nl-lnp-probe.", dir=None):
+            return real_mkdtemp(prefix=prefix, dir=self.root)
+
+        with patch.object(mod.platform, "system", return_value="Darwin"), \
+             patch.object(mod.os, "geteuid", return_value=0), \
+             patch.object(mod.os, "chown"), \
+             patch.object(mod, "compile_probe", side_effect=fake_compile), \
+             patch.object(mod.tempfile, "mkdtemp", side_effect=fake_mkdtemp), \
+             patch.object(mod, "resolve_target_user",
+                          return_value=("brianduff", 501, 20, home)), \
+             patch.object(mod, "_run_case", side_effect=fake_run_case), \
+             patch.object(mod.time, "sleep"), \
+             patch.object(mod.subprocess, "run", side_effect=still_loaded):
+            with contextlib.redirect_stdout(io.StringIO()) as out, \
+                 contextlib.redirect_stderr(io.StringIO()) as err:
+                code = mod.main([])
+        stdout = out.getvalue()
+        stderr = err.getvalue()
+        self.assertEqual(code, 1)
+        self.assertIn("VERDICT: PREMISE_CONFIRMED", stdout)
+        report = json.loads(stdout.split("\nVERDICT:", 1)[0])
+        self.assertEqual(report["verdict"], "PREMISE_CONFIRMED")
+        self.assertTrue(report["leftover_targets"])
+        for target in report["leftover_targets"]:
+            self.assertIn(f"sudo launchctl bootout {target}", stderr)
+            self.assertIn(
+                f"throwaway launchd job still loaded after cleanup: {target}", stderr
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

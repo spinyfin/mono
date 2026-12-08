@@ -453,6 +453,17 @@ def _run_case(case, owner_gid, runner=subprocess.run, sleep=time.sleep):
     )
 
 
+class LeftoverLaunchdJobsError(RuntimeError):
+    """Throwaway probe jobs remained loaded after cleanup."""
+
+    def __init__(self, leftover_targets):
+        self.leftover_targets = list(leftover_targets)
+        super().__init__(
+            "throwaway launchd jobs still loaded after cleanup: "
+            + ", ".join(self.leftover_targets)
+        )
+
+
 def cleanup_plan(steps, runner=subprocess.run, sleep=time.sleep):
     """Unload throwaway launchd jobs and delete plists and stage_dir.
 
@@ -479,13 +490,13 @@ def cleanup_plan(steps, runner=subprocess.run, sleep=time.sleep):
             print(f"throwaway launchd job still loaded after cleanup: {target}",
                   file=sys.stderr)
             print(f"sudo launchctl bootout {target}", file=sys.stderr)
-        raise RuntimeError(
-            "throwaway launchd jobs still loaded after cleanup: " + ", ".join(leftover)
-        )
+        raise LeftoverLaunchdJobsError(leftover)
 
 
 def run_verification(hub_host=DEFAULT_HUB_HOST, specs=DEFAULT_SPECS, explicit_user=None,
-                     runner=subprocess.run, sleep=time.sleep):
+                     runner=None, sleep=None):
+    runner = subprocess.run if runner is None else runner
+    sleep = time.sleep if sleep is None else sleep
     if platform.system() != "Darwin":
         raise RuntimeError("verify-launchdaemon-network.py requires macOS")
     if os.geteuid() != 0:
@@ -505,6 +516,7 @@ def run_verification(hub_host=DEFAULT_HUB_HOST, specs=DEFAULT_SPECS, explicit_us
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
     }
     report = None
+    leftover_targets = []
     try:
         steps["user_out"].mkdir(parents=True, exist_ok=True)
         os.chown(steps["user_out"], uid, gid)
@@ -537,9 +549,14 @@ def run_verification(hub_host=DEFAULT_HUB_HOST, specs=DEFAULT_SPECS, explicit_us
             signal.signal(sig, handler)
         try:
             cleanup_plan(steps, runner=runner, sleep=sleep)
+        except LeftoverLaunchdJobsError as err:
+            if report is not None:
+                leftover_targets = err.leftover_targets
         except Exception:
             if report is not None:
                 raise
+    if leftover_targets:
+        report = {**report, "leftover_targets": leftover_targets}
     return report
 
 
@@ -603,6 +620,8 @@ def main(argv=None):
     report = run_verification(hub_host=args.hub_host, specs=specs, explicit_user=args.user)
     print(json.dumps(report, indent=2))
     print(f"\nVERDICT: {report['verdict']} — {report['detail']}")
+    if report.get("leftover_targets"):
+        return 1
     return 0 if report["verdict"] == "PREMISE_CONFIRMED" else 1
 
 
