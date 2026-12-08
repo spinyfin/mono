@@ -21,6 +21,8 @@ pub struct CachedProjection {
 }
 
 impl CachedProjection {
+    /// Retained facts, without merge popover prose. Public responses rebuild
+    /// that presentation from these same facts on their response copy.
     pub fn tree(&self) -> &WorkTree {
         self.model.tree()
     }
@@ -70,11 +72,12 @@ impl WorkDb {
             Some(model) if model.model.revision() > revision || model.model.revision() + 1 < first => "journal_gap",
             Some(model) => match incremental(&conn, model, revision, now)? {
                 Ok(count) => {
-                    let tree = model.tree().clone();
+                    let mut tree = model.tree().clone();
                     trace.set_items(tree.tasks.len() + tree.chores.len());
                     if !retainable(&tree, model.retained_bytes) {
                         *projection = None;
                     }
+                    crate::merge_popover::attach(&mut tree.tasks, &mut tree.chores);
                     return Ok((tree, Refresh::Incremental(count)));
                 }
                 Err(reason) => reason,
@@ -105,10 +108,16 @@ impl WorkDb {
         // Three bytes cover the changing comma counts in tasks, chores and
         // runtimes. Updating each record's size plus one then stays a
         // conservative bound (within six bytes) even across empty lanes.
-        let retained_bytes = serde_json::to_vec(&tree)?.len() + 3;
-        *projection = if retainable(&tree, retained_bytes) {
+        // Keep facts in the cache, and render pure merge prose on response
+        // copies. The byte bound measures what is actually retained.
+        let mut retained = tree.clone();
+        for card in retained.tasks.iter_mut().chain(&mut retained.chores) {
+            card.merge_popover_status = None;
+        }
+        let retained_bytes = serde_json::to_vec(&retained)?.len() + 3;
+        *projection = if retainable(&retained, retained_bytes) {
             Some(CachedProjection {
-                model: Projection::snapshot(revision, tree.clone()),
+                model: Projection::snapshot(revision, retained),
                 validity,
                 selection: done_sections.cloned(),
                 selective_index,
@@ -220,11 +229,17 @@ fn incremental(
     } else {
         (affected.clone(), None, None)
     };
-    let patch = if read_ids.is_empty() {
+    let mut patch = if read_ids.is_empty() {
         board_patch::WorkRuntimePatch::default()
     } else {
         board_patch::read_cards(conn, &product, &read_ids, &[], now)?
     };
+    for entry in &mut patch.items {
+        match &mut entry.item {
+            WorkItem::Task(task) | WorkItem::Chore(task) => task.merge_popover_status = None,
+            _ => unreachable!("board patch contains only cards"),
+        }
+    }
     let mut removed_bytes = serde_json::to_vec(&model.tree().dependencies)?.len()
         + serde_json::to_vec(&model.tree().done_sections)?.len()
         + serde_json::to_vec(&model.tree().dependency_refs)?.len();

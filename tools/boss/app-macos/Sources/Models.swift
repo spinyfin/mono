@@ -135,6 +135,7 @@ struct WorkTask: Identifiable, Hashable {
     /// Engine-derived merge-blocking state (conflict, queue rejection, or
     /// blocked merge intent). Mirrors `Task.merge_blocking_state`.
     var mergeBlockingState: WorkMergeBlockingState? = nil
+    var mergePopoverStatus: WorkMergePopoverStatus? = nil
     /// Raw GitHub mergeability at last poll, independent of CI, review, and
     /// merge-queue state. One of `"mergeable"`, `"conflicting"`, or
     /// `"unknown"`; `nil` until the first probe completes. This is the only
@@ -1086,5 +1087,20 @@ struct WorkCiFailureClassification: Hashable, Identifiable {
                 displaySummary: obj["display_summary"] as? String
             )
         }
+    }
+}
+
+/// Complete engine-authored popover; no local diagnostic lines are appended.
+struct WorkMergePopoverStatus: Hashable {
+    var summary: String
+    var detail: String
+    var tone: String
+
+    static func parse(_ payload: Any?) -> Self? {
+        guard let object = payload as? [String: Any],
+              let summary = object["summary"] as? String,
+              let detail = object["detail"] as? String,
+              let tone = object["tone"] as? String else { return nil }
+        return Self(summary: summary, detail: detail, tone: tone)
     }
 }

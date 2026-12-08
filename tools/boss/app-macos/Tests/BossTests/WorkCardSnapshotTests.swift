@@ -88,6 +88,7 @@ final class WorkCardSnapshotTests: XCTestCase {
         "mergeQueueDetail",
         "mergeIntent",
         "mergeBlockingState",
+        "mergePopoverStatus",
         "prMergeableState",
         "conflictResolutionDeferred",
         "reviewGuideLifecycle",
@@ -1037,6 +1038,18 @@ final class WorkCardSnapshotTests: XCTestCase {
                 mutate: {
                     var t = $0
                     t.mergeIntent = WorkMergeIntent(status: "needs_review", detail: "The PR changed.")
+                    return t
+                }
+            ),
+            Case(
+                name: "mergePopoverStatus",
+                context: review,
+                base: { Self.makeTask(id: "task_1", status: "in_review", prURL: "https://github.com/x/y/pull/4") },
+                mutate: {
+                    var t = $0
+                    t.mergePopoverStatus = WorkMergePopoverStatus(
+                        summary: "Merge: resolving conflicts", detail: "Boss is fixing the conflict.", tone: "progress"
+                    )
                     return t
                 }
             ),

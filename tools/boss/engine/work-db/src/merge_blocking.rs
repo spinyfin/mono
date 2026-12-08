@@ -1315,6 +1315,13 @@ mod tests {
             blocking.next_step.as_deref(),
             Some("Boss is resolving the conflict automatically.")
         );
+        let popover = item.merge_popover_status.as_ref().unwrap();
+        assert_eq!(popover.summary, "Merge: resolving conflicts");
+        assert!(!popover.detail.contains("Your action"));
+        let boss_protocol::WorkItem::Chore(single) = db.get_work_item(&chore_id).unwrap() else {
+            panic!("expected a chore");
+        };
+        assert_eq!(single.merge_popover_status, item.merge_popover_status);
     }
 
     #[test]

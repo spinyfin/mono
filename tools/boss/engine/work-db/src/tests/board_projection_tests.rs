@@ -21,10 +21,67 @@ pub(super) fn check(db: &WorkDb, product: &str, model: &mut Option<Projection>, 
         serde_json::to_value(db.get_work_tree_at(product, now).unwrap()).unwrap()
     );
     if let Some(model) = model {
-        let actual = serde_json::to_vec(&tree).unwrap().len();
+        let actual = serde_json::to_vec(model.tree()).unwrap().len();
         assert!((actual..=actual + 6).contains(&model.retained_bytes));
     }
     refresh
+}
+
+#[test]
+fn merge_prose_is_rendered_on_responses_and_not_retained_in_the_cache() {
+    let db = WorkDb::open(temp_db_path("projection-merge-prose")).unwrap();
+    let product = make_revision_product(&db, "merge-prose");
+    let root = make_in_review_chore(&db, &product, "https://github.com/example/repo/pull/42");
+    let mut model = None;
+    for expected in [
+        Refresh::Snapshot("cold"),
+        Refresh::Incremental(1),
+        Refresh::Incremental(0),
+    ] {
+        if expected == Refresh::Incremental(1) {
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE tasks SET pr_mergeable_state = 'conflicting' WHERE id = ?1",
+                    [&root],
+                )
+                .unwrap();
+        }
+        let (tree, refresh) = db
+            .refresh_board_projection(
+                &product,
+                &mut model,
+                &mut PopulationTrace::disabled(),
+                &BoardCaches::default(),
+                100,
+            )
+            .unwrap();
+        assert_eq!(refresh, expected);
+        assert!(
+            tree.chores
+                .iter()
+                .find(|card| card.id == root)
+                .unwrap()
+                .merge_popover_status
+                .is_some()
+        );
+        assert_eq!(
+            serde_json::to_value(&tree).unwrap(),
+            serde_json::to_value(db.get_work_tree_at(&product, 100).unwrap()).unwrap()
+        );
+        let cached = model.as_ref().unwrap();
+        assert!(
+            cached
+                .tree()
+                .tasks
+                .iter()
+                .chain(&cached.tree().chores)
+                .all(|card| card.merge_popover_status.is_none())
+        );
+        let actual = serde_json::to_vec(cached.tree()).unwrap().len();
+        assert!((actual..=actual + 6).contains(&cached.retained_bytes));
+        assert!(serde_json::to_vec(&tree).unwrap().len() > cached.retained_bytes);
+    }
 }
 
 #[test]

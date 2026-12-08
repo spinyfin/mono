@@ -6,6 +6,39 @@ import os
 
 @MainActor
 final class WorkCardStatusTests: XCTestCase {
+    func testEngineMergeStatusReplacesIndependentDiagnostics() {
+        var card = task()
+        card.prMergeableState = "conflicting"
+        card.aiReviewState = "stale"
+        card.lastReviewedSha = "dec161c"
+        card.mergePopoverStatus = WorkMergePopoverStatus.parse([
+            "summary": "Merge: resolving conflicts",
+            "detail": "Boss is fixing the merge conflict. You do not need to do anything yet.",
+            "tone": "progress"
+        ])
+        let merge = status(card, .merge, context: .init(column: .review, showsConflictClearedBadge: true))
+        XCTAssertEqual(merge.summary, "Merge: resolving conflicts")
+        XCTAssertEqual(merge.detail, card.mergePopoverStatus?.detail)
+        XCTAssertEqual(merge.tone, .progress)
+        XCTAssertNil(merge.shaComparison)
+        XCTAssertNil(merge.findingSummary)
+        XCTAssertEqual(merge.link?.absoluteString, card.prURL)
+    }
+
+    func testCompletedCardDoesNotReassembleHistoricalMergeDiagnostics() {
+        var card = task()
+        card.lastReviewedSha = "dec161c"
+        card.aiReviewState = "stale"
+        card.mergeIntent = WorkMergeIntent(status: "active", approvedHeadSha: "0610e17")
+        for state in ["done", "archived"] {
+            card.status = state
+            let merge = status(card, .merge, context: .init(column: .done, showsConflictClearedBadge: true))
+            XCTAssertEqual(merge.summary, "Merge: see pull request")
+            XCTAssertEqual(merge.detail, "Open the pull request to check its final merge status.")
+            XCTAssertNil(merge.shaComparison)
+        }
+    }
+
     func testStatusPalette() {
         XCTAssertEqual(WorkCardStatus.Tone.good.color, .green)
         XCTAssertEqual(WorkCardStatus.Tone.progress.color, .blue)
@@ -402,7 +435,7 @@ final class WorkCardStatusTests: XCTestCase {
         task.mergeBlockingState = nil
         task.mergeQueueState = nil
         task.status = "done"
-        XCTAssertEqual(status(task, .merge).summary, "Merge: no conflicts", "Closing a work item does not prove a PR merged")
+        XCTAssertEqual(status(task, .merge).summary, "Merge: see pull request", "Closing a work item does not prove a PR merged")
     }
 
     func testWorkerIdentityActivityAndExit() {
