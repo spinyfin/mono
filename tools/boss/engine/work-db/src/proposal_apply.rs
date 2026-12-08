@@ -1046,12 +1046,10 @@ fn apply_deferred_scope(tx: &Transaction<'_>, execution_id: &str, payload_json: 
         marker_line,
         epoch,
     )?;
-    Ok(ApplyOutcome {
-        applied_ref: recorded.attention_id,
-        post_commit_audit_line: Some(recorded.audit_line),
-        review_batch_quorum_outcome: None,
-        pending_events: PendingEvents::new(),
-    })
+    Ok(ApplyOutcome::builder()
+        .maybe_applied_ref(recorded.attention_id)
+        .post_commit_audit_line(recorded.audit_line)
+        .build())
 }
 
 /// `followup_task` is [`ProposalApplyPolicy::Gated`] — task creation always
