@@ -222,8 +222,9 @@ class Installation:
         actual = capacity(self.host, (self.root / self.config).read_bytes(),
                           self.service.read_bytes() if self.mac else b"")
         expected = (self.host["slots"], self.host["store_cap"], self.host["data"])
+        actual_slots, actual_cap, actual_path = actual
+        self._installed_slots = actual_slots
         if actual != expected:
-            actual_slots, actual_cap, actual_path = actual
             expected_slots, expected_cap, expected_path = expected
             last = self._last_deployed_capacity()
             # A hosts.json slot/cap change is a planned config update when the
@@ -248,7 +249,7 @@ class Installation:
         if self.mac and binary != self.root / "nativelink":
             raise RuntimeError("Install the Mac baseline at its stable nativelink path first")
         self._bootstrap_baseline = self._verify_active_binary(binary)
-        self.scheduler.worker(self.host)
+        self.scheduler.worker(self.host, expected_slots=self._installed_slots)
         if not self.mac and not os.access(self.root / "action-sandbox.sh", os.X_OK):
             raise RuntimeError("Linux action sandbox is missing")
         self.print_config_diff()
@@ -365,6 +366,15 @@ class Installation:
                 pass
         return self.release / "release-probe"
 
+    def _snapshot_slots(self, snapshot):
+        directory = Path(snapshot["directory"])
+        service = (directory / "service").read_bytes() if self.mac else b""
+        return capacity(self.host, (directory / self.config).read_bytes(), service)[0]
+
+    def _live_slots(self):
+        return capacity(self.host, (self.root / self.config).read_bytes(),
+                        self.service.read_bytes() if self.mac else b"")[0]
+
     def recover(self, snapshot, probe_release=None):
         is_bootstrap = bool(snapshot.get("bootstrap")) and self._can_bootstrap()
         directory = self.check_snapshot(snapshot, allow_bootstrap=is_bootstrap)
@@ -375,20 +385,24 @@ class Installation:
                 f"(sha256={snapshot['files']['nativelink']}) without signature verification",
                 file=sys.stderr, flush=True,
             )
-        # Drain the candidate if it registered. A disconnected/unhealthy
-        # candidate still needs replacement; never proceed to another host.
+        restored_slots = self._snapshot_slots(snapshot)
+        # Drain the candidate if it registered. It may still report the
+        # candidate's declared slots; the restored worker reports the snapshot.
+        pending_slots = (self.host["slots"], restored_slots)
         old_id = ""
         try:
-            worker = self.scheduler.worker(self.host)
+            worker = self.scheduler.worker(self.host, expected_slots=pending_slots)
             old_id = worker["id"]
             if not worker["is_draining"]:
-                self.scheduler.drain(self.host)
+                self.scheduler.drain(self.host, expected_slots=pending_slots)
         except (RuntimeError, OSError) as error:
             print(f"Recovery after scheduler failure: {error}", flush=True)
         self.stop()
         self.write_installation(directory, verify_signature=not is_bootstrap)
         self.start()
-        self.scheduler.healthy(self.host, self.recovery_probe(probe_release), old_id)
+        self.scheduler.healthy(
+            self.host, self.recovery_probe(probe_release), old_id,
+            expected_slots=restored_slots)
 
     def deploy(self):
         manifest = self.preflight()
@@ -409,10 +423,10 @@ class Installation:
         self.state["pending_release"] = str(self.release)
         save(self.state_path, self.state)
         try:
-            old_id = self.scheduler.drain(self.host)
+            old_id = self.scheduler.drain(self.host, expected_slots=self._installed_slots)
         except BaseException as error:
             try:
-                worker = self.scheduler.worker(self.host)
+                worker = self.scheduler.worker(self.host, expected_slots=self._installed_slots)
                 released = not worker["is_draining"] and not worker.get("is_paused", False)
             except (RuntimeError, OSError):
                 released = False
@@ -507,7 +521,8 @@ class Installation:
                 )
                 self._verify_installed_matches_release(committed_release)
                 self.scheduler.healthy(
-                    self.host, self.recovery_probe(str(committed_release)), ""
+                    self.host, self.recovery_probe(str(committed_release)), "",
+                    expected_slots=self._live_slots(),
                 )
                 print(
                     f"recover_pending on {self.host['name']}: committed bootstrap release "
@@ -539,7 +554,9 @@ class Installation:
                         f"baseline {binary} before snapshot creation",
                         file=sys.stderr, flush=True,
                     )
-            self.scheduler.healthy(self.host, self.recovery_probe(self.state.get("release")), "")
+            self.scheduler.healthy(
+                self.host, self.recovery_probe(self.state.get("release")), "",
+                expected_slots=self._live_slots())
 
     def cleanup(self):
         keep = (self.state.get("previous") or {}).get("directory")

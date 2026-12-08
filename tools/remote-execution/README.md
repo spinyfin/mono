@@ -659,11 +659,12 @@ The hub is a system unit with that protection. Under the user manager it ran at 
 
 The old user unit stays at `~/.config/systemd/user/nativelink-macos-hub.service`, disabled, for rollback only: disable the system unit (`sudo systemctl disable --now nativelink-macos-hub.service`), then enable the user one as `bduff`; the system unit's header comment has the exact commands. Never enable both.
 
-The Linux worker's files on `headcrash` install the same way (a changed file is a no-op when identical; a restart is a separate, deliberate step: see the Linux runbook, "Restarting"). Slot count is rendered from `hosts.json` and deploys through the gated NativeLink worker release; copying `worker.json5` by hand is not the path that changes slots.
+The Linux worker's files on `headcrash` install the same way (a changed file is a no-op when identical; a restart is a separate, deliberate step: see the Linux runbook, "Restarting"). Slot count is rendered from `hosts.json` and deploys through the gated NativeLink worker release. Do not copy `worker.json5` in this update: a hand copy would install the new slot count at the next worker restart, outside that gate. First-time provisioning of a host may copy `worker.json5` once; after that, slots stay in `hosts.json`.
+
+Install `memory.conf` and run `systemctl --user daemon-reload` before the slot rollout is approved, so the 36G cap is in effect when the worker starts the new slot count.
 
 ```sh
 W=$REPO/headcrash-worker
-copy_if_changed "$W/worker.json5" ~/nativelink/worker.json5 644
 copy_if_changed "$W/nativelink-worker.service" ~/.config/systemd/user/nativelink-worker.service 644
 mkdir -p ~/.config/systemd/user/nativelink-worker.service.d
 copy_if_changed "$W/nativelink-worker.service.d/60-v1.8.conf" ~/.config/systemd/user/nativelink-worker.service.d/60-v1.8.conf 644
@@ -671,7 +672,7 @@ copy_if_changed "$W/nativelink-worker.service.d/memory.conf" ~/.config/systemd/u
 systemctl --user daemon-reload
 ```
 
-Host-only systemd drop-ins (system units, previously hand-written as `/etc/systemd/system/<unit>.service.d/50-coordinator.conf`) are versioned under `headcrash-worker/host/`. Copy them, then `sudo systemctl daemon-reload`. Restarting each unit is a separate, deliberate step.
+Host-only systemd drop-ins for headcrash system units live under `headcrash-worker/host/` as `/etc/systemd/system/<unit>.service.d/50-coordinator.conf`. Copy them, then `sudo systemctl daemon-reload`. Restarting each unit is a separate, deliberate step.
 
 ```sh
 HOST=$W/host

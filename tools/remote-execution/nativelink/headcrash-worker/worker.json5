@@ -57,12 +57,10 @@
         // byte-identical copy of the one on the other Linux workers.
         entrypoint: "/home/bduff/nativelink/action-sandbox.sh",
         additional_environment: { NL_ACTION_DIRECTORY: "action_directory" },
-        // Slots, sized by RAM (~61 GiB here, shared with the macOS hub,
-        // Buildkite and observability), not by the 24 threads. 16 since the
-        // iGPU reservation was released (2026-12-07): the 36G MemoryMax drop-in
-        // caps the worker; about 2.25 GB per slot. Keep the two numbers equal.
-        // release/config.py substitutes each Linux host's hosts.json slots
-        // for these two fields; do not assume the template literal is 12.
+        // Slots, sized by RAM under the 36G MemoryMax drop-in (about 2.25 GB
+        // per slot on this host, which shares ~61 GiB with the hub, Buildkite
+        // and observability). Keep the two numbers equal. release/config.py
+        // substitutes each Linux host's hosts.json slots into these fields.
         max_inflight_tasks: 16,
         platform_properties: {
           cpu_count: { values: ["16"] },

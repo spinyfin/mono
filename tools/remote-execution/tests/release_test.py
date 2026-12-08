@@ -128,6 +128,13 @@ class ReleaseTests(unittest.TestCase):
                                  re.sub(r"//[^\n]*", "", text))
                 self.assertNotIn(f'cpu_count: {{ values: ["{template_slots[1]}"] }}', text)
 
+    def test_linux_slot_render_rejects_duplicate_fields(self):
+        template = (SOURCE / "headcrash-worker/worker.json5").read_text()
+        with self.assertRaisesRegex(ValueError, "once"):
+            config._replace_linux_slots(template + "\nmax_inflight_tasks: 1\n", 18)
+        with self.assertRaisesRegex(ValueError, "once"):
+            config._replace_linux_slots("// max_inflight_tasks: 12\n" + template, 16)
+
     def test_artifacts_verify_roundtrip_and_idempotent_stage(self):
         archive, release = self.package()
         bundle.unpack(archive, bundle.digest(archive), release)
@@ -176,13 +183,44 @@ class ReleaseTests(unittest.TestCase):
         instance.start = Mock()
         return instance
 
-    def linux_transaction(self):
+    def scheduler_worker_row(self, host_name, slots, worker_id, draining=False, running=0,
+                             paused=False):
+        return {
+            "id": worker_id,
+            "max_inflight_tasks": slots,
+            "is_paused": paused,
+            "is_draining": draining,
+            "running_actions": running,
+            "platform_properties": {"worker-host": host_name},
+        }
+
+    def live_scheduler(self, rows):
+        scheduler = health.Scheduler("http://127.0.0.1:50071")
+
+        def workers():
+            return [copy.deepcopy(row) for row in rows]
+
+        def set_drain(worker_id, enabled):
+            for row in rows:
+                if row["id"] == worker_id:
+                    row["is_draining"] = bool(enabled)
+                    if enabled:
+                        row["running_actions"] = 0
+
+        scheduler.workers = workers
+        scheduler.set_drain = set_drain
+        return scheduler
+
+    def linux_transaction(self, slots=None, scheduler=None):
         _, release = self.package(version="1-" + "d" * 40, platform="linux-x86_64")
         host = copy.deepcopy(next(h for h in self.fleet["hosts"] if h["name"] == "headcrash"))
         host["home"] = str(self.root / "linux-home")
-        service = Mock()
-        service.worker.return_value = {"id": "old", "is_draining": False}
-        service.drain.return_value = "old"
+        if slots is not None:
+            host["slots"] = slots
+        service = scheduler or Mock()
+        if scheduler is None:
+            service.worker.return_value = {"id": "old", "is_draining": False}
+            service.drain.return_value = "old"
         instance = install.Installation(release, host, "ABCDE12345", service)
         instance.root.mkdir(parents=True)
         for name, data in config.render(host, SOURCE).items():
@@ -293,6 +331,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("preflight planned capacity update on headcrash", output)
         self.assertIn("max_inflight_tasks: 16", output)
         self.assertIn("max_inflight_tasks: 18", output)
+        nxt.scheduler.worker.assert_called_with(nxt.host, expected_slots=16)
         nxt.stop.assert_not_called()
 
     def test_planned_mac_slot_change_is_preflight_config_update(self):
@@ -341,6 +380,120 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "drift"):
             moved_inst.preflight()
         instance.stop.assert_not_called()
+
+    def test_fleet_ready_allows_installed_or_declared_slots(self):
+        host = copy.deepcopy(next(h for h in self.fleet["hosts"] if h["name"] == "headcrash"))
+        host["installed_slots"] = 12
+        host["slots"] = 16
+        rows = [self.scheduler_worker_row("headcrash", 12, "old")]
+        scheduler = self.live_scheduler(rows)
+        controller.fleet_ready(scheduler, [host])
+        rows[0] = self.scheduler_worker_row("headcrash", 16, "new")
+        controller.fleet_ready(scheduler, [host])
+        rows[0] = self.scheduler_worker_row("headcrash", 11, "drift")
+        with self.assertRaisesRegex(RuntimeError, "Slot drift"):
+            controller.fleet_ready(scheduler, [host])
+
+    def _headcrash_16_over_12(self, scheduler):
+        installed = self.linux_transaction(slots=12)
+        installed.deploy()
+        host = copy.deepcopy(installed.host)
+        host["slots"] = 16
+        rel = self.staged_release(host, "2-" + "e" * 40, "next-16")
+        nxt = install.Installation(rel, host, "ABCDE12345", scheduler)
+        nxt.signature = Mock()
+        nxt.stop = Mock()
+        nxt.start = Mock()
+        nxt.active_binary = Mock(return_value=installed.root / "nativelink")
+        return installed, nxt, host, rel
+
+    def test_planned_12_to_16_deploy_with_real_scheduler(self):
+        rows = [self.scheduler_worker_row("headcrash", 12, "old")]
+        scheduler = self.live_scheduler(rows)
+        installed, nxt, host, _rel = self._headcrash_16_over_12(scheduler)
+
+        def start():
+            rows[0] = self.scheduler_worker_row("headcrash", 16, "new")
+
+        nxt.start.side_effect = start
+        with patch.object(health.subprocess, "run"):
+            nxt.deploy()
+        text = re.sub(r"//[^\n]*", "", (installed.root / "worker.json5").read_text())
+        self.assertIn("max_inflight_tasks: 16", text)
+        self.assertNotIn("max_inflight_tasks: 12", text)
+        self.assertEqual(json.loads(installed.state_path.read_text())["version"], "2-" + "e" * 40)
+
+    def test_failed_12_to_16_deploy_restores_installed_slots(self):
+        rows = [self.scheduler_worker_row("headcrash", 12, "old")]
+        scheduler = self.live_scheduler(rows)
+        installed, nxt, _host, _rel = self._headcrash_16_over_12(scheduler)
+        starts = []
+
+        def start():
+            starts.append(1)
+            if len(starts) == 1:
+                rows[0] = self.scheduler_worker_row("headcrash", 16, "new")
+            else:
+                rows[0] = self.scheduler_worker_row("headcrash", 12, "restored")
+
+        nxt.start.side_effect = start
+        probes = []
+
+        def probe(*_args, **_kwargs):
+            probes.append(1)
+            if len(probes) == 1:
+                raise subprocess.CalledProcessError(1, "probe")
+
+        with patch.object(health.subprocess, "run", side_effect=probe):
+            with self.assertRaises(install.RestoredAfterFailure):
+                nxt.deploy()
+        text = re.sub(r"//[^\n]*", "", (installed.root / "worker.json5").read_text())
+        self.assertIn("max_inflight_tasks: 12", text)
+        self.assertNotIn("max_inflight_tasks: 16", text)
+        saved = json.loads(installed.state_path.read_text())
+        self.assertNotIn("pending", saved)
+        self.assertEqual(saved["version"], "1-" + "d" * 40)
+
+    def test_rollout_and_deploy_12_to_16_with_real_scheduler(self):
+        rows = [
+            self.scheduler_worker_row("headcrash", 12, "hc-old"),
+            self.scheduler_worker_row("empiricist", 20, "em"),
+        ]
+        scheduler = self.live_scheduler(rows)
+        installed, nxt, host, rel = self._headcrash_16_over_12(scheduler)
+        host["installed_slots"] = 12
+        other = copy.deepcopy(next(h for h in self.fleet["hosts"] if h["name"] == "empiricist"))
+        other["installed_slots"] = other["slots"]
+        transport = Mock()
+
+        def start():
+            rows[0] = self.scheduler_worker_row("headcrash", 16, "hc-new")
+
+        nxt.start.side_effect = start
+
+        def install_cmd(target, command, release, team, pending_release=None):
+            if target["name"] != "headcrash":
+                return
+            if command == "preflight":
+                nxt.preflight()
+                return
+            if command == "deploy":
+                with patch.object(health.subprocess, "run"):
+                    nxt.deploy()
+
+        transport.install.side_effect = install_cmd
+        state = self.root / "pending.json"
+        controller.rollout(
+            [host, other],
+            {host["name"]: rel, other["name"]: Path("/release-em")},
+            transport, scheduler, "ABCDE12345", state)
+        self.assertFalse(state.exists())
+        self.assertEqual(host["installed_slots"], 16)
+        text = re.sub(r"//[^\n]*", "", (installed.root / "worker.json5").read_text())
+        self.assertIn("max_inflight_tasks: 16", text)
+        self.assertEqual(
+            [call.args[1] for call in transport.install.call_args_list],
+            ["preflight", "preflight", "deploy", "deploy"])
 
     def test_mac_baseline_must_use_stable_signed_path(self):
         instance = self.transaction()
@@ -428,6 +581,32 @@ class ReleaseTests(unittest.TestCase):
             self.assertIn("ExitOnForwardFailure=yes", argv)
             self.assertIn("127.0.0.1:19781:127.0.0.1:50071", argv)
             self.assertIn("127.0.0.1:19782:127.0.0.1:50051", argv)
+
+    def test_annotate_installed_slots_skips_already_set(self):
+        host = {"name": "headcrash", "slots": 16, "installed_slots": 12}
+        transport = Mock()
+        controller.annotate_installed_slots([host], transport)
+        transport.installed_slots.assert_not_called()
+        unset = {"name": "headcrash", "slots": 16}
+        transport.installed_slots.return_value = 12
+        controller.annotate_installed_slots([unset], transport)
+        self.assertEqual(unset["installed_slots"], 12)
+
+    def test_installed_slots_reads_live_linux_and_macos_configs(self):
+        transport = controller.Transport(Path("/key"), Path("/known-hosts"))
+        linux = next(h for h in self.fleet["hosts"] if h["name"] == "headcrash")
+        mac = self.fleet["hosts"][0]
+        with patch.object(controller.subprocess, "run") as command:
+            command.return_value = types.SimpleNamespace(stdout="12\n")
+            self.assertEqual(transport.installed_slots(linux), 12)
+            remote = command.call_args.args[0][-1]
+            self.assertIn("worker.json5", remote)
+            self.assertIn("max_inflight_tasks", remote)
+            command.return_value = types.SimpleNamespace(stdout="12\n")
+            self.assertEqual(transport.installed_slots(mac), 12)
+            remote = command.call_args.args[0][-1]
+            self.assertIn("com.brianduff.nativelink.plist", remote)
+            self.assertIn("NL_WORKER_SLOTS", remote)
 
     def test_registration_alone_is_not_a_health_check(self):
         scheduler = health.Scheduler("http://127.0.0.1:50071")
@@ -885,7 +1064,8 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual((instance.root / "nativelink").read_text(), "signed-a")
         inst_rec.stop.assert_not_called()
         inst_rec.start.assert_not_called()
-        instance.scheduler.healthy.assert_called_once_with(host, rel_a / "release-probe", "")
+        instance.scheduler.healthy.assert_called_once_with(
+            host, rel_a / "release-probe", "", expected_slots=host["slots"])
 
         # Explicit rollback still fails because the bootstrap snapshot was retired.
         with self.assertRaisesRegex(RuntimeError, "No previous installation recorded"):

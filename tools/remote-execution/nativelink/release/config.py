@@ -13,9 +13,9 @@ _LINUX_SLOT_CPU = re.compile(r'cpu_count: \{ values: \["\d+"\] \}')
 
 
 def _replace_linux_slots(text, slots):
-    text, n_tasks = _LINUX_SLOT_TASKS.subn(f"max_inflight_tasks: {slots}", text, count=1)
+    text, n_tasks = _LINUX_SLOT_TASKS.subn(f"max_inflight_tasks: {slots}", text)
     text, n_cpu = _LINUX_SLOT_CPU.subn(
-        f'cpu_count: {{ values: ["{slots}"] }}', text, count=1)
+        f'cpu_count: {{ values: ["{slots}"] }}', text)
     if n_tasks != 1 or n_cpu != 1:
         raise ValueError("Linux worker template must set max_inflight_tasks and cpu_count once")
     return text
