@@ -27,8 +27,8 @@ use std::collections::{BTreeMap, HashMap};
 use super::*;
 use boss_pr_review::{ParsedRevisionFinding, ReviewFindingSeverity, parse_revision_findings};
 use boss_protocol::{
-    ExecutionKind, FindingDisposition, OperatorAnswer, OperatorAnswerType, OperatorChoiceItem, OperatorChoiceOption, OperatorQuestion,
-    OperatorQuestionSubject, OperatorQuestionView, RunDoneOutcome,
+    ExecutionKind, FindingDisposition, OperatorAnswer, OperatorAnswerType, OperatorChoiceItem, OperatorChoiceOption,
+    OperatorQuestion, OperatorQuestionSubject, OperatorQuestionView, RunDoneOutcome,
 };
 
 pub(crate) const MIGRATION_ID: &str = "20261130_1900_finding_disposition_confirmation_question";
@@ -372,7 +372,10 @@ fn matches_scope_confirmation(question: &OperatorQuestion, owed: &[OwedRejection
     matches_choices(question, (SCOPE_ACCEPT, SCOPE_FIX))
         || matches_choices(question, (MIXED_ACCEPT, SCOPE_FIX))
         || matches_choices(question, (CONFIRM_SCOPE, REJECT_SCOPE))
-        || LEGACY_CHOICES.iter().any(|pair| matches_choices(question, *pair))
+        || LEGACY_CHOICES
+            .iter()
+            .skip(1)
+            .any(|pair| matches_choices(question, *pair))
         || matches_choices(question, (CONFIRM_MIXED, REJECT_MIXED))
 }
 
@@ -755,8 +758,7 @@ fn build_scope_decision_question(
 ) -> OperatorQuestion {
     let pr_url = subject.as_ref().and_then(|s| s.pr_url.as_deref());
     let pr_number = subject.as_ref().and_then(|s| s.pr_number);
-    let scope_count = owed.iter().filter(|r| is_scope_disposition(&r.disposition)).count();
-    let rejection_count = owed.len().saturating_sub(scope_count);
+    let rejection_count = owed.iter().filter(|r| !is_scope_disposition(&r.disposition)).count();
     let accept_choice = if rejection_count == 0 {
         SCOPE_ACCEPT
     } else {
@@ -816,15 +818,17 @@ fn build_scope_decision_question(
                 .build()
         })
         .collect();
-    let text = match (scope_count, rejection_count, owed.first()) {
-        (1, 0, Some(first)) => format!(
-            "Decide whether to leave finding {} ({}) out of this PR?",
-            first.finding_id, first.severity
-        ),
-        (n, 0, _) => format!("Decide whether to leave {n} review findings out of this PR?"),
-        (n, m, _) => format!(
-            "Decide whether to leave {n} finding(s) out of this PR and confirm {m} other finding(s) were wrongly raised?"
-        ),
+    let work = decision_work(owed, titles);
+    let pr = pr_label(
+        subject
+            .as_ref()
+            .and_then(|s| s.pr_number)
+            .and_then(|n| n.try_into().ok()),
+    );
+    let text = if rejection_count == 0 {
+        format!("Ship {pr} without this work: {work}?")
+    } else {
+        format!("Proceed on {pr} without these changes: {work}?")
     };
     let explanation = if rejection_count == 0 {
         "The revision proposes leaving the listed review findings out of this PR. \
@@ -884,16 +888,8 @@ fn pr_label(pr_number: Option<u64>) -> String {
     pr_number.map(|n| format!("#{n}")).unwrap_or_else(|| "this PR".into())
 }
 
-/// Build the engine-owned confirm/overturn decision covering `owed`.
-fn build_decision_question(
-    owed: &[OwedRejection],
-    titles: &HashMap<String, ParsedRevisionFinding>,
-    subject: Option<OperatorQuestionSubject>,
-) -> OperatorQuestion {
-    if has_scope(owed) {
-        return build_scope_decision_question(owed, titles, subject);
-    }
-    let (confirm, reject) = (CONFIRM_REJECTIONS, OVERTURN_REJECTIONS);
+/// Name the requested work within the decision headline limit.
+fn decision_work(owed: &[OwedRejection], titles: &HashMap<String, ParsedRevisionFinding>) -> String {
     let work = owed
         .iter()
         .map(|row| {
@@ -905,18 +901,34 @@ fn build_decision_question(
         .join("; ");
     // Keep the headline within the question limit even for large batches.
     // The complete list remains available in the explanation.
-    let work = if work.chars().count() > 400 {
+    if work.chars().count() > 400 {
         format!(
             "{}… (full list under Details)",
             work.chars().take(400).collect::<String>()
         )
     } else {
         work
-    };
-    let pr = pr_label(subject.as_ref().and_then(|s| s.pr_number).and_then(|n| n.try_into().ok()));
+    }
+}
+
+fn build_decision_question(
+    owed: &[OwedRejection],
+    titles: &HashMap<String, ParsedRevisionFinding>,
+    subject: Option<OperatorQuestionSubject>,
+) -> OperatorQuestion {
+    if has_scope(owed) {
+        return build_scope_decision_question(owed, titles, subject);
+    }
+    let work = decision_work(owed, titles);
+    let pr = pr_label(
+        subject
+            .as_ref()
+            .and_then(|s| s.pr_number)
+            .and_then(|n| n.try_into().ok()),
+    );
     let text = format!("Leave {pr} as it is instead of making these changes: {work}?");
     OperatorQuestion {
-        text: "Confirm that these review findings were wrongly raised?".into(),
+        text,
         answer_type: OperatorAnswerType::multiple_choice(vec![
             OperatorChoiceOption::resume(CONFIRM_REJECTIONS),
             OperatorChoiceOption::resume(OVERTURN_REJECTIONS),
@@ -1184,14 +1196,15 @@ pub(crate) fn is_confirm_answer(choice: &str) -> bool {
     matches!(
         choice,
         SCOPE_ACCEPT | MIXED_ACCEPT | LEGACY_CONFIRM_SCOPE | CONFIRM_SCOPE | CONFIRM_REJECTIONS | CONFIRM_MIXED
-    )
-        || LEGACY_CHOICES.iter().any(|pair| pair.0 == choice)
+    ) || LEGACY_CHOICES.iter().any(|pair| pair.0 == choice)
 }
 
 /// Store the owner's answer on every disposition the decision covers.
 pub(crate) fn record_answer(tx: &Connection, question_id: &str, choice: &str, now: &str) -> Result<()> {
     let answer = match choice {
-        CONFIRM_REJECTIONS | SCOPE_ACCEPT | MIXED_ACCEPT | LEGACY_CONFIRM_SCOPE | CONFIRM_SCOPE | CONFIRM_MIXED => ANSWER_CONFIRMED,
+        CONFIRM_REJECTIONS | SCOPE_ACCEPT | MIXED_ACCEPT | LEGACY_CONFIRM_SCOPE | CONFIRM_SCOPE | CONFIRM_MIXED => {
+            ANSWER_CONFIRMED
+        }
         OVERTURN_REJECTIONS | SCOPE_FIX | LEGACY_REJECT_SCOPE | REJECT_SCOPE | REJECT_MIXED => ANSWER_OVERTURNED,
         _ if LEGACY_CHOICES.iter().any(|pair| pair.0 == choice) => ANSWER_CONFIRMED,
         _ if LEGACY_CHOICES.iter().any(|pair| pair.1 == choice) => ANSWER_OVERTURNED,
@@ -1684,7 +1697,7 @@ mod tests {
             let questions = db.list_operator_questions(&revision_id).unwrap();
             assert_eq!(questions.len(), 1, "reconciliation is idempotent");
             let question = &questions[0].question;
-            assert!(question.text.contains("C1 (medium)"), "{}", question.text);
+            assert_eq!(question.text, "Ship #42 without this work: Case left without a hunk?");
             let OperatorAnswerType::PerItemChoice {
                 items,
                 choices,

@@ -4,8 +4,8 @@ use crate::WorkItem;
 use crate::finding_dispositions::tests::fixture_for_review;
 use boss_pr_review::ReviewFindingResolution;
 use boss_protocol::{
-    FindingDispositionProposalPayload, OperatorAnswer, OperatorAnswerType, OperatorChoiceOption, OperatorQuestion, OperatorQuestionView,
-    ProposalKind,
+    FindingDispositionProposalPayload, OperatorAnswer, OperatorAnswerType, OperatorChoiceOption, OperatorQuestion,
+    OperatorQuestionView, ProposalKind,
 };
 
 fn resume_execution(db: &WorkDb, task: &str) -> String {
@@ -274,8 +274,7 @@ fn mixed_decision_names_scope_and_rejections_and_renders_clean_details() {
     let (owed, titles) = owed_rejections(&conn, &task).unwrap();
     let subject = resolve_question_subject(&conn, &task).unwrap();
     let question = build_decision_question(&owed, &titles, subject);
-    assert!(question.text.contains("leave 1 finding(s) out of this PR"));
-    assert!(question.text.contains("confirm 1 other finding(s) were wrongly raised"));
+    assert!(question.text.contains("Finding 1") && question.text.contains("Finding 2"));
     let OperatorAnswerType::PerItemChoice { items, choices, .. } = &question.answer_type else {
         panic!(
             "mixed owed findings must be a per-item card, got {:?}",
