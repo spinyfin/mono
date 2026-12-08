@@ -210,7 +210,7 @@ fn real_codesign_accepts_literal_requirement() {
 }
 
 #[test]
-fn changed_override_is_rejected_after_installation() {
+fn changed_override_is_atomically_refreshed_after_installation() {
     let tmp = TempDir::new().unwrap();
     let source = tmp.path().join("source");
     fs::write(&source, "original").unwrap();
@@ -219,9 +219,15 @@ fn changed_override_is_rejected_after_installation() {
     let owned = resolve_agy_binary_with(&root, |_| Ok(())).unwrap();
     resolve_agy_binary_with(&root, |_| Ok(())).unwrap();
     fs::write(&source, "replacement").unwrap();
-    let error = resolve_agy_binary_with(&root, |_| Ok(())).unwrap_err();
-    assert!(error.to_string().contains("override differs from pinned copy"));
-    assert_eq!(fs::read(&owned).unwrap(), b"original");
+    let old = fs::File::open(&owned).unwrap();
+    let old_inode = old.metadata().unwrap().ino();
+    resolve_agy_binary_with(&root, |_| Ok(())).unwrap();
+    assert_eq!(fs::read(&owned).unwrap(), b"replacement");
+    assert_ne!(fs::metadata(&owned).unwrap().ino(), old_inode);
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    (&old).read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"original");
     fs::set_permissions(root.join("bin"), fs::Permissions::from_mode(0o755)).unwrap();
 }
 
@@ -232,4 +238,69 @@ fn missing_host_binary_is_typed_not_installed() {
     let _guard = EnvGuard::set(&[(AGY_BIN_ENV, missing.to_str().unwrap())]);
     let error = resolve_agy_binary_with(&tmp.path().join("homes"), |_| Ok(())).unwrap_err();
     assert!(error.downcast_ref::<AgyNotInstalled>().is_some(), "{error:#}");
+}
+
+fn version_fixture(path: &Path, version: &str) {
+    fs::write(path, format!("#!/bin/sh\necho {version}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn stale_staged_version_is_refreshed_and_missing_copy_is_recreated() {
+    let tmp = TempDir::new().unwrap();
+    let source = tmp.path().join("source");
+    let root = tmp.path().join("homes");
+    version_fixture(&source, "1.5.14");
+    let _guard = EnvGuard::set(&[
+        (AGY_SKIP_BINARY_ASSERT_ENV, "0"),
+        (AGY_BIN_ENV, source.to_str().unwrap()),
+    ]);
+    let owned = resolve_agy_binary_with(&root, |_| Ok(())).unwrap();
+    let old_inode = fs::metadata(&owned).unwrap().ino();
+    version_fixture(&source, "1.5.25");
+    let qualify = |path: &Path| verify_agy_binary_with(path, |_| Ok(()));
+    resolve_agy_binary_with(&root, qualify).unwrap();
+    assert_eq!(read_agy_version(&owned).unwrap(), "1.5.25");
+    assert_ne!(fs::metadata(&owned).unwrap().ino(), old_inode);
+    verify_cached_agy_binary(&owned).unwrap();
+    let inode = fs::metadata(&owned).unwrap().ino();
+    resolve_agy_binary_with(&root, qualify).unwrap();
+    assert_eq!(fs::metadata(&owned).unwrap().ino(), inode);
+    fs::set_permissions(root.join("bin"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_file(&owned).unwrap();
+    fs::set_permissions(root.join("bin"), fs::Permissions::from_mode(0o555)).unwrap();
+    resolve_agy_binary_with(&root, qualify).unwrap();
+    assert_eq!(read_agy_version(&owned).unwrap(), "1.5.25");
+    verify_cached_agy_binary(&owned).unwrap();
+    fs::set_permissions(root.join("bin"), fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn unqualified_installed_version_names_both_copies_and_upgrade_action() {
+    let tmp = TempDir::new().unwrap();
+    let source = tmp.path().join("source");
+    version_fixture(&source, "1.5.25");
+    let _guard = EnvGuard::set(&[
+        (AGY_SKIP_BINARY_ASSERT_ENV, "0"),
+        (AGY_BIN_ENV, source.to_str().unwrap()),
+    ]);
+    let root = tmp.path().join("homes");
+    let qualify = |path: &Path| verify_agy_binary_with(path, |_| Ok(()));
+    let owned = resolve_agy_binary_with(&root, qualify).unwrap();
+    version_fixture(&source, "1.5.14");
+    let error = resolve_agy_binary_with(&root, qualify).unwrap_err();
+    let banner = format!("{error:#}");
+    for expected in [
+        source.to_str().unwrap(),
+        owned.to_str().unwrap(),
+        "1.5.14",
+        "1.5.25",
+        MIN_QUALIFIED_AGY_VERSION,
+        "upgrade Antigravity CLI",
+        "below the qualified minimum",
+    ] {
+        assert!(banner.contains(expected), "{banner}");
+    }
+    assert_eq!(read_agy_version(&owned).unwrap(), "1.5.25");
+    fs::set_permissions(root.join("bin"), fs::Permissions::from_mode(0o755)).unwrap();
 }
