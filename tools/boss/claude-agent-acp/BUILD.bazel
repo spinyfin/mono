@@ -112,8 +112,8 @@ sh_test(
     ],
     data = [
         ":contract_binary",
-        "@claude_agent_acp_source//:src/v1/acp-agent.ts",
         "//tools/boss/engine/coordinator-chat:native_agent_lifecycle_fixture",
+        "@claude_agent_acp_source//:src/v1/acp-agent.ts",
     ],
 )
 
