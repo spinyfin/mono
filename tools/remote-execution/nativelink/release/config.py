@@ -5,6 +5,8 @@ from pathlib import Path
 import plistlib
 import re
 
+import log_service
+
 
 # Linux worker.json5 is the shared template for every Linux host. Slot counts
 # come from hosts.json; the template's literals are not part of the contract.
@@ -40,6 +42,10 @@ def inventory(path):
         if not host["platform"].startswith("darwin") and not isinstance(
                 host.get("remote_cache_compression"), bool):
             raise ValueError(f"Invalid remote_cache_compression for {name}")
+        if host["platform"].startswith("darwin"):
+            for key in ("log_max_bytes", "log_backups"):
+                if type(host.get(key)) is not int or host[key] <= 0:
+                    raise ValueError(f"Invalid {key} for {name}")
         if host["slots"] <= 0 or host["store_cap"] <= 0:
             raise ValueError(f"Invalid capacity: {name}")
         if "previous_slots" in host:
@@ -99,7 +105,9 @@ def render(host, source):
                    NL_WORKER_STORE_MAX_BYTES=str(host["store_cap"]))
         worker = source / "worker-macos.json5"
         check_macos_plist_env(plist, macos_config_env_refs(worker.read_text()))
+        logging_files = log_service.render(host, source, plist)
         return {
+            **logging_files,
             "worker-macos.json5": worker.read_bytes(),
             "action-env.sh": (source / "action-env.sh").read_bytes(),
             "service": plistlib.dumps(plist),

@@ -52,6 +52,20 @@ Repeat on each Mac that fails preflight, then rerun the approved deploy job. A l
 
 ## Release and approve
 
+### Bounded macOS worker logs
+
+The next approved release installs a user LaunchAgent, `com.brianduff.nativelink-log`, on all eight Macs. No root files, cron jobs, or per-host setup are needed. The worker still launches the signed `~/nativelink/nativelink` directly, preserving its macOS privacy identity. Linux worker units have no `StandardOutput`/`StandardError` overrides and continue using journald unchanged.
+
+The rendered worker plist sends stdout and stderr to `~/Library/Logs/nativelink/nativelink.pipe`. The logger reads that FIFO and writes `nativelink.log`, with a **32 MiB active-file cap and eight retained generations** (`nativelink.log.1` newest through `.8` oldest), for at most **288 MiB** of retained log bytes. `hosts.json` declares the policy for each Mac. This reserves nine sizable chunks of recent action diagnostics while reducing the observed multi-gigabyte footprint; the time span depends on workload. Files contain the original bytes, and a record crossing the cap can span two files. Log levels are unchanged.
+
+launchd and the worker hold the pipe, not the rotating regular file. Only the logger opens, closes and renames the regular files, so rotation never restarts or signals the worker and has no copy/truncate race. The logger's `StandardInPath` gives launchd a retained read endpoint across consumer restarts. The pipe applies bounded backpressure if the consumer cannot keep up; it does not drop messages to maintain throughput. `KeepAlive` restarts a failed logger, whose errors are sent to the macOS unified log via syslog. Disk/write failures are errors, not an alternate unbounded output path. As with other process logging, a crash after a pipe read can lose that in-flight chunk (at most 64 KiB); routine rotation does not.
+
+The installer drains/stops the worker, then stops the logger after it drains the pipe. Before publishing the new plists, it creates the FIFO and migrates an oversized legacy log: it stages the newest 288 MiB in capped generations, replaces the active log last, and prints the exact retained/discarded byte counts. **Older bytes beyond the retention window are discarded on the first rollout**, not archived elsewhere or compressed indefinitely. Staging needs at most another 288 MiB temporarily. The original remains available if staging fails. Migration does not depend on how compressible the existing 1–2.5 GB logs happen to be.
+
+The logger must report readiness before the worker starts. The bundle manifest, preflight config diff, install checksums and rollback snapshots cover `log_writer.py`, `log-config.json`, and the logger plist. Rolling back with the new installer restores the previous logger files, or unloads/removes the logger, pipe and lock files when restoring a legacy plist. Retained log history stays available; returning to an older release also returns to its unbounded logging policy. For recovery across this transition, use the new release runtime (the normal pending-transaction recovery path); old release runtimes do not understand snapshots containing logger files.
+
+Merging does not change running hosts. The repo owner enables this policy by approving the existing Buildkite rollout block. No fleet installation is part of local validation.
+
 Relevant main-branch changes automatically upload [the release pipeline](../../../../.buildkite/pipeline-nativelink-release.yml). Inputs include the pinned source recipe, patches, worker config, inventory, release code, signing helpers, and pipeline wiring. To build manually, start the mono pipeline on main with `NATIVELINK_RELEASE=1`, for example:
 
 ```sh

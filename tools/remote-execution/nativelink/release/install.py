@@ -20,6 +20,7 @@ import tempfile
 import time
 import xml.parsers.expat
 
+import log_service
 from bundle import digest, verify
 from config import capacity, check_rendered_macos_service, inventory
 from health import Scheduler
@@ -81,6 +82,13 @@ class Installation:
         self.state = json.loads(self.state_path.read_text()) if self.state_path.exists() else {}
         self._bootstrap_baseline = False
 
+    def installed_path(self, name):
+        if name == "service":
+            return self.service
+        if self.mac and name == "log-service":
+            return log_service.service_path(self.host["home"])
+        return self.root / name
+
     def _has_signed_baseline(self):
         return bool(self.state.get("signed_baseline") or self.state.get("release"))
 
@@ -130,7 +138,7 @@ class Installation:
             raise RuntimeError("Installed binary checksum does not match committed release")
         files = release_dir / "hosts" / self.host["name"]
         for candidate in sorted(files.iterdir()):
-            installed = self.service if candidate.name == "service" else self.root / candidate.name
+            installed = self.installed_path(candidate.name)
             if not installed.is_file() or installed.is_symlink() or digest(installed) != digest(candidate):
                 raise RuntimeError(
                     f"Installed file does not match committed release: {candidate.name}"
@@ -151,10 +159,8 @@ class Installation:
             for name, checksum in expected_files.items():
                 if name == "nativelink":
                     path = binary
-                elif name == "service":
-                    path = self.service
                 else:
-                    path = self.root / name
+                    path = self.installed_path(name)
                 if not path.is_file() or path.is_symlink() or digest(path) != checksum:
                     raise RuntimeError(
                         f"Installed bootstrap baseline file does not match recorded rollback checksum: {name}"
@@ -220,7 +226,7 @@ class Installation:
         files = self.release / "hosts" / self.host["name"]
         for candidate in sorted(files.iterdir()):
             name = candidate.name
-            installed = self.service if name == "service" else self.root / name
+            installed = self.installed_path(name)
             old_lines = (installed.read_text().splitlines(keepends=True)
                          if installed.exists() else [])
             new_lines = candidate.read_text().splitlines(keepends=True)
@@ -353,40 +359,46 @@ class Installation:
 
     def stop(self):
         if self.mac:
-            target = self._macos_target()
-            # A failed bootstrap may leave no loaded job. Check that specific
-            # job, not process-name matches or an ignored bootout failure.
-            if subprocess.run(["launchctl", "print", target], capture_output=True).returncode != 0:
-                return
-            bootout = subprocess.run(
-                ["launchctl", "bootout", target], capture_output=True, text=True
-            )
-            if bootout.returncode != 0:
-                if subprocess.run(["launchctl", "print", target], capture_output=True).returncode != 0:
-                    return
-                # Exit 36 (EINPROGRESS) means launchd teardown is already underway.
-                if bootout.returncode != 36:
-                    detail = (bootout.stderr or bootout.stdout).strip()
-                    suffix = f": {detail}" if detail else ""
-                    raise RuntimeError(
-                        f"launchctl bootout {target} failed (exit {bootout.returncode}){suffix}"
-                    )
-            # bootout returns before launchd finishes terminating the process
-            # and removing the service record; bootstrapping too early fails
-            # with exit status 5 (Input/output error).
-            for attempt in range(LAUNCHD_STOP_ATTEMPTS):
-                if subprocess.run(["launchctl", "print", target], capture_output=True).returncode != 0:
-                    return
-                if attempt == LAUNCHD_STOP_ATTEMPTS - 1:
-                    raise RuntimeError(
-                        f"Timed out waiting for launchd to unload {target} after bootout"
-                    )
-                time.sleep(LAUNCHD_POLL_SECONDS)
+            self._stop_macos_service(self._macos_target())
+            if log_service.service_path(self.host["home"]).exists():
+                # Drain the pipe only after launchd has stopped all worker writers.
+                self._stop_macos_service(f"{self._macos_domain()}/{log_service.LABEL}")
         else:
             run("systemctl", "--user", "stop", "nativelink-worker.service")
 
+    def _stop_macos_service(self, target):
+        # A failed bootstrap may leave no loaded job. Check that specific
+        # job, not process-name matches or an ignored bootout failure.
+        if subprocess.run(["launchctl", "print", target], capture_output=True).returncode != 0:
+            return
+        bootout = subprocess.run(
+            ["launchctl", "bootout", target], capture_output=True, text=True
+        )
+        if bootout.returncode != 0:
+            if subprocess.run(["launchctl", "print", target], capture_output=True).returncode != 0:
+                return
+            # Exit 36 (EINPROGRESS) means launchd teardown is already underway.
+            if bootout.returncode != 36:
+                detail = (bootout.stderr or bootout.stdout).strip()
+                suffix = f": {detail}" if detail else ""
+                raise RuntimeError(
+                    f"launchctl bootout {target} failed (exit {bootout.returncode}){suffix}"
+                )
+        # bootout returns before launchd finishes terminating the process
+        # and removing the service record; bootstrapping too early fails
+        # with exit status 5 (Input/output error).
+        for attempt in range(LAUNCHD_STOP_ATTEMPTS):
+            if subprocess.run(["launchctl", "print", target], capture_output=True).returncode != 0:
+                return
+            if attempt == LAUNCHD_STOP_ATTEMPTS - 1:
+                raise RuntimeError(
+                    f"Timed out waiting for launchd to unload {target} after bootout"
+                )
+            time.sleep(LAUNCHD_POLL_SECONDS)
+
     def start(self, expected_binary=None):
         if self.mac:
+            log_service.start(self, run)
             plist = plistlib.loads(self.service.read_bytes())
             for key in ("StandardOutPath", "StandardErrorPath"):
                 log_path = plist.get(key)
@@ -446,6 +458,9 @@ class Installation:
         if self.mac:
             shutil.copy2(self.root / "action-env.sh", directory / "action-env.sh")
             shutil.copy2(self.service, directory / "service")
+            if log_service.uses_logger(self.service.read_bytes()):
+                for name in log_service.FILES:
+                    shutil.copy2(self.installed_path(name), directory / name)
         else:
             # Restore through a final ExecStart drop-in, leaving all existing
             # host resource limits and service settings intact.
@@ -467,11 +482,11 @@ class Installation:
         expected = {"nativelink", "service", self.config}
         if self.mac:
             expected.add("action-env.sh")
+            if log_service.uses_logger((directory / "service").read_bytes()):
+                expected.update(log_service.FILES)
         if set(record["files"]) != expected or {p.name for p in directory.iterdir()} != expected:
             raise RuntimeError("Incomplete or unexpected rollback snapshot files")
         for name, checksum in record["files"].items():
-            if name not in {"nativelink", "service", self.config, "action-env.sh"}:
-                raise RuntimeError("Invalid rollback snapshot file")
             if digest(directory / name) != checksum or (directory / name).is_symlink():
                 raise RuntimeError(f"Rollback snapshot checksum mismatch: {name}")
         if record.get("bootstrap"):
@@ -484,12 +499,28 @@ class Installation:
     def write_installation(self, directory, verify_signature=True):
         if verify_signature:
             self.signature(directory / "nativelink")
+        if self.mac and log_service.uses_logger((directory / "service").read_bytes()):
+            # Establish the pipe before publishing either plist: even a reboot
+            # mid-install must not let launchd create a regular file in its place.
+            log_service.prepare(directory)
         for name in ("nativelink", self.config, "action-env.sh"):
             path = directory / name
             if path.exists():
                 atomic(self.root / name, path.read_bytes(), 0o755 if name != self.config else 0o644)
                 if digest(self.root / name) != digest(path):
                     raise RuntimeError(f"Installed checksum mismatch: {name}")
+        if self.mac:
+            for name in log_service.FILES:
+                path = directory / name
+                destination = self.installed_path(name)
+                if path.exists():
+                    atomic(destination, path.read_bytes())
+                    if digest(destination) != digest(path):
+                        raise RuntimeError(f"Installed checksum mismatch: {name}")
+                else:
+                    destination.unlink(missing_ok=True)
+            if not log_service.uses_logger((directory / "service").read_bytes()):
+                log_service.remove_endpoint(self.host["home"])
         atomic(self.service, (directory / "service").read_bytes())
         if digest(self.service) != digest(directory / "service"):
             raise RuntimeError("Installed service checksum mismatch")
@@ -571,7 +602,7 @@ class Installation:
         if self.state.get("pending"):
             raise RuntimeError("Interrupted transaction; run rollback before deploying")
         files = self.release / "hosts" / self.host["name"]
-        installed = {name: self.service if name == "service" else self.root / name
+        installed = {name: self.installed_path(name)
                      for name in (p.name for p in files.iterdir())}
         if (self.state.get("version") == manifest["version"]
                 and digest(self.root / "nativelink") == digest(self.release / "nativelink")
