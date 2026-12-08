@@ -129,7 +129,7 @@ pub fn gather_progression_brief(db: &WorkDb, work_item_id: &str) -> Result<Progr
         create_used: create_budget.used,
         create_max: create_budget.max,
         create_window_secs: create_budget.window_secs,
-        redispatch_remaining: redispatch_remaining(db, &executions, work_item_id, &stuck_kind)?,
+        redispatch_remaining: db.progression_redispatch_remaining(work_item_id, &stuck_kind)?,
     };
 
     Ok(ProgressionBriefPacket {
@@ -171,39 +171,6 @@ pub fn gather_progression_brief(db: &WorkDb, work_item_id: &str) -> Result<Progr
         create_budget,
         item,
     })
-}
-
-/// One redispatch per item and stuck kind, reset by any completed work run on
-/// that item, including work started by progression.
-pub(crate) fn redispatch_remaining(
-    db: &WorkDb,
-    executions: &[ExecutionDiagnosis],
-    item: &str,
-    kind: &str,
-) -> Result<u32> {
-    for row in executions
-        .iter()
-        .rev()
-        .filter(|row| row.work_item_id == item && row.kind != ExecutionKind::Progression.as_str())
-    {
-        if row.status == "completed" {
-            return Ok(1);
-        }
-        if let Some(origin) = row
-            .created_via
-            .as_deref()
-            .and_then(|via| via.strip_prefix("progression:"))
-            && executions.iter().any(|producer| {
-                producer.id == origin
-                    && producer.work_item_id == item
-                    && producer.kind == ExecutionKind::Progression.as_str()
-            })
-            && db.get_metadata(&format!("progression.stuck_kind.{origin}"))?.as_deref() == Some(kind)
-        {
-            return Ok(0);
-        }
-    }
-    Ok(1)
 }
 
 fn task_from_work_item(db: &WorkDb, work_item_id: &str) -> Result<Task> {

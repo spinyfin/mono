@@ -5,6 +5,26 @@ use crate::ci_remediation_insert::{CiRemediationInsertKind, insert_ci_remediatio
 /// `(per_pr_override, product_default, attempts_used, status, blocked_reason)`.
 type CiBudgetRow = (Option<i64>, i64, i64, Option<String>, Option<String>);
 
+/// All non-terminal (`pending` or `running`) `ci_remediations` rows for
+/// `work_item_id`, newest first (`created_at DESC, id DESC`).
+pub(crate) fn active_ci_remediations_in_tx(conn: &Connection, work_item_id: &str) -> Result<Vec<CiRemediation>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, product_id, work_item_id, pr_url, pr_number,
+                head_branch, head_sha_at_trigger, head_sha_after,
+                attempt_kind, consumes_budget, failed_checks,
+                triage_class, log_excerpt, status, failure_reason,
+                cube_lease_id, cube_workspace_id, worker_id,
+                created_at, started_at, finished_at,
+                failure_kind, before_commit_sha, revision_task_id, queue_base_sha, failure_detail
+         FROM ci_remediations
+         WHERE work_item_id = ?1
+           AND status IN ('pending', 'running')
+         ORDER BY created_at DESC, id DESC",
+    )?;
+    let rows = stmt.query_map([work_item_id], map_ci_remediation)?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+}
+
 /// The head a fix's revision pushed, read from the revision's own executions
 /// (`work_executions.pr_head_after`, the commit GitHub confirmed for that
 /// revision run), when the attempt's `head_sha_after` is still unset.
@@ -1620,25 +1640,7 @@ impl WorkDb {
     /// add a consumer that assumes this row is the ONLY active attempt.
     pub fn active_ci_remediation_for_work_item(&self, work_item_id: &str) -> Result<Option<CiRemediation>> {
         let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, product_id, work_item_id, pr_url, pr_number,
-                    head_branch, head_sha_at_trigger, head_sha_after,
-                    attempt_kind, consumes_budget, failed_checks,
-                    triage_class, log_excerpt, status, failure_reason,
-                    cube_lease_id, cube_workspace_id, worker_id,
-                    created_at, started_at, finished_at,
-                    failure_kind, before_commit_sha, revision_task_id, queue_base_sha, failure_detail
-             FROM ci_remediations
-             WHERE work_item_id = ?1
-               AND status IN ('pending', 'running')
-             ORDER BY created_at DESC, id DESC
-             LIMIT 1",
-        )?;
-        let mut rows = stmt.query_map([work_item_id], map_ci_remediation)?;
-        match rows.next() {
-            Some(row) => Ok(Some(row?)),
-            None => Ok(None),
-        }
+        Ok(active_ci_remediations_in_tx(&conn, work_item_id)?.into_iter().next())
     }
 
     /// Returns `true` when [`Self::in_flight_ci_fix_revision`] finds a live

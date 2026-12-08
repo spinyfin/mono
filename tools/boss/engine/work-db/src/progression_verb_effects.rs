@@ -7,7 +7,7 @@
 //! | `revise` | `assert_parent_revisable_and_insert_as_actor`, the path `create_revision` runs |
 //! | `precursor` | `insert_chore_in_tx_as_actor` plus `add_dependency_edge_in_tx` |
 //! | `depend` / `undepend` | `add_dependency_edge_in_tx` / `delete_edge` plus the dependency unblock |
-//! | `redispatch` | explicit start, a revision for a blocked PR owner, or review restart for an `in_review` item |
+//! | `redispatch` | explicit start, a revision for a blocked PR owner, stalled CI-fix revision restart (or refusal when none exists) for an `in_review` `S6_ci_failure` item, or review restart for other `in_review` items |
 //! | `clear-signal` | the merge poller's retire writes (`clear_blocked_*_in_tx`) |
 //! | `archive-revision` | `archive_revision_task_as_actor` plus the dependent cascade |
 //! | `unblock` | the `blocked -> todo` (or `in_review`, when the item already owns a bound PR or is a completed revision) move |
@@ -315,7 +315,7 @@ pub(super) fn undepend(
 /// PR head, and a park or un-park all leave the bound standing; only a completed
 /// work run *after* the redispatch's execution resets it. Returns the run that
 /// spent the bound.
-fn redispatch_bound(conn: &Connection, item: &str, stuck_kind: &str) -> Result<Option<String>> {
+pub(crate) fn redispatch_bound(conn: &Connection, item: &str, stuck_kind: &str) -> Result<Option<String>> {
     let latest: Option<(String, String, Option<String>)> = conn
         .query_row(
             "SELECT execution_id, created_at, result_ref FROM progression_actions
@@ -330,28 +330,167 @@ fn redispatch_bound(conn: &Connection, item: &str, stuck_kind: &str) -> Result<O
     };
     // The reset is a completed run created at or after the execution the action
     // minted (its `created_at`, then its id as the tie-break); an action whose
-    // execution was pruned falls back to the action's own time.
-    let anchor: Option<(String, String)> = match &minted {
+    // execution was pruned falls back to the action's own time. A completed
+    // `pr_review` resets only a review redispatch; otherwise a clean review on
+    // a PR stuck in `S6_ci_failure` would reset the bound and permit a
+    // review-only retry loop.
+    let anchor: Option<(String, String, String)> = match &minted {
         Some(id) => conn
             .query_row(
-                "SELECT created_at, id FROM work_executions WHERE id = ?1",
+                "SELECT created_at, id, kind FROM work_executions WHERE id = ?1",
                 [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?,
         None => None,
     };
-    let (since, anchor_id) = anchor.unwrap_or((acted_at, String::new()));
+    let (since, anchor_id, minted_is_review) = match anchor {
+        Some((created_at, id, kind)) => (created_at, id, kind == ExecutionKind::PrReview.as_str()),
+        None => (acted_at, String::new(), stuck_kind == "S16_review_churn"),
+    };
     let reset: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM work_executions x
                        WHERE (x.work_item_id = ?1 OR x.id = ?3)
-                         AND x.kind <> 'progression' AND x.status = 'completed'
+                         AND x.kind <> 'progression'
+                         AND (?4 OR x.kind <> 'pr_review')
+                         AND x.status = 'completed'
                          AND (CAST(x.created_at AS INTEGER) > CAST(?2 AS INTEGER)
                               OR (CAST(x.created_at AS INTEGER) = CAST(?2 AS INTEGER) AND x.id >= ?3)))",
-        params![item, since, anchor_id],
+        params![item, since, anchor_id, minted_is_review],
         |row| row.get(0),
     )?;
     Ok((!reset).then_some(prior_execution))
+}
+
+fn append_progression_note(
+    conn: &Connection,
+    target: &Task,
+    execution_id: &str,
+    addendum: &str,
+    verb: ProposalKind,
+) -> VerbResult<()> {
+    let description = format!(
+        "{}\n\n## Progression note ({execution_id})\n\n{}\n",
+        target.description,
+        addendum.trim()
+    );
+    via_engine_path(
+        verb,
+        crate::description_guard::validate_description_update(&target.description, &description, false),
+    )?;
+    conn.execute(
+        "UPDATE tasks SET description = ?2, updated_at = ?3 WHERE id = ?1",
+        params![target.id, description, now_string()],
+    )?;
+    Ok(())
+}
+
+struct RestartOpts<'a> {
+    created_via: &'a str,
+    stuck_kind: Option<&'a str>,
+    brief_addendum: Option<(&'a str, &'a str)>,
+}
+
+fn restart_in_review_ci_remediation_revision(
+    conn: &Connection,
+    pending: &mut PendingEvents,
+    item: &Task,
+    opts: &RestartOpts<'_>,
+    pr_checker: &dyn PrStateChecker,
+    verb: ProposalKind,
+) -> VerbResult<WorkExecution> {
+    let attempts = crate::blocking::active_ci_remediations_in_tx(conn, &item.id)?;
+    let mut candidate = None;
+    for attempt in &attempts {
+        let revision = match attempt.revision_task_id.as_deref() {
+            Some(rev_id) => query_task(conn, rev_id)?.filter(|rev| {
+                rev.kind == TaskKind::Revision
+                    && rev.deleted_at.is_none()
+                    && !rev.status.is_terminal()
+                    && rev.status != TaskStatus::InReview
+            }),
+            None => None,
+        };
+        if let Some(revision) = revision {
+            candidate = Some((attempt, revision));
+            break;
+        }
+    }
+    let Some((attempt, revision)) = candidate else {
+        let message = if let Some(newest) = attempts.first() {
+            format!(
+                "{} has active CI remediation {} with no stalled CI-fix revision to restart; \
+                 restarting PR review will not reconcile CI failure",
+                item.id, newest.id
+            )
+        } else {
+            format!(
+                "{} is in review with failing CI and no stalled CI-fix revision to restart; \
+                 restarting PR review will not reconcile CI failure",
+                item.id
+            )
+        };
+        return Err(ProgressionVerbRefusal::Precondition {
+            verb: verb.to_string(),
+            message,
+        }
+        .into());
+    };
+    refuse_restart_holds(conn, &revision, verb)?;
+    if work_item_is_human_driven(conn, &revision.id)? || parking::unpark_first_refusal(conn, &revision.id)?.is_some() {
+        return Err(ProgressionVerbRefusal::Precondition {
+            verb: verb.to_string(),
+            message: format!("CI-fix revision {} is human-driven or parked", revision.id),
+        }
+        .into());
+    }
+    let pr_url = item
+        .pr_url
+        .as_deref()
+        .filter(|url| !url.is_empty())
+        .unwrap_or(attempt.pr_url.as_str());
+    if pr_url.is_empty() {
+        return Err(ProgressionVerbRefusal::Precondition {
+            verb: verb.to_string(),
+            message: format!("{} has no open PR for CI remediation {}", item.id, attempt.id),
+        }
+        .into());
+    }
+    match via_engine_path(verb, pr_checker.check(pr_url))? {
+        PrOpenState::Open => {}
+        PrOpenState::ClosedUnmerged => {
+            return Err(ProgressionVerbRefusal::PrNotOpen {
+                detail: format!("PR {pr_url} is closed (not merged)"),
+            }
+            .into());
+        }
+        PrOpenState::Merged => {
+            return Err(ProgressionVerbRefusal::PrNotOpen {
+                detail: format!("PR {pr_url} is already merged"),
+            }
+            .into());
+        }
+    }
+    if let Some((execution_id, addendum)) = opts.brief_addendum {
+        append_progression_note(conn, &revision, execution_id, addendum, verb)?;
+    }
+    let execution = via_engine_path(
+        verb,
+        crate::dispatch_helpers::request_execution_in_tx_with_pr_checker(
+            pending,
+            conn,
+            RequestExecutionInput::builder()
+                .work_item_id(revision.id.clone())
+                .explicit_start(true)
+                .build(),
+            |_| true,
+            PROGRESSION,
+            pr_checker,
+        ),
+    )?;
+    stamp_progression_actor(conn, &revision.id)?;
+    stage_task_board_change(pending, conn, &revision.id)?;
+    Ok(execution)
 }
 
 pub(super) fn redispatch(
@@ -376,26 +515,15 @@ pub(super) fn redispatch(
         .into());
     }
 
-    // The addendum quotes a declared blocker and the evidence it is stale, in the
-    // brief the next worker reads, so that worker does not re-declare it.
-    if let Some(addendum) = payload.brief_addendum.as_deref() {
-        let description = format!(
-            "{}\n\n## Progression note ({})\n\n{}\n",
-            item.description,
-            ctx.execution_id,
-            addendum.trim()
-        );
-        via_engine_path(
-            verb,
-            crate::description_guard::validate_description_update(&item.description, &description, false),
-        )?;
-        conn.execute(
-            "UPDATE tasks SET description = ?2, updated_at = ?3 WHERE id = ?1",
-            params![item.id, description, now_string()],
-        )?;
-    }
-
-    let execution = restart_item(conn, pending, item, &ctx.created_via, pr_checker, verb)?;
+    let opts = RestartOpts {
+        created_via: &ctx.created_via,
+        stuck_kind: Some(&ctx.stuck_kind),
+        brief_addendum: payload
+            .brief_addendum
+            .as_deref()
+            .map(|addendum| (ctx.execution_id.as_str(), addendum)),
+    };
+    let execution = restart_item_inner(conn, pending, item, &opts, pr_checker, verb)?;
     Ok(Applied {
         subject: String::new(),
         result_ref: Some(execution.id),
@@ -450,10 +578,11 @@ pub(super) fn refuse_owner_holds(conn: &Connection, item: &Task, verb: ProposalK
     Ok(())
 }
 
-/// Restart `item` in the shape its state calls for: a review restart for an
-/// `in_review` item, a revision for a blocked PR owner, an explicit start
-/// otherwise. The new work is stamped `created_via`. Shared by the
-/// `redispatch` verb and the engine's retry of a failure it verified as
+/// Restart `item` in the shape its state calls for: a stalled CI-fix revision
+/// when an `in_review` item is redispatched for `S6_ci_failure`, a review
+/// restart for other `in_review` restarts, a revision for a blocked PR owner, or
+/// an explicit start otherwise. The new work is stamped `created_via`. Shared
+/// by the `redispatch` verb and the engine's retry of a failure it verified as
 /// transient (`progression_network`), so both restart an item the same way.
 /// The caller has already run [`refuse_restart_holds`].
 pub(crate) fn restart_item(
@@ -464,14 +593,40 @@ pub(crate) fn restart_item(
     pr_checker: &dyn PrStateChecker,
     verb: ProposalKind,
 ) -> VerbResult<WorkExecution> {
+    let opts = RestartOpts {
+        created_via,
+        stuck_kind: None,
+        brief_addendum: None,
+    };
+    restart_item_inner(conn, pending, item, &opts, pr_checker, verb)
+}
+
+fn restart_item_inner(
+    conn: &Connection,
+    pending: &mut PendingEvents,
+    item: &Task,
+    opts: &RestartOpts<'_>,
+    pr_checker: &dyn PrStateChecker,
+    verb: ProposalKind,
+) -> VerbResult<WorkExecution> {
     let execution = if item.status == TaskStatus::InReview {
-        // A dead AI review on an open PR: restart it through the path the review
-        // sweep and `bossctl review start` use, and release the churn-guard
-        // attention that parked it, as an explicit start does.
-        resolve_attention_kind_in_tx(conn, &item.id, CHURN_GUARD_PARKED_ATTENTION_KIND)?;
-        via_engine_path(verb, request_pr_review_in_tx(conn, &item.id, pr_checker))?
+        if opts.stuck_kind == Some("S6_ci_failure") {
+            restart_in_review_ci_remediation_revision(conn, pending, item, opts, pr_checker, verb)?
+        } else {
+            if let Some((execution_id, addendum)) = opts.brief_addendum {
+                append_progression_note(conn, item, execution_id, addendum, verb)?;
+            }
+            // A dead AI review on an open PR: restart it through the path the review
+            // sweep and `bossctl review start` use, and release the churn-guard
+            // attention that parked it, as an explicit start does.
+            resolve_attention_kind_in_tx(conn, &item.id, CHURN_GUARD_PARKED_ATTENTION_KIND)?;
+            via_engine_path(verb, request_pr_review_in_tx(conn, &item.id, pr_checker))?
+        }
     } else if item.status == TaskStatus::Blocked && crate::dispatch_admission::primary_pr_awaits_review(conn, &item.id)?
     {
+        if let Some((execution_id, addendum)) = opts.brief_addendum {
+            append_progression_note(conn, item, execution_id, addendum, verb)?;
+        }
         // Revision dispatch positions the worker on the bound PR and requires
         // updates to it. Keep the root's binding rather than minting a new PR.
         refuse_over_create_budget(conn, &item.id)?;
@@ -500,7 +655,7 @@ pub(crate) fn restart_item(
                             .context("redispatch item disappeared")?
                             .description,
                     ))
-                    .created_via(created_via.to_owned())
+                    .created_via(opts.created_via.to_owned())
                     .reasoning(ReasoningMode::Standard)
                     .force_duplicate(true)
                     .build(),
@@ -513,6 +668,9 @@ pub(crate) fn restart_item(
         crate::dispatch_helpers::query_latest_execution_for_work_item(conn, &revision.id)?
             .context("redispatch revision has no execution")?
     } else {
+        if let Some((execution_id, addendum)) = opts.brief_addendum {
+            append_progression_note(conn, item, execution_id, addendum, verb)?;
+        }
         // An explicit start: it clears `churn_guard`, resolves a `deliberate_park`
         // attention, and lifts a non-refusal `worker_failed` block, all in this
         // transaction (`request_execution_in_tx_with_live_check`).
@@ -538,7 +696,7 @@ pub(crate) fn restart_item(
         "UPDATE work_executions SET created_via = ?2 WHERE id = ?1 AND (created_via IS NULL OR created_via = ?3)",
         params![
             execution.id,
-            created_via,
+            opts.created_via,
             boss_protocol::CREATED_VIA_ENGINE_REVISION_RECONCILE
         ],
     )?;
