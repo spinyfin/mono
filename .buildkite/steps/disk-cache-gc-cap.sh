@@ -22,10 +22,11 @@
 #   office disks retain more build outputs.
 # - Darwin: a container-size tier of the host's APFS *container*
 #   (`diskutil info /`, "Container Total Space"), not of `df /Volumes/ssd`.
-#   `/Volumes/ssd` is a case-sensitive APFS volume in the same container as
-#   macOS, the output bases (`/private/var/tmp/bazel_darwin_ci_output_base`),
-#   and everything else, so `df` reports the container's capacity. 80% of
-#   that is ~196 GB on a 256 GB Mac and never fires.
+#   On hosts where `/Volumes/ssd` shares the macOS APFS container, `df`
+#   reports that container's capacity. 80% of that is ~196 GB on a 256 GB
+#   Mac and never fires. This shared-container reasoning does not hold on
+#   every host: zakalwe's `/Volumes/ssd` is on a separate external disk.
+#   The cap calculation still uses the macOS container on every Darwin host.
 #
 #   The cap is a reclamation target: Bazel evicts the disk cache down to it
 #   once the server is idle. It is not only a runaway-growth ceiling.
@@ -90,8 +91,8 @@ CI_DISK_CACHE_DARWIN_SMALL_MAX_KB=341796875
 CI_DISK_CACHE_GC_PERCENT="$CI_DISK_CACHE_GC_PERCENT_LINUX"
 
 # Path `diskutil info` is asked about for the Darwin container size. Tests
-# override this together with a diskutil stub; CI uses `/` as specified —
-# `/Volumes/ssd` shares that container.
+# override this together with a diskutil stub; CI uses `/` as specified,
+# including hosts where `/Volumes/ssd` is in a separate container.
 CI_DISK_CACHE_APFS_CONTAINER_PATH="${CI_DISK_CACHE_APFS_CONTAINER_PATH:-/}"
 
 # Darwin volume parent. Tests override this to a temp directory so they can

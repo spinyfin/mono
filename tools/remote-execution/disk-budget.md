@@ -41,7 +41,7 @@ The existing [CI cache budget](../../.buildkite/steps/disk-cache-gc-cap.sh) limi
 
 ## Close the shortfalls
 
-The owner supplies a separate external APFS disk on each small Mac, mounted at `/Volumes/build-storage`, with at least 200 GB capacity and 150 GB available before migration. A sibling volume in the internal APFS container is insufficient: verify distinct container identifiers with `diskutil apfs list`. This is a physical storage requirement, not a claim that the disks are already attached. The large Macs need no reclamation under the corrected 75 GB headroom target (80.7/48.3 GB margins).
+The owner supplies a separate external APFS disk on each small Mac, with at least 200 GB capacity and 150 GB available before migration. On arbitrary, determinist and rascal that disk is mounted at `/Volumes/build-storage`. Zakalwe has no `/Volumes/build-storage`; its external 2 TB disk is already mounted at `/Volumes/ssd` (APFS, case-insensitive, Owners Enabled; volume root `root:wheel 775`). `/Volumes/ssd/bazel/` is owned by `brianduff` and already holds the CI `repo_cache` and `disk_cache`. A sibling volume in the internal APFS container is insufficient: verify distinct container identifiers with `diskutil apfs list`. This is a physical storage requirement for the three `/Volumes/build-storage` hosts, not a claim that those disks are already attached. The large Macs need no reclamation under the corrected 75 GB headroom target (80.7/48.3 GB margins).
 
 | Host        | Consumer relocated from internal disk          | Expected private GB freed | Other reclamation                                              | Expected internal margin after reserves |
 | ----------- | ---------------------------------------------- | ------------------------- | -------------------------------------------------------------- | --------------------------------------- |
@@ -64,34 +64,103 @@ xcrun simctl runtime list
 mount | rg CoreSimulator
 ```
 
+On zakalwe omit `/Volumes/build-storage` from `df` (that mount does not exist); `/Volumes/ssd` is the external disk.
+
 On zakalwe, use the runtime list and mount output to identify the 18.08 GB simulator runtime, not a device's data directory. Remove that runtime with `xcrun simctl runtime delete <runtime-UUID-from-list>`; Xcode can download it again if needed. This host's disk plan moves its cache/output allocation externally before reinstalling runtimes, and the final free-space check still applies. Do not delete mounted simulator files directly.
 
-For the output-base root on each small Mac, the exact owner-run migration is below. Run it only while its Bazel servers and jobs are stopped; copying a live output base is invalid. `ditto` preserves metadata. The recursive diff must succeed before removal; confirm the source and destination paths on screen. No worker executes these commands automatically.
+For the output-base root on each small Mac, the exact owner-run migration is below. Run it as `brianduff` (the user that Mac CI Buildkite LaunchAgents and Bazel run as, primary group `staff`) only while its Bazel servers and jobs are stopped; copying a live output base is invalid. `ditto` preserves metadata. The recursive diff must succeed before removal; confirm the source and destination paths on screen. No worker executes these commands automatically.
+
+The resolved symlink target must be case-insensitive APFS: `diskutil info <volume> | grep 'Personality:'` must read plain `APFS`, not `Case-sensitive APFS`. macOS bundle loading assumes case-insensitive path lookups; a case-sensitive target fails `mac-app-build` the same way a former case-sensitive `/Volumes/ssd` did. Before pasting either block, drain the host and pause new Buildkite jobs and NativeLink actions. Keep them paused through migration and the capacity gate. Run the block in a shell as `brianduff` from the root of a `mono` checkout, setting `MONO_ROOT` to that checkout's absolute path. Each block finds every recorded CI server under the output root and selects its output base explicitly, including servers belonging to other Buildkite checkouts. It checks that each recorded process has exited before copying; a live PID aborts the block. Do not run other Bazel commands against this output root during migration.
+
+On arbitrary, determinist and rascal:
 
 ```sh
 set -eu
 test -d /Volumes/build-storage
+diskutil info /Volumes/build-storage | grep -Eq 'File System Personality: +APFS$'
+MONO_ROOT=/absolute/path/to/mono
+test -f "$MONO_ROOT/.ci.darwin.startup.bazelrc"
+servers=$(mktemp)
+find -H /private/var/tmp/bazel_darwin_ci_output_base -type f -path '*/server/server.pid.txt' -print > "$servers"
+while IFS= read -r pidfile; do
+  server_pid=$(cat "$pidfile")
+  case "$server_pid" in ''|*[!0-9]*) echo "Invalid server PID: $pidfile" >&2; exit 1;; esac
+  output_base=${pidfile%/server/server.pid.txt}
+  bazel --bazelrc="$MONO_ROOT/.ci.darwin.startup.bazelrc" --output_base="$output_base" shutdown
+  if kill -0 "$server_pid" 2>/dev/null; then
+    echo "Bazel server $server_pid still running in $output_base; stop migration" >&2
+    exit 1
+  fi
+done < "$servers"
+rm "$servers"
 test ! -e /Volumes/build-storage/ci-output-bases
 sudo mkdir -p /Volumes/build-storage/ci-output-bases
-sudo ditto /private/var/tmp/bazel_darwin_ci_output_base /Volumes/build-storage/ci-output-bases
-sudo diff -qr /private/var/tmp/bazel_darwin_ci_output_base /Volumes/build-storage/ci-output-bases
+sudo chown brianduff:staff /Volumes/build-storage/ci-output-bases
+ditto /private/var/tmp/bazel_darwin_ci_output_base /Volumes/build-storage/ci-output-bases
+diff -qr /private/var/tmp/bazel_darwin_ci_output_base /Volumes/build-storage/ci-output-bases
 sudo rm -rf /private/var/tmp/bazel_darwin_ci_output_base
-sudo ln -s /Volumes/build-storage/ci-output-bases /private/var/tmp/bazel_darwin_ci_output_base
+ln -s /Volumes/build-storage/ci-output-bases /private/var/tmp/bazel_darwin_ci_output_base
+chown -h brianduff:staff /private/var/tmp/bazel_darwin_ci_output_base
 ```
 
-On zakalwe, also log out other applications using the user's caches and migrate that root while the user session is quiescent:
+On zakalwe the target is `/Volumes/ssd/bazel/ci-output-bases`. The parent `/Volumes/ssd/bazel/` is already owned by `brianduff`, so create the directory with plain `mkdir` and no sudo:
 
 ```sh
 set -eu
-test -d /Volumes/build-storage
-test ! -e /Volumes/build-storage/Library-Caches
-ditto "$HOME/Library/Caches" /Volumes/build-storage/Library-Caches
-diff -qr "$HOME/Library/Caches" /Volumes/build-storage/Library-Caches
-rm -rf "$HOME/Library/Caches"
-ln -s /Volumes/build-storage/Library-Caches "$HOME/Library/Caches"
+test -d /Volumes/ssd/bazel
+diskutil info /Volumes/ssd | grep -Eq 'File System Personality: +APFS$'
+MONO_ROOT=/absolute/path/to/mono
+test -f "$MONO_ROOT/.ci.darwin.startup.bazelrc"
+servers=$(mktemp)
+find -H /private/var/tmp/bazel_darwin_ci_output_base -type f -path '*/server/server.pid.txt' -print > "$servers"
+while IFS= read -r pidfile; do
+  server_pid=$(cat "$pidfile")
+  case "$server_pid" in ''|*[!0-9]*) echo "Invalid server PID: $pidfile" >&2; exit 1;; esac
+  output_base=${pidfile%/server/server.pid.txt}
+  bazel --bazelrc="$MONO_ROOT/.ci.darwin.startup.bazelrc" --output_base="$output_base" shutdown
+  if kill -0 "$server_pid" 2>/dev/null; then
+    echo "Bazel server $server_pid still running in $output_base; stop migration" >&2
+    exit 1
+  fi
+done < "$servers"
+rm "$servers"
+test ! -e /Volumes/ssd/bazel/ci-output-bases
+mkdir /Volumes/ssd/bazel/ci-output-bases
+ditto /private/var/tmp/bazel_darwin_ci_output_base /Volumes/ssd/bazel/ci-output-bases
+diff -qr /private/var/tmp/bazel_darwin_ci_output_base /Volumes/ssd/bazel/ci-output-bases
+sudo rm -rf /private/var/tmp/bazel_darwin_ci_output_base
+ln -s /Volumes/ssd/bazel/ci-output-bases /private/var/tmp/bazel_darwin_ci_output_base
+chown -h brianduff:staff /private/var/tmp/bazel_darwin_ci_output_base
 ```
 
-Mount the external disk before starting jobs; verify `test -d /Volumes/build-storage/ci-output-bases` and `readlink /private/var/tmp/bazel_darwin_ci_output_base`. A disconnected disk must stop builds, not redirect writes internally. To roll back, drain again, replace the symlink with a `ditto` copy from external storage only after verifying enough internal capacity, then repeat the capacity gate. Do not remove the external copy until rollback verification succeeds.
+`sudo rm -rf` is kept on the removal line because Bazel output bases contain read-only directories that an unprivileged `rm -rf` cannot unlink. Create the symlink as `brianduff` with no `sudo` (`/private/var/tmp` is world-writable with the sticky bit), then run `chown -h brianduff:staff` so the symlink's group is `staff` rather than `wheel` inherited from `/private/var/tmp` (`-h` updates the symlink itself rather than following it to the target; prefix with `sudo` if the symlink was created as `root`).
+
+Verify ownership on both the symlink and the SSD target directory, and run a Bazel command as `brianduff` from a `mono` checkout that writes to the output base. Substitute `/Volumes/ssd/bazel/ci-output-bases` for the `stat` path on zakalwe:
+
+```sh
+ls -ld /private/var/tmp/bazel_darwin_ci_output_base
+stat -f '%Su:%Sg %N' /Volumes/build-storage/ci-output-bases
+bazel --bazelrc=.ci.darwin.startup.bazelrc info output_base
+```
+
+Both `ls -ld` and `stat` must show `brianduff` / `staff`, and `bazel info output_base` must succeed.
+
+**Troubleshooting:** If Bazel fails with `mkdir … (error: 13)` (`EACCES`), ownership on `/private/var/tmp/bazel_darwin_ci_output_base` or the SSD target directory is wrong (for example `root:wheel` from `sudo ln -s` or `sudo mkdir`). Fix it with `sudo chown -h brianduff:staff /private/var/tmp/bazel_darwin_ci_output_base` and `sudo chown -R brianduff:staff` on `/Volumes/build-storage/ci-output-bases` or `/Volumes/ssd/bazel/ci-output-bases`.
+
+On zakalwe, also log out other applications using the user's caches and migrate that root while the user session is quiescent. Use `/Volumes/ssd/bazel/Library-Caches` under the `brianduff`-owned parent; the volume root is not writable by `brianduff`. Run as `brianduff`:
+
+```sh
+set -eu
+test -d /Volumes/ssd/bazel
+test -w /Volumes/ssd/bazel
+test ! -e /Volumes/ssd/bazel/Library-Caches
+ditto "$HOME/Library/Caches" /Volumes/ssd/bazel/Library-Caches
+diff -qr "$HOME/Library/Caches" /Volumes/ssd/bazel/Library-Caches
+rm -rf "$HOME/Library/Caches"
+ln -s /Volumes/ssd/bazel/Library-Caches "$HOME/Library/Caches"
+```
+
+Mount the external disk before starting jobs. On arbitrary, determinist and rascal verify `test -d /Volumes/build-storage/ci-output-bases`; on zakalwe verify `test -d /Volumes/ssd/bazel/ci-output-bases`. On every host verify `readlink /private/var/tmp/bazel_darwin_ci_output_base`. A disconnected disk must stop builds, not redirect writes internally. To roll back, drain again, replace the symlink with a `ditto` copy from external storage only after verifying enough internal capacity, then repeat the capacity gate. Do not remove the external copy until rollback verification succeeds.
 
 Acceptance: after migration and again after a normal build burst, `df -k /System/Volumes/Data` must show at least 64,000,000,000 bytes available on arbitrary/determinist/rascal or 68,000,000,000 on zakalwe (40 GB free + 4 GB temp + 2 GB per slot). Multiply `Available` KiB by 1024. Check with `diskutil apfs list` that the container agrees. Large hosts need 103 GB (75 + 4 + 24). Also verify external free space is at least 40 GB and `/Volumes/ssd` at least 15% free. Repeat inventory after sustained builds; these are capacity gates, not filesystem quotas. Keep the host paused if any gate fails. No space savings or production acceptance has been observed during this revision.
 
