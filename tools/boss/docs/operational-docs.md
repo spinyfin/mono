@@ -103,15 +103,16 @@
   quota restrictions, how to pin, fund, observe, and roll back `agy-3p` from
   0%, and where the Anthropic summary key lives):
   [`tools/boss/docs/driver-traffic-and-api-key-settings.md`](driver-traffic-and-api-key-settings.md)
-- Antigravity provider quota (`agy` Gemini and `agy-3p` Claude/GPT per-group
-  windows from one lazy `/usage` read, unused-bucket reset sentinels,
-  conservative `agy` hold inheritance on `agy-3p`, and the manual probe):
+- Antigravity provider quota (`agy` Gemini and `agy-3p` Claude and GPT models
+  quota-group windows from one lazy `/usage` read, unused-bucket reset
+  sentinels, conservative `agy` hold inheritance on `agy-3p`, and the manual
+  probe):
   [`tools/boss/docs/agy-driver-quota.md`](agy-driver-quota.md)
 - Antigravity worker authentication (shared login across `agy` and `agy-3p`,
   cross-process credential owner lock, per-run `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`
   file token lifecycle, and `credential-files-*.json` inventories):
   [`tools/boss/docs/agy-worker-credentials.md`](agy-worker-credentials.md)
-- Antigravity Claude/GPT (`agy-3p`) acceptance ledger (genuine isolated-engine
+- `agy-3p` acceptance ledger (genuine isolated-engine
   pinned runs to merged pull requests, boundary checks, integration fault fixes,
   and open caveats before funding the share):
   [`tools/boss/docs/designs/antigravity-claude-gpt-acceptance-ledger.md`](designs/antigravity-claude-gpt-acceptance-ledger.md)
