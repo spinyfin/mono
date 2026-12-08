@@ -174,13 +174,14 @@ def _os_build(repository_ctx):
     fail("cannot determine the host OS build for the test runtime fingerprint: no sw_vers or uname")
 
 def _host_fingerprint(repository_ctx, tools):
-    """Returns the content that ties test-action cache keys to the host tools.
+    """Returns a client-tool fingerprint, not an executor-tool identity.
 
     The declared symlinks in `bin/` carry only a target path into an action's
     cache key. Source-file symlinks used to carry each tool's content digest,
     so an OS or Xcode update invalidated cached test results. This file keeps
-    that property: it is an inert input of every action that uses the runtime,
-    and nothing executes or parses it.
+    that property for client updates: it is an inert action input. Remote
+    workers resolve their own installed tools; their contents and OS build
+    cannot be measured here and are not represented by this fingerprint.
     """
     paths = sorted({path: None for path in tools.values()}.keys())
     digests = {}
@@ -204,6 +205,7 @@ def _host_fingerprint(repository_ctx, tools):
         repository_ctx.watch(path)
 
     lines = [
+        "scope=repository-client",
         "os={} {}".format(repository_ctx.os.name, repository_ctx.os.arch),
         "os_build=" + _os_build(repository_ctx),
     ] + [
@@ -238,8 +240,13 @@ def _test_runtime_repository_impl(repository_ctx):
         for candidate in candidates:
             path = repository_ctx.path(candidate)
             if path.exists:
-                path = path.realpath
-                resolved[tool] = str(path)
+                # Linux workers follow their own alternatives (and /bin links).
+                # Resolving here would bake the client's package choice into
+                # a symlink dereferenced on a different machine. macOS still
+                # needs resolved Xcode/Homebrew paths for its runtime trees.
+                if repository_ctx.os.name != "linux":
+                    path = path.realpath
+                resolved[tool] = candidate if repository_ctx.os.name == "linux" else str(path)
                 if tool == "git":
                     git_runtime = path.dirname.dirname.get_child("libexec").get_child("git-core")
                     if git_runtime.exists:
@@ -307,6 +314,9 @@ test_runtime(
             visibility = repr(repository_ctx.attr.runtime_visibility),
         ),
     )
+
+# Test seam for exercising generated files with a simulated client filesystem.
+test_runtime_repository_impl_for_testing = _test_runtime_repository_impl
 
 def host_tool_symlink(repository_ctx, name, path, visibility, subdir = "", extra_exports = []):
     """Fills a repository with one target, `name`, that links to a host tool.

@@ -3,6 +3,13 @@ load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load(":defs.bzl", "network_enabled_rust_test")
 load(":macos_direct_test_runner.bzl", "macos_direct_test_runner")
+load(":repositories_test.bzl", "linux_runtime_bin_fallback_test", "linux_runtime_repository_test", "macos_runtime_repository_test")
+
+linux_runtime_repository_test(name = "linux_runtime_repository_test")
+
+linux_runtime_bin_fallback_test(name = "linux_runtime_bin_fallback_test")
+
+macos_runtime_repository_test(name = "macos_runtime_repository_test")
 
 exports_files(["macos_direct_test_runner.template.sh"])
 
