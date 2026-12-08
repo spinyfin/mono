@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import xml.parsers.expat
 
 from bundle import digest, verify
 from config import capacity, check_rendered_macos_service, inventory
@@ -193,6 +194,14 @@ class Installation:
             service = b""
         return capacity(self.host, config_path.read_bytes(), service)
 
+    def _prior_capacity(self):
+        if self.state.get("release"):
+            return self._last_deployed_capacity()
+        previous_slots = self.host.get("previous_slots")
+        if previous_slots is None:
+            return None
+        return (previous_slots, self.host["store_cap"], self.host["data"])
+
     def print_config_diff(self):
         files = self.release / "hosts" / self.host["name"]
         for candidate in sorted(files.iterdir()):
@@ -226,11 +235,12 @@ class Installation:
         self._installed_slots = actual_slots
         if actual != expected:
             expected_slots, expected_cap, expected_path = expected
-            last = self._last_deployed_capacity()
+            last = self._prior_capacity()
             # A hosts.json slot/cap change is a planned config update when the
-            # live worker still matches the last deployed declaration. A
-            # mismatched store path, or a live config edited away from that
-            # last declaration, is unexplained drift.
+            # live worker still matches the last deployed declaration (or, when
+            # no release is recorded yet, an explicit previous_slots entry with
+            # the same cap and path). A mismatched store path, or a live config
+            # edited away from that prior declaration, is unexplained drift.
             planned = (
                 actual_path == expected_path
                 and last is not None
@@ -386,9 +396,15 @@ class Installation:
                 file=sys.stderr, flush=True,
             )
         restored_slots = self._snapshot_slots(snapshot)
-        # Drain the candidate if it registered. It may still report the
-        # candidate's declared slots; the restored worker reports the snapshot.
-        pending_slots = (self.host["slots"], restored_slots)
+        # Drain the candidate if it registered. Under `rollback --release
+        # <known-good>`, both self.host and the snapshot carry the older count
+        # while the running candidate may report its live installed count.
+        pending_slots = {self.host["slots"], restored_slots}
+        try:
+            pending_slots.add(self._live_slots())
+        except (OSError, ValueError, KeyError, xml.parsers.expat.ExpatError):
+            pass
+        pending_slots = tuple(sorted(pending_slots))
         old_id = ""
         try:
             worker = self.scheduler.worker(self.host, expected_slots=pending_slots)

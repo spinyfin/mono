@@ -42,6 +42,10 @@ def inventory(path):
             raise ValueError(f"Invalid remote_cache_compression for {name}")
         if host["slots"] <= 0 or host["store_cap"] <= 0:
             raise ValueError(f"Invalid capacity: {name}")
+        if "previous_slots" in host:
+            prev = host["previous_slots"]
+            if isinstance(prev, bool) or not isinstance(prev, int) or prev <= 0:
+                raise ValueError(f"Invalid previous_slots: {name}")
         for key in ("home", "data"):
             path = Path(host[key])
             if not path.is_absolute() or ".." in path.parts:

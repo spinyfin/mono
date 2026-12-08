@@ -124,6 +124,7 @@
       "hub_host": "127.0.0.1",
       "remote_cache_compression": false,
       "slots": 16,
+      "previous_slots": 12,
       "store_cap": 150000000000,
       "data": "/mnt/ssd/nativelink-linux-worker/v1.8"
     }

@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 
 from bundle import digest, unpack, verify
-from config import inventory
+from config import capacity, inventory
 from health import Scheduler, registration_slots
 from install import RESTORED_EXIT_CODE, save
 
@@ -45,25 +45,14 @@ class Transport:
 
     def installed_slots(self, host):
         """Read the live worker slot count from the host's installed config."""
-        if host["platform"].startswith("darwin"):
-            path = f"{host['home']}/Library/LaunchAgents/com.brianduff.nativelink.plist"
-            script = (
-                "import plistlib,sys;"
-                "print(int(plistlib.load(open(sys.argv[1],'rb'))"
-                "['EnvironmentVariables']['NL_WORKER_SLOTS']))"
-            )
-        else:
-            path = f"{host['home']}/nativelink/worker.json5"
-            script = (
-                "import re,sys;"
-                "t=re.sub(r'//[^\\n]*','',open(sys.argv[1]).read());"
-                "print(int(re.search(r'max_inflight_tasks\\s*:\\s*(\\d+)',t)[1]))"
-            )
+        mac = host["platform"].startswith("darwin")
+        path = (f"{host['home']}/Library/LaunchAgents/com.brianduff.nativelink.plist"
+                if mac else f"{host['home']}/nativelink/worker.json5")
         result = subprocess.run(
-            ["ssh", *self.options, self.address(host),
-             shlex.join(["python3", "-c", script, path])],
-            check=True, text=True, capture_output=True)
-        return int(result.stdout.strip())
+            ["ssh", *self.options, self.address(host), shlex.join(["cat", path])],
+            check=True, stdout=subprocess.PIPE)
+        return capacity(host, b"" if mac else result.stdout,
+                        result.stdout if mac else b"")[0]
 
     def stage(self, host, archive, release, bootstrap):
         root = Path(host["home"]) / "nativelink"
