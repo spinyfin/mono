@@ -55,12 +55,14 @@ pub fn parse_usage_json(stdout: &str) -> DriverQuotaOutcome {
                 return malformed();
             };
             let reset = match bucket.get("reset_time") {
-                None => None,
+                None | Some(serde_json::Value::Null) => None,
+                Some(value) if value.as_i64() == Some(0) => None,
                 Some(value) => match value
                     .as_str()
                     .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                 {
-                    Some(time) => Some(time.timestamp()),
+                    // agy reports epoch zero for an unused bucket with no known reset.
+                    Some(time) => (time.timestamp() > 0).then_some(time.timestamp()),
                     None => return malformed(),
                 },
             };
@@ -205,6 +207,40 @@ mod tests {
         assert_eq!(reading.windows[0].window, DriverQuotaWindow::from_minutes(300));
         assert!(reading.windows[0].applies_to_dispatch);
         assert!(!reading.windows[1].applies_to_dispatch);
+    }
+
+    #[test]
+    fn unused_window_reset_sentinels_stay_absent_through_fanout_and_serialization() {
+        for reset in [
+            None,
+            Some(serde_json::Value::Null),
+            Some(serde_json::json!(0)),
+            Some(serde_json::json!("1970-01-01T00:00:00Z")),
+        ] {
+            let mut payload: serde_json::Value =
+                serde_json::from_str(include_str!("agy_usage_all_groups_fixture.json")).unwrap();
+            let bucket = &mut payload["command"]["data"]["groups"][1]["buckets"][1];
+            bucket.as_object_mut().unwrap().remove("reset_time");
+            if let Some(reset) = reset {
+                bucket["reset_time"] = reset;
+            }
+            // Make the five-hour bucket the summary too, so both protocol fields are checked.
+            payload["command"]["data"]["groups"][1]["buckets"]
+                .as_array_mut()
+                .unwrap()
+                .remove(0);
+            let (_, outcome) = fanout_from(&payload.to_string());
+            let DriverQuotaOutcome::Reading(reading) = outcome else {
+                panic!("expected reading");
+            };
+            assert_eq!(reading.used_percent, 0.0);
+            assert_eq!(reading.resets_at_epoch_s, None);
+            assert_eq!(reading.windows[0].id, "3p-5h");
+            assert_eq!(reading.windows[0].resets_at_epoch_s, None);
+            let wire = serde_json::to_value(reading).unwrap();
+            assert!(wire["resets_at_epoch_s"].is_null());
+            assert!(wire["windows"][0]["resets_at_epoch_s"].is_null());
+        }
     }
 
     #[test]

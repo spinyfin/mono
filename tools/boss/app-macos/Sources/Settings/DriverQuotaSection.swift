@@ -288,7 +288,7 @@ extension DriverQuotaReading {
     /// falling back to the provider's own wording only for the rare clause
     /// the engine's parser could not turn into an instant.
     func resetsText(now: Date, calendar: Calendar = .current) -> String? {
-        if let epoch = resetsAtEpochS {
+        if let epoch = resetsAtEpochS, epoch > 0 {
             let date = Date(timeIntervalSince1970: TimeInterval(epoch))
             // "reset" (past tense) for an instant that has already elapsed —
             // never phrase an already-past reset as if it were still ahead.
