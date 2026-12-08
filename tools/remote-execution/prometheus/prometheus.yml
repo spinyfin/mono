@@ -1,6 +1,7 @@
 # Prometheus for the NativeLink hub on this host. The hub pushes its metrics
 # over OTLP to the collector on this host; the scrape jobs below read that
-# collector, the worker-slots exporter and each worker host's node_exporter.
+# collector, the worker-slots exporter, each worker host's node_exporter, and
+# the Buildkite exporters on loopback.
 # Listens on loopback only.
 #
 # This runs the upstream binary in /usr/local/bin, not Ubuntu's: the Ubuntu
@@ -117,8 +118,12 @@ scrape_configs:
         labels: { instance: skaffen }
       - targets: ["100.97.39.14:9112"]
         labels: { instance: zakalwe }
-  # Note: the live `buildkite` and `buildkite-agents` scrape jobs on headcrash
-  # (used by grafana/dashboards/buildkite-pipelines.json) are not yet checked
-  # into this file because their targets/intervals live only on headcrash.
-  # Diff against /etc/prometheus/prometheus.yml and add them here (and to
-  # REQUIRED_JOBS in validate.py) before enabling the Prometheus helper.
+  # Buildkite pipeline and agent metrics on this host, used by
+  # grafana/dashboards/buildkite-pipelines.json. Both exporters listen on
+  # loopback only (ports 9109 and 9110).
+  - job_name: buildkite
+    static_configs:
+      - targets: ["127.0.0.1:9109"]
+  - job_name: buildkite-agents
+    static_configs:
+      - targets: ["127.0.0.1:9110"]

@@ -17,8 +17,16 @@ REQUIRED_JOBS = (
     "node",
     "nativelink-volume",
     "fseventsd",
+    "buildkite",
+    "buildkite-agents",
 )
-LOOPBACK_ONLY_JOBS = {"prometheus", "nativelink", "nativelink-pool"}
+LOOPBACK_ONLY_JOBS = {
+    "prometheus",
+    "nativelink",
+    "nativelink-pool",
+    "buildkite",
+    "buildkite-agents",
+}
 TAILSCALE_NET = ipaddress.IPv4Network("100.64.0.0/10")
 # Mac exporter jobs: inventory must match the node job's macOS targets.
 MAC_EXPORTER_JOBS = {
