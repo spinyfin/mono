@@ -65,20 +65,80 @@ impl UnverifiedWorkerReport {
         }
     }
 
-    /// Apply the startup reaper to one execution: an interrupted spawn is
-    /// orphaned with its own reason, anything else follows the cube probe's
-    /// verdict as for every other execution.
-    pub fn reap(
+    /// Orphan an interrupted spawn and own its first preservation/release.
+    /// The startup classification (after tmux adoption) supplies pane-death
+    /// evidence that the ordinary no-pid lease sweep cannot establish. Kept
+    /// releases record that evidence so the sweep can retry occupancy/cube.
+    /// Other executions follow the cube probe's ordinary reap path.
+    pub async fn reap(
         &self,
         work_db: &WorkDb,
         execution_id: &str,
         verdict: &crate::run_reconcile::RunReconcileVerdict,
+        cube: &dyn boss_execution_contracts::CubeClient,
+        occupancy: Option<&dyn crate::workspace_lease_release::WorkspaceOccupancy>,
     ) -> Result<Option<crate::work::WorkExecution>> {
         if self.interrupted_execution_ids.iter().any(|id| id == execution_id) {
-            return work_db.reap_interrupted_local_spawn(execution_id).map(Some);
+            let current = work_db.get_execution(execution_id)?;
+            let execution = if current.status == boss_protocol::ExecutionStatus::Orphaned
+                && current.last_error.as_deref() == Some(boss_work_db::INTERRUPTED_SPAWN_REASON)
+            {
+                // An earlier engine may have stopped after the terminal write.
+                current
+            } else {
+                work_db.reap_interrupted_local_spawn(execution_id)?
+            };
+            if let Some(lease_id) = execution.cube_lease_id.as_deref() {
+                let outcome = release_interrupted_spawn(work_db, &execution, lease_id, cube, occupancy).await;
+                tracing::info!(execution_id, ?outcome, "startup interrupted-spawn workspace recovery");
+            }
+            return Ok(Some(execution));
         }
         work_db.reap_startup_dead_execution(execution_id, verdict)
     }
+}
+
+async fn release_interrupted_spawn(
+    work_db: &WorkDb,
+    execution: &crate::work::WorkExecution,
+    lease_id: &str,
+    cube: &dyn boss_execution_contracts::CubeClient,
+    occupancy: Option<&dyn crate::workspace_lease_release::WorkspaceOccupancy>,
+) -> crate::workspace_lease_release::LeaseReleaseOutcome {
+    use crate::workspace_lease_release::{
+        HostOccupancy, LeaseReleaseOutcome, PaneStatus, reconcile_absent_lease, release_lease_after_inferred_death_with,
+    };
+    let occupancy = occupancy.unwrap_or(&HostOccupancy);
+    // A manual cube release does not clear the engine's lease columns or
+    // record a preserved tip. Reconcile that stale record without releasing
+    // the workspace again (it might now belong to another execution).
+    if let Ok(rows) = cube.list_workspaces().await
+        && !rows.iter().any(|row| row.lease_id.as_deref() == Some(lease_id))
+    {
+        return reconcile_absent_lease(
+            work_db,
+            execution,
+            lease_id,
+            None,
+            Some(cube),
+            Some(occupancy),
+            Some(&rows),
+        )
+        .await
+        .unwrap_or_else(|error| LeaseReleaseOutcome::CubeFailed {
+            error: format!("{error:#}"),
+        });
+    }
+    release_lease_after_inferred_death_with(
+        work_db,
+        execution,
+        PaneStatus::Gone,
+        None,
+        Some(occupancy),
+        Some(cube),
+        cube.release_workspace(lease_id),
+    )
+    .await
 }
 
 /// Epoch seconds at which the running kernel booted, or `None` when the
@@ -132,7 +192,7 @@ fn run_predates_boot(last_write_epoch: Option<i64>, boot_epoch: Option<i64>) -> 
     }
 }
 
-/// Sort every live local execution that has no recorded tmux identity into
+/// Sort local startup candidates that have no recorded tmux identity into
 /// protected (live pid or indeterminate probe) or interrupted (pre-boot, no
 /// recorded pid, or dead pid).
 pub fn classify_unverified_local_workers(work_db: &WorkDb) -> Result<UnverifiedWorkerReport> {
@@ -307,6 +367,16 @@ mod tests {
             classify_unverified_local_workers(&db).unwrap(),
             UnverifiedWorkerReport::default()
         );
+    }
+
+    #[test]
+    fn an_interrupted_orphan_with_a_surviving_pid_is_still_protected() {
+        let (_dir, db) = crate::test_support::open_db();
+        let live = running_execution(&db, "orphan-live", Some(i64::from(std::process::id())));
+        db.reap_interrupted_local_spawn(&live).unwrap();
+        let report = classify_unverified_local_workers(&db).unwrap();
+        assert_eq!(report.protected_execution_ids, [live]);
+        assert!(report.interrupted_execution_ids.is_empty());
     }
 
     #[test]
