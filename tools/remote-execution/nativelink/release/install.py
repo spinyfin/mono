@@ -176,6 +176,23 @@ class Installation:
             raise RuntimeError(f"Active binary is outside the NativeLink install directory: {binary}")
         return binary
 
+    def _last_deployed_capacity(self):
+        recorded = self.state.get("release")
+        if not recorded:
+            return None
+        files = Path(recorded) / "hosts" / self.host["name"]
+        config_path = files / self.config
+        if not config_path.is_file() or config_path.is_symlink():
+            return None
+        if self.mac:
+            service_path = files / "service"
+            if not service_path.is_file() or service_path.is_symlink():
+                return None
+            service = service_path.read_bytes()
+        else:
+            service = b""
+        return capacity(self.host, config_path.read_bytes(), service)
+
     def print_config_diff(self):
         files = self.release / "hosts" / self.host["name"]
         for candidate in sorted(files.iterdir()):
@@ -206,7 +223,27 @@ class Installation:
                           self.service.read_bytes() if self.mac else b"")
         expected = (self.host["slots"], self.host["store_cap"], self.host["data"])
         if actual != expected:
-            raise RuntimeError(f"Capacity/path drift: installed={actual}, declared={expected}")
+            actual_slots, actual_cap, actual_path = actual
+            expected_slots, expected_cap, expected_path = expected
+            last = self._last_deployed_capacity()
+            # A hosts.json slot/cap change is a planned config update when the
+            # live worker still matches the last deployed declaration. A
+            # mismatched store path, or a live config edited away from that
+            # last declaration, is unexplained drift.
+            planned = (
+                actual_path == expected_path
+                and last is not None
+                and last == actual
+                and (actual_slots, actual_cap) != (expected_slots, expected_cap)
+            )
+            if not planned:
+                raise RuntimeError(
+                    f"Capacity/path drift: installed={actual}, declared={expected}")
+            print(
+                f"preflight planned capacity update on {self.host['name']}: "
+                f"installed={actual} -> declared={expected}",
+                flush=True,
+            )
         binary = self.active_binary()
         if self.mac and binary != self.root / "nativelink":
             raise RuntimeError("Install the Mac baseline at its stable nativelink path first")

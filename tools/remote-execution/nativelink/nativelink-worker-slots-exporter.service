@@ -14,7 +14,7 @@ EnvironmentFile=%h/nativelink-macos-hub/hub.env
 ExecStart=/usr/bin/python3 %h/nativelink-macos-hub/worker-slots-exporter.py
 Restart=always
 RestartSec=5
-MemoryMax=100M
+MemoryMax=200M
 
 [Install]
 WantedBy=default.target

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import subprocess
 import sys
 import tarfile
@@ -32,21 +33,23 @@ class ReleaseTests(unittest.TestCase):
         self.root = Path(self.temp.name).resolve()
         self.fleet = config.inventory(SOURCE / "release/hosts.json")
 
-    def package(self, version="123-" + "a" * 40, content="candidate", destination=None):
+    def package(self, version="123-" + "a" * 40, content="candidate", destination=None,
+                platform="darwin-arm64"):
         binaries = self.root / f"bin-{version}"
         binaries.mkdir(exist_ok=True)
         for name in ("nativelink", "release-probe", "LICENSE"):
             (binaries / name).write_text(content)
         output = self.root / f"artifacts-{version}"
-        bundle.pack(REPO, binaries, output, version, "darwin-arm64")
-        archive = output / "darwin-arm64.tar.gz"
+        bundle.pack(REPO, binaries, output, version, platform)
+        archive = output / f"{platform}.tar.gz"
         release = destination or (self.root / f"release-{version}")
         bundle.unpack(archive, bundle.digest(archive), release)
         return archive, release
 
     def staged_release(self, host, version, content):
         release = Path(host["home"]) / "nativelink/releases" / version
-        _, release = self.package(version=version, content=content, destination=release)
+        _, release = self.package(version=version, content=content, destination=release,
+                                  platform=host["platform"])
         for name, data in config.render(host, SOURCE).items():
             (release / "hosts" / host["name"] / name).write_bytes(data)
         manifest = json.loads((release / "manifest.json").read_text())
@@ -56,7 +59,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_all_twelve_hosts_preserve_capacity_and_paths(self):
         self.assertEqual(len(self.fleet["hosts"]), 12)
-        self.assertEqual(sum(h["slots"] for h in self.fleet["hosts"]), 159)
+        self.assertEqual(sum(h["slots"] for h in self.fleet["hosts"]), 163)
         for host in self.fleet["hosts"]:
             files = config.render(host, SOURCE)
             cfg = files.get("worker.json5", files.get("worker-macos.json5"))
@@ -104,6 +107,27 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("preflight config diff on anaplian (service)", stdout.getvalue())
         instance.stop.assert_not_called()
 
+    def test_linux_hosts_render_declared_slots_independently_of_template(self):
+        linux = [h for h in self.fleet["hosts"] if h["platform"].startswith("linux")]
+        self.assertEqual({h["name"] for h in linux},
+                         {"empiricist", "zoologist", "diziet", "headcrash"})
+        expected_slots = {"empiricist": 20, "zoologist": 3, "diziet": 2, "headcrash": 16}
+        template = (SOURCE / "headcrash-worker/worker.json5").read_text()
+        template_slots = re.search(r"max_inflight_tasks:\s*(\d+)", template)
+        self.assertIsNotNone(template_slots)
+        for host in linux:
+            files = config.render(host, SOURCE)
+            text = files["worker.json5"].decode()
+            self.assertIn(f"max_inflight_tasks: {host['slots']}", text)
+            self.assertIn(f'cpu_count: {{ values: ["{host["slots"]}"] }}', text)
+            self.assertEqual(config.capacity(host, files["worker.json5"], files["service"]),
+                             (host["slots"], host["store_cap"], host["data"]))
+            self.assertEqual(host["slots"], expected_slots[host["name"]])
+            if host["slots"] != int(template_slots[1]):
+                self.assertNotIn(f"max_inflight_tasks: {template_slots[1]}",
+                                 re.sub(r"//[^\n]*", "", text))
+                self.assertNotIn(f'cpu_count: {{ values: ["{template_slots[1]}"] }}', text)
+
     def test_artifacts_verify_roundtrip_and_idempotent_stage(self):
         archive, release = self.package()
         bundle.unpack(archive, bundle.digest(archive), release)
@@ -150,6 +174,35 @@ class ReleaseTests(unittest.TestCase):
         instance.signature = Mock()
         instance.stop = Mock()
         instance.start = Mock()
+        return instance
+
+    def linux_transaction(self):
+        _, release = self.package(version="1-" + "d" * 40, platform="linux-x86_64")
+        host = copy.deepcopy(next(h for h in self.fleet["hosts"] if h["name"] == "headcrash"))
+        host["home"] = str(self.root / "linux-home")
+        service = Mock()
+        service.worker.return_value = {"id": "old", "is_draining": False}
+        service.drain.return_value = "old"
+        instance = install.Installation(release, host, "ABCDE12345", service)
+        instance.root.mkdir(parents=True)
+        for name, data in config.render(host, SOURCE).items():
+            (release / "hosts" / host["name"] / name).write_bytes(data)
+            if name == "service":
+                instance.service.parent.mkdir(parents=True)
+                instance.service.write_bytes(data)
+            else:
+                (instance.root / name).write_bytes(data)
+        manifest = json.loads((release / "manifest.json").read_text())
+        manifest["files"] = {name: bundle.digest(release / name) for name in manifest["files"]}
+        (release / "manifest.json").write_text(json.dumps(manifest))
+        (instance.root / "nativelink").write_text("previous")
+        sandbox = instance.root / "action-sandbox.sh"
+        sandbox.write_text("#!/bin/sh\n")
+        sandbox.chmod(0o755)
+        instance.signature = Mock()
+        instance.stop = Mock()
+        instance.start = Mock()
+        instance.active_binary = Mock(return_value=instance.root / "nativelink")
         return instance
 
     def test_success_keeps_verified_previous_and_rollback_is_repeatable(self):
@@ -220,6 +273,73 @@ class ReleaseTests(unittest.TestCase):
         instance.service.write_bytes(plistlib.dumps(plist))
         with self.assertRaisesRegex(RuntimeError, "drift"):
             instance.deploy()
+        instance.stop.assert_not_called()
+
+    def test_planned_capacity_change_is_preflight_config_update(self):
+        instance = self.linux_transaction()
+        instance.deploy()
+        host = copy.deepcopy(instance.host)
+        host["slots"] = 18
+        rel = self.staged_release(host, "2-" + "b" * 40, "next")
+        nxt = install.Installation(rel, host, "ABCDE12345", instance.scheduler)
+        nxt.signature = Mock()
+        nxt.stop = Mock()
+        nxt.start = Mock()
+        nxt.active_binary = Mock(return_value=instance.root / "nativelink")
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            nxt.preflight()
+        output = stdout.getvalue()
+        self.assertIn("preflight planned capacity update on headcrash", output)
+        self.assertIn("max_inflight_tasks: 16", output)
+        self.assertIn("max_inflight_tasks: 18", output)
+        nxt.stop.assert_not_called()
+
+    def test_planned_mac_slot_change_is_preflight_config_update(self):
+        mac = self.transaction()
+        mac.deploy()
+        mac_host = copy.deepcopy(mac.host)
+        mac_host["slots"] = 18
+        mac_rel = self.staged_release(mac_host, "2-" + "c" * 40, "mac-next")
+        mac_nxt = install.Installation(mac_rel, mac_host, "ABCDE12345", mac.scheduler)
+        mac_nxt.signature = Mock()
+        mac_nxt.stop = Mock()
+        mac_nxt.start = Mock()
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            mac_nxt.preflight()
+        self.assertIn("preflight planned capacity update on anaplian", stdout.getvalue())
+        mac_nxt.stop.assert_not_called()
+
+    def test_hand_edited_capacity_and_path_still_fail_preflight(self):
+        instance = self.linux_transaction()
+        instance.deploy()
+        instance.stop.reset_mock()
+        text = (instance.root / "worker.json5").read_text()
+        (instance.root / "worker.json5").write_text(
+            text.replace("max_inflight_tasks: 16", "max_inflight_tasks: 15"))
+        with self.assertRaisesRegex(RuntimeError, "drift"):
+            instance.preflight()
+        instance.stop.assert_not_called()
+
+        host = copy.deepcopy(instance.host)
+        host["slots"] = 18
+        rel = self.staged_release(host, "2-" + "b" * 40, "next")
+        nxt = install.Installation(rel, host, "ABCDE12345", instance.scheduler)
+        nxt.signature = Mock()
+        nxt.active_binary = Mock(return_value=instance.root / "nativelink")
+        with self.assertRaisesRegex(RuntimeError, "drift"):
+            nxt.preflight()
+
+        (instance.root / "worker.json5").write_text(text)
+        moved = copy.deepcopy(instance.host)
+        moved["data"] = moved["data"] + "-moved"
+        moved_rel = self.staged_release(moved, "3-" + "c" * 40, "moved")
+        moved_inst = install.Installation(moved_rel, moved, "ABCDE12345", instance.scheduler)
+        moved_inst.signature = Mock()
+        moved_inst.active_binary = Mock(return_value=instance.root / "nativelink")
+        with self.assertRaisesRegex(RuntimeError, "drift"):
+            moved_inst.preflight()
         instance.stop.assert_not_called()
 
     def test_mac_baseline_must_use_stable_signed_path(self):

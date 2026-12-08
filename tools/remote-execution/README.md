@@ -653,11 +653,13 @@ The health check must report a healthy hub with every worker connected. If it do
 
 ### The hub unit and the host's memory
 
-The hub is a system unit with `OOMScoreAdjust=-900`, `MemoryLow=4G` and `MemorySwapMax=0`. Under the user manager it ran at `oom_score_adj` 200, and the kernel's OOM killer took it first when the Linux worker's compiles and links filled RAM. The Linux worker on the same host (`headcrash-worker/`) is capped inside its own cgroup (`MemoryHigh=16G`, `MemoryMax=18G`, `OOMScoreAdjust=300`), so a burst of compiles is killed there, not the hub.
+headcrash has ~61 GiB RAM (MemTotal 63900132 kB) after the iGPU frame buffer was reduced to 512 MB. Budget: hub ~8G protected (`MemoryLow=8G`, `OOMScoreAdjust=-900`, `MemorySwapMax=0`), Linux worker ≤36G (`MemoryHigh=32G`, `MemoryMax=36G`, `OOMScoreAdjust=300`), Buildkite agents ≤20G (`MemoryHigh=16G`, `MemoryMax=20G`), observability ~3G (Grafana `MemoryMax=2G`, Prometheus 4G, otelcol-contrib 1G; typical use well under the caps), remainder for the OS.
+
+The hub is a system unit with that protection. Under the user manager it ran at `oom_score_adj` 200, and the kernel's OOM killer took it first when the Linux worker's compiles and links filled RAM. The Linux worker on the same host (`headcrash-worker/`) is capped inside its own cgroup so a burst of compiles is killed there, not the hub.
 
 The old user unit stays at `~/.config/systemd/user/nativelink-macos-hub.service`, disabled, for rollback only: disable the system unit (`sudo systemctl disable --now nativelink-macos-hub.service`), then enable the user one as `bduff`; the system unit's header comment has the exact commands. Never enable both.
 
-The Linux worker's files on `headcrash` install the same way (a changed file is a no-op when identical; a restart is a separate, deliberate step: see the Linux runbook, "Restarting"):
+The Linux worker's files on `headcrash` install the same way (a changed file is a no-op when identical; a restart is a separate, deliberate step: see the Linux runbook, "Restarting"). Slot count is rendered from `hosts.json` and deploys through the gated NativeLink worker release; copying `worker.json5` by hand is not the path that changes slots.
 
 ```sh
 W=$REPO/headcrash-worker
@@ -667,6 +669,21 @@ mkdir -p ~/.config/systemd/user/nativelink-worker.service.d
 copy_if_changed "$W/nativelink-worker.service.d/60-v1.8.conf" ~/.config/systemd/user/nativelink-worker.service.d/60-v1.8.conf 644
 copy_if_changed "$W/nativelink-worker.service.d/memory.conf" ~/.config/systemd/user/nativelink-worker.service.d/memory.conf 644
 systemctl --user daemon-reload
+```
+
+Host-only systemd drop-ins (system units, previously hand-written as `/etc/systemd/system/<unit>.service.d/50-coordinator.conf`) are versioned under `headcrash-worker/host/`. Copy them, then `sudo systemctl daemon-reload`. Restarting each unit is a separate, deliberate step.
+
+```sh
+HOST=$W/host
+sudo mkdir -p /etc/systemd/system/buildkite-agent.service.d
+sudo mkdir -p /etc/systemd/system/grafana-server.service.d
+sudo mkdir -p /etc/systemd/system/prometheus.service.d
+sudo mkdir -p /etc/systemd/system/otelcol-contrib.service.d
+sudo_copy_if_changed "$HOST/buildkite-agent.service.d/50-coordinator.conf" /etc/systemd/system/buildkite-agent.service.d/50-coordinator.conf 644
+sudo_copy_if_changed "$HOST/grafana-server.service.d/50-coordinator.conf" /etc/systemd/system/grafana-server.service.d/50-coordinator.conf 644
+sudo_copy_if_changed "$HOST/prometheus.service.d/50-coordinator.conf" /etc/systemd/system/prometheus.service.d/50-coordinator.conf 644
+sudo_copy_if_changed "$HOST/otelcol-contrib.service.d/50-coordinator.conf" /etc/systemd/system/otelcol-contrib.service.d/50-coordinator.conf 644
+sudo systemctl daemon-reload
 ```
 
 Swap on `headcrash` is two files, both in `/etc/fstab` with the default priority: `/swap.img` (8G) and `/swap2.img` (24G), root-owned, mode 0600, 32G in all. The hub never uses it (`MemorySwapMax=0`); it is there for the worker's actions and the rest of the host. The repository provisions no host settings, so this is the record. To recreate it on a new host (idempotent: each file is made only when missing, an existing non-swap file fails with a repair instruction rather than being registered, and `/etc/fstab` is updated only after `swapon` succeeds):

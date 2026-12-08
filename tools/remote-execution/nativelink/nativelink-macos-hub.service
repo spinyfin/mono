@@ -32,9 +32,9 @@ LimitNOFILE=65536
 Environment=NL_LOG=json
 # Keep the hub alive under memory pressure: the OOM killer takes compiles
 # first, the hub's working set (anon ~0.3-1.3G plus hot CAS page cache) is
-# protected from reclaim up to 4G, and none of it goes to swap.
+# protected from reclaim up to 8G, and none of it goes to swap.
 OOMScoreAdjust=-900
-MemoryLow=4G
+MemoryLow=8G
 MemorySwapMax=0
 
 [Install]
