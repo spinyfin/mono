@@ -24,12 +24,13 @@ tools/boss/app-macos/scripts/stub-ghosttykit-xcframework.sh
 # Boss.app assembly (the macos_application bundle, the staged .pkg payload, the
 # unsigned .pkg, the release driver, and the test that inspects the payload)
 # is the slowest stage and almost never fails when everything else here passes. A pull-request build
-# or a merge-queue build (`gh-readonly-queue/*`) therefore builds and tests
+# or a legacy queue branch build (`gh-readonly-queue/*`) therefore builds and tests
 # everything except those targets. Builds of main, release branches and tags,
 # and the mono-integrity pipeline (integrity-bazel.sh builds //...), still
 # assemble. The decision is derived from the build's own branch metadata, so
 # there is nothing to remember to set; anything not clearly a PR or queue build
-# assembles. Release builds instead exercise the opt bundle in boss-release-warm.
+# assembles. Native merge_group events override this below to build all tests.
+# Release builds instead exercise the opt bundle in boss-release-warm.
 source "$(dirname "${BASH_SOURCE[0]}")/boss-release-mode.sh"
 assemble_app=1
 if [[ -z "${BUILDKITE_TAG:-}" ]]; then
@@ -48,6 +49,12 @@ if ci_boss_release_build; then
   assemble_app=0
 fi
 
+# Merge groups must build every test target, including the installer tests
+# and their bundle dependencies, even though they do not execute the tests.
+if [[ "${BUILDKITE_GITHUB_EVENT:-}" == "merge_group" ]]; then
+  assemble_app=1
+fi
+
 if ((assemble_app)); then
   echo "[mac-app-build] assembling Boss.app and the installer payload"
   bazel_verify_only build //tools/boss/app-macos/... //tools/boss/installer/...
@@ -55,6 +62,12 @@ else
   echo "[mac-app-build] skipping debug Boss.app assembly; release bundle tests run in boss-release-warm"
   bazel_verify_only build -- //tools/boss/app-macos/... //tools/boss/installer/... -//tools/boss/app-macos:Boss -//tools/boss/installer:boss_pkg_payload -//tools/boss/installer:boss_pkg_unsigned -//tools/boss/installer:release -//tools/boss/installer:boss_pkg_payload_contains_engine_binary_test -//tools/boss/installer:sign_boss_app_plan_test
 fi
+
+if [[ "${BUILDKITE_GITHUB_EVENT:-}" == "merge_group" ]]; then
+  echo "[mac-app-build] merge group: build passed; skipping test execution"
+  exit 0
+fi
+
 # Run every macOS Swift test target, not just BossTests, so the UpdateCore
 # module's tests (UpdateChecker / UpdateDownloader — the self-update download,
 # verification, quarantine-strip, and staging logic) gate merges too.

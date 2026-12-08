@@ -37,8 +37,10 @@ sh_test(
     data = [
         "clippy_gate_test.py",
         "//.buildkite/steps:bazel-build-test.sh",
+        "//.buildkite/steps:boss-release-mode.sh",
         "//.buildkite/steps:clippy-manual-targets.sh",
         "//.buildkite/steps:integrity-bazel.sh",
+        "//.buildkite/steps:mac-app-build.sh",
     ],
 )
 
