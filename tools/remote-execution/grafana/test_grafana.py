@@ -27,36 +27,52 @@ from validate import (
 )
 
 
-def assert_compound_duration_units(value, path, dashboard=None, panel_id=None):
-    """Check effective field settings, including panels inside collapsed rows."""
-    if dashboard is None:
-        dashboard = path
+NATIVELINK_DASHBOARDS = ("nativelink-overview.json", "nativelink-workers.json")
+# Compact `s` with integer decimals: Grafana's toSeconds formatter rescales
+# values below 1s to ms/µs, so 0.4s reads as 400 ms rather than 0 s.
+NATIVELINK_COMPACT_SECONDS_PANELS = {
+    "nativelink-overview.json": {123, 127, 133, 138, 153},
+    "nativelink-workers.json": {7, 8, 9, 10, 11, 13, 25, 26, 29, 31, 32, 60},
+}
+
+
+def _walk_field_units(value, path, visit):
+    """Visit each panel's default unit and unit overrides, including collapsed rows."""
     if isinstance(value, dict):
         if "fieldConfig" in value:
-            panel_id = value.get("id")
             config = value["fieldConfig"]
             defaults = config.get("defaults", {})
-            fields = [defaults]
-            for override in config.get("overrides", []):
+            visit(path, defaults.get("unit"), defaults)
+            for index, override in enumerate(config.get("overrides", [])):
                 properties = {p["id"]: p["value"] for p in override["properties"]}
-                fields.append({**defaults, **properties})
-            # Fractional probe/disk latencies need the sub-ms decimal formatters.
-            decimal_unit = {
-                ("nativelink-overview.json", 144): "s",
-                ("nativelink-overview.json", 150): "ms",
-                ("nativelink-overview.json", 153): "s",
-            }.get((dashboard, panel_id))
-            for field in fields:
-                unit = field.get("unit")
-                if unit in {"ns", "µs", "ms", "s", "m", "h", "d"} and unit != decimal_unit:
-                    raise AssertionError(f"{path}: decimal duration unit {unit}; use a compound duration unit")
-                if unit in {"dtdurations", "dtdurationms"} and field.get("decimals") != 1:
-                    raise AssertionError(f"{path}: compound duration unit requires decimals: 1")
+                visit(f"{path}.overrides[{index}]", properties.get("unit"), {**defaults, **properties})
         for key, child in value.items():
-            assert_compound_duration_units(child, f"{path}.{key}", dashboard, panel_id)
+            _walk_field_units(child, f"{path}.{key}", visit)
     elif isinstance(value, list):
         for index, child in enumerate(value):
-            assert_compound_duration_units(child, f"{path}[{index}]", dashboard, panel_id)
+            _walk_field_units(child, f"{path}[{index}]", visit)
+
+
+def assert_compound_duration_units(value, path):
+    """Buildkite and fseventsd duration panels keep compound units with one decimal."""
+
+    def visit(field_path, unit, field):
+        if unit in {"ns", "µs", "ms", "s", "m", "h", "d"}:
+            raise AssertionError(f"{field_path}: decimal duration unit {unit}; use a compound duration unit")
+        if unit in {"dtdurations", "dtdurationms"} and field.get("decimals") != 1:
+            raise AssertionError(f"{field_path}: compound duration unit requires decimals: 1")
+
+    _walk_field_units(value, path, visit)
+
+
+def assert_nativelink_compact_duration_units(value, path):
+    """NativeLink duration panels must not use Grafana compound duration units."""
+
+    def visit(field_path, unit, _field):
+        if unit in {"dtdurations", "dtdurationms"}:
+            raise AssertionError(f"{field_path}: compound duration unit {unit}; use compact s")
+
+    _walk_field_units(value, path, visit)
 
 
 class DashboardsTest(unittest.TestCase):
@@ -66,13 +82,17 @@ class DashboardsTest(unittest.TestCase):
     def test_duration_units_are_compound(self):
         for name in DASHBOARDS:
             with self.subTest(dashboard=name):
-                assert_compound_duration_units(self.bundle[name], name)
+                if name in NATIVELINK_DASHBOARDS:
+                    assert_nativelink_compact_duration_units(self.bundle[name], name)
+                else:
+                    assert_compound_duration_units(self.bundle[name], name)
         overview = self.bundle["nativelink-overview.json"]["panels"]
         drain = next(p for p in overview if p.get("title") == "Queue drain time")
         # The query returns minutes; convert only the displayed field to seconds.
-        # Compact `s` with one decimal so sub-second drain times stay visible.
+        # Compact `s` rescales values below 1s to ms/µs, so decimals: 0 shows
+        # 400 ms rather than 0 s. Tenths of a second are not useful on this panel.
         self.assertEqual("s", drain["fieldConfig"]["defaults"]["unit"])
-        self.assertEqual(1, drain["fieldConfig"]["defaults"]["decimals"])
+        self.assertEqual(0, drain["fieldConfig"]["defaults"]["decimals"])
         self.assertEqual("area", drain["options"]["graphMode"])
         self.assertEqual([{
             "id": "calculateField",
@@ -94,7 +114,19 @@ class DashboardsTest(unittest.TestCase):
         for panel in (latency, probe):
             self.assertNotIn("decimals", panel["fieldConfig"]["defaults"])
 
-    def test_sub_millisecond_histogram_durations_have_visible_labels(self):
+    def test_nativelink_duration_panels_use_compact_seconds(self):
+        for name, panel_ids in NATIVELINK_COMPACT_SECONDS_PANELS.items():
+            panels = self.bundle[name]["panels"]
+            for panel_id in panel_ids:
+                with self.subTest(dashboard=name, panel_id=panel_id):
+                    panel = next(p for p in panels if p["id"] == panel_id)
+                    defaults = panel["fieldConfig"]["defaults"]
+                    self.assertEqual("s", defaults["unit"])
+                    self.assertEqual(0, defaults["decimals"])
+
+    def test_sub_millisecond_histogram_durations_use_compact_seconds(self):
+        # Compact `s` already labels 0.4s as 400 ms and 500µs as 500 µs, so the
+        # old <1 ms range mapping would hide the scale Grafana already provides.
         for name, panel_ids in (
             ("nativelink-overview.json", (123,)),
             ("nativelink-workers.json", (9, 10, 11)),
@@ -103,21 +135,9 @@ class DashboardsTest(unittest.TestCase):
                 with self.subTest(dashboard=name, panel_id=panel_id):
                     panel = next(p for p in self.bundle[name]["panels"] if p["id"] == panel_id)
                     defaults = panel["fieldConfig"]["defaults"]
-                    self.assertEqual("dtdurations", defaults["unit"])
-                    self.assertEqual([{
-                        "type": "range",
-                        "options": {
-                            "from": 1e-9,
-                            "to": 0.000999999,
-                            "result": {"text": "<1 ms"},
-                        },
-                    }], defaults["mappings"])
-                    bounds = defaults["mappings"][0]["options"]
-                    for seconds in (0.0005, 0.0009, 0.00099):
-                        self.assertLessEqual(bounds["from"], seconds)
-                        self.assertLessEqual(seconds, bounds["to"])
-                    self.assertGreater(bounds["from"], 0)
-                    self.assertLess(bounds["to"], 0.001)
+                    self.assertEqual("s", defaults["unit"])
+                    self.assertEqual(0, defaults["decimals"])
+                    self.assertNotIn("mappings", defaults)
 
     def test_decimal_duration_regressions_are_rejected(self):
         for unit in ("s", "m", "ms"):
@@ -144,19 +164,33 @@ class DashboardsTest(unittest.TestCase):
                         with self.assertRaisesRegex(AssertionError, "requires decimals: 1"):
                             assert_compound_duration_units({"fieldConfig": config}, "test")
 
-    def test_decimal_duration_exemptions_are_panel_and_dashboard_specific(self):
+    def test_nativelink_bans_compound_duration_units_including_nested_rows(self):
+        for unit in ("dtdurations", "dtdurationms"):
+            for config in (
+                {"defaults": {"unit": unit, "decimals": 1}},
+                {"overrides": [{"properties": [{"id": "unit", "value": unit}]}]},
+            ):
+                with self.subTest(unit=unit, config=config):
+                    panel = {"fieldConfig": config}
+                    with self.assertRaisesRegex(AssertionError, "compound duration unit"):
+                        assert_nativelink_compact_duration_units({"panels": [panel]}, "nativelink-overview.json")
+                    nested = {"panels": [{"type": "row", "collapsed": True, "panels": [panel]}]}
+                    with self.assertRaisesRegex(AssertionError, "compound duration unit"):
+                        assert_nativelink_compact_duration_units(nested, "nativelink-workers.json")
+        for unit in ("s", "ms"):
+            panel = {"fieldConfig": {"defaults": {"unit": unit}}}
+            assert_nativelink_compact_duration_units({"panels": [panel]}, "nativelink-overview.json")
+
+    def test_compound_duration_rule_covers_non_nativelink_dashboards(self):
         for name in DASHBOARDS:
+            if name in NATIVELINK_DASHBOARDS:
+                continue
             for panel_id in (144, 150, 153, 999):
                 for unit in ("s", "ms", "m"):
                     panel = {"id": panel_id, "fieldConfig": {"defaults": {"unit": unit}}}
                     with self.subTest(dashboard=name, panel_id=panel_id, unit=unit):
-                        if name == "nativelink-overview.json" and (panel_id, unit) in (
-                            (144, "s"), (150, "ms"), (153, "s"),
-                        ):
+                        with self.assertRaisesRegex(AssertionError, "decimal duration unit"):
                             assert_compound_duration_units({"panels": [panel]}, name)
-                        else:
-                            with self.assertRaisesRegex(AssertionError, "decimal duration unit"):
-                                assert_compound_duration_units({"panels": [panel]}, name)
 
     def test_live_exports_and_queue_time(self):
         counts = [len(self.bundle[name]["panels"]) for name in DASHBOARDS]
