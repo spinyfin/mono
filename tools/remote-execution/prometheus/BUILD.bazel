@@ -51,6 +51,7 @@ sh_test(
         "test_prometheus.py",
         "validate.py",
         ":promtool",
+        "//tools/remote-execution:nativelink/release/hosts.json",
         "//tools/remote-execution:root_fs.py",
         "//tools/remote-execution/grafana:alerting/mac-fseventsd.yaml",
         "//tools/remote-execution/grafana:alerting/nativelink-hub.yaml",

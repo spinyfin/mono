@@ -63,6 +63,10 @@ scrape_configs:
         labels: { instance: arbitrary, platform: macos, worker_id: arbitrary, pool: macos }
       - targets: ["100.88.42.77:9100"]
         labels: { instance: determinist, platform: macos, worker_id: determinist, pool: macos }
+      - targets: ["100.121.253.24:9100"]
+        labels: { instance: gravitas, platform: macos, worker_id: gravitas, pool: macos }
+      - targets: ["100.120.65.126:9100"]
+        labels: { instance: killingtime, platform: macos, worker_id: killingtime, pool: macos }
       - targets: ["100.92.8.18:9100"]
         labels: { instance: rascal, platform: macos, worker_id: rascal, pool: macos }
       - targets: ["100.88.131.33:9100"]
@@ -70,7 +74,7 @@ scrape_configs:
       - targets: ["100.97.39.14:9100"]
         labels: { instance: zakalwe, platform: macos, worker_id: zakalwe, pool: macos }
   # Mac volume probe on each worker (port 9111). Inventory follows the node
-  # job's macOS targets; add a Mac there and here in the same change.
+  # job's macOS targets; validate.py checks all three against release/hosts.json.
   - job_name: nativelink-volume
     scrape_interval: 15s
     scrape_timeout: 5s
@@ -81,6 +85,10 @@ scrape_configs:
         labels: { instance: arbitrary }
       - targets: ["100.88.42.77:9111"]
         labels: { instance: determinist }
+      - targets: ["100.121.253.24:9111"]
+        labels: { instance: gravitas }
+      - targets: ["100.120.65.126:9111"]
+        labels: { instance: killingtime }
       - targets: ["100.92.8.18:9111"]
         labels: { instance: rascal }
       - targets: ["100.88.131.33:9111"]
@@ -88,7 +96,7 @@ scrape_configs:
       - targets: ["100.97.39.14:9111"]
         labels: { instance: zakalwe }
   # fseventsd exporter on each Mac (port 9112). Inventory follows the node
-  # job's macOS targets; add a Mac there and here in the same change.
+  # job's macOS targets; validate.py checks all three against release/hosts.json.
   - job_name: fseventsd
     scrape_interval: 30s
     scrape_timeout: 10s
@@ -99,6 +107,10 @@ scrape_configs:
         labels: { instance: arbitrary }
       - targets: ["100.88.42.77:9112"]
         labels: { instance: determinist }
+      - targets: ["100.121.253.24:9112"]
+        labels: { instance: gravitas }
+      - targets: ["100.120.65.126:9112"]
+        labels: { instance: killingtime }
       - targets: ["100.92.8.18:9112"]
         labels: { instance: rascal }
       - targets: ["100.88.131.33:9112"]

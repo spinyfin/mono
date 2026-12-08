@@ -16,7 +16,7 @@ NODE_EXPORTER_DIR = HERE.parent / "node_exporter"
 sys.path.append(str(HERE.parent))
 
 import install
-from validate import run_promtool, validate_config
+from validate import load_inventory, run_promtool, validate_config
 
 # Live jobs on headcrash referenced by grafana/dashboards/buildkite-pipelines.json
 # whose targets and intervals are not yet checked into the repo. Diff against the
@@ -78,11 +78,64 @@ class PrometheusConfigTest(unittest.TestCase):
             [sc["labels"]["instance"] for sc in jobs["fseventsd"]["static_configs"]],
         )
         instances = [sc["labels"]["instance"] for sc in jobs["node"]["static_configs"]]
-        self.assertEqual(
-            ["headcrash", "empiricist", "diziet", "zoologist", "anaplian", "arbitrary", "determinist", "rascal", "skaffen", "zakalwe"],
-            instances,
-        )
+        self.assertEqual({host["name"] for host in load_inventory()["hosts"]}, set(instances))
         run_promtool(HERE / "prometheus.yml", syntax_only=True)
+
+    def test_rejects_inventory_drift_even_when_all_mac_jobs_agree(self):
+        for name in ("gravitas", "killingtime", "headcrash", "empiricist"):
+            with self.subTest(name=name):
+                missing = re.sub(
+                    rf'      - targets: \[.*\]\n        labels: \{{ instance: {name}[^}}]*\}}\n',
+                    "",
+                    self.valid_text,
+                )
+                self.assertNotEqual(missing, self.valid_text)
+                with self.assertRaisesRegex(ValueError, f"missing=.*{name}"):
+                    validate_config(missing)
+                renamed = self.valid_text.replace(name, "unknown-worker")
+                with self.assertRaisesRegex(ValueError, "unexpected=.*unknown-worker"):
+                    validate_config(renamed)
+
+    def test_new_release_hosts_require_scrape_targets(self):
+        for platform in ("darwin-arm64", "linux-x86_64"):
+            with self.subTest(platform=platform):
+                inventory = load_inventory()
+                inventory["hosts"].append({"name": "new-worker", "platform": platform})
+                with self.assertRaisesRegex(ValueError, "missing=.*new-worker"):
+                    validate_config(self.valid_text, inventory)
+
+    def test_each_mac_exporter_requires_every_host_and_matching_address(self):
+        for port in (9111, 9112):
+            with self.subTest(port=port):
+                missing = self.valid_text.replace(
+                    f'      - targets: ["100.121.253.24:{port}"]\n'
+                    '        labels: { instance: gravitas }\n', ""
+                )
+                with self.assertRaisesRegex(ValueError, "Mac targets must match"):
+                    validate_config(missing)
+                with self.assertRaisesRegex(ValueError, "Mac targets must match"):
+                    validate_config(self.valid_text.replace(f"100.121.253.24:{port}", f"100.121.253.25:{port}"))
+
+    def test_installed_inventory_is_required(self):
+        inventory = load_inventory()
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("validate.__file__", str(Path(tmp) / "validate.py")):
+                with self.assertRaises(FileNotFoundError):
+                    validate_config(self.valid_text)
+                (Path(tmp) / "hosts.json").write_text(json.dumps(inventory))
+                self.assertEqual(inventory, load_inventory())
+                validate_config(self.valid_text)
+
+    def test_connected_workers_threshold_uses_reported_expected_count(self):
+        dashboard = json.loads((HERE.parent / "grafana/dashboards/nativelink-overview.json").read_text())
+        panel = next(panel for panel in dashboard["panels"] if panel["id"] == 142)
+        self.assertEqual(
+            "nativelink_hub_connected_workers / nativelink_hub_expected_workers",
+            panel["targets"][0]["expr"],
+        )
+        defaults = panel["fieldConfig"]["defaults"]
+        self.assertEqual("percentunit", defaults["unit"])
+        self.assertEqual({"color": "green", "value": 1}, defaults["thresholds"]["steps"][-1])
 
     def test_promtool_rejects_invalid_config(self):
         with tempfile.TemporaryDirectory() as tmp:
