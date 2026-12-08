@@ -4,7 +4,7 @@ import SwiftUI
 /// `ContentView.workBossPanel` when the chat backend is live or has failed to
 /// start.
 ///
-/// Renders completed conversation items lazily with tail-follow and "Jump to
+/// Renders completed conversation items with tail-follow and "Jump to
 /// latest", keeps the streaming tail split from already-settled blocks, routes
 /// work-item links (`T<n>` / `P<n>`) through `RevealWorkItem`, and shows an
 /// inline failure card with "Switch to terminal coordinator" whenever the chat
@@ -70,7 +70,13 @@ struct CoordinatorChatPanel: View {
         let isFollowing = follow.isFollowing
         return ZStack(alignment: .bottomTrailing) {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
+                // Textual fills in its text layout after a row first mounts.
+                // A LazyVStack can evict an oversized row while following
+                // that growth, replace its height with an estimate, and
+                // leave the viewport blank. Keep rows mounted so the scroll
+                // extent reflects their complete layout. Equatable rows and
+                // composer-only observation still isolate typing updates.
+                VStack(alignment: .leading, spacing: 10) {
                     ForEach(model.transcriptItems) { item in
                         CoordinatorChatItemRow(
                             item: item,

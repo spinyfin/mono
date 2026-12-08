@@ -210,6 +210,7 @@ _CHROME_SHARD_SRCS = [
 ]
 
 _RENDER_SHARD_SRCS = [
+    "Tests/BossTests/CoordinatorLargeMessageRenderTests.swift",
     "Tests/BossTests/MarkdownTableOverflowTests.swift",
     "Tests/BossTests/RevisionFooterRenderTests.swift",
 ]
