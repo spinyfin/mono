@@ -983,7 +983,7 @@ impl WorkDb {
             };
             // Old wire payloads have no complete list and cannot establish
             // that every applicable window is healthy.
-            if reading.windows.is_empty() {
+            if reading.windows.is_empty() || reading.display_only_reason.is_some() {
                 continue;
             }
             apply_quota_windows(

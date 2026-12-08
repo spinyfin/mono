@@ -89,6 +89,10 @@ pub struct DriverQuotaReading {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]
     pub windows: Vec<DriverQuotaLimit>,
+    /// A provider report that cannot establish dispatch eligibility, for example
+    /// plan credits with separately expiring bonus pools. Render this explanation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_only_reason: Option<String>,
 }
 
 /// One independent allowance, retaining the provider's window and group.
@@ -126,6 +130,7 @@ impl DriverQuotaReading {
             resets_at_text: first.resets_at_text.clone(),
             source: first.source.clone(),
             windows,
+            display_only_reason: None,
         }
     }
 }
@@ -201,7 +206,7 @@ pub enum DriverQuotaOutcome {
 pub struct DriverQuotaEntry {
     /// Driver slug — one of [`crate::DRIVER_SLUG_CLAUDE`],
     /// [`crate::DRIVER_SLUG_CODEX`], [`crate::DRIVER_SLUG_GROK`], [`crate::DRIVER_SLUG_AGY`],
-    /// [`crate::DRIVER_SLUG_AGY_3P`].
+    /// [`crate::DRIVER_SLUG_AGY_3P`], [`crate::DRIVER_SLUG_KIRO`].
     pub driver: String,
     /// Epoch seconds when this outcome was produced. Present on failures
     /// too: "we tried at 14:03 and it failed" is information.
@@ -284,15 +289,16 @@ pub struct DriverQuotaHistoryInterval {
     pub window: DriverQuotaWindow,
 }
 
-/// Display order for the five quota entries. Alphabetical so the pane
+/// Display order for the six quota entries. Alphabetical so the pane
 /// reads the same way every time regardless of which probe finished first.
 /// `agy-3p` is produced by fanning out the single Antigravity `/usage` read.
-pub const DRIVER_QUOTA_ORDER: [&str; 5] = [
+pub const DRIVER_QUOTA_ORDER: [&str; 6] = [
     super::DRIVER_SLUG_AGY,
     super::DRIVER_SLUG_AGY_3P,
     super::DRIVER_SLUG_CLAUDE,
     super::DRIVER_SLUG_CODEX,
     super::DRIVER_SLUG_GROK,
+    super::DRIVER_SLUG_KIRO,
 ];
 
 #[cfg(test)]
@@ -327,6 +333,7 @@ mod tests {
     fn healthy_zero_and_failure_are_different_wire_shapes() {
         let healthy = serde_json::to_value(DriverQuotaOutcome::Reading(DriverQuotaReading {
             windows: Vec::new(),
+            display_only_reason: None,
             used_percent: 0.0,
             window: DriverQuotaWindow::Weekly,
             resets_at_epoch_s: None,
@@ -367,6 +374,7 @@ mod tests {
                     observed_at_epoch_s: 1_787_000_000,
                     outcome: DriverQuotaOutcome::Reading(DriverQuotaReading {
                         windows: Vec::new(),
+                        display_only_reason: None,
                         used_percent: 3.0,
                         window: DriverQuotaWindow::Weekly,
                         resets_at_epoch_s: None,
@@ -458,6 +466,6 @@ mod tests {
     fn order_covers_every_implemented_driver_exactly_once() {
         let mut sorted = DRIVER_QUOTA_ORDER;
         sorted.sort_unstable();
-        assert_eq!(sorted, ["agy", "agy-3p", "claude", "codex", "grok"]);
+        assert_eq!(sorted, ["agy", "agy-3p", "claude", "codex", "grok", "kiro"]);
     }
 }

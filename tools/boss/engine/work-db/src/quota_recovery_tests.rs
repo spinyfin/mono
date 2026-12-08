@@ -13,6 +13,30 @@ fn display_only_exhaustion_never_creates_a_hold() {
 }
 
 #[test]
+fn kiro_plan_only_reading_neither_creates_nor_clears_a_provider_hold() {
+    let (_dir, db) = open_db();
+    let observed = now();
+    for held in [false, true] {
+        if held {
+            db.record_driver_exhaustion("kiro", "provider refused", &quota(Some(observed + 3600)), observed)
+                .unwrap();
+        }
+        let before = db.list_driver_exhaustion().unwrap();
+        for (index, percent) in [100.0, 0.0].into_iter().enumerate() {
+            let sampled = observed + 1 + index as i64 + i64::from(held) * 2;
+            let mut snapshot = quota_snapshot(sampled, &[(percent, None, true)]);
+            snapshot.entries[0].driver = "kiro".into();
+            let boss_protocol::DriverQuotaOutcome::Reading(reading) = &mut snapshot.entries[0].outcome else {
+                panic!("reading")
+            };
+            reading.display_only_reason = Some("Plan credits omit additive pools".into());
+            assert!(!db.record_quota_snapshot(&snapshot, sampled).unwrap());
+            assert_eq!(db.list_driver_exhaustion().unwrap(), before);
+        }
+    }
+}
+
+#[test]
 fn expired_failure_is_replaced_with_fresh_quota_diagnostics() {
     let (_dir, db) = open_db();
     let observed = now();

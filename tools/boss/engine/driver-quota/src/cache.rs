@@ -402,6 +402,7 @@ fn spawn_probe_task(
     probe: Arc<dyn DriverQuotaProbe>,
     timeout: Duration,
 ) {
+    let timeout = probe.timeout().unwrap_or(timeout);
     boss_task_scope::spawn_into(join_set, async move {
         let driver = probe.driver().to_owned();
         let outcome = match tokio::time::timeout(timeout, probe.probe()).await {
@@ -559,6 +560,7 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             DriverQuotaOutcome::Reading(DriverQuotaReading {
                 windows: Vec::new(),
+                display_only_reason: None,
                 used_percent: self.percent,
                 window: DriverQuotaWindow::Weekly,
                 resets_at_epoch_s: None,
@@ -685,6 +687,7 @@ mod tests {
         let cache = QuotaCache::new(vec![
             CountingProbe::new("agy", 4.0),
             CountingProbe::new("grok", 1.0),
+            CountingProbe::new("kiro", 0.2),
             CountingProbe::new("claude", 2.0),
             CountingProbe::new("codex", 3.0),
         ]);
@@ -784,6 +787,7 @@ mod tests {
             self.gate.notified().await;
             DriverQuotaOutcome::Reading(DriverQuotaReading {
                 windows: Vec::new(),
+                display_only_reason: None,
                 used_percent: 9.0,
                 window: DriverQuotaWindow::Weekly,
                 resets_at_epoch_s: None,

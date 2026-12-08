@@ -8,11 +8,40 @@ import XCTest
 /// **a failed, missing, or stale reading must never render as a healthy
 /// figure.** Each test below pins one way that could go wrong.
 final class DriverQuotaSectionTests: XCTestCase {
+    func testKiroPlanCreditsRenderAsAReadingAndFailuresRemainWarnings() {
+        let now = Date(timeIntervalSince1970: 1000)
+        let decoded = snapshot([
+            "generated_at_epoch_s": 1000,
+            "entries": [["driver": "kiro", "observed_at_epoch_s": 1000,
+                "outcome": ["state": "reading", "used_percent": 0.2,
+                    "window": ["kind": "other", "minutes": 0], "resets_at_text": "2027-01-01",
+                    "source": "kiro-cli chat --v2 --no-interactive /usage",
+                    "display_only_reason": "Plan credits only; trial and add-on credits may extend usage."]]],
+        ])
+        let entry = DriverQuotaSection.roster(from: decoded).first { $0.driver == "kiro" }!
+        XCTAssertEqual(entry.outcome.headline(checking: false), "0.2% used")
+        XCTAssertFalse(entry.outcome.showsWarning)
+        guard case .reading(var reading) = entry.outcome else { return XCTFail("Kiro reading") }
+        XCTAssertEqual(reading.resetsText(now: now), "resets 2027-01-01")
+        XCTAssertNotNil(reading.displayOnlyReason)
+        reading.usedPercent = 100
+        XCTAssertNil(reading.bindingWindow(now: now, observedAtEpochS: 1000), "plan exhaustion cannot establish that bonus pools are exhausted")
+        for kind in ["probe_failed", "not_authenticated", "unparseable", "timeout"] {
+            let failure = DriverQuotaOutcome.decode(["state": "unavailable", "kind": kind, "reason": "Kiro quota check failed"])
+            XCTAssertTrue(failure?.showsWarning == true)
+            XCTAssertNotEqual(failure?.headline(checking: false), "0% used")
+        }
+    }
+
     @MainActor
     func testHealthyWeekDoesNotHideExhaustedFiveHourWindow() {
         let now = Date(timeIntervalSince1970: 1000)
         let snapshot = BossDriverQuotaCapture.snapshot(now: 1000)
-        XCTAssertEqual(snapshot.entries.map(\.driver), ["agy", "agy-3p"])
+        XCTAssertEqual(snapshot.entries.map(\.driver), ["agy", "agy-3p", "kiro"])
+        guard case .reading(let kiro) = snapshot.entries[2].outcome else { return XCTFail("Kiro reading") }
+        XCTAssertEqual(kiro.displayWindows[0].title, "Plan credits (20.07 of 9326)")
+        XCTAssertFalse(kiro.displayWindows[0].appliesToDispatch)
+        XCTAssertFalse(snapshot.entries[2].outcome.showsWarning)
         guard case .reading(var reading) = snapshot.entries[0].outcome else { return XCTFail("reading") }
         XCTAssertEqual(reading.displayWindows.count, 2)
         let roster = DriverQuotaSection.roster(from: snapshot)
