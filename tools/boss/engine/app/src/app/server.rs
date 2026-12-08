@@ -1448,25 +1448,31 @@ async fn serve_scoped(
 
     post_bind.mark("lease_reheartbeat");
 
-    // Reap orphans before reconcile dispatch fires. For every Dead
-    // verdict the cube probe returned, mark the execution row
-    // `orphaned` (terminal) so the subsequent `reconcile_active_dispatch`
-    // sees it as a finished predecessor and inherits its
-    // `cube_workspace_id` into the new ready row's
-    // `preferred_workspace_id`. The orphan reap intentionally does NOT
-    // release the cube workspace lease — the workspace may still hold
-    // in-flight commits the next worker should resume against.
+    // Reap orphans before reconcile dispatch fires. Startup owns the first
+    // preservation/release for interrupted local spawns: the ordinary sweep
+    // cannot prove a no-pid spawn settled without that first attempt's evidence.
+    // Occupied or unconfirmed workspaces stay held behind dispatch's guard.
+    // Other cube-probe deaths retain their existing reconciliation path.
     //
     // See docs/post-crash-recovery.md for the full flow.
     for (execution_id, verdict) in &probe_report.verdicts {
-        match unverified_local_workers.reap(&server_state.work_db, execution_id, verdict) {
+        match unverified_local_workers
+            .reap(
+                &server_state.work_db,
+                execution_id,
+                verdict,
+                server_state.cube_client.as_ref(),
+                None,
+            )
+            .await
+        {
             Ok(None) => continue,
             Ok(Some(execution)) => {
                 tracing::warn!(
                     execution_id = %execution.id,
                     work_item_id = %execution.work_item_id,
                     cube_workspace_id = ?execution.cube_workspace_id,
-                    "startup reaper: marked execution orphaned (workspace preserved for re-lease)",
+                    "startup reaper: reconciled orphaned execution",
                 );
                 // App-crash-reconciliation termination path (engine
                 // startup reaper): tear down any driver-owned state

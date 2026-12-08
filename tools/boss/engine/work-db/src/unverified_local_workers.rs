@@ -45,10 +45,10 @@ pub(super) fn migrate_clear_legacy_dispatch_hold(conn: &Connection) -> Result<()
 
 #[work_db_boundary::instrument]
 impl WorkDb {
-    /// Live (`running` / `waiting_human`) executions whose latest run is local
-    /// and lacks a complete tmux identity, as `(execution_id, work_item_id)`
-    /// pairs. Nothing records a pane for these, so startup must decide for
-    /// each whether a process still backs it.
+    /// Executions whose latest run is local and lacks a complete tmux identity,
+    /// as `(execution_id, work_item_id)` pairs. Includes live rows and interrupted
+    /// spawns orphaned by an earlier startup that still hold their lease, so a
+    /// restart between orphaning and release cannot strand their work.
     ///
     /// Parked and pre-dispatch states (`waiting_review`, `waiting_merge`,
     /// `waiting_dependency`, `queued`, `ready`, `claimed`) are excluded —
@@ -62,11 +62,12 @@ impl WorkDb {
                  SELECT latest.id FROM work_runs latest WHERE latest.execution_id = e.id
                  ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1
              )
-             WHERE e.status IN ('running', 'waiting_human')
+             WHERE (e.status IN ('running', 'waiting_human')
+                    OR (e.status = 'orphaned' AND e.last_error = ?1 AND e.cube_lease_id IS NOT NULL))
                AND r.host_id = 'local'
                AND (r.tmux_session_name IS NULL OR r.tmux_spawn_token IS NULL OR r.tmux_server_label IS NULL)",
         )?;
-        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        stmt.query_map([INTERRUPTED_SPAWN_REASON], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)
     }
@@ -96,10 +97,9 @@ impl WorkDb {
 
     /// Terminalize one execution whose spawn was interrupted by an engine
     /// restart: release its persona and mark it `orphaned` with
-    /// [`INTERRUPTED_SPAWN_REASON`]. The workspace lease is left for the
-    /// ordinary lease-release sweep, exactly as for any other orphaned
-    /// execution, and normal retry/progression takes over from the terminal
-    /// row.
+    /// [`INTERRUPTED_SPAWN_REASON`]. The startup caller must preserve and release
+    /// the workspace through the inferred-death gates: a no-pid row cannot
+    /// initiate its own release from the ordinary lease sweep.
     pub fn reap_interrupted_local_spawn(&self, execution_id: &str) -> Result<crate::WorkExecution> {
         if let Err(error) = self.release_persona(execution_id) {
             tracing::error!(execution_id, %error, "startup: could not release persona of interrupted spawn");

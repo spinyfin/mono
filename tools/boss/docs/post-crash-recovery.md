@@ -112,6 +112,23 @@ the drain holds the successor while it runs and is woken when it completes.
 Without that proof nothing is released, the successor stays held, and the
 sweeps and the wait bound described above apply.
 
+Startup also owns the first release of an interrupted local spawn. After tmux
+adoption and the unverified-worker classification prove the spawn interrupted,
+startup orphans it, checks workspace occupancy, and runs the ordinary teardown
+preservation before releasing its lease. The no-pid leftover sweep cannot
+initiate this release: it requires evidence from an earlier release attempt
+that the pane gate passed. Startup revisits interrupted-spawn orphans that
+still record a lease, covering both older engines and a second restart between
+orphaning and release. Live or indeterminate worker evidence still protects them.
+
+Releasing a lease manually in cube does not finish engine recovery. Dispatch
+reads the predecessor's `work_executions.cube_lease_id`, and restoration reads
+its recorded preserved tip and `preserved/<execution>` bookmark. Startup uses
+the existing absent-lease reconciliation to preserve the predecessor before
+clearing that stale engine record; it does not release a new workspace holder.
+An unchanged cube claim counter permits reading an empty free workspace;
+otherwise preservation uses the recorded lease boundary.
+
 Transient recovery confirms pane teardown, preserves the stalled run's work,
 and releases its lease through the same inferred-death release the dead-pid,
 stale-worker and spawn-ack sweeps use (for a remote run, through the owning
