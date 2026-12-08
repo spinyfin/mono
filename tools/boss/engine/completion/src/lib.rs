@@ -72,7 +72,7 @@ use crate::work::TaskStatus;
 use crate::work::{
     CreateAttentionItemInput, PendingMergeCheck, WorkDb, WorkItem, WorkerFailureBasis, WorkerPrCompletionTarget,
 };
-use crate::worker_escalation::{WorkerSignal, WorkerSignalKind};
+
 use boss_engine_gh_invocation::{gh_compare_jq, run_gh};
 use boss_engine_utils::heap_future::on_heap;
 use boss_execution_contracts::{CubeClient, ExecutionPublisher, PreemptOutcome};
@@ -95,7 +95,6 @@ pub(crate) use boss_metrics::register_counter;
 pub(crate) use boss_pr_review as pr_review;
 pub(crate) use boss_transcript_markdown as transcript_markdown;
 pub(crate) use boss_work_db as work;
-pub(crate) use boss_work_db::deferred_scope;
 
 // Run-termination state and helpers the handler shares with the engine's
 // sweeps and RPC handlers. The engine re-exports each under its historical path.
@@ -233,60 +232,16 @@ crate::register_counter!(
     "recurring sweep advanced a debounced nudge ladder no Stop boundary could have advanced.",
 );
 
-// Worker-proposal seam: fallback-hit counters for
-// `detect_and_file_worker_signals`'s legacy marker parsers, incremented only
-// when `worker_signal_proposals_seam` is on and no `worker_proposals` row
-// covered the signal — the exit criterion for eventually deleting each
-// parser (design §"Failure semantics: degrade loudly").
-//
-// Caveat: remote SSH-host workers always render the legacy marker-only
-// prompt text, because `SshHostAdapter` holds no `FeatureFlagsStore` and so
-// hardcodes the prompt-side seam flag to `false` regardless of the engine's
-// (local) read-path flag state (see `host_adapter.rs`'s `compose_worker_spawn`
-// call). Every remote worker's marker therefore counts here even when the
-// read path is proposals-first, indistinguishable from a local worker simply
-// ignoring the `boss propose` directive. Read this counter against local
-// executions only until the remote path also reads feature flags — a nonzero
-// count that includes remote executions does not mean the fallback is not
-// yet quiet.
-crate::register_counter!(
-    WORKER_SIGNAL_FALLBACK_HIT_EFFORT_ESCALATION,
-    "worker_proposals.fallback_hit.effort_escalation",
-    "detect_and_file_worker_signals fell back to the legacy [effort-escalation] marker parser \
-     because no worker_proposals row existed for the execution (worker_signal_proposals_seam on).",
-);
-crate::register_counter!(
-    WORKER_SIGNAL_FALLBACK_HIT_BLOCKED,
-    "worker_proposals.fallback_hit.blocked",
-    "detect_and_file_worker_signals fell back to the legacy [blocked] marker parser because no \
-     worker_proposals row existed for the execution (worker_signal_proposals_seam on).",
-);
-// Worker-proposal seam: fallback-hit counter for
-// `detect_and_record_deferred_scope`'s legacy [deferred-scope] marker parser
-// (design implementation task 9), incremented only when
-// `deferred_scope_proposals_seam` is on and no `worker_proposals` row
-// covered the marker — mirrors `WORKER_SIGNAL_FALLBACK_HIT_*` above. Same
-// remote-worker caveat applies (see the comment on those counters).
-crate::register_counter!(
-    DEFERRED_SCOPE_FALLBACK_HIT,
-    "worker_proposals.fallback_hit.deferred_scope",
-    "detect_and_record_deferred_scope fell back to the legacy [deferred-scope] marker parser \
-     because no worker_proposals row existed for the execution (deferred_scope_proposals_seam on).",
-);
 // Worker-proposal seam: fallback-hit counter for `reconcile_task_followups`'s
-// legacy structured-output-artifact / `FOLLOWUPS:` sentinel scrape and the
-// `attentions_followups_backstop` LLM pass (design implementation task 10),
+// legacy structured-output-artifact scrape (design implementation task 10),
 // incremented only when `followup_proposals_seam` is on and no
-// `worker_proposals` row of kind `followup_task` existed for the execution
-// — mirrors `WORKER_SIGNAL_FALLBACK_HIT_*`/`DEFERRED_SCOPE_FALLBACK_HIT`
-// above. Same remote-worker caveat applies (see the comment on those
-// counters).
+// `worker_proposals` row of kind `followup_task` existed for the execution.
 crate::register_counter!(
     FOLLOWUP_FALLBACK_HIT,
     "worker_proposals.fallback_hit.followup_task",
-    "reconcile_task_followups fell back to the legacy structured-output-artifact / FOLLOWUPS: \
-     sentinel scrape (or the attentions_followups_backstop LLM pass) because no worker_proposals \
-     row of kind followup_task existed for the execution (followup_proposals_seam on).",
+    "reconcile_task_followups fell back to the legacy structured-output artifact because no \
+     worker_proposals row of kind followup_task existed for the execution \
+     (followup_proposals_seam on).",
 );
 // incident-004 AI-4: a first-class, in-system count of "finalize_pr_transition
 // tore down a producing execution whose live activity was still `working`
@@ -310,9 +265,7 @@ crate::register_counter!(
 // heuristic (design implementation task 11 — the worst-failing seam in the
 // design's inventory), incremented only when `automation_outcome_proposals_seam`
 // is on and no `worker_proposals` row of kind `automation_outcome` existed for
-// the execution — mirrors `WORKER_SIGNAL_FALLBACK_HIT_*`/`DEFERRED_SCOPE_FALLBACK_HIT`/
-// `FOLLOWUP_FALLBACK_HIT` above. Same remote-worker caveat applies (see the
-// comment on those counters).
+// the execution.
 crate::register_counter!(
     AUTOMATION_OUTCOME_FALLBACK_HIT,
     "worker_proposals.fallback_hit.automation_outcome",
@@ -384,9 +337,6 @@ pub fn register_metrics(registry: &Registry) {
     registry.register_counter(&PR_RECHECK_STAGED_BRANCH_MISMATCH);
     registry.register_counter(&NUDGE_LADDER_SWEEP_ADVANCED);
     registry.register_counter(&MID_TURN_REAP_TOTAL);
-    registry.register_counter(&WORKER_SIGNAL_FALLBACK_HIT_EFFORT_ESCALATION);
-    registry.register_counter(&WORKER_SIGNAL_FALLBACK_HIT_BLOCKED);
-    registry.register_counter(&DEFERRED_SCOPE_FALLBACK_HIT);
     registry.register_counter(&FOLLOWUP_FALLBACK_HIT);
     registry.register_counter(&AUTOMATION_OUTCOME_FALLBACK_HIT);
     registry.register_counter(&PR_CREATED_FALLBACK_HIT);

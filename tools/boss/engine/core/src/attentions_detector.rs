@@ -9,52 +9,28 @@
 //!   design PR is detected (or merged), [`reconcile_design_doc_questions`]
 //!   fetches the manifest from the PR branch, parses it, and upserts a
 //!   `question|{project_id}|doc:{path}` group plus its members.
-//! - **Followups** — an implementation worker **writes** a JSON array of
-//!   followups to the engine-owned structured-output artifact (see
-//!   [`crate::structured_output`]). At completion, [`reconcile_task_followups`]
-//!   reads + schema-validates that file and upserts a `followup|{task_id}`
-//!   group. A `FOLLOWUPS:` sentinel + fenced JSON array in the transcript tail
-//!   is kept as a **transitional fallback** (covering remote workers, whose
-//!   artifact is written on the remote host, and any artifact-write failure)
-//!   and can be removed once the artifact path is proven. Both of these are
-//!   themselves demoted to a counted fallback ahead of a `followup_task`
-//!   worker-proposal row when `followup_proposals_seam` is on — see
-//!   [`reconcile_task_followups`]'s own doc and
-//!   `worker-proposal-api-replace-fragile-worker-to-engine-seams.md`
-//!   (implementation task 10).
+//! - **Followups** — an implementation worker proposes follow-ups with
+//!   `boss propose followup-task`, which upserts a `followup|{task_id}`
+//!   group synchronously. At completion, [`reconcile_task_followups`] also
+//!   reads the engine-owned structured-output artifact (see
+//!   [`crate::structured_output`]) as a counted fallback when
+//!   `followup_proposals_seam` is on. Worker transcripts are not scanned.
 //!
 //! Both paths are content-idempotent: re-detecting the same PR or
 //! re-emitting the same block never appends duplicate members (the dedup
-//! lives in [`WorkDb::reconcile_attentions`]). Extraction backstops for
-//! manifest-less docs / sentinel-less transcripts are a separate, flag-gated
-//! concern — [`extract_doc_questions_backstop`] and
-//! [`extract_followups_backstop`] — disabled by default.
+//! lives in [`WorkDb::reconcile_attentions`]). The questions extraction
+//! backstop for manifest-less docs is a separate, flag-gated concern —
+//! [`extract_doc_questions_backstop`] — disabled by default.
 
 use std::path::Path;
-use std::time::Duration;
 
 use boss_protocol::{Attention, AttentionGroup, CreateAttentionInput};
-use boss_transcript_markdown::TranscriptEventKind;
 use serde::Deserialize;
 
-use crate::claude_client::{self, CallConfig, Message, MessagesRequest};
 use crate::design_detector;
-use crate::driver::AgentDriver;
 use crate::structured_output::StructuredOutputKind;
-use crate::utility_model::{self, UtilityTask};
 use crate::work::WorkDb;
 
-// ── Backstop: utility-model constants ────────────────────────────────────────
-//
-// The model and endpoint are no longer pinned here — they come from the
-// engine's UtilityModel provider (`UtilityTask::AttentionsBackstop`),
-// which still honours the per-feature `BOSS_BACKSTOP_API_KEY` billing bucket.
-// What remains below is the shape of the call, which is this feature's own.
-
-const BACKSTOP_MAX_TOKENS: u32 = 2048;
-const BACKSTOP_TIMEOUT: Duration = Duration::from_secs(60);
-/// Maximum number of transcript characters fed to the supervisor pass.
-const BACKSTOP_TRANSCRIPT_TAIL_CHARS: usize = 8_000;
 /// Maximum number of questions the backstop will emit from one doc.
 const BACKSTOP_MAX_QUESTIONS: usize = 20;
 
@@ -73,7 +49,7 @@ struct QuestionManifestEntry {
     anchor: Option<String>,
 }
 
-/// One entry of a `FOLLOWUPS:` block.
+/// One entry of a follow-ups structured-output artifact.
 #[derive(Debug, Clone, Deserialize)]
 struct FollowupEntry {
     /// Pre-fills the task name (required).
@@ -308,67 +284,31 @@ fn parse_owner_repo_from_pr_url(pr_url: &str) -> Option<(String, String)> {
     Some((owner.to_owned(), repo.to_owned()))
 }
 
-// ── Followups: transcript-tail sentinel ─────────────────────────────────────
+// ── Followups: structured-output artifact ───────────────────────────────────
 
 /// Fired from `completion::finalize_pr_transition` for any completing work
-/// item. Reads followups from the engine-owned structured-output artifact
-/// (PRIMARY) — schema-validated as a `FollowupEntry` JSON array — and upserts
-/// a `followup|{work_item_id}` group. Falls back to scraping a `FOLLOWUPS:`
-/// block from the transcript tail (TRANSITIONAL) when the artifact is absent
-/// or malformed. Returns the group + newly-inserted members, or `None` when
-/// there is no artifact/transcript, no block, or no new followups.
+/// item. Reads followups from the engine-owned structured-output artifact —
+/// schema-validated as a `FollowupEntry` JSON array — and upserts a
+/// `followup|{work_item_id}` group. Returns the group + newly-inserted
+/// members, or `None` when there is no artifact or no new followups.
 ///
 /// Followups are **optional**: an absent artifact means "no followups" (the
-/// normal case), and a *malformed* artifact is logged and treated as a
-/// fall-through to the transcript — never a re-prompt. This reconcile must
-/// never mask the surrounding PR transition, and the producing worker's
-/// terminal act is opening its PR, so re-prompting here is structurally
-/// wrong. All failures are logged and swallowed.
+/// normal case), and a *malformed* artifact is logged and treated as none —
+/// never a re-prompt. This reconcile must never mask the surrounding PR
+/// transition. All failures are logged and swallowed.
 ///
-/// Design implementation task 10
-/// (`worker-proposal-api-replace-fragile-worker-to-engine-seams.md`): when
-/// `followup_proposals_seam` is on, the caller
-/// (`completion::pr_transition::finalize_pr_transition`) checks for an
-/// existing `followup_task` proposal on the execution *before* calling this
-/// function at all, and skips the call entirely when one exists —
-/// `boss propose followup-task` already upserted the member into the
-/// `followup` attention group synchronously at submission time
-/// (`crate::work::proposal_apply::stage_followup_task_in_transaction`), so
-/// this artifact/sentinel scrape only ever runs as a counted fallback now.
-/// This function itself is unaware of the flag; it always does the same
-/// artifact-then-sentinel read it always has.
+/// `boss propose followup-task` already upserts members into the `followup`
+/// attention group synchronously at submission time
+/// (`crate::work::proposal_apply::stage_followup_task_in_transaction`). This
+/// artifact read is a counted fallback for entries a proposal did not
+/// already cover. Worker transcripts are not scanned.
 pub async fn reconcile_task_followups(
     work_db: &WorkDb,
     work_item_id: &str,
     execution_id: &str,
     structured_output_dir: Option<&Path>,
-    transcript_path: Option<&str>,
 ) -> Option<(AttentionGroup, Vec<Attention>)> {
-    let entries = match read_followups_artifact(structured_output_dir, execution_id) {
-        Some(entries) => entries,
-        None => {
-            let path = transcript_path?;
-            let jsonl = match tokio::fs::read_to_string(path).await {
-                Ok(jsonl) => jsonl,
-                Err(err) => {
-                    tracing::debug!(
-                        execution_id,
-                        path,
-                        ?err,
-                        "attentions detector: could not read transcript for followups"
-                    );
-                    return None;
-                }
-            };
-            let driver = crate::driver_transcript::driver_for_spawned_execution(work_db, execution_id);
-            let assistant_text = extract_assistant_text(driver.as_deref(), &jsonl);
-            followups_from_driver_fallback(
-                crate::driver_transcript::driver_or_default(driver.as_deref()),
-                &assistant_text,
-                execution_id,
-            )
-        }
-    };
+    let entries = read_followups_artifact(structured_output_dir, execution_id)?;
     if entries.is_empty() {
         return None;
     }
@@ -459,12 +399,11 @@ fn build_followup_input(entry: &FollowupEntry, work_item_id: &str, execution_id:
 /// - `None` when no dir is provided, the artifact is absent/empty (the normal
 ///   "no followups" case), or it is present-but-malformed.
 ///
-/// A *malformed* artifact is logged at WARN and yields `None` so the caller
-/// falls back to the transcript sentinel — followups are optional and best
-/// effort, so a bad manifest must never block the PR transition or trigger a
-/// re-prompt. An explicit empty array (`[]`) parses to `Some(vec![])`, which
-/// the caller treats as "no followups" (and does NOT fall back to the
-/// transcript — the worker deliberately recorded none).
+/// A *malformed* artifact is logged at WARN and yields `None` — followups
+/// are optional and best effort, so a bad manifest must never block the PR
+/// transition or trigger a re-prompt. An explicit empty array (`[]`) parses
+/// to `Some(vec![])`, which the caller treats as "no followups". Worker
+/// transcripts are not scanned.
 fn read_followups_artifact(structured_output_dir: Option<&Path>, execution_id: &str) -> Option<Vec<FollowupEntry>> {
     let dir = structured_output_dir?;
     let raw = crate::structured_output::read(dir, execution_id, StructuredOutputKind::Followups)?;
@@ -475,60 +414,11 @@ fn read_followups_artifact(structured_output_dir: Option<&Path>, execution_id: &
                 execution_id,
                 ?err,
                 "attentions detector: followups artifact present but is not a valid \
-                 FollowupEntry JSON array; falling back to the driver's transcript producer"
+                 FollowupEntry JSON array; ignoring"
             );
             None
         }
     }
-}
-
-/// Concatenate the worker's assistant-authored text from a JSONL transcript.
-/// We scan only assistant text (never the user prompt or tool output) so the
-/// `FOLLOWUPS:` instructions in the worker's *prompt* can never be mistaken
-/// for an emitted block.
-/// `driver` is the resolved [`crate::driver::AgentDriver`] governing this
-/// transcript's dialect (see [`crate::driver_transcript`]'s module doc for
-/// why parsing every driver's native output with the Claude-only
-/// `boss_transcript_markdown::parse_transcript` is wrong): `None` only when
-/// the execution's driver could not be resolved, in which case the raw parse
-/// is the same fallback every other post-hoc reader uses.
-fn extract_assistant_text(driver: Option<&dyn AgentDriver>, jsonl: &str) -> String {
-    crate::driver_transcript::parse_transcript_with_driver(driver, jsonl)
-        .into_iter()
-        .filter_map(|event| match event.kind {
-            TranscriptEventKind::AssistantText(text) => Some(text),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// Recover followups from worker prose via `driver`'s fallback producer —
-/// for the Claude driver, the `FOLLOWUPS:` sentinel plus the JSON array after
-/// it (see `boss_engine_driver::claude::structured_output`).
-///
-/// Returns an empty `Vec` when the driver offers nothing, or when what it
-/// offers does not validate: followups are optional and best effort, so a bad
-/// payload must never block the PR transition.
-fn followups_from_driver_fallback(driver: &dyn AgentDriver, text: &str, execution_id: &str) -> Vec<FollowupEntry> {
-    driver
-        .structured_output_fallback(StructuredOutputKind::Followups, text)
-        .iter()
-        .find_map(
-            |candidate| match serde_json::from_str::<Vec<FollowupEntry>>(&candidate.payload) {
-                Ok(entries) => Some(entries),
-                Err(err) => {
-                    tracing::warn!(
-                        execution_id,
-                        ?err,
-                        "attentions detector: FOLLOWUPS block present but is not a valid \
-                     FollowupEntry JSON array; ignoring"
-                    );
-                    None
-                }
-            },
-        )
-        .unwrap_or_default()
 }
 
 // ── Backstop: Questions extraction ───────────────────────────────────────────
@@ -754,159 +644,6 @@ fn strip_markdown_bold(s: &str) -> String {
     out
 }
 
-// ── Backstop: Followups supervisor extraction ─────────────────────────────────
-
-/// Graceful-degradation backstop for workers that complete without emitting a
-/// structured `FOLLOWUPS:` block. Reads the transcript tail and asks a
-/// lightweight supervisor LLM to extract candidate followups, flagged
-/// `confidence_source = extracted`. Only called when the primary
-/// [`reconcile_task_followups`] returned `None`.
-///
-/// Requires the engine's [`UtilityModel`](crate::utility_model::UtilityModel)
-/// provider to resolve a credential for [`UtilityTask::AttentionsBackstop`]
-/// (`BOSS_BACKSTOP_API_KEY`, then the provider's base credential); logs a
-/// warning and returns `None` when it cannot. All other failures are also
-/// logged and swallowed.
-///
-/// Reaches the provider through the process-wide handle rather than a
-/// parameter: this is called from the completion handler, several layers deep,
-/// with no config in hand — the same reason `populator::install` exists.
-pub async fn extract_followups_backstop(
-    work_db: &WorkDb,
-    work_item_id: &str,
-    execution_id: &str,
-    transcript_path: Option<&str>,
-) -> Option<(AttentionGroup, Vec<Attention>)> {
-    let path = transcript_path?;
-    let jsonl = match tokio::fs::read_to_string(path).await {
-        Ok(jsonl) => jsonl,
-        Err(err) => {
-            tracing::debug!(
-                execution_id,
-                path,
-                ?err,
-                "attentions backstop (followups): could not read transcript"
-            );
-            return None;
-        }
-    };
-
-    // The transcript must be normalized through the run's own driver: an
-    // un-normalized parse of a non-Claude rollout yields zero assistant turns
-    // (see `driver_transcript::codex_rollout_yields_no_assistant_text_without_driver_normalization`),
-    // which would make this backstop silently inert for every codex/grok run.
-    // The lookup costs a SQLite round trip, dwarfed by the utility-model API
-    // call this function goes on to make. The Claude pinning that's actually
-    // intentional lives one level down, in `followups_from_driver_fallback`'s
-    // parse of the utility model's own (always Claude-shaped) answer.
-    let driver = crate::driver_transcript::driver_for_spawned_execution(work_db, execution_id);
-    let assistant_text = extract_assistant_text(driver.as_deref(), &jsonl);
-    if assistant_text.is_empty() {
-        return None;
-    }
-
-    // Feed only the tail so the LLM call stays cheap.
-    let tail = if assistant_text.len() > BACKSTOP_TRANSCRIPT_TAIL_CHARS {
-        &assistant_text[assistant_text.len() - BACKSTOP_TRANSCRIPT_TAIL_CHARS..]
-    } else {
-        &assistant_text
-    };
-
-    let call = match utility_model::provider().resolve(UtilityTask::AttentionsBackstop) {
-        Ok(call) => call,
-        Err(err) => {
-            tracing::warn!(
-                execution_id,
-                %err,
-                "attentions backstop (followups): no utility-model credential; skipping"
-            );
-            return None;
-        }
-    };
-
-    let prompt = build_followups_supervisor_prompt(tail);
-    let request = MessagesRequest::builder()
-        .model(call.model.clone())
-        .max_tokens(BACKSTOP_MAX_TOKENS)
-        .messages(vec![Message::user(prompt)])
-        .build();
-    let config = CallConfig::new(BACKSTOP_TIMEOUT).with_endpoint(call.endpoint.clone());
-
-    let response = match claude_client::send_messages(&call.api_key, &request, &config).await {
-        Ok(response) => response,
-        Err(err) => {
-            tracing::warn!(
-                execution_id,
-                %err,
-                "attentions backstop (followups): Claude call failed"
-            );
-            return None;
-        }
-    };
-
-    let response_text = response.first_text().unwrap_or_default();
-    // The backstop always asks a Claude utility model for the same
-    // `FOLLOWUPS:` block shape a Claude worker emits, regardless of which
-    // driver ran the original execution — so the Claude driver's producer is
-    // the right (and only correct) parser for its answer, not the run's own
-    // driver.
-    let entries = followups_from_driver_fallback(&crate::driver::ClaudeDriver, response_text, execution_id);
-    if entries.is_empty() {
-        return None;
-    }
-
-    let inputs: Vec<CreateAttentionInput> = entries
-        .iter()
-        .filter_map(|entry| {
-            let mut input = build_followup_input(entry, work_item_id, execution_id)?;
-            input.confidence_source = Some("extracted".to_owned());
-            Some(input)
-        })
-        .collect();
-    if inputs.is_empty() {
-        return None;
-    }
-
-    reconcile_and_log(
-        work_db,
-        inputs,
-        |group, new_members| {
-            tracing::info!(
-                work_item_id,
-                execution_id,
-                group_id = %group.id,
-                new_members,
-                "attentions backstop (followups): upserted extracted followup group"
-            );
-        },
-        |err| {
-            tracing::warn!(
-                work_item_id,
-                execution_id,
-                ?err,
-                "attentions backstop (followups): failed to reconcile extracted followups"
-            );
-        },
-    )
-}
-
-fn build_followups_supervisor_prompt(transcript_tail: &str) -> String {
-    format!(
-        "You are a supervisor reviewing the final portion of a software-engineering agent's \
-transcript. Extract any concrete follow-on work items the agent noticed but did not complete. \
-Return ONLY a JSON array — no explanation, no markdown fences. Each element must have: \
-\"proposed_name\" (short task title, required), \"proposed_description\" (one paragraph scope, \
-required), optionally \"proposed_effort\" (one of: trivial, small, medium, large, max), \
-optionally \"proposed_work_kind\" (one of: task, chore, project), optionally \"rationale\" \
-(why worth doing). If there are no concrete follow-on items, return an empty array [].\n\
-\n\
-Transcript tail:\n\
----\n\
-{transcript_tail}\n\
----"
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -987,53 +724,6 @@ mod tests {
     }
 
     #[test]
-    fn followups_fallback_handles_fenced_json() {
-        let text = "Some summary.\n\nFOLLOWUPS:\n```json\n[\n  {\"proposed_name\": \"Wire retries\", \"proposed_description\": \"add backoff\", \"proposed_effort\": \"small\"}\n]\n```\n";
-        let entries = followups_from_driver_fallback(&crate::driver::ClaudeDriver, text, "e1");
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].proposed_name, "Wire retries");
-        assert_eq!(entries[0].proposed_effort.as_deref(), Some("small"));
-    }
-
-    #[test]
-    fn followups_fallback_handles_unfenced_array() {
-        let text = "FOLLOWUPS: [{\"proposed_name\": \"X\", \"proposed_description\": \"y\"}]";
-        let entries = followups_from_driver_fallback(&crate::driver::ClaudeDriver, text, "e1");
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].proposed_name, "X");
-    }
-
-    #[test]
-    fn followups_fallback_uses_last_sentinel() {
-        // An earlier mention (e.g. echoing instructions) is ignored in favour
-        // of the final, real block.
-        let text = "I will emit FOLLOWUPS: later.\n\nFOLLOWUPS:\n[{\"proposed_name\": \"Real\", \"proposed_description\": \"d\"}]";
-        let entries = followups_from_driver_fallback(&crate::driver::ClaudeDriver, text, "e1");
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].proposed_name, "Real");
-    }
-
-    #[test]
-    fn followups_fallback_empty_without_sentinel() {
-        assert!(followups_from_driver_fallback(&crate::driver::ClaudeDriver, "no block here [1,2,3]", "e1").is_empty());
-    }
-
-    /// `followups_from_driver_fallback` must dispatch to whichever driver it
-    /// is given, not a hardcoded `ClaudeDriver`: Codex declares no
-    /// FOLLOWUPS-block convention (`structured_output_fallback` always
-    /// returns `Vec::new()`), so the exact text that parses under Claude's
-    /// convention must yield nothing under Codex's.
-    #[test]
-    fn followups_fallback_is_empty_for_a_driver_with_no_convention() {
-        let text = "Some summary.\n\nFOLLOWUPS:\n```json\n[{\"proposed_name\": \"Wire retries\", \"proposed_description\": \"add backoff\"}]\n```\n";
-        assert!(!followups_from_driver_fallback(&crate::driver::ClaudeDriver, text, "e1").is_empty());
-        assert!(
-            followups_from_driver_fallback(&crate::driver::CodexDriver::default(), text, "e1").is_empty(),
-            "Codex declares no FOLLOWUPS convention; this must not silently reuse Claude's parser",
-        );
-    }
-
-    #[test]
     fn read_followups_artifact_parses_valid_array_and_skips_malformed() {
         let dir = std::env::temp_dir().join(format!("boss-fu-art-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1053,7 +743,7 @@ mod tests {
         assert_eq!(entries[0].proposed_name, "Wire retries");
 
         // Explicit empty array → Some(empty) (deliberately "no followups",
-        // distinct from absent — the caller must not fall back to transcript).
+        // distinct from absent).
         std::fs::write(
             crate::structured_output::path_for(&dir, "e3", StructuredOutputKind::Followups),
             "[]",
@@ -1061,7 +751,7 @@ mod tests {
         .unwrap();
         assert_eq!(read_followups_artifact(Some(&dir), "e3").map(|v| v.len()), Some(0));
 
-        // Malformed → None (caller falls back to the transcript sentinel).
+        // Malformed → None (no transcript fallback).
         std::fs::write(
             crate::structured_output::path_for(&dir, "e2", StructuredOutputKind::Followups),
             "{not json}",
@@ -1176,113 +866,5 @@ mod tests {
         assert_eq!(strip_markdown_bold("__also bold__"), "also bold");
         assert_eq!(strip_markdown_bold("plain text"), "plain text");
         assert_eq!(strip_markdown_bold("**OQ1** — First."), "OQ1 — First.");
-    }
-
-    #[test]
-    fn build_followups_supervisor_prompt_contains_tail() {
-        let tail = "some transcript content here";
-        let prompt = build_followups_supervisor_prompt(tail);
-        assert!(prompt.contains(tail));
-        assert!(prompt.contains("JSON array"));
-        assert!(prompt.contains("proposed_name"));
-    }
-
-    #[tokio::test]
-    async fn reconcile_task_followups_uses_recorded_launch_stamp_over_live_policy() {
-        let (_dir, db) = crate::test_support::open_db();
-        let product = crate::test_support::create_test_product(&db);
-        let chore = crate::test_support::create_test_chore(&db, &product.id, "stamped followup");
-        db.update_work_item(
-            &chore.id,
-            crate::work::WorkItemPatch {
-                driver: Some("codex".to_owned()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let execution = crate::test_support::create_ready_chore_execution(&db, &chore.id);
-        db.start_execution_run(&execution.id, "worker-1", "mono", "lease-1", "ws-1", "/tmp/ws-1")
-            .unwrap();
-        db.record_execution_launch_config(&execution.id, "claude", "claude-sonnet-4-6", None)
-            .unwrap();
-
-        let dir = tempfile::tempdir().unwrap();
-        let canonical_path = dir.path().join("claude-canonical.jsonl");
-        std::fs::write(
-            &canonical_path,
-            format!(
-                "{}\n",
-                serde_json::json!({
-                    "type": "assistant",
-                    "message": {
-                        "content": [{
-                            "type": "text",
-                            "text": "Done.\n\nFOLLOWUPS:\n[{\"proposed_name\": \"Wire stamped followup\", \"proposed_description\": \"keep recorded driver\"}]"
-                        }]
-                    }
-                })
-            ),
-        )
-        .unwrap();
-
-        // Live policy is `codex` (whose `structured_output_fallback(Followups)`
-        // returns empty); the recorded `claude` launch stamp must win and
-        // recover the followup from canonical prose.
-        let live = crate::driver_transcript::driver_for_execution(&db, &execution.id).unwrap();
-        assert_eq!(live.descriptor().name, "codex");
-
-        let (_, members) = reconcile_task_followups(&db, &chore.id, &execution.id, None, canonical_path.to_str())
-            .await
-            .expect("recorded claude stamp must recover followup despite live codex policy");
-        assert_eq!(members.len(), 1);
-        assert_eq!(members[0].proposed_name.as_deref(), Some("Wire stamped followup"));
-
-        // Guard-only `kiro` stamp beats live `claude` policy: Kiro declares no
-        // prose followup fallback, whereas live `claude` would scrape the block.
-        let guard_chore = crate::test_support::create_test_chore(&db, &product.id, "guard followup");
-        let guard_exec = crate::test_support::create_ready_chore_execution(&db, &guard_chore.id);
-        db.start_execution_run(&guard_exec.id, "review-1", "mono", "lease-2", "ws-2", "/tmp/ws-2")
-            .unwrap();
-        db.record_execution_launch_config(&guard_exec.id, "kiro", "claude-sonnet-5.5", None)
-            .unwrap();
-        let guard_live = crate::driver_transcript::driver_for_execution(&db, &guard_exec.id).unwrap();
-        assert_eq!(guard_live.descriptor().name, "claude");
-        assert!(
-            reconcile_task_followups(&db, &guard_chore.id, &guard_exec.id, None, canonical_path.to_str())
-                .await
-                .is_none(),
-            "guard-only kiro stamp must not fall back to live claude prose scraping",
-        );
-
-        // Unregistered stamp refuses live `codex` normalization on a Codex rollout.
-        let codex_path = dir.path().join("codex-rollout.jsonl");
-        std::fs::write(
-            &codex_path,
-            format!(
-                "{}\n{}\n",
-                serde_json::json!({"timestamp": "2026-07-27T00:00:00Z", "type": "session_meta", "payload": {"id": "s1"}}),
-                serde_json::json!({
-                    "type": "response_item",
-                    "payload": {
-                        "type": "message",
-                        "role": "assistant",
-                        "content": [{
-                            "type": "output_text",
-                            "text": "FOLLOWUPS:\n[{\"proposed_name\": \"Must not parse\", \"proposed_description\": \"unknown stamp\"}]"
-                        }]
-                    }
-                })
-            ),
-        )
-        .unwrap();
-        let bad_exec = crate::test_support::create_ready_chore_execution(&db, &chore.id);
-        db.record_execution_launch_config(&bad_exec.id, "not-a-registered-driver", "gpt-5.5-codex", None)
-            .unwrap();
-        assert!(
-            reconcile_task_followups(&db, &chore.id, &bad_exec.id, None, codex_path.to_str())
-                .await
-                .is_none(),
-            "unregistered stamp must not fall back to live codex policy",
-        );
     }
 }

@@ -10,9 +10,10 @@
 //! artifact was written on the far host, an in-flight run spawned by an older
 //! engine, or a worker that simply narrated its result instead of writing it.
 //! Every sentinel Boss ever taught a Claude worker lives here, and *only*
-//! here: the `FOLLOWUPS:` fenced-JSON block, the `automation: task <id>` /
-//! `automation: skip — <reason>` triage marker, the "print the PR URL on its
-//! own line" convention, and the reviewer's fenced-JSON `ReviewResult` copy.
+//! here: the `automation: task <id>` / `automation: skip — <reason>` triage
+//! marker, the "print the PR URL on its own line" convention, and the
+//! reviewer's fenced-JSON `ReviewResult` copy. Follow-ups use
+//! `boss propose followup-task` (primary) or the structured-output file.
 //! Each is translated into the same wire form the file contract uses, so the
 //! engine parses one shape regardless of which channel delivered it.
 //!
@@ -21,7 +22,6 @@
 
 use boss_engine_structured_output::fallback::{FallbackCandidate, json_object_candidates};
 use boss_engine_structured_output::{PrUrlPayload, StructuredOutputKind, TriageOutcome, pr_url};
-use boss_engine_utils::json_extract::find_first_balanced_array;
 
 /// Recover `kind`'s payload from Claude worker prose, most-preferred first.
 ///
@@ -31,11 +31,10 @@ pub fn fallback_candidates(kind: StructuredOutputKind, text: &str) -> Vec<Fallba
         StructuredOutputKind::PrUrl => pr_url_candidates(text),
         StructuredOutputKind::ReviewResult => json_object_candidates(text),
         StructuredOutputKind::TriageDecision => triage_candidates(text),
-        StructuredOutputKind::Followups => followups_candidates(text),
-        // The postmortem manifest has never had a prose sentinel: it is a
-        // required file-only artifact, and inventing a scrape for it would
-        // undo that. An absent file stays an absent file.
-        StructuredOutputKind::PostmortemFollowups => Vec::new(),
+        // Follow-ups and the postmortem manifest have no prose sentinel:
+        // follow-ups use `boss propose followup-task` (or the structured-output
+        // file); the postmortem manifest is a required file-only artifact.
+        StructuredOutputKind::Followups | StructuredOutputKind::PostmortemFollowups => Vec::new(),
     }
 }
 
@@ -120,20 +119,6 @@ fn strip_keyword<'a>(s: &'a str, keyword: &str) -> Option<&'a str> {
         Some(rest)
     } else {
         None
-    }
-}
-
-/// The `FOLLOWUPS:` block: the last sentinel in the text, followed by the
-/// first balanced JSON array after it (fenced or bare). The caller scans only
-/// assistant-authored prose, so the `FOLLOWUPS:` instructions in the worker's
-/// *prompt* can never be mistaken for an emitted block.
-fn followups_candidates(text: &str) -> Vec<FallbackCandidate> {
-    let Some(idx) = text.rfind("FOLLOWUPS:") else {
-        return Vec::new();
-    };
-    match find_first_balanced_array(&text[idx..]) {
-        Some(array) => vec![FallbackCandidate::explicit(array)],
-        None => Vec::new(),
     }
 }
 
@@ -259,16 +244,9 @@ mod tests {
     }
 
     #[test]
-    fn followups_fallback_extracts_the_fenced_array_after_the_sentinel() {
+    fn followups_have_no_prose_fallback() {
         let text = "## Open Questions\n\nnone\n\nFOLLOWUPS:\n```json\n[{\"proposed_name\":\"x\"}]\n```\n";
-        let candidates = fallback_candidates(StructuredOutputKind::Followups, text);
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].payload, "[{\"proposed_name\":\"x\"}]");
-        assert!(candidates[0].explicit);
-    }
-
-    #[test]
-    fn followups_fallback_is_empty_without_the_sentinel() {
+        assert!(fallback_candidates(StructuredOutputKind::Followups, text).is_empty());
         assert!(fallback_candidates(StructuredOutputKind::Followups, "[{\"proposed_name\":\"x\"}]").is_empty());
     }
 

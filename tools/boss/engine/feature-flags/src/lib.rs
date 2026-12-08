@@ -536,14 +536,12 @@ mod tests {
     use tempfile::TempDir;
 
     /// Debug-pane order of flags with ranks 10–200; their relative order must stay fixed.
-    const BASELINE_ORDER_HEAD: [&str; 20] = [
+    const BASELINE_ORDER_HEAD: [&str; 18] = [
         "review_batch_fanout",
         "detect_pr_cold_fallback",
         "run_budget_alarm",
         "editorial_controls",
         "attentions_questions_backstop",
-        "attentions_followups_backstop",
-        "heuristic_blocker_detection",
         "notification_dedup",
         "notification_dedup_taxonomy",
         "notification_dedup_sensibility",
@@ -1111,19 +1109,13 @@ mod tests {
     }
 
     #[test]
-    fn attentions_backstops_default_off() {
-        // Both backstop flags default to false — lower-trust extraction paths
-        // that the operator opts in to, not on by default.
+    fn attentions_questions_backstop_defaults_off_and_can_be_enabled() {
         let tmp = TempDir::new().unwrap();
         let store = make_store(&tmp);
         store.load().unwrap();
         assert!(
             !store.is_enabled("attentions_questions_backstop"),
             "attentions_questions_backstop must default disabled"
-        );
-        assert!(
-            !store.is_enabled("attentions_followups_backstop"),
-            "attentions_followups_backstop must default disabled"
         );
         let snap = store.snapshot_all(None);
         let qs = snap
@@ -1132,28 +1124,12 @@ mod tests {
             .expect("attentions_questions_backstop must be in registry");
         assert!(!qs.default_enabled);
         assert_eq!(qs.category, "attentions");
-        let fu = snap
-            .iter()
-            .find(|s| s.name == "attentions_followups_backstop")
-            .expect("attentions_followups_backstop must be in registry");
-        assert!(!fu.default_enabled);
-        assert_eq!(fu.category, "attentions");
-    }
 
-    #[test]
-    fn attentions_backstops_can_be_enabled() {
-        let tmp = TempDir::new().unwrap();
-        let store = make_store(&tmp);
-        store.load().unwrap();
         store.set("attentions_questions_backstop", true).unwrap();
-        store.set("attentions_followups_backstop", true).unwrap();
         assert!(store.is_enabled("attentions_questions_backstop"));
-        assert!(store.is_enabled("attentions_followups_backstop"));
-        // Persists across a fresh store backed by the same file.
         let store2 = make_store(&tmp);
         store2.load().unwrap();
         assert!(store2.is_enabled("attentions_questions_backstop"));
-        assert!(store2.is_enabled("attentions_followups_backstop"));
     }
 
     #[test]

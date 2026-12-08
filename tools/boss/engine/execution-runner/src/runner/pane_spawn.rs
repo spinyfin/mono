@@ -1162,22 +1162,13 @@ impl ExecutionRunner for PaneSpawnRunner {
         // collaborator lookups (parent project, conflict / CI attempt,
         // crash-recovery branch, automation-triage preamble).
         let editorial_enabled = self.feature_flags.is_enabled("editorial_controls");
-        // `worker_proposals` is the master kill switch for every proposal-backed
-        // seam; `worker_signal_proposals_seam` is this seam's own flag. Both
-        // must be on for the worker prompt to teach the `boss propose` verbs —
-        // mirrors the read-path gate in
-        // `completion::WorkerCompletionHandler::detect_and_file_worker_signals`
-        // so the two halves of the migration move together.
+        // `worker_proposals` is the master gate for every proposal-backed seam;
+        // each per-seam flag gates its own prompt instructions (`boss propose`
+        // verbs).
         let worker_signal_proposals_seam_enabled = self.feature_flags.is_enabled("worker_proposals")
             && self.feature_flags.is_enabled("worker_signal_proposals_seam");
-        // Mirrors `worker_signal_proposals_seam_enabled` above — see
-        // `deferred_scope_directive`'s doc for why both halves of the
-        // deferred-scope seam migration must move together.
         let deferred_scope_proposals_seam_enabled = self.feature_flags.is_enabled("worker_proposals")
             && self.feature_flags.is_enabled("deferred_scope_proposals_seam");
-        // Mirrors `worker_signal_proposals_seam_enabled` above — see
-        // `followups_emission_block`'s doc for why both halves of the
-        // follow-ups seam migration must move together.
         let followup_proposals_seam_enabled = self.feature_flags.is_enabled("worker_proposals")
             && self.feature_flags.is_enabled("followup_proposals_seam");
         // Mirrors `worker_signal_proposals_seam_enabled` above — see

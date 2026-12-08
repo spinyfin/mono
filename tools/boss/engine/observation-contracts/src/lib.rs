@@ -583,18 +583,17 @@ pub enum StopOutcome {
     /// and nothing was counted; a recurring background-child recheck retains
     /// its intent and retries.
     NudgeDebounced,
-    /// The worker emitted an `[effort-escalation]` or `[blocked]` marker on
-    /// a prior Stop and the filed attention item is still unresolved: the
-    /// "produce a PR" auto-nudge is suppressed for this execution (never
-    /// queued via `nudge_or_park`) instead of dogging a worker that already
-    /// declared itself stuck awaiting coordinator direction. `reason` names the
-    /// pending signal kind(s). The execution stays `waiting_human` with its
-    /// lease and pane attached; no probe is sent. There is no time bound —
-    /// this is the AGENTS.md mandated-stop channel (`boss propose blocked`
-    /// without a terminal `done`). The coordinator-visible attention item
-    /// is the release valve (`bossctl probe`), not the nudge breaker.
-    /// Resolving the attention item (coordinator ack) resumes normal
-    /// nudging on the next Stop.
+    /// The worker filed an `effort_escalation` or `blocked` proposal and its
+    /// attention item is still unresolved: the "produce a PR" auto-nudge is
+    /// suppressed for this execution (never queued via `nudge_or_park`) instead
+    /// of dogging a worker that already declared itself stuck awaiting
+    /// coordinator direction. `reason` names the pending signal kind(s). The
+    /// execution stays `waiting_human` with its lease and pane attached; no
+    /// probe is sent. There is no time bound — this is the AGENTS.md
+    /// mandated-stop channel (`boss propose blocked` without a terminal
+    /// `done`). The coordinator-visible attention item is the release valve
+    /// (`bossctl probe`), not the nudge breaker. Resolving the attention item
+    /// (coordinator ack) resumes normal nudging on the next Stop.
     EscalationPending { reason: String },
     /// The worker's Stop-boundary text matched the `build_wait`
     /// heuristic — it is narrating that it is legitimately waiting on a
@@ -1100,9 +1099,11 @@ pub trait DesignDetection: Send + Sync {
 pub type AttentionsCreated = Option<(AttentionGroup, Vec<Attention>)>;
 
 /// Design-question and follow-up attention extraction that runs when a
-/// worker's PR completes. Each `reconcile_*` is the primary channel and each
-/// `extract_*_backstop` the supervisor-extraction fallback the caller gates
-/// behind a feature flag.
+/// worker's PR completes. [`Self::reconcile_design_doc_questions`] is the
+/// primary questions channel; [`Self::extract_doc_questions_backstop`] is
+/// the supervisor-extraction fallback the caller gates behind a feature
+/// flag. Follow-ups come from `boss propose followup-task` and the
+/// structured-output artifact — worker transcripts are not scanned.
 #[async_trait]
 pub trait AttentionsDetection: Send + Sync {
     async fn reconcile_design_doc_questions(
@@ -1129,15 +1130,6 @@ pub trait AttentionsDetection: Send + Sync {
         work_item_id: &str,
         execution_id: &str,
         structured_output_dir: Option<&Path>,
-        transcript_path: Option<&str>,
-    ) -> AttentionsCreated;
-
-    async fn extract_followups_backstop(
-        &self,
-        work_db: &WorkDb,
-        work_item_id: &str,
-        execution_id: &str,
-        transcript_path: Option<&str>,
     ) -> AttentionsCreated;
 }
 
@@ -1180,18 +1172,7 @@ impl AttentionsDetection for NoopDocDetection {
         None
     }
 
-    async fn reconcile_task_followups(
-        &self,
-        _: &WorkDb,
-        _: &str,
-        _: &str,
-        _: Option<&Path>,
-        _: Option<&str>,
-    ) -> AttentionsCreated {
-        None
-    }
-
-    async fn extract_followups_backstop(&self, _: &WorkDb, _: &str, _: &str, _: Option<&str>) -> AttentionsCreated {
+    async fn reconcile_task_followups(&self, _: &WorkDb, _: &str, _: &str, _: Option<&Path>) -> AttentionsCreated {
         None
     }
 }

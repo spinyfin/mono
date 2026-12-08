@@ -1004,66 +1004,25 @@ impl WorkerCompletionHandler {
             }
         }
 
-        // Worker escalation/blocker detection: a worker that emitted an
-        // `[effort-escalation]` or `[blocked]` marker on this Stop gets
-        // an attention item filed for the coordinator *before* any
-        // status-gate or nudge decision below is made — `nudge_or_park`
-        // consults the same store and suppresses the "produce a PR" loop
-        // while the item is unresolved. Best-effort: filing failures are
-        // logged loudly (see `file_worker_signal_attention`) and
-        // swallowed, never block completion.
-        //
-        // Deliberately runs BEFORE the running-status gate below: a pane
-        // worker's Stop can land while `execution.status` is still
-        // `running` rather than `waiting_human` — the coordinator flips
-        // it to `waiting_human` only after `PaneSpawnRunner::run_execution`
-        // returns from its spawn-ack round trip, but the pane (and the
-        // claude process inside it) is already live and can emit its
-        // first Stop before that round trip resolves. `running` and
-        // `waiting_human` are the two `ExecutionStatus::is_live()`
-        // values a pane-based worker can hold at Stop; detection must
-        // cover both so a marker emitted in that narrow startup window
-        // isn't silently missed. Marker detection itself never touches
-        // PR state, so running it ahead of the gate carries none of the
-        // race the gate below guards against.
-        on_heap(|| self.detect_and_file_worker_signals(&execution)).await;
-
-        // Deferred-scope detection: a worker that deliberately narrowed
-        // its task's scope and declared it via a `[deferred-scope]`
-        // marker gets that recorded durably — both on the work item's
-        // own description and as a coordinator-visible attention item —
-        // so the deferral is a tracked decision
-        // rather than a prose sentence that dies with the transcript. Unlike
-        // the escalation/blocker pair above, this never suppresses the
-        // "produce a PR" nudge: the worker already produced its (narrower)
-        // deliverable.
-        //
-        // Runs BEFORE the running-status gate below for the same reason
-        // `detect_and_file_worker_signals` does: it only reads the
-        // transcript and records an attention item, never touches PR
-        // state, so a `[deferred-scope]` marker emitted while `running`
-        // (the same narrow pane-startup window, or for the whole
-        // lifetime of a `pr_review` reviewer pane) is still captured
-        // instead of being silently dropped — and unlike `[blocked]`,
-        // a deferred-scope marker is never re-emitted on a later Stop.
-        on_heap(|| self.detect_and_record_deferred_scope(&execution)).await;
-
         // proposal_channel_error: a `boss propose` submission failed during
         // this execution's Stop-boundary window. File an attention and
         // count it — design §"Failure semantics": "the completion path
         // records proposal_channel_error on the run outcome and files an
         // engine-side attention, so the degradation is recorded, not
-        // inferred from prose." Runs alongside the other two detection
-        // passes above for the same reason: read-only against staged
-        // in-memory state, never touches PR state, so it is safe ahead of
-        // the running-status gate below.
+        // inferred from prose." Runs ahead of the running-status gate
+        // below: read-only against staged in-memory state, never touches
+        // PR state. Blockers, effort requests, and deferred-scope records
+        // arrive through `boss propose` (applied synchronously at
+        // submission); `nudge_or_park` still consults unresolved
+        // worker-signal attention items from those proposals.
         on_heap(|| self.detect_and_file_proposal_channel_error(&execution)).await;
 
         // Codex unobserved-command detection: a `command_execution` that
         // started with no observed completion before this turn boundary
         // (probe 6, exit-code investigation). Read-only against staged
-        // in-memory state, never touches PR state, so — like the three
-        // passes above — it is safe ahead of the running-status gate below.
+        // in-memory state, never touches PR state, so — like the
+        // proposal-channel-error pass above — it is safe ahead of the
+        // running-status gate below.
         on_heap(|| self.detect_and_file_unobserved_command_signal(&execution)).await;
 
         // A probe minted on an earlier Stop can still be sitting undelivered in
@@ -1072,8 +1031,8 @@ impl WorkerCompletionHandler {
         // Stop). `dispatch_probe_on_stop` pops whatever is queued for a
         // run on *every* Stop, independent of what this Stop's own
         // completion decision was — so without this, a stale nudge could
-        // still fire on the very Stop where the worker just reported
-        // `[blocked]`/`[effort-escalation]`, even though `nudge_or_park`
+        // still fire on the very Stop where the worker just reported a
+        // blocker or effort-escalation, even though `nudge_or_park`
         // below correctly refuses to queue a *new* one. Drop any stale
         // queued probe now, before the event loop's `dispatch_probe_on_stop`
         // gets a chance to pop it.
@@ -1106,10 +1065,10 @@ impl WorkerCompletionHandler {
         // `recheck_for_pr`, which the merge poller reaches by query rather
         // than by hook and which has no such funnel.
         //
-        // Marker detection above already ran regardless of this gate, so a
-        // `[blocked]` or `[deferred-scope]` signal is still filed and
-        // visible to the coordinator even when this Stop parks here as a
-        // no-op.
+        // Proposal-filed worker-signal attention is independent of this
+        // gate, so a `boss propose blocked` / `effort-escalation` /
+        // `deferred-scope` record remains visible even when this Stop
+        // parks here as a no-op.
         if !super::worker_owns_turn_loop(&execution) {
             tracing::debug!(
                 execution_id,

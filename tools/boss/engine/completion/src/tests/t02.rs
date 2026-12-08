@@ -759,25 +759,26 @@ async fn no_op_without_declaration_still_nudges_to_produce_pr() {
 }
 
 // -----------------------------------------------------------
-// Worker escalation/blocker detection (incident 2026-07-02,
-// exec_18b5243e65ff188_2d): a worker that emits an
-// `[effort-escalation]` or `[blocked]` marker on its Stop boundary must
-// get an attention item filed for the coordinator, and the "produce a
-// PR" auto-nudge must be suppressed while it is unresolved. A
-// coordinator probe on the run resolves it and resumes normal nudging.
+// Worker escalation/blocker detection: `boss propose effort-escalation`
+// and `boss propose blocked` file attention items and suppress the
+// produce-a-PR auto-nudge while unresolved. Transcript markers are not
+// scanned. A coordinator probe on the run resolves the item and resumes
+// normal nudging.
 // -----------------------------------------------------------
 
 #[tokio::test]
-async fn well_formed_effort_escalation_files_attention_and_suppresses_nudge() {
+async fn effort_escalation_proposal_files_attention_and_suppresses_nudge() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
-    write_assistant_transcript(
-        &db,
-        workspace.path(),
-        &execution_id,
-        "Hit a bazel toolchain error I can't resolve.\n\n\
-         [effort-escalation] requested_level=large reason=\"multi-subsystem race; rule-3 missed\"\n",
-    );
+    db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+        execution_id: &execution_id,
+        work_item_id: &chore_id,
+        kind: ProposalKind::EffortEscalation,
+        payload_json: r#"{"requested_level":"large","reason":"multi-subsystem race; rule-3 missed"}"#,
+        idempotency_key: "key-1",
+    })
+    .unwrap()
+    .unwrap();
     let detector = StubPrDetector::ok(None);
     let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), detector);
 
@@ -806,16 +807,10 @@ async fn well_formed_effort_escalation_files_attention_and_suppresses_nudge() {
         .unwrap();
     assert_eq!(item.status, "open");
     assert!(
-        item.body_markdown.contains("requested_level=large"),
-        "attention body must carry the marker verbatim; got: {}",
+        item.body_markdown.contains("large"),
+        "attention body must carry the requested level; got: {}",
         item.body_markdown,
     );
-    assert!(
-        !item.body_markdown.contains("Parse warning"),
-        "a well-formed marker must not carry a parse warning; got: {}",
-        item.body_markdown,
-    );
-    // Task stays untouched — this is not a completion, just a pause.
     match db.get_work_item(&chore_id).unwrap() {
         WorkItem::Chore(t) => assert_eq!(t.status, TaskStatus::Active),
         other => panic!("expected chore, got {other:?}"),
@@ -823,48 +818,18 @@ async fn well_formed_effort_escalation_files_attention_and_suppresses_nudge() {
 }
 
 #[tokio::test]
-async fn malformed_effort_escalation_is_still_filed_with_a_parse_warning() {
-    // O'Brien's incident marker: bare, no requested_level, no reason.
-    // Malformed markers must still be surfaced, not silently dropped.
+async fn blocked_proposal_files_attention_and_suppresses_nudge() {
     let workspace = tempdir().unwrap();
-    let (_dir, db, _product_id, _chore_id, execution_id) = fixture(workspace.path());
-    write_assistant_transcript(
-        &db,
-        workspace.path(),
-        &execution_id,
-        "I need guidance before proceeding.\n\n[effort-escalation]\n",
-    );
-    let detector = StubPrDetector::ok(None);
-    let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), detector);
-
-    let outcome = handler.on_stop(&execution_id).await;
-    assert!(
-        matches!(outcome, StopOutcome::EscalationPending { .. }),
-        "got {outcome:?}"
-    );
-    assert!(probes.snapshot().is_empty());
-    let items = db.list_attention_items(&execution_id).unwrap();
-    let item = items
-        .iter()
-        .find(|i| i.kind == worker_escalation::WORKER_ESCALATION_ATTENTION_KIND)
-        .expect("malformed marker must still file an attention item");
-    assert!(
-        item.body_markdown.contains("Parse warning"),
-        "a malformed marker must be flagged with a parse warning; got: {}",
-        item.body_markdown,
-    );
-}
-
-#[tokio::test]
-async fn blocked_marker_files_attention_and_suppresses_nudge() {
-    let workspace = tempdir().unwrap();
-    let (_dir, db, _product_id, _chore_id, execution_id) = fixture(workspace.path());
-    write_assistant_transcript(
-        &db,
-        workspace.path(),
-        &execution_id,
-        "[blocked] reason=\"bazel E0583, survives clean --expunge; need explicit direction\"\n",
-    );
+    let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
+    db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+        execution_id: &execution_id,
+        work_item_id: &chore_id,
+        kind: ProposalKind::Blocked,
+        payload_json: r#"{"reason":"bazel E0583, survives clean --expunge; need explicit direction"}"#,
+        idempotency_key: "key-1",
+    })
+    .unwrap()
+    .unwrap();
     let detector = StubPrDetector::ok(None);
     let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), detector);
 
@@ -886,248 +851,38 @@ async fn blocked_marker_files_attention_and_suppresses_nudge() {
 }
 
 #[tokio::test]
-async fn blocked_marker_files_attention_on_a_codex_worker_native_rollout() {
-    // Field incident: a Codex worker emitted the sanctioned `[blocked]`
-    // marker in the exact documented format and no attention item of any
-    // blocked kind was ever created — the work item was silently
-    // redispatched. `work_runs.transcript_path` for a Codex run points at the
-    // rollout JSONL, whose `session_meta`/`event_msg`/`response_item`
-    // envelopes the Claude transcript parser does not recognise, so the
-    // Stop-boundary read found zero assistant turns and the marker scan
-    // returned without looking at anything. Marker handling read as
-    // driver-agnostic while being Claude-only in practice.
+async fn transcript_markers_do_not_file_worker_signals_or_deferred_scope() {
     let workspace = tempdir().unwrap();
-    let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
-    set_work_item_driver(&db, &chore_id, "codex");
-    let marker = "[blocked] reason=\"jj describe cannot create the .jj store lock: Operation not \
-                  permitted; this prevents committing, bookmarking, and opening the required PR.\"";
-    write_codex_rollout_transcript(&db, workspace.path(), &execution_id, marker);
-    let detector = StubPrDetector::ok(None);
-    let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), detector);
-
-    let outcome = handler.on_stop(&execution_id).await;
-    assert!(
-        matches!(outcome, StopOutcome::EscalationPending { .. }),
-        "a [blocked] marker on a non-Claude driver must suppress the auto-nudge; got {outcome:?}",
-    );
-    assert!(
-        probes.snapshot().is_empty(),
-        "the produce-a-PR nudge must NOT fire while the blocker is unresolved; got {:?}",
-        probes.snapshot(),
-    );
-    let items = db.list_attention_items(&execution_id).unwrap();
-    let blocked: Vec<_> = items
-        .iter()
-        .filter(|i| i.kind == worker_escalation::WORKER_BLOCKED_ATTENTION_KIND)
-        .collect();
-    assert_eq!(
-        blocked.len(),
-        1,
-        "exactly one worker_blocked attention item must be filed — the rollout records the same \
-         final answer more than once, which must not multiply the item; got {items:?}",
-    );
-    assert_eq!(blocked[0].status, "open");
-    assert!(
-        blocked[0].body_markdown.contains("[blocked] reason="),
-        "the attention body must carry the marker verbatim; got: {}",
-        blocked[0].body_markdown,
-    );
-}
-
-#[tokio::test]
-async fn blocked_marker_in_canonical_shape_files_attention_for_every_registered_driver() {
-    // Post-normalize half of the coverage: the same well-formed marker, already
-    // in the *canonical* entry shape every driver's `normalize_transcript_entry`
-    // is contracted to produce, must file a blocked attention item under EVERY
-    // slug in the registry. This deliberately does **not** exercise each
-    // driver's native dialect — that lives in the conformance harness
-    // (`conformance::native_transcript`), which fails closed when a registered
-    // slug has no native-dialect fixture. Together the two tests cover
-    // "normalization works" and "the post-hoc read path is driver-agnostic".
-    let marker = "[blocked] reason=\"ambiguous requirement; need a coordinator decision\"";
-    for slug in crate::driver::DriverRegistry::default().slugs() {
-        let workspace = tempdir().unwrap();
-        let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
-        set_work_item_driver(&db, &chore_id, slug);
-        write_canonical_assistant_transcript(&db, workspace.path(), &execution_id, marker);
-        let detector = StubPrDetector::ok(None);
-        let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), detector);
-
-        let outcome = handler.on_stop(&execution_id).await;
-        assert!(
-            matches!(outcome, StopOutcome::EscalationPending { .. }),
-            "driver {slug}: an unresolved blocker must suppress the auto-nudge; got {outcome:?}",
-        );
-        assert!(
-            probes.snapshot().is_empty(),
-            "driver {slug}: no produce-a-PR nudge may fire while the blocker is unresolved",
-        );
-        let items = db.list_attention_items(&execution_id).unwrap();
-        assert_eq!(
-            items
-                .iter()
-                .filter(|i| i.kind == worker_escalation::WORKER_BLOCKED_ATTENTION_KIND)
-                .count(),
-            1,
-            "driver {slug}: exactly one worker_blocked attention item must be filed; got {items:?}",
-        );
-    }
-}
-
-#[tokio::test]
-async fn blocked_marker_survives_codex_stop_boundary_flush_race_past_lifecycle_filler() {
-    // Codex-specific flush race: when Stop fires the rollout on disk may only
-    // have session_meta + task_started. The driver used to synthesize
-    // AssistantText("turn started") for that lifecycle event, which made
-    // `read_final_triage_message`'s all_text non-empty and disabled the
-    // flush-race retry — so a late-flushed `[blocked]` agent_message was
-    // permanently missed. Lifecycle fillers are now system events; the retry
-    // waits, the marker lands, and attention is still filed.
-    let workspace = tempdir().unwrap();
-    let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
-    set_work_item_driver(&db, &chore_id, "codex");
-
-    let transcript_path = workspace.path().join(format!("rollout-{execution_id}.jsonl"));
-    let partial = [
-        serde_json::json!({"type": "session_meta", "payload": {"id": "session-1"}}),
-        serde_json::json!({"type": "event_msg", "payload": {"type": "task_started"}}),
-    ]
-    .iter()
-    .map(|line| format!("{line}\n"))
-    .collect::<String>();
-    std::fs::write(&transcript_path, partial.as_bytes()).unwrap();
-    db.set_run_transcript_path_if_unset(&execution_id, transcript_path.to_str().unwrap())
-        .unwrap();
-
-    let marker = "[blocked] reason=\"jj describe cannot create the .jj store lock\"";
-    let flush_path = transcript_path.clone();
-    let flush_handle = tokio::spawn(async move {
-        use tokio::io::AsyncWriteExt;
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-        let late_lines = [
-            serde_json::json!({"type": "event_msg", "payload": {"type": "agent_message", "message": marker}}),
-            serde_json::json!({
-                "type": "response_item",
-                "payload": {
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": marker}],
-                }
-            }),
-        ]
-        .iter()
-        .map(|line| format!("{line}\n"))
-        .collect::<String>();
-        let mut file = tokio::fs::OpenOptions::new()
-            .append(true)
-            .open(&flush_path)
-            .await
-            .unwrap();
-        file.write_all(late_lines.as_bytes()).await.unwrap();
-    });
-
-    let detector = StubPrDetector::ok(None);
-    let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), detector);
-    let outcome = handler.on_stop(&execution_id).await;
-    flush_handle.await.unwrap();
-
-    assert!(
-        matches!(outcome, StopOutcome::EscalationPending { .. }),
-        "a [blocked] marker that lands after the first partial read must still suppress the auto-nudge; got {outcome:?}",
-    );
-    assert!(
-        probes.snapshot().is_empty(),
-        "the produce-a-PR nudge must NOT fire while the blocker is unresolved; got {:?}",
-        probes.snapshot(),
-    );
-    let items = db.list_attention_items(&execution_id).unwrap();
-    let blocked: Vec<_> = items
-        .iter()
-        .filter(|i| i.kind == worker_escalation::WORKER_BLOCKED_ATTENTION_KIND)
-        .collect();
-    assert_eq!(
-        blocked.len(),
-        1,
-        "exactly one worker_blocked attention item must be filed after the flush-race retry; got {items:?}",
-    );
-    assert!(
-        blocked[0].body_markdown.contains("[blocked] reason="),
-        "the attention body must carry the marker verbatim; got: {}",
-        blocked[0].body_markdown,
-    );
-}
-
-#[tokio::test]
-async fn malformed_blocked_marker_on_a_non_claude_driver_is_still_filed_loudly() {
-    // A malformed marker must surface the ambiguity rather than being
-    // silently dropped — on every driver, not just the one whose transcript
-    // dialect the parser happened to be written against.
-    let workspace = tempdir().unwrap();
-    let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
-    set_work_item_driver(&db, &chore_id, "codex");
-    write_codex_rollout_transcript(&db, workspace.path(), &execution_id, "[blocked]");
-    let detector = StubPrDetector::ok(None);
-    let TestHarness { handler, .. } = TestHarness::new(db.clone(), detector);
-
-    handler.on_stop(&execution_id).await;
-    let items = db.list_attention_items(&execution_id).unwrap();
-    let item = items
-        .iter()
-        .find(|i| i.kind == worker_escalation::WORKER_BLOCKED_ATTENTION_KIND)
-        .expect("a malformed marker must still file an attention item on a non-Claude driver");
-    assert!(
-        item.body_markdown.contains("Parse warning"),
-        "a malformed marker must be flagged with a parse warning; got: {}",
-        item.body_markdown,
-    );
-}
-
-#[tokio::test]
-async fn effort_escalation_and_deferred_scope_also_survive_a_non_claude_transcript() {
-    // The blocked marker is not a special case: every Stop-boundary marker
-    // scan reads through the same transcript reader, so all of them were
-    // Claude-only together and must be driver-agnostic together.
-    let workspace = tempdir().unwrap();
-    let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
-    set_work_item_driver(&db, &chore_id, "codex");
-    write_codex_rollout_transcript(
+    let (_dir, db, _product_id, _chore_id, execution_id) = fixture(workspace.path());
+    write_assistant_transcript(
         &db,
         workspace.path(),
         &execution_id,
         "[effort-escalation] requested_level=large reason=\"multi-subsystem race\"\n\
-         [deferred-scope] summary=\"the third data source\" reason=\"needs a new ingestion pipeline\"",
+         [blocked] reason=\"need explicit direction\"\n\
+         [deferred-scope] summary=\"notifications wiring\" reason=\"needs new data plumbing\"\n",
     );
     let detector = StubPrDetector::ok(None);
     let TestHarness { handler, .. } = TestHarness::new(db.clone(), detector);
 
-    handler.on_stop(&execution_id).await;
-    let items = db.list_attention_items(&execution_id).unwrap();
-    assert_eq!(
-        items
-            .iter()
-            .filter(|i| i.kind == worker_escalation::WORKER_ESCALATION_ATTENTION_KIND)
-            .count(),
-        1,
-        "the [effort-escalation] marker must be filed on a non-Claude driver; got {items:?}",
+    let outcome = handler.on_stop(&execution_id).await;
+    assert!(
+        !matches!(outcome, StopOutcome::EscalationPending { .. }),
+        "transcript markers must not suppress the nudge; got {outcome:?}",
     );
-    assert_eq!(
-        items
-            .iter()
-            .filter(|i| i.kind == crate::deferred_scope::DEFERRED_SCOPE_ATTENTION_KIND)
-            .count(),
-        1,
-        "the [deferred-scope] marker must be recorded on a non-Claude driver; got {items:?}",
+    let items = db.list_attention_items(&execution_id).unwrap();
+    assert!(
+        items.iter().all(|i| {
+            i.kind != worker_escalation::WORKER_ESCALATION_ATTENTION_KIND
+                && i.kind != worker_escalation::WORKER_BLOCKED_ATTENTION_KIND
+                && i.kind != crate::work::deferred_scope::DEFERRED_SCOPE_ATTENTION_KIND
+        }),
+        "transcript markers must not file attention; got {items:?}",
     );
 }
 
 #[tokio::test]
-async fn blocked_marker_files_attention_even_while_execution_still_running() {
-    // `running` is the status EVERY live pane worker sits in
-    // (`RunWaitState::WorkerPaneAlive`), so this is the ordinary case for
-    // a `[blocked]` marker, not an edge one. It must be filed as an
-    // attention item, and it must not sit behind the `waiting_human`-only
-    // gate that used to skip `detect_and_file_worker_signals` entirely for
-    // any execution not in exactly that one status.
+async fn blocked_proposal_files_attention_even_while_execution_still_running() {
     let workspace = tempdir().unwrap();
     let dir = tempdir().unwrap();
     let path = dir.path().join("boss.db");
@@ -1150,19 +905,22 @@ async fn blocked_marker_files_attention_even_while_execution_still_running() {
         ExecutionStatus::Running,
         "fixture must leave the execution in `running` — the state under test",
     );
-    write_assistant_transcript(
-        &db,
-        workspace.path(),
-        &execution.id,
-        "[blocked] reason=\"design doc marks this deferred; need coordinator confirmation before pulling it into scope\"\n",
-    );
+    db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+        execution_id: &execution.id,
+        work_item_id: &chore.id,
+        kind: ProposalKind::Blocked,
+        payload_json: r#"{"reason":"design doc marks this deferred; need coordinator confirmation before pulling it into scope"}"#,
+        idempotency_key: "key-1",
+    })
+    .unwrap()
+    .unwrap();
     let detector = StubPrDetector::ok(None);
     let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), detector);
 
     let outcome = handler.on_stop(&execution.id).await;
     assert!(
         matches!(outcome, StopOutcome::EscalationPending { .. }),
-        "the unresolved `[blocked]` signal must suppress nudging for this live worker; got {outcome:?}",
+        "the unresolved blocked proposal must suppress nudging for this live worker; got {outcome:?}",
     );
     assert!(
         probes.snapshot().is_empty(),
@@ -1175,33 +933,23 @@ async fn blocked_marker_files_attention_even_while_execution_still_running() {
             .filter(|i| i.kind == worker_escalation::WORKER_BLOCKED_ATTENTION_KIND)
             .count(),
         1,
-        "the [blocked] marker must be filed as an attention item for a live \
-         `running` worker; got {items:?}",
+        "the blocked proposal must file an attention item for a live `running` worker; got {items:?}",
     );
 }
 
 #[tokio::test]
-async fn blocked_marker_on_first_stop_clears_any_stale_queued_probe() {
-    // The completion handler correctly refuses to *queue a new*
-    // produce-a-PR nudge once `[blocked]` is detected (the case
-    // above), but `dispatch_probe_on_stop` in the real event loop
-    // pops and delivers whatever is already sitting in the run's
-    // pending-probe queue on every Stop, independent of this Stop's
-    // own completion outcome. A probe minted on an earlier Stop
-    // (e.g. queued, then requeued for retry after a failed pane
-    // write) would therefore still fire on the very Stop
-    // where the worker reports `[blocked]`. `on_stop` must clear any
-    // such stale probe via the `ProbeQueuer` the moment it finds an
-    // unresolved worker signal, on the FIRST Stop that carries the
-    // marker — not just refrain from adding a new one.
+async fn blocked_proposal_on_first_stop_clears_any_stale_queued_probe() {
     let workspace = tempdir().unwrap();
-    let (_dir, db, _product_id, _chore_id, execution_id) = fixture(workspace.path());
-    write_assistant_transcript(
-        &db,
-        workspace.path(),
-        &execution_id,
-        "[blocked] reason=\"bazel E0583, survives clean --expunge; need explicit direction\"\n",
-    );
+    let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
+    db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+        execution_id: &execution_id,
+        work_item_id: &chore_id,
+        kind: ProposalKind::Blocked,
+        payload_json: r#"{"reason":"bazel E0583, survives clean --expunge; need explicit direction"}"#,
+        idempotency_key: "key-1",
+    })
+    .unwrap()
+    .unwrap();
     let detector = StubPrDetector::ok(None);
     let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), detector);
 
@@ -1222,163 +970,8 @@ async fn blocked_marker_on_first_stop_clears_any_stale_queued_probe() {
     );
 }
 
-// -----------------------------------------------------------
-// Worker-proposal seam (worker-proposal-api-replace-fragile-worker-to-engine-seams.md):
-// `worker_signal_proposals_seam` makes `detect_and_file_worker_signals`
-// read proposals-first, demoting the marker parsers to a counted
-// fallback.
-// -----------------------------------------------------------
-
 #[tokio::test]
-async fn proposals_first_flag_skips_legacy_marker_when_a_proposal_already_exists() {
-    let workspace = tempdir().unwrap();
-    let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
-    // The worker already called `boss propose effort-escalation` — this
-    // auto-applies synchronously and files the attention item.
-    db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
-        execution_id: &execution_id,
-        work_item_id: &chore_id,
-        kind: ProposalKind::EffortEscalation,
-        payload_json: r#"{"requested_level":"large","reason":"multi-subsystem race"}"#,
-        idempotency_key: "key-1",
-    })
-    .unwrap()
-    .unwrap();
-    // The final message also carries the legacy marker (e.g. an older
-    // habit, or belt-and-suspenders) — proposals-first must not re-file
-    // it as a second attention item.
-    write_assistant_transcript(
-        &db,
-        workspace.path(),
-        &execution_id,
-        "[effort-escalation] requested_level=large reason=\"multi-subsystem race\"\n",
-    );
-
-    let flags_dir = tempdir().unwrap();
-    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
-        flags_dir.path().join("feature-flags.toml"),
-    ));
-    flags.load().unwrap();
-    flags.set("worker_proposals", true).unwrap();
-    flags.set("worker_signal_proposals_seam", true).unwrap();
-    let metrics = Arc::new(Registry::new());
-    register_metrics(&metrics);
-
-    let detector = StubPrDetector::ok(None);
-    let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), detector);
-    let handler = handler.with_feature_flags(flags).with_metrics(metrics.clone());
-
-    let outcome = handler.on_stop(&execution_id).await;
-    assert!(
-        matches!(outcome, StopOutcome::EscalationPending { .. }),
-        "got {outcome:?}"
-    );
-    assert!(probes.snapshot().is_empty());
-
-    let items = db.list_attention_items(&execution_id).unwrap();
-    assert_eq!(
-        items
-            .iter()
-            .filter(|i| i.kind == worker_escalation::WORKER_ESCALATION_ATTENTION_KIND)
-            .count(),
-        1,
-        "the proposal's synchronous apply already filed the attention item; the legacy \
-         marker parser must not re-file it; got {items:?}",
-    );
-    assert_eq!(
-        metrics.counter_value("worker_proposals.fallback_hit.effort_escalation"),
-        Some(0),
-        "no fallback hit expected — an existing proposal covered this signal",
-    );
-}
-
-#[tokio::test]
-async fn proposals_first_flag_falls_back_to_the_legacy_marker_and_counts_the_hit() {
-    let workspace = tempdir().unwrap();
-    let (_dir, db, _product_id, _chore_id, execution_id) = fixture(workspace.path());
-    // No proposal was ever submitted for this execution — only the
-    // legacy marker.
-    write_assistant_transcript(
-        &db,
-        workspace.path(),
-        &execution_id,
-        "[blocked] reason=\"bazel E0583, survives clean --expunge; need explicit direction\"\n",
-    );
-
-    let flags_dir = tempdir().unwrap();
-    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
-        flags_dir.path().join("feature-flags.toml"),
-    ));
-    flags.load().unwrap();
-    flags.set("worker_proposals", true).unwrap();
-    flags.set("worker_signal_proposals_seam", true).unwrap();
-    let metrics = Arc::new(Registry::new());
-    register_metrics(&metrics);
-
-    let detector = StubPrDetector::ok(None);
-    let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), detector);
-    let handler = handler.with_feature_flags(flags).with_metrics(metrics.clone());
-
-    let outcome = handler.on_stop(&execution_id).await;
-    assert!(
-        matches!(outcome, StopOutcome::EscalationPending { .. }),
-        "got {outcome:?}"
-    );
-    assert!(probes.snapshot().is_empty());
-
-    let items = db.list_attention_items(&execution_id).unwrap();
-    assert_eq!(
-        items
-            .iter()
-            .filter(|i| i.kind == worker_escalation::WORKER_BLOCKED_ATTENTION_KIND)
-            .count(),
-        1,
-        "no proposal existed, so the legacy parser must still file the attention item; \
-         got {items:?}",
-    );
-    assert_eq!(
-        metrics.counter_value("worker_proposals.fallback_hit.blocked"),
-        Some(1),
-        "the legacy path fired, so the seam's fallback-hit counter must increment",
-    );
-    assert_eq!(
-        metrics.counter_value("worker_proposals.fallback_hit.effort_escalation"),
-        Some(0),
-        "only the blocked seam fired in this test",
-    );
-
-    // The marker line never disappears from the transcript once emitted,
-    // so a second terminal Stop against the same cumulative transcript
-    // must not re-increment the exit-criterion counter — the attention
-    // item is already filed and the fallback hit already counted.
-    let outcome = handler.on_stop(&execution_id).await;
-    assert!(
-        matches!(outcome, StopOutcome::EscalationPending { .. }),
-        "got {outcome:?}"
-    );
-    let items = db.list_attention_items(&execution_id).unwrap();
-    assert_eq!(
-        items
-            .iter()
-            .filter(|i| i.kind == worker_escalation::WORKER_BLOCKED_ATTENTION_KIND)
-            .count(),
-        1,
-        "the marker is already filed; a repeat Stop must not file a duplicate; got {items:?}",
-    );
-    assert_eq!(
-        metrics.counter_value("worker_proposals.fallback_hit.blocked"),
-        Some(1),
-        "a repeat Stop against the same already-filed marker must not re-increment the \
-         fallback-hit counter",
-    );
-}
-
-#[tokio::test]
-async fn proposals_first_flag_off_matches_pre_migration_behavior_exactly() {
-    // Even with an existing proposal AND the legacy marker both present,
-    // the flag defaulting off must reproduce the exact pre-seam
-    // behavior: the legacy parser always runs, no proposals-first
-    // check, no fallback counting.
+async fn leftover_transcript_marker_does_not_duplicate_a_proposal_attention() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
     db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
@@ -1397,13 +990,8 @@ async fn proposals_first_flag_off_matches_pre_migration_behavior_exactly() {
         "[effort-escalation] requested_level=large reason=\"multi-subsystem race\"\n",
     );
 
-    let metrics = Arc::new(Registry::new());
-    register_metrics(&metrics);
     let detector = StubPrDetector::ok(None);
     let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), detector);
-    // No `with_feature_flags` call — default store, flag at its
-    // registry default (off).
-    let handler = handler.with_metrics(metrics.clone());
 
     let outcome = handler.on_stop(&execution_id).await;
     assert!(
@@ -1412,39 +1000,20 @@ async fn proposals_first_flag_off_matches_pre_migration_behavior_exactly() {
     );
     assert!(probes.snapshot().is_empty());
 
-    // Pre-migration behavior: the proposal's own apply files one
-    // attention item, and the (un-gated) legacy parser files its own —
-    // `file_worker_signal_attention`'s content dedup only matches
-    // identical marker-line text already present in an item's body, and
-    // the proposal-authored item's body does not contain the literal
-    // marker line, so both land. This is intentionally what "flag off
-    // restores today's behavior exactly" means.
     let items = db.list_attention_items(&execution_id).unwrap();
     assert_eq!(
         items
             .iter()
             .filter(|i| i.kind == worker_escalation::WORKER_ESCALATION_ATTENTION_KIND)
             .count(),
-        2,
-        "flag off: the proposal apply and the legacy parser each file independently, exactly \
-         as they did before this seam existed; got {items:?}",
-    );
-    assert_eq!(
-        metrics.counter_value("worker_proposals.fallback_hit.effort_escalation"),
-        Some(0),
-        "fallback counting only happens when the seam flag is on",
+        1,
+        "the proposal's synchronous apply already filed the attention item; a leftover \
+         transcript marker must not re-file it; got {items:?}",
     );
 }
 
 #[tokio::test]
-async fn proposals_first_flag_still_files_a_later_marker_with_a_distinct_reason() {
-    // Regression test: an execution that proposed `blocked` early (reason
-    // A) and later — after `boss propose` presumably stopped working —
-    // fell back to the `[blocked]` bootstrap marker with a *different*
-    // reason (B) must have that second, distinct signal filed. A
-    // kind-scoped (content-blind) skip would silently drop it, since the
-    // Stop-boundary transcript is cumulative and a `blocked` proposal
-    // already exists for this execution.
+async fn leftover_transcript_marker_with_a_distinct_reason_is_not_filed() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
     db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
@@ -1458,19 +1027,8 @@ async fn proposals_first_flag_still_files_a_later_marker_with_a_distinct_reason(
     .unwrap();
     write_assistant_transcript(&db, workspace.path(), &execution_id, "[blocked] reason=\"reason B\"\n");
 
-    let flags_dir = tempdir().unwrap();
-    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
-        flags_dir.path().join("feature-flags.toml"),
-    ));
-    flags.load().unwrap();
-    flags.set("worker_proposals", true).unwrap();
-    flags.set("worker_signal_proposals_seam", true).unwrap();
-    let metrics = Arc::new(Registry::new());
-    register_metrics(&metrics);
-
     let detector = StubPrDetector::ok(None);
     let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), detector);
-    let handler = handler.with_feature_flags(flags).with_metrics(metrics.clone());
 
     let outcome = handler.on_stop(&execution_id).await;
     assert!(
@@ -1484,130 +1042,44 @@ async fn proposals_first_flag_still_files_a_later_marker_with_a_distinct_reason(
         .iter()
         .filter(|i| i.kind == worker_escalation::WORKER_BLOCKED_ATTENTION_KIND)
         .collect();
-    // Two items: one filed synchronously by the reason-A proposal's apply
-    // pipeline (at submission time, above), one filed by the legacy
-    // parser for the reason-B marker the content-aware check correctly
-    // did NOT treat as covered by the reason-A proposal.
     assert_eq!(
         blocked_items.len(),
-        2,
-        "reason B is a distinct signal from reason A's proposal and must be filed \
-         independently, not silently discarded because a same-kind proposal already exists; \
-         got {items:?}",
+        1,
+        "a leftover transcript marker is not a second signal; got {items:?}",
     );
     assert!(
         blocked_items.iter().any(|i| i.body_markdown.contains("reason A")),
         "the reason-A proposal's own synchronous apply must still have filed its item; \
          got {items:?}",
     );
-    assert!(
-        blocked_items.iter().any(|i| i.body_markdown.contains("reason B")),
-        "the reason-B marker must be filed by the legacy parser, not silently discarded; \
-         got {items:?}",
-    );
-    assert_eq!(
-        metrics.counter_value("worker_proposals.fallback_hit.blocked"),
-        Some(1),
-        "the legacy path fired for the unmatched marker, so the fallback-hit counter must \
-         increment",
-    );
 }
 
+// -----------------------------------------------------------
+// Deferred-scope declaration: `boss propose deferred-scope` records a
+// durable audit line on the work item's description AND a
+// coordinator-visible attention item — but, unlike escalation/blocker
+// proposals, must NOT suppress the "produce a PR" nudge: the worker
+// already produced its (narrower) deliverable.
+// -----------------------------------------------------------
+
 #[tokio::test]
-async fn proposals_first_flag_still_files_a_reasonless_marker_despite_an_existing_proposal() {
-    // Regression test: a malformed bare `[blocked]` marker (no `reason=`)
-    // must never be treated as covered by an existing same-kind
-    // proposal — that would silently drop it, the exact failure mode the
-    // content-aware rewrite exists to remove, just for unreasoned
-    // markers specifically. It must still be filed (and still counted as
-    // a fallback hit), relying on file_worker_signal_attention's own
-    // marker-line dedup to prevent actual double-filing.
+async fn deferred_scope_proposal_records_audit_line_and_attention_item() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
     db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
         execution_id: &execution_id,
         work_item_id: &chore_id,
-        kind: ProposalKind::Blocked,
-        payload_json: r#"{"reason":"reason A"}"#,
+        kind: ProposalKind::DeferredScope,
+        payload_json: r#"{"summary":"notifications wiring","reason":"needs new data plumbing, not just wiring"}"#,
         idempotency_key: "key-1",
     })
     .unwrap()
     .unwrap();
-    write_assistant_transcript(&db, workspace.path(), &execution_id, "[blocked]\n");
-
-    let flags_dir = tempdir().unwrap();
-    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
-        flags_dir.path().join("feature-flags.toml"),
-    ));
-    flags.load().unwrap();
-    flags.set("worker_proposals", true).unwrap();
-    flags.set("worker_signal_proposals_seam", true).unwrap();
-    let metrics = Arc::new(Registry::new());
-    register_metrics(&metrics);
-
-    let detector = StubPrDetector::ok(None);
-    let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), detector);
-    let handler = handler.with_feature_flags(flags).with_metrics(metrics.clone());
-
-    let outcome = handler.on_stop(&execution_id).await;
-    assert!(
-        matches!(outcome, StopOutcome::EscalationPending { .. }),
-        "got {outcome:?}"
-    );
-    assert!(probes.snapshot().is_empty());
-
-    let items = db.list_attention_items(&execution_id).unwrap();
-    let blocked_items: Vec<_> = items
-        .iter()
-        .filter(|i| i.kind == worker_escalation::WORKER_BLOCKED_ATTENTION_KIND)
-        .collect();
-    assert_eq!(
-        blocked_items.len(),
-        2,
-        "the bare reason-less marker must be filed independently of the reason-A proposal, \
-         not silently discarded; got {items:?}",
-    );
-    assert!(
-        blocked_items
-            .iter()
-            .any(|i| i.body_markdown.contains("```\n[blocked]\n```")),
-        "the bare marker must be filed by the legacy parser; got {items:?}",
-    );
-    assert_eq!(
-        metrics.counter_value("worker_proposals.fallback_hit.blocked"),
-        Some(1),
-        "the legacy path fired for the reason-less marker, so the fallback-hit counter must \
-         increment",
-    );
-}
-
-// -----------------------------------------------------------
-// Deferred-scope declaration: a worker that emits a `[deferred-scope]`
-// marker must get a durable audit line on the work item's description
-// AND a coordinator-visible
-// attention item — but, unlike escalation/blocker markers, must NOT
-// suppress the "produce a PR" nudge: the worker already produced its
-// (narrower) deliverable.
-// -----------------------------------------------------------
-
-#[tokio::test]
-async fn well_formed_deferred_scope_records_audit_line_and_attention_item() {
-    let workspace = tempdir().unwrap();
-    let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
-    write_assistant_transcript(
-        &db,
-        workspace.path(),
-        &execution_id,
-        "Wired the auth and billing modules as asked.\n\n\
-         [deferred-scope] summary=\"notifications wiring\" reason=\"needs new data plumbing, not just wiring\"\n",
-    );
     let detector = StubPrDetector::ok(None);
     let TestHarness { handler, .. } = TestHarness::new(db.clone(), detector);
 
     handler.on_stop(&execution_id).await;
 
-    // Recorded on the work item's own description, grep-able even if the
-    // transcript is later pruned.
     match db.get_work_item(&chore_id).unwrap() {
         WorkItem::Chore(t) => {
             assert!(
@@ -1633,80 +1105,52 @@ async fn well_formed_deferred_scope_records_audit_line_and_attention_item() {
     let items = db.list_attention_items(&execution_id).unwrap();
     let item = items
         .iter()
-        .find(|i| i.kind == crate::deferred_scope::DEFERRED_SCOPE_ATTENTION_KIND)
+        .find(|i| i.kind == crate::work::deferred_scope::DEFERRED_SCOPE_ATTENTION_KIND)
         .expect("a deferred_scope attention item must be filed");
     assert_eq!(item.status, "open");
     assert!(
         item.body_markdown.contains("notifications wiring"),
-        "attention body must carry the marker verbatim; got: {}",
-        item.body_markdown,
-    );
-    assert!(
-        !item.body_markdown.contains("Parse warning"),
-        "a well-formed marker must not carry a parse warning; got: {}",
+        "attention body must carry the deferred summary; got: {}",
         item.body_markdown,
     );
 }
 
 #[tokio::test]
-async fn malformed_deferred_scope_is_still_recorded_with_a_parse_warning() {
+async fn deferred_scope_proposal_does_not_suppress_the_produce_a_pr_nudge() {
     let workspace = tempdir().unwrap();
-    let (_dir, db, _product_id, _chore_id, execution_id) = fixture(workspace.path());
-    write_assistant_transcript(&db, workspace.path(), &execution_id, "[deferred-scope]\n");
-    let detector = StubPrDetector::ok(None);
-    let TestHarness { handler, .. } = TestHarness::new(db.clone(), detector);
-
-    handler.on_stop(&execution_id).await;
-
-    let items = db.list_attention_items(&execution_id).unwrap();
-    let item = items
-        .iter()
-        .find(|i| i.kind == crate::deferred_scope::DEFERRED_SCOPE_ATTENTION_KIND)
-        .expect("malformed marker must still be recorded");
-    assert!(
-        item.body_markdown.contains("Parse warning"),
-        "a malformed marker must be flagged with a parse warning; got: {}",
-        item.body_markdown,
-    );
-}
-
-#[tokio::test]
-async fn deferred_scope_does_not_suppress_the_produce_a_pr_nudge() {
-    // Unlike [effort-escalation]/[blocked], a [deferred-scope] marker is
-    // a completeness record, not a stop-the-world signal — the worker
-    // already produced its narrower deliverable, so the normal
-    // produce-a-PR nudge must still fire.
-    let workspace = tempdir().unwrap();
-    let (_dir, db, _product_id, _chore_id, execution_id) = fixture(workspace.path());
-    write_assistant_transcript(
-        &db,
-        workspace.path(),
-        &execution_id,
-        "[deferred-scope] summary=\"notifications wiring\" reason=\"needs new data plumbing\"\n",
-    );
+    let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
+    db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+        execution_id: &execution_id,
+        work_item_id: &chore_id,
+        kind: ProposalKind::DeferredScope,
+        payload_json: r#"{"summary":"notifications wiring","reason":"needs new data plumbing"}"#,
+        idempotency_key: "key-1",
+    })
+    .unwrap()
+    .unwrap();
     let detector = StubPrDetector::ok(None);
     let TestHarness { handler, .. } = TestHarness::new(db.clone(), detector);
 
     let outcome = handler.on_stop(&execution_id).await;
     assert!(
         !matches!(outcome, StopOutcome::EscalationPending { .. }),
-        "a deferred-scope marker alone must not suppress the nudge; got {outcome:?}",
+        "a deferred-scope proposal alone must not suppress the nudge; got {outcome:?}",
     );
 }
 
 #[tokio::test]
 async fn repeated_stops_do_not_duplicate_the_deferred_scope_record() {
-    // The marker line never disappears from the cumulative transcript
-    // once emitted, so repeated Stops must not re-append the audit line
-    // or re-file the attention item.
     let workspace = tempdir().unwrap();
     let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
-    write_assistant_transcript(
-        &db,
-        workspace.path(),
-        &execution_id,
-        "[deferred-scope] summary=\"notifications wiring\" reason=\"needs new data plumbing\"\n",
-    );
+    db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+        execution_id: &execution_id,
+        work_item_id: &chore_id,
+        kind: ProposalKind::DeferredScope,
+        payload_json: r#"{"summary":"notifications wiring","reason":"needs new data plumbing"}"#,
+        idempotency_key: "key-1",
+    })
+    .unwrap()
+    .unwrap();
     let detector = StubPrDetector::ok(None);
     let TestHarness { handler, .. } = TestHarness::new(db.clone(), detector);
 
@@ -1717,16 +1161,16 @@ async fn repeated_stops_do_not_duplicate_the_deferred_scope_record() {
     assert_eq!(
         items
             .iter()
-            .filter(|i| i.kind == crate::deferred_scope::DEFERRED_SCOPE_ATTENTION_KIND)
+            .filter(|i| i.kind == crate::work::deferred_scope::DEFERRED_SCOPE_ATTENTION_KIND)
             .count(),
         1,
-        "the same marker must only ever file one attention item; got {items:?}",
+        "the same proposal must only ever file one attention item; got {items:?}",
     );
     match db.get_work_item(&chore_id).unwrap() {
         WorkItem::Chore(t) => assert_eq!(
             t.description.matches("[deferred-scope]").count(),
             1,
-            "the same marker must only ever append one audit line; got: {}",
+            "the same proposal must only ever append one audit line; got: {}",
             t.description,
         ),
         other => panic!("expected chore, got {other:?}"),
@@ -1735,21 +1179,17 @@ async fn repeated_stops_do_not_duplicate_the_deferred_scope_record() {
 
 #[tokio::test]
 async fn blocked_worker_is_never_reaped_across_repeated_stops() {
-    // The other half of the auto-remediation contract: a worker with a
-    // GENUINE pending question ([blocked]) must never be finalized by
-    // the idle-park path, no matter how many Stops fire while it awaits
-    // a coordinator decision. `nudge_or_park` short-circuits to
-    // `EscalationPending` before the circuit breaker is ever consulted,
-    // so `fail_for_unproductive_nudges` (and its new
-    // lease/pane-releasing finalizer) must never run for this case.
     let workspace = tempdir().unwrap();
     let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
-    write_assistant_transcript(
-        &db,
-        workspace.path(),
-        &execution_id,
-        "[blocked] reason=\"need a decision on approach A vs B before I can continue\"\n",
-    );
+    db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+        execution_id: &execution_id,
+        work_item_id: &chore_id,
+        kind: ProposalKind::Blocked,
+        payload_json: r#"{"reason":"need a decision on approach A vs B before I can continue"}"#,
+        idempotency_key: "key-1",
+    })
+    .unwrap()
+    .unwrap();
     let detector = StubPrDetector::ok(None);
     let TestHarness {
         handler,
@@ -1758,17 +1198,13 @@ async fn blocked_worker_is_never_reaped_across_repeated_stops() {
         probes,
         ..
     } = TestHarness::new(db.clone(), detector);
-    let handler = handler.with_max_unproductive_nudges(2); // lower than the number of Stops below
+    let handler = handler.with_max_unproductive_nudges(2);
 
-    // Fire more Stops than the (lowered) breaker cap. If the blocked
-    // marker were not correctly suppressing the breaker, this would
-    // trip `fail_for_unproductive_nudges` and finalize the execution —
-    // exactly the wrong behaviour for a genuine pending question.
     for _ in 0..5 {
         let outcome = handler.on_stop(&execution_id).await;
         assert!(
             matches!(outcome, StopOutcome::EscalationPending { .. }),
-            "every Stop while [blocked] is unresolved must be EscalationPending; got {outcome:?}",
+            "every Stop while blocked is unresolved must be EscalationPending; got {outcome:?}",
         );
     }
 
@@ -1796,7 +1232,6 @@ async fn blocked_worker_is_never_reaped_across_repeated_stops() {
         WorkItem::Chore(t) => assert_eq!(t.status, TaskStatus::Active),
         other => panic!("expected chore, got {other:?}"),
     }
-    // No nudge-breaker attention item — only the worker_blocked one.
     let items = db.list_attention_items(&execution_id).unwrap();
     assert!(
         !items.iter().any(|i| i.kind == NUDGE_BREAKER_ATTENTION_KIND),
@@ -1806,21 +1241,17 @@ async fn blocked_worker_is_never_reaped_across_repeated_stops() {
 
 #[tokio::test]
 async fn coordinator_resolution_resumes_normal_nudging() {
-    // Fixture: a worker declares [blocked], suppressing the nudge. The
-    // coordinator's ack (a probe on the run — mirrors
-    // `bossctl probe <agent> "..."`, wired through
-    // `resolve_worker_signal_attentions_for_execution` in the ProbeRun
-    // RPC handler) resolves the attention item; the next Stop must
-    // resume the normal produce-a-PR nudge even though the marker line
-    // is still present in the cumulative transcript.
     let workspace = tempdir().unwrap();
-    let (_dir, db, _product_id, _chore_id, execution_id) = fixture(workspace.path());
-    write_assistant_transcript(
-        &db,
-        workspace.path(),
-        &execution_id,
-        "[blocked] reason=\"need a decision on approach A vs B\"\n",
-    );
+    let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
+    db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+        execution_id: &execution_id,
+        work_item_id: &chore_id,
+        kind: ProposalKind::Blocked,
+        payload_json: r#"{"reason":"need a decision on approach A vs B"}"#,
+        idempotency_key: "key-1",
+    })
+    .unwrap()
+    .unwrap();
     let detector = StubPrDetector::ok(None);
     let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), detector);
 
@@ -1834,15 +1265,11 @@ async fn coordinator_resolution_resumes_normal_nudging() {
         "nudge must be suppressed before resolution"
     );
 
-    // Coordinator acks — resolve the attention item(s) for this execution.
     let resolved = db
         .resolve_worker_signal_attentions_for_execution(&execution_id)
         .unwrap();
     assert_eq!(resolved, 1, "exactly one open item should have been resolved");
 
-    // Next Stop: the SAME cumulative transcript still contains the old
-    // marker line, but it must not re-block the nudge — resolution
-    // stuck.
     let outcome2 = handler.on_stop(&execution_id).await;
     assert!(
         matches!(outcome2, StopOutcome::AwaitingInput),
@@ -1856,7 +1283,6 @@ async fn coordinator_resolution_resumes_normal_nudging() {
     );
     assert_eq!(queued[0].1, PROBE_NO_PR);
 
-    // And no NEW attention item was re-filed for the stale marker line.
     let items = db.list_attention_items(&execution_id).unwrap();
     assert_eq!(
         items
@@ -1864,7 +1290,7 @@ async fn coordinator_resolution_resumes_normal_nudging() {
             .filter(|i| i.kind == worker_escalation::WORKER_BLOCKED_ATTENTION_KIND)
             .count(),
         1,
-        "the stale marker line must not be re-filed as a fresh attention item; got {items:?}",
+        "resolution must not re-file a fresh attention item; got {items:?}",
     );
     assert_eq!(
         items

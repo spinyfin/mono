@@ -1,4 +1,4 @@
-//! Worker Stop-boundary deferred-scope marker detection.
+//! Deferred-scope recording and audit-line parsing.
 //!
 //! Root cause (PR #765, recovered weeks later): a worker
 //! legitimately narrowed its task's scope mid-execution — it wired part of
@@ -10,25 +10,19 @@
 //! scope against brief scope, so the remainder silently died until an
 //! operator happened to notice weeks later.
 //!
-//! This module gives deferred scope a first-class, parseable channel,
-//! mirroring `boss_engine::worker_escalation`'s `[effort-escalation]`/`[blocked]`
-//! marker protocol: a worker that deliberately delivers less than the brief
-//! asks emits one `[deferred-scope]` line per deferred item on its Stop
-//! boundary (see
-//! `boss_engine::runner::prompt::deferred_scope_directive` for the prompt text taught to
-//! workers). `boss_engine::completion::WorkerCompletionHandler::detect_and_record_deferred_scope`
-//! detects it at the same Stop-boundary surface `[effort-escalation]`/
-//! `[blocked]` travel on, appends a durable audit line to the work item's
-//! description, and files a coordinator-visible attention item — so a
-//! followup gets created or the deferral is consciously accepted, instead of
-//! silently vanishing.
+//! Deferred scope is recorded through `boss propose deferred-scope` (applied
+//! by `proposal_apply::apply_deferred_scope`) and owner-accepted scope
+//! dispositions. Both call [`record_deferred_scope_in_tx`] to file a
+//! coordinator-visible attention item and format a durable `[deferred-scope]`
+//! audit line appended to the work item's description.
 //!
-//! Detection is best-effort and permissive, matching
-//! `boss_engine::worker_escalation`'s discipline: a marker missing a required
-//! field is still reported (with a parse warning) rather than dropped, and
-//! matching requires a line whose trimmed content STARTS WITH the marker
-//! prefix — not a substring scan — so prose that merely mentions the
-//! protocol never trips it.
+//! [`detect_deferred_scope_items`] parses those engine-written
+//! `[deferred-scope]` lines back out of stored text (such as work item
+//! descriptions and attention bodies). Parsing is permissive: a line missing
+//! a required field is still reported (with a parse warning) rather than
+//! dropped, and matching requires a line whose trimmed content starts with
+//! the marker prefix — not a substring scan — so prose that merely mentions
+//! the format never trips it.
 
 use anyhow::Result;
 use boss_engine_utils::quoted_field::extract_quoted;
@@ -98,7 +92,7 @@ pub(crate) fn record_deferred_scope_in_tx(
     })
 }
 
-/// One `[deferred-scope]` marker detected in a worker's Stop-boundary text.
+/// One `[deferred-scope]` marker parsed from stored audit text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeferredScopeItem {
     /// The marker line verbatim (trimmed), e.g.
@@ -117,10 +111,9 @@ impl DeferredScopeItem {
     }
 }
 
-/// Scan `text` (a worker's Stop-boundary assistant prose) for every line
-/// beginning with [`DEFERRED_SCOPE_MARKER`]. Returns one [`DeferredScopeItem`]
-/// per matching line, in document order — a worker deferring several distinct
-/// pieces of scope emits one line each, and all are reported.
+/// Scan `text` (such as engine-written work item description audit lines) for
+/// every line beginning with [`DEFERRED_SCOPE_MARKER`]. Returns one
+/// [`DeferredScopeItem`] per matching line, in document order.
 pub fn detect_deferred_scope_items(text: &str) -> Vec<DeferredScopeItem> {
     text.lines()
         .filter_map(|raw| {
@@ -152,15 +145,6 @@ fn validate_deferred_scope_fields(rest: &str) -> Option<String> {
     Some(problems.join("; "))
 }
 
-/// Render the `[deferred-scope]` audit line appended to a work item's
-/// description by
-/// `boss_engine::completion::WorkerCompletionHandler::record_deferred_scope_item`.
-/// `epoch` is unix seconds. `item.marker_line`'s own `[deferred-scope]`
-/// prefix is stripped before formatting so the resulting line carries the
-/// tag exactly once (e.g.
-/// `[deferred-scope] epoch 1700000000: summary="…" reason="…"`), matching
-/// the grep-able `[engine-reconcile] epoch …: …` convention used by
-/// reconciliation ledger entries (and legacy description audit lines).
 /// Extract `(summary, reason)` from a `[deferred-scope]` marker line's
 /// quoted fields, e.g. for prefilling the followup task created by
 /// `boss_engine::app::attentions::handle_create_task_from_deferred_scope_attention`.
@@ -176,6 +160,13 @@ pub fn summary_and_reason(marker_line: &str) -> (Option<String>, Option<String>)
     )
 }
 
+/// Render the `[deferred-scope]` audit line appended to a work item's
+/// description by [`record_deferred_scope_in_tx`]. `epoch` is unix seconds.
+/// `item.marker_line`'s own `[deferred-scope]` prefix is stripped before
+/// formatting so the resulting line carries the tag exactly once (e.g.
+/// `[deferred-scope] epoch 1700000000: summary="…" reason="…"`), matching
+/// the grep-able `[engine-reconcile] epoch …: …` convention used by
+/// reconciliation ledger entries (and legacy description audit lines).
 pub fn render_audit_line(epoch: i64, item: &DeferredScopeItem) -> String {
     let fields = item
         .marker_line
