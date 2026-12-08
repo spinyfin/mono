@@ -564,6 +564,31 @@ rust_test(
 )
 
 rust_test(
+    name = "host_timing_persist_test",
+    size = "small",
+    timeout = "moderate",
+    srcs = [
+        "tests/common/mod.rs",
+        "tests/host_timing_persist.rs",
+    ],
+    crate_root = "tests/host_timing_persist.rs",
+    edition = "2024",
+    env = {"HOME": "/tmp"},
+    proc_macro_deps = all_crate_deps(
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = [
+        ":engine_lib",
+        "//tools/boss/client",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
     name = "shutdown_rpc_test",
     size = "small",
     timeout = "moderate",

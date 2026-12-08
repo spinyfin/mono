@@ -145,9 +145,9 @@ pub(crate) fn stage_execution_terminal(
 }
 
 /// Stage an [`Event::ExecutionStatusChanged`] for a non-terminal status
-/// transition (`queued`/`ready`/`waiting_dependency`) so subscribers stop
-/// seeing the stale status. Published only after the caller's transaction
-/// commits.
+/// transition (`queued`/`ready`/`waiting_dependency`/`running`) so
+/// subscribers stop seeing the stale status. Published only after the
+/// caller's transaction commits.
 pub(crate) fn stage_execution_status_changed(pending: &mut PendingEvents, execution: &WorkExecution) {
     pending.push(Event::ExecutionStatusChanged {
         execution_id: execution.id.clone(),

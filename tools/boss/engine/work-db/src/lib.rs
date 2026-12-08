@@ -1056,6 +1056,27 @@ mod description_guard;
 mod guide_comments;
 mod guide_feedback;
 mod host_load_db;
+mod host_timing;
+pub use host_timing::{
+    BeginEngineHostSessionOutcome, EngineAvailabilityInterval, EngineAvailabilityKind, EngineHostSession,
+    EngineHostSessionExitKind, HOST_TIMING_SINCE_METADATA_KEY, HOST_TIMING_WINDOW_QUERY_MAX, HostClockSampleTrigger,
+    HostTimingWindowQuery, OpenEngineHostSession, PersistHostTimingStep, PersistedHostTimingStep,
+    RecordOrderlyEngineShutdown, RecoveredEngineGap, StoredHostClockSample, StoredHostTimingBracket,
+    StoredHostTimingBracketOutcome,
+};
+
+pub(crate) fn parse_epoch_opt(raw: Option<&str>) -> Option<i64> {
+    raw.and_then(|value| value.trim().parse::<i64>().ok())
+}
+
+pub(crate) fn read_metadata_epoch(conn: &Connection, key: &str) -> Result<Option<i64>> {
+    let raw: Option<String> = conn
+        .query_row("SELECT value FROM metadata WHERE key = ?1", params![key], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    Ok(parse_epoch_opt(raw.as_deref()))
+}
 mod host_reconcile_queries;
 mod host_storage;
 mod unverified_local_workers;

@@ -69,11 +69,45 @@ pub enum ClockUnits {
     Nanoseconds,
 }
 
+/// Error returned when parsing a serialized [`ClockUnits`] or [`ClockPairKind`]
+/// value fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseClockEnumError {
+    kind: &'static str,
+    raw: String,
+}
+
+impl std::fmt::Display for ParseClockEnumError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "unknown {}: {}", self.kind, self.raw)
+    }
+}
+
+impl std::error::Error for ParseClockEnumError {}
+
 impl ClockUnits {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Nanoseconds => "ns",
         }
+    }
+
+    pub fn from_str_opt(raw: &str) -> Option<Self> {
+        match raw {
+            "ns" => Some(Self::Nanoseconds),
+            _ => None,
+        }
+    }
+}
+
+impl std::str::FromStr for ClockUnits {
+    type Err = ParseClockEnumError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::from_str_opt(raw).ok_or_else(|| ParseClockEnumError {
+            kind: "clock units",
+            raw: raw.to_owned(),
+        })
     }
 }
 
@@ -100,6 +134,15 @@ impl ClockPairKind {
         }
     }
 
+    pub fn from_str_opt(raw: &str) -> Option<Self> {
+        match raw {
+            "macos_raw_pair" => Some(Self::MacosRawPair),
+            "linux_boottime_pair" => Some(Self::LinuxBoottimePair),
+            "synthetic" => Some(Self::Synthetic),
+            _ => None,
+        }
+    }
+
     pub const fn continuous_clock_name(self) -> &'static str {
         match self {
             Self::MacosRawPair => "CLOCK_MONOTONIC_RAW",
@@ -114,6 +157,17 @@ impl ClockPairKind {
             Self::LinuxBoottimePair => "CLOCK_MONOTONIC",
             Self::Synthetic => "SYNTHETIC_AWAKE",
         }
+    }
+}
+
+impl std::str::FromStr for ClockPairKind {
+    type Err = ParseClockEnumError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::from_str_opt(raw).ok_or_else(|| ParseClockEnumError {
+            kind: "clock pair",
+            raw: raw.to_owned(),
+        })
     }
 }
 

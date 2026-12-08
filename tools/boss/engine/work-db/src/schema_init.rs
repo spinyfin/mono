@@ -567,6 +567,66 @@ mod tests {
             "expected partial unique index enforcing at most one active wait per execution"
         );
 
+        let host_timing_tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name IN (
+                     'engine_host_sessions',
+                     'host_clock_samples',
+                     'host_suspension_brackets',
+                     'engine_availability_intervals'
+                 )",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            host_timing_tables, 4,
+            "expected host-timing session, sample, bracket, and availability tables on fresh DB"
+        );
+
+        let host_timing_since_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM metadata WHERE key = ?1)",
+                rusqlite::params![super::super::host_timing::HOST_TIMING_SINCE_METADATA_KEY],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            host_timing_since_exists,
+            "expected host_timing_since metadata stamp on fresh DB"
+        );
+
+        let host_timing_live_idx: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM sqlite_master
+                     WHERE type = 'index' AND name = 'engine_host_sessions_one_live_per_host_idx'
+                 )",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            host_timing_live_idx,
+            "expected partial unique index enforcing at most one live engine host session per host"
+        );
+
+        let host_timing_previous_session_idx: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM sqlite_master
+                     WHERE type = 'index' AND name = 'engine_availability_intervals_previous_session_idx'
+                 )",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            host_timing_previous_session_idx,
+            "expected unique index preventing a second availability interval for one previous session"
+        );
+
         let run_cost_columns: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('work_runs')
@@ -1060,6 +1120,10 @@ mod floor_tests {
             (
                 super::super::host_load_db::MIGRATION_ID,
                 Box::new(|c| super::super::host_load_db::migrate(c).unwrap()),
+            ),
+            (
+                super::super::host_timing::MIGRATION_ID,
+                Box::new(|c| super::super::host_timing::migrate(c).unwrap()),
             ),
             (
                 super::super::spoke_hub::LEGACY_DESTINATION_MIGRATION_ID,

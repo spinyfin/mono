@@ -2306,6 +2306,7 @@ dependencies = [
  "boss-gh-telemetry",
  "boss-github",
  "boss-host-execution",
+ "boss-host-suspension",
  "boss-metrics",
  "boss-pr-review",
  "boss-pr-review-sources",

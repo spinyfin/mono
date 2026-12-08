@@ -432,10 +432,6 @@ fn map_guardrail_event_row(row: &Row<'_>) -> rusqlite::Result<ExecutionGuardrail
     })
 }
 
-fn parse_epoch_opt(raw: Option<&str>) -> Option<i64> {
-    raw.and_then(|value| value.trim().parse::<i64>().ok())
-}
-
 fn expire_wait_row_in_tx(conn: &Connection, wait: &DurableWaitRow, observed_at: i64) -> Result<Option<String>> {
     let updated = conn.execute(
         "UPDATE execution_declared_waits
@@ -656,14 +652,7 @@ impl WorkDb {
     /// database, or `None` if absent.
     pub fn execution_guardrails_since(&self) -> Result<Option<i64>> {
         let conn = self.connect()?;
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT value FROM metadata WHERE key = ?1",
-                params![EXECUTION_GUARDRAILS_SINCE_METADATA_KEY],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(parse_epoch_opt(raw.as_deref()))
+        read_metadata_epoch(&conn, EXECUTION_GUARDRAILS_SINCE_METADATA_KEY)
     }
 
     /// Persist a new worker-declared wait with a durable id and monotonic

@@ -16,7 +16,7 @@ mod filter;
 mod supervisor;
 
 pub use boss_engine_metrics_registry::Registry;
-pub use bus::{EventBus, Subscription};
+pub use bus::{EventBus, Subscription, UnboundedSubscription};
 pub use event::{Event, EventKind};
 pub use filter::TopicFilter;
 pub use supervisor::spawn_supervised;

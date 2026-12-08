@@ -19,8 +19,10 @@ pub enum Event {
         host_id: String,
         pool_claim: Option<String>,
     },
-    /// A reconciler moved a not-yet-started execution between `queued`,
-    /// `ready` and `waiting_dependency`. `status` is the new status.
+    /// An execution's durable status changed. Used for pre-start moves
+    /// between `queued`, `ready` and `waiting_dependency`, and for the
+    /// transition to `running` when a run actually starts. `status` is
+    /// the new status.
     ExecutionStatusChanged {
         execution_id: String,
         task_id: String,

@@ -623,6 +623,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: host_load_db::migrate,
         },
         Migration {
+            id: host_timing::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: host_timing::migrate,
+        },
+        Migration {
             id: "20261204_1815_launch_evidence_instructions_and_options".into(),
             legacy_version: None,
             apply: launch_evidence::migrate_instructions_and_options,

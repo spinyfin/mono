@@ -2682,10 +2682,12 @@ async fn serve_scoped(
         &server_state.settings,
     );
 
-    // Diagnostic paired-clock sampler: tracks host suspension via OS
-    // monotonic/awake counters and logs startup, suspension brackets, and
-    // orderly shutdown without altering operational horizons or persistence.
-    let host_timing_monitor = boss_engine_runtime::host_timing::spawn_default();
+    // Paired-clock sampler: tracks host suspension via OS monotonic/awake
+    // counters, logs startup/suspension/shutdown, and persists session
+    // bounds, samples, and brackets to work-db. Persist failures stay
+    // diagnostic-only and never change operational horizons.
+    let host_timing_monitor =
+        boss_engine_runtime::host_timing::spawn_default(server_state.work_db.clone(), server_state.event_bus.clone());
 
     // Periodic stalled-spawn + stale-activity honesty timers. Two complementary
     // Spawning-lie fixes share one 10s tick so agents-list activity stays
@@ -2834,9 +2836,11 @@ async fn serve_scoped(
             signal = graceful_shutdown_signal() => {
                 tracing::info!(signal, "shutdown signal received; preserving workers");
                 boss_engine_runtime::audit::record_shutdown(format!("signal:{signal}"));
+                host_timing_monitor
+                    .record_shutdown(&format!("signal:{signal}"))
+                    .await;
                 boss_task_scope::shutdown().await;
                 server_state.shutdown_bg_coordinator().await;
-                host_timing_monitor.record_shutdown(&format!("signal:{signal}"));
                 server_state.shutdown_coordinator_chat().await;
                 boss_engine_runtime::ladder_lease_registry::release_all_on_shutdown(server_state.cube_client.as_ref()).await;
                 server_state
@@ -2858,9 +2862,9 @@ async fn serve_scoped(
             _ = shutdown_trigger_for_loop.notified() => {
                 tracing::info!("shutdown rpc accepted; preserving workers");
                 boss_engine_runtime::audit::record_shutdown("rpc");
+                host_timing_monitor.record_shutdown("rpc").await;
                 boss_task_scope::shutdown().await;
                 server_state.shutdown_bg_coordinator().await;
-                host_timing_monitor.record_shutdown("rpc");
                 server_state.shutdown_coordinator_chat().await;
                 boss_engine_runtime::ladder_lease_registry::release_all_on_shutdown(server_state.cube_client.as_ref()).await;
                 server_state
@@ -2877,7 +2881,7 @@ async fn serve_scoped(
             _ = orphan_trigger_for_loop.notified() => {
                 tracing::info!("orphan shutdown: test-fixture parent is gone; exiting");
                 boss_engine_runtime::audit::record_shutdown("orphan");
-                host_timing_monitor.record_shutdown("orphan");
+                host_timing_monitor.record_shutdown("orphan").await;
                 return Ok(());
             }
             accept = listener.accept() => {
