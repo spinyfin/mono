@@ -672,7 +672,7 @@ copy_if_changed "$W/nativelink-worker.service.d/memory.conf" ~/.config/systemd/u
 systemctl --user daemon-reload
 ```
 
-Host-only systemd drop-ins for headcrash system units live under `headcrash-worker/host/` as `/etc/systemd/system/<unit>.service.d/50-coordinator.conf`. Copy them, then `sudo systemctl daemon-reload`. Restarting each unit is a separate, deliberate step.
+Host-only systemd drop-ins for headcrash system units live under `headcrash-worker/host/` as `/etc/systemd/system/<unit>.service.d/50-coordinator.conf`. Diff each repo drop-in against the live file before copying (`sudo diff -u <live> <repo>`), and stop if the live file has settings the repo lacks. Copy them, then `sudo systemctl daemon-reload`. Restarting each unit is a separate, deliberate step.
 
 ```sh
 HOST=$W/host

@@ -235,12 +235,33 @@ for line in 'MemoryHigh=16G' 'MemoryMax=20G' 'Nice=10' 'CPUWeight=20' 'IOWeight=
   grep -q -x -F "$line" "${host_dropins}/buildkite-agent.service.d/50-coordinator.conf" ||
     fail "headcrash's buildkite-agent drop-in must contain: ${line}"
 done
-grep -q -x -F 'MemoryMax=2G' "${host_dropins}/grafana-server.service.d/50-coordinator.conf" ||
-  fail "headcrash's grafana-server drop-in must set MemoryMax=2G"
-grep -q -x -F 'MemoryMax=4G' "${host_dropins}/prometheus.service.d/50-coordinator.conf" ||
-  fail "headcrash's prometheus drop-in must set MemoryMax=4G"
-grep -q -x -F 'MemoryMax=1G' "${host_dropins}/otelcol-contrib.service.d/50-coordinator.conf" ||
-  fail "headcrash's otelcol-contrib drop-in must set MemoryMax=1G"
+for line in \
+  'MemoryMax=2G' \
+  'Environment=GF_SERVER_HTTP_PORT=3000' \
+  'Environment=GF_AUTH_ANONYMOUS_ENABLED=true' \
+  'Environment=GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer' \
+  'Environment=GF_USERS_ALLOW_SIGN_UP=false' \
+  'Environment=GF_ANALYTICS_REPORTING_ENABLED=false' \
+  'Environment=GF_ANALYTICS_CHECK_FOR_UPDATES=false' \
+  'Environment=GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES=false'; do
+  grep -q -x -F "$line" "${host_dropins}/grafana-server.service.d/50-coordinator.conf" ||
+    fail "headcrash's grafana-server drop-in must contain: ${line}"
+done
+for line in \
+  'RequiresMountsFor=/var/lib/prometheus' \
+  'ExecStart=' \
+  'ExecStart=/usr/local/bin/prometheus $ARGS' \
+  'MemoryMax=4G' \
+  'Nice=5'; do
+  grep -q -x -F "$line" "${host_dropins}/prometheus.service.d/50-coordinator.conf" ||
+    fail "headcrash's prometheus drop-in must contain: ${line}"
+done
+for line in 'MemoryMax=1G' 'Nice=5'; do
+  grep -q -x -F "$line" "${host_dropins}/otelcol-contrib.service.d/50-coordinator.conf" ||
+    fail "headcrash's otelcol-contrib drop-in must contain: ${line}"
+done
+grep -q -F 'sudo diff -u <live> <repo>' "$readme" ||
+  fail "README.md must instruct diffing each drop-in against the live file before copying"
 for unit in buildkite-agent grafana-server prometheus otelcol-contrib; do
   grep -q -F "sudo_copy_if_changed \"\$HOST/${unit}.service.d/50-coordinator.conf\"" "$readme" ||
     fail "README.md must install headcrash's ${unit} 50-coordinator.conf with sudo_copy_if_changed"
