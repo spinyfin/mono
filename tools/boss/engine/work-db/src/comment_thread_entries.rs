@@ -117,9 +117,15 @@ pub(crate) fn list_comment_thread_entries_on(conn: &Connection, comment_id: &str
         if let Some(proposal) = &mut entry.proposed_edit
             && let Some(id) = &proposal.revision_id
         {
-            proposal.revision_status = conn
-                .query_row("SELECT status FROM tasks WHERE id = ?1", [id], |r| r.get(0))
+            let revision: Option<(String, String)> = conn
+                .query_row("SELECT status, product_id FROM tasks WHERE id = ?1", [id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
                 .optional()?;
+            if let Some((status, product_id)) = revision {
+                proposal.revision_status = Some(status);
+                proposal.revision_product_id = Some(product_id);
+            }
         }
     }
     Ok(entries)
@@ -134,9 +140,10 @@ pub(crate) fn load_entry(conn: &Connection, id: &str) -> Result<CommentThreadEnt
 }
 
 pub(crate) fn save_proposal(conn: &Connection, id: &str, proposal: &AnswerProposedEdit) -> Result<()> {
-    // `revision_status` is hydrated on read; never persist a stale copy.
+    // Revision status and product are hydrated on read; never persist stale copies.
     let mut stored = proposal.clone();
     stored.revision_status = None;
+    stored.revision_product_id = None;
     conn.execute(
         "UPDATE comment_thread_entries SET proposed_edit = ?2 WHERE id = ?1",
         params![id, serde_json::to_string(&stored)?],
@@ -170,6 +177,7 @@ pub(crate) fn new_stored_proposal(
         state,
         revision_id: None,
         revision_status: None,
+        revision_product_id: None,
     })
 }
 

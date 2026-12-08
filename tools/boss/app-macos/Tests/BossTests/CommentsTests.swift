@@ -1657,7 +1657,7 @@ final class FakeCommentBackend: CommentBackend {
     }
     func approveEdit(entryID: String, instruction: String?) {}
     func dismissEdit(entryID: String) {}
-    func revealRevision(_ id: String) {}
+    func revealRevision(_ id: String, productID: String?) {}
     func postFollowup(commentId: String, body: String) {
         postFollowupCalls.append((commentId, body))
     }

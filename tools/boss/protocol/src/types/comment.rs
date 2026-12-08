@@ -521,6 +521,9 @@ pub struct AnswerProposedEdit {
     /// The revision task's current status; hydrated on read, never stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision_status: Option<String>,
+    /// The revision task's product; hydrated on read, never stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_product_id: Option<String>,
 }
 
 /// `comment_thread_entries.entry_kind` values. `THREAD_ENTRY_KIND_NUDGE` is

@@ -968,7 +968,7 @@ final class CommentLayer: NSObject, ObservableObject {
         backend.dismissEdit(entryID: entryID)
     }
 
-    func revealRevision(_ id: String) { backend?.revealRevision(id) }
+    func revealRevision(_ id: String, productID: String?) { backend?.revealRevision(id, productID: productID) }
 
     /// The operator's reply in an `answered` bucket-2 thread. Engine-backed:
     /// calls the real `CommentsPostFollowup` RPC, which appends the

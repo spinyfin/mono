@@ -23,13 +23,13 @@ extension ChatViewModel {
     /// fire multiple times in a single main-actor drain (see file-level
     /// note); each call is one `EngineEvent` in arrival order.
     func bindEngineEventStream() {
-        commentBridge.onRevealRevision = { [weak self] id in
+        commentBridge.onRevealRevision = { [weak self] id, revisionProductID in
             guard let self else { return }
             // Only the revision's own product is a valid reveal target. The
             // currently selected board may belong to a different product than
             // the review guide, so never fall back to it.
-            guard let productID = self.task(withID: id)?.productID else {
-                self.workErrorMessage = "The revision is not loaded yet. Refresh the board and try again."
+            guard let productID = revisionProductID ?? self.task(withID: id)?.productID else {
+                self.workErrorMessage = "The revision’s product could not be determined. Refresh the guide and try again."
                 return
             }
             self.revealWorkCard(id, productID: productID)

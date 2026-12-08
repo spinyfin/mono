@@ -15,12 +15,13 @@ final class GuideCommentTests: XCTestCase {
              "body":"Here is the answer","created_at":"2026-10-21T00:00:00Z",
              "proposed_edit":{"proposal":{"version":1,"title":"Clarify cost","instruction":"Update the explanation",
              "replacements":[{"path":"doc.md","old_text":"delta-only","new_text":"change-proportional"}]},
-             "state":"\(state)","revision_id":"revision","revision_status":"in_progress"}}
+             "state":"\(state)","revision_id":"revision","revision_status":"in_progress","revision_product_id":"prod_other"}}
             """
             let wire = try JSONDecoder().decode(WireCommentThreadEntry.self, from: Data(json.utf8))
             let entry = CommentThreadEntry.from(wire)
             let edit = try XCTUnwrap(entry.proposedEdit)
             XCTAssertEqual(entry.body, "Here is the answer")
+            XCTAssertEqual(edit.revisionProductID, "prod_other")
             XCTAssertEqual(edit.canAct, state == "proposed")
             XCTAssertEqual(edit.proposal.replacements.first?.oldText, "delta-only")
             if state == "approved" { XCTAssertEqual(edit.stateLabel, "Approved · In Progress") }
@@ -42,8 +43,9 @@ final class GuideCommentTests: XCTestCase {
         XCTAssertEqual(backend.approvedInstruction, "Reviewer tweak")
         layer.dismissEdit(entryID: "answer")
         XCTAssertEqual(backend.dismissedEntry, "answer")
-        layer.revealRevision("revision")
+        layer.revealRevision("revision", productID: "prod_other")
         XCTAssertEqual(backend.revealedRevision, "revision")
+        XCTAssertEqual(backend.revealedProduct, "prod_other")
     }
 
     func testAuthoringUsesVersionAndOriginalProjection() {
@@ -353,7 +355,11 @@ private final class GuideCommentBackend: CommentBackend {
         approvedInstruction = instruction
     }
     func dismissEdit(entryID: String) { dismissedEntry = entryID }
-    func revealRevision(_ id: String) { revealedRevision = id }
+    var revealedProduct: String?
+    func revealRevision(_ id: String, productID: String?) {
+        revealedRevision = id
+        revealedProduct = productID
+    }
     func postFollowup(commentId: String, body: String) {}
     func reviseDoc(artifactKind: String, artifactId: String) { didRevise = true }
 }

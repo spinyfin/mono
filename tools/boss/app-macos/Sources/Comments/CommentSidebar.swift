@@ -737,7 +737,7 @@ struct ProposedEditCard: View {
             Button(action.rawValue) { layer.dismissEdit(entryID: entryID) }
         case .openRevision:
             Button(action.rawValue) {
-                if let id = edit.revisionID { layer.revealRevision(id) }
+                if let id = edit.revisionID { layer.revealRevision(id, productID: edit.revisionProductID) }
             }
             .buttonStyle(.link)
         }

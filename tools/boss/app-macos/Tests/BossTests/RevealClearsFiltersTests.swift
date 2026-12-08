@@ -183,6 +183,22 @@ final class RevealClearsFiltersTests: XCTestCase {
         XCTAssertEqual(model.selectedProjectFilterIDs, ["proj_test"])
     }
 
+    func testCommentRevisionRevealLoadsItsUnselectedProduct() {
+        let model = makeModel()
+        model.products.append(WorkProduct(
+            id: "prod_other", name: "Other", slug: "other", description: "",
+            repoRemoteURL: "https://github.com/org/other.git", status: "active",
+            createdAt: "2026-05-26T00:00:00Z", updatedAt: "2026-05-26T00:00:00Z"
+        ))
+        XCTAssertNil(model.task(withID: "revision"))
+        model.commentBridge.revealRevision("revision", productID: "prod_other")
+        XCTAssertNil(model.workErrorMessage)
+        model.applyEventForTest(makeWorkTreeEvent(
+            tasks: [makeTask(id: "revision", name: "Revision")], productID: "prod_other"
+        ))
+        XCTAssertEqual(model.revealScrollTarget, "revision")
+    }
+
     func testCrossProductRevealWithoutFilterStaysUnfiltered() {
         let model = makeModel()
         model.products.append(WorkProduct(
