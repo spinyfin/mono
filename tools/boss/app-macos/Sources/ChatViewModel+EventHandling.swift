@@ -505,10 +505,11 @@ extension ChatViewModel {
             if name == "current_conditions_feed" {
                 refreshEngineHealth()
             }
-        case .engineHealthResult(let apiKeyPresent, let issues, let conditions):
+        case .engineHealthResult(let apiKeyPresent, let issues, let conditions, let conditionsEnabled):
             engineAnthropicApiKeyPresent = apiKeyPresent
             engineHealthIssues = issues
             engineConditions = conditions
+            engineConditionsEnabled = conditionsEnabled
         case .driverTrafficSplitResult(let split, let routing):
             driverTrafficSplit = split
             driverEffectiveRouting = routing

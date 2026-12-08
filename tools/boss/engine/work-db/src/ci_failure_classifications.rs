@@ -539,25 +539,8 @@ impl WorkDb {
 }
 
 fn check_still_present_in_detail(check_name: &str, ci_detail: Option<&str>) -> bool {
-    let Some(raw) = ci_detail.map(str::trim).filter(|s| !s.is_empty()) else {
-        return true;
-    };
-    let Ok(serde_json::Value::Array(items)) = serde_json::from_str(raw) else {
-        return true;
-    };
-    if items.is_empty() {
-        return true;
-    }
-    let mut saw_named_entry = false;
-    for entry in &items {
-        if let Some(name) = entry.get("name").and_then(serde_json::Value::as_str) {
-            saw_named_entry = true;
-            if name == check_name {
-                return true;
-            }
-        }
-    }
-    !saw_named_entry
+    let names = crate::unscheduled_wait::ci_check_names(ci_detail);
+    names.is_empty() || names.iter().any(|name| name == check_name)
 }
 
 #[cfg(test)]

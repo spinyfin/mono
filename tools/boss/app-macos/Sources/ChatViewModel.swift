@@ -625,6 +625,7 @@ final class ChatViewModel: ObservableObject {
 
     /// Active operational conditions aggregated by the engine (`bossctl conditions`).
     @Published var engineConditions: [EngineCondition] = []
+    @Published var engineConditionsEnabled = false
 
     /// Top-level mirror of the same `get_engine_health` reply. Surfaced
     /// in the Settings pane next to the (future) API-key field so

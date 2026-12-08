@@ -67,6 +67,10 @@ pub struct EngineHealthReport {
     #[serde(default)]
     #[builder(default)]
     pub conditions: Vec<EngineCondition>,
+    /// Whether the current-conditions feed is enabled.
+    #[serde(default)]
+    #[builder(default)]
+    pub conditions_enabled: bool,
 }
 
 /// Kind of a live operational condition reported by the engine.

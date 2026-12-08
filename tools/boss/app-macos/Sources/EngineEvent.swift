@@ -250,7 +250,8 @@ enum EngineEvent {
     case engineHealthResult(
         apiKeyPresent: Bool,
         issues: [EngineHealthIssue],
-        conditions: [EngineCondition] = []
+        conditions: [EngineCondition] = [],
+        conditionsEnabled: Bool = false
     )
     /// Response to `get_driver_traffic_split` / `set_driver_traffic_split`
     /// — `split` is the stored configured allocation (shares always sum

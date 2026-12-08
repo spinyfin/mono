@@ -17,38 +17,63 @@ pub(super) struct PublishedAvailability {
     last: StdMutex<Option<AvailabilityFingerprint>>,
 }
 
-#[derive(bon::Builder, Debug, Clone, PartialEq, Eq)]
-#[builder(on(String, into))]
-struct AvailabilityFingerprint {
-    configured: DriverTrafficSplit,
-    effective: Option<DriverTrafficSplit>,
-    all_unavailable: bool,
-    exclusions: Vec<String>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct AvailabilityFingerprint {
+    availability: DriverAvailability,
     issues: Vec<(String, String)>,
-    conditions: Vec<(boss_protocol::ConditionKind, boss_protocol::ConditionScope, String)>,
+    conditions: Vec<boss_protocol::EngineCondition>,
 }
 
 impl AvailabilityFingerprint {
-    fn of(
+    pub(super) fn of(
         availability: &DriverAvailability,
-        issues: &[EngineHealthIssue],
         conditions: &[boss_protocol::EngineCondition],
+        now_epoch_s: i64,
     ) -> Self {
+        let issues = quota_health_issues(availability, now_epoch_s)
+            .into_iter()
+            .map(|issue| (issue.title, issue.body))
+            .collect();
         Self {
-            configured: availability.configured,
-            effective: availability.effective,
-            all_unavailable: availability.all_unavailable,
-            exclusions: availability.exclusions.clone(),
-            issues: issues
-                .iter()
-                .map(|issue| (issue.title.clone(), issue.body.clone()))
-                .collect(),
+            availability: availability.clone(),
+            issues,
             conditions: conditions
                 .iter()
-                .map(|c| (c.kind, c.scope.clone(), c.evidence.clone()))
+                .cloned()
+                .map(|mut condition| {
+                    // Driver evidence renders observation ages and reset countdowns.
+                    // Timestamps retain observation changes; CI evidence retains
+                    // changing PR sets and retry decisions; near-limit evidence
+                    // retains the selected window label and usage while stripping
+                    // the aging countdown and observation-age fragments.
+                    match condition.kind {
+                        boss_protocol::ConditionKind::CiInfrastructureFailure => {}
+                        boss_protocol::ConditionKind::DriverQuotaNearLimit => {
+                            condition.evidence = stabilize_near_limit_evidence(&condition.evidence);
+                        }
+                        _ => condition.evidence.clear(),
+                    }
+                    condition
+                })
                 .collect(),
         }
     }
+}
+
+fn stabilize_near_limit_evidence(evidence: &str) -> String {
+    let Some((head, rest)) = evidence.split_once("% used, ") else {
+        return String::new();
+    };
+    let Some((reset_part, after_reset)) = rest.split_once("; client-triggered observation ") else {
+        return String::new();
+    };
+    let source_suffix = after_reset.split_once("; source: ").map_or("", |(_, source)| source);
+    let reset_kind = if reset_part.starts_with("resets ") {
+        "resets"
+    } else {
+        reset_part
+    };
+    format!("{head}% used, {reset_kind}; source: {source_suffix}")
 }
 
 pub(super) fn traffic_split_event(availability: &DriverAvailability) -> FrontendEvent {
@@ -154,9 +179,9 @@ impl ServerState {
                 return;
             }
         };
-        let issues = quota_health_issues(&availability, boss_engine_utils::epoch_time::now_epoch_secs());
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
         let current_conditions = conditions::build_current_conditions(self);
-        let fingerprint = AvailabilityFingerprint::of(&availability, &issues, &current_conditions);
+        let fingerprint = AvailabilityFingerprint::of(&availability, &current_conditions, now);
         {
             let mut last = self
                 .driver_availability

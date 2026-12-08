@@ -11,6 +11,17 @@ import XCTest
 @MainActor
 final class EngineHealthBannerTests: XCTestCase {
 
+    func testConditionsFeedEnabledStateUpdatesIndependentlyOfEmptyConditions() {
+        let model = makeModel()
+        XCTAssertFalse(model.engineConditionsEnabled)
+        model.applyEventForTest(.engineHealthResult(apiKeyPresent: true, issues: [], conditionsEnabled: true))
+        XCTAssertTrue(model.engineConditionsEnabled)
+        XCTAssertTrue(model.engineConditions.isEmpty)
+        model.applyEventForTest(.engineHealthResult(apiKeyPresent: true, issues: [], conditionsEnabled: false))
+        XCTAssertFalse(model.engineConditionsEnabled)
+        XCTAssertTrue(model.engineConditions.isEmpty)
+    }
+
     func testTmuxCrashWarningRendersEngineTextAndClearsAfterUpgrade() {
         let model = makeModel()
         let warning = EngineHealthIssue(
