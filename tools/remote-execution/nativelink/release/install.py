@@ -23,6 +23,7 @@ import xml.parsers.expat
 from bundle import digest, verify
 from config import capacity, check_rendered_macos_service, inventory
 from health import Scheduler
+from macho_uuid import require_distinct, require_uuid
 
 RESTORED_EXIT_CODE = 75
 MACOS_LABEL = "com.brianduff.nativelink"
@@ -270,6 +271,8 @@ class Installation:
         if self.mac and binary != self.root / "nativelink":
             raise RuntimeError("Install the Mac baseline at its stable nativelink path first")
         self._bootstrap_baseline = self._verify_active_binary(binary)
+        if self.mac:
+            self.ensure_signed_uuid(self._known_unsigned_binaries())
         self.scheduler.worker(self.host, expected_slots=self._installed_slots)
         if not self.mac and not os.access(self.root / "action-sandbox.sh", os.X_OK):
             raise RuntimeError("Linux action sandbox is missing")
@@ -282,6 +285,40 @@ class Installation:
             except ValueError as error:
                 raise RuntimeError(str(error)) from error
         return manifest
+
+    def _known_unsigned_binaries(self):
+        paths = []
+        seen = set()
+
+        def add(path):
+            path = Path(path)
+            if not path.is_file() or path.is_symlink():
+                return
+            resolved = path.resolve()
+            if resolved in seen:
+                return
+            seen.add(resolved)
+            paths.append(path)
+
+        if self._bootstrap_baseline:
+            add(self.active_binary())
+        previous = self.state.get("previous") or {}
+        if previous.get("bootstrap") and previous.get("directory"):
+            add(Path(previous["directory"]) / "nativelink")
+        rollback = self.state.get("bootstrap_rollback") or {}
+        if rollback.get("snapshot"):
+            add(Path(rollback["snapshot"]) / "nativelink")
+        for record in self.state.get("owned_snapshots", []):
+            if record.get("bootstrap") and record.get("directory"):
+                add(Path(record["directory"]) / "nativelink")
+        return paths
+
+    def ensure_signed_uuid(self, unsigned_binaries):
+        signed = self.release / "nativelink"
+        if unsigned_binaries:
+            require_distinct(signed, unsigned_binaries)
+        else:
+            require_uuid(signed)
 
     def _macos_domain(self):
         return f"gui/{os.getuid()}"

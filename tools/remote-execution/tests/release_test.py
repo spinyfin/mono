@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import struct
 import subprocess
 import shlex
 import sys
@@ -36,6 +37,11 @@ class ReleaseTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
         self.fleet = config.inventory(SOURCE / "release/hosts.json")
+        # Fixture binaries are text stand-ins, not Mach-O. UUID uniqueness is
+        # covered by macho_uuid_test and the tests that restore this method.
+        self._uuid_patch = patch.object(install.Installation, "ensure_signed_uuid")
+        self._uuid_patch.start()
+        self.addCleanup(self._uuid_patch.stop)
 
     def package(self, version="123-" + "a" * 40, content="candidate", destination=None,
                 platform="darwin-arm64"):
@@ -1711,7 +1717,69 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 embedded["resolve_target_user"](None)
 
+    def _write_macho64(self, path, uuid_bytes=None):
+        ncmds = 1 if uuid_bytes is not None else 0
+        sizeofcmds = 24 if uuid_bytes is not None else 0
+        header = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 2,
+                             ncmds, sizeofcmds, 0, 0)
+        body = b"" if uuid_bytes is None else struct.pack("<II", 0x1B, 24) + uuid_bytes
+        Path(path).write_bytes(header + body)
+
+    def _refresh_release_manifest(self, release):
+        manifest = json.loads((release / "manifest.json").read_text())
+        manifest["files"] = {name: bundle.digest(release / name) for name in manifest["files"]}
+        (release / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+    def test_preflight_rejects_signed_uuid_matching_unsigned_baseline(self):
+        instance = self.transaction()
+        shared = b"\x4c" * 16
+        self._write_macho64(instance.release / "nativelink", shared)
+        self._write_macho64(instance.root / "nativelink", shared)
+        self._refresh_release_manifest(instance.release)
+
+        def verify_signed_only(binary):
+            if Path(binary) == instance.root / "nativelink":
+                raise RuntimeError("ad-hoc")
+
+        instance.signature = Mock(side_effect=verify_signed_only)
+        self._uuid_patch.stop()
+        try:
+            with self.assertRaisesRegex(RuntimeError, "matches an unsigned"):
+                instance.preflight()
+        finally:
+            self._uuid_patch.start()
+        instance.stop.assert_not_called()
+
+    def test_preflight_rejects_signed_binary_without_uuid(self):
+        instance = self.transaction()
+        self._write_macho64(instance.release / "nativelink", None)
+        self._refresh_release_manifest(instance.release)
+        self._uuid_patch.stop()
+        try:
+            with self.assertRaisesRegex(RuntimeError, "has no LC_UUID"):
+                instance.preflight()
+        finally:
+            self._uuid_patch.start()
+
+    def test_preflight_accepts_signed_uuid_distinct_from_unsigned_baseline(self):
+        instance = self.transaction()
+        self._write_macho64(instance.release / "nativelink", b"\x51" * 16)
+        self._write_macho64(instance.root / "nativelink", b"\x52" * 16)
+        self._refresh_release_manifest(instance.release)
+
+        def verify_signed_only(binary):
+            if Path(binary) == instance.root / "nativelink":
+                raise RuntimeError("ad-hoc")
+
+        instance.signature = Mock(side_effect=verify_signed_only)
+        self._uuid_patch.stop()
+        try:
+            instance.preflight()
+        finally:
+            self._uuid_patch.start()
+        instance.stop.assert_not_called()
 
 
 if __name__ == "__main__":
     unittest.main()
+

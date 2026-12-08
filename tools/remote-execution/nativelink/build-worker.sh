@@ -51,6 +51,9 @@ set -euo pipefail
 NATIVELINK_REPOSITORY="https://github.com/TraceMachina/nativelink"
 NATIVELINK_VERSION="1.8.6"
 NATIVELINK_COMMIT="37f3b206a8e6d55613abae2b18a0665fff24e096"
+# Stable Developer ID identifier. Grants carry across later signed UUIDs by
+# this identifier; do not change it per release.
+MACOS_SIGNING_IDENTIFIER="com.brianduff.nativelink"
 # The patches, in the order they are applied. Each line is the file in
 # patches/, the marker it adds to the version the binary reports, the
 # platforms (`uname -s`) whose binaries carry it, and the roles that do.
@@ -136,6 +139,92 @@ case "${role}-${platform}" in
     ;;
 esac
 
+# Link a distinguishing section into the Developer ID variant only. Code
+# signing does not change LC_UUID; without this, the signed worker shares the
+# unsigned/ad-hoc UUID and macOS Local Network privacy stores the grant under
+# the other identity (TN3179). The bytes are the identifier and team id, so
+# the UUID is a pure function of those inputs.
+#
+# The stamp is a copy-and-append of src/bin/nativelink.rs, not a git checkout
+# of the pinned commit: a later patch that touches that file must survive
+# restore. The pre-stamp copy lives under the checkout's .git so an interrupted
+# (SIGKILL) stamped build can be unwound on the next run.
+developer_id_rs() {
+  echo "$src/src/bin/nativelink.rs"
+}
+
+developer_id_backup() {
+  echo "$(git -C "$src" rev-parse --absolute-git-dir)/nativelink.rs.pre-stamp"
+}
+
+stamp_developer_id() {
+  local team="${BOSS_DEVELOPER_TEAM_ID:-}"
+  local rs backup
+  rs="$(developer_id_rs)"
+  backup="$(developer_id_backup)"
+  [[ "$team" =~ ^[A-Z0-9]{10}$ ]] ||
+    die "BOSS_DEVELOPER_TEAM_ID must be a 10-character Apple team id to stamp the signed Mach-O"
+  [[ -f "$rs" ]] || die "missing $rs"
+  grep -q NATIVELINK_DEVELOPER_ID "$rs" &&
+    die "$rs already contains NATIVELINK_DEVELOPER_ID; refusing to stamp twice"
+  # 24-byte identifier, newline, 10-byte team, newline. rustc fails if this drifts.
+  [[ ${#MACOS_SIGNING_IDENTIFIER} -eq 24 && ${#team} -eq 10 ]] ||
+    die "signed-identity stamp length is not 24+10; update the [u8; N] in stamp_developer_id"
+  cp "$rs" "$backup"
+  # Edition 2024 treats link_section as an unsafe attribute. #[used] keeps the
+  # static in the Mach-O; an exported symbol is not required.
+  cat >> "$rs" << EOF
+
+#[used]
+#[unsafe(link_section = "__DATA,__nlsign")]
+static NATIVELINK_DEVELOPER_ID: [u8; 36] = *b"${MACOS_SIGNING_IDENTIFIER}\\n${team}\\n";
+EOF
+}
+
+restore_developer_id() {
+  local rs backup
+  rs="$(developer_id_rs)"
+  backup="$(developer_id_backup)"
+  [[ -f "$backup" ]] || die "missing pre-stamp copy of src/bin/nativelink.rs; cannot restore"
+  cp "$backup" "$rs"
+  rm -f "$backup"
+}
+
+# A SIGKILL during the stamped Bazel rebuild leaves nativelink.rs stamped and
+# the next run would fail the expected_diff check with a generic message.
+restore_leftover_developer_id() {
+  local rs backup
+  rs="$(developer_id_rs)"
+  [[ -f "$rs" ]] || return 0
+  backup="$(developer_id_backup)"
+  if grep -q NATIVELINK_DEVELOPER_ID "$rs"; then
+    echo "--- [build-worker] leftover Developer ID stamp in $rs from an interrupted run; restoring the pre-stamp copy" >&2
+    if [[ -f "$backup" ]]; then
+      cp "$backup" "$rs"
+      rm -f "$backup"
+    else
+      python3 - "$rs" <<'PY' || die "$rs contains a leftover NATIVELINK_DEVELOPER_ID stamp and no pre-stamp copy is available; use a fresh --src"
+from pathlib import Path
+import re
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+pattern = (
+    r"\n+(?:#\[(?:used|no_mangle|unsafe\([^\]]*\)|link_section[^\]]*)\]\n+)*"
+    r"static NATIVELINK_DEVELOPER_ID[\s\S]*\Z"
+)
+new, n = re.subn(pattern, "\n", text, count=1)
+if n != 1:
+    sys.exit(1)
+path.write_text(new)
+PY
+    fi
+  elif [[ -f "$backup" ]]; then
+    rm -f "$backup"
+  fi
+}
+
 # Gives the binary its version. A Bazel build otherwise reports 0.0.0. It is a
 # patch like the others so that the checkout check below covers it, written
 # here because the version depends on which patches the platform takes.
@@ -193,6 +282,7 @@ fi
 head="$(git -C "$src" rev-parse HEAD)"
 [[ "$head" == "$NATIVELINK_COMMIT" ]] ||
   die "$src is at $head, not the pinned ${NATIVELINK_COMMIT}; use a fresh --src"
+restore_leftover_developer_id
 [[ -z "$(git -C "$src" status --porcelain --untracked-files=all | grep -v '^ M ' || true)" ]] ||
   die "$src has untracked, staged or deleted files; use a fresh --src"
 if ! diff <(expected_diff) <(applied_diff) > /dev/null; then
@@ -215,7 +305,15 @@ echo "--- [build-worker] building and running the tests that cover the patches"
 
 mkdir -p "$out"
 stage="$(mktemp -d "$out/.build.XXXXXX")"
-trap 'rm -rf -- "$stage"' EXIT
+stamped_developer_id=0
+cleanup() {
+  if [[ "$stamped_developer_id" == 1 ]]; then
+    restore_developer_id
+    stamped_developer_id=0
+  fi
+  rm -rf -- "$stage"
+}
+trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 install -m 755 "$src/bazel-bin/nativelink" "$stage/nativelink"
@@ -229,10 +327,34 @@ if [[ "$platform" == "Darwin" ]]; then
   if otool -L "$stage/nativelink" | grep -q '/nix/store'; then
     die "the binary links a /nix/store library and will not start on a worker"
   fi
+  # Keep the unsigned Mach-O so its LC_UUID can be compared with the signed
+  # variant. Signing does not change LC_UUID, so a re-sign of this file would
+  # share the ad-hoc worker's identity.
+  install -m 755 "$stage/nativelink" "$stage/nativelink.unsigned"
+  echo "--- [build-worker] rebuilding the Developer ID variant with a distinct LC_UUID"
+  stamp_developer_id
+  stamped_developer_id=1
+  (
+    cd "$src"
+    unset BOSS_DEVELOPER_ID_P12_BASE64 BOSS_DEVELOPER_ID_P12_PASSWORD
+    unset BOSS_CODESIGN_KEYCHAIN_PASSWORD APP_STORE_CONNECT_PRIVATE_KEY
+    bazel build -c opt --remote_download_outputs=toplevel //:nativelink
+  )
+  restore_developer_id
+  stamped_developer_id=0
+  install -m 755 "$src/bazel-bin/nativelink" "$stage/nativelink"
+  reported="$("$stage/nativelink" --version)"
+  [[ "$reported" == "nativelink ${reported_version}" ]] ||
+    die "the signed variant reports '${reported}', expected 'nativelink ${reported_version}'"
+  if otool -L "$stage/nativelink" | grep -q '/nix/store'; then
+    die "the signed variant links a /nix/store library and will not start on a worker"
+  fi
   # Reuse Boss's Developer ID identity/keychain handling, with a stable tool
   # identifier. No unsigned output is published when signing fails.
   bash "$script_dir/../../boss/installer/sign-boss-app.sh" \
-    sign-tool "$stage/nativelink" com.brianduff.nativelink
+    sign-tool "$stage/nativelink" "$MACOS_SIGNING_IDENTIFIER"
+  python3 "$script_dir/release/macho_uuid.py" check \
+    --signed "$stage/nativelink" --unsigned "$stage/nativelink.unsigned"
   (cd "$stage" && shasum -a 256 nativelink > nativelink.sha256)
 else
   (cd "$stage" && sha256sum nativelink > nativelink.sha256)

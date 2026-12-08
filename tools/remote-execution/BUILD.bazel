@@ -28,6 +28,18 @@ sh_test(
     ],
 )
 
+sh_test(
+    name = "macho_uuid_test",
+    size = "small",
+    srcs = ["tests/macho_uuid_test.sh"],
+    data = [
+        "nativelink/build-worker.sh",
+        "nativelink/release/README.md",
+        "nativelink/release/macho_uuid.py",
+        "tests/macho_uuid_test.py",
+    ],
+)
+
 # The remote-execution deployment: NativeLink configs, units and scripts for
 # the hub and the Linux and macOS workers. Nothing here is built by bazel or used by a
 # build; the files are installed on the hosts by hand (README.md). The tests

@@ -2,6 +2,14 @@
 
 The mono Buildkite pipeline builds the pinned, patched worker with [`build-worker.sh`](../build-worker.sh) on macOS arm64 and Linux x86_64. Mac signing and install-time verification reuse the Developer ID tooling introduced in [mono#4383](https://github.com/spinyfin/mono/pull/4383). The hub process has a different patch set and is not restarted by a worker rollout, including when updating headcrash's worker.
 
+## Unique Mach-O UUID for the signed Mac worker
+
+macOS Local Network privacy resolves a blocked flow by the main executable's LC_UUID **before** the process's own signing identifier. [TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy) warns that a main executable with no UUID, or one that shares a UUID with another program, makes that lookup behave unpredictably. Code signing does not change LC_UUID ([TN3178](https://developer.apple.com/documentation/technotes/tn3178-checking-for-and-resolving-build-uuid-problems): the signature covers the build UUID). Re-signing the same Mach-O the ad-hoc worker already runs therefore keeps the unsigned UUID, and Allow is stored under the ad-hoc identity.
+
+The Darwin release build links a small `__DATA,__nlsign` section containing the stable tool identifier `com.brianduff.nativelink` and `BOSS_DEVELOPER_TEAM_ID` into the Developer ID variant only. Those bytes are a pure function of the signing inputs, so the signed LC_UUID differs from any unsigned/ad-hoc build of the same source and stays Bazel-cacheable. The identifier and designated requirement stay fixed, so one Local Network grant covers later signed releases.
+
+`build-worker.sh` fails the release if the signed artifact has no LC_UUID or if that UUID matches the unsigned binary produced in the same build. The installer fails if the signed UUID matches a currently deployed unsigned/ad-hoc worker it knows about (the live bootstrap baseline or a recorded unsigned snapshot).
+
 ## Enable deployment
 
 **Merging enables release selection and builds; live deployment stays behind the Buildkite block. The repo owner must provision deployment credentials before approving the first rollout.**
