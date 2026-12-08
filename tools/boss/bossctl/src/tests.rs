@@ -1152,3 +1152,14 @@ fn launch_timeout_requires_wait_for_slot() {
         }
     ));
 }
+
+#[test]
+fn traffic_split_help_uses_shared_third_party_driver_label() {
+    let error = Cli::try_parse_from(["bossctl", "dispatch", "traffic-split", "--help"])
+        .expect_err("--help should display help without dispatching");
+    assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+    let help = error.to_string();
+    let third_party_help = help.split("--agy-3p").nth(1).expect("third-party flag help");
+    assert!(third_party_help.contains(boss_protocol::DRIVER_LABEL_AGY_3P), "{help}");
+    assert!(!third_party_help.contains("Claude/GPT"), "{help}");
+}

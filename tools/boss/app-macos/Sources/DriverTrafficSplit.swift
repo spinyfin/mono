@@ -20,7 +20,7 @@ enum DriverSlug: String, CaseIterable, Sendable {
         case .claude: return "Claude"
         case .grok: return "Grok"
         case .agy: return "Antigravity"
-        case .agy3p: return "Antigravity (Claude/GPT)"
+        case .agy3p: return DriverRoutingLabels.agy3p
         case .kiro: return "Kiro"
         }
     }

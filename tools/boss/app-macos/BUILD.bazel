@@ -91,9 +91,13 @@ swift_library(
         ["Sources/**/*.swift"],
         exclude = [
             "Sources/CrashWatchdog/**/*.swift",
+            "Sources/DriverRoutingLabels.swift",
             "Sources/EngineBinaryName.swift",
         ],
-    ) + [":engine_binary_name_swift"],
+    ) + [
+        ":driver_routing_labels_swift",
+        ":engine_binary_name_swift",
+    ],
     copts = [
         # Mirror the swiftSettings define in Package.swift so @inlinable
         # Textual APIs (e.g. .textual.textSelection) expand correctly here.
@@ -580,4 +584,26 @@ filegroup(
         "//tools/boss/app-macos/Sources/Resources/TrekIcons:trek_icons",
     ],
     visibility = ["//tools/boss/protocol:__pkg__"],
+)
+
+# Keep routing labels shared with Rust; SwiftPM uses the checked-in copy.
+genrule(
+    name = "driver_routing_labels_swift",
+    srcs = ["//tools/boss/protocol:src/types/driver_split.rs"],
+    outs = ["DriverRoutingLabels.swift"],
+    cmd = """sed -n 's/^pub const DRIVER_LABEL_AGY_3P: &str = \\(.*\\);$$/enum DriverRoutingLabels { static let agy3p = \\1 }/p' $(SRCS) > $@""",
+)
+
+sh_test(
+    name = "driver_routing_labels_swift_up_to_date_test",
+    size = "small",
+    srcs = ["driver_routing_labels_swift_up_to_date_test.sh"],
+    args = [
+        "$(location Sources/DriverRoutingLabels.swift)",
+        "$(location :driver_routing_labels_swift)",
+    ],
+    data = [
+        "Sources/DriverRoutingLabels.swift",
+        ":driver_routing_labels_swift",
+    ],
 )

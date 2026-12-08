@@ -38,6 +38,10 @@ pub const DRIVER_SLUG_GROK: &str = "grok";
 pub const DRIVER_SLUG_AGY: &str = "agy";
 pub const DRIVER_SLUG_AGY_3P: &str = "agy-3p";
 
+/// Routing label, independent of the vendor's broader third-party quota bucket.
+/// The macOS app generates its corresponding Swift constant from this source.
+pub const DRIVER_LABEL_AGY_3P: &str = "Antigravity (Claude)";
+
 /// `EngineHealthIssue.kind` for one exhausted or probe-held driver.
 pub const DRIVER_QUOTA_EXHAUSTED_ISSUE_KIND: &str = "driver_quota_exhausted";
 
@@ -90,7 +94,7 @@ pub struct DriverTrafficSplit {
     pub grok: u8,
     /// Share routed to the `agy` (Antigravity Gemini) driver.
     pub agy: u8,
-    /// Share routed to the `agy-3p` (Antigravity Claude/GPT) driver.
+    /// Share routed to the `agy-3p` (Antigravity Claude) driver.
     /// Missing on stored four-share JSON; decode fills 0.
     #[serde(rename = "agy-3p", default)]
     pub agy_3p: u8,
@@ -539,10 +543,7 @@ mod tests {
         let split = DriverTrafficSplit::default();
         assert_eq!(split, DriverTrafficSplit::new(0, 100, 0, 0));
         assert_eq!(split.agy, 0, "Antigravity Gemini must receive no traffic by default");
-        assert_eq!(
-            split.agy_3p, 0,
-            "Antigravity Claude/GPT must receive no traffic by default"
-        );
+        assert_eq!(split.agy_3p, 0, "Antigravity Claude must receive no traffic by default");
         split.validate().unwrap();
     }
 

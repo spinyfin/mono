@@ -2,8 +2,8 @@
 
 use anyhow::{Context, Result, bail};
 use boss_protocol::{
-    DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, DRIVER_SLUG_KIRO,
-    DriverEffectiveRouting, DriverTrafficSplit, FrontendEvent, FrontendRequest,
+    DRIVER_LABEL_AGY_3P, DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK,
+    DRIVER_SLUG_KIRO, DriverEffectiveRouting, DriverTrafficSplit, FrontendEvent, FrontendRequest,
 };
 
 #[derive(Debug, Default, PartialEq, Eq, bon::Builder)]
@@ -159,6 +159,9 @@ fn render(view: &TrafficSplitView, json: bool) -> Result<String> {
         ];
         for driver in DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
             lines.push(format!("{driver}: {}%", view.split.share_for(driver).unwrap()));
+            if driver == DRIVER_SLUG_AGY_3P {
+                lines.last_mut().unwrap().push_str(&format!(" — {DRIVER_LABEL_AGY_3P}"));
+            }
         }
         if view.routing.all_unavailable {
             lines.push(
@@ -172,6 +175,9 @@ fn render(view: &TrafficSplitView, json: bool) -> Result<String> {
             );
             for driver in DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
                 lines.push(format!("  {driver}: {}%", effective.share_for(driver).unwrap()));
+                if driver == DRIVER_SLUG_AGY_3P {
+                    lines.last_mut().unwrap().push_str(&format!(" — {DRIVER_LABEL_AGY_3P}"));
+                }
             }
         }
         lines.extend(exclusions);
@@ -282,7 +288,7 @@ mod tests {
         let split = DriverTrafficSplit::new(54, 16, 30, 0);
         let text = render(&configured_view(split), false).unwrap();
         assert!(text.contains("agy: 0%"));
-        assert!(text.contains("agy-3p: 0%"));
+        assert!(text.contains("agy-3p: 0% — Antigravity (Claude)"));
         assert!(text.contains("agy excluded: 0% share"));
         assert!(text.contains("agy-3p excluded: 0% share"));
         assert!(text.contains("Configured driver traffic split"));
