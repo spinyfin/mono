@@ -2178,9 +2178,8 @@
       "description": "Loopback /status probe wall latency (seconds; FilesystemStore::check_health times out at 2 s) and non-200 probe counts (5m increase).",
       "fieldConfig": {
         "defaults": {
-          "decimals": 1,
           "min": 0,
-          "unit": "dtdurations"
+          "unit": "s"
         },
         "overrides": [
           {
@@ -2481,9 +2480,8 @@
       "description": "I/O completion latency (write/read await in ms, left axis) and busy percentage (right axis) for nvme1n1 backing /mnt/cache on headcrash (1m rate from node_exporter).",
       "fieldConfig": {
         "defaults": {
-          "decimals": 1,
           "min": 0,
-          "unit": "dtdurationms"
+          "unit": "ms"
         },
         "overrides": [
           {
