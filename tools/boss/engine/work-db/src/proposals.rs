@@ -412,6 +412,18 @@ impl WorkDb {
         pid_is_alive: &dyn Fn(Option<i64>) -> bool,
         flags: ProposalApplyFlags,
     ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
+        self.submit_worker_proposal_with_verified_ci(input, guide, pid_is_alive, flags, None)
+    }
+
+    /// Submit with an engine-observed CI result, obtained before opening a transaction.
+    pub fn submit_worker_proposal_with_verified_ci(
+        &self,
+        input: SubmitWorkerProposalInput<'_>,
+        guide: Option<&Result<super::review_guide_submission::PreparedGuide>>,
+        pid_is_alive: &dyn Fn(Option<i64>) -> bool,
+        flags: ProposalApplyFlags,
+        verified_ci: Option<&super::queue_ci_success::VerifiedQueueCi>,
+    ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
         let question_worker = if input.kind == ProposalKind::RunDone {
             let payload: boss_protocol::RunDoneProposalPayload = serde_json::from_str(input.payload_json)?;
             if payload.question.is_some() {
@@ -519,6 +531,7 @@ impl WorkDb {
                     input.kind,
                     &id,
                     crate::proposal_apply::ApplyTransactionContext {
+                        verified_ci,
                         prepared_guide: guide,
                         question_worker: question_worker.as_ref(),
                         pr_created_proposals_seam_enabled: flags.pr_created_proposals_seam,

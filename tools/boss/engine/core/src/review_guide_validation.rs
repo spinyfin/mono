@@ -83,6 +83,16 @@ pub fn submit_worker_proposal_with_apply_flags(
     input: SubmitWorkerProposalInput<'_>,
     flags: ProposalApplyFlags,
 ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
+    submit_worker_proposal_with_verified_ci(db, input, flags, None)
+}
+
+/// Carry engine-verified queue CI through the same proposal transaction.
+pub fn submit_worker_proposal_with_verified_ci(
+    db: &WorkDb,
+    input: SubmitWorkerProposalInput<'_>,
+    flags: ProposalApplyFlags,
+    verified_ci: Option<&boss_work_db::queue_ci_success::VerifiedQueueCi>,
+) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
     let guide = (input.kind == ProposalKind::ReviewGuide).then(|| {
         db.load_review_guide_for_validation(input.execution_id, input.payload_json)
             .map(|guide| {
@@ -92,11 +102,12 @@ pub fn submit_worker_proposal_with_apply_flags(
                 guide.validated(validation)
             })
     });
-    db.submit_worker_proposal_with_guide_liveness_and_flags(
+    db.submit_worker_proposal_with_verified_ci(
         input,
         guide.as_ref(),
         &|pid| crate::durable_liveness::probe_recorded_pid(pid).is_alive(),
         flags,
+        verified_ci,
     )
 }
 

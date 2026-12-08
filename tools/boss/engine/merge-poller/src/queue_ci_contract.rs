@@ -36,6 +36,41 @@ impl ContractFetcher for ProviderFetcher {
     }
 }
 
+#[async_trait::async_trait]
+impl boss_work_db::queue_ci_success::QueueCiJobVerifier for ProviderFetcher {
+    async fn verify_job(&self, url: &str, job_key: &str) -> Result<()> {
+        let build = boss_ci_log_reader::fetch_buildkite_build("bk", url).await?;
+        verify_passed_step(&build, url, job_key)
+    }
+}
+
+fn verify_passed_step(build: &boss_ci_log_reader::BuildkiteBuild, url: &str, job_key: &str) -> Result<()> {
+    let (pipeline, step) = job_key.split_once('/').context("invalid captured job key")?;
+    anyhow::ensure!(
+        boss_ci_log_reader::parse_buildkite_pipeline_slug(url).as_deref() == Some(pipeline),
+        "CI pipeline differs from captured job"
+    );
+    if let Some((_, id)) = url.split_once('#') {
+        anyhow::ensure!(
+            build.job(id).is_some_and(|job| job.step_key.as_deref() == Some(step)),
+            "CI result links to a different Buildkite step"
+        );
+    }
+    let jobs: Vec<_> = build
+        .jobs
+        .iter()
+        .filter(|job| job.step_key.as_deref() == Some(step) && !job.retry.superseded)
+        .collect();
+    anyhow::ensure!(
+        !jobs.is_empty()
+            && jobs
+                .iter()
+                .all(|job| job.outcome.state == "passed" && job.outcome.exit_status == Some(0)),
+        "Captured Buildkite step {job_key} has not passed in full on the pushed head"
+    );
+    Ok(())
+}
+
 pub(crate) async fn snapshot_with(fetcher: &dyn ContractFetcher, pr_url: &str, encoded_checks: &str) -> Result<String> {
     if encoded_checks == "[]" {
         return Ok(encoded_checks.to_owned());
