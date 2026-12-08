@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import Textual
 
@@ -25,6 +26,38 @@ private struct MarkdownCompactHeadingsKey: EnvironmentKey {
     static let defaultValue = false
 }
 
+/// Enables the lightweight top-right copy button overlay on compact code blocks
+/// (used by coordinator chat messages).
+private struct CodeBlockCopyEnabledKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+/// Exact raw text for a segmented fenced code block, read directly from the
+/// message model on copy so no syntax-highlight attributes or formatting leak.
+private struct CodeBlockRawTextKey: EnvironmentKey {
+    static let defaultValue: String? = nil
+}
+
+/// Nested fenced-block source slices for a markdown segment. Each rendered
+/// compact code block binds itself by source line range, then by unique text.
+private struct CodeBlockFencedSourcesKey: EnvironmentKey {
+    static let defaultValue: [CoordinatorChatFencedSource] = []
+}
+
+/// Pasteboard used by compact code-block Copy. Tests inject a unique pasteboard.
+/// Optional so the default can be `nil` (use `.general`) without storing a
+/// non-Sendable `NSPasteboard` in a static EnvironmentKey value.
+final class CoordinatorChatCopyPasteboardBox: @unchecked Sendable {
+    let pasteboard: NSPasteboard
+    init(_ pasteboard: NSPasteboard) {
+        self.pasteboard = pasteboard
+    }
+}
+
+private struct CodeBlockCopyPasteboardKey: EnvironmentKey {
+    static let defaultValue: CoordinatorChatCopyPasteboardBox? = nil
+}
+
 extension EnvironmentValues {
     var markdownCompactHeadings: Bool {
         get { self[MarkdownCompactHeadingsKey.self] }
@@ -39,6 +72,26 @@ extension EnvironmentValues {
     var markdownEditorialStyle: Bool {
         get { self[MarkdownEditorialStyleKey.self] }
         set { self[MarkdownEditorialStyleKey.self] = newValue }
+    }
+
+    var codeBlockCopyEnabled: Bool {
+        get { self[CodeBlockCopyEnabledKey.self] }
+        set { self[CodeBlockCopyEnabledKey.self] = newValue }
+    }
+
+    var codeBlockRawText: String? {
+        get { self[CodeBlockRawTextKey.self] }
+        set { self[CodeBlockRawTextKey.self] = newValue }
+    }
+
+    var codeBlockFencedSources: [CoordinatorChatFencedSource] {
+        get { self[CodeBlockFencedSourcesKey.self] }
+        set { self[CodeBlockFencedSourcesKey.self] = newValue }
+    }
+
+    var codeBlockCopyPasteboardBox: CoordinatorChatCopyPasteboardBox? {
+        get { self[CodeBlockCopyPasteboardKey.self] }
+        set { self[CodeBlockCopyPasteboardKey.self] = newValue }
     }
 }
 
@@ -558,30 +611,221 @@ struct BossCodeBlockStyle: StructuredText.CodeBlockStyle {
             .textual.blockSpacing(.init(top: 0, bottom: 16))
             .proseMeasureClamped()
         } else {
-            Overflow {
-                configuration.label
-                    .textual.lineSpacing(.fontScaled(0.225))
-                    .textual.fontScale(0.85)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .monospaced()
-                    .padding(12)
+            BossCompactCodeBlockView(configuration: configuration)
+        }
+    }
+}
+
+private struct BossCompactCodeBlockView: View {
+    let configuration: StructuredText.CodeBlockStyle.Configuration
+    @Environment(\.codeBlockCopyEnabled) private var copyEnabled
+    @Environment(\.codeBlockRawText) private var rawText
+    @Environment(\.codeBlockFencedSources) private var fencedSources
+    @Environment(\.codeBlockCopyPasteboardBox) private var copyPasteboardBox
+
+    @State private var copied = false
+    @State private var contentWidth: CGFloat = 0
+    @State private var resetTask: Task<Void, Never>?
+
+    /// Extra trailing inset reserved for the overlay Copy button. Counted in
+    /// `contentWidth` but excluded from overflow so a line that fits the
+    /// viewport is not reported as overflowing because of the gutter.
+    private static let copyButtonGutter: CGFloat = 56
+
+    /// Resolved from the current environment on every evaluation (not cached
+    /// in view state), so a streaming tail that grows in place copies its
+    /// latest source.
+    private var resolvedRawText: String? {
+        if let rawText { return rawText }
+        guard !fencedSources.isEmpty else { return nil }
+        guard let parsed = CoordinatorChatCodeBlockProxyText.parsed(from: configuration.codeBlock) else {
+            return nil
+        }
+        return CoordinatorChatMarkdownSegments.resolvedRawCode(
+            parsedCode: parsed.text,
+            sourceStartLine: parsed.startLine,
+            sources: fencedSources
+        )
+    }
+
+    /// Hide Copy when this block has no message-model slice: a button that
+    /// falls back to formatted pasteboard text is worse than no button.
+    private var showsCopyButton: Bool {
+        copyEnabled && resolvedRawText != nil
+    }
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            AvailableWidthReader { availableWidth in
+                let gutter = showsCopyButton ? Self.copyButtonGutter : 0
+                let hasHorizontalOverflow = availableWidth.map { contentWidth - gutter > $0 + 1 } ?? false
+                Overflow { state in
+                    let viewportWidth = state.containerWidth ?? availableWidth
+                    configuration.label
+                        .textual.lineSpacing(.fontScaled(0.225))
+                        .textual.fontScale(0.85)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .monospaced()
+                        .padding(.top, 12)
+                        .padding(.bottom, hasHorizontalOverflow ? 18 : 12)
+                        .padding(.leading, 12)
+                        .padding(.trailing, 12 + gutter)
+                        .onGeometryChange(for: CGFloat.self, of: \.size.width) { width in
+                            contentWidth = width
+                        }
+                        .frame(minWidth: viewportWidth, alignment: .leading)
+                }
+                .scrollIndicators(.visible, axes: .horizontal)
+                .overlay(alignment: .trailing) {
+                    if hasHorizontalOverflow {
+                        horizontalOverflowIndicator
+                    }
+                }
             }
-            .background(
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(Color(nsColor: .quaternaryLabelColor).opacity(0.18))
+            if showsCopyButton {
+                CoordinatorChatCopyCodeButton(copied: copied, action: performCopy)
+                    .fixedSize()
+                    .padding(6)
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(Color(nsColor: .quaternaryLabelColor).opacity(0.18))
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color(nsColor: .separatorColor), lineWidth: 0.5)
+        )
+        .onDisappear {
+            resetTask?.cancel()
+            resetTask = nil
+        }
+        .textual.blockSpacing(.init(top: 0, bottom: 16))
+        .proseMeasureClamped()
+    }
+
+    private func performCopy() {
+        guard let text = resolvedRawText else { return }
+        CoordinatorChatCodeBlockCopy.copy(text, to: copyPasteboardBox?.pasteboard ?? .general)
+        copied = true
+        resetTask?.cancel()
+        resetTask = Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
+            copied = false
+        }
+    }
+
+    private var horizontalOverflowIndicator: some View {
+        ZStack(alignment: .bottomTrailing) {
+            LinearGradient(
+                colors: [
+                    Color.clear,
+                    Color(nsColor: .textBackgroundColor).opacity(0.75),
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(Color(nsColor: .separatorColor), lineWidth: 0.5)
-            )
-            .textual.blockSpacing(.init(top: 0, bottom: 16))
-            .proseMeasureClamped()
+            .frame(width: 28)
+
+            Image(systemName: "chevron.right")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .padding(.trailing, 5)
+                .padding(.bottom, 5)
+        }
+        .allowsHitTesting(false)
+    }
+
+}
+
+/// AppKit Copy control so the button is a real `NSButton` (focusable, labelled,
+/// findable in the view tree). Hover styling lives on this control via
+/// `showsBorderOnlyWhileMouseInside` rather than a block-wide tracking region.
+private struct CoordinatorChatCopyCodeButton: NSViewRepresentable {
+    var copied: Bool
+    var action: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(action: action)
+    }
+
+    func makeNSView(context: Context) -> NSButton {
+        let button = NSButton(
+            title: "Copy",
+            target: context.coordinator,
+            action: #selector(Coordinator.clicked(_:))
+        )
+        button.bezelStyle = .rounded
+        button.controlSize = .small
+        button.isBordered = true
+        button.showsBorderOnlyWhileMouseInside = true
+        button.imagePosition = .imageLeading
+        button.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil)
+        button.font = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
+        button.setButtonType(.momentaryLight)
+        button.focusRingType = .default
+        button.setAccessibilityLabel("Copy code block")
+        button.setAccessibilityIdentifier("coordinator-chat-copy-code")
+        button.toolTip = "Copy code block"
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        button.setContentHuggingPriority(.required, for: .vertical)
+        return button
+    }
+
+    func updateNSView(_ button: NSButton, context: Context) {
+        context.coordinator.action = action
+        button.title = copied ? "Copied" : "Copy"
+        button.image = NSImage(
+            systemSymbolName: copied ? "checkmark" : "doc.on.doc",
+            accessibilityDescription: nil
+        )
+        button.toolTip = copied ? "Copied" : "Copy code block"
+        button.setAccessibilityLabel(copied ? "Copied code block" : "Copy code block")
+        button.contentTintColor = copied ? .controlAccentColor : .secondaryLabelColor
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSButton, context: Context) -> CGSize? {
+        nsView.intrinsicContentSize
+    }
+
+    final class Coordinator: NSObject {
+        var action: () -> Void
+        init(action: @escaping () -> Void) {
+            self.action = action
+        }
+
+        @objc func clicked(_ sender: Any?) {
+            action()
         }
     }
 }
 
 extension StructuredText.CodeBlockStyle where Self == BossCodeBlockStyle {
     static func boss(editorial: Bool) -> Self { .init(editorial: editorial) }
+}
+
+/// Reads the parsed code string Textual stores on `CodeBlockProxy`. The proxy
+/// does not expose that text, so Copy matches against `Mirror` of the stored
+/// `AttributedSubstring`. Source positions, when present, bind the block to
+/// its originating fence.
+enum CoordinatorChatCodeBlockProxyText {
+    struct Parsed {
+        let text: String
+        let startLine: Int?
+    }
+
+    static func parsed(from proxy: StructuredText.CodeBlockProxy) -> Parsed? {
+        let mirror = Mirror(reflecting: proxy)
+        for child in mirror.children {
+            if let substring = child.value as? AttributedSubstring {
+                let startLine = substring.runs.compactMap(\.markdownSourcePosition).first?.startLine
+                return Parsed(text: String(substring.characters), startLine: startLine)
+            }
+        }
+        return nil
+    }
 }
 
 // MARK: - Block quote
