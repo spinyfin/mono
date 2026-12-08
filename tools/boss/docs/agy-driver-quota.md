@@ -30,6 +30,11 @@ The quiet app fixture `--capture-reveal-state=driver-quota` renders the producti
 
 ## Observing and operating `agy` and `agy-3p` quota
 
+The Driver Traffic row and Driver Quota heading use **Antigravity (Claude)**
+for `agy-3p`, because Boss routes only Claude Sonnet 5.5 and Opus 5.5 through
+it. **Claude and GPT models** is the vendor's quota-group name, not a promise
+of GPT routing; the `3p-*` windows retain that bucket name.
+
 - **Reading live windows:** Open **Settings → Engine → Driver Quota** (or inspect `bossctl state --json` `quota_issues` for active dispatch holds). `agy` displays `gemini-weekly` and `gemini-5h`; `agy-3p` displays `3p-weekly` and `3p-5h`. Both entries refresh from the single lazy `agy --print /usage` probe.
 - **Unused-bucket sentinel:** Before the first third-party turn in a five-hour window, `3p-5h` may report `remaining_fraction: 1` (`0%` used) with a `1970-01-01T00:00:00Z` placeholder reset. Once a third-party run spends quota, the next refresh transitions `3p-5h` to a real future reset timestamp. Boss preserves the reported value rather than inventing a reset and never turns an already-past timestamp into a dispatch hold.
 - **Conservative hold coupling:** While active-account captures have not yet ruled out auxiliary Gemini consumption during third-party runs, an active `agy` hold (Gemini quota-read or failed-run) also withholds `agy-3p` at availability time, whereas an `agy-3p` hold never withholds `agy`. See the [Antigravity Claude/GPT acceptance ledger](designs/antigravity-claude-gpt-acceptance-ledger.md) for current measurement status.

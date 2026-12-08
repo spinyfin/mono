@@ -352,9 +352,9 @@ final class TokenUsageTreeBuilderTests: XCTestCase {
             ]
         )
         let nodes = TokenUsageTree.build(report)
-        XCTAssertEqual(nodes.map(\.name), ["Antigravity (Claude/GPT)"])
+        XCTAssertEqual(nodes.map(\.name), ["Antigravity (Claude)"])
         let execution = nodes[0].children?.first?.children?.first
-        XCTAssertEqual(execution?.driver, "Antigravity (Claude/GPT)")
+        XCTAssertEqual(execution?.driver, "Antigravity (Claude)")
     }
 
     func testEndReasonDimensionDecodesAndBuildsHumanReadableGroupsWithOverlapCaveats() throws {
@@ -454,11 +454,11 @@ final class TokenUsageTreeBuilderTests: XCTestCase {
         )
         XCTAssertEqual(values.values.map(\.value), ["claude", "codex", "grok", "agy", "agy-3p"])
         XCTAssertEqual(Set(values.values.map { TokenUsageFormatter.driverLabel($0.value) }), [
-            "Claude", "Codex", "Grok", "Antigravity", "Antigravity (Claude/GPT)",
+            "Claude", "Codex", "Grok", "Antigravity", "Antigravity (Claude)",
         ])
         XCTAssertEqual(
             TokenUsageFormatter.driverGroupLabel(value: "agy-3p", engineLabel: "agy-3p"),
-            "Antigravity (Claude/GPT)"
+            "Antigravity (Claude)"
         )
     }
 

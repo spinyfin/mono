@@ -84,8 +84,10 @@ final class DriverTrafficSplitTests: XCTestCase {
     }
 
     func testAgy3pShareHasItsOwnTintAndDisplayName() {
-        XCTAssertEqual(DriverSlug.agy3p.displayName, "Antigravity (Claude/GPT)")
+        XCTAssertEqual(DriverSlug.agy3p.displayName, "Antigravity (Claude)")
         XCTAssertEqual(DriverSlug.agy3p.rawValue, "agy-3p")
+        let quota = DriverQuotaEntry(driver: "agy-3p", observedAtEpochS: 0, outcome: .pending)
+        XCTAssertEqual(quota.displayName, DriverSlug.agy3p.displayName)
         XCTAssertEqual(DriverSlug.agy.tint, .green)
         XCTAssertEqual(DriverSlug.agy3p.tint, .teal)
         XCTAssertNotEqual(DriverSlug.agy.tint, DriverSlug.agy3p.tint)
@@ -196,7 +198,7 @@ final class DriverTrafficSplitTests: XCTestCase {
         XCTAssertEqual(split.claude, 100)
         XCTAssertEqual(split.codex, 0)
         XCTAssertEqual(split.agy, 0, "Antigravity must receive no traffic by default")
-        XCTAssertEqual(split.agy3p, 0, "Antigravity Claude/GPT must receive no traffic by default")
+        XCTAssertEqual(split.agy3p, 0, "Antigravity Claude must receive no traffic by default")
         XCTAssertTrue(split.isValid)
     }
 

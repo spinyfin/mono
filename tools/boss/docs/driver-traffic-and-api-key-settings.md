@@ -5,7 +5,7 @@ document is where the detail that used to live in those captions moved to.
 
 ## Driver traffic split
 
-The six shares (Codex / Claude / Grok / Antigravity / Antigravity Claude/GPT / Kiro)
+The six shares (Codex / Claude / Grok / Antigravity / Antigravity (Claude) / Kiro)
 control what percentage of new work is sent to each driver. They always sum
 to 100%. **0% is off** for allocated work: that driver receives none. Any share
 above 0 is eligible in proportion to its share. Work-kind and model
@@ -34,7 +34,7 @@ allocation is refused because every eligible driver is at 0%.
 - **Allocation is deterministic per work item** — the same row under the
   same split always lands on the same driver.
 - **Raising a share drains Claude first, then Codex, then Grok, then
-  Antigravity, then Antigravity Claude/GPT, then Kiro, each only as far as zero; lowering a share hands the whole
+  Antigravity, then Antigravity (Claude), then Kiro, each only as far as zero; lowering a share hands the whole
   surplus to Claude (or to Codex when Claude itself is lowered).** The six
   shares therefore always sum to 100% at every intermediate step, so the
   split is never in a state the engine would reject mid-edit.
@@ -73,7 +73,13 @@ driver at 0%.
 
 ## Enabling, observing, and rolling back `agy-3p`
 
-`agy-3p` ("Antigravity · Claude/GPT") ships at **0%** allocated traffic on fresh
+The routing label is **Antigravity (Claude)**: the driver selects only Claude
+Sonnet 5.5 and Opus 5.5, not GPT. The vendor's **Claude and GPT models** quota
+bucket is broader than the models Boss routes. The app and `bossctl` share
+`DRIVER_LABEL_AGY_3P` in `protocol/src/types/driver_split.rs`; the app's Swift
+constant is generated from it and its SwiftPM copy is checked for drift.
+
+`agy-3p` ("Antigravity (Claude)") ships at **0%** allocated traffic on fresh
 and upgraded installs. At 0%, allocated work never routes to it and Claude Code
 exhaustion does not spill over automatically; allocation snapshots record
 `agy-3p excluded: 0% share`.
@@ -87,7 +93,7 @@ exhaustion does not spill over automatically; allocation snapshots record
   `--driver agy-3p --model opus` (or an exact `claude-opus-5-5-{low,medium,high}`
   id). PR reviews, automation triage, conflict resolution, and CI remediation
   remain on their existing drivers regardless of share.
-- **Enabling (funding a share).** Raise the **Antigravity · Claude/GPT**
+- **Enabling (funding a share).** Raise the **Antigravity (Claude)**
   stepper in **Settings → Engine → Driver Traffic** (the Settings stepper
   drains `claude`, then `codex`, then `grok`, then `agy` down to zero so all
   six shares sum to 100%). From the CLI, read the current split first with
@@ -114,7 +120,7 @@ exhaustion does not spill over automatically; allocation snapshots record
     (`first launch on agy-3p`), separate from both `claude` and `agy`. See
     [Token experiments](token-experiments.md).
   - End-to-end acceptance runs and open caveats:
-    [Antigravity Claude/GPT acceptance ledger](designs/antigravity-claude-gpt-acceptance-ledger.md).
+    [Antigravity (Claude) acceptance ledger](designs/antigravity-claude-gpt-acceptance-ledger.md).
 - **Rolling back.** Set the share back to `0%` in **Settings → Engine → Driver
   Traffic** (the Settings stepper returns the surplus to `claude`). From the
   CLI, read the current split first with `bossctl dispatch traffic-split`, then

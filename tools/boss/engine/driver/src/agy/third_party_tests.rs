@@ -29,7 +29,7 @@ fn third_party_descriptor_is_registered_at_zero_share_and_shares_the_harness() {
     let driver = driver();
     let descriptor = driver.descriptor();
     assert_eq!(descriptor.name, DRIVER_SLUG_AGY_3P);
-    assert_eq!(descriptor.label, "Antigravity (Claude/GPT)");
+    assert_eq!(descriptor.label, "Antigravity (Claude)");
     assert_eq!(descriptor.binary, "agy");
     assert!(descriptor.is_agy_harness());
     assert_eq!(descriptor.model_menu.engine_default, model_menu_3p::SONNET);

@@ -61,3 +61,9 @@ sh_test(
         "//tools/boss/app-macos:crew_roster_sources",
     ],
 )
+
+# Source for the app's generated routing label.
+exports_files(
+    ["src/types/driver_split.rs"],
+    visibility = ["//tools/boss/app-macos:__pkg__"],
+)

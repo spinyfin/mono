@@ -661,19 +661,19 @@ final class TokenUsageFormatterTests: XCTestCase {
         XCTAssertEqual(TokenUsageFormatter.driverLabel("grok"), "Grok")
         XCTAssertEqual(TokenUsageFormatter.driverLabel("agy"), "Antigravity")
         XCTAssertEqual(TokenUsageFormatter.driverLabel("kiro"), "Kiro")
-        XCTAssertEqual(TokenUsageFormatter.driverLabel("agy-3p"), "Antigravity (Claude/GPT)")
+        XCTAssertEqual(TokenUsageFormatter.driverLabel("agy-3p"), "Antigravity (Claude)")
         XCTAssertEqual(TokenUsageFormatter.driverLabel(nil), "not recorded")
         XCTAssertEqual(
             TokenUsageFormatter.driverLabel("agy-3p", source: .resolved),
-            "Antigravity (Claude/GPT) (current routing)"
+            "Antigravity (Claude) (current routing)"
         )
         XCTAssertEqual(
             TokenUsageFormatter.driverGroupLabel(value: "agy-3p", engineLabel: "agy-3p"),
-            "Antigravity (Claude/GPT)"
+            "Antigravity (Claude)"
         )
         XCTAssertEqual(
             TokenUsageFormatter.driverGroupLabel(value: "agy-3p", engineLabel: nil),
-            "Antigravity (Claude/GPT)"
+            "Antigravity (Claude)"
         )
         XCTAssertEqual(
             TokenUsageFormatter.driverGroupLabel(value: "(none)", engineLabel: nil),

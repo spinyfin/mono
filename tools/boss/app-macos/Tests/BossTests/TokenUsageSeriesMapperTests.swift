@@ -326,8 +326,8 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
             groupBy: .driver,
             labels: ["claude": "claude", "agy-3p": "agy-3p"]
         ))
-        XCTAssertEqual(mapper.groupLabels, ["Claude", "Antigravity (Claude/GPT)"])
-        XCTAssertEqual(mapper.tokenBarsByGroup().map(\.series), ["Claude", "Antigravity (Claude/GPT)"])
+        XCTAssertEqual(mapper.groupLabels, ["Claude", "Antigravity (Claude)"])
+        XCTAssertEqual(mapper.tokenBarsByGroup().map(\.series), ["Claude", "Antigravity (Claude)"])
         XCTAssertEqual(mapper.tokenBarsByGroup().map(\.seriesKey), ["claude", "agy-3p"])
         XCTAssertEqual(mapper.usdBars().map(\.seriesKey), ["claude", "agy-3p"])
         XCTAssertTrue(mapper.usdFlags().isEmpty, "a subscription estimate with unreported cache writes is still priced")
@@ -337,11 +337,11 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
         )
         XCTAssertEqual(
             mapper.hoverUsd(0).rows.map(\.label),
-            ["Claude", "Antigravity (Claude/GPT)"]
+            ["Claude", "Antigravity (Claude)"]
         )
 
         let fixture = makeMapper(TokenUsageCapture.agy3pFixtureReport())
-        XCTAssertEqual(fixture.groupLabels, ["Claude", "Antigravity (Claude/GPT)"])
+        XCTAssertEqual(fixture.groupLabels, ["Claude", "Antigravity (Claude)"])
         XCTAssertEqual(fixture.hoverUsd(0).rows.last?.value, "est. $0.80 (of which $0.80 API-equivalent for subscription drivers)")
     }
 
