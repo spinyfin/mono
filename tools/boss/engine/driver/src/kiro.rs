@@ -1,4 +1,4 @@
-//! `KiroDriver` — unregistered Kiro CLI (`kiro-cli` V3) worker driver entry point.
+//! `KiroDriver` — Kiro CLI (`kiro-cli` V3) worker driver entry point.
 //!
 //! Launches `kiro-cli chat --v3` on a local Mac inside a leased workspace with:
 //! - a private per-run `KIRO_HOME` and scoped `HOME` delegating only minimum
@@ -22,9 +22,9 @@
 //!
 //! `$KIRO_HOME/sessions` is a symlink into Boss's durable per-execution
 //! transcript store. [`KiroTranscriptSession`] normalises the native
-//! `{id, timestamp, payload}` `messages.jsonl` dialect. Kept unregistered in
-//! `DriverRegistry::default()` so production Kiro traffic remains 0% until
-//! credit reporting and registration land.
+//! `{id, timestamp, payload}` `messages.jsonl` dialect. Registered with a zero
+//! default allocation; production traffic requires owner enablement after
+//! end-to-end acceptance.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -143,7 +143,7 @@ static KIRO_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
 const KIRO_AGENT_RULES_PREAMBLE_TEMPLATE: &str =
     agent_rules_preamble!("via Kiro hooks under an engine-owned per-run KIRO_HOME.", "");
 
-/// Unregistered Kiro CLI V3 worker driver.
+/// Qualified Kiro CLI V3 worker driver with zero default allocation.
 #[derive(Default)]
 pub struct KiroDriver {
     _private: (),
@@ -402,6 +402,10 @@ impl KiroDriver {
 impl AgentDriver for KiroDriver {
     fn descriptor(&self) -> &DriverDescriptor {
         &KIRO_DESCRIPTOR
+    }
+
+    fn natively_owns_model(&self, model: &str) -> bool {
+        model.eq_ignore_ascii_case(KIRO_ERGO_MODEL)
     }
 
     fn capabilities(&self) -> CapabilitySet {

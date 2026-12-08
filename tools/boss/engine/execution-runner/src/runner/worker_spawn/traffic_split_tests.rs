@@ -16,6 +16,10 @@ async fn launch_rechecks_shares_changed_after_claim_for_implementations_revision
             DriverTrafficSplit::new(100, 0, 0, 0),
             DriverTrafficSplit::new(0, 100, 0, 0),
             DriverTrafficSplit::new(0, 0, 100, 0),
+            DriverTrafficSplit {
+                kiro: 100,
+                ..DriverTrafficSplit::new(0, 0, 0, 0)
+            },
         ] {
             db.set_driver_traffic_split(old_split).unwrap();
             let chore = db
@@ -285,5 +289,82 @@ async fn agy_uses_row_effort_and_execution_role_at_composition() {
         .unwrap();
         assert_eq!(composed.spawn_config.driver, "agy");
         assert_eq!(composed.spawn_config.model, expected);
+    }
+}
+
+#[tokio::test]
+async fn kiro_composition_uses_qualified_models_and_excludes_token_experiments() {
+    use crate::feature_flags::{EXPERIMENT_REGISTRY, ExperimentArm, ExperimentArmSet, FeatureFlagsStore};
+    let workspace = tempfile::tempdir().unwrap();
+    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let product = crate::test_support::create_test_product(&db);
+    let flags = std::sync::Arc::new(FeatureFlagsStore::new(workspace.path().join("flags.toml")));
+    flags.load().unwrap();
+    flags.set(crate::feature_flags::TOKEN_EXPERIMENTS_FLAG, true).unwrap();
+    for spec in EXPERIMENT_REGISTRY.iter() {
+        flags.set(spec.key, true).unwrap();
+        for required in spec.requires {
+            flags.set(required, true).unwrap();
+        }
+        if spec.splits {
+            flags
+                .set(&crate::feature_flags::ab_split_flag_name(spec.key), false)
+                .unwrap();
+        }
+    }
+    for (reasoning, model_override, model, effort) in [
+        (ReasoningMode::Standard, None, "amazon-ergo", None),
+        (ReasoningMode::Investigation, None, "claude-opus-5.5", Some("xhigh")),
+        (
+            ReasoningMode::Standard,
+            Some("claude-sonnet-5.5"),
+            "claude-sonnet-5.5",
+            Some("xhigh"),
+        ),
+    ] {
+        let chore = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(&product.id)
+                    .name(format!("Kiro pinned at zero share: {model}"))
+                    .driver("kiro")
+                    .effort_level(EffortLevel::Large)
+                    .reasoning(reasoning)
+                    .maybe_model_override(model_override)
+                    .autostart(false)
+                    .build(),
+            )
+            .unwrap();
+        let execution = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&chore.id)
+                    .kind(ExecutionKind::ChoreImplementation)
+                    .status(ExecutionStatus::Ready)
+                    .build(),
+            )
+            .unwrap();
+        let composed = compose_worker_spawn(
+            &db,
+            "worker-1",
+            &execution,
+            &db.get_work_item(&chore.id).unwrap(),
+            workspace.path(),
+            None,
+            WorkerSpawnOpts::builder()
+                .review_signal_checks(|_| &[])
+                .feature_flags(flags.clone())
+                .build(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(db.get_driver_traffic_split().unwrap().kiro, 0);
+        assert_eq!(composed.spawn_config.driver, "kiro");
+        assert_eq!(composed.spawn_config.model, model);
+        assert_eq!(composed.spawn_config.effort_value, effort);
+        let arms = ExperimentArmSet::decode(composed.spawn_config.experiment_arms.as_deref().unwrap()).unwrap();
+        for spec in EXPERIMENT_REGISTRY.iter() {
+            assert_eq!(arms.get(spec.key), Some(ExperimentArm::NotApplicable), "{}", spec.key);
+        }
     }
 }

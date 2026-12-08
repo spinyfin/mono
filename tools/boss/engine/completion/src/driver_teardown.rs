@@ -284,12 +284,12 @@ mod tests {
     use boss_protocol::DriverRuntimeState;
 
     #[tokio::test]
-    async fn teardown_accepts_guard_only_stamp_and_rejects_unknown_stamp() {
+    async fn teardown_accepts_registered_kiro_stamp_and_rejects_unknown_stamp() {
         let (_dir, db) = open_db();
         let product = create_test_product(&db);
         let chore = create_test_chore(&db, &product.id, "recorded driver teardown");
         let execution = create_ready_chore_execution(&db, &chore.id);
-        assert!(DriverRegistry::shared().require("kiro").is_err());
+        assert!(DriverRegistry::shared().require("kiro").is_ok());
         db.record_execution_launch_config(&execution.id, "kiro", "claude-sonnet-5.5", None)
             .unwrap();
         let (outcome, slug) = resolve_and_teardown(&db, &execution.id, None).await;
@@ -297,7 +297,7 @@ mod tests {
         assert_eq!(slug.as_deref(), Some("kiro"));
 
         // Malformed runtime state proves the registered driver's teardown
-        // actually runs, rather than treating a guard-only stamp as a no-op.
+        // actually runs, rather than treating the launch stamp as a no-op.
         db.set_driver_runtime_state(&execution.id, Some(&DriverRuntimeState::new(serde_json::json!({}))))
             .unwrap();
         let (outcome, _) = resolve_and_teardown(&db, &execution.id, None).await;

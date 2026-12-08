@@ -3,7 +3,7 @@
 //! One persisted [`DriverTrafficSplit`] — six shares summing to exactly
 //! 100 — decides how work that dispatches on its own row's driver is divided
 //! among the `grok`, `claude`, `codex`, `agy`, `agy-3p`, and `kiro` shares.
-//! Kiro remains unregistered for dispatch. This generalises the earlier
+//! Kiro defaults to zero allocated traffic. This generalises the earlier
 //! single Codex percentage; see [`boss_protocol::DriverTrafficSplit`]
 //! for why the split is modelled as explicit integers with a hard sum
 //! constraint rather than an implied remainder or normalised weights.

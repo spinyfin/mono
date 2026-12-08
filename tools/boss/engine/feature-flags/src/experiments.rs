@@ -100,8 +100,13 @@ pub enum ApplicableDrivers {
 }
 
 impl ApplicableDrivers {
-    /// Whether `driver` is inside this experiment's applicable set.
+    /// Whether `driver` is inside this token experiment's applicable set.
     pub fn includes(self, driver: &str) -> bool {
+        // Kiro reports credits, never tokens: even an all-driver token
+        // experiment must record not_applicable for this population.
+        if driver == "kiro" {
+            return false;
+        }
         match self {
             Self::All => true,
             Self::Only(drivers) => drivers.contains(&driver),
@@ -2497,5 +2502,24 @@ mod tests {
                 .resolve_experiment_arms(|_| 90)
                 .is_treated(SLIM_WORKER_BRIEF_EXPERIMENT)
         );
+    }
+
+    #[test]
+    fn every_token_experiment_records_kiro_as_not_applicable() {
+        for spec in EXPERIMENT_REGISTRY.iter().copied() {
+            assert!(!spec.focus.applicable_drivers.includes("kiro"), "{}", spec.key);
+            // A single-entry registry removes lane contention; all prerequisites
+            // and both split modes are exercised without drawing any bucket.
+            for split in [true, false] {
+                let arms = resolve_arms_for_driver(
+                    &[spec],
+                    Some("kiro"),
+                    &|name| split || name != ab_split_flag_name(spec.key),
+                    &|_| panic!("Kiro must not draw a token-experiment arm"),
+                );
+                assert_eq!(arms.get(spec.key), Some(ExperimentArm::NotApplicable), "{}", spec.key);
+                assert_eq!(ExperimentArmSet::decode(&arms.encode()).unwrap(), arms);
+            }
+        }
     }
 }

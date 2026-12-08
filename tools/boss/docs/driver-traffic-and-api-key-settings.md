@@ -11,7 +11,7 @@ to 100%. **0% is off** for allocated work: that driver receives none. Any share
 above 0 is eligible in proportion to its share. Work-kind and model
 restrictions can narrow the eligible set further. The split survives
 restarts and applies to new and queued allocations; explicit pins remain
-available for a registered driver at 0%. Kiro remains unregistered and unavailable for dispatch, even with a positive share or a pin.
+available for a registered driver at 0%. Kiro is registered with zero default allocation and can run only on the local Mac, including when pinned.
 
 `bossctl dispatch traffic-split` shows and sets the percentages (with `--set grok=10,claude=60,codex=30,agy=0,agy-3p=0` or per-driver `--grok`/`--claude`/`--codex`/`--agy`/`--agy-3p`/`--kiro` flags, plus `--json`). Connected sessions receive the updated split. Allocation snapshots in
 `execution_driver_decisions.split_at_decision` include an `exclusions` array
@@ -217,10 +217,10 @@ Either way the entry is keyed by `APIKeyStore.service` — check that
 service identifier first when debugging where a key actually went (e.g.
 inspecting Keychain Access, or finding the Application Support file).
 
-## Kiro settings foundation (dispatch unavailable)
+## Kiro setup and zero-allocation rollout
 
-Kiro ships with **zero allocation and remains unregistered and unavailable for dispatch**. The settings model, `bossctl dispatch traffic-split --kiro`, and `--set kiro=...` accept its share, but setting a nonzero share does not enable the driver. A later registration change is required before the owner can enable Kiro. Existing saved settings decode a missing `kiro` share as zero; existing percentages and selection buckets remain unchanged.
+Kiro is registered but ships with **zero allocated traffic**. Existing saved settings decode a missing `kiro` share as zero; existing percentages and selection buckets remain unchanged. Production allocation remains off until end-to-end acceptance and explicit enablement by the repo owner. An explicit pin can select Kiro at 0%; remote hosts remain ineligible even with a pin or a positive share.
 
-The admitted version is **kiro-cli 3.8.1 / KAS 0.66.145**, qualified for the local Mac only. Sign in with `kiro-cli login` using an account with the required Kiro entitlement and credits. Authentication alone does not establish entitlement or available credits. Remote hosts are outside the qualified scope.
+Install the upstream Kiro CLI distribution on the local Mac, outside worker startup, and verify `kiro-cli --version` reports **3.8.1**. The admitted engine is **KAS 0.66.145**; other CLI or engine versions fail admission. Boss disables automatic updates in each private Kiro home using `app.disableAutoupdates: true` and `KIRO_NO_AUTO_UPDATE=1`, and verifies the terminal log before admitting work. Do not update the installed CLI until a new pair is qualified. Sign in with `kiro-cli login` using an account with the required Kiro entitlement and credits. Authentication alone does not establish entitlement or available credits. Remote hosts are outside the qualified scope.
 
-Kiro usage is measured in **credits**, not tokens or dollars. Credit records must not be converted to token counts or dollar estimates. Driver registration, local-Mac admission enforcement and dispatch enablement are still pending; these settings do not change production allocation or enable pinned Kiro runs.
+Kiro usage is measured in **credits**, not tokens or dollars. Credit records must not be converted to token counts or dollar estimates. Standard work selects `amazon-ergo` (Amazon Ergo 1.0, 1M context, 1.20× credits); `claude-sonnet-5.5` is the qualified standard alternative, and investigation and review roles select `claude-opus-5.5`. Model availability depends on account entitlement; `auto` is refused. Ergo has no effort control, as approved by the repo owner on 2026-12-07, and records unsupported effort. The Claude models map trivial/small/medium/large/max to low/medium/high/xhigh/max; the launcher sets and verifies effort in-session before releasing the brief. Kiro is excluded from token experiments and reports `not_applicable`.

@@ -487,11 +487,15 @@ for starting in ([b"Quick safety check:"], []):
             let config: serde_json::Value = serde_json::from_str(&launcher_config(driver.as_ref()).unwrap()).unwrap();
             assert_eq!(
                 config["check_settings_log"].as_bool().unwrap(),
-                driver.settings_log_check().is_some(),
+                driver.settings_log_check().is_some() && !driver.uses_pre_brief_gate(),
                 "{slug}"
             );
         }
         assert!(crate::AgyDriver::default().settings_log_check().is_some());
+        let kiro = registry.require("kiro").unwrap();
+        let config: serde_json::Value = serde_json::from_str(&launcher_config(kiro.as_ref()).unwrap()).unwrap();
+        assert_eq!(config["check_pre_brief_gate"], true);
+        assert_eq!(config["check_settings_log"], false);
     }
 
     #[test]

@@ -59,10 +59,8 @@ impl Default for DriverRegistry {
             "agy-3p",
             Arc::new(AgyDriver::new(crate::agy::AgyQuotaGroup::ThirdParty)),
         );
-        let mut guard_only_drivers: HashMap<&'static str, Arc<dyn AgentDriver>> = HashMap::new();
-        // Kiro stays at 0% dispatch traffic until driver registration lands;
-        // remove this guard-only entry when `"kiro"` is inserted into `drivers`.
-        guard_only_drivers.insert("kiro", Arc::new(KiroDriver::default()));
+        drivers.insert("kiro", Arc::new(KiroDriver::default()));
+        let guard_only_drivers: HashMap<&'static str, Arc<dyn AgentDriver>> = HashMap::new();
         for (slug, driver) in &drivers {
             assert!(
                 !guard_only_drivers.contains_key(slug),
@@ -369,9 +367,19 @@ mod tests {
     /// building the wiring.
     #[test]
     fn ingress_kind_agrees_with_wiring_for_every_builtin_driver() {
+        let root = tempfile::tempdir().unwrap();
+        let homes = root.path().join("kiro-homes");
+        let _env = crate::agy::test_environment::EnvGuard::set(&[(
+            crate::kiro::home::KIRO_HOMES_ROOT_ENV,
+            homes.to_str().unwrap(),
+        )])
+        .with_transcript_store(&root.path().join("transcripts"));
         let reg = DriverRegistry::default();
-        let tmp = std::env::temp_dir();
-        for slug in ["claude", "codex", "grok", "agy", "agy-3p"] {
+        let tmp = root.path();
+        let kiro_home = crate::kiro::kiro_home_for_run("run-kiro").unwrap();
+        std::fs::create_dir_all(&kiro_home).unwrap();
+        crate::transcript_store::provision_durable_sessions(&kiro_home, "kiro", "run-kiro").unwrap();
+        for slug in reg.slugs() {
             let driver = reg.require(slug).unwrap();
             let config = crate::ProgressObservationConfig {
                 events_socket_path: tmp.join("events.sock"),
@@ -791,7 +799,7 @@ mod tests {
         let reg = default_registry();
         let mut slugs: Vec<&str> = reg.slugs().collect();
         slugs.sort_unstable();
-        assert_eq!(slugs, vec!["agy", "agy-3p", "claude", "codex", "grok"]);
+        assert_eq!(slugs, vec!["agy", "agy-3p", "claude", "codex", "grok", "kiro"]);
         for slug in reg.slugs() {
             assert!(reg.require(slug).is_ok(), "enumerated slug must resolve: {slug}");
         }
@@ -1023,11 +1031,11 @@ mod tests {
     }
 
     #[test]
-    fn guard_only_kiro_is_resolvable_for_guards_but_not_dispatch() {
+    fn registered_kiro_is_resolvable_for_dispatch_guards_and_transcripts() {
         let registry = DriverRegistry::default();
-        assert!(registry.get("kiro").is_none());
-        assert!(registry.require("kiro").is_err());
-        assert!(!registry.slugs().any(|s| s == "kiro"));
+        assert!(registry.get("kiro").is_some());
+        assert!(registry.require("kiro").is_ok());
+        assert!(registry.slugs().any(|s| s == "kiro"));
         let guard_driver = registry
             .require_for_guard("kiro")
             .expect("kiro should be resolvable for guard/integrity checks");

@@ -705,8 +705,8 @@ mod tests {
     }
 
     #[test]
-    fn spawned_driver_resolves_a_guard_only_launch_stamp() {
-        assert!(DriverRegistry::shared().require("kiro").is_err());
+    fn spawned_driver_resolves_a_registered_kiro_launch_stamp() {
+        assert!(DriverRegistry::shared().require("kiro").is_ok());
         let (_dir, db) = open_db();
         let product = create_test_product(&db);
         let chore = create_test_chore(&db, &product.id, "kiro chore");
@@ -716,7 +716,7 @@ mod tests {
         db.record_execution_launch_config(&execution.id, "kiro", "claude-sonnet-5.5", None)
             .unwrap();
 
-        let spawned = driver_for_spawned_execution(&db, &execution.id).expect("guard-only launch stamp");
+        let spawned = driver_for_spawned_execution(&db, &execution.id).expect("registered Kiro launch stamp");
         assert_eq!(spawned.descriptor().name, "kiro");
         assert_eq!(
             driver_slug_for_transcript_run(&db, &execution.id).as_deref(),
@@ -725,7 +725,7 @@ mod tests {
     }
 
     #[test]
-    fn retained_parse_uses_guard_only_stamp_instead_of_live_codex_policy() {
+    fn retained_parse_uses_kiro_stamp_instead_of_live_codex_policy() {
         let (_dir, db) = open_db();
         let product = create_test_product(&db);
         let chore = create_test_chore(&db, &product.id, "retained transcript");
@@ -742,9 +742,9 @@ mod tests {
             .unwrap();
         let live = driver_for_execution(&db, &execution.id).unwrap();
         assert_eq!(live.descriptor().name, "codex");
-        assert!(DriverRegistry::shared().require("kiro").is_err());
+        assert!(DriverRegistry::shared().require("kiro").is_ok());
 
-        // Kiro's identity normalizer must leave these Codex records opaque;
+        // Kiro's native normalizer must leave these Codex records opaque;
         // parsing with the live driver would incorrectly recover this text.
         let content = codex_rollout_with("live policy must not normalize this");
         assert!(!assistant_texts(&parse_transcript_with_driver(Some(live.as_ref()), &content)).is_empty());
@@ -771,11 +771,11 @@ mod tests {
     }
 
     #[test]
-    fn unregistered_kiro_normalizes_through_the_transcript_lookup() {
-        assert!(DriverRegistry::shared().require("kiro").is_err());
+    fn registered_kiro_normalizes_through_the_transcript_lookup() {
+        assert!(DriverRegistry::shared().require("kiro").is_ok());
         let driver = DriverRegistry::shared()
             .require_for_transcript("kiro")
-            .expect("guard-only kiro must resolve for retained transcript parsing");
+            .expect("registered kiro must resolve for retained transcript parsing");
         let jsonl = concat!(
             r#"{"id":"u","timestamp":"2026-12-03T17:31:13.158Z","payload":{"type":"user","content":[{"type":"text","text":"do the work"}]}}"#,
             "\n",

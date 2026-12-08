@@ -838,7 +838,7 @@ async fn terse_worker_output_instructions_reach_every_registered_driver_through_
     let registry = crate::driver::DriverRegistry::default();
     let mut slugs: Vec<&'static str> = registry.slugs().collect();
     slugs.sort_unstable();
-    assert_eq!(slugs, ["agy", "agy-3p", "claude", "codex", "grok"]);
+    assert_eq!(slugs, ["agy", "agy-3p", "claude", "codex", "grok", "kiro"]);
 
     for slug in slugs {
         let untreated = compose_terse_for_driver(slug, None, workspace.path()).await;
