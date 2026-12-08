@@ -90,6 +90,12 @@ pub trait WorkspaceProcessTable: Send + Sync {
     /// The caller's own pid, so the scan can protect it and its ancestors.
     fn own_pid(&self) -> i32;
 
+    /// Read one named environment variable of `pid`, if visible to the caller.
+    fn env_var(&self, pid: i32, key: &str) -> Option<String> {
+        let _ = (pid, key);
+        None
+    }
+
     /// Current time in microseconds since the Unix epoch, on the same clock
     /// as [`LiveProcess::start_micros`].
     fn now_micros(&self) -> u64 {
@@ -132,6 +138,12 @@ impl WorkspaceProcessTable for SystemWorkspaceProcessTable {
 
     fn own_pid(&self) -> i32 {
         std::process::id() as i32
+    }
+
+    fn env_var(&self, pid: i32, key: &str) -> Option<String> {
+        u32::try_from(pid)
+            .ok()
+            .and_then(|pid| crate::process_args::environment_value(pid, key))
     }
 }
 
