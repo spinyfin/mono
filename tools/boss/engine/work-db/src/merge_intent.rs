@@ -1107,17 +1107,33 @@ impl WorkDb {
         intent: &MergeIntent,
         current_head: Option<&str>,
     ) -> Result<Option<Vec<String>>> {
-        let (Some(approved), Some(current)) = (intent.approved_head_sha.as_deref(), current_head) else {
+        let conn = self.connect()?;
+        Self::merge_intent_head_chain_on(
+            &conn,
+            &intent.work_item_id,
+            &intent.requested_at,
+            intent.approved_head_sha.as_deref(),
+            current_head,
+        )
+    }
+
+    pub(crate) fn merge_intent_head_chain_on(
+        conn: &rusqlite::Connection,
+        work_item_id: &str,
+        requested_at: &str,
+        approved_head: Option<&str>,
+        current_head: Option<&str>,
+    ) -> Result<Option<Vec<String>>> {
+        let (Some(approved), Some(current)) = (approved_head, current_head) else {
             return Ok(None);
         };
         if approved == current {
             return Ok(Some(vec![approved.to_owned()]));
         }
-        let conn = self.connect()?;
         let mut hops: Vec<(String, String)> = Vec::new();
         let mut collect = |sql: &str, ci: bool| -> Result<()> {
             let mut stmt = conn.prepare(sql)?;
-            let rows = stmt.query_map(params![intent.work_item_id, intent.requested_at], |row| {
+            let rows = stmt.query_map(params![work_item_id, requested_at], |row| {
                 Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?))
             })?;
             for row in rows {

@@ -211,6 +211,8 @@ pub(crate) struct MergeBlockingSignals {
     pub trunk_intent: Option<TrunkIntentSummary>,
     #[builder(default)]
     pub has_active_conflict_resolution: bool,
+    #[builder(default)]
+    pub has_finished_conflict_resolution: bool,
     pub stopped_conflict_reason: Option<String>,
     #[builder(default)]
     pub has_github_ci_eviction: bool,
@@ -363,17 +365,10 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
          FROM conflict_resolutions cr
          LEFT JOIN tasks rt ON rt.id = cr.revision_task_id
          WHERE cr.work_item_id IN ({placeholders})
-           AND (cr.status IN ('pending', 'running')
-                OR (cr.status = 'succeeded' AND EXISTS (
-                    SELECT 1 FROM merge_intents mi JOIN tasks root ON root.id = mi.work_item_id
-                     WHERE mi.work_item_id = cr.work_item_id AND mi.pr_url = cr.pr_url
-                       AND mi.status = 'active'
-                       AND root.pr_head_sha = COALESCE(cr.head_sha_after, cr.head_sha_before)
-                )))
+           AND cr.status IN ('pending', 'running')
            AND (cr.revision_task_id IS NULL
                 OR (rt.deleted_at IS NULL AND rt.archived_at IS NULL
-                    AND (rt.status IN ('todo', 'active', 'in_review')
-                         OR (cr.status = 'succeeded' AND rt.status = 'done'))))
+                    AND rt.status IN ('todo', 'active', 'in_review')))
            AND NOT EXISTS (
                SELECT 1 FROM conflict_resolutions newer
                 WHERE newer.work_item_id = cr.work_item_id
@@ -396,6 +391,55 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
         }
     }
 
+    // A finished repair owns only its dequeue episode and the engine's
+    // subsequent head chain, until the standing request is resubmitted.
+    let finished_sql = format!(
+        "SELECT cr.work_item_id, cr.pr_url, mi.created_at,
+                COALESCE(cr.head_sha_after, cr.head_sha_before), root.pr_head_sha
+         FROM conflict_resolutions cr
+         JOIN merge_intents mi ON mi.work_item_id = cr.work_item_id AND mi.pr_url = cr.pr_url
+         JOIN tasks root ON root.id = mi.work_item_id
+         LEFT JOIN tasks rt ON rt.id = cr.revision_task_id
+         WHERE cr.work_item_id IN ({placeholders}) AND cr.status = 'succeeded'
+           AND mi.status = 'active'
+           AND (mi.last_dequeue_at IS NULL OR
+                (cr.finished_at IS NOT NULL AND CAST(cr.finished_at AS INTEGER) >= mi.last_dequeue_at))
+           AND (cr.revision_task_id IS NULL OR (rt.deleted_at IS NULL AND rt.archived_at IS NULL
+                AND rt.status IN ('todo', 'active', 'in_review', 'done')))
+           AND NOT EXISTS (SELECT 1 FROM conflict_resolutions newer
+                WHERE newer.work_item_id = cr.work_item_id AND newer.pr_url = cr.pr_url
+                  AND newer.event_source NOT IN ('speculative_predicted', 'ci_merge_rebase')
+                  AND newer.deferral_end_reason IS NULL
+                  AND newer.status IN ('failed', 'abandoned')
+                  AND (CAST(newer.created_at AS INTEGER) > CAST(cr.created_at AS INTEGER)
+                       OR (newer.created_at = cr.created_at AND newer.rowid > cr.rowid)))"
+    );
+    let mut stmt = conn.prepare(&finished_sql)?;
+    let rows = stmt.query_map(params_from_iter(ids.iter().copied()), |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, Option<String>>(4)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, pr, requested, repaired, current) = row?;
+        if pr_by_id.get(id.as_str()).copied() == Some(pr.as_str())
+            && crate::WorkDb::merge_intent_head_chain_on(
+                conn,
+                &id,
+                &requested,
+                repaired.as_deref(),
+                current.as_deref(),
+            )?
+            .is_some()
+        {
+            result.entry(id).or_default().has_finished_conflict_resolution = true;
+        }
+    }
+
     let stopped_sql = format!(
         "SELECT cr.work_item_id, cr.pr_url, cr.status, cr.failure_reason,
                 EXISTS (
@@ -405,14 +449,24 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
                        AND rt.created_via LIKE 'merge-conflict:%'
                        AND rt.deleted_at IS NULL
                        AND rt.archived_at IS NULL
-                       AND rt.status IN ('todo', 'active')
+                       AND rt.status IN ('todo', 'active', 'in_review', 'done')
                        AND (EXISTS (
                                 SELECT 1 FROM work_executions we
                                  WHERE we.work_item_id = rt.id
                                    AND we.kind = 'revision_implementation'
                                    AND we.status IN ('queued', 'ready', 'waiting_dependency', 'claimed', 'running', 'waiting_human')
                             )
-                            OR (rt.status = 'todo' AND rt.autostart != 0))
+                            OR (rt.status = 'todo' AND rt.autostart != 0)
+                            OR (rt.status IN ('active', 'in_review', 'done') AND EXISTS (
+                                SELECT 1 FROM work_executions we
+                                JOIN merge_intents mi ON mi.work_item_id = cr.work_item_id
+                                JOIN tasks root ON root.id = mi.work_item_id
+                                WHERE we.work_item_id = rt.id AND we.kind = 'revision_implementation'
+                                  AND we.status = 'completed' AND we.pr_head_after = root.pr_head_sha
+                                  AND mi.status = 'active' AND mi.pr_url = cr.pr_url
+                                  AND (root.merge_queue_state IS NULL OR root.merge_queue_state = 'resolving_conflicts')
+                                  AND (mi.last_dequeue_at IS NULL OR
+                                       CAST(we.finished_at AS INTEGER) >= mi.last_dequeue_at))))
                        AND (CAST(rt.created_at AS INTEGER) >= CAST(cr.created_at AS INTEGER)
                             OR CAST(rt.updated_at AS INTEGER) >= CAST(cr.created_at AS INTEGER))
                 )
@@ -566,14 +620,21 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
     //    already stopped (`failed` or non-superseded `abandoned`) without a
     //    newer active conflict revision.
     let is_resolving_conflict = task.merge_queue_state.as_deref() == Some(RESOLVING_MERGE_CONFLICT)
-        || (has_active_conflict_resolution
+        || ((has_active_conflict_resolution
+            || (!live_github_submission && signals.is_some_and(|s| s.has_finished_conflict_resolution)))
             && (is_pr_conflicting || is_conflict_blocked || is_trunk_conflict || has_github_conflict_eviction))
         || (is_conflict_blocked
             && stopped_conflict_reason.is_none()
             && task.has_in_progress_revision
             && !task.in_revision_blocked_only);
     if is_resolving_conflict {
-        return Some(resolving_conflict());
+        let standing_request = has_active_trunk_intent
+            || task
+                .merge_intent
+                .as_ref()
+                .is_some_and(|i| i.status == MERGE_INTENT_ACTIVE)
+            || task.merge_queue_state.as_deref() == Some(RESOLVING_MERGE_CONFLICT);
+        return Some(resolving_conflict(standing_request));
     }
 
     // 2. Trunk merge queue rejection / eviction states.
@@ -957,17 +1018,18 @@ fn annotate_older_head_detail(detail: &str, decided: &str, current: &str) -> Str
     format!("For older head {decided_short} (current head {current_short}): {detail}")
 }
 
-fn resolving_conflict() -> MergeBlockingState {
+fn resolving_conflict(standing_request: bool) -> MergeBlockingState {
     MergeBlockingState {
         kind: MERGE_BLOCKING_KIND_RESOLVING_CONFLICT.to_owned(),
         badge_label: "Resolving conflict".to_owned(),
         status_line: "Resolving merge conflict".to_owned(),
         tooltip: "Boss is handling this merge conflict automatically.".to_owned(),
         next_actor: Some(MERGE_NEXT_ACTOR_BOSS.to_owned()),
-        next_step: Some(
+        next_step: Some(if standing_request {
             "Nothing for you to do: Boss will retry the merge after the automatic resolution passes checks and review."
-                .to_owned(),
-        ),
+        } else {
+            "Boss is resolving the conflict automatically."
+        }.to_owned()),
         popover_title: None,
     }
 }
@@ -1221,6 +1283,7 @@ mod tests {
         let db = test_db();
         let (product_id, chore_id) = seed_review_chore(&db, "gh-conflict");
         set_pr_fields(&db, &chore_id, "success", "conflicting");
+        load_signals(&db.connect().unwrap(), &[(&chore_id, PR)]).unwrap();
 
         let item = get_chore(&db, &product_id, &chore_id);
         let blocking = item.merge_blocking_state.as_ref().unwrap();
@@ -1242,6 +1305,10 @@ mod tests {
         let blocking = item.merge_blocking_state.as_ref().unwrap();
         assert_eq!(blocking.kind, "resolving_conflict");
         assert_eq!(blocking.badge_label, "Resolving conflict");
+        assert_eq!(
+            blocking.next_step.as_deref(),
+            Some("Boss is resolving the conflict automatically.")
+        );
     }
 
     #[test]
@@ -1255,8 +1322,17 @@ mod tests {
         let db = test_db();
         let (product_id, chore_id) = seed_review_chore(&db, "conflict-revision-transition");
         db.record_merge_intent(&chore_id, PR, Some("old-head")).unwrap();
-        db.note_merge_intent_left_queue_at_head(&chore_id, PR, "merge_conflict", i64::MAX / 2, Some("old-head"))
-            .unwrap();
+        db.connect().unwrap().execute(
+            "UPDATE merge_intents SET created_at = CAST(strftime('%s','now') AS INTEGER) - 20 WHERE work_item_id = ?1",
+            [&chore_id]).unwrap();
+        db.note_merge_intent_left_queue_at_head(
+            &chore_id,
+            PR,
+            "merge_conflict",
+            crate::now_string().parse::<i64>().unwrap() - 10,
+            Some("old-head"),
+        )
+        .unwrap();
         let attempt = db
             .insert_conflict_resolution(ConflictResolutionInsertInput {
                 product_id: product_id.clone(),
@@ -1295,7 +1371,7 @@ mod tests {
         ] {
             let conn = db.connect().unwrap();
             conn.execute(
-                "UPDATE conflict_resolutions SET status = ?2, head_sha_after = 'new-head' WHERE id = ?1",
+                "UPDATE conflict_resolutions SET status = ?2, finished_at = strftime('%s','now'), head_sha_after = 'new-head' WHERE id = ?1",
                 rusqlite::params![attempt.id, attempt_status],
             )
             .unwrap();
@@ -1349,8 +1425,17 @@ mod tests {
         let db = test_db();
         let (product_id, chore_id) = seed_review_chore(&db, "replacement-conflict");
         db.record_merge_intent(&chore_id, PR, Some("head")).unwrap();
-        db.note_merge_intent_left_queue_at_head(&chore_id, PR, "merge_conflict", i64::MAX / 2, None)
-            .unwrap();
+        db.connect().unwrap().execute(
+            "UPDATE merge_intents SET created_at = CAST(strftime('%s','now') AS INTEGER) - 20 WHERE work_item_id = ?1",
+            [&chore_id]).unwrap();
+        db.note_merge_intent_left_queue_at_head(
+            &chore_id,
+            PR,
+            "merge_conflict",
+            crate::now_string().parse::<i64>().unwrap() - 10,
+            None,
+        )
+        .unwrap();
         db.connect()
             .unwrap()
             .execute(
@@ -1377,12 +1462,12 @@ mod tests {
                 &FakePrStateChecker::always(PrOpenState::Open),
             )
             .unwrap();
-        for status in ["todo", "active", "blocked"] {
+        for status in ["todo", "active", "completed", "in_review", "done", "blocked"] {
             db.connect()
                 .unwrap()
                 .execute(
                     "UPDATE tasks SET status = ?2, autostart = 1 WHERE id = ?1",
-                    rusqlite::params![revision.id, status],
+                    rusqlite::params![revision.id, if status == "completed" { "active" } else { status }],
                 )
                 .unwrap();
             if status == "active" {
@@ -1394,6 +1479,20 @@ mod tests {
                         .build(),
                 )
                 .unwrap();
+            }
+            if status == "completed" {
+                db.connect()
+                    .unwrap()
+                    .execute("UPDATE tasks SET pr_head_sha = 'head' WHERE id = ?1", [&chore_id])
+                    .unwrap();
+                db.connect()
+                    .unwrap()
+                    .execute(
+                        "UPDATE work_executions SET status = 'completed', pr_head_after = 'head',
+                     finished_at = strftime('%s','now') WHERE work_item_id = ?1",
+                        [&revision.id],
+                    )
+                    .unwrap();
             }
             let card = get_chore(&db, &product_id, &chore_id);
             assert_eq!(card.blocked_reason, None);
@@ -1413,15 +1512,21 @@ mod tests {
     fn successful_conflict_repair_requires_current_head_and_standing_request() {
         let db = test_db();
         let (product_id, chore_id) = seed_review_chore(&db, "repaired-conflict");
-        db.note_merge_intent_left_queue_at_head(&chore_id, PR, "merge_conflict", i64::MAX / 2, None)
-            .unwrap();
+        db.note_merge_intent_left_queue_at_head(
+            &chore_id,
+            PR,
+            "merge_conflict",
+            crate::now_string().parse::<i64>().unwrap() - 10,
+            None,
+        )
+        .unwrap();
         db.connect()
             .unwrap()
             .execute(
                 "INSERT INTO conflict_resolutions
                  (id, work_item_id, product_id, pr_url, pr_number, head_branch, base_branch,
-                  status, head_sha_after, created_at)
-                 VALUES ('crz_repaired', ?1, ?2, ?3, 2143, 'feat', 'main', 'succeeded', 'repaired-head', '100')",
+                  status, head_sha_after, created_at, finished_at)
+                 VALUES ('crz_repaired', ?1, ?2, ?3, 2143, 'feat', 'main', 'succeeded', 'repaired-head', strftime('%s','now'), strftime('%s','now'))",
                 rusqlite::params![chore_id, product_id, PR],
             )
             .unwrap();
@@ -1434,8 +1539,17 @@ mod tests {
         assert_eq!(kind(), rejected, "no request means no automatic merge retry");
 
         db.record_merge_intent(&chore_id, PR, Some("repaired-head")).unwrap();
-        db.note_merge_intent_left_queue_at_head(&chore_id, PR, "merge_conflict", i64::MAX / 2, None)
-            .unwrap();
+        db.connect().unwrap().execute(
+            "UPDATE merge_intents SET created_at = CAST(strftime('%s','now') AS INTEGER) - 20 WHERE work_item_id = ?1",
+            [&chore_id]).unwrap();
+        db.note_merge_intent_left_queue_at_head(
+            &chore_id,
+            PR,
+            "merge_conflict",
+            crate::now_string().parse::<i64>().unwrap() - 10,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             kind(),
             rejected,
@@ -1449,9 +1563,81 @@ mod tests {
             )
             .unwrap();
         assert_eq!(kind(), Some(MERGE_BLOCKING_KIND_RESOLVING_CONFLICT.to_owned()));
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE conflict_resolutions SET finished_at = NULL WHERE id = 'crz_repaired'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            kind(),
+            rejected,
+            "a repair without a finish timestamp cannot own the dequeue"
+        );
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE conflict_resolutions SET finished_at = strftime('%s','now') WHERE id = 'crz_repaired'",
+                [],
+            )
+            .unwrap();
 
-        db.record_merge_intent(&chore_id, PR, Some("repaired-head")).unwrap();
-        assert_eq!(kind(), None, "resubmission clears the old eviction and resolving state");
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO ci_remediations
+             (id, product_id, work_item_id, pr_url, pr_number, head_branch, head_sha_at_trigger,
+              head_sha_after, attempt_kind, consumes_budget, failed_checks, status, created_at, finished_at)
+             VALUES ('ci_after_conflict', ?1, ?2, ?3, 2143, 'feat', 'repaired-head',
+                     'ci-head', 'fix', 1, '[]', 'succeeded', strftime('%s','now'), strftime('%s','now'))",
+                rusqlite::params![product_id, chore_id, PR],
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute("UPDATE tasks SET pr_head_sha = 'ci-head' WHERE id = ?1", [&chore_id])
+            .unwrap();
+        assert_eq!(
+            kind(),
+            Some(MERGE_BLOCKING_KIND_RESOLVING_CONFLICT.to_owned()),
+            "a later automatic CI fix continues the conflict repair's head chain"
+        );
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET pr_head_sha = 'unrelated-head' WHERE id = ?1",
+                [&chore_id],
+            )
+            .unwrap();
+        assert_eq!(kind(), rejected, "an unrelated push does not continue the repair");
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET pr_head_sha = 'repaired-head' WHERE id = ?1",
+                [&chore_id],
+            )
+            .unwrap();
+        let intent = db.active_merge_intent(&chore_id, PR).unwrap().unwrap();
+        db.record_merge_intent_rearm(&intent.id, "repaired-head").unwrap();
+        assert_eq!(kind(), None, "automatic resubmission clears the resolving state");
+        db.connect()
+            .unwrap()
+            .execute("UPDATE tasks SET merge_queue_state = NULL WHERE id = ?1", [&chore_id])
+            .unwrap();
+        db.note_merge_intent_left_queue_at_head(
+            &chore_id,
+            PR,
+            "merge_conflict",
+            crate::now_string().parse::<i64>().unwrap() + 10,
+            Some("repaired-head"),
+        )
+        .unwrap();
+        assert_eq!(
+            kind(),
+            rejected,
+            "an older repair cannot own a later eviction of the same head"
+        );
     }
 
     #[test]
