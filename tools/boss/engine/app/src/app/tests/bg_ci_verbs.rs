@@ -112,6 +112,7 @@ fn bk_failure(name: &str, job_id: &str) -> RequiredCheckFailure {
 
 fn bk_build(jobs: Vec<BuildkiteJob>) -> BuildkiteBuild {
     BuildkiteBuild {
+        commit: "fixture-head".into(),
         number: 500,
         branch: "boss/exec_test".into(),
         state: "failed".into(),
