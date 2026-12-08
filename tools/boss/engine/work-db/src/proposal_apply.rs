@@ -3,10 +3,9 @@
 //! Implementation task 5 of `worker-proposal-api-replace-fragile-worker-to-engine-seams.md`
 //! ("Apply pipeline: auto-apply kinds") built a policy table plus
 //! synchronous appliers for `attention`, `effort_escalation`, `blocked`, and
-//! `deferred_scope` — each writing the same `work_attention_items` rows
-//! today's marker detectors write (`boss_engine::completion::WorkerCompletionHandler::file_worker_signal_attention`,
-//! `boss_engine::completion::WorkerCompletionHandler::record_deferred_scope_item`),
-//! so a submitted proposal and its effect are the same event.
+//! `deferred_scope` — each writing `work_attention_items` rows directly in
+//! the submission transaction so a submitted proposal and its effect are
+//! the same event.
 //!
 //! Implementation task 6 ("Apply pipeline: gated `followup_task` + verified
 //! `automation_outcome` / `pr_created`") extends this same module:
@@ -48,9 +47,8 @@
 //! transaction, and doing so would try to re-lock `WorkDb`'s single shared
 //! connection from inside the transaction that already holds it — a
 //! guaranteed deadlock (see [`WorkDb::connect`]'s own docs). So that line is
-//! appended best-effort just after the transaction commits, mirroring
-//! `record_deferred_scope_item`'s existing precedent of treating the audit
-//! line as non-fatal.
+//! appended best-effort just after the transaction commits, treating an
+//! audit-line write failure as non-fatal.
 
 use rusqlite::{OptionalExtension, Transaction};
 
@@ -708,10 +706,8 @@ fn apply_attention(tx: &Transaction<'_>, execution_id: &str, payload_json: &str)
     create_attention_item_row(tx, execution_id, &kind, &payload.title, payload.body_markdown)
 }
 
-/// `effort_escalation` proposals auto-apply the same as the legacy
-/// `[effort-escalation]` marker path
-/// (`boss_engine::completion::WorkerCompletionHandler::file_worker_signal_attention`):
-/// a `worker_escalation`-kind attention item. Filing that (unresolved) row
+/// `effort_escalation` proposals auto-apply by filing a
+/// `worker_escalation`-kind attention item. Filing that (unresolved) row
 /// is the entire "auto-nudge pause" mechanism —
 /// `boss_engine::completion::WorkerCompletionHandler::unresolved_worker_signal_reason`
 /// re-derives the pause reactively from `work_attention_items`, so there is
@@ -755,9 +751,9 @@ fn apply_effort_escalation(
     Ok(outcome)
 }
 
-/// `blocked` proposals auto-apply the same as the legacy `[blocked]` marker
-/// path: a `worker_blocked`-kind attention item, pausing the auto-nudge loop
-/// the same reactive way `effort_escalation` does.
+/// `blocked` proposals auto-apply by filing a `worker_blocked`-kind
+/// attention item, pausing the auto-nudge loop the same reactive way
+/// `effort_escalation` does.
 fn apply_blocked(
     tx: &Transaction<'_>,
     execution_id: &str,
@@ -821,22 +817,19 @@ fn apply_wait(tx: &Transaction<'_>, execution_id: &str, payload_json: &str, prop
     })
 }
 
-/// `deferred_scope` proposals auto-apply the same two effects
-/// `boss_engine::completion::WorkerCompletionHandler::record_deferred_scope_item`
-/// writes for the legacy `[deferred-scope]` marker: a `deferred_scope`-kind
+/// `deferred_scope` proposals auto-apply two effects: a `deferred_scope`-kind
 /// attention item (in-transaction, atomic with the proposal row) carrying
 /// the verbatim `[deferred-scope] summary="…" reason="…"` marker line —
-/// exactly what [`crate::deferred_scope::detect_deferred_scope_items`]
-/// scans `body_markdown` for — plus a durable
+/// what [`crate::deferred_scope::detect_deferred_scope_items`] parses from
+/// `body_markdown` — plus a durable
 /// `[deferred-scope] epoch …: summary="…" reason="…"` audit line appended to
 /// the work item's description (best-effort, after commit — see the module
-/// doc). Embedding the real marker line (rather than free prose) is what
-/// lets [`crate::workitems::WorkDb::create_task_from_deferred_scope_attention`]
-/// recover the real summary/reason, keeps the macOS
+/// doc). Embedding the formatted marker line (rather than free prose) lets
+/// [`crate::workitems::WorkDb::create_task_from_deferred_scope_attention`]
+/// recover the summary/reason, keeps the macOS
 /// `DeferredScopeAttentionPresentation.parseMarker` badge readable, and
-/// restores the legacy detectors' content-keyed dedup
-/// (`body_markdown.contains(&marker_line)`) across the marker/proposal
-/// transition period.
+/// enables content-keyed dedup (`body_markdown.contains(&marker_line)`)
+/// against already-recorded deferred-scope items.
 ///
 /// `payload.summary`/`payload.reason` cannot contain `"` or a newline —
 /// `boss_engine_proposal_validation::validate_payload` rejects those for

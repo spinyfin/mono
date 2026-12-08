@@ -12,11 +12,11 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
          stage_followup_task_in_transaction upserts each proposed follow-up into the \
          originating task's `followup` attention group at submission time. At completion, \
          reconcile_task_followups still reads the engine-owned structured-output artifact \
-         as a counted fallback (worker_proposals.fallback_hit.followup_task) for entries a \
-         proposal did not already cover. Transcript `FOLLOWUPS:` blocks and the LLM \
-         extraction backstop are not used. DEFAULT OFF: enable per operator once the \
-         proposal path is validated in staging; this flag only gates prompt teaching and \
-         does not re-enable transcript scanning.",
+         as a fallback for entries a proposal did not already cover, incrementing \
+         `worker_proposals.fallback_hit.followup_task` when this seam is enabled. Transcript \
+         `FOLLOWUPS:` blocks and the LLM extraction backstop are not used. DEFAULT OFF: \
+         enable per operator once the proposal path is validated in staging; this flag gates \
+         both the prompt teaching and the fallback-hit counter.",
     category: "attentions",
     default_enabled: false,
     capability_id: None,

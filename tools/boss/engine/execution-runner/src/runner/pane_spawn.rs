@@ -1164,8 +1164,7 @@ impl ExecutionRunner for PaneSpawnRunner {
         let editorial_enabled = self.feature_flags.is_enabled("editorial_controls");
         // `worker_proposals` is the master gate for every proposal-backed seam;
         // each per-seam flag gates its own prompt instructions (`boss propose`
-        // verbs). Transcript signal, deferred-scope, and follow-up block
-        // scanning are no longer performed on the engine read path.
+        // verbs).
         let worker_signal_proposals_seam_enabled = self.feature_flags.is_enabled("worker_proposals")
             && self.feature_flags.is_enabled("worker_signal_proposals_seam");
         let deferred_scope_proposals_seam_enabled = self.feature_flags.is_enabled("worker_proposals")

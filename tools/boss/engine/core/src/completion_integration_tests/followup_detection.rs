@@ -223,6 +223,52 @@ async fn followup_artifact_lands_when_no_proposal_exists_and_counts_the_hit() {
 }
 
 #[tokio::test]
+async fn followup_artifact_lands_with_seam_off_without_counting_fallback_hit() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, product_id, chore_id, execution_id) = fixture(workspace.path());
+    let out_dir = tempdir().unwrap();
+    write_followups_artifact(
+        out_dir.path(),
+        &execution_id,
+        r#"[{"proposed_name":"Add retry to the X client","proposed_description":"bounded retry with jitter"}]"#,
+    );
+
+    let flags_dir = tempdir().unwrap();
+    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+        flags_dir.path().join("feature-flags.toml"),
+    ));
+    flags.load().unwrap();
+    let metrics = Arc::new(Registry::new());
+    register_metrics(&metrics);
+
+    let detector = StubPrDetector::ok(Some("https://github.com/foo/bar/pull/42"));
+    let TestHarness { handler, .. } = engine_harness(db.clone(), detector);
+    let handler = handler
+        .with_feature_flags(flags)
+        .with_metrics(metrics.clone())
+        .with_structured_output_dir(out_dir.path().to_path_buf());
+
+    handler.on_stop(&execution_id).await;
+
+    let groups = db
+        .list_attention_groups(&product_id, None, Some(&chore_id), Some("followup"), None)
+        .unwrap();
+    assert_eq!(groups.len(), 1, "expected exactly one followup group; got {groups:?}");
+    let members = db.list_attentions_for_group(&groups[0].id).unwrap();
+    assert_eq!(
+        members.len(),
+        1,
+        "with the seam off, the structured-output artifact must still be reconciled; \
+         got {members:?}",
+    );
+    assert_eq!(
+        metrics.counter_value("worker_proposals.fallback_hit.followup_task"),
+        Some(0),
+        "with the seam off, reconciling the artifact must not increment the fallback-hit counter",
+    );
+}
+
+#[tokio::test]
 async fn followup_transcript_sentinel_is_not_reconciled() {
     let workspace = tempdir().unwrap();
     let (_dir, db, product_id, chore_id, execution_id) = fixture(workspace.path());

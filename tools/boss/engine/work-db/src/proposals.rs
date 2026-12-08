@@ -774,10 +774,6 @@ impl WorkDb {
     /// Every proposal of `kind` filed against `execution_id` specifically
     /// (not the whole work item — see [`Self::list_worker_proposals_for_work_item`]
     /// for that), newest first.
-    ///
-    /// Used by `WorkerCompletionHandler::execution_has_worker_signal_proposal` in core completion
-    /// to compare a legacy marker's content against what was actually
-    /// proposed, rather than skipping on kind alone.
     pub fn list_worker_proposals_for_execution(
         &self,
         execution_id: &str,

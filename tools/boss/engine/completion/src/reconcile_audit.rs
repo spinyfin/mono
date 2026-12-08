@@ -44,8 +44,7 @@ pub fn append_parking_audit(
 }
 
 /// Append `line` verbatim to `work_item_id`'s description for description-trail
-/// writers such as [`crate::WorkerCompletionHandler::record_deferred_scope_item`].
-/// [`WorkDb::append_work_item_description_line`] owns the update so
+/// writers. [`WorkDb::append_work_item_description_line`] owns the update so
 /// the proposal path can append its post-commit line without calling back
 /// into engine core.
 pub fn append_description_line(work_db: &WorkDb, work_item_id: &str, line: &str) -> anyhow::Result<()> {
