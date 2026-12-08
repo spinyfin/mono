@@ -775,9 +775,9 @@ async fn duplicate_head_review_with_no_findings_records_completed_clean() {
     let (_dir, db, _product_id, chore_id, pr_review_exec_a, _pr_url) =
         pr_review_exec_fixture(workspace.path(), Some(&json_a));
 
-    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
-        .handler
-        .with_pr_state_checker(open_pr_checker());
+    let harness = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let publisher = harness.publisher.clone();
+    let handler = harness.handler.with_pr_state_checker(open_pr_checker());
 
     let outcome_a = handler.on_stop(&pr_review_exec_a).await;
     assert!(
@@ -832,6 +832,8 @@ async fn duplicate_head_review_with_no_findings_records_completed_clean() {
         matches!(outcome_b, StopOutcome::ReviewPassCompleted { .. }),
         "a clean duplicate-head pass must not mint a revision; got {outcome_b:?}",
     );
+
+    assert_eq!(*publisher.pr_reconcile_requests.lock().await, [pr_url.to_owned()]);
 
     let verdict_b = db
         .review_verdict_for_execution(&pr_review_exec_b.id)

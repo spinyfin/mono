@@ -240,6 +240,7 @@ async fn the_broker_publisher_tags_each_push_with_its_class_and_counts_it() {
     let seeded = seeded().await;
     let publisher = BrokerExecutionPublisher::builder()
         .work_db(seeded.state.work_db.clone())
+        .event_bus(seeded.state.event_bus.clone())
         .topic_broker(seeded.state.topic_broker.clone())
         .work_revision(seeded.state.work_revision.clone())
         .metrics(seeded.state.metrics.clone())
@@ -501,4 +502,23 @@ fn a_different_kind_of_topic_event_still_replaces_the_pending_one() {
             ..
         }
     ));
+}
+
+#[tokio::test]
+async fn execution_publisher_requests_the_named_pr_without_a_board_poll() {
+    use boss_event_bus::{Event, EventKind, TopicFilter};
+    let seeded = seeded().await;
+    let mut requests = seeded
+        .state
+        .event_bus
+        .subscribe(TopicFilter::kind(EventKind::PrReconcileRequested));
+    seeded
+        .state
+        .publisher
+        .request_pr_reconcile("https://github.com/spinyfin/mono/pull/4415")
+        .await;
+    assert!(
+        matches!(requests.recv().await, Some(Event::PrReconcileRequested { pr_url })
+        if pr_url == "https://github.com/spinyfin/mono/pull/4415")
+    );
 }

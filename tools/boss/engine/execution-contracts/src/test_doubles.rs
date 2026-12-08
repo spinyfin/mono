@@ -571,6 +571,7 @@ pub struct RecordingPublisher {
     /// `publish_work_item_runtime_changed` (runtime-class invalidations).
     pub runtime_events: Mutex<Vec<(String, String, String)>>,
     pub typed_events: Mutex<Vec<(String, FrontendEvent)>>,
+    pub pr_reconcile_requests: Mutex<Vec<String>>,
 }
 
 impl RecordingPublisher {
@@ -648,6 +649,10 @@ impl RecordingPublisher {
 
 #[async_trait]
 impl ExecutionPublisher for RecordingPublisher {
+    async fn request_pr_reconcile(&self, pr_url: &str) {
+        self.pr_reconcile_requests.lock().await.push(pr_url.to_owned());
+    }
+
     async fn publish(&self, execution_id: &str, work_item_id: &str, status: &str, reason: &str) {
         self.publish_calls.lock().await.push((
             execution_id.to_owned(),

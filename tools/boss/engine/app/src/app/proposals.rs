@@ -1296,6 +1296,13 @@ impl Accepted {
                 match created {
                     Ok(Ok(applied)) => {
                         publisher.publish_attention_batch(&applied.attentions).await;
+                        if let Some(candidate) = &applied.changed_pr {
+                            boss_engine_runtime::review_verdict_apply_sweep::notify_review_readiness_changed(
+                                publisher.as_ref(),
+                                candidate,
+                            )
+                            .await;
+                        }
                         if applied.remediation_id.is_some() {
                             publisher.kick_scheduler();
                         }

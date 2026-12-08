@@ -229,6 +229,10 @@ pub trait ExecutionPublisher: Send + Sync {
     /// overrides this.
     fn kick_scheduler(&self) {}
 
+    /// Reconcile this PR after a local write changes merge readiness. The
+    /// poller still probes GitHub and enforces every check and review gate.
+    async fn request_pr_reconcile(&self, _pr_url: &str) {}
+
     /// Whether the family rooted at `family_root_id` is in the treatment arm of
     /// the experiment `experiment_key` right now. Read-only: it resolves the
     /// same decision the engine's other experiment consumers use, including the

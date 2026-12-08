@@ -1176,6 +1176,9 @@ async fn run_declared_delivery_post_effects(
         )
         .await;
     }
+    // Admission may have released the revision's review hold (including a
+    // no-op review). Reconcile after that write, not only at publication.
+    publisher.request_pr_reconcile(pr_url).await;
     super::pr_transition::fill_ci_repair_bandaid_for_execution(work_db, branch_verifier, execution, pr_url).await;
     run_declared_delivery_doc_link_detection(
         work_db,

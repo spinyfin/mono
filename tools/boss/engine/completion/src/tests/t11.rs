@@ -786,3 +786,118 @@ async fn automation_outcome_proposals_first_flag_off_matches_pre_migration_behav
 
 #[path = "remote_release.rs"]
 mod remote_release;
+
+#[tokio::test]
+async fn batch_verdict_applied_before_finalization_requests_reconcile_after_completion() {
+    use boss_protocol::{
+        ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase, ReviewClassification, ReviewLanguageBucket,
+        ReviewProfile,
+    };
+
+    let workspace = tempdir().unwrap();
+    let pr_url = "https://github.com/spinyfin/mono/pull/88";
+    let legacy_json = clean_review_result_json(pr_url);
+    let (_dir, db, _product_id, chore_id, execution_id, _) =
+        pr_review_exec_fixture(workspace.path(), Some(&legacy_json));
+    let classification = ReviewClassification::builder()
+        .changed_files(vec!["src/lib.rs".to_owned()])
+        .complexity_flags(vec![])
+        .has_production_code(true)
+        .metadata_missing(vec![])
+        .production_languages(vec![ReviewLanguageBucket::Rust])
+        .profile(ReviewProfile::Light)
+        .subsystem_buckets(vec!["src".to_owned()])
+        .build();
+    let (batch, members) = db
+        .create_review_batch(
+            crate::work::ReviewBatchCreateInput::builder()
+                .cycle_root_id(chore_id.clone())
+                .base_sha("base-sha")
+                .classification(classification)
+                .phase(ReviewBatchPhase::PreMerge)
+                .pr_number(88)
+                .pr_url(pr_url)
+                .target_sha("head-sha")
+                .build(),
+            &[crate::work::ReviewBatchMemberCreateInput::builder()
+                .attempt(1)
+                .provider_effort("medium")
+                .requested_driver("claude")
+                .resolved_model("test-model")
+                .role(ReviewBatchMemberRole::Supervisor)
+                .status(ReviewBatchMemberStatus::Pending)
+                .execution_id(execution_id.clone())
+                .build()],
+        )
+        .unwrap();
+
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE pr_review_batches SET status = 'supervising' WHERE id = ?1",
+            [&batch.id],
+        )
+        .unwrap();
+    let payload = serde_json::json!({
+        "batch_id": batch.id,
+        "verdict": {
+            "batch_id": batch.id, "pr_url": pr_url, "target_sha": "head-sha",
+            "phase": "pre_merge", "summary": "Clean.", "revision_warranted": false,
+            "findings": [], "contradictions": []
+        }
+    });
+    let proposal = db
+        .submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+            execution_id: &execution_id,
+            work_item_id: &chore_id,
+            kind: boss_protocol::ProposalKind::ReviewVerdict,
+            payload_json: &payload.to_string(),
+            idempotency_key: "verdict-before-finalization",
+        })
+        .unwrap()
+        .unwrap()
+        .proposal;
+    let observe = || {
+        let inputs = db.review_verdict_comparison(&proposal.id).unwrap();
+        crate::work::ReviewVerdictObservation {
+            head_observation_generation: db.pr_head_observation_generation(&inputs.cycle_root_id).unwrap(),
+            inputs,
+            freshness: Some(crate::work::PreMergeTargetFreshness::Current),
+            deletions: Some(vec![]),
+            revision_gate_bar: Default::default(),
+        }
+    };
+    let applied = db
+        .apply_observed_review_verdict_proposal_reporting(&proposal.id, open_pr_checker().as_ref(), observe())
+        .unwrap();
+    assert!(applied.changed_pr.is_some());
+    assert_eq!(
+        db.get_execution(&execution_id).unwrap().status,
+        ExecutionStatus::Running
+    );
+    assert_eq!(db.review_batch_members(&batch.id).unwrap()[0].id, members[0].id);
+    let harness = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    assert!(harness.publisher.pr_reconcile_requests.lock().await.is_empty());
+    assert!(matches!(
+        harness
+            .handler
+            .finalize_accepted_review_batch_member(&execution_id)
+            .await,
+        Some(StopOutcome::ReviewPassCompleted { .. })
+    ));
+    assert_eq!(
+        db.get_execution(&execution_id).unwrap().status,
+        ExecutionStatus::Completed
+    );
+    assert_eq!(
+        *harness.publisher.pr_reconcile_requests.lock().await,
+        [pr_url.to_owned()]
+    );
+    let reapplied = db
+        .apply_observed_review_verdict_proposal_reporting(&proposal.id, open_pr_checker().as_ref(), observe())
+        .unwrap();
+    assert!(
+        reapplied.changed_pr.is_none(),
+        "a later apply cannot supply the missing wakeup"
+    );
+}

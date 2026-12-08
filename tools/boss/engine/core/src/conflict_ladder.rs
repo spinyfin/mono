@@ -1491,6 +1491,8 @@ async fn retire_attempt_at_rung(
             .await;
     }
 
+    publisher.request_pr_reconcile(&candidate.pr_url).await;
+
     // Broadcast the parent status change only when it actually transitioned
     // (blocked → in_review). Mirrors `on_resolved`.
     if task_transitioned {

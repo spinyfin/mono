@@ -1762,6 +1762,7 @@ impl WorkerCompletionHandler {
             trigger,
             "pr_review pass finalised; producing task advanced to in_review",
         );
+        self.publisher.request_pr_reconcile(&pr_url).await;
         StopOutcome::ReviewPassCompleted { pr_url }
     }
 
@@ -1894,6 +1895,7 @@ impl WorkerCompletionHandler {
                 return StopOutcome::DbError;
             }
         }
+        self.publisher.request_pr_reconcile(&batch.pr_url).await;
         self.finish_worker_teardown(
             &execution.id,
             &execution.work_item_id,

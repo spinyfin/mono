@@ -11,6 +11,7 @@ use boss_feature_flags::{
 fn publisher_for(state: &Arc<ServerState>) -> BrokerExecutionPublisher {
     BrokerExecutionPublisher::builder()
         .work_db(state.work_db.clone())
+        .event_bus(state.event_bus.clone())
         .topic_broker(state.topic_broker.clone())
         .work_revision(state.work_revision.clone())
         .metrics(state.metrics.clone())
