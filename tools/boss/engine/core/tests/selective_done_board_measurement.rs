@@ -14,17 +14,17 @@
 //! - Realistic ~600-byte descriptions per card + dependencies from open cards
 //!   to hidden Earlier prerequisites.
 //!
-//! Run with `--test_output=all` to inspect the measured payload sizes and
+//! Run with `--test_arg=--nocapture --test_output=all` to inspect the measured payload sizes and
 //! latencies:
-//!   bazel test //tools/boss/engine/core:selective_done_board_measurement_test --test_output=all
+//!   bazel test //tools/boss/engine/core:selective_done_board_measurement_test --test_arg=--nocapture --test_output=all
 
 use std::time::Instant;
 
 use anyhow::{Result, anyhow};
 use boss_client::BossClient;
 use boss_protocol::{
-    AddDependencyInput, CreateProductInput, CreateProjectInput, DONE_BUCKET_EARLIER, DONE_BUCKET_MERGING,
-    DONE_BUCKET_TODAY, DoneSectionSelection, FrontendEvent, FrontendRequest, WorkItem,
+    AddDependencyInput, CreateProductInput, CreateProjectInput, DONE_BUCKET_EARLIER, DONE_BUCKET_LAST_WEEK,
+    DONE_BUCKET_MERGING, DONE_BUCKET_TODAY, DoneSectionSelection, FrontendEvent, FrontendRequest, WorkItem,
 };
 
 mod common;
@@ -318,10 +318,11 @@ async fn measure_full_vs_selective_2700_done_row_board() -> Result<()> {
             product_id: product.id.clone(),
             fetch_seq: Some(5),
             delta: false,
-            done_sections: Some(sel_with_earlier),
+            done_sections: Some(sel_with_earlier.clone()),
         })
         .await?;
     let exp_ms = t_exp.elapsed().as_secs_f64() * 1000.0;
+    let exp_bytes = serde_json::to_vec(&expanded_reply)?.len();
     let FrontendEvent::WorkTree {
         tasks: exp_tasks,
         chores: exp_chores,
@@ -338,7 +339,36 @@ async fn measure_full_vs_selective_2700_done_row_board() -> Result<()> {
          full={{cards={full_cards}, bytes={full_bytes}, ms={full_ms:.1}}} \
          selective={{cards={sel_cards}, bytes={sel_bytes}, ms={sel_ms:.1}, reduction={reduction_pct:.1}%}} \
          collapsed_move_delta={{bytes={delta_bytes}, ms={delta_ms:.1}}} \
-         expanded_earlier={{cards=2541, ms={exp_ms:.1}}}"
+         expanded_earlier={{cards=2541, bytes={exp_bytes}, ms={exp_ms:.1}}}"
     );
+    // Measure both historical sections expanded, then the complete history.
+    let mut expanded = sel_with_earlier;
+    expanded.expanded_buckets.insert(DONE_BUCKET_LAST_WEEK.into());
+    for (fetch_seq, label, expected_cards) in [(6, "earlier_and_last_week", 2_665), (7, "all_done", 2_725)] {
+        if fetch_seq == 7 {
+            expanded
+                .expanded_buckets
+                .extend(expanded.recency_buckets.iter().map(|bucket| bucket.id.clone()));
+        }
+        let start = Instant::now();
+        let reply = client
+            .send_request(&FrontendRequest::GetWorkTree {
+                product_id: product.id.clone(),
+                fetch_seq: Some(fetch_seq),
+                delta: false,
+                done_sections: Some(expanded.clone()),
+            })
+            .await?;
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let bytes = serde_json::to_vec(&reply)?.len();
+        let FrontendEvent::WorkTree { tasks, chores, .. } = reply else {
+            return Err(anyhow!("expected expanded history WorkTree"));
+        };
+        let cards = tasks.len() + chores.len();
+        assert_eq!(cards, expected_cards);
+        eprintln!(
+            "selective_done_board_measurement expanded_{label}={{cards={cards}, bytes={bytes}, ms={elapsed_ms:.1}}}"
+        );
+    }
     Ok(())
 }

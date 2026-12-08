@@ -65,8 +65,10 @@ extension ChatViewModel {
         case .coordinatorChatResult(let outcome, let requestId):
             coordinatorChat.apply(outcome, requestId: requestId)
         case .workItemRevealed(let id, let requestId):
+            if let requestId { producedTaskRevealRequestByID.removeValue(forKey: requestId) }
             coordinatorChat.noteRevealSucceeded(id: id, requestId: requestId)
         case .workItemRevealAmbiguous(_, let message, let candidates, let requestId):
+            if let requestId { producedTaskRevealRequestByID.removeValue(forKey: requestId) }
             coordinatorChat.noteRevealAmbiguous(message: message, candidates: candidates, requestId: requestId)
         case .resyncRequired:
             handleResyncRequired() // socket never went down; see ChatViewModel+ResyncRefetch.swift
@@ -100,6 +102,10 @@ extension ChatViewModel {
             engine.resetConnectTreeClaims()
             // No reply is coming for a read the dropped connection carried.
             resetBoardReadFences()
+            appliedWorkTreeSequenceByProductID.removeAll()
+            repositoryHistoryByProductID.removeAll()
+            repositoryHistoryRequestedAt.removeAll()
+            producedTaskRevealRequestByID.removeAll()
             updateBoardLoad { $0.noteDisconnected() }
             disconnectOffsiteBackupEdit()
             if engine.hasUnsentAction(kind: "recreate_coordinator") {
@@ -208,15 +214,42 @@ extension ChatViewModel {
             if currentSelectedProductID == nil, let first = activeProducts.first {
                 self.selectedWorkProductID = first.id
                 persistSelectedProductID(first.id)
+                updateDoneHistoryRequirement()
                 engine.sendGetWorkTree(productId: first.id, flow: .coldStart)
             }
             refreshWorkSubscriptions()
         case .projectsList(let productId, let projects):
             selectionHistory.pruneProjects(productID: productId, validIDs: Set(projects.filter { $0.status != "archived" }.map(\.id)))
             projectsByProductID[productId] = projects.sorted(by: projectSort)
-        case .workTree(let product, let projects, let tasks, let chores, let taskRuntimes, let dependencies, let ideas, let attentionItems, let attentionGroups, let attentionMembers, let plannerRuns, let requestID, let revision):
+        case .workTree(let product, let projects, let tasks, let chores, let taskRuntimes, let dependencies, let ideas, let attentionItems, let attentionGroups, let attentionMembers, let plannerRuns, let requestID, let revision, let doneMetadata):
+            if let urls = doneMetadata.repositoryURLs {
+                repositoryHistoryByProductID[product.id] = urls
+                return
+            }
             guard acceptWorkTree(productID: product.id, requestID: requestID, revision: revision) else { return }
+            guard acceptDoneSelection(doneMetadata, productID: product.id) else { return }
+            if doneMetadata.countsOnly,
+               let base = doneMetadata.deltaBaseSequence,
+               appliedWorkTreeSequenceByProductID[product.id] != base {
+                if product.id == currentSelectedProductID {
+                    engine.sendGetWorkTree(productId: product.id, flow: .itemRefetch, delta: false)
+                }
+                return
+            }
+            if let sequence = doneMetadata.deltaSequence {
+                appliedWorkTreeSequenceByProductID[product.id] = sequence
+            } else {
+                appliedWorkTreeSequenceByProductID.removeValue(forKey: product.id)
+            }
             updateBoardLoad { $0.noteSnapshot(product.id) }
+            applyDoneMetadata(doneMetadata, productID: product.id)
+            workErrorMessage = nil
+            if doneMetadata.countsOnly {
+                finishDoneRevealLoad(productID: product.id)
+                finishPendingDoneReveal(productID: product.id)
+                drainRuntimePatchesAfterWorkTree(productID: product.id)
+                return
+            }
             applyWorkTree(
                 product: product,
                 projects: projects,
@@ -230,6 +263,7 @@ extension ChatViewModel {
                 attentionMembers: attentionMembers,
                 plannerRuns: plannerRuns
             )
+            drainRuntimePatchesAfterWorkTree(productID: product.id)
         case .boardPopulationProgress(let productId, let phase, let stage, let elapsedMs, let items, _):
             // `done` follows the snapshot frame, so only the stages describe a wait.
             guard phase != "done" else { break }
@@ -273,6 +307,7 @@ extension ChatViewModel {
                 return
             }
             if coordinatorChat.handleRequestError(message, requestId: requestId) { return }
+            if settleProducedTaskRevealError(message: message, requestId: requestId) { return }
             if settleGatekeeperRequestError(message: message, requestId: requestId) { return }
             if receiveTokenUsageError(message: message, requestId: requestId) { return }
             if navigatorReviewGuides.fail(message: message, requestID: requestId) { return }
@@ -419,6 +454,7 @@ extension ChatViewModel {
             if let requestId { reviewTerminalVM.fail(message, requestID: requestId) }
             if liveWorkerStates.finishCheck(requestID: requestId, error: message) { return }
             if coordinatorChat.handleRequestError(message, requestId: requestId) { return }
+            if settleProducedTaskRevealError(message: message, requestId: requestId) { return }
             if settleGatekeeperRequestError(message: message, requestId: requestId) { return }
             if receiveTokenUsageError(message: message, requestId: requestId) { return }
             if navigatorReviewGuides.fail(message: message, requestID: requestId) { return }

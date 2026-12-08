@@ -392,6 +392,14 @@ struct ContentView: View {
                     )
                 }
             )
+            .onAppear {
+                switch request.kind {
+                case .task(let productID, _), .chore(let productID):
+                    model.loadRepositoryHistoryIfNeeded(productID: productID)
+                case .product, .project:
+                    break
+                }
+            }
         }
         .sheet(item: $model.pendingParkRequest) { request in
             ParkWorkItemSheet(

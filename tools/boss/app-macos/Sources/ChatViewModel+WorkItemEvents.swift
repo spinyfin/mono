@@ -98,17 +98,12 @@ extension ChatViewModel {
         // the next render uses real boardColumn values — no visible flicker.
         reconcileOptimisticOverrides(from: tasks + chores)
         reconcileCIFailureBadges(from: tasks + chores)
+        finishDoneRevealLoad(productID: product.id)
         reconcileWorkSelection()
         reconcileNavigatorSelection()
         refreshWorkSubscriptions()
         workErrorMessage = nil
-        if let pending = pendingRevealScrollID, revealProductID == product.id {
-            pendingRevealScrollID = nil
-            reconcileProjectFilterForReveal(
-                pending, hadProjectFilter: pendingRevealReconcilesProjectFilter)
-            pendingRevealReconcilesProjectFilter = false
-            prepareReveal(pending)
-        }
+        finishPendingDoneReveal(productID: product.id)
         recordPopulationApplyBurst(
             context: popCtx,
             applyStartNanos: popApplyStartNanos,
@@ -260,7 +255,11 @@ extension ChatViewModel {
             // updated task, so a second round-trip is unnecessary.
             let isChore: Bool
             if case .chore = item { isChore = true } else { isChore = false }
-            applyIncrementalTaskUpdate(updatedTask, isChore: isChore)
+            if shouldOmitDoneTask(updatedTask) {
+                scheduleWorkTreeRefetch(productID: updatedTask.productID, flow: .itemRefetch)
+            } else {
+                applyIncrementalTaskUpdate(updatedTask, isChore: isChore)
+            }
             recordOperatorAnswerReplyApplied(taskID: updatedTask.id)
             reconcileNavigatorSelection()
             // Reconcile optimistic overrides now that the local store reflects

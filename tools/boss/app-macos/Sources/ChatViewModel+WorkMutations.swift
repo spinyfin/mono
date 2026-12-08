@@ -131,6 +131,7 @@ extension ChatViewModel {
         guard products.contains(where: { $0.id == productID }) else {
             return []
         }
+        let history = repositoryHistoryByProductID[productID] ?? []
         var seen: Set<String> = []
         var result: [String] = []
         let productDefault = products
@@ -142,6 +143,7 @@ extension ChatViewModel {
             result.append(productDefault)
         }
         var rest: [String] = []
+        for url in history where seen.insert(url).inserted { rest.append(url) }
         let projects = projectsByProductID[productID] ?? []
         for project in projects {
             for task in tasksByProjectID[project.id] ?? [] {

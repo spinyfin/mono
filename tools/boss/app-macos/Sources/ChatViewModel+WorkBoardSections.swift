@@ -182,109 +182,7 @@ extension ChatViewModel {
         now: Date = Date(),
         calendar: Calendar = .current
     ) -> [WorkBoardSection] {
-        let isoFractional = ISO8601DateFormatter()
-        isoFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let isoPlain = ISO8601DateFormatter()
-        isoPlain.formatOptions = [.withInternetDateTime]
-
-        let nowDay = calendar.startOfDay(for: now)
-        guard let yesterdayDay = calendar.date(byAdding: .day, value: -1, to: nowDay) else {
-            return [WorkBoardSection(id: "done-all", title: "Done", items: items, groupKey: .completed)]
-        }
-        let weekday = calendar.component(.weekday, from: nowDay)
-        let firstWeekday = calendar.firstWeekday
-        let daysSinceStartOfWeek = (weekday - firstWeekday + 7) % 7
-        guard let startOfWeek = calendar.date(byAdding: .day, value: -daysSinceStartOfWeek, to: nowDay),
-              let startOfLastWeek = calendar.date(byAdding: .day, value: -7, to: startOfWeek)
-        else {
-            return [WorkBoardSection(id: "done-all", title: "Done", items: items, groupKey: .completed)]
-        }
-
-        let weekdayFormatter = DateFormatter()
-        weekdayFormatter.locale = .current
-        weekdayFormatter.dateFormat = "EEEE"
-
-        struct BucketSpec {
-            let id: String
-            let title: String
-            let defaultExpanded: Bool
-        }
-
-        var bucketOrder: [BucketSpec] = [
-            BucketSpec(id: "today", title: "Today", defaultExpanded: true),
-            BucketSpec(id: "yesterday", title: "Yesterday", defaultExpanded: false),
-        ]
-        if daysSinceStartOfWeek >= 2 {
-            for daysAgo in 2...daysSinceStartOfWeek {
-                if let date = calendar.date(byAdding: .day, value: -daysAgo, to: nowDay) {
-                    bucketOrder.append(
-                        BucketSpec(
-                            id: "weekday-\(daysAgo)",
-                            title: weekdayFormatter.string(from: date),
-                            defaultExpanded: false
-                        )
-                    )
-                }
-            }
-        }
-        bucketOrder.append(BucketSpec(id: "last-week", title: "Last Week", defaultExpanded: false))
-        bucketOrder.append(BucketSpec(id: "earlier", title: "Earlier", defaultExpanded: false))
-
-        var buckets: [String: [WorkTask]] = [:]
-        for task in items {
-            let bucketID = bucketID(
-                for: task,
-                nowDay: nowDay,
-                yesterdayDay: yesterdayDay,
-                startOfWeek: startOfWeek,
-                startOfLastWeek: startOfLastWeek,
-                calendar: calendar,
-                isoFormatters: [isoFractional, isoPlain]
-            )
-            buckets[bucketID, default: []].append(task)
-        }
-
-        return bucketOrder.compactMap { spec -> WorkBoardSection? in
-            guard let tasks = buckets[spec.id], !tasks.isEmpty else { return nil }
-            let sorted = tasks.sorted { ($0.completedAt ?? $0.updatedAt) > ($1.completedAt ?? $1.updatedAt) }
-            return WorkBoardSection(
-                id: "done-\(spec.id)",
-                title: spec.title,
-                items: sorted,
-                isCollapsible: true,
-                defaultExpanded: spec.defaultExpanded,
-                groupKey: .completed
-            )
-        }
-    }
-
-    private static func bucketID(
-        for task: WorkTask,
-        nowDay: Date,
-        yesterdayDay: Date,
-        startOfWeek: Date,
-        startOfLastWeek: Date,
-        calendar: Calendar,
-        isoFormatters: [ISO8601DateFormatter]
-    ) -> String {
-        guard let parsed = parseUpdatedAt(task.completedAt ?? task.updatedAt, isoFormatters: isoFormatters) else {
-            return "earlier"
-        }
-        let day = calendar.startOfDay(for: parsed)
-        if day >= nowDay {
-            return "today"
-        }
-        if day >= yesterdayDay {
-            return "yesterday"
-        }
-        if day >= startOfWeek {
-            let delta = calendar.dateComponents([.day], from: day, to: nowDay).day ?? 0
-            return "weekday-\(delta)"
-        }
-        if day >= startOfLastWeek {
-            return "last-week"
-        }
-        return "earlier"
+        WorkDoneSectionCache().sections(items: items, selection: WorkDoneSelection(now: now, calendar: calendar))
     }
 
     /// `boss chore list --json` currently emits `updated_at` in two
@@ -324,7 +222,9 @@ extension ChatViewModel {
         let sort = column == .review ? reviewBoardSort : boardTaskSort
         var items = visibleWorkItems
             .filter { effectiveBoardColumn(for: $0) == column }
-            .sorted(by: sort)
+        // Done has its own cached per-bucket order. Sorting it here would
+        // repeat that work on every unrelated layout invalidation.
+        if column != .done { items.sort(by: sort) }
         // A revision with `isFoldedRevision` has no card in any column: it is
         // rolled up as a line on its parent's card. While its PR is under AI
         // review it is still `active`, so it stays a Doing card.
@@ -347,18 +247,7 @@ extension ChatViewModel {
     private func computeWorkSections(in column: WorkBoardColumnKey) -> [WorkBoardSection] {
         let items = workItems(in: column)
         if column == .done {
-            // `isInMergingSection` in_review tasks route into `.done` via
-            // `boardColumn` so they render in the Merging section; split
-            // them out here so `doneSections`'s recency bucketing only ever
-            // sees genuinely completed (`status == "done"`) tasks.
-            let merging = items.filter(\.isInMergingSection)
-            let completed = items.filter { !$0.isInMergingSection }
-            var sections: [WorkBoardSection] = []
-            if let mergingSection = Self.mergingSection(items: merging) {
-                sections.append(mergingSection)
-            }
-            sections.append(contentsOf: Self.doneSections(items: completed))
-            return sections
+            return lazyDoneSections(items: items)
         }
         // Review is always grouped into the engine's labelled sections
         // (Ready, In Revision, ...), whatever the board's project grouping
@@ -427,7 +316,7 @@ extension ChatViewModel {
         tasks: [WorkTask],
         chores: [WorkTask]
     ) {
-        let productItemIDs = Set(tasks.map(\.id) + chores.map(\.id))
+        let productItemIDs = runtimeIDsByProductID[productID] ?? Set(tasks.map(\.id) + chores.map(\.id))
         let freshRuntimeIDs = Set(runtimes.map(\.workItemID))
         var merged = taskRuntimesByID
         for id in productItemIDs where !freshRuntimeIDs.contains(id) {
@@ -436,6 +325,7 @@ extension ChatViewModel {
         for runtime in runtimes {
             merged[runtime.workItemID] = runtime
         }
+        runtimeIDsByProductID[productID] = freshRuntimeIDs
         taskRuntimesByID = merged
     }
 
@@ -455,4 +345,163 @@ private extension ISO8601DateFormatter {
         f.formatOptions = [.withInternetDateTime]
         return f
     }()
+}
+
+extension ChatViewModel {
+    func loadRepositoryHistoryIfNeeded(productID: String) {
+        guard repositoryHistoryByProductID[productID] == nil else { return }
+        guard isConnected,
+              doneMetadataByProductID[productID]?.summaries.contains(where: { !$0.expanded && $0.total > 0 }) == true else { return }
+        guard repositoryHistoryRequestedAt[productID].map({ Date().timeIntervalSince($0) < 30 }) != true else { return }
+        repositoryHistoryRequestedAt[productID] = Date()
+        engine.sendGetWorkTree(productId: productID, flow: .itemRefetch, delta: false, repositoryHistory: true)
+    }
+
+    func refreshDoneBoundariesIfNeeded(now: Date = Date(), calendar: Calendar = .current) {
+        guard isConnected, let productID = currentSelectedProductID,
+              let selection = doneMetadataByProductID[productID]?.selection,
+              selection.needsBoundaryRefresh(now: now, calendar: calendar) else { return }
+        scheduleWorkTreeRefetch(productID: productID, flow: .itemRefetch)
+    }
+
+    /// A reveal first resolves the historical row, then retains only its
+    /// section. The temporary expansion never overwrites the saved preference.
+    func finishDoneRevealLoad(productID: String) {
+        guard let target = doneRevealTargets[productID] else { return }
+        defer {
+            doneRevealTargets.removeValue(forKey: productID)
+            revealHistoryProducts.remove(productID)
+            updateDoneHistoryRequirement()
+            scheduleWorkTreeRefetch(productID: productID, flow: .itemRefetch)
+        }
+        guard let task = task(withID: target), let selection = doneMetadataByProductID[productID]?.selection else { return }
+        var card = task
+        if case .revealed(let id) = revealCardTarget(for: target), let host = self.task(withID: id) { card = host }
+        if card.boardColumn == .done {
+            let bucket = doneSectionCache.bucket(for: card, selection: selection)
+            engine.doneRequests.pin(bucket, productID: productID, expanded: true)
+        }
+    }
+
+    func finishPendingDoneReveal(productID: String) {
+        guard let pending = pendingRevealScrollID, revealProductID == productID else { return }
+        pendingRevealScrollID = nil
+        reconcileProjectFilterForReveal(pending, hadProjectFilter: pendingRevealReconcilesProjectFilter)
+        pendingRevealReconcilesProjectFilter = false
+        prepareReveal(pending)
+    }
+
+    func acceptDoneSelection(_ metadata: WorkDoneMetadata, productID: String) -> Bool {
+        guard let selection = metadata.selection else { return metadata.summaries.isEmpty }
+        guard let current = engine.doneRequests.current(productID: productID) else { return true }
+        return selection == current
+    }
+
+    func applyDoneMetadata(_ metadata: WorkDoneMetadata, productID: String) {
+        let referencesChanged = doneMetadataByProductID[productID]?.references != metadata.references
+        doneMetadataByProductID[productID] = metadata
+        if referencesChanged {
+            doneReferencesByProductID[productID] = Dictionary(metadata.references.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
+        }
+        invalidateWorkCache(referencesChanged ? [.boardLayout, .dependencies] : .boardLayout)
+    }
+
+    func doneExpansionChanged(sectionID: String, expanded: Bool) {
+        guard let productID = currentSelectedProductID else { return }
+        let bucket = String(sectionID.dropFirst("done-".count))
+        let defaultExpanded = bucket == "today" || bucket == "merging"
+        BossDefaults.store.set(expanded != defaultExpanded, forKey: WorkBoardSectionCollapse.storageKey(sectionID: sectionID))
+        engine.doneRequests.pin(bucket, productID: productID, expanded: false)
+        invalidateWorkCache(.boardLayout)
+        revealHistoryProducts.remove(productID)
+        updateDoneHistoryRequirement()
+        engine.sendGetWorkTree(productId: productID, flow: .itemRefetch)
+    }
+
+    /// Search and the navigator operate over historical content, so entering
+    /// either explicitly loads it; returning to the board drops it again.
+    func updateDoneHistoryRequirement() {
+        guard let productID = currentSelectedProductID else { return }
+        engine.doneRequests.setFullHistory(
+            isWorkSearchActive || navigator.mode == .navigator || revealHistoryProducts.contains(productID),
+            productID: productID
+        )
+    }
+
+    func doneHistoryContextChanged() {
+        updateDoneHistoryRequirement()
+        guard isConnected, let productID = currentSelectedProductID else { return }
+        scheduleWorkTreeRefetch(productID: productID, flow: .itemRefetch)
+    }
+
+    func lazyDoneSections(items: [WorkTask]) -> [WorkBoardSection] {
+        let metadata = currentSelectedProductID.flatMap { doneMetadataByProductID[$0] }
+        let selection = metadata?.selection ?? WorkDoneSelection()
+        let populated = doneSectionCache.sections(items: items, selection: selection)
+        guard let metadata, !metadata.summaries.isEmpty else { return populated }
+        let byID = Dictionary(uniqueKeysWithValues: populated.map { ($0.id, $0) })
+        let summaries = Dictionary(uniqueKeysWithValues: metadata.summaries.map { ($0.id, $0) })
+        let specs = [WorkDoneSelection.Bucket(id: "merging", title: "Merging", start: nil, end: nil)] + selection.buckets
+        return specs.compactMap { spec in
+            let id = "done-\(spec.id)"
+            if var section = byID[id] {
+                if engine.doneRequests.isPinned(spec.id, productID: currentSelectedProductID ?? "") {
+                    section.expandedOverride = true
+                }
+                return section
+            }
+            guard let summary = summaries[spec.id], !summary.expanded else { return nil }
+            let count = visibleDoneCount(summary)
+            guard count > 0 else { return nil }
+            return WorkBoardSection(id: id, title: spec.title, items: [], isCollapsible: true,
+                                    defaultExpanded: spec.id == "merging" || spec.defaultExpanded,
+                                    groupKey: spec.id == "merging" ? .merging : .completed,
+                                    queueBannerText: visibleQueueBanner(summary), totalCount: count)
+        }
+    }
+
+    func visibleQueueBanner(_ summary: WorkDoneSummary) -> String? {
+        let filter = visibleSelectedProjectFilterIDs
+        return summary.queueNotices.first { notice in
+            guard (showParked || !notice.parked) && (!showBlockedOnly || notice.blocked) else { return false }
+            if filterToChoresOnly { return notice.projectID == nil }
+            if let projectID = notice.projectID {
+                return projectsForSelectedProduct.contains { $0.id == projectID }
+                    && (filter.isEmpty || filter.contains(projectID))
+            }
+            return filter.isEmpty && (includeChores || !notice.chore)
+        }?.banner
+    }
+
+    func visibleDoneCount(_ summary: WorkDoneSummary) -> Int {
+        guard !isWorkSearchActive else { return 0 }
+        let counts = showBlockedOnly ? summary.blockedCounts : summary.counts
+        if filterToChoresOnly {
+            return counts.chores + counts.productTasks - (showParked ? 0 : counts.parkedProduct)
+        }
+        let filter = visibleSelectedProjectFilterIDs
+        var count = projectsForSelectedProduct.reduce(0) { count, project in
+            guard filter.isEmpty || filter.contains(project.id) else { return count }
+            return count + counts.projects[project.id, default: 0]
+                - (showParked ? 0 : counts.parkedProjects[project.id, default: 0])
+        }
+        if filter.isEmpty {
+            count += counts.productTasks + (includeChores ? counts.chores : 0)
+            if !showParked { count -= counts.parkedProduct - (includeChores ? 0 : counts.parkedChores) }
+        }
+        return max(0, count)
+    }
+
+    func shouldOmitDoneTask(_ task: WorkTask) -> Bool {
+        guard task.boardColumn == .done,
+              let selection = doneMetadataByProductID[task.productID]?.selection else { return false }
+        return !selection.expanded.contains(doneSectionCache.bucket(for: task, selection: selection))
+    }
+
+    func hiddenDoneReference(withID id: String) -> WorkTask? {
+        for references in doneReferencesByProductID.values {
+            if let reference = references[id] { return reference }
+        }
+        return nil
+    }
 }

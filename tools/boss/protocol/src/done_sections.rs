@@ -272,6 +272,49 @@ pub struct DoneSectionSummary {
     #[serde(default, skip_serializing_if = "is_zero")]
     #[builder(default)]
     pub parked_product_count: usize,
+    /// Parked product-level chores, for counts when the chores filter is off.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    #[builder(default)]
+    pub parked_chore_count: usize,
+    /// Queue warnings remain visible in collapsed Merging headers, scoped to
+    /// the same project/chores/parked filters as their cards.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[builder(default)]
+    pub queue_notices: BTreeMap<String, DoneQueueNotice>,
+    /// Scoped counts for the board's blocked-only filter (Merging can include
+    /// blocked conflict-resolution work).
+    #[serde(default, skip_serializing_if = "DoneBlockedCounts::is_empty")]
+    #[builder(default)]
+    pub blocked_counts: DoneBlockedCounts,
+}
+
+/// Counts of blocked cards, including the parked subset for each scope.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+pub struct DoneBlockedCounts {
+    pub project_counts: BTreeMap<String, usize>,
+    pub chore_count: usize,
+    pub product_task_count: usize,
+    pub parked_project_counts: BTreeMap<String, usize>,
+    pub parked_product_count: usize,
+    pub parked_chore_count: usize,
+}
+
+impl DoneBlockedCounts {
+    fn is_empty(&self) -> bool {
+        self.project_counts.is_empty() && self.chore_count == 0 && self.product_task_count == 0
+    }
+}
+
+/// A stalled queue warning carried independently of the omitted card row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct DoneQueueNotice {
+    pub project_id: Option<String>,
+    pub chore: bool,
+    pub parked: bool,
+    pub blocked: bool,
+    pub section_order: Option<i64>,
+    pub queue_state: String,
 }
 
 /// Compact work-item metadata for a task/chore omitted from `tasks`/`chores`

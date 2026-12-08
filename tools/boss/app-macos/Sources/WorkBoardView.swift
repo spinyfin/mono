@@ -58,11 +58,17 @@ struct WorkBoardView: View, @MainActor Equatable {
             }
         }
         .environment(\.kanbanBoardStyle, kanbanBoardStyle)
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged).receive(on: DispatchQueue.main)) { _ in
+            model.refreshDoneBoundariesIfNeeded()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.refreshDoneBoundariesIfNeeded()
+        }
     }
 
     private func workColumn(_ column: WorkBoardColumnKey, layout: WorkBoardLayout, width: CGFloat = workBoardColumnWidth, boardProxy: ScrollViewProxy) -> some View {
         let sections = layout.columns[column]?.map(\.section) ?? []
-        let itemCount = sections.reduce(0) { $0 + $1.items.count }
+        let itemCount = sections.reduce(0) { $0 + $1.count }
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -94,7 +100,8 @@ struct WorkBoardView: View, @MainActor Equatable {
             } else {
                 WorkBoardColumnScrollView(
                     column: column,
-                    cardIDs: sections.flatMap { $0.items.map(\.id) },
+                    cardIDs: layout.cardIDs[column] ?? [],
+                    cardIDSet: layout.cardIDSets[column] ?? [],
                     revealTarget: layout.revealTarget,
                     revealGeneration: layout.revealGeneration,
                     boardProxy: boardProxy,
@@ -158,13 +165,17 @@ struct WorkBoardView: View, @MainActor Equatable {
                 CollapsibleWorkBoardSection(
                     sectionID: section.id,
                     title: section.title,
-                    count: section.items.count,
+                    count: section.count,
                     defaultExpanded: section.defaultExpanded,
                     countLabel: section.countLabel,
                     shortIDLabel: sectionProject?.shortID.map { "P" + String($0) },
                     banner: section.queueBannerText,
                     revealGeneration: section.items.contains { $0.id == layout.revealTarget }
                         ? layout.revealGeneration : nil,
+                    expandedOverride: section.expandedOverride,
+                    onExpansionChanged: { expanded in
+                        if column == .done { model.doneExpansionChanged(sectionID: section.id, expanded: expanded) }
+                    },
                     onDrop: { items, expanded in
                         guard let taskID = items.first else { return false }
                         return model.attemptDrop(

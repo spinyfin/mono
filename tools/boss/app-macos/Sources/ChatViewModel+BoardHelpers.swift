@@ -316,6 +316,9 @@ extension ChatViewModel {
         for task in byRecency {
             push(task.repoRemoteURL)
         }
+        for url in repositoryHistoryByProductID[productID] ?? [] {
+            push(url)
+        }
 
         return ordered
     }

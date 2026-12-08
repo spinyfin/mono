@@ -403,6 +403,24 @@ final class RuntimePatchTests: XCTestCase {
         XCTAssertNil(model.boardReadFences["prod_a"]?.trees[treeID])
     }
 
+    func testRuntimeInvalidationForNewCardWaitsUntilSelectiveTreeApplies() {
+        let (model, recorder) = makeModel()
+        model.applyDoneMetadata(WorkDoneMetadata(selection: WorkDoneSelection(), summaries: []), productID: "prod_a")
+        model.noteWorkTreeRequested(productID: "prod_a", requestID: "expansion")
+        model.requestRuntimePatch(productID: "prod_a", itemIDs: ["new-card", "still-hidden"])
+        XCTAssertEqual(model.boardReadFences["prod_a"]?.queuedPatchItemIDs, ["new-card", "still-hidden"])
+        XCTAssertTrue(recorder.patchBodies.isEmpty)
+
+        model.applyEventForTest(makeWorkTreeEvent(
+            tasks: [makeTask(id: "new-card")], requestID: "expansion",
+            doneMetadata: WorkDoneMetadata(selection: WorkDoneSelection(), summaries: [])
+        ))
+        XCTAssertEqual(recorder.patchBodies, [["new-card"]], "filter only after the new tree's rows are loaded")
+        XCTAssertTrue(model.boardReadFences["prod_a"]!.queuedPatchItemIDs.isEmpty)
+        model.applyEventForTest(patchReply(model: model, cards: [(makeTask(id: "new-card"), runtime("new-card", waitReason: "pool_exhausted"))]))
+        XCTAssertEqual(model.taskRuntime(for: "new-card")?.dispatchWaitReason, "pool_exhausted")
+    }
+
     func testSlowUnretiredPatchReplyStillDrainsQueuedIDs() {
         let (model, recorder) = makeModel(cards: [makeTask(id: "task_1")])
         model.requestRuntimePatch(productID: "prod_a", itemIDs: ["task_1"])
@@ -758,7 +776,10 @@ final class RuntimePatchTests: XCTestCase {
         )
     }
 
-    private func makeWorkTreeEvent(tasks: [WorkTask], requestID: String? = nil, revision: UInt64? = nil) -> EngineEvent {
+    private func makeWorkTreeEvent(
+        tasks: [WorkTask], requestID: String? = nil, revision: UInt64? = nil,
+        doneMetadata: WorkDoneMetadata = WorkDoneMetadata()
+    ) -> EngineEvent {
         let projects = ["proj_a1", "proj_a2"].map { id in
             WorkProject(
                 id: id,
@@ -782,7 +803,7 @@ final class RuntimePatchTests: XCTestCase {
             taskRuntimes: [],
             dependencies: [],
             ideas: [],
-            requestId: requestID, revision: revision
+            requestId: requestID, revision: revision, doneMetadata: doneMetadata
         )
     }
 }

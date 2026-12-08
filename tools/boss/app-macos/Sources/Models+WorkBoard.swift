@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 // ===========================================================================
 // Work board and item-creation UI state. Column/grouping vocabulary, the
@@ -334,6 +335,9 @@ struct WorkBoardSection: Identifiable {
     /// Trunk queue is non-`running`.
     var queueBannerText: String? = nil
     var countLabel: String? = nil
+    var expandedOverride: Bool? = nil
+    var totalCount: Int? = nil
+    var count: Int { totalCount ?? items.count }
 
     /// The group a drop landing on this section should report to the engine:
     /// [`groupKey`], except that a **collapsed** section reports `nil`.
@@ -804,5 +808,297 @@ struct DispatchAdmission: Codable, Hashable {
     /// `pause_bypass_decision`'s own filter on the engine side.
     var hardBlockers: [DispatchAdmissionBlocker] {
         blockers.filter { !dispatchAdmissionInformationalOnlyBlockerCodes.contains($0.code) }
+    }
+}
+
+extension EngineClient {
+    /// Repository suggestions are an on-demand history consumer, separate
+    /// from the board. Decode only their URL strings, never historical cards.
+    static func repositoryURLs(in payload: [String: Any]) -> [String] {
+        let product = payload["product"] as? [String: Any] ?? [:]
+        let rows = (payload["tasks"] as? [[String: Any]] ?? []) + (payload["chores"] as? [[String: Any]] ?? [])
+        let sorted = rows.sorted { ($0["updated_at"] as? String ?? "") > ($1["updated_at"] as? String ?? "") }
+        var seen: Set<String> = []
+        return ([product] + sorted).compactMap {
+            guard let url = ($0["repo_remote_url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !url.isEmpty, seen.insert(url).inserted else { return nil }
+            return url
+        }
+    }
+}
+
+/// These exact calendar boundaries are sent to the engine and used locally.
+/// In particular, calendar days across DST are not assumed to be 86,400 seconds.
+struct WorkDoneSelection: Equatable, Sendable {
+    struct Bucket: Equatable, Sendable {
+        let id: String
+        let title: String
+        let start: Date?
+        let end: Date?
+        var defaultExpanded: Bool { id == "today" }
+        var wire: [String: Any] {
+            var result: [String: Any] = ["id": id]
+            if let start { result["start_epoch_secs"] = Int64(start.timeIntervalSince1970) }
+            if let end { result["end_epoch_secs"] = Int64(end.timeIntervalSince1970) }
+            return result
+        }
+    }
+
+    var expanded: Set<String>
+    let buckets: [Bucket]
+
+    init(now: Date = Date(), calendar: Calendar = .current, expanded: Set<String>? = nil) {
+        let today = calendar.startOfDay(for: now)
+        func day(_ offset: Int) -> Date { calendar.date(byAdding: .day, value: offset, to: today)! }
+        let sinceStart = (calendar.component(.weekday, from: today) - calendar.firstWeekday + 7) % 7
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = "EEEE"
+        var buckets = [Bucket(id: "today", title: "Today", start: today, end: nil),
+                       Bucket(id: "yesterday", title: "Yesterday", start: day(-1), end: today)]
+        if sinceStart >= 2 {
+            for ago in 2...sinceStart {
+                buckets.append(Bucket(id: "weekday-\(ago)", title: formatter.string(from: day(-ago)),
+                                      start: day(-ago), end: day(1 - ago)))
+            }
+        }
+        buckets.append(Bucket(id: "last-week", title: "Last Week", start: day(-sinceStart - 7),
+                              end: min(day(-sinceStart), day(-1))))
+        buckets.append(Bucket(id: "earlier", title: "Earlier", start: nil, end: day(-sinceStart - 7)))
+        self.buckets = buckets
+        self.expanded = expanded ?? Set((["merging"] + buckets.map(\.id)).filter {
+            WorkBoardSectionCollapse.isExpanded(sectionID: "done-\($0)", defaultExpanded: $0 == "today" || $0 == "merging")
+        })
+    }
+
+    var wire: [String: Any] {
+        ["expanded_buckets": expanded.sorted(), "recency_buckets": buckets.map(\.wire)]
+    }
+
+    func needsBoundaryRefresh(now: Date = Date(), calendar: Calendar = .current) -> Bool {
+        let today = calendar.startOfDay(for: now)
+        let days = (calendar.component(.weekday, from: today) - calendar.firstWeekday + 7) % 7
+        return buckets.first?.start != today
+            || buckets.last?.end != calendar.date(byAdding: .day, value: -days - 7, to: today)
+    }
+
+    func bucket(for date: Date?) -> String {
+        guard let date else { return "earlier" }
+        return buckets.first { ($0.start == nil || date >= $0.start!) && ($0.end == nil || date < $0.end!) }?.id ?? "earlier"
+    }
+}
+
+struct WorkDoneScopeCounts: Equatable, Sendable {
+    let chores: Int
+    let productTasks: Int
+    let projects: [String: Int]
+    let parkedProjects: [String: Int]
+    let parkedProduct: Int
+    let parkedChores: Int
+
+    init(_ wire: [String: Any]) {
+        chores = wire["chore_count"] as? Int ?? 0
+        productTasks = wire["product_task_count"] as? Int ?? 0
+        projects = wire["project_counts"] as? [String: Int] ?? [:]
+        parkedProjects = wire["parked_project_counts"] as? [String: Int] ?? [:]
+        parkedProduct = wire["parked_product_count"] as? Int ?? 0
+        parkedChores = wire["parked_chore_count"] as? Int ?? 0
+    }
+}
+
+struct WorkDoneSummary: Equatable, Sendable {
+    let id: String
+    let expanded: Bool
+    let total: Int
+    let counts: WorkDoneScopeCounts
+    let blockedCounts: WorkDoneScopeCounts
+    var parkedProduct: Int { counts.parkedProduct }
+    var parkedProjects: [String: Int] { counts.parkedProjects }
+    struct QueueNotice: Equatable, Sendable {
+        let id: String
+        let projectID: String?
+        let chore: Bool
+        let parked: Bool
+        let blocked: Bool
+        let order: Int64
+        let state: String
+        var banner: String? {
+            MergeQueueDetail(position: nil, state: nil, enqueuedAt: nil,
+                             sectionOrder: order, source: "trunk", queueState: state).queueStateBanner
+        }
+    }
+    let queueNotices: [QueueNotice]
+
+    init?(_ wire: [String: Any]) {
+        guard let id = wire["id"] as? String, let expanded = wire["expanded"] as? Bool,
+              let total = wire["total_count"] as? Int else { return nil }
+        self.id = id
+        self.expanded = expanded
+        self.total = total
+        counts = WorkDoneScopeCounts(wire)
+        blockedCounts = WorkDoneScopeCounts(wire["blocked_counts"] as? [String: Any] ?? [:])
+        queueNotices = (wire["queue_notices"] as? [String: [String: Any]] ?? [:]).compactMap { id, row in
+            guard let state = row["queue_state"] as? String else { return nil }
+            return QueueNotice(id: id, projectID: row["project_id"] as? String,
+                               chore: row["chore"] as? Bool ?? false, parked: row["parked"] as? Bool ?? false,
+                               blocked: row["blocked"] as? Bool ?? false,
+                               order: row["section_order"] as? Int64 ?? .max, state: state)
+        }.sorted { $0.order == $1.order ? $0.id < $1.id : $0.order < $1.order }
+    }
+}
+
+struct WorkDoneMetadata {
+    var selection: WorkDoneSelection?
+    var summaries: [WorkDoneSummary] = []
+    var references: [WorkTask] = []
+    var countsOnly = false
+    var deltaSequence: UInt64?
+    var deltaBaseSequence: UInt64?
+    var repositoryURLs: [String]?
+}
+
+/// Requests can originate on the decode queue during delta recovery.
+final class WorkDoneRequests: Sendable {
+    struct State {
+        var fullHistory: Set<String> = []
+        var pinned: [String: Set<String>] = [:]
+        var selections: [String: WorkDoneSelection] = [:]
+        var requests: [String: (selection: WorkDoneSelection, issued: Date)] = [:]
+        var repositoryRequests: Set<String> = []
+    }
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    func pin(_ bucket: String, productID: String, expanded: Bool) {
+        state.withLock {
+            if expanded { $0.pinned[productID, default: []].insert(bucket) }
+            else { $0.pinned[productID]?.remove(bucket) }
+        }
+    }
+
+    func isPinned(_ bucket: String, productID: String) -> Bool {
+        state.withLock { $0.pinned[productID]?.contains(bucket) == true }
+    }
+
+    func setFullHistory(_ full: Bool, productID: String) {
+        state.withLock {
+            if full { $0.fullHistory.insert(productID) } else { $0.fullHistory.remove(productID) }
+        }
+    }
+
+    func selection(productID: String, requestID: String, repositoryHistory: Bool = false) -> WorkDoneSelection {
+        state.withLock {
+            var selection = WorkDoneSelection()
+            selection.expanded.formUnion($0.pinned[productID] ?? [])
+            if repositoryHistory || $0.fullHistory.contains(productID) {
+                selection.expanded = Set(selection.buckets.map(\.id) + ["merging"])
+            }
+            if !repositoryHistory { $0.selections[productID] = selection }
+            // Only outstanding requests need their boundary definition retained.
+            let now = Date()
+            $0.requests = $0.requests.filter { now.timeIntervalSince($0.value.issued) < 300 }
+            $0.repositoryRequests.formIntersection($0.requests.keys)
+            if repositoryHistory { $0.repositoryRequests.insert(requestID) }
+            $0.requests[requestID] = (selection, now)
+            return selection
+        }
+    }
+
+    func takeRepositoryRequest(_ requestID: String?) -> Bool {
+        guard let requestID else { return false }
+        return state.withLock { $0.repositoryRequests.remove(requestID) != nil }
+    }
+
+    func take(requestID: String?) -> WorkDoneSelection? {
+        guard let requestID else { return nil }
+        return state.withLock { $0.requests.removeValue(forKey: requestID)?.selection }
+    }
+
+    func current(productID: String) -> WorkDoneSelection? {
+        state.withLock { $0.selections[productID] }
+    }
+}
+
+/// Survives unrelated layout invalidations. Dates and sorting change only
+/// when the visible Done rows or the authoritative day boundaries change.
+@MainActor
+final class WorkDoneSectionCache {
+    private var previous: [WorkTask] = []
+    private var boundaries: [WorkDoneSelection.Bucket] = []
+    private var sections: [WorkBoardSection] = []
+    private var dates: [String: (stamp: String, date: Date?, merging: Bool, bucket: String)] = [:]
+    private var sortedIDs: [String: [String]] = [:]
+    private var mergingBanner: String?
+    private(set) var rebuildCount = 0
+    private(set) var classificationCount = 0
+    private(set) var sortCount = 0
+
+    static func parseDate(_ stamp: String) -> Date? {
+        let trimmed = stamp.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsed = AutomationTime.parse(trimmed) ?? AutomationTime.parse(
+            trimmed.replacingOccurrences(of: " ", with: "T") + "Z"
+        )
+        return parsed.map { Date(timeIntervalSince1970: floor($0.timeIntervalSince1970)) }
+    }
+
+    func bucket(for task: WorkTask, selection: WorkDoneSelection) -> String {
+        task.isInMergingSection ? "merging" : selection.bucket(for: Self.parseDate(task.completedAt ?? task.updatedAt))
+    }
+
+    func sections(items: [WorkTask], selection: WorkDoneSelection) -> [WorkBoardSection] {
+        if previous == items && boundaries == selection.buckets { return sections }
+        rebuildCount += 1
+        let boundaryChanged = boundaries != selection.buckets
+        let oldRows = Dictionary(uniqueKeysWithValues: previous.map { ($0.id, $0) })
+        let rows = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
+        previous = items
+        boundaries = selection.buckets
+        var dirty: Set<String> = []
+        for (id, entry) in dates where rows[id] == nil {
+            dirty.insert(entry.bucket)
+            dates.removeValue(forKey: id)
+        }
+        var groups: [String: [String]] = [:]
+        for task in items {
+            let stamp = task.completedAt ?? task.updatedAt
+            let old = dates[task.id]
+            if boundaryChanged || old?.stamp != stamp || old?.merging != task.isInMergingSection {
+                if let old { dirty.insert(old.bucket) }
+                let date = old?.stamp == stamp ? old?.date : Self.parseDate(stamp)
+                let bucket = task.isInMergingSection ? "merging" : selection.bucket(for: date)
+                classificationCount += 1
+                dates[task.id] = (stamp, date, task.isInMergingSection, bucket)
+                dirty.insert(bucket)
+            }
+            let bucket = dates[task.id]!.bucket
+            groups[bucket, default: []].append(task.id)
+            if bucket == "merging", oldRows[task.id]?.mergeQueueDetail != task.mergeQueueDetail { dirty.insert(bucket) }
+        }
+        for bucket in dirty {
+            sortCount += 1
+            let ids = groups[bucket] ?? []
+            if bucket == "merging" {
+                let section = ChatViewModel.mergingSection(items: ids.compactMap { rows[$0] })
+                sortedIDs[bucket] = section?.items.map(\.id) ?? []
+                mergingBanner = section?.queueBannerText
+            } else {
+                sortedIDs[bucket] = ids.sorted {
+                    let lhs = dates[$0]?.date ?? .distantPast, rhs = dates[$1]?.date ?? .distantPast
+                    return lhs == rhs ? $0 < $1 : lhs > rhs
+                }
+            }
+        }
+        sections = []
+        if let ids = sortedIDs["merging"], !ids.isEmpty {
+            sections.append(WorkBoardSection(id: "done-merging", title: "Merging", items: ids.compactMap { rows[$0] },
+                                             isCollapsible: true, defaultExpanded: true, groupKey: .merging,
+                                             queueBannerText: mergingBanner))
+        }
+        sections += selection.buckets.compactMap { bucket in
+            guard let ids = sortedIDs[bucket.id], !ids.isEmpty else { return nil }
+            return WorkBoardSection(id: "done-\(bucket.id)", title: bucket.title, items: ids.compactMap { rows[$0] },
+                                    isCollapsible: true, defaultExpanded: bucket.defaultExpanded, groupKey: .completed)
+        }
+        return sections
     }
 }

@@ -163,7 +163,7 @@ extension ChatViewModel {
     private func revisionChainRootID(for startID: String) -> String? {
         var currentID = startID
         for _ in 0..<20 {
-            guard let current = task(withID: currentID) else { return nil }
+            guard let current = task(withID: currentID) ?? hiddenDoneReference(withID: currentID) else { return nil }
             if current.kind != "revision" { return currentID }
             guard let parentID = current.parentTaskId else { return nil }
             currentID = parentID
@@ -365,7 +365,7 @@ extension ChatViewModel {
                     kind: .project
                 )
             }
-        } else if let task = task(withID: id) {
+        } else if let task = task(withID: id) ?? hiddenDoneReference(withID: id) {
             return WorkDependencyRow(
                 id: task.id,
                 title: task.name,
@@ -380,7 +380,7 @@ extension ChatViewModel {
         if id.hasPrefix("proj_") {
             return project(withID: id)?.name
         }
-        return task(withID: id)?.name
+        return (task(withID: id) ?? hiddenDoneReference(withID: id))?.name
     }
 
     /// Whether prerequisite `id` satisfies a dependent `dependentID`
@@ -392,7 +392,7 @@ extension ChatViewModel {
         if id.hasPrefix("proj_") {
             status = project(withID: id)?.status
         } else {
-            status = task(withID: id)?.status
+            status = (task(withID: id) ?? hiddenDoneReference(withID: id))?.status
         }
         guard let status else { return false }
         return prerequisiteStatusSatisfies(status, prerequisiteID: id, dependentID: dependentID)

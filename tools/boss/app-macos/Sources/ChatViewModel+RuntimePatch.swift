@@ -61,6 +61,7 @@ extension ChatViewModel {
     }
 
     func noteWorkTreeRequested(productID: String, requestID: String) {
+        if productID == currentSelectedProductID { updateDoneHistoryRequirement() }
         updateBoardLoad { $0.noteRequested(productID) }
         var fence = boardReadFences[productID] ?? BoardReadFence()
         fence.expire(isQueued: engine.isReadQueued(requestId:))
@@ -84,15 +85,17 @@ extension ChatViewModel {
         }
         boardReadFences[productID] = fence
         if !accepted && productID == currentSelectedProductID {
-            refetchBoard(productID: productID)
-        } else if accepted, productID == currentSelectedProductID,
-                  let fence = boardReadFences[productID],
-                  fence.trees.isEmpty, !fence.needsTree, !fence.queuedPatchItemIDs.isEmpty {
-            // Cards that went runtime-dirty while this tree was outstanding may
-            // postdate its read; the patch reads after it, so it cannot undo it.
-            requestRuntimePatch(productID: productID, itemIDs: fence.queuedPatchItemIDs)
+            refetchBoard(productID: productID, delta: false)
         }
         return accepted
+    }
+
+    func drainRuntimePatchesAfterWorkTree(productID: String) {
+        guard productID == currentSelectedProductID,
+              let fence = boardReadFences[productID],
+              fence.trees.isEmpty, !fence.needsTree, !fence.queuedPatchItemIDs.isEmpty else { return }
+        // Filter against the rows just applied, including newly loaded cards.
+        requestRuntimePatch(productID: productID, itemIDs: fence.queuedPatchItemIDs)
     }
 
     func noteBoardRevision(_ revision: UInt64?, item: WorkItemPayload) {
@@ -147,18 +150,23 @@ extension ChatViewModel {
 
     /// The whole-board answer: the tree and the product-scoped list that is
     /// not part of it, sent now. This is what a structural burst sends.
-    func refetchBoard(productID: String) {
-        engine.sendGetWorkTree(productId: productID, flow: .invalidationRefetch)
+    func refetchBoard(productID: String, delta: Bool = true) {
+        engine.sendGetWorkTree(productId: productID, flow: .invalidationRefetch, delta: delta)
         if productID == currentSelectedProductID {
             engine.sendListDeferredScopeAttentions(productId: productID)
         }
+    }
+
+    private func hasCollapsedNonEmptyMerging(productID: String) -> Bool {
+        doneMetadataByProductID[productID]?.summaries.contains {
+            $0.id == "merging" && !$0.expanded && $0.total > 0
+        } == true
     }
 
     /// Re-read `itemIDs` of the product on screen without assembling its
     /// board, or fall back to the whole board when a patch cannot be ordered
     /// safely or would not be cheaper.
     func requestRuntimePatch(productID: String, itemIDs: Set<String>) {
-        guard !itemIDs.isEmpty else { return }
         var fence = boardReadFences[productID] ?? BoardReadFence()
         let now = ContinuousClock.now
         fence.expire(now: now, isQueued: engine.isReadQueued(requestId:))
@@ -170,11 +178,21 @@ extension ChatViewModel {
         if !fence.trees.isEmpty {
             // An older tree could land after a patch and undo it, but a second
             // full assembly is the dearer answer. Hold the ids; the patch goes
-            // out once the outstanding tree is accepted (`acceptWorkTree`).
+            // out once the outstanding tree has been applied.
             fence.queuedPatchItemIDs.formUnion(itemIDs)
             boardReadFences[productID] = fence
             return
         }
+        let candidateIDs = itemIDs.union(fence.queuedPatchItemIDs)
+        fence.queuedPatchItemIDs.removeAll()
+        boardReadFences[productID] = fence
+        let visibleIDs = doneMetadataByProductID[productID]?.selection == nil
+            ? candidateIDs : candidateIDs.filter { task(withID: $0) != nil }
+        if visibleIDs.count < candidateIDs.count, hasCollapsedNonEmptyMerging(productID: productID) {
+            scheduleWorkTreeRefetch(productID: productID, flow: .invalidationRefetch)
+        }
+        guard !visibleIDs.isEmpty else { return }
+        let itemIDs = visibleIDs
         if fence.patchRequestID != nil {
             fence.queuedPatchItemIDs.formUnion(itemIDs)
             boardReadFences[productID] = fence
