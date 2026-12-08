@@ -626,10 +626,10 @@ pub struct SpawnResolutionInput<'a> {
     /// a driver whose [`boss_engine_driver::ModelMenu::investigation_routing`]
     /// supplies a step-down goes one step down. Applies only where the
     /// design/investigation tier itself chose the model, and never to CI-fix
-    /// revisions (which belong to `ci_fix_standard_tier`), so a model pin, a
-    /// pool tier, a CI-fix revision and every other driver resolve as they
-    /// always did. The explicit design `xhigh` setting still wins over the
-    /// effort step.
+    /// revisions (which keep the tier their provenance assigns), so a model
+    /// pin, a pool tier, a CI-fix revision and every other driver resolve as
+    /// they always did. The explicit design `xhigh` setting still wins over
+    /// the effort step.
     #[builder(default)]
     pub investigation_routing: bool,
 }
@@ -739,9 +739,9 @@ pub fn resolve_spawn_config_in_with_evidence(
 
     // The `investigation_routing` treatment. Gated on the model having come
     // from the design/investigation tier (so every pin and pool tier that
-    // outranks it is untouched), on not being a CI-fix revision (so no-evidence
-    // CI-fix revisions stay exclusively in `ci_fix_standard_tier`'s population),
-    // and on the driver's `ModelMenu` supplying a routing function.
+    // outranks it is untouched), on not being a CI-fix revision (so CI-fix
+    // revisions keep the tier their provenance assigns), and on the driver's
+    // `ModelMenu` supplying a routing function.
     let is_ci_fix = input
         .created_via
         .is_some_and(|cv| cv.starts_with(boss_protocol::CREATED_VIA_CI_FIX_PREFIX));

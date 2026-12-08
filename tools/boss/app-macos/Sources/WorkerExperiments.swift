@@ -89,6 +89,7 @@ struct WorkerExperiments: Hashable {
         case "ci_fix": return "does not apply to CI-fix revisions"
         case "model_precedence": return "overridden by a higher-precedence model pin or pool tier"
         case "effort_unchanged": return "routed model and effort already match the default"
+        case "effort_at_floor": return "effort is already at or below the small floor"
         case "not_evaluated": return "not evaluated during spawn resolution"
         case "not_a_launch_phase_treatment": return "not decided at launch"
         case "no_launch_treatment": return "no launch-time change for this experiment"

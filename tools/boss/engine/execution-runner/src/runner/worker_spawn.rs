@@ -791,7 +791,7 @@ fn resolve_main_pool_spawn_config(
     let ci_fix_v2_reason = if !ci_fix_v2_matches {
         "not_evidence_ci_fix"
     } else {
-        "effort_unchanged"
+        "effort_at_floor"
     };
     application::decision(
         applications,

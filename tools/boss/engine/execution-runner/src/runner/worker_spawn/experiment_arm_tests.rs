@@ -245,13 +245,13 @@ async fn slim_worker_brief_treatment_shrinks_the_brief_and_is_recorded() {
     }
 }
 
-async fn compose_ci_fix_revision(
+async fn compose_ci_fix_revision_full(
     created_via: &str,
     reasoning: boss_protocol::ReasoningMode,
     effort: boss_protocol::EffortLevel,
     arms: ExperimentArmSet,
     workspace: &Path,
-) -> crate::effort::SpawnConfig {
+) -> ComposedWorkerSpawn {
     let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
     let execution = WorkExecution::builder()
         .id("exec_cifix_01")
@@ -289,7 +289,18 @@ async fn compose_ci_fix_revision(
     )
     .await
     .unwrap()
-    .spawn_config
+}
+
+async fn compose_ci_fix_revision(
+    created_via: &str,
+    reasoning: boss_protocol::ReasoningMode,
+    effort: boss_protocol::EffortLevel,
+    arms: ExperimentArmSet,
+    workspace: &Path,
+) -> crate::effort::SpawnConfig {
+    compose_ci_fix_revision_full(created_via, reasoning, effort, arms, workspace)
+        .await
+        .spawn_config
 }
 
 /// `investigation_routing` must never reroute no-evidence CI-fix revisions,
@@ -604,14 +615,39 @@ async fn ci_fix_standard_tier_v2_lowers_effort_floored_at_small_and_filters_pred
     control.insert(CI_FIX_STANDARD_TIER_V2_EXPERIMENT, ExperimentArm::Control);
 
     // 1. Treatment steps down by one level, floored at Small, keeping model & reasoning unchanged.
-    for (input_effort, expected_effort, expected_value) in [
-        (EffortLevel::Max, EffortLevel::Large, Some("xhigh")),
-        (EffortLevel::Large, EffortLevel::Medium, Some("high")),
-        (EffortLevel::Medium, EffortLevel::Small, Some("medium")),
-        (EffortLevel::Small, EffortLevel::Small, Some("medium")),
-        (EffortLevel::Trivial, EffortLevel::Trivial, Some("low")),
+    for (input_effort, expected_effort, expected_value, expected_app) in [
+        (
+            EffortLevel::Max,
+            EffortLevel::Large,
+            Some("xhigh"),
+            crate::work::TreatmentApplication::applied(Some("model")),
+        ),
+        (
+            EffortLevel::Large,
+            EffortLevel::Medium,
+            Some("high"),
+            crate::work::TreatmentApplication::applied(Some("model")),
+        ),
+        (
+            EffortLevel::Medium,
+            EffortLevel::Small,
+            Some("medium"),
+            crate::work::TreatmentApplication::applied(Some("model")),
+        ),
+        (
+            EffortLevel::Small,
+            EffortLevel::Small,
+            Some("medium"),
+            crate::work::TreatmentApplication::not_applied("effort_at_floor"),
+        ),
+        (
+            EffortLevel::Trivial,
+            EffortLevel::Trivial,
+            Some("low"),
+            crate::work::TreatmentApplication::not_applied("effort_at_floor"),
+        ),
     ] {
-        let treated_cfg = compose_ci_fix_revision(
+        let treated_composed = compose_ci_fix_revision_full(
             &format!("{CREATED_VIA_CI_FIX_PREFIX}att-v2"),
             ReasoningMode::Standard,
             input_effort,
@@ -619,6 +655,7 @@ async fn ci_fix_standard_tier_v2_lowers_effort_floored_at_small_and_filters_pred
             workspace.path(),
         )
         .await;
+        let treated_cfg = &treated_composed.spawn_config;
         let control_cfg = compose_ci_fix_revision(
             &format!("{CREATED_VIA_CI_FIX_PREFIX}att-v2"),
             ReasoningMode::Standard,
@@ -637,6 +674,11 @@ async fn ci_fix_standard_tier_v2_lowers_effort_floored_at_small_and_filters_pred
         assert_eq!(treated_cfg.model, control_cfg.model, "model must stay unchanged");
         assert_eq!(treated_cfg.reasoning, Some(ReasoningMode::Standard));
         assert_eq!(control_cfg.effort_level, Some(input_effort), "control unchanged");
+        assert_eq!(
+            treated_composed.applications.get(CI_FIX_STANDARD_TIER_V2_EXPERIMENT),
+            Some(&expected_app),
+            "input={input_effort:?}"
+        );
         assert_eq!(
             treated_cfg.matched_experiments,
             Some(vec![CI_FIX_STANDARD_TIER_V2_EXPERIMENT.to_owned()]),

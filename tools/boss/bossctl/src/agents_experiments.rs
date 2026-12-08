@@ -82,6 +82,7 @@ pub(super) fn reason_text(reason: &str) -> String {
         "ci_fix" => "does not apply to CI-fix revisions".to_owned(),
         "model_precedence" => "overridden by a higher-precedence model pin or pool tier".to_owned(),
         "effort_unchanged" => "routed model and effort already match the default".to_owned(),
+        "effort_at_floor" => "effort is already at or below the small floor".to_owned(),
         "not_evaluated" => "not evaluated during spawn resolution".to_owned(),
         "not_a_launch_phase_treatment" => "not decided at launch".to_owned(),
         "no_launch_treatment" => "no launch-time change for this experiment".to_owned(),
