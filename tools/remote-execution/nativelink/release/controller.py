@@ -201,7 +201,11 @@ def main(argv=None):
     if args.command == "grant-local-network":
         if not args.host or not args.release or not Path(args.release).is_absolute():
             raise ValueError("--host and an absolute staged --release directory are required")
-        host = next(h for h in fleet["hosts"] if h["name"] == args.host)
+        host = next((h for h in fleet["hosts"] if h["name"] == args.host), None)
+        if not host:
+            raise ValueError(f"Unknown host: {args.host}")
+        if Path(args.release).parent != Path(host["home"]) / "nativelink/releases":
+            raise ValueError("Local Network grant must name an installed release directory")
         if not host["platform"].startswith("darwin"):
             raise ValueError("Local Network grants apply only to Mac workers")
         Transport(args.identity, args.known_hosts).command(host, [

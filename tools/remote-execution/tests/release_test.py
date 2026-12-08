@@ -89,7 +89,7 @@ class ReleaseTests(unittest.TestCase):
         build.write_text(original)
         macos_metadata.embed_build(build, SOURCE / "macos-worker-info.plist")
         first = build.read_text()
-        self.assertIn('additional_linker_inputs = [":nativelink_info_plist"]', first)
+        self.assertIn('compile_data = [":nativelink_info_plist"]', first)
         self.assertIn('$(location :nativelink_info_plist)', first)
         self.assertIn('NSLocalNetworkUsageDescription', first)
         self.assertNotIn(str(SOURCE), first)
@@ -122,11 +122,24 @@ class ReleaseTests(unittest.TestCase):
     def test_grant_controller_runs_from_workstation_without_fleet_state(self):
         with patch.object(controller, "controller_state_dir") as state, \
                 patch.object(controller.Transport, "command") as command:
-            controller.main(["grant-local-network", "--host", "anaplian", "--release", "/release",
+            controller.main(["grant-local-network", "--host", "anaplian", "--release", "/Users/brianduff/nativelink/releases/candidate",
                              "--identity", "/key", "--known-hosts", "/hosts", "--team", "6ZYE3S7J62"])
         state.assert_not_called()
         self.assertEqual(command.call_args.kwargs, {"tty": True})
         self.assertIn("grant_local_network", command.call_args.args[1])
+
+    def test_grant_controller_rejects_unknown_hosts_and_uninstalled_releases(self):
+        for host, release, message in (
+                ("misspelled", "/Users/brianduff/nativelink/releases/candidate", "Unknown host: misspelled"),
+                ("anaplian", "/tmp/candidate", "must name an installed release directory"),
+                ("anaplian", "/Users/other/nativelink/releases/candidate",
+                 "must name an installed release directory")):
+            with self.subTest(host=host, release=release), \
+                    patch.object(controller.Transport, "command") as command:
+                with self.assertRaisesRegex(ValueError, message):
+                    controller.main(["grant-local-network", "--host", host, "--release", release,
+                                     "--identity", "/key", "--known-hosts", "/hosts", "--team", "6ZYE3S7J62"])
+                command.assert_not_called()
 
     def package(self, version="123-" + "a" * 40, content="candidate", destination=None,
                 platform="darwin-arm64"):

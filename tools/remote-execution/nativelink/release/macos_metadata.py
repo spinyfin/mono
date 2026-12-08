@@ -20,7 +20,7 @@ def embed_build(build, plist):
     rule = ('\ngenrule(\n    name = "nativelink_info_plist",\n'
             '    outs = ["nativelink-info.plist"],\n'
             f'    cmd = {json.dumps(command)},\n)\n')
-    attributes = ('    additional_linker_inputs = [":nativelink_info_plist"],\n'
+    attributes = ('    compile_data = [":nativelink_info_plist"],\n'
                   '    rustc_flags = ["-Clink-arg=-Wl,-sectcreate,__TEXT,__info_plist,'
                   '$(location :nativelink_info_plist)"],\n')
     build.write_text(text.replace(anchor, anchor + attributes) + rule)

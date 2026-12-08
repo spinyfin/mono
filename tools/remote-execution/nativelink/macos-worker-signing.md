@@ -115,7 +115,7 @@ From the repository root on a Mac with the Developer ID signing key available:
 
 ```sh
 bazel build --remote_download_outputs=toplevel //tools/remote-execution:local_network_probe_bare //tools/remote-execution:local_network_probe_metadata
-comparison="$PWD/.codex/local-network-comparison"
+comparison="$(mktemp -d)/local-network-comparison"
 mkdir -p "$comparison/bare" "$comparison/metadata"
 cp bazel-bin/tools/remote-execution/local_network_probe_bare "$comparison/bare/nativelink"
 cp bazel-bin/tools/remote-execution/local_network_probe_metadata "$comparison/metadata/nativelink"

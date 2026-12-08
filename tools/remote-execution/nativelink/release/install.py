@@ -803,10 +803,10 @@ def main():
     with (root / ".release.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         def interrupted(signum, _frame):
-            # Ignore further termination while restoring the previous version.
+            # Ignore further termination while cleaning up the interrupted command.
             for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
                 signal.signal(sig, signal.SIG_IGN)
-            raise RuntimeError(f"Interrupted by signal {signum}; restoring previous worker")
+            raise RuntimeError(f"Interrupted by signal {signum}; cleaning up interrupted command")
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(sig, interrupted)
         pending_release = args.pending_release.resolve() if args.pending_release else None
