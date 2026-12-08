@@ -1807,6 +1807,57 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
             self.assertFalse(case["plist_path"].exists())
             self.assertIn(["/bin/launchctl", "bootout", case["target"]], seen)
 
+        already_gone = []
+
+        def unloaded_runner(argv, **_kwargs):
+            already_gone.append(argv)
+            return subprocess.CompletedProcess(argv, 113, stdout="", stderr="")
+
+        self.assertTrue(mod._bootout_and_wait(
+            "system/com.brianduff.nativelink.lnp-probe-daemon-root",
+            runner=unloaded_runner, sleep=lambda _s: None,
+        ))
+        self.assertEqual(already_gone, [[
+            "/bin/launchctl", "print",
+            "system/com.brianduff.nativelink.lnp-probe-daemon-root",
+        ]])
+
+        stuck = []
+
+        def still_loaded(argv, **_kwargs):
+            stuck.append(argv)
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        self.assertFalse(mod._bootout_and_wait(
+            "system/com.brianduff.nativelink.lnp-probe-daemon-user",
+            runner=still_loaded, sleep=lambda _s: None,
+        ))
+        self.assertIn(["/bin/launchctl", "bootout",
+                       "system/com.brianduff.nativelink.lnp-probe-daemon-user"], stuck)
+
+        leftover_stage = self.root / "lnp-leftover"
+        leftover_home = self.root / "mac-home-leftover"
+        leftover_root = self.root / "mac-root-leftover"
+        leftover_steps = mod.plan(
+            leftover_stage, "brianduff", 501, leftover_home, root=leftover_root
+        )
+        leftover_stage.mkdir(parents=True)
+        leftover_targets = []
+        for case in leftover_steps["cases"]:
+            case["plist_path"].parent.mkdir(parents=True, exist_ok=True)
+            case["plist_path"].write_text("plist")
+            leftover_targets.append(case["target"])
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaisesRegex(
+                    RuntimeError, "throwaway launchd jobs still loaded after cleanup"):
+                mod.cleanup_plan(leftover_steps, runner=still_loaded, sleep=lambda _s: None)
+        stderr = err.getvalue()
+        self.assertFalse(leftover_stage.exists())
+        for target in leftover_targets:
+            self.assertIn(f"sudo launchctl bootout {target}", stderr)
+        for case in leftover_steps["cases"]:
+            self.assertFalse(case["plist_path"].exists())
+
         ssh_cmd = mod.emit_ssh_command("anaplian", hub_host="hub'custom",
                                        specs=("12345:tcp",), explicit_user="worker")
         remote = shlex.split(ssh_cmd)
@@ -1894,6 +1945,72 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
         finally:
             self._uuid_patch.start()
         instance.stop.assert_not_called()
+
+    def test_run_verification_emits_verdict_when_cleanup_leaves_job_loaded(self):
+        script_path = SOURCE / "verify-launchdaemon-network.py"
+        spec = importlib.util.spec_from_file_location(
+            "verify_launchdaemon_network_leftover", script_path
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        home = self.root / "lnp-home-run"
+        (home / "nativelink").mkdir(parents=True)
+        ok_endpoints = [
+            {"port": "50051", "ok": True, "errno": 0, "http_status": "HTTP/1.1 200 OK"},
+            {"port": "50061", "ok": True, "errno": 0, "http_status": ""},
+        ]
+        blocked_endpoints = [
+            {"port": "50051", "ok": False, "errno": errno.EHOSTUNREACH, "error": "No route to host"},
+            {"port": "50061", "ok": False, "errno": errno.EHOSTUNREACH, "error": "No route to host"},
+        ]
+        case_results = {
+            "agent_user": {"uid": 501, "euid": 501, "endpoints": blocked_endpoints},
+            "daemon_root": {"uid": 0, "euid": 0, "endpoints": ok_endpoints},
+            "daemon_user": {"uid": 501, "euid": 501, "endpoints": ok_endpoints},
+        }
+
+        def fake_compile(stage_dir, _identifier, **_kwargs):
+            binary = Path(stage_dir) / "probe"
+            binary.write_bytes(b"fake-probe")
+            return binary
+
+        def fake_run_case(case, _gid, **_kwargs):
+            return case_results[case["name"]]
+
+        def still_loaded(argv, **_kwargs):
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        real_mkdtemp = tempfile.mkdtemp
+
+        def fake_mkdtemp(prefix="nl-lnp-probe.", dir=None):
+            return real_mkdtemp(prefix=prefix, dir=self.root)
+
+        with patch.object(mod.platform, "system", return_value="Darwin"), \
+             patch.object(mod.os, "geteuid", return_value=0), \
+             patch.object(mod.os, "chown"), \
+             patch.object(mod, "compile_probe", side_effect=fake_compile), \
+             patch.object(mod.tempfile, "mkdtemp", side_effect=fake_mkdtemp), \
+             patch.object(mod, "resolve_target_user",
+                          return_value=("brianduff", 501, 20, home)), \
+             patch.object(mod, "_run_case", side_effect=fake_run_case), \
+             patch.object(mod.time, "sleep"), \
+             patch.object(mod.subprocess, "run", side_effect=still_loaded):
+            with contextlib.redirect_stdout(io.StringIO()) as out, \
+                 contextlib.redirect_stderr(io.StringIO()) as err:
+                code = mod.main([])
+        stdout = out.getvalue()
+        stderr = err.getvalue()
+        self.assertEqual(code, 1)
+        self.assertIn("VERDICT: PREMISE_CONFIRMED", stdout)
+        report = json.loads(stdout.split("\nVERDICT:", 1)[0])
+        self.assertEqual(report["verdict"], "PREMISE_CONFIRMED")
+        self.assertTrue(report["leftover_targets"])
+        for target in report["leftover_targets"]:
+            self.assertIn(f"sudo launchctl bootout {target}", stderr)
+            self.assertIn(
+                f"throwaway launchd job still loaded after cleanup: {target}", stderr
+            )
 
 
 if __name__ == "__main__":
