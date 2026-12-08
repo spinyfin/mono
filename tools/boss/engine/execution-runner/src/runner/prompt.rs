@@ -632,6 +632,7 @@ fn compose_execution_prompt_body(
         // the default, not a lucky accident — see the function doc for why.
         prompt.push_str(&worker_escalation_protocol_directive(
             worker_signal_proposals_seam_enabled,
+            run_done_proposals_seam_enabled,
         ));
         prompt.push_str(&worker_wait_protocol_directive());
         // Teach chore/task workers the `[deferred-scope]` marker so a
@@ -828,7 +829,9 @@ pub(super) fn prepush_blocked_action(worker_signal_seam_enabled: bool, run_done_
 /// `true` points a build-gate failure at `"$BOSS_BIN" propose blocked`;
 /// `false` reproduces the pre-migration `[blocked]` marker sentence, so a
 /// worker on the flag-off path is never told to call a verb the engine
-/// won't yet honor proposals-first.
+/// won't yet honor proposals-first. When the run-done seam is on, that
+/// section teaches `propose done --outcome blocked` as the run-ending
+/// channel and keeps `propose blocked` / the marker as the live-run flag.
 ///
 /// `run_done_seam_enabled` mirrors `run_done_proposals_seam`. When off, a
 /// real failure or timeout is an absolute stop: do not push red code.
@@ -1159,10 +1162,21 @@ fn pr_terminal_directive(seam_enabled: bool, slim_worker_brief: bool) -> String 
     )
 }
 
-/// Teach effort proposals regardless of the marker-read seam; blocked guidance follows the seam.
-pub(crate) fn worker_escalation_protocol_directive(seam_enabled: bool) -> String {
-    if !seam_enabled {
-        return crate::worker_setup::effort_escalation_directive(boss_engine_worker_bin::WORKER_BOSS_INVOCATION)
+/// Teach effort proposals regardless of the marker-read seam. Blocked
+/// guidance follows the worker-signal seam; when the run-done seam is on,
+/// a run that cannot proceed ends with `propose done --outcome blocked`,
+/// and `propose blocked` / the `[blocked]` marker only flag a concern
+/// while continuing.
+pub(crate) fn worker_escalation_protocol_directive(
+    worker_signal_seam_enabled: bool,
+    run_done_seam_enabled: bool,
+) -> String {
+    let effort = crate::worker_setup::effort_escalation_directive(boss_engine_worker_bin::WORKER_BOSS_INVOCATION);
+    if run_done_seam_enabled {
+        return effort + &run_done_blocked_escalation_section(worker_signal_seam_enabled);
+    }
+    if !worker_signal_seam_enabled {
+        return effort
             + "\n## If you are blocked or the work is bigger than estimated\n\n\
      The blocked marker, on its own line in your final response, flags \
      that you need help. Emitting it is always the right move over pushing broken/unvalidated work \
@@ -1185,7 +1199,7 @@ pub(crate) fn worker_escalation_protocol_directive(seam_enabled: bool) -> String
      pauses the auto-nudge loop for this run until it is acknowledged, so you will not be re-prompted to \
      \"produce a PR\" while a marker is pending.\n";
     }
-    crate::worker_setup::effort_escalation_directive(boss_engine_worker_bin::WORKER_BOSS_INVOCATION)
+    effort
         + "\n## If you are blocked or the work is bigger than estimated\n\n\
      The blocked proposal on the `boss` CLI flags that you need help. Calling it is always the \
      right move over pushing broken/unvalidated work or idling silently. Submission is synchronous \
@@ -1205,7 +1219,13 @@ pub(crate) fn worker_escalation_protocol_directive(seam_enabled: bool) -> String
      This call files an attention item for a human immediately and pauses the \"produce a \
      PR\" auto-nudge loop for this run until it is acknowledged, so you will not be re-prompted \
      to \"produce a PR\" while one is pending. Do NOT stop silently or push code you know is broken \
-     to work around a blocker: call `\"$BOSS_BIN\" propose` instead.\n\n\
+     to work around a blocker: call `\"$BOSS_BIN\" propose` instead.\n\n"
+        + BLOCKED_CLI_BOOTSTRAP_FALLBACK
+}
+
+/// Unreachable-CLI fallback shared by the live `propose blocked` section and
+/// the run-done `propose done --outcome blocked` section.
+const BLOCKED_CLI_BOOTSTRAP_FALLBACK: &str = "\
      **Bootstrap fallback only:** if `\"$BOSS_BIN\" propose` itself is unreachable (the mechanism is down, \
      the socket is gone, or you are a remote worker with no local peer to attribute the call to), \
      fall back to a bare `[blocked] reason=\"<why>\"` line on its own line in your final response — \
@@ -1215,7 +1235,40 @@ pub(crate) fn worker_escalation_protocol_directive(seam_enabled: bool) -> String
      effort escalation to large — <why>\"`) — this bootstrap channel is the only one guaranteed to \
      work when `\"$BOSS_BIN\" propose` itself is down, so it carries both signal kinds rather than teaching \
      a second marker grammar back. Do not use it once `\"$BOSS_BIN\" propose` has already succeeded for this \
-     signal; it is a last resort, not a second channel.\n"
+     signal; it is a last resort, not a second channel.\n";
+
+fn run_done_blocked_escalation_section(worker_signal_seam_enabled: bool) -> String {
+    let live_flag = if worker_signal_seam_enabled {
+        "     - **`\"$BOSS_BIN\" propose blocked --reason \"<why>\"` only flags a concern while continuing.** \
+     It files an attention item and pauses the auto-nudge loop; it does NOT end the run. Do not \
+     use it as a substitute for `propose done --outcome blocked` when you cannot proceed.\n\n"
+    } else {
+        "     - **A `[blocked] reason=\"<why>\"` marker only flags a concern while continuing.** It is \
+     parsed only at the Stop boundary; it does NOT end the run. Do not use it as a substitute \
+     for `propose done --outcome blocked` when you cannot proceed.\n\n"
+    };
+    format!(
+        "\n## If you are blocked or the work is bigger than estimated\n\n\
+     A run that cannot proceed ends with `\"$BOSS_BIN\" propose done --outcome blocked`. Calling it \
+     is always the right move over pushing broken/unvalidated work or idling silently. Submission \
+     is synchronous and validated immediately, so a malformed call fails right away with a typed \
+     error you can fix and retry:\n\n\
+     - **`\"$BOSS_BIN\" propose done --outcome blocked --summary \"<why>\"`** — you cannot proceed \
+     without a human decision: a build failure you can't resolve, an ambiguous requirement, \
+     conflicting instructions, a missing credential. Pass the question or prerequisite flags, or \
+     `--blocked-command-evidence-file` for a failed command. Example:\n\n\
+     ```\n\
+     \"$BOSS_BIN\" propose done --outcome blocked --summary \"bazel build fails with E0583 for a newly added file, survives clean --expunge; need guidance or explicit direction before proceeding\"\n\
+     ```\n\n\
+     `--summary` must name an external fact — a command that ran and failed (with its output), a \
+     missing credential, an instruction that genuinely conflicts with another. Citing the run's \
+     own duration, your own context usage, your own decision to stop, or that a required step \
+     \"was not completed\" is not a valid reason: none of those are blockers, they are you \
+     choosing to stop, and this call is not a channel for that.\n\n\
+     This call fails the execution, releases its resources, and records the explanation on the \
+     task; it does not park a live worker or automatically retry the same attempt.\n\n\
+{live_flag}{BLOCKED_CLI_BOOTSTRAP_FALLBACK}"
+    )
 }
 
 /// `[deferred-scope]` marker protocol directive (root-caused to PR #765).
@@ -1916,6 +1969,7 @@ fn compose_revision_directive(
     // bootstrap-fallback guidance it references.
     out.push_str(&worker_escalation_protocol_directive(
         worker_signal_proposals_seam_enabled,
+        run_done_proposals_seam_enabled,
     ));
     out.push_str(&deferred_scope_directive(deferred_scope_proposals_seam_enabled));
     out.push_str(&revision_no_op_completion_directive(

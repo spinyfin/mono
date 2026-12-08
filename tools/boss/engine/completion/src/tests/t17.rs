@@ -686,7 +686,14 @@ async fn failed_verification_command_ends_run_and_surfaces_error_without_gatekee
             .contains("packed-refs lock could not be obtained")
     );
     assert_eq!(publisher.attention_items_created().await, 1);
-    assert!(task_row(&db, &chore_id).blocked_detail.unwrap().contains("255"));
+    let blocked_detail = task_row(&db, &chore_id).blocked_detail.unwrap();
+    assert!(blocked_detail.contains("255"));
+    let summary = "Cannot rebase for queue verification";
+    assert_eq!(
+        blocked_detail.matches(summary).count(),
+        1,
+        "worker summary must appear once in blocked_detail: {blocked_detail}"
+    );
 }
 
 #[tokio::test]
