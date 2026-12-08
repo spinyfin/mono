@@ -101,6 +101,37 @@ fn agy_claude_admission_uses_third_party_windows() {
 }
 
 #[test]
+fn agy_unused_windows_verify_without_a_reset() {
+    let fixture: Value = serde_json::from_str(include_str!("../agy_usage_all_groups_fixture.json")).unwrap();
+    for (group, model) in [(1, "claude-sonnet-5-5-medium"), (0, "gemini-3-pro")] {
+        for reset in [Some(json!("1970-01-01T00:00:00Z")), Some(Value::Null), None] {
+            let mut value = fixture.clone();
+            let bucket = &mut value["command"]["data"]["groups"][group]["buckets"][1];
+            bucket["remaining_fraction"] = json!(1);
+            if let Some(reset) = reset {
+                bucket["reset_time"] = reset;
+            } else {
+                bucket.as_object_mut().unwrap().remove("reset_time");
+            }
+            assert_eq!(agy(&value.to_string(), model), AdmissionOutcome::Verified);
+            value["command"]["data"]["groups"][group]["buckets"][1]["remaining_fraction"] = json!(0.5);
+            assert_eq!(agy(&value.to_string(), model), unknown());
+        }
+    }
+}
+
+#[test]
+fn codex_unused_windows_still_require_a_reset() {
+    let mut value = codex_fixture();
+    value["rateLimits"]["primary"]["usedPercent"] = json!(0);
+    value["rateLimits"]["primary"]
+        .as_object_mut()
+        .unwrap()
+        .remove("resetsAt");
+    assert_eq!(codex(&value, "test-model"), unknown());
+}
+
+#[test]
 fn claude_requires_completed_inference_and_distinguishes_provider_errors() {
     let success =
         json!({"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{"output_tokens":1}});

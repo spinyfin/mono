@@ -140,7 +140,11 @@ pub fn codex(value: &Value, model: &str) -> AdmissionOutcome {
         .filter(|w| w.applies_to_dispatch || relevant(w))
         .cloned()
         .collect();
-    complete(&selected, &required.iter().map(String::as_str).collect::<Vec<_>>())
+    complete(
+        &selected,
+        &required.iter().map(String::as_str).collect::<Vec<_>>(),
+        false,
+    )
 }
 
 /// Antigravity admission uses the shared provider window parser.
@@ -172,7 +176,9 @@ pub fn agy(stdout: &str, model: &str) -> AdmissionOutcome {
         let matches: Vec<_> = limits.iter().filter(|w| w.id == *id).collect();
         matches.len() == 1 && matches[0].window == *duration
     });
-    let result = complete(&limits, &required);
+    // A full Antigravity allowance needs no reset instant, including when the
+    // provider omits it or supplies an epoch-zero placeholder.
+    let result = complete(&limits, &required, true);
     if !valid && result == AdmissionOutcome::Verified {
         unknown()
     } else {
@@ -180,15 +186,19 @@ pub fn agy(stdout: &str, model: &str) -> AdmissionOutcome {
     }
 }
 
-fn complete(limits: &[boss_protocol::DriverQuotaLimit], required: &[&str]) -> AdmissionOutcome {
+fn complete(
+    limits: &[boss_protocol::DriverQuotaLimit],
+    required: &[&str],
+    allow_unused_without_reset: bool,
+) -> AdmissionOutcome {
     let mut readings: Vec<_> = limits
         .iter()
         .map(|w| {
             let exhausted = w.used_percent.is_finite() && w.used_percent >= 100.0;
             let valid_window =
                 w.id.ends_with(":individual") || w.window != boss_protocol::DriverQuotaWindow::Other { minutes: 0 };
-            (exhausted || (valid_window && w.resets_at_epoch_s.is_some()))
-                .then_some((w.used_percent, w.resets_at_epoch_s))
+            let complete_reset = w.resets_at_epoch_s.is_some() || (allow_unused_without_reset && w.used_percent == 0.0);
+            (exhausted || (valid_window && complete_reset)).then_some((w.used_percent, w.resets_at_epoch_s))
         })
         .collect();
     for id in required {
