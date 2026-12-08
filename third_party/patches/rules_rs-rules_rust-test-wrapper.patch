@@ -262,7 +262,7 @@ diff -ruN a/rust/private/test_wrapper.bat b/rust/private/test_wrapper.bat
 diff -ruN a/rust/private/test_wrapper.sh b/rust/private/test_wrapper.sh
 --- /dev/null
 +++ b/rust/private/test_wrapper.sh
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,160 @@
 +#!/usr/bin/env bash
 +# Copyright 2024 The Bazel Authors. All rights reserved.
 +#
@@ -382,26 +382,7 @@ diff -ruN a/rust/private/test_wrapper.sh b/rust/private/test_wrapper.sh
 +    exec "./${TEST_BINARY}" "$@" -- "${test_filter}"
 +fi
 +
-+# Filter tests for this shard.
-+# test_index % TEST_TOTAL_SHARDS == TEST_SHARD_INDEX
-+#
-+# The partition is a single awk pass, not a bash `for` loop over the list. A
-+# loop runs its body once per enumerated test, and macOS ships bash 3.2, where
-+# each `(( ))` + array-append iteration costs ~0.2 ms: at ~6,400 tests that was
-+# ~1.2 s of CPU per shard, paid by every shard on every run, and on a loaded
-+# host the loop's wall time stretched to tens of seconds before the shard
-+# exec'd its first test. awk does the same split in a few milliseconds
-+# regardless of suite size, and the assignment is unchanged: the k-th
-+# enumerated test (0-based) goes to shard k % TEST_TOTAL_SHARDS.
-+if ! shard_list=$(printf '%s\n' "${test_list}" | awk \
-+        -v total="${TEST_TOTAL_SHARDS}" -v shard="${TEST_SHARD_INDEX}" \
-+        '(NR - 1) % total == shard'); then
-+    echo "rust_test wrapper: partitioning the enumerated tests into shard ${TEST_SHARD_INDEX} of ${TEST_TOTAL_SHARDS} failed; cannot run the shard." >&2
-+    exit 1
-+fi
-+enumerated=$(printf '%s\n' "${test_list}" | awk 'END { print NR }')
-+
-+# Split the shard's names on newlines via IFS word-splitting, NOT a `<<<`
++# Split the enumerated names on newlines via IFS word-splitting, NOT a `<<<`
 +# here-string or a `read` loop over one. bash implements a here-string by
 +# writing a temp file under $TMPDIR, and a Bazel test action on macOS is not
 +# always permitted to create one ("cannot create temp file for here document:
@@ -414,9 +395,19 @@ diff -ruN a/rust/private/test_wrapper.sh b/rust/private/test_wrapper.sh
 +saved_ifs="$IFS"
 +IFS=$'\n'
 +set -f
-+shard_tests=(${shard_list})
++all_tests=(${test_list})
 +set +f
 +IFS="$saved_ifs"
++
++# Select only this shard's indexes using Bash builtins: no host awk is needed.
++# Striding avoids a shell iteration for every test on every shard, which was
++# expensive for large suites on macOS Bash 3.2. The assignment remains exactly
++# index % TEST_TOTAL_SHARDS == TEST_SHARD_INDEX.
++enumerated=${#all_tests[@]}
++shard_tests=()
++for ((index = TEST_SHARD_INDEX; index < enumerated; index += TEST_TOTAL_SHARDS)); do
++    shard_tests+=("${all_tests[index]}")
++done
 +
 +# Partitioning is `index % TEST_TOTAL_SHARDS == TEST_SHARD_INDEX`, so a shard is
 +# legitimately empty only when there are fewer tests than shards. Empty with

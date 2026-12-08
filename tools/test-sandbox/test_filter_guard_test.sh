@@ -32,6 +32,18 @@ if [[ ! -x "${runfiles_root}/${wrapper_rel}" ]]; then
   exit 1
 fi
 
+# Restrict only the wrapper subprocess to its remaining external utilities.
+# In particular awk (and Python) must be absent, even on a host providing it.
+wrapper_path="${TEST_TMPDIR:?}/wrapper-path"
+mkdir -p "${wrapper_path}"
+for tool in bash grep sed touch; do
+  ln -s "$(command -v "${tool}")" "${wrapper_path}/${tool}"
+done
+if PATH="${wrapper_path}" command -v awk; then
+  printf 'awk unexpectedly available in restricted PATH\n' >&2
+  exit 1
+fi
+
 failures=0
 shard_total=4
 
@@ -71,7 +83,7 @@ run_wrapper() {
       unset TEST_TOTAL_SHARDS
     fi
 
-    "./${wrapper_rel}" 2>&1
+    PATH="${wrapper_path}" "./${wrapper_rel}" 2>&1
   ) || status=$?
 }
 
@@ -157,6 +169,19 @@ Expected:
 ${inventory}
 Actual (including duplicates):
 ${actual}"
+fi
+
+# Assert the exact round-robin assignment, not just coverage.
+expected_slices=($'alpha_one\ngamma_only' 'alpha_two' 'beta_one' 'beta_two')
+for ((index = 0; index < shard_total; index++)); do
+  run_wrapper "" "${index}" "${shard_total}"
+  if [[ ${status} -ne 0 || "$(ran_tests "${out}")" != "${expected_slices[index]}" ]]; then
+    fail "shard ${index} must preserve enumeration index modulo shard count: ${out}"
+  fi
+done
+run_wrapper "alpha_one" 3 4
+if [[ ${status} -ne 0 || -n "$(ran_tests "${out}")" ]]; then
+  fail "a shard beyond the filtered inventory must succeed without executing tests: ${out}"
 fi
 
 # --- Case 5: filter and sharding compose. ------------------------------------

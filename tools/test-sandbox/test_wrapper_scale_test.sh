@@ -14,10 +14,10 @@
 #      partition, build argv -- stays cheap. The original wrapper partitioned
 #      with a bash `for` loop, which on macOS bash 3.2 cost ~0.2 ms per
 #      enumerated test *per shard*; at 20,000 tests that is ~4 s of CPU per
-#      shard and ~40 s across 11 shards, before a single test runs. The awk
-#      partition does the same work in well under a second in total. The bound
-#      below is an order of magnitude above the awk cost so host contention
-#      cannot trip it, and an order of magnitude below the loop's.
+#      shard and ~40 s across 11 shards, before a single test runs. The strided
+#      partition visits only the selected indexes. The CPU bound below allows
+#      headroom for host contention while detecting a return to the full-list
+#      loop on every shard.
 #
 # The fake binary speaks just enough libtest to drive the wrapper: it answers
 # `--list --format terse` with "name: test" lines (honouring an optional
