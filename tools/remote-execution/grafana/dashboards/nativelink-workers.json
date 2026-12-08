@@ -1546,7 +1546,6 @@
       "description": "Time the action's own command ran on the worker, excluding fetching inputs and uploading outputs.",
       "fieldConfig": {
         "defaults": {
-          "decimals": 0,
           "min": 0,
           "unit": "s"
         }
@@ -1588,7 +1587,6 @@
       },
       "fieldConfig": {
         "defaults": {
-          "decimals": 0,
           "min": 0,
           "unit": "s"
         }
@@ -1631,7 +1629,6 @@
       "description": "Time to bring an action's inputs from the hub into the worker's store and stage them.",
       "fieldConfig": {
         "defaults": {
-          "decimals": 0,
           "min": 0,
           "unit": "s"
         }
@@ -1673,7 +1670,6 @@
       },
       "fieldConfig": {
         "defaults": {
-          "decimals": 0,
           "min": 0,
           "unit": "s"
         }
@@ -1716,7 +1712,6 @@
       "description": "How long the actions that ended up on this worker had waited for a slot.",
       "fieldConfig": {
         "defaults": {
-          "decimals": 0,
           "min": 0,
           "unit": "s"
         }
@@ -1758,7 +1753,6 @@
       },
       "fieldConfig": {
         "defaults": {
-          "decimals": 0,
           "min": 0,
           "unit": "s"
         }
@@ -2188,7 +2182,6 @@
       },
       "fieldConfig": {
         "defaults": {
-          "decimals": 0,
           "min": 0,
           "unit": "s"
         }
@@ -2616,7 +2609,6 @@
               "mode": "line+area"
             }
           },
-          "decimals": 0,
           "min": 0,
           "thresholds": {
             "mode": "absolute",
@@ -2675,7 +2667,6 @@
       "description": "Each configured worker/cache path must answer within 2 seconds. Alert after 60 seconds without any response (success or error); quick errors are shown in the probe errors panel. TCC captures: ~/Library/Logs/nativelink-volume/tcc-*.log on this host.",
       "fieldConfig": {
         "defaults": {
-          "decimals": 0,
           "thresholds": {
             "mode": "absolute",
             "steps": [

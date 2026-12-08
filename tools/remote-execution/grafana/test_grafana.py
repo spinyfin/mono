@@ -28,11 +28,16 @@ from validate import (
 
 
 NATIVELINK_DASHBOARDS = ("nativelink-overview.json", "nativelink-workers.json")
-# Compact `s` with integer decimals: Grafana's toSeconds formatter rescales
-# values below 1s to ms/µs, so 0.4s reads as 400 ms rather than 0 s.
+# Compact `s` rescales values below 1s to ms/µs, so 0.4s reads as 400 ms.
+# Time-series omit `decimals` so Grafana picks tick precision (for example
+# 1.5 min). Stat panels keep `decimals: 0`.
 NATIVELINK_COMPACT_SECONDS_PANELS = {
     "nativelink-overview.json": {123, 127, 133, 138, 153},
     "nativelink-workers.json": {7, 8, 9, 10, 11, 13, 25, 26, 29, 31, 32, 60},
+}
+NATIVELINK_COMPACT_SECONDS_STAT_PANELS = {
+    "nativelink-overview.json": {127, 133, 153},
+    "nativelink-workers.json": {25, 26, 31},
 }
 
 
@@ -45,7 +50,8 @@ def _walk_field_units(value, path, visit):
             visit(path, defaults.get("unit"), defaults)
             for index, override in enumerate(config.get("overrides", [])):
                 properties = {p["id"]: p["value"] for p in override["properties"]}
-                visit(f"{path}.overrides[{index}]", properties.get("unit"), {**defaults, **properties})
+                effective = {**defaults, **properties}
+                visit(f"{path}.overrides[{index}]", effective.get("unit"), effective)
         for key, child in value.items():
             _walk_field_units(child, f"{path}.{key}", visit)
     elif isinstance(value, list):
@@ -122,7 +128,10 @@ class DashboardsTest(unittest.TestCase):
                     panel = next(p for p in panels if p["id"] == panel_id)
                     defaults = panel["fieldConfig"]["defaults"]
                     self.assertEqual("s", defaults["unit"])
-                    self.assertEqual(0, defaults["decimals"])
+                    if panel_id in NATIVELINK_COMPACT_SECONDS_STAT_PANELS[name]:
+                        self.assertEqual(0, defaults["decimals"])
+                    else:
+                        self.assertNotIn("decimals", defaults)
 
     def test_sub_millisecond_histogram_durations_use_compact_seconds(self):
         # Compact `s` already labels 0.4s as 400 ms and 500µs as 500 µs, so the
@@ -136,7 +145,7 @@ class DashboardsTest(unittest.TestCase):
                     panel = next(p for p in self.bundle[name]["panels"] if p["id"] == panel_id)
                     defaults = panel["fieldConfig"]["defaults"]
                     self.assertEqual("s", defaults["unit"])
-                    self.assertEqual(0, defaults["decimals"])
+                    self.assertNotIn("decimals", defaults)
                     self.assertNotIn("mappings", defaults)
 
     def test_decimal_duration_regressions_are_rejected(self):
@@ -163,6 +172,14 @@ class DashboardsTest(unittest.TestCase):
                     with self.subTest(unit=unit, decimals=decimals, config=config):
                         with self.assertRaisesRegex(AssertionError, "requires decimals: 1"):
                             assert_compound_duration_units({"fieldConfig": config}, "test")
+            # An override that changes only decimals still inherits the default unit.
+            decimals_only = {
+                "defaults": {"unit": unit, "decimals": 1},
+                "overrides": [{"properties": [{"id": "decimals", "value": 0}]}],
+            }
+            with self.subTest(unit=unit, config=decimals_only):
+                with self.assertRaisesRegex(AssertionError, "requires decimals: 1"):
+                    assert_compound_duration_units({"fieldConfig": decimals_only}, "test")
 
     def test_nativelink_bans_compound_duration_units_including_nested_rows(self):
         for unit in ("dtdurations", "dtdurationms"):
