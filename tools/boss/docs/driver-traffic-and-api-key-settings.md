@@ -219,7 +219,7 @@ inspecting Keychain Access, or finding the Application Support file).
 
 ## Kiro setup and zero-allocation rollout
 
-Kiro is registered but ships with **zero allocated traffic**. Existing saved settings decode a missing `kiro` share as zero; existing percentages and selection buckets remain unchanged. Production allocation remains off until end-to-end acceptance and explicit enablement by the repo owner. An explicit pin can select Kiro at 0%; remote hosts remain ineligible even with a pin or a positive share.
+Kiro is registered but ships with **zero allocated traffic**. Existing saved settings decode a missing `kiro` share as zero; existing percentages and selection buckets remain unchanged. Production allocation remains off until end-to-end acceptance and explicit enablement by the repo owner. An explicit pin can select Kiro at 0%; remote hosts remain ineligible even with a pin or a positive share. The live gate, isolated-engine observations, and failed live items are recorded in the [Kiro acceptance ledger](designs/kiro-driver-acceptance-ledger.md).
 
 Install the upstream Kiro CLI distribution on the local Mac, outside worker startup, and verify `kiro-cli --version` reports **3.8.1**. The admitted engine is **KAS 0.66.145**; other CLI or engine versions fail admission. Boss disables automatic updates in each private Kiro home using `app.disableAutoupdates: true` and `KIRO_NO_AUTO_UPDATE=1`, and verifies the terminal log before admitting work. Do not update the installed CLI until a new pair is qualified. Sign in with `kiro-cli login` using an account with the required Kiro entitlement and credits. Authentication alone does not establish entitlement or available credits. Remote hosts are outside the qualified scope.
 

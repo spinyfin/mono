@@ -389,7 +389,7 @@ impl KiroDriver {
         SpawnPlan {
             env,
             command: pane_command::build_kiro_pane_command(
-                &environment,
+                environment.kiro_binary(),
                 &control_dir,
                 request.model,
                 resume_session_id,

@@ -115,5 +115,9 @@
   pinned runs to merged pull requests, boundary checks, integration fault fixes,
   and open caveats before funding the share):
   [`tools/boss/docs/designs/antigravity-claude-gpt-acceptance-ledger.md`](designs/antigravity-claude-gpt-acceptance-ledger.md)
+- Kiro (`kiro`) acceptance ledger (isolated-engine zero-share observations,
+  native-dialect fixtures, and failed live dispatch items before funding the
+  share; allocated traffic stays at 0%):
+  [`tools/boss/docs/designs/kiro-driver-acceptance-ledger.md`](designs/kiro-driver-acceptance-ledger.md)
 - Operator runbooks:
   [`tools/boss/docs/runbooks/`](runbooks/)
