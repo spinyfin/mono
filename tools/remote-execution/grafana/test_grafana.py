@@ -44,6 +44,7 @@ def assert_compound_duration_units(value, path, dashboard=None, panel_id=None):
             decimal_unit = {
                 ("nativelink-overview.json", 144): "s",
                 ("nativelink-overview.json", 150): "ms",
+                ("nativelink-overview.json", 153): "s",
             }.get((dashboard, panel_id))
             for field in fields:
                 unit = field.get("unit")
@@ -69,7 +70,10 @@ class DashboardsTest(unittest.TestCase):
         overview = self.bundle["nativelink-overview.json"]["panels"]
         drain = next(p for p in overview if p.get("title") == "Queue drain time")
         # The query returns minutes; convert only the displayed field to seconds.
-        self.assertEqual("dtdurations", drain["fieldConfig"]["defaults"]["unit"])
+        # Compact `s` with one decimal so sub-second drain times stay visible.
+        self.assertEqual("s", drain["fieldConfig"]["defaults"]["unit"])
+        self.assertEqual(1, drain["fieldConfig"]["defaults"]["decimals"])
+        self.assertEqual("area", drain["options"]["graphMode"])
         self.assertEqual([{
             "id": "calculateField",
             "options": {
@@ -142,11 +146,13 @@ class DashboardsTest(unittest.TestCase):
 
     def test_decimal_duration_exemptions_are_panel_and_dashboard_specific(self):
         for name in DASHBOARDS:
-            for panel_id in (144, 150, 999):
+            for panel_id in (144, 150, 153, 999):
                 for unit in ("s", "ms", "m"):
                     panel = {"id": panel_id, "fieldConfig": {"defaults": {"unit": unit}}}
                     with self.subTest(dashboard=name, panel_id=panel_id, unit=unit):
-                        if name == "nativelink-overview.json" and (panel_id, unit) in ((144, "s"), (150, "ms")):
+                        if name == "nativelink-overview.json" and (panel_id, unit) in (
+                            (144, "s"), (150, "ms"), (153, "s"),
+                        ):
                             assert_compound_duration_units({"panels": [panel]}, name)
                         else:
                             with self.assertRaisesRegex(AssertionError, "decimal duration unit"):
