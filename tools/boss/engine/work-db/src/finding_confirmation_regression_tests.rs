@@ -573,8 +573,7 @@ fn upgrade_does_not_bind_an_ambiguous_legacy_finding() {
     assert_eq!(snapshot, None, "ambiguous content cannot identify the owner's finding");
 }
 
-#[test]
-fn mixed_scope_and_rejection_answers_independently_and_records_deferral() {
+fn mixed_per_item_fixture() -> (WorkDb, String, OperatorQuestion, boss_protocol::OperatorQuestionView) {
     let mut review = medium_findings(2);
     review.findings[0].required_resolution = Some(ReviewFindingResolution::ScopeDisposition);
     review.findings[0].resolution_rationale = Some("Cite mono#3780 and src/lib.rs:42.".into());
@@ -590,11 +589,17 @@ fn mixed_scope_and_rejection_answers_independently_and_records_deferral() {
     run_done(&db, &task, &execution, RunDoneOutcome::Blocked, Some(question.clone())).unwrap();
     db.record_worker_awaiting_operator_answer(&execution, "needs owner", &question)
         .unwrap();
-    let stored = &db.list_operator_questions(&task).unwrap()[0].question;
+    let stored = db.list_operator_questions(&task).unwrap().remove(0).question;
     let OperatorAnswerType::PerItemChoice { items, .. } = &stored.answer_type else {
         panic!("expected per-item mixed card, got {:?}", stored.answer_type);
     };
     assert_eq!(items.len(), 2);
+    (db, task, question, stored)
+}
+
+#[test]
+fn mixed_scope_and_rejection_answers_independently_and_records_deferral() {
+    let (db, task, _, stored) = mixed_per_item_fixture();
     db.answer_operator_question(
         &stored.id,
         OperatorAnswer::PerItemChoice {
@@ -763,26 +768,7 @@ fn legacy_multiple_choice_scope_card_still_records_each_label() {
 
 #[test]
 fn mixed_all_accept_distinguishes_deferred_scope_from_confirmed_rejections() {
-    let mut review = medium_findings(2);
-    review.findings[0].required_resolution = Some(ReviewFindingResolution::ScopeDisposition);
-    review.findings[0].resolution_rationale = Some("Cite mono#3780 and src/lib.rs:42.".into());
-    review.findings[1].severity = ReviewFindingSeverity::High;
-    let (db, task, execution, _) = fixture_for_review("mixed-per-item", &review);
-    dispose(&db, &task, &execution, "f_1", FindingDisposition::ScopeDisposition).unwrap();
-    dispose(&db, &task, &execution, "f_2", FindingDisposition::RejectedPremise).unwrap();
-    let conn = db.connect().unwrap();
-    let (owed, titles) = owed_rejections(&conn, &task).unwrap();
-    let subject = resolve_question_subject(&conn, &task).unwrap();
-    let question = build_decision_question(&owed, &titles, subject);
-    drop(conn);
-    run_done(&db, &task, &execution, RunDoneOutcome::Blocked, Some(question.clone())).unwrap();
-    db.record_worker_awaiting_operator_answer(&execution, "needs owner", &question)
-        .unwrap();
-    let stored = &db.list_operator_questions(&task).unwrap()[0].question;
-    let OperatorAnswerType::PerItemChoice { items, .. } = &stored.answer_type else {
-        panic!("expected per-item mixed card, got {:?}", stored.answer_type);
-    };
-    assert_eq!(items.len(), 2);
+    let (db, task, _, stored) = mixed_per_item_fixture();
     db.answer_operator_question(
         &stored.id,
         OperatorAnswer::PerItemChoice {
@@ -818,27 +804,7 @@ fn mixed_all_accept_distinguishes_deferred_scope_from_confirmed_rejections() {
 
 #[test]
 fn evidence_lookup_error_rolls_back_owner_answer() {
-    let mut review = medium_findings(2);
-    review.findings[0].required_resolution = Some(ReviewFindingResolution::ScopeDisposition);
-    review.findings[0].resolution_rationale = Some("Cite mono#3780 and src/lib.rs:42.".into());
-    review.findings[1].severity = ReviewFindingSeverity::High;
-    let (db, task, execution, _) = fixture_for_review("mixed-per-item", &review);
-    dispose(&db, &task, &execution, "f_1", FindingDisposition::ScopeDisposition).unwrap();
-    dispose(&db, &task, &execution, "f_2", FindingDisposition::RejectedPremise).unwrap();
-    let conn = db.connect().unwrap();
-    let (owed, titles) = owed_rejections(&conn, &task).unwrap();
-    let subject = resolve_question_subject(&conn, &task).unwrap();
-    let question = build_decision_question(&owed, &titles, subject);
-    drop(conn);
-    run_done(&db, &task, &execution, RunDoneOutcome::Blocked, Some(question.clone())).unwrap();
-    db.record_worker_awaiting_operator_answer(&execution, "needs owner", &question)
-        .unwrap();
-    let stored = &db.list_operator_questions(&task).unwrap()[0].question;
-    let OperatorAnswerType::PerItemChoice { items, .. } = &stored.answer_type else {
-        panic!("expected per-item mixed card, got {:?}", stored.answer_type);
-    };
-    assert_eq!(items.len(), 2);
-    let mut question = question.clone();
+    let (db, task, mut question, stored) = mixed_per_item_fixture();
     let OperatorAnswerType::PerItemChoice { items, .. } = &mut question.answer_type else {
         unreachable!();
     };
