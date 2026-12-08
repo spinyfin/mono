@@ -688,7 +688,7 @@ pub(super) async fn handle_set_dispatch_concurrency(ctx: Dispatch, req: Frontend
 /// cycle and `send_push`es a further `DriverQuotaUsageResult` as each driver's
 /// probe lands, then a final one (empty `pending_drivers`) when the cycle ends.
 /// Opening Preferences therefore does not stall every other app RPC behind
-/// three child-process probes. The figures here are each driver's
+/// the child-process probes. The figures here are each driver's
 /// *provider's* own view — never Boss's internal token accounting, which
 /// measures a different thing.
 ///

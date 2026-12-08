@@ -1,6 +1,7 @@
 //! Claude families captured under Antigravity 1.5.23 on 2026-12-04.
 //! See `testdata/claude_1.5.23/README.md` for provenance and evidence limits.
-//! Families and aliases resolve to one of six vendor IDs; GPT is not offered.
+//! Two families (sonnet, opus) with three effort rungs each resolve to one of six
+//! vendor IDs; only Claude models are offered, no GPT.
 
 use boss_protocol::{EffortLevel, ReasoningMode, ReviewModelTier};
 

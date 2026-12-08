@@ -17,10 +17,10 @@
 //!
 //! The store is engine/cube-owned; the only sanctioned write paths are jj
 //! inside the worker's own workspace and the `cube` helpers. This guard makes
-//! that a control rather than a convention. It is one script shared by all
-//! three drivers (Claude installs it as a settings-file hook, Codex
-//! materialises it into the attested `CODEX_HOME/guards/` chain, Grok wraps
-//! it in its hook adapter), the same way the Boss-data-dir path guard is.
+//! that a control rather than a convention. Claude installs this shared script
+//! as a settings-file hook, Codex materialises it into the attested
+//! `CODEX_HOME/guards/` chain, Grok wraps it in its hook adapter, and
+//! Antigravity installs it through `hook_guards`, like the Boss-data-dir path guard.
 //!
 //! # What it refuses
 //!

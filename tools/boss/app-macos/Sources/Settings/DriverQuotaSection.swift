@@ -301,7 +301,7 @@ extension DriverQuotaReading {
         return nil
     }
 
-    /// The one shared formatter for all three drivers' reset instants, so a
+    /// The one shared formatter for the drivers' reset instants, so a
     /// provider-specific string never reaches this view — the engine
     /// normalises every driver's reading to `resets_at_epoch_s` at parse
     /// time, and this is the single place that turns it into text.
@@ -365,8 +365,8 @@ extension DriverQuotaSnapshot {
 ///
 /// # A thin renderer, on purpose
 ///
-/// Everything hard — invoking each CLI, parsing three different output
-/// formats, caching, rate-limiting — happens in the engine
+/// Everything hard — invoking each CLI, parsing each provider's output
+/// format, caching, rate-limiting — happens in the engine
 /// (`boss-engine-driver-quota`). This view only decides how to phrase what it
 /// was handed. It never shells out and never computes a percentage.
 ///

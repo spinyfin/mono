@@ -70,7 +70,7 @@ extension EngineClient {
         sendLine(["type": "set_codex_sol_percentage", "percentage": percentage])
     }
 
-    /// Set the driver traffic split. The five shares must sum to exactly
+    /// Set the driver traffic split. The six shares must sum to exactly
     /// 100; the engine rejects anything else with a `work_error` rather
     /// than repairing it, so callers must send a split built by
     /// `DriverTrafficSplit.adjusting(_:to:)`, which preserves that
@@ -97,7 +97,7 @@ extension EngineClient {
     /// current subscription window.
     ///
     /// Cheap by default: the engine serves its cache unless the cache has
-    /// aged past its TTL, so opening Settings does not fan out three
+    /// aged past its TTL, so opening Settings does not fan out a round of
     /// provider calls every time. Pass `refresh: true` only for an explicit
     /// refresh; the engine still enforces a floor between cycles
     /// and reports a declined refresh as `refresh_throttled` rather than as

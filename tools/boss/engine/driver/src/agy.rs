@@ -132,8 +132,8 @@ const AGY_AGENT_RULES_PREAMBLE_TEMPLATE: &str =
 
 /// Google Antigravity CLI driver.
 ///
-/// Defaults to the registered `"agy"` Gemini group; the third-party group
-/// is deliberately unregistered. Declares the v1 capability set from
+/// Defaults to the `"agy"` Gemini group; the third-party group is registered
+/// separately as `"agy-3p"`. Declares the v1 capability set from
 /// the Antigravity driver design. Per-run `HOME` provisioning, permission
 /// rendering, PreToolUse authorization, hook progress observation, transcript
 /// access, pane controls, and the interactive pane command are live.

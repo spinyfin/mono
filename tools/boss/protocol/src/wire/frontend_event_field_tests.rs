@@ -13,7 +13,7 @@ fn hello_pins_session_id_field() {
     assert_eq!(v["session_id"], "sess_1");
 }
 
-/// The macOS app hand-decodes the nested split object, so its five share
+/// The macOS app hand-decodes the nested split object, so its six share
 /// keys are wire contract, not internals.
 #[test]
 fn driver_traffic_split_result_pins_nested_share_field_names() {

@@ -49,7 +49,7 @@ enum BossSettingsCapture {
                 model.refreshFeatureFlags()
             } else if tab == .engine {
                 model.refreshDriverTrafficSplit()
-                // Seed a five-share split so the capture shows the new row
+                // Seed a split with five funded shares so the capture shows the new row
                 // and its colour; live installs stay at the engine default
                 // of 0% until the share is funded.
                 model.driverTrafficSplit = DriverTrafficSplit(
