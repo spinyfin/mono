@@ -11,9 +11,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use boss_protocol::{
-    DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_GROK, DriverSource, DurationCaveatCount, DurationCoverage,
-    DurationMetric, DurationSampleUnit, DurationStatistic, DurationWindowBasis, ExecutionDurationGroup,
-    ExecutionDurationOutcome, ExecutionDurationReport, ExecutionStatus, UsageDimension, UsageFilter, UsageNote,
+    DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_GROK, DriverSource, DurationCaveatCount, DurationCorrection,
+    DurationCoverage, DurationMetric, DurationSampleUnit, DurationStatistic, DurationWindowBasis,
+    ExecutionDurationGroup, ExecutionDurationOutcome, ExecutionDurationReport, ExecutionDurationTimingRow,
+    ExecutionStatus, TimingQuality, UsageDimension, UsageFilter, UsageNote,
 };
 
 use crate::classify::{DimensionSource, NONE_VALUE, dimension_value_of, spend_class};
@@ -26,7 +27,7 @@ use crate::rows::UsageRowsQuery;
 
 /// Report-level notes on [`ExecutionDurationReport::notes`].
 pub mod note {
-    /// Sleep-excluded wall is not computed: no host-timing ledger exists yet.
+    /// No host-timing coverage start was supplied.
     pub const SLEEP_CORRECTION_UNAVAILABLE: &str = "sleep_correction_unavailable";
     /// Non-null `agent_active_ms` without per-run turn-completeness evidence is
     /// classified as partial (lower bound) rather than complete-active.
@@ -71,10 +72,13 @@ pub fn build_execution_duration_report(
     query: &UsageRowsQuery,
     records: &UsageWindowRecords,
 ) -> ExecutionDurationReport {
-    let mut notes = vec![UsageNote {
-        code: note::SLEEP_CORRECTION_UNAVAILABLE.to_owned(),
-        detail: "Wall, excluding host sleep is not reported: host-timing evidence is not recorded. Raw wall includes host sleep.".into(),
-    }];
+    let mut notes = Vec::new();
+    if records.host_timing_since_epoch_s.is_none() {
+        notes.push(UsageNote {
+            code: note::SLEEP_CORRECTION_UNAVAILABLE.to_owned(),
+            detail: "Host-timing coverage start is unknown; missing evidence is never a zero correction. Raw wall includes host sleep.".into(),
+        });
+    }
     if let Some(reason) = duration_unavailable_reason(&query.filters) {
         return empty_report(query, Some(reason.to_owned()), notes);
     }
@@ -98,6 +102,7 @@ pub fn build_execution_duration_report(
     let mut inferred_driver = 0_u32;
     let mut inferred_driver_excluded = 0_u32;
     let mut unproven_active_executions = 0_u32;
+    let mut timing = Vec::new();
 
     for exec in &records.duration_executions {
         let task = tasks.get(exec.task_key()).copied();
@@ -121,11 +126,29 @@ pub fn build_execution_duration_report(
         ) {
             unproven_active_executions += 1;
         }
-        overall.add(&classified, &sample.exec.execution_status, sample.end_reason);
+        if let Classified::Eligible {
+            wall: WallClass::Measured(ms),
+            ..
+        } = &classified
+            && let Some(evidence) = &exec.timing
+        {
+            timing.push(ExecutionDurationTimingRow {
+                execution_id: exec.execution_id.clone(),
+                execution_wall_ms: *ms,
+                timing: evidence.clone(),
+            });
+        }
+        overall.add(
+            &classified,
+            &sample.exec.execution_status,
+            sample.end_reason,
+            exec.timing.as_ref(),
+        );
         groups.entry(sample.group_key()).or_default().add(
             &classified,
             &sample.exec.execution_status,
             sample.end_reason,
+            exec.timing.as_ref(),
         );
     }
 
@@ -162,6 +185,14 @@ pub fn build_execution_duration_report(
         .complete_active(overall.complete_active.finish(DurationMetric::CompleteActive))
         .sample_unit(DurationSampleUnit::Execution)
         .wall(overall.wall.finish(DurationMetric::RawWall))
+        .wall_excl_sleep(overall.wall_excl_sleep.finish(DurationMetric::WallExclSleep))
+        .wall_excl_sleep_and_engine_down(
+            overall
+                .wall_excl_sleep_and_engine_down
+                .finish(DurationMetric::WallExclSleepAndEngineDown),
+        )
+        .maybe_host_timing_since_epoch_s(records.host_timing_since_epoch_s)
+        .timing(timing)
         .window_basis(DurationWindowBasis::ExecutionFirstStart)
         .caveats(caveats)
         .censored_age(overall.censored_age.finish(DurationMetric::CensoredAge))
@@ -474,6 +505,44 @@ struct MetricAcc {
 }
 
 impl MetricAcc {
+    fn add_correction(&mut self, classified: &Classified, correction: Option<&DurationCorrection>) {
+        match classified {
+            Classified::NeverStarted => self.never_started += 1,
+            Classified::Pending => self.pending += 1,
+            Classified::Censored { .. } => self.censored += 1,
+            Classified::Eligible { wall, .. } => {
+                self.eligible += 1;
+                match wall {
+                    WallClass::Invalid => {
+                        self.invalid += 1;
+                        return;
+                    }
+                    WallClass::Missing => {
+                        self.missing += 1;
+                        return;
+                    }
+                    WallClass::Measured(_) => {}
+                }
+                let Some(correction) = correction else {
+                    self.missing += 1;
+                    return;
+                };
+                match (
+                    correction.quality,
+                    correction.point_ms.and_then(|ms| i64::try_from(ms).ok()),
+                ) {
+                    (TimingQuality::Measured, Some(ms)) => {
+                        self.measured += 1;
+                        self.samples.push(ms);
+                    }
+                    (TimingQuality::Discontinuity, _) => self.invalid += 1,
+                    (TimingQuality::Missing | TimingQuality::BeforeCoverage, _) => self.missing += 1,
+                    _ => self.partial += 1,
+                }
+            }
+        }
+    }
+
     fn add_wall(&mut self, classified: &Classified) {
         match classified {
             Classified::NeverStarted => self.never_started += 1,
@@ -560,16 +629,28 @@ fn finish_outcomes(outcomes: BTreeMap<OutcomeKey, OutcomeAcc>) -> Vec<ExecutionD
         .collect()
 }
 
-#[derive(Default)]
+#[derive(Default, bon::Builder)]
 struct Acc {
     wall: MetricAcc,
+    wall_excl_sleep: MetricAcc,
+    wall_excl_sleep_and_engine_down: MetricAcc,
     complete_active: MetricAcc,
     censored_age: MetricAcc,
     outcomes: BTreeMap<OutcomeKey, OutcomeAcc>,
 }
 
 impl Acc {
-    fn add(&mut self, classified: &Classified, status: &str, end_reason: EndReason) {
+    fn add(
+        &mut self,
+        classified: &Classified,
+        status: &str,
+        end_reason: EndReason,
+        timing: Option<&boss_protocol::ExecutionDurationTiming>,
+    ) {
+        self.wall_excl_sleep
+            .add_correction(classified, timing.map(|t| &t.wall_excl_sleep));
+        self.wall_excl_sleep_and_engine_down
+            .add_correction(classified, timing.map(|t| &t.wall_excl_sleep_and_engine_down));
         let outcome = self
             .outcomes
             .entry(OutcomeKey {
@@ -648,6 +729,11 @@ impl GroupKey {
             .experiment_arm(&self.experiment_arm)
             .pipeline_stage(&self.pipeline_stage)
             .wall(acc.wall.finish(DurationMetric::RawWall))
+            .wall_excl_sleep(acc.wall_excl_sleep.finish(DurationMetric::WallExclSleep))
+            .wall_excl_sleep_and_engine_down(
+                acc.wall_excl_sleep_and_engine_down
+                    .finish(DurationMetric::WallExclSleepAndEngineDown),
+            )
             .driver_label(&self.driver_label)
             .outcomes(finish_outcomes(acc.outcomes))
             .build()

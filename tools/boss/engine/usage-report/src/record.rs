@@ -198,6 +198,8 @@ pub struct UsageTaskRecord {
 #[derive(Debug, Clone, PartialEq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct UsageDurationExecutionRecord {
+    /// Query-time ledger projection; absent when execution boundaries are unavailable.
+    pub timing: Option<boss_protocol::ExecutionDurationTiming>,
     /// Canonical arm set from the launch record; NULL means not recorded.
     pub experiment_arms: Option<String>,
     pub review_member_role: Option<String>,
@@ -250,6 +252,7 @@ pub struct UsageDurationRunRecord {
 /// Everything the rows builder needs for one window.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UsageWindowRecords {
+    pub host_timing_since_epoch_s: Option<i64>,
     pub runs: Vec<UsageRunRecord>,
     pub tasks: Vec<UsageTaskRecord>,
     /// Executions whose first start (or, if never started, `created_at`) falls

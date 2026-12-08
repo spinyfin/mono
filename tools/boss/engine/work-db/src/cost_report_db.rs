@@ -497,6 +497,7 @@ static USAGE_EXECUTION_COLUMNS: LazyLock<String> = LazyLock::new(|| {
 fn map_duration_execution_record(row: &Row) -> rusqlite::Result<UsageDurationExecutionRecord> {
     let driver = map_launch_driver(row.get(9)?);
     Ok(UsageDurationExecutionRecord {
+        timing: None,
         execution_id: row.get(0)?,
         work_item_id: row.get(1)?,
         execution_kind: row.get(2)?,
@@ -796,6 +797,7 @@ impl WorkDb {
         let mut runs;
         let mut duration_executions;
         let duration_runs;
+        let timing_since;
         let tasks;
         {
             let mut conn = self.connect()?;
@@ -822,6 +824,24 @@ impl WorkDb {
                 .prepare(&duration_window_sql())?
                 .query_map(params![since_epoch_s, until_epoch_s], map_duration_execution_record)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            timing_since = read_metadata_epoch(&tx, crate::HOST_TIMING_SINCE_METADATA_KEY)?;
+            for execution in &mut duration_executions {
+                if let (Some(start), Some(end)) = (
+                    execution.execution_started_at_epoch_s,
+                    execution.execution_finished_at_epoch_s,
+                ) && start >= 0
+                    && end >= start
+                    && let (Some(start), Some(end)) = (start.checked_mul(1000), end.checked_mul(1000))
+                {
+                    execution.timing = Some(crate::host_timing::project_execution_timing(
+                        &tx,
+                        execution.execution_host_id.as_deref().unwrap_or("local"),
+                        start,
+                        end,
+                        timing_since,
+                    )?);
+                }
+            }
             let duration_ids: Vec<&str> = duration_executions.iter().map(|e| e.execution_id.as_str()).collect();
             duration_runs = if duration_ids.is_empty() {
                 Vec::new()
@@ -884,6 +904,7 @@ impl WorkDb {
             &mut resolved,
         );
         Ok(UsageWindowRecords {
+            host_timing_since_epoch_s: timing_since,
             runs,
             tasks,
             duration_executions,

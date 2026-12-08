@@ -2,7 +2,15 @@
 
 Boss measures host suspension time using paired monotonic OS clocks rather than inferring sleep from wall-clock gaps or requiring an app-side power-management hook.
 
-> **Current status:** Collection, diagnostic logging, and durable capture. The sampler runs inside the engine lifecycle (`startup`, periodic ticks, execution start/end, orderly `shutdown`), logs structured diagnostics, and persists sessions, samples, suspension brackets, and engine-availability bounds to `work-db`. Reports do **not** yet project those rows onto execution durations, flag turn overlaps, or change operational worker/sweep horizons. Coverage starts at `metadata.host_timing_since`; history before that stamp is unknown, not zero.
+> **Current status:** Collection, durable capture, and execution-duration reporting. The sampler runs inside the engine lifecycle (`startup`, periodic ticks, execution start/end, orderly `shutdown`), logs structured diagnostics, and persists sessions, samples, suspension brackets, and engine-availability bounds to `work-db`. `boss cost rows` projects those rows onto completed executions and reports corrected statistics, coverage, and per-execution bounds. Coverage starts at `metadata.host_timing_since`; history before that stamp is unknown, not zero. Turn overlap and operational worker/sweep policy are separate consumers.
+
+## Execution-duration projection
+
+The report reads execution boundaries and timing evidence in one database snapshot, matching the execution host (`NULL` uses the ledger's existing `local` convention). Raw wall duration remains visible. Sleep-excluded statistics accept only fully covered, continuous samples whose correction bounds differ by at most 1,000 ms, matching the second-granularity execution timestamps. A corrected zero is a measured sample; missing evidence is not.
+
+The separate “Wall, excluding sleep and engine downtime” statistic is diagnostic: detached workers can keep working while the engine is unavailable. It subtracts the union of sleep and confirmed unavailability, never both sums independently. Crash intervals provide possible downtime bounds and withhold a point correction. Bounds include potentially suspended time in uncovered gaps. Reboot, clock resets, epoch jumps, and overlapping clock brackets withhold epoch corrections; reaching a bounded ledger query's 10,000-row cap withholds corrections and bounds rather than silently trusting a truncated scan.
+
+The JSON duration section carries `wall_excl_host_sleep`, `wall_excl_sleep_and_engine_down`, `host_timing_since_epoch_s`, and per-execution `timing` diagnostics. The sleep statistic uses a new wire key so older clients ignore it rather than trying to decode a new metric in their reserved `wall_excl_sleep` field. Each group carries its own corrected statistics and measured/eligible counts. Diagnostics expose quality, covered/uncovered milliseconds, correction bounds and resolution, plus engine-unavailable bounds before overlap union. These bounds describe ledger uncertainty at the recorded execution timestamps, not subsecond precision of those timestamps.
 
 ## Architecture and crate boundary
 

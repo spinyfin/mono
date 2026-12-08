@@ -253,3 +253,78 @@ fn wire_token_usage_rows_event_round_trips_duration_into_cli_formatter() {
     assert!(text.contains("Raw wall: median 1m"));
     assert!(text.contains("Caveat driver_inferred: 1 execution(s)"));
 }
+
+#[test]
+fn corrected_rows_render_measured_zero_and_uncertainty_without_inventing_crash_time() {
+    use boss_protocol::{DurationCorrection, ExecutionDurationTiming, ExecutionDurationTimingRow, TimingQuality};
+    let mut report = report();
+    report.wall_excl_sleep = Some(stat(DurationMetric::WallExclSleep, Some(0.0), 1, 3));
+    report.wall_excl_sleep_and_engine_down = Some(stat(DurationMetric::WallExclSleepAndEngineDown, None, 0, 3));
+    report.groups[0].wall_excl_sleep = report.wall_excl_sleep.clone();
+    report.host_timing_since_epoch_s = Some(1000);
+    report.timing = vec![ExecutionDurationTimingRow {
+        execution_id: "execution".into(),
+        execution_wall_ms: 60_000,
+        timing: ExecutionDurationTiming::builder()
+            .host_id("local")
+            .coverage_start_epoch_s(1000)
+            .covered_ms(60_000)
+            .uncovered_ms(0)
+            .resolution_ms(1000)
+            .wall_excl_sleep(DurationCorrection {
+                quality: TimingQuality::Measured,
+                point_ms: Some(0),
+                lower_bound_ms: Some(0),
+                upper_bound_ms: Some(0),
+            })
+            .wall_excl_sleep_and_engine_down(DurationCorrection {
+                quality: TimingQuality::UncertainExit,
+                point_ms: None,
+                lower_bound_ms: Some(0),
+                upper_bound_ms: Some(5000),
+            })
+            .engine_unavailable_min_ms(0)
+            .engine_unavailable_max_ms(60_000)
+            .build(),
+    }];
+    let wire = serde_json::to_string(&report).unwrap();
+    let decoded: ExecutionDurationReport = serde_json::from_str(&wire).unwrap();
+    assert_eq!(decoded, report);
+    let text = format_duration_report(&decoded);
+    assert_eq!(text.matches("Wall, excluding host sleep: median 0s").count(), 2);
+    assert!(text.contains("Wall, excluding sleep and engine downtime (diagnostic): no measured samples"));
+    assert!(text.contains("Host-timing coverage starts at epoch 1000"));
+    assert!(text.contains("uncertain_exit; point unknown ms; bounds [0, 5000] ms"));
+    assert!(text.contains("engine unavailable: [0, 60000] ms"));
+    assert!(text.contains("resolution 1000 ms"));
+}
+
+#[test]
+fn corrected_statistics_remain_decodable_by_clients_with_the_reserved_legacy_field() {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum LegacyMetric {
+        RawWall,
+    }
+    #[derive(serde::Deserialize)]
+    struct LegacyStatistic {
+        metric: LegacyMetric,
+    }
+    #[derive(serde::Deserialize)]
+    struct LegacyReport {
+        wall: LegacyStatistic,
+        wall_excl_sleep: Option<LegacyStatistic>,
+    }
+
+    let mut report = report();
+    report.wall_excl_sleep = Some(stat(DurationMetric::WallExclSleep, Some(40_000.0), 1, 3));
+    report.groups[0].wall_excl_sleep = report.wall_excl_sleep.clone();
+    let wire = serde_json::to_value(&report).unwrap();
+    assert_eq!(wire["wall_excl_host_sleep"]["metric"], "wall_excl_sleep");
+    assert!(wire.get("wall_excl_sleep").is_none());
+    assert!(wire["groups"][0].get("wall_excl_sleep").is_none());
+    assert_eq!(wire["groups"][0]["wall_excl_host_sleep"]["median_ms"], 40_000.0);
+    let legacy: LegacyReport = serde_json::from_value(wire).unwrap();
+    assert!(matches!(legacy.wall.metric, LegacyMetric::RawWall));
+    assert!(legacy.wall_excl_sleep.is_none());
+}

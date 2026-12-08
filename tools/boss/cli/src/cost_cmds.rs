@@ -866,7 +866,9 @@ fn print_observed_experiments(observed: &[boss_protocol::UsageObservedExperiment
 pub(crate) fn format_duration_report(report: &boss_protocol::ExecutionDurationReport) -> String {
     let mut out = String::new();
     out.push('\n');
-    out.push_str("Duration (one execution per sample; window: first start in this range; includes host sleep)\n");
+    out.push_str(
+        "Duration (one execution per sample; window: first start in this range; raw wall includes host sleep)\n",
+    );
     if let Some(reason) = &report.unavailable_reason {
         out.push_str(&format!("  Unavailable: {reason}\n"));
         for note in &report.notes {
@@ -893,7 +895,17 @@ pub(crate) fn format_duration_report(report: &boss_protocol::ExecutionDurationRe
             report.censored_age.coverage.invalid,
         ));
     }
-    out.push_str("  Wall, excluding host sleep: not reported (no host-timing evidence)\n");
+    format_corrected_stats(
+        &mut out,
+        "  ",
+        report.wall_excl_sleep.as_ref(),
+        report.wall_excl_sleep_and_engine_down.as_ref(),
+    );
+    if let Some(since) = report.host_timing_since_epoch_s {
+        out.push_str(&format!(
+            "  Host-timing coverage starts at epoch {since}; earlier history is unknown.\n"
+        ));
+    }
     for caveat in &report.caveats {
         out.push_str(&format!(
             "  Caveat {}: {} execution(s)\n",
@@ -931,6 +943,12 @@ pub(crate) fn format_duration_report(report: &boss_protocol::ExecutionDurationRe
                 format_duration_stat(&group.complete_active),
                 format_duration_coverage(&group.complete_active.coverage),
             ));
+            format_corrected_stats(
+                &mut out,
+                "      ",
+                group.wall_excl_sleep.as_ref(),
+                group.wall_excl_sleep_and_engine_down.as_ref(),
+            );
             for outcome in &group.outcomes {
                 out.push_str(&format!(
                     "      outcome {}: {} exec(s); wall {} ({})\n",
@@ -942,10 +960,61 @@ pub(crate) fn format_duration_report(report: &boss_protocol::ExecutionDurationRe
             }
         }
     }
+    if !report.timing.is_empty() {
+        out.push_str("  Correction diagnostics (bounds in ms; second-granularity execution timestamps):\n");
+        for row in &report.timing {
+            let t = &row.timing;
+            out.push_str(&format!(
+                "    {} / host {}: raw {} ms; covered {} ms, uncovered {} ms; resolution {} ms\n      sleep-excluded: {}\n      sleep-and-engine-down-excluded: {}\n      engine unavailable: {} ms (before overlap union; diagnostic, not worker inactivity)\n",
+                row.execution_id, t.host_id, row.execution_wall_ms, t.covered_ms, t.uncovered_ms, t.resolution_ms,
+                format_correction(&t.wall_excl_sleep), format_correction(&t.wall_excl_sleep_and_engine_down),
+                format_timing_bounds(t.engine_unavailable_min_ms, t.engine_unavailable_max_ms),
+            ));
+        }
+    }
     for note in &report.notes {
         out.push_str(&format!("  NOTE ({}): {}\n", note.code, note.detail));
     }
     out
+}
+
+fn format_corrected_stats(
+    out: &mut String,
+    indent: &str,
+    sleep: Option<&boss_protocol::DurationStatistic>,
+    down: Option<&boss_protocol::DurationStatistic>,
+) {
+    for (label, stat) in [
+        ("Wall, excluding host sleep", sleep),
+        ("Wall, excluding sleep and engine downtime (diagnostic)", down),
+    ] {
+        match stat {
+            Some(stat) => out.push_str(&format!(
+                "{indent}{label}: {} ({})\n",
+                format_duration_stat(stat),
+                format_duration_coverage(&stat.coverage)
+            )),
+            None => out.push_str(&format!("{indent}{label}: not reported (no host-timing evidence)\n")),
+        }
+    }
+}
+
+fn format_correction(correction: &boss_protocol::DurationCorrection) -> String {
+    format!(
+        "{}; point {} ms; bounds {} ms",
+        correction.quality.as_str(),
+        correction
+            .point_ms
+            .map_or_else(|| "unknown".into(), |ms| ms.to_string()),
+        format_timing_bounds(correction.lower_bound_ms, correction.upper_bound_ms)
+    )
+}
+
+fn format_timing_bounds(lower: Option<u64>, upper: Option<u64>) -> String {
+    match (lower, upper) {
+        (Some(lower), Some(upper)) => format!("[{lower}, {upper}]"),
+        _ => "unknown".into(),
+    }
 }
 
 fn format_duration_stat(stat: &boss_protocol::DurationStatistic) -> String {

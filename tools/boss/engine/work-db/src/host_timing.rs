@@ -20,6 +20,10 @@ use boss_host_suspension::{
 
 use super::*;
 
+#[path = "host_timing_projection.rs"]
+mod projection;
+pub(crate) use projection::project_execution_timing;
+
 pub(crate) const MIGRATION_ID: &str = "20261206_0408_host_timing";
 
 /// `metadata.key` stamped once when the host-timing tables are created.
