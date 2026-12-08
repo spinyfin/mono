@@ -63,12 +63,30 @@ impl boss_engine_runtime::coordinator_tmux::chat_backend::ChatReplacementObserve
 
 impl ServerState {
     /// The running coordinator chat service, if there is one.
-    fn coordinator_chat(&self) -> Option<Arc<dyn ChatBackend>> {
+    pub(super) fn coordinator_chat(&self) -> Option<Arc<dyn ChatBackend>> {
         self.coordinator_chat
             .lock()
             .expect("coordinator_chat lock")
             .backend
             .clone()
+    }
+
+    /// The generation store root for the interactive coordinator chat backend.
+    pub(super) fn coordinator_chat_store_root(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        {
+            if let Some(root) = self
+                .coordinator_chat
+                .lock()
+                .expect("coordinator_chat lock")
+                .test_launch_overrides
+                .as_ref()
+                .and_then(|overrides| overrides.generation_store_root_override.clone())
+            {
+                return Some(root);
+            }
+        }
+        boss_engine_runtime::coordinator_tmux::chat_backend::chat_generation_store_root(&self.tmux_socket_path).ok()
     }
 
     /// The currently attached live [`ChatService`], if the coordinator runs on

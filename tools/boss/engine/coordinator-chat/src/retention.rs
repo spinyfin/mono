@@ -233,6 +233,44 @@ impl GenerationStore {
         Ok(Generation { id: id.to_owned(), dir })
     }
 
+    /// Lists all valid generation directories under the store root, sorted
+    /// chronologically by generation id (oldest first). Returns an empty list
+    /// if the root directory does not exist yet.
+    pub fn list_generations(&self) -> io::Result<Vec<Generation>> {
+        let entries = match fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
+        let mut generations = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !is_generation_id(&id) || !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let dir = entry.path();
+            generations.push(Generation { id, dir });
+        }
+        generations.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(generations)
+    }
+
+    /// Returns the newest modification timestamp (Unix epoch milliseconds)
+    /// observed across a generation's files. Returns `Err` if the directory
+    /// cannot be inspected, and `Ok(0)` when the newest timestamp is at or
+    /// before the Unix epoch.
+    pub fn last_activity_ms(generation: &Generation) -> io::Result<u64> {
+        let fp = footprint(&generation.dir)?;
+        let ms = fp
+            .last_activity
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+        Ok(ms)
+    }
+
     /// Removes the generations `policy` says to, never the one named
     /// `live_id`, and never anything in the root that is not a generation
     /// directory.

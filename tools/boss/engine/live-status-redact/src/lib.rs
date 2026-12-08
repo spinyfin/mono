@@ -118,9 +118,14 @@ pub fn redact_credential_values(value: &mut Value) {
     }
 }
 
+/// Case-insensitive credential key-name fragment, without anchors or flags.
+pub const CREDENTIAL_KEY_PATTERN: &str =
+    r"(?:[a-z0-9_-]*(?:password|passwd|secret|token|api[_-]?key|cookie)|pwd|authorization|aws_[a-z_]*key[a-z_]*)";
+
 fn credential_key(key: &str) -> bool {
     static KEY: OnceLock<Regex> = OnceLock::new();
-    KEY.get_or_init(|| Regex::new(r"(?i)^(?:[a-z0-9_-]*(?:password|passwd|secret|token|api[_-]?key|cookie)|pwd|authorization|aws_[a-z_]*key[a-z_]*)$").unwrap()).is_match(key)
+    KEY.get_or_init(|| Regex::new(&format!(r"(?i)^{CREDENTIAL_KEY_PATTERN}$")).unwrap())
+        .is_match(key)
 }
 
 /// Shared credential patterns for transcript and summarizer redaction.

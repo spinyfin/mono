@@ -100,6 +100,35 @@ fn only_a_generation_id_opens_a_generation() {
 }
 
 #[test]
+fn list_generations_is_empty_for_a_missing_root_and_skips_non_generation_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = GenerationStore::new(dir.path().join("does-not-exist"));
+    assert!(missing.list_generations().unwrap().is_empty());
+
+    let (_dir, store) = store();
+    let generation = store.create().unwrap();
+    fs::create_dir(store.root().join("not-a-generation")).unwrap();
+    fs::write(
+        store.root().join("1795720000000-1-00000000"),
+        b"a file named like a generation",
+    )
+    .unwrap();
+    let listed = store.list_generations().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id(), generation.id());
+    let last_ms = GenerationStore::last_activity_ms(&listed[0]).unwrap();
+    assert!(last_ms > 0);
+}
+
+#[test]
+fn last_activity_ms_errors_when_the_directory_cannot_be_inspected() {
+    let (_dir, store) = store();
+    let generation = store.create().unwrap();
+    fs::remove_dir_all(generation.dir()).unwrap();
+    assert!(GenerationStore::last_activity_ms(&generation).is_err());
+}
+
+#[test]
 fn pruning_a_root_that_does_not_exist_does_nothing() {
     let (_dir, store) = store();
     let report = store

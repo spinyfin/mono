@@ -216,6 +216,7 @@ fn background_read(request: &FrontendRequest) -> bool {
             | R::ProbeStatus { .. }
             | R::WorkerPoolSummary
             | R::WorkspacePoolSummary
+            | R::GetCoordinatorConversation(_)
             | R::GetCoordinatorHandoff { redeliver: false }
             | R::GetPrStatus { refresh: false, .. }
     )

@@ -703,6 +703,7 @@ pub enum FrontendRequest {
         run_id: String,
     },
 
+    GetCoordinatorConversation(crate::CoordinatorConversationRequest),
     /// Read the stored coordinator session handoff (see
     /// [`CoordinatorHandoffView`]), or `None` when no coordinator session
     /// has ever written one. Backs `boss handoff show`. Replies with

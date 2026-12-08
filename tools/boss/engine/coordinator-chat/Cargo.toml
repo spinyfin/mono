@@ -13,9 +13,11 @@ boss-agent-host = { path = "../../agent-host" }
 boss-backoff = { path = "../../backoff" }
 boss-engine-attachments = { path = "../attachments" }
 boss-engine-driver-home-retention = { path = "../driver-home-retention" }
+boss-engine-live-status-redact = { path = "../live-status-redact" }
 boss-engine-utils = { path = "../utils" }
 boss-protocol = { path = "../../protocol" }
 libc = { workspace = true }
+regex = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

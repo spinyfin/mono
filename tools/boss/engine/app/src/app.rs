@@ -88,6 +88,7 @@ mod conflict_rules;
 mod context;
 mod coordinator_auto_upgrade;
 mod coordinator_chat;
+mod coordinator_conversation;
 mod coordinator_guidance;
 mod coordinator_handoff;
 mod cost;
@@ -1201,6 +1202,8 @@ struct ServerState {
     /// Native chat backend slot. See [`coordinator_chat`].
     #[builder(default)]
     coordinator_chat: StdMutex<coordinator_chat::CoordinatorChatSlot>,
+    #[builder(default = StdMutex::new(Arc::new(boss_engine_coordinator_chat::DefaultConversationRedactor::new())))]
+    conversation_redactor: StdMutex<Arc<dyn boss_engine_coordinator_chat::ConversationRedactor>>,
     /// Optional `BOSS_COORDINATOR_ACP_ADAPTER_CMD` override.
     coordinator_acp_adapter_cmd: Option<Vec<String>>,
     /// Liveness signal for the engine→app push channel. Tracks the

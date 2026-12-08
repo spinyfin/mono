@@ -336,6 +336,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
             WorkerAccess::Coordinator,
             ProgressionAccess::Deny,
         ),
+        R::GetCoordinatorConversation(_) => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::VerifyCoordinatorResetRequest { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         // Fetch reads the conversation projection. Send, cancel and permission
         // answers are app-only mutations and must not be replayed. The tier

@@ -1353,6 +1353,27 @@ fn tag_cases() -> Vec<TagCase> {
             expected_tag: "coordinator_chat_result",
         },
         TagCase {
+            label: "CoordinatorConversationResult",
+            event: FrontendEvent::CoordinatorConversationResult {
+                page: crate::CoordinatorConversationPage::builder()
+                    .entries(vec![
+                        crate::CoordinatorConversationEntry::builder()
+                            .role(crate::CoordinatorConversationRole::Owner)
+                            .text("CI host disk is full")
+                            .timestamp("2026-12-06T12:00:00Z")
+                            .ts_ms(1_796_558_400_000)
+                            .build(),
+                    ])
+                    .fenced_text("<interactive-coordinator-conversation nonce=\"abc\">\n[2026-12-06T12:00:00Z] owner: CI host disk is full\n</interactive-coordinator-conversation nonce=\"abc\">\n")
+                    .has_more(false)
+                    .since_epoch_secs(1_796_472_000)
+                    .total_matched(1)
+                    .truncated_by_size(false)
+                    .build(),
+            },
+            expected_tag: "coordinator_conversation_result",
+        },
+        TagCase {
             label: "CoordinatorHandoffResult",
             event: FrontendEvent::CoordinatorHandoffResult {
                 handoff: Some(coordinator_handoff()),
@@ -2275,6 +2296,7 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::PrBodyResult { .. }
         | FrontendEvent::ConflictRulesResult { .. }
         | FrontendEvent::CoordinatorChatResult { .. }
+        | FrontendEvent::CoordinatorConversationResult { .. }
         | FrontendEvent::CoordinatorHandoffResult { .. }
         | FrontendEvent::CoordinatorHandoffSet { .. }
         | FrontendEvent::CoordinatorResetRequestStatus { .. }
