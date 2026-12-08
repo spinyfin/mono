@@ -1067,7 +1067,8 @@ extension EngineClient {
                 parentSessionId: payload["parent_session_id"] as? String,
                 endedTsMs: parseCoordinatorUInt64(payload["ended_ts_ms"]),
                 latestActivity: payload["latest_activity"] as? String,
-                launchMode: CoordinatorChatAgentLaunchMode(rawValue: payload["launch_mode"] as? String ?? "") ?? .unknown
+                launchMode: CoordinatorChatAgentLaunchMode(rawValue: payload["launch_mode"] as? String ?? "") ?? .unknown,
+                durationMs: parseCoordinatorUInt64(payload["duration_ms"])
             ))
         case "tool_call":
             guard let toolCallId = payload["tool_call_id"] as? String,

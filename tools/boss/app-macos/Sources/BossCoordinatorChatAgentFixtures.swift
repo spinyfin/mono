@@ -19,7 +19,8 @@ enum BossCoordinatorChatAgentFixtures {
             return .agent(CoordinatorChatAgentItem(
                 sessionId: id, name: name, status: status, parentSessionId: nil,
                 endedTsMs: status == .running ? nil : now - 12_000,
-                latestActivity: activity, launchMode: foreground ? .foreground : .background
+                latestActivity: activity, launchMode: foreground ? .foreground : .background,
+                durationMs: status == .running ? nil : 12_345
             ))
         }
         func tool(_ id: String, owner: String, title: String, status: CoordinatorChatToolStatus) -> CoordinatorChatItemKind {

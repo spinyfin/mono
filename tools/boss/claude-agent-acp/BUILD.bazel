@@ -9,6 +9,7 @@ exports_files(
         "api-retry.patch",
         "api-retry.ts",
         "native-launch.patch",
+        "lifecycle.patch",
         "native-launch.ts",
     ],
     visibility = ["//:__pkg__"],
@@ -107,9 +108,11 @@ sh_test(
     args = [
         "$(location :contract_binary)",
         "$(location @claude_agent_acp_source//:src/v1/acp-agent.ts)",
+        "$(location //tools/boss/engine/coordinator-chat:native_agent_lifecycle_fixture)",
     ],
     data = [
         ":contract_binary",
+        "//tools/boss/engine/coordinator-chat:native_agent_lifecycle_fixture",
         "@claude_agent_acp_source//:src/v1/acp-agent.ts",
     ],
 )

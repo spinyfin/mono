@@ -9,6 +9,7 @@ def _source_impl(ctx):
     )
     ctx.patch(ctx.attr.patch, strip = 1)
     ctx.patch(ctx.attr.retry_patch, strip = 1)
+    ctx.patch(ctx.attr.lifecycle_patch, strip = 1)
     ctx.file("src/api-retry.ts", ctx.read(ctx.attr.retry))
     ctx.file("src/native-launch.ts", ctx.read(ctx.attr.launch))
     lock = json.decode(ctx.read("package-lock.json"))
@@ -43,6 +44,7 @@ acp_source = repository_rule(
         "patch": attr.label(mandatory = True),
         "retry_patch": attr.label(mandatory = True),
         "retry": attr.label(mandatory = True),
+        "lifecycle_patch": attr.label(mandatory = True),
         "launch": attr.label(mandatory = True),
         "build_file": attr.label(mandatory = True),
     },

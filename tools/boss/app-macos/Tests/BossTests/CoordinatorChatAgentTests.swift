@@ -43,7 +43,7 @@ final class CoordinatorChatAgentTests: XCTestCase {
 
         for status in ["completed", "failed", "stopped"] {
             let ended = try item("agent", seq: 1, updated: 4, kind: running.merging([
-                "status": status, "ended_ts_ms": 4000, "latest_activity": "bazel test · completed",
+                "status": status, "ended_ts_ms": 4000, "duration_ms": 2345, "latest_activity": "bazel test · completed",
             ]) { _, new in new })
             let replay = CoordinatorChatModel()
             replay.loadFixture(generation: "agents", items: model.items)
@@ -51,6 +51,7 @@ final class CoordinatorChatAgentTests: XCTestCase {
             XCTAssertEqual(replay.transcriptItems.map(\.id), ["agent", "end"])
             XCTAssertEqual(replay.transcriptItems[0].agent?.status.rawValue, status)
             XCTAssertEqual(replay.transcriptItems[0].agent?.endedTsMs, 4000)
+            XCTAssertEqual(replay.transcriptItems[0].agent?.durationMs, 2345)
             XCTAssertEqual(replay.runningAgentCount, 0)
             XCTAssertNil(replay.statusSummary.runningAgentsLabel)
             XCTAssertEqual(replay.agentDescendants(of: ended), [child])
