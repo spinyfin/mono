@@ -450,6 +450,12 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
                        AND rt.deleted_at IS NULL
                        AND rt.archived_at IS NULL
                        AND rt.status IN ('todo', 'active', 'in_review', 'done')
+                       AND (cr.status != 'failed' OR rt.id IS NOT cr.revision_task_id
+                            OR EXISTS (
+                                SELECT 1 FROM work_executions restart
+                                 WHERE restart.work_item_id = rt.id
+                                   AND restart.kind = 'revision_implementation'
+                                   AND CAST(restart.created_at AS INTEGER) > CAST(cr.finished_at AS INTEGER)))
                        AND (EXISTS (
                                 SELECT 1 FROM work_executions we
                                  WHERE we.work_item_id = rt.id
@@ -1505,6 +1511,122 @@ mod tests {
                 },
                 "{status}"
             );
+        }
+    }
+
+    #[test]
+    fn failed_repairs_own_revision_requires_execution_after_failure() {
+        use crate::{FakePrStateChecker, PrOpenState};
+        use boss_protocol::CreateRevisionInput;
+
+        let db = test_db();
+        let (product_id, chore_id) = seed_review_chore(&db, "failed-own-revision");
+        db.record_merge_intent(&chore_id, PR, Some("head")).unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE merge_intents SET created_at = '50' WHERE work_item_id = ?1",
+                [&chore_id],
+            )
+            .unwrap();
+        db.note_merge_intent_left_queue_at_head(&chore_id, PR, "merge_conflict", 90, Some("head"))
+            .unwrap();
+        let revision = db
+            .create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(&chore_id)
+                    .description("Repair branch conflicts")
+                    .created_via("merge-conflict:crz_failed_own")
+                    .build(),
+                &FakePrStateChecker::always(PrOpenState::Open),
+            )
+            .unwrap();
+        let execution = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&revision.id)
+                    .kind(ExecutionKind::RevisionImplementation)
+                    .status(ExecutionStatus::Running)
+                    .build(),
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET created_at = '199', status = 'completed',
+                 pr_head_after = 'head', finished_at = '210' WHERE work_item_id = ?1",
+                [&revision.id],
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET pr_head_sha = 'head', merge_queue_state = NULL WHERE id = ?1",
+                [&chore_id],
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO conflict_resolutions
+             (id, work_item_id, product_id, pr_url, pr_number, head_branch, base_branch,
+              revision_task_id, status, created_at, finished_at, failure_reason)
+             VALUES ('crz_failed_own', ?1, ?2, ?3, 2143, 'feat', 'main', ?4,
+                     'failed', '100', '200', 'repair_failed')",
+                rusqlite::params![chore_id, product_id, PR, revision.id],
+            )
+            .unwrap();
+        for revision_status in ["todo", "active", "in_review", "done"] {
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE tasks SET status = ?2, autostart = 1 WHERE id = ?1",
+                    rusqlite::params![revision.id, revision_status],
+                )
+                .unwrap();
+            for execution_status in ["running", "completed"] {
+                db.connect()
+                    .unwrap()
+                    .execute(
+                        "UPDATE work_executions SET status = ?2, pr_head_after = 'head',
+                     finished_at = '210' WHERE id = ?1",
+                        rusqlite::params![execution.id, execution_status],
+                    )
+                    .unwrap();
+                for attempt_status in ["failed", "abandoned"] {
+                    db.connect()
+                        .unwrap()
+                        .execute(
+                            "UPDATE conflict_resolutions SET status = ?1,
+                         failure_reason = 'pr_mergeable_attempt_stale' WHERE id = 'crz_failed_own'",
+                            [attempt_status],
+                        )
+                        .unwrap();
+                    for created_at in ["199", "200", "201"] {
+                        db.connect()
+                            .unwrap()
+                            .execute(
+                                "UPDATE work_executions SET created_at = ?2 WHERE id = ?1",
+                                rusqlite::params![execution.id, created_at],
+                            )
+                            .unwrap();
+                        let state = get_chore(&db, &product_id, &chore_id).merge_blocking_state.unwrap();
+                        let restarted = created_at == "201";
+                        assert_eq!(
+                            state.kind,
+                            if attempt_status == "failed" && !restarted {
+                                MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT
+                            } else {
+                                MERGE_BLOCKING_KIND_RESOLVING_CONFLICT
+                            },
+                            "{attempt_status}/{revision_status}/{execution_status}/{created_at}"
+                        );
+                        if attempt_status == "failed" && !restarted {
+                            assert_eq!(state.next_actor.as_deref(), Some(MERGE_NEXT_ACTOR_HUMAN));
+                        }
+                    }
+                }
+            }
         }
     }
 
