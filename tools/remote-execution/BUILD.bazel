@@ -1,3 +1,4 @@
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 filegroup(
@@ -9,8 +10,39 @@ filegroup(
         "nativelink/action-env.sh",
         "nativelink/com.brianduff.nativelink.plist",
         "nativelink/headcrash-worker/worker.json5",
+        "nativelink/macos-worker-info.plist",
         "nativelink/worker-macos.json5",
     ],
+)
+
+# Same TCP implementation, with and without standalone privacy metadata,
+# for the on-screen Local Network identity comparison. Never runs in CI.
+cc_binary(
+    name = "local_network_probe_bare",
+    srcs = ["tests/local_network_probe.c"],
+    target_compatible_with = ["@platforms//os:macos"],
+)
+
+cc_binary(
+    name = "local_network_probe_metadata",
+    srcs = ["tests/local_network_probe.c"],
+    additional_linker_inputs = ["nativelink/macos-worker-info.plist"],
+    linkopts = ["-Wl,-sectcreate,__TEXT,__info_plist,$(location nativelink/macos-worker-info.plist)"],
+    target_compatible_with = ["@platforms//os:macos"],
+)
+
+sh_test(
+    name = "local_network_metadata_test",
+    size = "small",
+    srcs = ["tests/local_network_metadata_test.sh"],
+    data = [
+        "tests/local_network_metadata_test.py",
+        ":local_network_probe_bare",
+        ":local_network_probe_metadata",
+        ":release_files",
+    ],
+    env = {"MONO_TEST_XCODE_TOOLCHAIN": "1"},
+    target_compatible_with = ["@platforms//os:macos"],
 )
 
 sh_test(
@@ -19,6 +51,7 @@ sh_test(
     srcs = ["tests/release_test.sh"],
     data = [
         "nativelink/verify-launchdaemon-network.py",
+        "tests/local_network_test.py",
         "tests/release_test.py",
         ":release_files",
         "//.buildkite:pipeline_ymls",
@@ -216,6 +249,7 @@ sh_test(
         "nativelink/nativelink-worker-slots-exporter.service",
         "nativelink/patches/compressed-upload-restart.patch",
         "nativelink/patches/duration-histogram-buckets.patch",
+        "nativelink/patches/local-network-probe.patch",
         "nativelink/patches/macos-clonefile-executables.patch",
         "nativelink/patches/stale-entry-recovery.patch",
         "nativelink/worker-macos.json5",

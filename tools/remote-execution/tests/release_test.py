@@ -29,10 +29,16 @@ import config
 import controller
 import health
 import install
+import macos_metadata
+from local_network_test import LocalNetworkTests
 
 
 class ReleaseTests(unittest.TestCase):
     def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.network_check = stack.enter_context(patch.object(install, "check_local_network"))
+        stack.enter_context(patch.object(install, "verify_macos_metadata"))
         self.temp = tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"])
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
@@ -42,6 +48,85 @@ class ReleaseTests(unittest.TestCase):
         self._uuid_patch = patch.object(install.Installation, "ensure_signed_uuid")
         self._uuid_patch.start()
         self.addCleanup(self._uuid_patch.stop)
+
+    def test_network_preflight_checks_signed_candidate_each_time(self):
+        instance = self.transaction()
+        instance.preflight()
+        instance.preflight()
+        self.assertEqual(self.network_check.call_count, 2)
+        self.network_check.assert_called_with(instance.release / "nativelink", instance.host)
+        self.network_check.side_effect = RuntimeError("No route to host")
+        with self.assertRaisesRegex(RuntimeError, "No route to host"):
+            instance.deploy()
+        instance.scheduler.drain.assert_not_called()
+        instance.stop.assert_not_called()
+        self.assertFalse(instance.state_path.exists())
+
+    def test_grant_verifies_release_and_signature_before_probe(self):
+        instance = self.transaction()
+        instance.grant_local_network()
+        instance.signature.assert_called_with(instance.release / "nativelink")
+        self.network_check.assert_called_once_with(
+            instance.release / "nativelink", instance.host, grant=True)
+        self.network_check.reset_mock()
+        instance.signature.side_effect = RuntimeError("wrong team")
+        with self.assertRaisesRegex(RuntimeError, "wrong team"):
+            instance.grant_local_network()
+        self.network_check.assert_not_called()
+
+    def test_missing_metadata_prevents_grant_and_drain(self):
+        instance = self.transaction()
+        with patch.object(install, "verify_macos_metadata", side_effect=RuntimeError("no embedded plist")):
+            for command in (instance.grant_local_network, instance.deploy):
+                with self.assertRaisesRegex(RuntimeError, "no embedded plist"):
+                    command()
+        self.network_check.assert_not_called()
+        instance.scheduler.drain.assert_not_called()
+
+    def test_metadata_is_a_declared_link_input_and_content_changes_the_action(self):
+        build = self.root / "BUILD.bazel"
+        original = 'rust_binary(\n    name = "nativelink",\n    srcs = ["main.rs"],\n)\n'
+        build.write_text(original)
+        macos_metadata.embed_build(build, SOURCE / "macos-worker-info.plist")
+        first = build.read_text()
+        self.assertIn('additional_linker_inputs = [":nativelink_info_plist"]', first)
+        self.assertIn('$(location :nativelink_info_plist)', first)
+        self.assertIn('NSLocalNetworkUsageDescription', first)
+        self.assertNotIn(str(SOURCE), first)
+        changed = self.root / "changed.plist"
+        changed.write_text((SOURCE / "macos-worker-info.plist").read_text().replace(
+            "receive build work", "receive remote build work"))
+        build.write_text(original)
+        macos_metadata.embed_build(build, changed)
+        self.assertNotEqual(first, build.read_text())
+
+    def test_fleet_collects_network_failures_before_any_drain_or_fence(self):
+        hosts = self.fleet["hosts"][:3]
+        transport = controller.Transport(Path("/private/key"), Path("/private/known hosts"))
+        transport.install = Mock(side_effect=[subprocess.CalledProcessError(1, "ssh"),
+                                             None, subprocess.CalledProcessError(1, "ssh")])
+        paths = {h["name"]: Path("/release") for h in hosts}
+        state = self.root / "pending.json"
+        output = io.StringIO()
+        with patch.object(controller, "fleet_ready"), contextlib.redirect_stdout(output):
+            with self.assertRaisesRegex(RuntimeError, "before any drain: anaplian, arbitrary"):
+                controller.rollout(hosts, paths, transport, Mock(), "ABCDE12345", state)
+        self.assertEqual([c.args[1] for c in transport.install.call_args_list], ["preflight"] * 3)
+        self.assertFalse(state.exists())
+        self.assertNotIn("/private/key", output.getvalue())
+        self.assertIn("StrictHostKeyChecking=yes", output.getvalue())
+        for host in (hosts[0], hosts[2]):
+            self.assertIn(transport.grant_command(host, paths[host["name"]], "ABCDE12345"),
+                          output.getvalue())
+
+    def test_grant_controller_runs_from_workstation_without_fleet_state(self):
+        with patch.object(controller, "controller_state_dir") as state, \
+                patch.object(controller.Transport, "command") as command:
+            controller.main(["grant-local-network", "--host", "anaplian", "--release", "/release",
+                             "--identity", "/key", "--known-hosts", "/hosts", "--team", "6ZYE3S7J62"])
+        state.assert_not_called()
+        self.assertEqual(command.call_args.kwargs, {"tty": True})
+        self.assertIn("grant_local_network", command.call_args.args[1])
 
     def package(self, version="123-" + "a" * 40, content="candidate", destination=None,
                 platform="darwin-arm64"):

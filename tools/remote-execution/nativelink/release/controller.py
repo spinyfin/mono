@@ -33,8 +33,10 @@ class Transport:
     def address(host):
         return f"{host['user']}@{host['name']}"
 
-    def command(self, host, args, tunnel=False):
+    def command(self, host, args, tunnel=False, tty=False):
         options = [*self.options]
+        if tty:
+            options += ["-t"]
         if tunnel:
             options += ["-o", "ExitOnForwardFailure=yes", "-R", "127.0.0.1:19781:127.0.0.1:50071",
                         "-R", "127.0.0.1:19782:127.0.0.1:50051"]
@@ -53,6 +55,14 @@ class Transport:
             check=True, stdout=subprocess.PIPE)
         return capacity(host, b"" if mac else result.stdout,
                         result.stdout if mac else b"")[0]
+
+    def grant_command(self, host, release, team):
+        # The controller's temporary secret files do not exist on the owner's
+        # workstation. Use that workstation's configured key and pinned hosts.
+        return shlex.join(["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                           "-t", self.address(host), shlex.join([
+            "python3", "-B", str(release / "runtime/install.py"), "grant_local_network",
+            str(release), host["name"], team])])
 
     def stage(self, host, archive, release, bootstrap):
         root = Path(host["home"]) / "nativelink"
@@ -102,8 +112,19 @@ def rollout(hosts, releases, transport, scheduler, team, state_path):
     if state_path.exists():
         raise RuntimeError(f"Interrupted rollout recorded in {state_path}; roll back that host first")
     fleet_ready(scheduler, hosts)
+    failures = []
     for host in hosts:
-        transport.install(host, "preflight", releases[host["name"]], team)
+        release = releases[host["name"]]
+        try:
+            transport.install(host, "preflight", release, team)
+        except subprocess.CalledProcessError:
+            failures.append(host["name"])
+            if host["platform"].startswith("darwin"):
+                print(f"Preflight failed on {host['name']}. For a Local Network denial, "
+                      "run this from your workstation while viewing the Mac's screen:\n"
+                      + transport.grant_command(host, release, team), flush=True)
+    if failures:
+        raise RuntimeError("Fleet preflight failed before any drain: " + ", ".join(failures))
     for host in hosts:
         # Check before every drain: an unrelated host failure must not combine
         # with this rollout to remove two hosts' capacity. A host that still
@@ -166,7 +187,7 @@ def rollback_host(fleet, args, transport, state_path):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("deploy", "rollback"))
+    parser.add_argument("command", choices=("deploy", "rollback", "grant-local-network"))
     parser.add_argument("--artifacts", type=Path)
     parser.add_argument("--host")
     parser.add_argument("--release", help="Installed version directory for one-host rollback or recovery")
@@ -175,9 +196,19 @@ def main(argv=None):
     parser.add_argument("--team", required=True)
     args = parser.parse_args(argv)
     fleet = inventory(Path(__file__).with_name("hosts.json"))
-    state_dir = controller_state_dir(fleet)
     if not re.fullmatch(r"[A-Z0-9]{10}", args.team):
         raise ValueError("Expected Apple team ID is required")
+    if args.command == "grant-local-network":
+        if not args.host or not args.release or not Path(args.release).is_absolute():
+            raise ValueError("--host and an absolute staged --release directory are required")
+        host = next(h for h in fleet["hosts"] if h["name"] == args.host)
+        if not host["platform"].startswith("darwin"):
+            raise ValueError("Local Network grants apply only to Mac workers")
+        Transport(args.identity, args.known_hosts).command(host, [
+            "python3", "-B", Path(args.release) / "runtime/install.py", "grant_local_network",
+            args.release, host["name"], args.team], tty=True)
+        return
+    state_dir = controller_state_dir(fleet)
     state_dir.mkdir(exist_ok=True)
     state_path = state_dir / "pending.json"
     with (state_dir / "fleet.lock").open("a") as lock:
