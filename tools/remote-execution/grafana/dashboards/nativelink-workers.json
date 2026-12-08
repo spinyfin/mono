@@ -1546,9 +1546,8 @@
       "description": "Time the action's own command ran on the worker, excluding fetching inputs and uploading outputs.",
       "fieldConfig": {
         "defaults": {
-          "decimals": 1,
           "min": 0,
-          "unit": "dtdurations"
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -1588,9 +1587,8 @@
       },
       "fieldConfig": {
         "defaults": {
-          "decimals": 1,
           "min": 0,
-          "unit": "dtdurations"
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -1631,21 +1629,8 @@
       "description": "Time to bring an action's inputs from the hub into the worker's store and stage them.",
       "fieldConfig": {
         "defaults": {
-          "decimals": 1,
-          "mappings": [
-            {
-              "options": {
-                "from": 1e-9,
-                "result": {
-                  "text": "<1 ms"
-                },
-                "to": 0.000999999
-              },
-              "type": "range"
-            }
-          ],
           "min": 0,
-          "unit": "dtdurations"
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -1685,21 +1670,8 @@
       },
       "fieldConfig": {
         "defaults": {
-          "decimals": 1,
-          "mappings": [
-            {
-              "options": {
-                "from": 1e-9,
-                "result": {
-                  "text": "<1 ms"
-                },
-                "to": 0.000999999
-              },
-              "type": "range"
-            }
-          ],
           "min": 0,
-          "unit": "dtdurations"
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -1740,21 +1712,8 @@
       "description": "How long the actions that ended up on this worker had waited for a slot.",
       "fieldConfig": {
         "defaults": {
-          "decimals": 1,
-          "mappings": [
-            {
-              "options": {
-                "from": 1e-9,
-                "result": {
-                  "text": "<1 ms"
-                },
-                "to": 0.000999999
-              },
-              "type": "range"
-            }
-          ],
           "min": 0,
-          "unit": "dtdurations"
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -1794,9 +1753,8 @@
       },
       "fieldConfig": {
         "defaults": {
-          "decimals": 1,
           "min": 0,
-          "unit": "dtdurations"
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -2055,9 +2013,9 @@
             "fixedColor": "blue",
             "mode": "fixed"
           },
-          "decimals": 1,
+          "decimals": 0,
           "min": 0,
-          "unit": "dtdurations"
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -2097,9 +2055,9 @@
             "fixedColor": "blue",
             "mode": "fixed"
           },
-          "decimals": 1,
+          "decimals": 0,
           "min": 0,
-          "unit": "dtdurations"
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -2224,9 +2182,8 @@
       },
       "fieldConfig": {
         "defaults": {
-          "decimals": 1,
           "min": 0,
-          "unit": "dtdurations"
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -2468,7 +2425,7 @@
           "color": {
             "mode": "thresholds"
           },
-          "decimals": 1,
+          "decimals": 0,
           "min": 0,
           "thresholds": {
             "mode": "absolute",
@@ -2487,7 +2444,7 @@
               }
             ]
           },
-          "unit": "dtdurations"
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -2652,7 +2609,6 @@
               "mode": "line+area"
             }
           },
-          "decimals": 1,
           "min": 0,
           "thresholds": {
             "mode": "absolute",
@@ -2671,7 +2627,7 @@
               }
             ]
           },
-          "unit": "dtdurations"
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -2711,7 +2667,6 @@
       "description": "Each configured worker/cache path must answer within 2 seconds. Alert after 60 seconds without any response (success or error); quick errors are shown in the probe errors panel. TCC captures: ~/Library/Logs/nativelink-volume/tcc-*.log on this host.",
       "fieldConfig": {
         "defaults": {
-          "decimals": 1,
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -2725,7 +2680,7 @@
               }
             ]
           },
-          "unit": "dtdurations"
+          "unit": "s"
         }
       },
       "gridPos": {

@@ -308,7 +308,7 @@
             "fixedColor": "text",
             "mode": "fixed"
           },
-          "decimals": 1,
+          "decimals": 0,
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -318,7 +318,7 @@
               }
             ]
           },
-          "unit": "dtdurations"
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -385,20 +385,7 @@
             "showPoints": "never",
             "spanNulls": false
           },
-          "decimals": 1,
-          "mappings": [
-            {
-              "options": {
-                "from": 1e-9,
-                "result": {
-                  "text": "<1 ms"
-                },
-                "to": 0.000999999
-              },
-              "type": "range"
-            }
-          ],
-          "unit": "dtdurations"
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -475,7 +462,7 @@
           "color": {
             "mode": "thresholds"
           },
-          "decimals": 1,
+          "decimals": 0,
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -489,7 +476,7 @@
               }
             ]
           },
-          "unit": "dtdurations"
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -1713,7 +1700,7 @@
           "color": {
             "mode": "thresholds"
           },
-          "decimals": 1,
+          "decimals": 0,
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -1727,7 +1714,7 @@
               }
             ]
           },
-          "unit": "dtdurations"
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -1954,9 +1941,8 @@
       "description": "Oldest cached entry: now minus the median atime of the last 1000 evicted entries. Lifetime: median time from write to eviction of those entries. Oldest atime on disk (from a walk every 15 min) overstates retention: the hub's LRU also promotes entries on existence checks, which do not update atime, so a few old files linger. Measured by worker-slots-exporter.py (inotify on the hub's CAS directories; see its comments).",
       "fieldConfig": {
         "defaults": {
-          "decimals": 1,
           "min": 0,
-          "unit": "dtdurations"
+          "unit": "s"
         }
       },
       "gridPos": {
