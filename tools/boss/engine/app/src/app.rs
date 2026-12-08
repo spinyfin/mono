@@ -2581,7 +2581,7 @@ impl ServerState {
 }
 
 /// Deliver non-interrupting mid-run conflict notices to an already-running
-/// absorbing revision worker via [`ServerState::notify_chore_update`]. Uses a
+/// absorbing revision worker through the engine probe queue. Uses a
 /// `Weak` handle so `ServerState -> CoreSweepHost -> notifier` never forms a
 /// reference cycle.
 struct WeakServerStateWorkerNotifier(Weak<ServerState>);
@@ -2590,7 +2590,15 @@ struct WeakServerStateWorkerNotifier(Weak<ServerState>);
 impl boss_engine_runtime::conflict_watch::LiveWorkerNotifier for WeakServerStateWorkerNotifier {
     async fn notify_live_worker(&self, execution_id: &str, text: String) {
         if let Some(state) = self.0.upgrade() {
-            let _ = state.notify_chore_update(execution_id, text).await;
+            if !state.run_can_take_queued_probes(execution_id) {
+                return;
+            }
+            let probe_id = state.queue_engine_probe(execution_id.to_owned(), text, probes::ProbeOrigin::AutoNudge);
+            if !state.run_can_take_queued_probes(execution_id) {
+                state.abandon_pending_probes_for_terminated_run(execution_id, "worker released during conflict notice");
+                return;
+            }
+            state.deliver_task_update_notice(execution_id, &probe_id).await;
         }
     }
 }
