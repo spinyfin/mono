@@ -342,7 +342,7 @@ final class DriverTrafficSplitTests: XCTestCase {
             "design_investigation_drivers": ["codex", "claude", "agy"]
         ])
         XCTAssertTrue(routing.capabilityHelp.contains("Codex, Claude, and Antigravity"))
-        XCTAssertTrue(routing.capabilityHelp.contains("Grok and Antigravity (Claude/GPT) cannot"))
+        XCTAssertTrue(routing.capabilityHelp.contains("Grok and \(DriverRoutingLabels.agy3p) cannot"))
         let expanded = DriverEffectiveRouting.decode(from: [
             "design_investigation_drivers": ["codex", "claude", "agy", "grok", "agy-3p"]
         ])
