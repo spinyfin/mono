@@ -1502,6 +1502,7 @@ async fn ci_fix_detailed_brief_records_applied_and_specific_exclusions() {
                 error: Some("assertion failed".into()),
             }],
             log_tail: None,
+            context: Default::default(),
         }],
         recent_same_target: vec![],
         target_history: Some(crate::ci_log_reader::TargetHistoryStatus::Found),
@@ -1591,20 +1592,33 @@ async fn ci_fix_detailed_brief_records_applied_and_specific_exclusions() {
         Some(&TreatmentApplication::applied(Some("prompt")))
     );
 
-    // 2. Treated CI-fix revision without failure detail -> failure_detail_unavailable.
+    // 2. A newly inserted attempt carries an explicit not-gathered snapshot.
     let missing_detail = compose_for_attempt("pr_branch_ci", None, ExperimentArm::Treatment).await;
-    assert!(!missing_detail.prompt_text.contains("### Detailed failure"));
+    assert!(missing_detail.prompt_text.contains("### Detailed failure"));
+    assert!(
+        missing_detail
+            .prompt_text
+            .contains("CI log collection incomplete: not_gathered_on_path")
+    );
     assert_eq!(
         missing_detail.applications.get(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
+        Some(&TreatmentApplication::applied(Some("prompt")))
+    );
+
+    // An unparseable snapshot still cannot apply the detailed prompt.
+    let invalid_detail = compose_for_attempt("pr_branch_ci", Some("null"), ExperimentArm::Treatment).await;
+    assert!(!invalid_detail.prompt_text.contains("### Detailed failure"));
+    assert_eq!(
+        invalid_detail.applications.get(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
         Some(&TreatmentApplication::not_applied("failure_detail_unavailable"))
     );
 
-    // 3. Treated CI-fix revision on the queue-CI verification path -> queue_ci_verification.
+    // 3. Queue-CI revisions include the same captured failure evidence.
     let queue_path = compose_for_attempt("merge_queue_rebounce", Some(&detail_json), ExperimentArm::Treatment).await;
-    assert!(!queue_path.prompt_text.contains("### Detailed failure"));
+    assert!(queue_path.prompt_text.contains("### Detailed failure"));
     assert_eq!(
         queue_path.applications.get(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
-        Some(&TreatmentApplication::not_applied("queue_ci_verification"))
+        Some(&TreatmentApplication::applied(Some("prompt")))
     );
 
     // 4. Control / stopped CI-fix revision -> preserves assignment reason.

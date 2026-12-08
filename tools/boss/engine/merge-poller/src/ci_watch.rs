@@ -1058,22 +1058,36 @@ async fn maybe_spawn_ci_revision(
     let detailed = publisher.experiment_treated("ci_fix_detailed_brief", &root);
     let mut stored_log_excerpt = false;
     if detailed {
-        let detail = if attempt.failure_kind.as_deref().unwrap_or("pr_branch_ci") == "pr_branch_ci"
-            && attempt.attempt_kind == "fix"
-        {
+        let detail = if attempt.attempt_kind == "fix" {
             let first_log = std::sync::Mutex::new(None);
+            let partial_jobs = std::sync::Mutex::new(Vec::new());
             let detail = match tokio::time::timeout(
                 std::time::Duration::from_secs(45),
                 crate::ci_log_reader::failure_detail::collect_snapshot(
                     &attempt.failed_checks,
                     resolve_ci_log_reader_factory(),
                     &first_log,
+                    Some(&partial_jobs),
                 ),
             )
             .await
             {
                 Ok(json) => json,
-                Err(_) => crate::ci_log_reader::FailureDetail::fallback("gather_timeout").to_json(),
+                Err(_) => {
+                    let jobs = partial_jobs.into_inner().unwrap_or_default();
+                    if jobs.is_empty() {
+                        crate::ci_log_reader::FailureDetail::fallback("gather_timeout").to_json()
+                    } else {
+                        crate::ci_log_reader::FailureDetail {
+                            ok: false,
+                            reason: Some("gather_timeout".into()),
+                            jobs,
+                            recent_same_target: Vec::new(),
+                            target_history: Some(crate::ci_log_reader::TargetHistoryStatus::Unavailable),
+                        }
+                        .to_json()
+                    }
+                }
             };
             if let Some(full_log) = first_log.into_inner().ok().flatten() {
                 let excerpt = crate::ci_log_reader::control_excerpt(&full_log);
@@ -1167,7 +1181,7 @@ async fn maybe_spawn_ci_revision(
     // dispatches the revision, so the revision directive can show a
     // concrete excerpt to the worker. Best-effort — a failure here is
     // logged at debug and does not prevent the revision from running.
-    // Treated `pr_branch_ci` fixes already derive and store this tail from
+    // Treated `fix` attempts already derive and store this tail from
     // their single detailed gather above.
     if !stored_log_excerpt {
         fetch_and_store_log_excerpt(work_db, attempt, failures, resolve_ci_log_reader_factory()).await;

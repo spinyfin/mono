@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn treated_prompt(attempt: &crate::work::CiRemediation) -> String {
+fn treated_prompt_with_bazel(attempt: &crate::work::CiRemediation, bazel_workspace: Option<bool>) -> String {
     let work_item = revision_task_with_created_via(None, "ci-fix:crm_frag_01");
     compose_execution_prompt(
         ExecutionPromptParams::builder()
@@ -10,11 +10,16 @@ fn treated_prompt(attempt: &crate::work::CiRemediation) -> String {
             .execution(&revision_execution("https://github.com/org/repo/pull/77"))
             .work_item(&work_item)
             .workspace_path(std::path::Path::new("/tmp/workspace"))
+            .maybe_bazel_workspace(bazel_workspace)
             .ci_attempt(attempt)
             .ci_fix_detailed_brief(true)
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
             .build(),
     )
+}
+
+fn treated_prompt(attempt: &crate::work::CiRemediation) -> String {
+    treated_prompt_with_bazel(attempt, None)
 }
 
 fn ok_detail_json() -> String {
@@ -37,6 +42,7 @@ fn ok_detail_json() -> String {
                 ),
             }],
             log_tail: None,
+            context: Default::default(),
         }],
         recent_same_target: vec![crate::ci_log_reader::RecentTargetFailure {
             label: "//tools/boss/engine/core:memory_budget_test".into(),
@@ -88,7 +94,81 @@ fn treated_ci_fix_brief_renders_jobs_targets_and_guardrails() {
 }
 
 #[test]
-fn treated_ci_fix_brief_falls_back_to_control_when_detail_is_not_ok() {
+fn treated_queue_ci_reproduces_named_targets_without_whole_job_sweeps() {
+    let mut attempt = sample_ci_attempt();
+    attempt.failure_kind = Some("merge_queue_rebounce".into());
+    attempt.failure_detail = Some(ok_detail_json());
+    let prompt = treated_prompt(&attempt);
+    assert!(prompt.contains("### Detailed failure"));
+    assert!(prompt.contains("reproduce only the failing targets named in Detailed failure"));
+    assert!(!prompt.contains("A fast whole-job failure requires"));
+    assert!(!prompt.contains("a fast whole-job failure requires"));
+}
+
+#[test]
+fn treated_queue_ci_keeps_job_specific_step3_for_non_bazel_contract_and_empty_snapshot() {
+    // 1. Non-Bazel workspace (Some(false)) must never get the Bazel-only step 3.
+    let mut non_bazel = sample_ci_attempt();
+    non_bazel.failure_kind = Some("merge_queue_rebounce".into());
+    non_bazel.failure_detail = Some(ok_detail_json());
+    let prompt = treated_prompt_with_bazel(&non_bazel, Some(false));
+    assert!(prompt.contains("### Detailed failure"));
+    assert!(
+        prompt.contains("re-run each failing job's own documented invocation in full"),
+        "non-Bazel workspace must keep non-Bazel step 3:\n{prompt}"
+    );
+    assert!(
+        !prompt.contains("reproduce only the failing targets named in Detailed failure"),
+        "non-Bazel workspace must not use Bazel-only narrow step 3:\n{prompt}"
+    );
+
+    // 2. A job with a declared BOSS_CI_VERIFICATION.json contract must keep the
+    //    per-build-system step 3 requiring its contract commands.
+    let mut contract = sample_ci_attempt();
+    contract.failure_kind = Some("merge_queue_rebounce".into());
+    contract.failed_checks = serde_json::json!([{
+        "name": "buildkite/web",
+        "conclusion": "FAILURE",
+        "target_url": "https://buildkite.com/org/pipe/builds/42#job-1",
+        "provider": "buildkite",
+        "provider_job_id": "job-1",
+        "verification": [{
+            "kind": "test",
+            "tool": "project",
+            "command": "npm ci && npm run build && npm test"
+        }]
+    }])
+    .to_string();
+    contract.failure_detail = Some(ok_detail_json());
+    let prompt = treated_prompt_with_bazel(&contract, Some(true));
+    assert!(
+        !prompt.contains("reproduce only the failing targets named in Detailed failure"),
+        "contract job must not be overridden by Bazel-only step 3:\n{prompt}"
+    );
+    assert!(
+        prompt.contains("npm ci && npm run build && npm test"),
+        "contract command must remain visible:\n{prompt}"
+    );
+
+    // 3. An empty fallback snapshot names no Bazel targets, so it must keep the
+    //    per-build-system step 3.
+    let mut empty_snapshot = sample_ci_attempt();
+    empty_snapshot.failure_kind = Some("merge_queue_rebounce".into());
+    empty_snapshot.failure_detail = Some(crate::ci_log_reader::FailureDetail::fallback("gather_timeout").to_json());
+    let prompt = treated_prompt_with_bazel(&empty_snapshot, Some(true));
+    assert!(prompt.contains("CI log collection incomplete: gather_timeout"));
+    assert!(
+        !prompt.contains("reproduce only the failing targets named in Detailed failure"),
+        "empty fallback snapshot must not use Bazel-only narrow step 3:\n{prompt}"
+    );
+    assert!(
+        prompt.contains("A fast whole-job failure requires"),
+        "empty fallback snapshot must keep Bazel per-build-system step 3:\n{prompt}"
+    );
+}
+
+#[test]
+fn treated_ci_fix_brief_reports_collection_failure_and_keeps_stored_log_tail() {
     for reason in [
         "log_fetch_failed",
         "host_fetch_failed",
@@ -103,12 +183,16 @@ fn treated_ci_fix_brief_falls_back_to_control_when_detail_is_not_ok() {
             "fallback must keep today's check list:\n{prompt}",
         );
         assert!(
-            prompt.contains("ERROR: test failed at line 42"),
-            "fallback must keep today's log tail:\n{prompt}",
+            prompt.contains(reason),
+            "collection failure reason must be visible:\n{prompt}",
         );
         assert!(
-            !prompt.contains("### Detailed failure"),
-            "fallback must not render a detailed section:\n{prompt}",
+            prompt.contains("CI log collection incomplete"),
+            "collection failure must be explicit:\n{prompt}",
+        );
+        assert!(
+            prompt.contains("ERROR: test failed at line 42"),
+            "fallback with no job evidence must keep the stored log_excerpt ({reason}):\n{prompt}",
         );
     }
 }

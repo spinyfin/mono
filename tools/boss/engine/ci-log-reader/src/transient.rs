@@ -320,6 +320,56 @@ fn is_in_repo_build_file_error(line: &str) -> bool {
     file == "BUILD" || file == "BUILD.bazel" || file.ends_with(".bzl")
 }
 
+/// Whether `line` is a Bazel action-failure header naming an in-repo BUILD
+/// declaration (`ERROR: /.../BUILD[.bazel]:...: ... failed ... (Exit ...)`).
+fn is_in_repo_build_action_header(line: &str) -> bool {
+    is_in_repo_build_file_error(line)
+        && line
+            .strip_prefix("ERROR: ")
+            .is_some_and(|rest| rest.contains(" failed") && rest.contains("(Exit "))
+}
+
+/// Whether the output belonging to the action started at `header_idx` contains
+/// a non-warning host infrastructure signature (for example `rustc-LLVM ERROR:
+/// ... No space left on device`). Non-fatal `warning:`/`WARNING:` blocks (such
+/// as a debug-strip ENOSPC warning) and signatures in other actions do not
+/// qualify, so a real Clippy/rustc/genrule failure is not masked.
+fn action_output_has_non_warning_host_infra(lines: &[&str], header_idx: usize) -> bool {
+    let mut in_warning = false;
+    for &raw_line in &lines[header_idx + 1..] {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("ERROR:")
+            || trimmed.starts_with("INFO:")
+            || trimmed.starts_with("FAILED:")
+            || trimmed.starts_with("FAIL:")
+            || trimmed.starts_with("TIMEOUT:")
+            || trimmed.starts_with("Target ")
+        {
+            break;
+        }
+        if trimmed.starts_with("WARNING:") || trimmed.starts_with("warning:") {
+            in_warning = true;
+            continue;
+        }
+        if in_warning {
+            let continuation = trimmed.is_empty()
+                || raw_line.starts_with(' ')
+                || raw_line.starts_with('\t')
+                || trimmed.starts_with('|')
+                || trimmed.starts_with('=')
+                || trimmed.starts_with("-->");
+            if continuation {
+                continue;
+            }
+            in_warning = false;
+        }
+        if first_host_infra_signature(trimmed).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
 /// Upstream-unavailable log signatures: `(needle, summary)`. Matched
 /// case-sensitively against each log line; the summary is the card label.
 const UPSTREAM_SIGNATURES: &[(&str, &str)] = &[
@@ -557,9 +607,13 @@ fn first_line_containing(log: &str, needles: &[&str]) -> Option<String> {
 /// those also follow host-infrastructure failures (disk full, exit 34, cache
 /// I/O errors, bzlmod external repo corruption, remote execution unavailable).
 fn first_concrete_change_defect(log: &str) -> Option<(String, &'static str)> {
-    for line in log.lines() {
-        let trimmed = line.trim();
+    let lines: Vec<&str> = log.lines().collect();
+    for (idx, raw_line) in lines.iter().enumerate() {
+        let trimmed = raw_line.trim();
         if is_loading_change_defect(trimmed) {
+            if is_in_repo_build_action_header(trimmed) && action_output_has_non_warning_host_infra(&lines, idx) {
+                continue;
+            }
             return Some((truncate(trimmed, 300), "build loading failed"));
         }
         if let Some((_, summary)) = CONCRETE_CHANGE_DETERMINISTIC_MARKERS
@@ -1387,6 +1441,47 @@ ERROR: Build did NOT complete successfully
     fn clean_buildkite_log_strips_timestamp_and_colour_escapes() {
         let raw = "\u{1b}_bk;t=1792517979290\u{07}\u{1b}[1;31merror\u{1b}[0m[\u{1b}[38;5;244mboss-ism/x\u{1b}[0m]: msg\r\r\n\u{1b}_bk;t=1\u{07}next\r\n";
         assert_eq!(clean_buildkite_log(raw), "error[boss-ism/x]: msg\nnext\n");
+    }
+
+    #[test]
+    fn clippy_lint_failure_with_non_fatal_enospc_warning_is_not_disk_full() {
+        let separate_action_warning = "\
+INFO: From Compiling Rust bin //pkg:other (Rustc):
+warning: stripping debug info with `rust-objcopy` failed: exit status: 1
+  |
+  = note: LLVM ERROR: IO failure on output stream: No space left on device
+
+warning: 1 warning emitted
+ERROR: /build/repo/pkg/BUILD.bazel:122:10: Running Clippy on //pkg:lib failed: (Exit 1): process_wrapper failed
+error: this expression creates a reference which is immediately dereferenced by the compiler
+  --> pkg/lib.rs:10:5
+   |
+   = note: `-D clippy::needless-borrow` implied by `-D warnings`
+error: could not compile `pkg` (lib) due to 1 previous error
+FAILED: Build did NOT complete successfully
+";
+        let verdict = classify_job(&failed(1, separate_action_warning));
+        assert!(
+            matches!(verdict, Verdict::Deterministic { .. }),
+            "Clippy lint with earlier non-fatal ENOSPC warning must not classify as disk_full: {verdict:?}"
+        );
+
+        let same_action_warning = "\
+ERROR: /build/repo/pkg/BUILD.bazel:122:10: Running Clippy on //pkg:lib failed: (Exit 1): process_wrapper failed
+warning: stripping debug info with `rust-objcopy` failed: exit status: 1
+  |
+  = note: LLVM ERROR: IO failure on output stream: No space left on device
+error: this expression creates a reference which is immediately dereferenced by the compiler
+  --> pkg/lib.rs:10:5
+   |
+   = note: `-D clippy::needless-borrow` implied by `-D warnings`
+FAILED: Build did NOT complete successfully
+";
+        let verdict = classify_job(&failed(1, same_action_warning));
+        assert!(
+            matches!(verdict, Verdict::Deterministic { .. }),
+            "Clippy lint with in-action non-fatal ENOSPC warning must not classify as disk_full: {verdict:?}"
+        );
     }
 
     #[test]

@@ -305,7 +305,7 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
 
         enum ResolvedJobs {
             InFlight {
-                tip: Option<BuildkiteJob>,
+                tip: Option<Box<BuildkiteJob>>,
                 source_id: String,
             },
             Jobs(Vec<(String, Option<BuildkiteJob>)>),
@@ -318,7 +318,7 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
             {
                 if is_in_flight_or_passed_state(&tip.outcome.state) {
                     ResolvedJobs::InFlight {
-                        tip: Some(tip.clone()),
+                        tip: Some(Box::new(tip.clone())),
                         source_id: raw_id.to_owned(),
                     }
                 } else {
@@ -357,7 +357,7 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
                     })
             }) {
                 ResolvedJobs::InFlight {
-                    tip: Some(tip.clone()),
+                    tip: Some(Box::new(tip.clone())),
                     source_id: tip.retry.source_job_id.clone().unwrap_or_else(|| tip.id.clone()),
                 }
             } else {
@@ -1056,6 +1056,7 @@ mod tests {
                 signal_reason: None,
             },
             retry: JobRetry::default(),
+            ..Default::default()
         }
     }
 
@@ -1097,6 +1098,7 @@ FAILED: Build did NOT complete successfully
                         signal_reason: None,
                     },
                     retry: JobRetry::default(),
+                    ..Default::default()
                 }],
             }),
             logs: HashMap::from([("job-1".into(), DISK_FULL_LOG.into())]),
@@ -1176,6 +1178,7 @@ FAILED: Build did NOT complete successfully
                         signal_reason: None,
                     },
                     retry: JobRetry::default(),
+                    ..Default::default()
                 }],
             }),
             logs: HashMap::from([("job-1".into(), DISK_FULL_LOG.into())]),
