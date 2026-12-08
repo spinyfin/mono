@@ -11,6 +11,7 @@ exports_files(
         "native-launch.patch",
         "lifecycle.patch",
         "native-launch.ts",
+        "turn-lifecycle.patch",
     ],
     visibility = ["//:__pkg__"],
 )
@@ -76,6 +77,24 @@ compile_binary(
     testonly = True,
     entry = ":contract.ts",
     overlay_entry = True,
+    overlay_sources = [":session-fixture.ts"],
+)
+
+compile_binary(
+    name = "compiled_turn_boundary_agent",
+    testonly = True,
+    entry = ":turn-boundary-agent.ts",
+    overlay_entry = True,
+    overlay_sources = [":session-fixture.ts"],
+)
+
+genrule(
+    name = "turn_boundary_agent",
+    testonly = True,
+    srcs = [":compiled_turn_boundary_agent"],
+    outs = ["turn-boundary-agent"],
+    cmd = "cp $(SRCS) $@ && chmod 755 $@",
+    visibility = ["//tools/boss/engine/coordinator-chat:__pkg__"],
 )
 
 # No network/package-manager steps in build actions. Bun compiles with its

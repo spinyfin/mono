@@ -1,6 +1,6 @@
 """Compile with the pinned native Bun runtime, without cross-runtime downloads."""
 
-def compile_binary(name, entry, mac_only = False, testonly = False, overlay_entry = False):
+def compile_binary(name, entry, mac_only = False, testonly = False, overlay_entry = False, overlay_sources = []):
     """Select a build action whose execution OS/CPU matches the output platform.
 
     Args:
@@ -13,6 +13,7 @@ def compile_binary(name, entry, mac_only = False, testonly = False, overlay_entr
         overlay_entry: Stage `@claude_agent_acp_source` in a temporary directory
             and copy `entry` into `src/` so test-only entry points stay out of
             the production source repository and adapter inputs.
+        overlay_sources: Additional test helpers copied alongside the entry.
     """
     choices = {}
     for os in (["darwin"] if mac_only else ["darwin", "linux"]):
@@ -24,7 +25,7 @@ def compile_binary(name, entry, mac_only = False, testonly = False, overlay_entr
             ]
             target = name + "_" + platform
             if overlay_entry:
-                srcs = ["@claude_agent_acp_source//:sources", "@claude_agent_acp_source//:package.json", entry]
+                srcs = ["@claude_agent_acp_source//:sources", "@claude_agent_acp_source//:package.json", entry] + overlay_sources
                 cmd = (
                     "repo_root=$$(cd $$(dirname $(location @claude_agent_acp_source//:package.json)) && pwd) && " +
                     "tmp=$$(mktemp -d) && " +
@@ -35,6 +36,7 @@ def compile_binary(name, entry, mac_only = False, testonly = False, overlay_entr
                     "mkdir \"$$tmp/src\" && " +
                     "for f in \"$$repo_root\"/src/*; do ln -s \"$$f\" \"$$tmp/src/\"; done && " +
                     "cp $(location " + entry + ") \"$$tmp/src/boss-contract.ts\" && " +
+                    "".join(["cp $(location " + source + ") \"$$tmp/src/\" && " for source in overlay_sources]) +
                     "$(location :bun) build \"$$tmp/src/boss-contract.ts\" --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --outfile $@"
                 )
             else:

@@ -1,13 +1,13 @@
 # Bundled Claude ACP adapter
 
-Boss ships `0.110.0-boss.2`, a maintained patch of upstream
+Boss ships `0.110.0-boss.3`, a maintained patch of upstream
 `agentclientprotocol/claude-agent-acp` v0.110.0. Boss maintains this patch
 to expose authoritative native subagent launch modes, API retry activity,
-verified session context limits, and subagent lifecycle durations; see the
-contracts below.
+verified session context limits, subagent lifecycle durations, and correct
+autonomous turn boundaries; see the contracts below.
 `MODULE.bazel` pins the source archive
 and Bun 1.4.5 with SHA-256 digests. `repositories.bzl` applies
-`native-launch.patch`, `api-retry.patch`, and `lifecycle.patch`, and downloads runtime dependencies using the exact URLs,
+`native-launch.patch`, `api-retry.patch`, `lifecycle.patch`, and `turn-lifecycle.patch`, and downloads runtime dependencies using the exact URLs,
 SHA-512 integrity values and nested paths in the pinned upstream npm lockfile.
 It runs no install scripts and excludes optional Claude CLI binaries. Build
 actions have all source/dependency inputs declared and require no downloads.
@@ -19,6 +19,26 @@ single-executable layout expected by the app and installer. Compilation requires
 an executor matching the target OS and CPU; it never downloads a cross-runtime.
 The signed adapter smoke test verifies ad-hoc signing with the installer's entitlements, version,
 CLI override, and ACP initialization without a Claude login.
+
+## Autonomous turn contract
+
+An autonomous `async_task_spawned` with `taskType: "turn"` starts at a model
+request (`system/status: requesting`), root assistant output, or an explicitly
+reported scheduler fire, when no client prompt owns the cycle. A session-wide
+`running` transition alone does not establish a root model turn: it also covers
+background activity and transcript-only notification wakes. Those wakes may
+never produce a model result, so announcing a turn for them leaves clients
+waiting forever for its terminal update. Both copies of a duplicate notification
+still pass through the normal task and transcript handlers.
+
+Actual autonomous turns retain their existing result/idle completion handling.
+Clients continue to hold queued prompts until those turns finish. The regression
+in `//tools/boss/engine/coordinator-chat:service_test` uses the production adapter
+with a fake SDK stream, through the real agent host and chat service. It replays
+`end_turn`, then duplicate transcript-only notifications 2.3 seconds apart,
+including an intervening idle and a session-wide running wake without a root
+request or result. It checks Idle and prompt delivery while the stream stays
+open, then checks that a real model request holds the queue until its result.
 
 ## Native launch contract
 

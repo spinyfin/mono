@@ -1,0 +1,42 @@
+--- a/src/v1/acp-agent.ts
++++ b/src/v1/acp-agent.ts
+@@ -4879,7 +4879,15 @@
+                   // The stopped work's tail has drained, as at activation.
+                   compaction.resume();
+                 }
+-                if (message.status === "requesting") session.modelRequestSinceResult = true;
++                if (message.status === "requesting") {
++                  session.modelRequestSinceResult = true;
++                  // A request is real model work. Session-wide `running` also
++                  // covers transcript-only task notifications and background
++                  // subagents, neither of which promises a root turn result.
++                  if (asyncTasks.enabled && !session.cancelled && noTurnOwnsCycle()) {
++                    await asyncTasks.autonomousTurnStarted();
++                  }
++                }
+                 if (message.status === "compacting") {
+                   await compaction.start(message.uuid);
+                 } else if (message.compact_result === "success") {
+@@ -4958,18 +4966,10 @@
+                 sessionIndex.noteSessionState(session, previousState, message.state);
+                 if (message.state === "running") this.sessionIndex.onTurnStarted(params.sessionId);
+                 this.sessionIndex.onOwnSessionChanged(params.sessionId);
+-                // With no prompt active or queued, the agent runs a turn of
+-                // its own, for example for a task notification. The client
+-                // sees it as an async task (see autonomousTurnStarted).
+-                if (
+-                  asyncTasks.enabled &&
+-                  message.state === "running" &&
+-                  previousState !== "running" &&
+-                  !session.activeTurn &&
+-                  !firstUnsettledQueuedTurn()
+-                ) {
+-                  await asyncTasks.autonomousTurnStarted();
+-                }
++                // `running` is session activity, not a model-turn boundary.
++                // A transcript-only wake may produce no request or result, so
++                // announce autonomous work at its request (or first output on
++                // older CLIs), never from this state transition alone.
+                 if (
+                   message.state === "running" &&
+                   previousState !== "running" &&

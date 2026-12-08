@@ -47,6 +47,9 @@ const CREDENTIAL: &str = "wsk-9f8e7d6c5b4a3210";
 
 const SESSION: &str = "sess-1";
 
+#[path = "service/turn_boundary.rs"]
+mod turn_boundary;
+
 fn helper(var: &str) -> PathBuf {
     PathBuf::from(std::env::var(var).unwrap_or_else(|_| panic!("{var} is not set; run this under bazel test")))
 }
@@ -228,6 +231,10 @@ struct Harness {
 
 impl Harness {
     async fn start(script: &[String], child_args: &[&str]) -> Self {
+        Self::start_child(script, child_args, "BOSS_AGENT_HOST_TEST_CHILD").await
+    }
+
+    async fn start_child(script: &[String], child_args: &[&str], child_var: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         // The service refuses a socket in a directory others can enter, and a
         // temporary directory is not necessarily private.
@@ -243,7 +250,7 @@ impl Harness {
             .arg("--journal")
             .arg(generation.wire_path())
             .arg("--")
-            .arg(helper("BOSS_AGENT_HOST_TEST_CHILD"))
+            .arg(helper(child_var))
             .arg(&script_path)
             .args(child_args)
             .stdin(Stdio::null())
