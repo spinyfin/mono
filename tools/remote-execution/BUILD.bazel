@@ -5,6 +5,7 @@ filegroup(
     srcs = glob([
         "nativelink/release/*.py",
         "nativelink/release/*.json",
+        "nativelink/release/*.md",
     ]) + [
         "nativelink/action-env.sh",
         "nativelink/com.brianduff.nativelink.plist",
@@ -25,6 +26,18 @@ sh_test(
         "//.buildkite/steps:nativelink-release.sh",
         "//tools/boss/installer:sign-boss-app.sh",
         "//tools/boss/installer:sign-standalone-tool.sh",
+    ],
+)
+
+sh_test(
+    name = "macho_uuid_test",
+    size = "small",
+    srcs = ["tests/macho_uuid_test.sh"],
+    data = [
+        "nativelink/build-worker.sh",
+        "nativelink/release/README.md",
+        "nativelink/release/macho_uuid.py",
+        "tests/macho_uuid_test.py",
     ],
 )
 
