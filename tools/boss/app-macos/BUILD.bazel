@@ -614,6 +614,7 @@ filegroup(
     ],
     visibility = ["//tools/boss/protocol:__pkg__"],
 )
+
 # Keep routing labels shared with Rust; SwiftPM uses the checked-in copy.
 genrule(
     name = "driver_routing_labels_swift",
