@@ -510,7 +510,7 @@ mod tests {
         flags.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
         flags.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
         flags
-            .set(crate::feature_flags::SUPERVISOR_STANDARD_TIER_EXPERIMENT, true)
+            .set(crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT, true)
             .unwrap();
 
         let product = create_product(&db);
@@ -518,14 +518,14 @@ mod tests {
         let first = create_ready_chore_execution(&db, &root.id);
 
         // First launch on grok: claude_lean_environment records not_applicable,
-        // supervisor_standard_tier (all drivers) still draws an arm.
+        // ci_fix_standard_tier (all drivers) still draws an arm.
         let first_arms = resolve_launch_experiment_arms(&flags, &db, &first, "grok");
         assert_eq!(
             first_arms.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
             Some(ExperimentArm::NotApplicable)
         );
         assert!(matches!(
-            first_arms.get(crate::feature_flags::SUPERVISOR_STANDARD_TIER_EXPERIMENT),
+            first_arms.get(crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT),
             Some(ExperimentArm::Treatment | ExperimentArm::Control)
         ));
         launch_on(&db, &first, "grok", &first_arms);
@@ -548,8 +548,8 @@ mod tests {
             Some(ExperimentArm::NotApplicable)
         );
         assert_eq!(
-            later_arms.get(crate::feature_flags::SUPERVISOR_STANDARD_TIER_EXPERIMENT),
-            first_arms.get(crate::feature_flags::SUPERVISOR_STANDARD_TIER_EXPERIMENT)
+            later_arms.get(crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT),
+            first_arms.get(crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT)
         );
 
         // Turning the experiment off and retrying keeps not_applicable.
@@ -601,8 +601,8 @@ mod tests {
     #[test]
     fn agy_3p_family_is_not_applicable_to_claude_scope_and_enrols_in_unscoped() {
         use crate::feature_flags::{
-            BLOCKING_WAITS_AB_SPLIT_FLAG, BLOCKING_WAITS_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG,
-            CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, SUPERVISOR_STANDARD_TIER_EXPERIMENT,
+            BLOCKING_WAITS_AB_SPLIT_FLAG, BLOCKING_WAITS_EXPERIMENT, CI_FIX_STANDARD_TIER_EXPERIMENT,
+            CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
         };
         let (_db_dir, db) = open_db();
         let (_flags_dir, flags) = flags();
@@ -610,7 +610,7 @@ mod tests {
         flags.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
         flags.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
         flags.set(BLOCKING_WAITS_AB_SPLIT_FLAG, false).unwrap();
-        flags.set(SUPERVISOR_STANDARD_TIER_EXPERIMENT, true).unwrap();
+        flags.set(CI_FIX_STANDARD_TIER_EXPERIMENT, true).unwrap();
 
         let product = create_product(&db);
         let root = create_test_chore(&db, product, "agy-3p family");
@@ -628,7 +628,7 @@ mod tests {
             Some(ExperimentArm::NotApplicable)
         );
         assert!(matches!(
-            first_arms.get(SUPERVISOR_STANDARD_TIER_EXPERIMENT),
+            first_arms.get(CI_FIX_STANDARD_TIER_EXPERIMENT),
             Some(ExperimentArm::Treatment | ExperimentArm::Control)
         ));
         launch_on(&db, &first, "agy-3p", &first_arms);
@@ -650,8 +650,8 @@ mod tests {
             Some(ExperimentArm::NotApplicable)
         );
         assert_eq!(
-            later_arms.get(SUPERVISOR_STANDARD_TIER_EXPERIMENT),
-            first_arms.get(SUPERVISOR_STANDARD_TIER_EXPERIMENT)
+            later_arms.get(CI_FIX_STANDARD_TIER_EXPERIMENT),
+            first_arms.get(CI_FIX_STANDARD_TIER_EXPERIMENT)
         );
     }
 }

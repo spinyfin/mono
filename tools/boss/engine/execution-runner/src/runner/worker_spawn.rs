@@ -625,45 +625,20 @@ fn load_batch_leaf_reports(
 /// created. This intentionally bypasses review-pool Claude/strong defaults so
 /// a leaf remains on its assigned provider even if task settings change later.
 ///
-/// `supervisor_standard_tier` is the `supervisor_standard_tier` treatment, read
-/// from the arm this launch recorded: a supervisor then runs on the driver's
-/// Balanced review tier whatever the tier its member row was created with. It is
-/// applied here, where the launch's arm is drawn, so the model a supervisor ran
-/// on is a function of the arm recorded for that same launch (a flag flipped
-/// between the member's creation and the launch cannot split the two). The
-/// member row keeps the profile's model; the launch record carries the one that
-/// ran. This supervisor treatment never changes leaf reviewers.
+/// Supervisors always use the driver's Balanced review tier, regardless of the
+/// batch profile persisted in the member row. Leaf reviewers keep their assigned
+/// models; the launch record carries the model that actually ran.
 ///
 /// Post-merge reviewers always run at `medium` effort rather than the batch's
 /// persisted ordinary policy.
 ///
 /// `codex_review_model` is present only for a treated Codex Light/Standard
 /// pre-merge leaf. It overrides the model without changing persisted effort.
-#[cfg(test)]
 fn resolve_batch_reviewer_spawn(
     registry: &crate::driver::DriverRegistry,
     member: &ReviewBatchMember,
     work_item_kind: Option<&TaskKind>,
-    supervisor_standard_tier: bool,
     codex_review_model: Option<&str>,
-) -> anyhow::Result<SpawnConfig> {
-    resolve_batch_reviewer_spawn_with_evidence(
-        registry,
-        member,
-        work_item_kind,
-        supervisor_standard_tier,
-        codex_review_model,
-        &mut Default::default(),
-    )
-}
-
-fn resolve_batch_reviewer_spawn_with_evidence(
-    registry: &crate::driver::DriverRegistry,
-    member: &ReviewBatchMember,
-    work_item_kind: Option<&TaskKind>,
-    supervisor_standard_tier: bool,
-    codex_review_model: Option<&str>,
-    applications: &mut crate::work::TreatmentApplications,
 ) -> anyhow::Result<SpawnConfig> {
     let effort = member.provider_effort.parse::<EffortLevel>().map_err(|error| {
         anyhow::anyhow!(
@@ -676,22 +651,8 @@ fn resolve_batch_reviewer_spawn_with_evidence(
     } else {
         effort
     };
-    application::decision(
-        applications,
-        crate::feature_flags::SUPERVISOR_STANDARD_TIER_EXPERIMENT,
-        false,
-        None,
-        "review_role",
-    );
     let model = codex_review_model.unwrap_or_else(|| match registry.get(member.requested_driver.as_str()) {
-        Some(driver) if supervisor_standard_tier && member.role == ReviewBatchMemberRole::Supervisor => {
-            application::decision(
-                applications,
-                crate::feature_flags::SUPERVISOR_STANDARD_TIER_EXPERIMENT,
-                true,
-                Some("model"),
-                "",
-            );
+        Some(driver) if member.role == ReviewBatchMemberRole::Supervisor => {
             (driver.descriptor().model_menu.review_model_for_tier)(ReviewModelTier::Balanced)
         }
         _ => member.resolved_model.as_str(),
@@ -779,8 +740,7 @@ fn resolve_main_pool_spawn_config(
     // with attached failure evidence is minted with `ReasoningMode::Standard`).
     // Applying the step-down here, from the arm this same launch records, keeps
     // the launch record and the executed tier in lockstep across flag flips and
-    // kill-switch stops on retry — the same invariant `supervisor_standard_tier`
-    // upholds.
+    // kill-switch stops on retry.
     let ci_fix_applied = ci_fix_standard_tier
         && run_matches_experiment_predicate(
             crate::feature_flags::ExperimentRunPredicate::CiFixNoFailingCheck,
@@ -1245,8 +1205,6 @@ pub async fn compose_worker_spawn(
     let ci_fix_standard_tier = experiment_arms.is_treated(crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT);
     let ci_fix_detailed_brief = experiment_arms.is_treated(crate::feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT);
     let investigation_routing = experiment_arms.is_treated(crate::feature_flags::INVESTIGATION_ROUTING_EXPERIMENT);
-    let supervisor_standard_tier =
-        experiment_arms.is_treated(crate::feature_flags::SUPERVISOR_STANDARD_TIER_EXPERIMENT);
     let slim_worker_brief = experiment_arms.is_treated(crate::feature_flags::SLIM_WORKER_BRIEF_EXPERIMENT);
     // Load the PR template for editorial-rules prompt injection. Uses
     // `WorkItem::product_id()` (total over every variant) rather than a
@@ -1859,13 +1817,11 @@ pub async fn compose_worker_spawn(
         config
     } else {
         match batch_member.as_ref() {
-            Some(member) => resolve_batch_reviewer_spawn_with_evidence(
+            Some(member) => resolve_batch_reviewer_spawn(
                 &registry,
                 member,
                 work_item_kind,
-                supervisor_standard_tier,
                 codex_review_sol::model_override(work_db, member)?,
-                &mut applications,
             )?,
             None => resolve_main_pool_spawn_config(
                 &registry,

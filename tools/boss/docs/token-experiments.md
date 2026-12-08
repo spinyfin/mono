@@ -314,25 +314,11 @@ A refresh, a version-history lookup and a retry of a failed load are not opens. 
 
 <a id="supervisor_standard_tier"></a>
 
-### `supervisor_standard_tier` (adopted 2026-12-02)
+### `supervisor_standard_tier` (retired as adopted 2026-12-08)
 
-Adopted on 2026-12-02 (about 21:30 CT) by the repo owner after a readout of about −9% tokens per merged family with no measurable quality regression. Its flag reads `all`: every family is treated. The split path, flags and registry entry remain; removing them is a separate change. Decision and figures: [the outcomes register](token-experiments-outcomes.md#supervisor_standard_tier).
+Adopted permanently on 2026-12-08 after running at 100% treatment. Review supervisors always launch on the driver's Balanced review tier (Sonnet on Claude), regardless of batch profile, including remote launches. Leaf and post-merge reviewers keep their assigned models and effort.
 
-| Property              | Value                                                                                                                                                                                                                                                                                                     |
-| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Source                | R9 in [the token-consumption investigation](investigations/token-consumption-reduction-2026-11-19.md): the supervisor merges two finding lists and does not need the Deep batch's model.                                                                                                                  |
-| Lane                  | None. Its population is disjoint from the other two routing experiments' and no run receives both.                                                                                                                                                                                                        |
-| Requires              | Nothing beyond `token_experiments`. Supervisors exist only while `review_batch_fanout` is on.                                                                                                                                                                                                             |
-| Runs it changes       | The consolidating supervisor of a pre-merge review batch, on the Claude driver.                                                                                                                                                                                                                           |
-| Treatment             | The supervisor launches on the driver's Balanced review tier (Sonnet on Claude) whatever the batch's review profile. Control launches on the tier the profile chose, which is Opus for a Deep batch. First-round reviewers and the post-merge reviewer are never changed, so Deep reviewers stay on Opus. |
-| Control               | Today's model, from the profile.                                                                                                                                                                                                                                                                          |
-| Estimated saving      | Tokens about unchanged. The 83M a week that Deep supervisors spend moves off Opus, which has its own usage limit.                                                                                                                                                                                         |
-| Risk                  | Medium. A weaker model could drop or merge findings that the leaves reported.                                                                                                                                                                                                                             |
-| What shows the effect | Rows, stage `review_supervisor`, grouped by `experiment_arm,model`.                                                                                                                                                                                                                                       |
-| Guardrail             | Yield: consolidated findings per batch against the leaf reviewers' findings.                                                                                                                                                                                                                              |
-| Stop early when       | Consolidated findings per batch fall by a third at the same leaf findings.                                                                                                                                                                                                                                |
-
-The model is applied when the supervisor launches, from the arm that same launch records, so the model a supervisor ran on is a function of its recorded arm and the kill switch acts on the next supervisor launch. The supervisor's member row (`pr_review_batch_members.resolved_model`) keeps the model its profile chose; read the model that ran from the launch record. A retry is a new launch and draws its own arm. A supervisor on a remote host records no arms and is never treated.
+The active registration, feature flag, split flag, and control path have been removed. Only retired metadata remains so historical outcomes are readable with `boss cost experiment supervisor_standard_tier`. The supervisor member row retains the profile's original model; the launch record shows the model that ran. Decision and figures: [the outcomes register](token-experiments-outcomes.md#supervisor_standard_tier).
 
 <a id="codex_review_sol"></a>
 
@@ -407,9 +393,9 @@ Durable repair outcomes measure the first terminal CI on a pushed repair head, s
 
 A routed `small` or `medium` launch records `investigation_routing` as its `model_source` in the spawn config, so the dispatch event says why a design-tier run is on Opus. A routed `large` launch keeps `design_investigation_tier`; read its effort from the launch record.
 
-The three routing experiments are independent: each has its own flag and split, they hold no lane, and their populations do not overlap, so the "at most four at once" rule below counts them as one.
+The two remaining routing experiments are independent: each has its own flag and split, they hold no lane, and their populations do not overlap, so the "at most four at once" rule below counts them as one.
 
-`supervisor_standard_tier` is adopted and already `all`; do not flip it back to a split. To run `ci_fix_standard_tier` or `investigation_routing`, switch its key on (a half-and-half split starts), switch `<key>_ab_split` off to treat every family, and switch the key off to stop. To read them: `boss cost rows --experiment <key> --group-by experiment_arm,model` with `--filter pipeline_stage=review_supervisor`, `--filter pipeline_stage=ci_fix_revision`, or `--filter task_kind=investigation,design`.
+`supervisor_standard_tier` is retired; its Balanced supervisor tier is unconditional. To run `ci_fix_standard_tier` or `investigation_routing`, switch its key on (a half-and-half split starts), switch `<key>_ab_split` off to treat every family, and switch the key off to stop. To read them: `boss cost rows --experiment <key> --group-by experiment_arm,model` with `--filter pipeline_stage=review_supervisor`, `--filter pipeline_stage=ci_fix_revision`, or `--filter task_kind=investigation,design`.
 
 <a id="post_merge_review_slim"></a>
 

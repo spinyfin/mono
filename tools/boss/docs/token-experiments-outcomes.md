@@ -28,7 +28,7 @@ Unless a section specifies stage- or run-level evidence at a decision, figures b
 | `batched_search`                   | retired                          | Failed, 2026-12-01; dropped from the registry              | Tokens per merged family +11% (+3.0M); the rule barely changed behaviour and the excess was Codex polling outliers.             |
 | `delta_rereview`                   | Retired (permanent)              | Adopted and made permanent, 2026-12-06                     | Review runs/family −1.19; review-stage median tokens/family about −345K; first-try CI pass −4.8 pp remains under monitoring.    |
 | `codex_review_sol`                 | Retired (permanent)              | Adopted and made permanent, 2026-12-06                     | Revisions/family −0.44; review-fix revision median tokens about −2.6M; merge rate flat; effectively a non-Claude-driver result. |
-| `supervisor_standard_tier`         | `all`                            | Adopted, on for all, 2026-12-02                            | About −9% tokens per merged family (−3.8M); quality neutral. Findings per PR rose slightly without more revisions.              |
+| `supervisor_standard_tier`         | Retired                          | Adopted permanently, 2026-12-08                            | About −9% tokens per merged family (−3.8M); quality neutral. Findings per PR rose slightly without more revisions.              |
 | `claude_lean_environment`          | Retired (restarted)              | Closed 2026-12-03; no outcome decision                     | Driver mix and arm imbalance; replaced by a fresh Claude-only window.                                                           |
 | `claude_lean_environment_v2`       | `off`                            | None                                                       | Same treatment, Claude-only enrollment; ships inert.                                                                            |
 | `ci_fix_standard_tier`             | `split`                          | None yet                                                   | Split turned on 2026-12-01; no outcome yet.                                                                                     |
@@ -207,11 +207,12 @@ The guardrail source the experiments reference names, `boss cost review-yield`, 
 
 <a id="supervisor_standard_tier"></a>
 
-### `supervisor_standard_tier` (adopted 2026-12-02)
+### `supervisor_standard_tier` (retired as adopted 2026-12-08)
 
 - **Lane:** none (its runs are disjoint from the other routing experiments').
 - **What it is:** the consolidating supervisor of a pre-merge review batch launches on the Balanced tier (Sonnet on Claude) whatever the batch profile, instead of Opus for a Deep batch. Leaf reviewers are unchanged. Aimed at moving about 83M tokens a week off Opus's usage limit rather than cutting tokens. From R9; see design section 9 and [`token-experiments.md`](token-experiments.md#supervisor_standard_tier).
-- **Status:** `all`. Every family is treated. The split path, flags and registry entry remain; removing them is a separate change.
+- **Status:** retired as adopted on 2026-12-08. The Balanced supervisor tier is unconditional; flags, split wiring, and the control path are removed. Retired metadata preserves historical cost reports.
+- **Final split-window evidence** (roughly Nov 28–Dec 3; 154 treatment families, 59 control): review-supervisor median cost per run $0.21 versus $0.30; first-CI pass 91.2% versus 78.2%; CI-fix loops per family 0.21 versus 0.32; revisions per family 1.36 versus 1.54. The repo owner adopted the treatment permanently on 2026-12-08.
 - **Outcome at the decision** (2026-12-02 about 21:30 CT, from `boss cost experiment supervisor_standard_tier`):
 
 | Measure                         | Treatment | Control | Delta             |

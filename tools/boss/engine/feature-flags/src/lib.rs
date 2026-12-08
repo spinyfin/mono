@@ -591,8 +591,6 @@ mod tests {
                 TERSE_WORKER_OUTPUT_INSTRUCTIONS_AB_SPLIT_FLAG,
                 CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
                 CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG,
-                SUPERVISOR_STANDARD_TIER_EXPERIMENT,
-                SUPERVISOR_STANDARD_TIER_AB_SPLIT_FLAG,
                 CI_FIX_STANDARD_TIER_EXPERIMENT,
                 CI_FIX_STANDARD_TIER_AB_SPLIT_FLAG,
                 INVESTIGATION_ROUTING_EXPERIMENT,
@@ -673,7 +671,6 @@ mod tests {
     fn experiment_baseline_order_is_pinned() {
         let baseline = [
             "claude_lean_environment_v2",
-            "supervisor_standard_tier",
             "ci_fix_standard_tier",
             "investigation_routing",
             "revision_gate_bar",
