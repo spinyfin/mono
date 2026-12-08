@@ -1,6 +1,7 @@
 """Serial SSH rollout from the hub, with a durable interrupted-host fence."""
 
 import argparse
+import copy
 import fcntl
 import json
 import os
@@ -13,8 +14,8 @@ import subprocess
 import tempfile
 
 from bundle import digest, unpack, verify
-from config import inventory
-from health import Scheduler
+from config import capacity, inventory
+from health import Scheduler, registration_slots
 from install import RESTORED_EXIT_CODE, save
 
 
@@ -42,6 +43,17 @@ class Transport:
     def copy(self, host, source, destination):
         subprocess.run(["scp", *self.options, str(source), f"{self.address(host)}:{destination}"], check=True)
 
+    def installed_slots(self, host):
+        """Read the live worker slot count from the host's installed config."""
+        mac = host["platform"].startswith("darwin")
+        path = (f"{host['home']}/Library/LaunchAgents/com.brianduff.nativelink.plist"
+                if mac else f"{host['home']}/nativelink/worker.json5")
+        result = subprocess.run(
+            ["ssh", *self.options, self.address(host), shlex.join(["cat", path])],
+            check=True, stdout=subprocess.PIPE)
+        return capacity(host, b"" if mac else result.stdout,
+                        result.stdout if mac else b"")[0]
+
     def stage(self, host, archive, release, bootstrap):
         root = Path(host["home"]) / "nativelink"
         destination = root / "releases" / release
@@ -67,6 +79,13 @@ class Transport:
             raise
 
 
+def annotate_installed_slots(hosts, transport):
+    """Record each host's live installed slot count for pre-deploy scheduler checks."""
+    for host in hosts:
+        if "installed_slots" not in host:
+            host["installed_slots"] = transport.installed_slots(host)
+
+
 def fleet_ready(scheduler, hosts):
     workers = scheduler.workers()
     expected = {h["name"] for h in hosts}
@@ -74,7 +93,7 @@ def fleet_ready(scheduler, hosts):
     if set(actual) != expected or len(actual) != len(expected):
         raise RuntimeError(f"Fleet inventory mismatch: expected={sorted(expected)}, connected={actual}")
     for host in hosts:
-        worker = scheduler.worker(host)
+        worker = scheduler.worker(host, expected_slots=registration_slots(host))
         if worker["is_paused"] or worker["is_draining"]:
             raise RuntimeError(f"Fleet already missing capacity: {host['name']}")
 
@@ -87,7 +106,9 @@ def rollout(hosts, releases, transport, scheduler, team, state_path):
         transport.install(host, "preflight", releases[host["name"]], team)
     for host in hosts:
         # Check before every drain: an unrelated host failure must not combine
-        # with this rollout to remove two hosts' capacity.
+        # with this rollout to remove two hosts' capacity. A host that still
+        # runs the last deployed slot count is not drift; one that matches
+        # neither that count nor the newly declared count is.
         fleet_ready(scheduler, hosts)
         release = releases[host["name"]]
         save(state_path, {"host": host["name"], "release": str(release)})
@@ -97,6 +118,8 @@ def rollout(hosts, releases, transport, scheduler, team, state_path):
         except DeployRestoredError:
             state_path.unlink(missing_ok=True)
             raise
+        if "installed_slots" in host:
+            host["installed_slots"] = host["slots"]
         state_path.unlink()
 
 
@@ -184,12 +207,14 @@ def main(argv=None):
                 version = manifest["version"]
                 if inventory(root / "hosts.json") != fleet:
                     raise RuntimeError("Artifact inventory differs from controller checkout")
-            fleet_ready(scheduler, fleet["hosts"])
-            for host in fleet["hosts"]:
+            hosts = copy.deepcopy(fleet["hosts"])
+            annotate_installed_slots(hosts, transport)
+            fleet_ready(scheduler, hosts)
+            for host in hosts:
                 archive = args.artifacts / f"{host['platform']}.tar.gz"
                 releases[host["name"]] = transport.stage(
                     host, archive, version, Path(__file__).with_name("bundle.py"))
-            rollout(fleet["hosts"], releases, transport, scheduler, args.team, state_path)
+            rollout(hosts, releases, transport, scheduler, args.team, state_path)
 
 
 if __name__ == "__main__":

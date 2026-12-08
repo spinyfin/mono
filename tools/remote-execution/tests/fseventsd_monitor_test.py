@@ -1129,8 +1129,15 @@ class WatchdogTest(unittest.TestCase):
                       "state_file": state_path}
             # Absent state file: exporter always emits fseventsd_watchdog_up=0,
             # while omitting per-run counters until a state file exists.
+            # Pin plist/script to missing temp paths: Mac remote workers have
+            # the real LaunchDaemon installed, and linux-sandbox still sees
+            # those host paths.
             now = [1796100180.0]
-            watched = monitor({"watchdog_file": state_path}, now=now)
+            watched = monitor({
+                "watchdog_file": state_path,
+                "watchdog_plist": os.path.join(directory, "absent.plist"),
+                "watchdog_script": os.path.join(directory, "absent.py"),
+            }, now=now)
             absent = samples(watched.metrics())
             self.assertEqual(absent["fseventsd_watchdog_up"], 0)
             self.assertEqual(absent["fseventsd_watchdog_installed"], 0)

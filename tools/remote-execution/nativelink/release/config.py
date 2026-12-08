@@ -6,6 +6,21 @@ import plistlib
 import re
 
 
+# Linux worker.json5 is the shared template for every Linux host. Slot counts
+# come from hosts.json; the template's literals are not part of the contract.
+_LINUX_SLOT_TASKS = re.compile(r"max_inflight_tasks: \d+")
+_LINUX_SLOT_CPU = re.compile(r'cpu_count: \{ values: \["\d+"\] \}')
+
+
+def _replace_linux_slots(text, slots):
+    text, n_tasks = _LINUX_SLOT_TASKS.subn(f"max_inflight_tasks: {slots}", text)
+    text, n_cpu = _LINUX_SLOT_CPU.subn(
+        f'cpu_count: {{ values: ["{slots}"] }}', text)
+    if n_tasks != 1 or n_cpu != 1:
+        raise ValueError("Linux worker template must set max_inflight_tasks and cpu_count once")
+    return text
+
+
 def inventory(path):
     value = json.loads(Path(path).read_text())
     if not re.fullmatch(r"[a-z][a-z0-9_-]*", value.get("controller_user", "")):
@@ -27,6 +42,10 @@ def inventory(path):
             raise ValueError(f"Invalid remote_cache_compression for {name}")
         if host["slots"] <= 0 or host["store_cap"] <= 0:
             raise ValueError(f"Invalid capacity: {name}")
+        if "previous_slots" in host:
+            prev = host["previous_slots"]
+            if isinstance(prev, bool) or not isinstance(prev, int) or prev <= 0:
+                raise ValueError(f"Invalid previous_slots: {name}")
         for key in ("home", "data"):
             path = Path(host[key])
             if not path.is_absolute() or ".." in path.parts:
@@ -91,9 +110,7 @@ def render(host, source):
     text = (source / "headcrash-worker/worker.json5").read_text()
     text = text.replace("/mnt/ssd/nativelink-linux-worker/v1.8", host["data"])
     text = text.replace("headcrash", host["name"])
-    text = re.sub(r"max_inflight_tasks: 12", f"max_inflight_tasks: {host['slots']}", text)
-    text = text.replace('cpu_count: { values: ["12"] }',
-                        f'cpu_count: {{ values: ["{host["slots"]}"] }}')
+    text = _replace_linux_slots(text, host["slots"])
     text = text.replace("max_bytes: 150000000000", f"max_bytes: {host['store_cap']}")
     text = text.replace("127.0.0.1", host["hub_host"])
     compression = "true" if host["remote_cache_compression"] else "false"

@@ -198,7 +198,7 @@ fi
 # and the OOM killer took it first); the health timer and slots exporter stay
 # user units.
 for line in 'User=bduff' 'Group=bduff' 'Restart=always' 'RestartSec=5' 'LimitNOFILE=65536' \
-  'RequiresMountsFor=/mnt/cache' 'OOMScoreAdjust=-900' 'MemoryLow=4G' 'MemorySwapMax=0' \
+  'RequiresMountsFor=/mnt/cache' 'OOMScoreAdjust=-900' 'MemoryLow=8G' 'MemorySwapMax=0' \
   'Wants=network-online.target' 'After=network-online.target' 'WantedBy=multi-user.target' \
   'ExecStart=/home/bduff/nativelink-macos-hub/nativelink /home/bduff/nativelink-macos-hub/hub.json5'; do
   grep -q -x -F "$line" "$hub_unit" || fail "the hub's system unit must contain: ${line}"
@@ -220,16 +220,41 @@ fi
 # The Linux worker on the hub's host: its limits keep a compile burst inside
 # the worker's cgroup.
 hw="${dir}/nativelink/headcrash-worker"
-for line in 'MemoryHigh=16G' 'MemoryMax=18G' 'OOMScoreAdjust=300'; do
+for line in 'MemoryHigh=32G' 'MemoryMax=36G' 'OOMScoreAdjust=300'; do
   grep -q -x -F "$line" "${hw}/nativelink-worker.service.d/memory.conf" ||
     fail "headcrash's memory.conf must contain: ${line}"
 done
 grep -q -x -F 'ExecStart=%h/nativelink/nativelink %h/nativelink/worker.json5' "${hw}/nativelink-worker.service.d/60-v1.8.conf" ||
   fail "headcrash's 60-v1.8.conf must start the installed worker binary"
-grep -q -x -F '        max_inflight_tasks: 12,' "${hw}/worker.json5" ||
-  fail "headcrash's worker.json5 must run 12 slots"
-grep -q -F 'cpu_count: { values: ["12"] }' "${hw}/worker.json5" ||
+grep -q -x -F '        max_inflight_tasks: 16,' "${hw}/worker.json5" ||
+  fail "headcrash's worker.json5 must run 16 slots"
+grep -q -F 'cpu_count: { values: ["16"] }' "${hw}/worker.json5" ||
   fail "headcrash's cpu_count must equal its slots"
+host_dropins="${hw}/host"
+for line in 'MemoryHigh=16G' 'MemoryMax=20G' 'Nice=10' 'CPUWeight=20' 'IOWeight=20'; do
+  grep -q -x -F "$line" "${host_dropins}/buildkite-agent.service.d/50-coordinator.conf" ||
+    fail "headcrash's buildkite-agent drop-in must contain: ${line}"
+done
+grep -q -x -F 'MemoryMax=2G' "${host_dropins}/grafana-server.service.d/50-coordinator.conf" ||
+  fail "headcrash's grafana-server drop-in must set MemoryMax=2G"
+grep -q -x -F 'MemoryMax=4G' "${host_dropins}/prometheus.service.d/50-coordinator.conf" ||
+  fail "headcrash's prometheus drop-in must set MemoryMax=4G"
+grep -q -x -F 'MemoryMax=1G' "${host_dropins}/otelcol-contrib.service.d/50-coordinator.conf" ||
+  fail "headcrash's otelcol-contrib drop-in must set MemoryMax=1G"
+for unit in buildkite-agent grafana-server prometheus otelcol-contrib; do
+  grep -q -F "sudo_copy_if_changed \"\$HOST/${unit}.service.d/50-coordinator.conf\"" "$readme" ||
+    fail "README.md must install headcrash's ${unit} 50-coordinator.conf with sudo_copy_if_changed"
+done
+grep -q -F '~61 GiB' "$readme" ||
+  fail "README.md must document headcrash's ~61 GiB RAM"
+grep -q -F 'hub ~8G protected' "$readme" ||
+  fail "README.md must document the hub ~8G protected budget"
+grep -q -F 'Linux worker ≤36G' "$readme" ||
+  fail "README.md must document the worker ≤36G budget"
+grep -q -F 'Buildkite agents ≤20G' "$readme" ||
+  fail "README.md must document the Buildkite ≤20G budget"
+grep -q -F 'observability ~3G' "$readme" ||
+  fail "README.md must document the observability ~3G budget"
 if grep -q 'empiricist' "${hw}/nativelink-worker.service"; then
   fail "headcrash's nativelink-worker.service must not name empiricist as the hub"
 fi
@@ -302,6 +327,8 @@ grep -q -x 'EnvironmentFile=%h/nativelink-macos-hub/hub.env' "$slots_unit" ||
   fail "the slots exporter's unit must read hub.env, where the admin address is"
 grep -q -x 'ExecStart=/usr/bin/python3 %h/nativelink-macos-hub/worker-slots-exporter.py' "$slots_unit" ||
   fail "the slots exporter's unit must start worker-slots-exporter.py"
+grep -q -x 'MemoryMax=200M' "$slots_unit" ||
+  fail "the slots exporter's unit must set MemoryMax=200M"
 grep -q -F 'HTTPServer(("127.0.0.1", 9108), H)' "$slots_exporter" ||
   fail "worker-slots-exporter.py must listen on 127.0.0.1:9108"
 if grep -q -E 'HTTPServer\(\("0\.0\.0\.0"' "$slots_exporter"; then
@@ -413,7 +440,12 @@ if [[ -e "${dir}/nativelink/hub.env" ]]; then
   fail "hub.env names listen addresses and must not be in the repository"
 fi
 
-for file in "$hub" "$worker" "$plist" "$hub_unit" "$health_unit" "$health_timer" "$textfile" "$textfile_unit" "$textfile_timer" "$slots_exporter" "$slots_unit" "$readme" "$grafana_overview" "$grafana_alerts" "${dir}/grafana/dashboards/nativelink-workers.json" "${dir}/grafana/dashboards/buildkite-pipelines.json" "${dir}/grafana/provisioning/nativelink.yaml"; do
+for file in "$hub" "$worker" "$plist" "$hub_unit" "$health_unit" "$health_timer" "$textfile" "$textfile_unit" "$textfile_timer" "$slots_exporter" "$slots_unit" "$readme" "$grafana_overview" "$grafana_alerts" "${dir}/grafana/dashboards/nativelink-workers.json" "${dir}/grafana/dashboards/buildkite-pipelines.json" "${dir}/grafana/provisioning/nativelink.yaml" \
+  "${hw}/nativelink-worker.service.d/memory.conf" \
+  "${host_dropins}/buildkite-agent.service.d/50-coordinator.conf" \
+  "${host_dropins}/grafana-server.service.d/50-coordinator.conf" \
+  "${host_dropins}/prometheus.service.d/50-coordinator.conf" \
+  "${host_dropins}/otelcol-contrib.service.d/50-coordinator.conf"; do
   # Loopback is the one address that is the same on every host.
   if grep -o -E '([0-9]{1,3}\.){3}[0-9]{1,3}' "$file" | grep -v -x -q '127\.0\.0\.1'; then
     fail "$(basename "$file") contains an IP address; addresses are host configuration"

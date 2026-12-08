@@ -398,7 +398,18 @@ class PublisherTest(unittest.TestCase):
         stub("hostname", "echo headcrash")
         stub("git", "exit 0")
         stub("sudo", 'cat >/dev/null; echo "sudo called"; exit 23')
-        env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}", BUILDKITE="true", BUILDKITE_BRANCH="main", BUILDKITE_PULL_REQUEST="false")
+        # Pin the skip branch: headcrash has the real helper at the default
+        # path, and linux-sandbox still sees /usr/local. Without this, the
+        # script tries to run prometheus/validate.py from runfiles that this
+        # test does not provide.
+        env = dict(
+            os.environ,
+            PATH=f"{self.root}:{os.environ['PATH']}",
+            BUILDKITE="true",
+            BUILDKITE_BRANCH="main",
+            BUILDKITE_PULL_REQUEST="false",
+            NATIVELINK_PROMETHEUS_INSTALL=str(self.root / "missing-prometheus-install.py"),
+        )
 
         def run(overrides):
             return subprocess.run(["bash", str(HERE / "publish.sh")], env=dict(env, **overrides), text=True, capture_output=True)
@@ -421,6 +432,7 @@ class PublisherTest(unittest.TestCase):
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertIn("sudo called", result.stdout)
         self.assertIn("skipping Prometheus publication", result.stderr)
+        self.assertIn("missing-prometheus-install.py", result.stderr)
 
 
 if __name__ == "__main__":
