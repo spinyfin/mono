@@ -135,10 +135,10 @@ fi
 if grep -v '^[[:space:]]*#' "$release_sh" | grep -q -- '--max_idle_secs='; then
   fail "nativelink-release.sh sets --max_idle_secs itself instead of using ci-env.sh"
 fi
-if grep -qE '^CI_BAZEL_VERIFY_ONLY=1' "$release_sh"; then
+if grep -qE '^[[:space:]]*(export[[:space:]]+)?CI_BAZEL_VERIFY_ONLY=1' "$release_sh"; then
   fail "nativelink-release.sh must not select ci-strip"
 fi
-if grep -qE '^CI_REMOTE_EXECUTION_ALLOWED=1' "$release_sh"; then
+if grep -qE '^[[:space:]]*(export[[:space:]]+)?CI_REMOTE_EXECUTION_ALLOWED=1' "$release_sh"; then
   fail "nativelink-release.sh must not opt into remote execution"
 fi
 
