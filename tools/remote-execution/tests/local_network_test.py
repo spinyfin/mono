@@ -142,11 +142,25 @@ class LocalNetworkTests(unittest.TestCase):
             prompt.assert_not_called()
 
     def test_named_launchd_exit_is_failure_without_waiting_for_timeout(self):
+        for exit_code, expected in [("78: EX_CONFIG", "exit=78: EX_CONFIG"), (2, "exit=2")]:
+            with self.subTest(exit_code=exit_code):
+                self.exit_code = exit_code
+                local_network.time.sleep.reset_mock()
+                with self.assertRaisesRegex(RuntimeError, f"failed to launch.*{expected}") as ctx:
+                    local_network.probe(self.binary, self.home, self.endpoint)
+                self.assertNotIsInstance(ctx.exception, local_network.ConnectionFailed)
+                local_network.time.sleep.assert_not_called()
+                self.assert_cleaned()
+
+        host = {"name": "mac", "hub_host": "rbe.local", "home": str(self.home)}
         self.exit_code = "78: EX_CONFIG"
-        with self.assertRaisesRegex(local_network.ConnectionFailed, "exit=78"):
-            local_network.probe(self.binary, self.home, self.endpoint)
-        local_network.time.sleep.assert_not_called()
-        self.assert_cleaned()
+        with patch.object(local_network.socket, "getaddrinfo", return_value=[
+                (None, None, None, None, ("192.0.2.1", 50051))]), \
+                patch("builtins.input") as prompt:
+            with self.assertRaisesRegex(RuntimeError, "failed to launch.*exit=78: EX_CONFIG") as ctx:
+                local_network.check(self.binary, host, grant=True)
+            self.assertNotIsInstance(ctx.exception, local_network.ConnectionFailed)
+            prompt.assert_not_called()
 
     def test_relative_paths_are_absolute_in_job(self):
         local_network.probe(Path("nativelink"), self.home, self.endpoint)
@@ -171,6 +185,25 @@ class LocalNetworkTests(unittest.TestCase):
 
 
 class IdentityTests(unittest.TestCase):
+    @staticmethod
+    def _keyed_archive(rules):
+        objects = ["$null", {"Rules": []}]
+        for identifier, denied in rules:
+            id_index = len(objects)
+            objects.append(identifier)
+            rule_index = len(objects)
+            objects.append({
+                "SigningIdentifier": plistlib.UID(id_index),
+                "DenyAll": denied,
+            })
+            objects[1]["Rules"].append(plistlib.UID(rule_index))
+        return plistlib.dumps({
+            "$archiver": "NSKeyedArchiver",
+            "$version": 100000,
+            "$top": {"root": plistlib.UID(1)},
+            "$objects": objects,
+        }, fmt=plistlib.FMT_BINARY)
+
     def test_saved_rule_requires_exact_identifier_and_explicit_allow(self):
         with tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"]) as directory:
             path = Path(directory) / "rules.plist"
@@ -179,37 +212,103 @@ class IdentityTests(unittest.TestCase):
                     (local_network.IDENTIFIER, True, False),
                     (local_network.IDENTIFIER, False, True)]:
                 with self.subTest(identifier=identifier, denied=denied):
-                    path.write_bytes(plistlib.dumps({"Settings": [{"PathRules": [{
-                        "SigningIdentifier": identifier, "DenyAll": denied}]}]}))
+                    path.write_bytes(self._keyed_archive([(identifier, denied)]))
                     if allowed:
                         local_network.verify_grant(path)
                     else:
-                        with self.assertRaisesRegex(RuntimeError, "Remove stale.*rerun"):
+                        with self.assertRaisesRegex(RuntimeError, "Remove stale.*rerun") as ctx:
                             local_network.verify_grant(path)
-            path.write_bytes(plistlib.dumps({"Settings": []}))
+                        self.assertIn(identifier, str(ctx.exception))
+                        self.assertNotIn("UID(", str(ctx.exception))
+            path.write_bytes(self._keyed_archive([]))
             with self.assertRaisesRegex(RuntimeError, "No enabled NEPathRule"):
+                local_network.verify_grant(path)
+            path.write_bytes(plistlib.dumps({"Settings": []}))
+            with self.assertRaisesRegex(RuntimeError, "Unrecognised networkextension rules file"):
                 local_network.verify_grant(path)
 
     def test_uuid_collision_rejects_different_identifier_but_accepts_same_identity(self):
         with tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"]) as directory:
-            binary = Path(directory) / "nativelink"
-            binary.write_bytes(b"\xcf\xfa\xed\xfe")
-            candidate = Path(directory) / "candidate/nativelink"
-            result = subprocess.CompletedProcess([], 0, os.fsencode(binary) + b"\0", b"")
-            with patch.object(local_network.subprocess, "run", return_value=result), \
-                    patch.object(local_network, "binary_identity") as identity:
+            home = Path(directory)
+            worker_dir = home / "nativelink"
+            worker_dir.mkdir()
+            other = worker_dir / "old" / "nativelink"
+            other.parent.mkdir()
+            other.write_bytes(b"\xcf\xfa\xed\xfe")
+            candidate = worker_dir / "candidate" / "nativelink"
+            candidate.parent.mkdir()
+            candidate.write_bytes(b"\xcf\xfa\xed\xfe")
+            with patch.object(local_network, "binary_identity") as identity:
                 identity.side_effect = [(local_network.IDENTIFIER, {"A"}), ("nativelink", {"A"})]
                 with self.assertRaisesRegex(RuntimeError, "LC_UUID collision.*unique"):
-                    local_network.verify_unique_identity(candidate)
+                    local_network.verify_unique_identity(candidate, home=home, scan_roots=[home])
                 identity.side_effect = [(local_network.IDENTIFIER, {"A"}),
                                         (local_network.IDENTIFIER, {"A"})]
-                local_network.verify_unique_identity(candidate)
+                local_network.verify_unique_identity(candidate, home=home, scan_roots=[home])
                 identity.side_effect = [(local_network.IDENTIFIER, {"A"}), ("nativelink", {"B"})]
-                local_network.verify_unique_identity(candidate)
-                identity.side_effect = [(local_network.IDENTIFIER, {"A"})]
-                result.returncode, result.stderr = 1, b"Permission denied"
-                with self.assertRaisesRegex(RuntimeError, "inventory readable"):
-                    local_network.verify_unique_identity(candidate)
+                local_network.verify_unique_identity(candidate, home=home, scan_roots=[home])
+
+    def test_inventory_skips_pruned_permission_denied_dir_but_fails_on_worker_dir_error(self):
+        with tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"]) as directory:
+            home = Path(directory)
+            worker_dir = home / "nativelink"
+            worker_dir.mkdir()
+            candidate = worker_dir / "candidate" / "nativelink"
+            candidate.parent.mkdir()
+            candidate.write_bytes(b"\xcf\xfa\xed\xfe")
+            pruned_dir = home / "Library"
+            pruned_dir.mkdir()
+            pruned_dir.chmod(0o000)
+            unreadable_worker_dir = worker_dir / "unreadable"
+            unreadable_worker_dir.mkdir()
+            try:
+                with patch.object(local_network, "binary_identity",
+                                  return_value=(local_network.IDENTIFIER, {"A"})):
+                    local_network.verify_unique_identity(candidate, home=home, scan_roots=[home])
+                unreadable_worker_dir.chmod(0o000)
+                with patch.object(local_network, "binary_identity",
+                                  return_value=(local_network.IDENTIFIER, {"A"})):
+                    with self.assertRaisesRegex(RuntimeError, "Cannot inspect.*grant not attempted"):
+                        local_network.verify_unique_identity(candidate, home=home, scan_roots=[home])
+            finally:
+                pruned_dir.chmod(0o700)
+                unreadable_worker_dir.chmod(0o700)
+
+    def test_inventory_handles_unsigned_macho_without_false_failure(self):
+        with tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"]) as directory:
+            home = Path(directory)
+            worker_dir = home / "nativelink"
+            worker_dir.mkdir()
+            candidate = worker_dir / "candidate" / "nativelink"
+            candidate.parent.mkdir()
+            candidate.write_bytes(b"\xcf\xfa\xed\xfe")
+            unsigned = worker_dir / "unsigned" / "nativelink"
+            unsigned.parent.mkdir()
+            unsigned.write_bytes(b"\xcf\xfa\xed\xfe")
+
+            def fake_run(other_uuid):
+                def _run(cmd, **_kwargs):
+                    target = Path(cmd[-1])
+                    if cmd[0].endswith("codesign"):
+                        if target == candidate.resolve():
+                            return subprocess.CompletedProcess(
+                                cmd, 0, "", f"Identifier={local_network.IDENTIFIER}\n")
+                        return subprocess.CompletedProcess(
+                            cmd, 1, "", f"{target}: code object is not signed at all\n")
+                    if target == candidate.resolve():
+                        return subprocess.CompletedProcess(
+                            cmd, 0, "UUID: aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa (arm64)\n", "")
+                    return subprocess.CompletedProcess(
+                        cmd, 0, f"UUID: {other_uuid} (arm64)\n", "")
+                return _run
+
+            with patch.object(local_network.subprocess, "run",
+                              side_effect=fake_run("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")):
+                local_network.verify_unique_identity(candidate, home=home, scan_roots=[home])
+            with patch.object(local_network.subprocess, "run",
+                              side_effect=fake_run("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")):
+                with self.assertRaisesRegex(RuntimeError, r"LC_UUID collision.*\(unsigned\)"):
+                    local_network.verify_unique_identity(candidate, home=home, scan_roots=[home])
 
     def test_codesign_identifier_comes_from_stderr_and_all_architecture_uuids_are_read(self):
         results = [subprocess.CompletedProcess([], 0, "", "Identifier=com.brianduff.nativelink\n"),
