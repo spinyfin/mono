@@ -377,6 +377,7 @@ pub(crate) fn map_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         // Derived; populated after mapping by ci_failure_classifications::attach.
         ci_failure_classifications: Vec::new(),
         merge_blocking_state: None,
+        merge_popover_status: None,
         // Derived; populated after mapping by attach_navigator.
         navigator: None,
         // Resolved per-task doc-link state. Computed by

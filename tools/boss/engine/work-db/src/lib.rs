@@ -1140,6 +1140,8 @@ mod merge_blocking;
 mod reconcile_history;
 #[cfg(test)]
 mod reconcile_history_tests;
+
+mod merge_popover;
 mod sweep_reads;
 mod task_insert;
 mod task_status_audit;

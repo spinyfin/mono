@@ -55,6 +55,16 @@ pub struct AiReviewBadge {
     pub severity_counts: Option<AiReviewSeverityCounts>,
 }
 
+/// Complete engine-authored merge popover. Clients render these strings without
+/// appending historical queue, conflict, or review diagnostics.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MergePopoverStatus {
+    pub summary: String,
+    pub detail: String,
+    /// Presentation tone: neutral, progress, attention, or good.
+    pub tone: String,
+}
+
 /// Boss is resolving a merge conflict (`MergeBlockingState::kind`).
 pub const MERGE_BLOCKING_KIND_RESOLVING_CONFLICT: &str = "resolving_conflict";
 /// The bound PR currently conflicts with its base.
@@ -1438,6 +1448,10 @@ pub struct Task {
     /// never stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_blocking_state: Option<Box<MergeBlockingState>>,
+
+    /// Coherent user-facing merge status, derived after all card projections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_popover_status: Option<MergePopoverStatus>,
 
     /// Resolved doc-link state for this work item, derived from the
     /// task's own `doc_*` columns. Independent of `kind`: any work item

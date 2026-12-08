@@ -197,9 +197,11 @@ struct WorkCardStatus: Equatable, Identifiable {
         let aiReview = resolveReview(task, context: context, pr: pr)
         var merging = merge(task, context: context, pr: pr, aiReview: aiReview)
         if task.mergeQueueState != nil {
-            merging.detail = [merging.detail, checks.summary, checks.detail]
-                .filter { !$0.isEmpty }
-                .joined(separator: "\n")
+            if task.mergePopoverStatus == nil {
+                merging.detail = [merging.detail, checks.summary, checks.detail]
+                    .filter { !$0.isEmpty }
+                    .joined(separator: "\n")
+            }
             merging.builds = checks.builds
         }
         return [checks, aiReview.status, merging, worker(task, context), revision(task, context: context, pr: pr)]
@@ -555,6 +557,33 @@ struct WorkCardStatus: Equatable, Identifiable {
 
     private static func merge(_ task: WorkTask, context: WorkCardSnapshotContext, pr: URL?, aiReview: ResolvedReview) -> Self {
         let symbol = "arrow.triangle.branch"
+        if let status = task.mergePopoverStatus {
+            let tone: Tone = switch status.tone {
+            case "good": .good
+            case "attention": .attention
+            case "progress": .progress
+            default: .neutral
+            }
+            var result = Self(id: .merge, tone: tone, symbol: symbol,
+                              summary: status.summary, detail: status.detail, link: pr)
+            let queue = MergeQueueDetail.parse(task.mergeQueueDetail)
+            if (task.mergeQueueState == "queued" || task.mergeQueueState == "auto_merge_enabled"
+                || task.mergeIntent?.isActive == true), task.mergeQueueState != "merged",
+               queue?.isTrunkTerminal != true, queue?.state != "merged" {
+                result.position = queue?.position
+                result.secondaryLink = queue?.parsedQueueURL
+                result.secondaryLinkTitle = "Open merge queue"
+            }
+            return result
+        }
+        // Completed history omits active merge prose to keep board snapshots small.
+        // With no current engine status, direct the user to the authoritative PR.
+        if ["done", "archived"].contains(task.status), pr != nil {
+            return Self(id: .merge, tone: .neutral, symbol: symbol,
+                        summary: "Merge: see pull request",
+                        detail: "Open the pull request to check its final merge status.", link: pr)
+        }
+        // Compatibility with engines that predate the complete status projection.
         let queue = MergeQueueDetail.parse(task.mergeQueueDetail)
         let blocking = task.mergeBlockingState
         let resolving = blocking?.kind == MergeBlockingKind.resolvingConflict || task.mergeQueueState == "resolving_conflicts"
@@ -706,6 +735,7 @@ struct WorkCardStatus: Equatable, Identifiable {
         let isQueuedOrPending = (task.mergeQueueState == "queued"
             || task.mergeQueueState == "auto_merge_enabled"
             || task.mergeIntent?.isActive == true)
+            && task.mergeQueueState != "merged"
             && queue?.isTrunkTerminal != true
             && queue?.state != "merged"
         if isQueuedOrPending, let queueURL = queue?.parsedQueueURL {
