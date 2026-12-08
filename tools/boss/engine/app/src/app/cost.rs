@@ -1364,42 +1364,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn experiment_outcomes_still_reads_retired_worker_autocompact_arms() {
-        let (state, _dir) = test_server_state();
-        let product = boss_work_db::test_support::create_product(&state.work_db);
-        seed_family(
-            &state,
-            &product,
-            "retired treatment",
-            r#"{"worker_autocompact":"treatment"}"#,
-            true,
-        );
-        seed_family(
-            &state,
-            &product,
-            "retired control",
-            r#"{"worker_autocompact":"control"}"#,
-            false,
-        );
-        let (_, payload) = ask_experiment(&state, Some("worker_autocompact"), "req-experiment-retired").await;
-        let FrontendEvent::ExperimentOutcomesReport { report } = payload else {
-            panic!("expected ExperimentOutcomesReport, got {payload:?}");
-        };
-        assert!(
-            report.experiments.iter().all(|entry| entry.key != "worker_autocompact"),
-            "retired keys must not appear in the live listing: {:?}",
-            report.experiments
-        );
-        assert!(
-            report.outcomes.notes[0].contains("`worker_autocompact` was adopted on 2026-12-01 and is now permanent"),
-            "{:?}",
-            report.outcomes.notes
-        );
-        assert_eq!(report.outcomes.experiment.as_deref(), Some("worker_autocompact"));
-        assert_eq!(report.outcomes.arms[0].arm, "treatment");
-        assert_eq!(report.outcomes.arms[0].outcomes.families, 1);
-        assert_eq!(report.outcomes.arms[1].arm, "control");
-        assert_eq!(report.outcomes.arms[1].outcomes.families, 1);
+    async fn experiment_outcomes_still_reads_retired_adopted_arms() {
+        for (key, on) in [
+            ("worker_autocompact", "2026-12-01"),
+            ("supervisor_standard_tier", "2026-12-08"),
+        ] {
+            let (state, _dir) = test_server_state();
+            let product = boss_work_db::test_support::create_product(&state.work_db);
+            seed_family(
+                &state,
+                &product,
+                "retired treatment",
+                &format!(r#"{{"{key}":"treatment"}}"#),
+                true,
+            );
+            seed_family(
+                &state,
+                &product,
+                "retired control",
+                &format!(r#"{{"{key}":"control"}}"#),
+                false,
+            );
+            let (_, payload) = ask_experiment(&state, Some(key), "req-experiment-retired").await;
+            let FrontendEvent::ExperimentOutcomesReport { report } = payload else {
+                panic!("expected ExperimentOutcomesReport, got {payload:?}");
+            };
+            assert!(
+                report.experiments.iter().all(|entry| entry.key != key),
+                "retired keys must not appear in the live listing: {:?}",
+                report.experiments
+            );
+            assert!(
+                report.outcomes.notes[0].contains(&format!("`{key}` was adopted on {on} and is now permanent")),
+                "{:?}",
+                report.outcomes.notes
+            );
+            assert_eq!(report.outcomes.experiment.as_deref(), Some(key));
+            assert_eq!(report.outcomes.arms[0].arm, "treatment");
+            assert_eq!(report.outcomes.arms[0].outcomes.families, 1);
+            assert_eq!(report.outcomes.arms[1].arm, "control");
+            assert_eq!(report.outcomes.arms[1].outcomes.families, 1);
+        }
     }
 
     #[tokio::test]

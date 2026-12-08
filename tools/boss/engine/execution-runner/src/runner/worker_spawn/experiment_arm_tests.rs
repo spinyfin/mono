@@ -624,11 +624,9 @@ async fn ci_fix_standard_tier_leaves_evidence_ci_fix_and_non_ci_fix_revisions_un
     }
 }
 
-/// End-to-end check that `SUPERVISOR_STANDARD_TIER_EXPERIMENT` reaches the
-/// supervisor batch-member branch through `compose_worker_spawn`.
+/// Supervisors use the Balanced tier even with no experiment arms.
 #[tokio::test]
-async fn supervisor_standard_tier_reaches_batch_supervisor_launch_through_compose() {
-    use crate::feature_flags::SUPERVISOR_STANDARD_TIER_EXPERIMENT;
+async fn balanced_tier_reaches_batch_supervisor_launch_without_experiments() {
     use boss_protocol::{
         ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase, ReviewClassification, ReviewProfile,
     };
@@ -682,48 +680,25 @@ async fn supervisor_standard_tier_reaches_batch_supervisor_launch_through_compos
     .unwrap();
     let work_item = db.get_work_item(&task.id).unwrap();
 
-    let compose_arm = |arm: Option<ExperimentArm>| {
-        let db = &db;
-        let execution = &execution;
-        let work_item = &work_item;
-        let workspace_path = workspace.path();
-        async move {
-            let mut arms = ExperimentArmSet::new();
-            if let Some(arm) = arm {
-                arms.insert(SUPERVISOR_STANDARD_TIER_EXPERIMENT, arm);
-            }
-            compose_worker_spawn(
-                db,
-                "review-worker-1",
-                execution,
-                work_item,
-                workspace_path,
-                None,
-                WorkerSpawnOpts::builder()
-                    .review_signal_checks(|_| &[])
-                    .review_batch_fanout_enabled(true)
-                    .experiment_arms(arms)
-                    .build(),
-            )
-            .await
-            .unwrap()
-            .spawn_config
-        }
-    };
-
-    let treated = compose_arm(Some(ExperimentArm::Treatment)).await;
-    assert_eq!(treated.driver, "claude");
-    assert_eq!(treated.model, "sonnet");
-    assert_eq!(
-        treated.experiment_arms.as_deref(),
-        Some(r#"{"supervisor_standard_tier":"treatment"}"#)
-    );
-
-    for arm in [None, Some(ExperimentArm::Control), Some(ExperimentArm::Stopped)] {
-        let untreated = compose_arm(arm).await;
-        assert_eq!(untreated.driver, "claude", "{arm:?}");
-        assert_eq!(untreated.model, "opus", "{arm:?}");
-    }
+    let config = compose_worker_spawn(
+        &db,
+        "review-worker-1",
+        &execution,
+        &work_item,
+        workspace.path(),
+        None,
+        WorkerSpawnOpts::builder()
+            .review_signal_checks(|_| &[])
+            .review_batch_fanout_enabled(true)
+            .experiment_arms(ExperimentArmSet::new())
+            .build(),
+    )
+    .await
+    .unwrap()
+    .spawn_config;
+    assert_eq!(config.driver, "claude");
+    assert_eq!(config.model, "sonnet");
+    assert_eq!(config.experiment_arms.as_deref(), Some("{}"));
 }
 
 fn blocking_waits_set(arm: ExperimentArm) -> ExperimentArmSet {

@@ -261,7 +261,7 @@ mod reviewer_pool_policy_tests {
             .execution_id("execution")
             .build();
 
-        let config = super::resolve_batch_reviewer_spawn(&registry, &member, None, false, None).unwrap();
+        let config = super::resolve_batch_reviewer_spawn(&registry, &member, None, None).unwrap();
         assert_eq!(config.driver, "codex");
         assert_eq!(config.model, "gpt-5.6-terra");
         assert_eq!(config.effort_level, Some(boss_protocol::EffortLevel::Medium));
@@ -283,8 +283,7 @@ mod reviewer_pool_policy_tests {
 
 #[cfg(test)]
 mod supervisor_tier_tests {
-    //! The `supervisor_standard_tier` treatment moves only a review supervisor,
-    //! only onto the driver's Balanced review tier, and only when treated.
+    //! Review supervisors always use the driver's Balanced review tier.
 
     use boss_protocol::{ReviewBatchMember, ReviewBatchMemberRole, ReviewBatchMemberStatus};
 
@@ -304,27 +303,46 @@ mod supervisor_tier_tests {
             .build()
     }
 
-    fn resolve(member: &ReviewBatchMember, treated: bool) -> crate::effort::SpawnConfig {
+    fn resolve(member: &ReviewBatchMember) -> crate::effort::SpawnConfig {
         let registry = crate::driver::DriverRegistry::default();
-        super::super::resolve_batch_reviewer_spawn(&registry, member, None, treated, None).unwrap()
+        super::super::resolve_batch_reviewer_spawn(&registry, member, None, None).unwrap()
     }
 
     #[test]
-    fn a_treated_supervisor_created_on_the_strong_tier_runs_on_sonnet() {
+    fn a_supervisor_created_on_the_strong_tier_runs_on_sonnet() {
         let supervisor = member(ReviewBatchMemberRole::Supervisor, "claude", "opus");
-        let treated = resolve(&supervisor, true);
+        let treated = resolve(&supervisor);
         assert_eq!(treated.model, "sonnet");
         assert_eq!(treated.driver, "claude");
-        assert_eq!(treated.effort_value, resolve(&supervisor, false).effort_value);
+        assert_eq!(treated.effort_value, Some("high"));
+        assert_eq!(treated.effort_level, Some(boss_protocol::EffortLevel::Medium));
     }
 
     #[test]
-    fn control_and_inert_supervisors_keep_the_model_their_profile_chose() {
-        let strong = member(ReviewBatchMemberRole::Supervisor, "claude", "opus");
-        assert_eq!(resolve(&strong, false).model, "opus");
+    fn supervisors_use_each_drivers_balanced_review_model() {
+        let registry = crate::driver::DriverRegistry::default();
+        for slug in registry.slugs() {
+            let driver = registry.require(slug).unwrap();
+            let menu = &driver.descriptor().model_menu;
+            let supervisor = member(
+                ReviewBatchMemberRole::Supervisor,
+                slug,
+                (menu.review_model_for_tier)(boss_protocol::ReviewModelTier::Strong),
+            );
+            let config = resolve(&supervisor);
+            let balanced = (menu.review_model_for_tier)(boss_protocol::ReviewModelTier::Balanced);
+            let expected_model = match menu.resolve_model_effort {
+                Some(resolve) => resolve(balanced, config.effort_value).0,
+                None => balanced.to_owned(),
+            };
+            assert_eq!(config.model, expected_model, "{slug}");
+        }
+    }
+
+    #[test]
+    fn a_supervisor_already_on_the_balanced_tier_stays_there() {
         let light = member(ReviewBatchMemberRole::Supervisor, "claude", "sonnet");
-        assert_eq!(resolve(&light, false).model, "sonnet");
-        assert_eq!(resolve(&light, true).model, "sonnet", "already on the Balanced tier");
+        assert_eq!(resolve(&light).model, "sonnet");
     }
 
     #[test]
@@ -334,11 +352,10 @@ mod supervisor_tier_tests {
             ReviewBatchMemberRole::PostMergeReviewer,
         ] {
             let reviewer = member(role, "claude", "opus");
-            assert_eq!(resolve(&reviewer, true), resolve(&reviewer, false), "{role:?}");
-            assert_eq!(resolve(&reviewer, true).model, "opus", "{role:?}");
+            assert_eq!(resolve(&reviewer).model, "opus", "{role:?}");
         }
         let codex = member(ReviewBatchMemberRole::CodexReviewer, "codex", "gpt-5.6-terra");
-        assert_eq!(resolve(&codex, true), resolve(&codex, false));
+        assert_eq!(resolve(&codex).model, "gpt-5.6-terra");
     }
 }
 

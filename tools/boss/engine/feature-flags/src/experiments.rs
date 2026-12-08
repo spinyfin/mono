@@ -325,6 +325,13 @@ pub const RETIRED_EXPERIMENTS: &[RetiredExperiment] = &[
         outcome: RetiredExperimentOutcome::Adopted,
         successor: None,
     },
+    RetiredExperiment {
+        key: SUPERVISOR_STANDARD_TIER_EXPERIMENT,
+        applicable_drivers: ApplicableDrivers::All,
+        on: "2026-12-08",
+        outcome: RetiredExperimentOutcome::Adopted,
+        successor: None,
+    },
 ];
 
 /// The retired-experiment record for `key`, if its window closed.
@@ -1696,11 +1703,11 @@ mod tests {
     fn claude_lean_environment_runs_alongside_other_experiments() {
         let on = [
             TOKEN_EXPERIMENTS_FLAG,
-            SUPERVISOR_STANDARD_TIER_EXPERIMENT,
+            CI_FIX_STANDARD_TIER_EXPERIMENT,
             CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
         ];
         let flag = |name: &str| on.contains(&name);
-        for key in [SUPERVISOR_STANDARD_TIER_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT] {
+        for key in [CI_FIX_STANDARD_TIER_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT] {
             assert_eq!(
                 experiment_state(&EXPERIMENT_REGISTRY, key, &flag),
                 ExperimentState::All,
@@ -1708,7 +1715,7 @@ mod tests {
             );
         }
         let resolved = resolve_arms(&EXPERIMENT_REGISTRY, &flag, &|_| 0);
-        assert!(resolved.is_treated(SUPERVISOR_STANDARD_TIER_EXPERIMENT));
+        assert!(resolved.is_treated(CI_FIX_STANDARD_TIER_EXPERIMENT));
         assert!(resolved.is_treated(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT));
         assert!(!resolved.is_treated(BATCHED_SEARCH_EXPERIMENT));
         assert!(!resolved.is_treated(WORKER_AUTOCOMPACT_EXPERIMENT));
@@ -1734,20 +1741,12 @@ mod tests {
 
     #[test]
     fn the_routing_experiments_hold_no_lane_and_split() {
-        for key in [
-            SUPERVISOR_STANDARD_TIER_EXPERIMENT,
-            CI_FIX_STANDARD_TIER_EXPERIMENT,
-            INVESTIGATION_ROUTING_EXPERIMENT,
-        ] {
+        for key in [CI_FIX_STANDARD_TIER_EXPERIMENT, INVESTIGATION_ROUTING_EXPERIMENT] {
             let spec = EXPERIMENT_REGISTRY.iter().find(|spec| spec.key == key).expect(key);
             assert_eq!(spec.lane, None, "{key}");
             assert!(spec.splits, "{key}");
             assert!(spec.requires.is_empty(), "{key}");
         }
-        assert_eq!(
-            ab_split_flag_name(SUPERVISOR_STANDARD_TIER_EXPERIMENT),
-            SUPERVISOR_STANDARD_TIER_AB_SPLIT_FLAG
-        );
         assert_eq!(
             ab_split_flag_name(CI_FIX_STANDARD_TIER_EXPERIMENT),
             CI_FIX_STANDARD_TIER_AB_SPLIT_FLAG
@@ -1765,11 +1764,7 @@ mod tests {
     #[test]
     fn the_routing_experiments_run_together_and_stop_independently() {
         let (_tmp, store) = store();
-        let keys = [
-            SUPERVISOR_STANDARD_TIER_EXPERIMENT,
-            CI_FIX_STANDARD_TIER_EXPERIMENT,
-            INVESTIGATION_ROUTING_EXPERIMENT,
-        ];
+        let keys = [CI_FIX_STANDARD_TIER_EXPERIMENT, INVESTIGATION_ROUTING_EXPERIMENT];
         for key in keys {
             assert!(!store.is_experiment_treated(key, 0), "{key} ships inert");
             store.set(key, true).unwrap();
@@ -1781,7 +1776,6 @@ mod tests {
         }
         store.set(CI_FIX_STANDARD_TIER_EXPERIMENT, false).unwrap();
         assert!(!store.is_experiment_treated(CI_FIX_STANDARD_TIER_EXPERIMENT, 0));
-        assert!(store.is_experiment_treated(SUPERVISOR_STANDARD_TIER_EXPERIMENT, 0));
         assert!(store.is_experiment_treated(INVESTIGATION_ROUTING_EXPERIMENT, 0));
 
         store.set(INVESTIGATION_ROUTING_AB_SPLIT_FLAG, false).unwrap();
@@ -1940,7 +1934,11 @@ mod tests {
     #[test]
     fn adopted_review_experiments_retire_flags_and_free_the_pre_merge_lane() {
         let (_tmp, store) = store();
-        for key in [DELTA_REREVIEW_EXPERIMENT, CODEX_REVIEW_SOL_EXPERIMENT] {
+        for key in [
+            DELTA_REREVIEW_EXPERIMENT,
+            CODEX_REVIEW_SOL_EXPERIMENT,
+            SUPERVISOR_STANDARD_TIER_EXPERIMENT,
+        ] {
             assert!(experiment_spec(key).is_none());
             assert_eq!(
                 retired_experiment(key).unwrap().outcome,
@@ -2128,6 +2126,7 @@ mod tests {
     #[test]
     fn every_registered_experiment_uses_its_declared_applicable_drivers() {
         let retired_expected = [
+            (SUPERVISOR_STANDARD_TIER_EXPERIMENT, ApplicableDrivers::All),
             (DELTA_REREVIEW_EXPERIMENT, ApplicableDrivers::All),
             (CODEX_REVIEW_SOL_EXPERIMENT, ApplicableDrivers::All),
             (TERSE_WORKER_OUTPUT_EXPERIMENT, ApplicableDrivers::All),
@@ -2201,7 +2200,7 @@ mod tests {
     fn driver_scoped_resolution_records_not_applicable_without_drawing_an_arm() {
         let (_tmp, store) = store();
         store.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
-        store.set(SUPERVISOR_STANDARD_TIER_EXPERIMENT, true).unwrap();
+        store.set(CI_FIX_STANDARD_TIER_EXPERIMENT, true).unwrap();
         store.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
         // Also test a split-off (All) driver-scoped experiment on an inapplicable driver.
         store.set(INVESTIGATION_ROUTING_EXPERIMENT, true).unwrap();
@@ -2229,7 +2228,7 @@ mod tests {
         );
         assert!(!grok_arms.is_treated(INVESTIGATION_ROUTING_EXPERIMENT));
         assert_eq!(
-            grok_arms.get(SUPERVISOR_STANDARD_TIER_EXPERIMENT),
+            grok_arms.get(CI_FIX_STANDARD_TIER_EXPERIMENT),
             Some(ExperimentArm::Treatment),
             "all-driver experiment still enrols grok"
         );
@@ -2255,7 +2254,7 @@ mod tests {
         let (_tmp, store) = store();
         store.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
         store.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
-        store.set(SUPERVISOR_STANDARD_TIER_EXPERIMENT, true).unwrap();
+        store.set(CI_FIX_STANDARD_TIER_EXPERIMENT, true).unwrap();
 
         let agy_3p_arms = store.resolve_experiment_arms_for_driver("agy-3p", |key| {
             assert_ne!(key, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT);
@@ -2271,7 +2270,7 @@ mod tests {
             Some(ExperimentArm::NotApplicable)
         );
         assert_eq!(
-            agy_3p_arms.get(SUPERVISOR_STANDARD_TIER_EXPERIMENT),
+            agy_3p_arms.get(CI_FIX_STANDARD_TIER_EXPERIMENT),
             Some(ExperimentArm::Treatment),
             "unscoped experiments enrol agy-3p"
         );
