@@ -75,6 +75,7 @@ pub(super) fn reason_text(reason: &str) -> String {
         "driver" => "this driver does not take it".to_owned(),
         "driver_not_applicable" => "experiment does not apply to this driver".to_owned(),
         "not_no_evidence_ci_fix" => "only applies to no-evidence CI-fix revisions".to_owned(),
+        "not_evidence_ci_fix" => "only applies to Standard CI-fix revisions".to_owned(),
         "queue_ci_verification" => "does not apply to merge-queue CI verification".to_owned(),
         "failure_detail_unavailable" => "CI failure detail was unavailable".to_owned(),
         "not_treated" => "not in the treatment arm".to_owned(),

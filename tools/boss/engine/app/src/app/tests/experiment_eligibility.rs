@@ -4,7 +4,7 @@
 
 use super::*;
 use boss_feature_flags::{
-    BLOCKING_WAITS_EXPERIMENT, CI_FIX_STANDARD_TIER_AB_SPLIT_FLAG, CI_FIX_STANDARD_TIER_EXPERIMENT,
+    BLOCKING_WAITS_EXPERIMENT, CI_FIX_STANDARD_TIER_V2_AB_SPLIT_FLAG, CI_FIX_STANDARD_TIER_V2_EXPERIMENT,
     TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG,
 };
 
@@ -38,7 +38,7 @@ fn family_in_arm(key: &str, treated: bool) -> String {
 fn an_unwired_publisher_and_the_noop_publisher_report_control() {
     let (state, _dir) = test_server_state();
     let publisher = publisher_for(&state);
-    assert!(!publisher.experiment_treated(CI_FIX_STANDARD_TIER_EXPERIMENT, "task_a"));
+    assert!(!publisher.experiment_treated(CI_FIX_STANDARD_TIER_V2_EXPERIMENT, "task_a"));
     assert!(!boss_engine_dispatch::coordinator::NoopExecutionPublisher.experiment_treated("anything", "task_a"));
 }
 
@@ -47,7 +47,7 @@ fn a_wired_publisher_defaults_off_and_matches_the_store_for_treated_control_and_
     let (state, _dir) = test_server_state();
     let publisher = publisher_for(&state);
     publisher.set_feature_flags(state.feature_flags.clone());
-    let key = CI_FIX_STANDARD_TIER_EXPERIMENT;
+    let key = CI_FIX_STANDARD_TIER_V2_EXPERIMENT;
     let treated = family_in_arm(key, true);
     let control = family_in_arm(key, false);
 
@@ -67,7 +67,7 @@ fn a_wired_publisher_defaults_off_and_matches_the_store_for_treated_control_and_
     // With the split off every family is treated.
     state
         .feature_flags
-        .set(CI_FIX_STANDARD_TIER_AB_SPLIT_FLAG, false)
+        .set(CI_FIX_STANDARD_TIER_V2_AB_SPLIT_FLAG, false)
         .unwrap();
     assert!(publisher.experiment_treated(key, &control));
 

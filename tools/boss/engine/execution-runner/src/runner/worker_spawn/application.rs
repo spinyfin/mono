@@ -19,7 +19,7 @@ pub(crate) fn initial(arms: &ExperimentArmSet) -> TreatmentApplications {
                     | crate::feature_flags::MIN_REVIEW_CHANGED_LINES_EXPERIMENT => "not_a_launch_phase_treatment",
                     crate::feature_flags::POST_MERGE_REVIEW_SLIM_EXPERIMENT => "review_role",
                     crate::feature_flags::REVIEW_GUIDE_WHEN_READY_EXPERIMENT
-                    | crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT
+                    | crate::feature_flags::CI_FIX_STANDARD_TIER_V2_EXPERIMENT
                     | crate::feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT
                     | crate::feature_flags::CI_AS_BUILD_EXPERIMENT
                     | crate::feature_flags::INVESTIGATION_ROUTING_EXPERIMENT => "worker_kind",

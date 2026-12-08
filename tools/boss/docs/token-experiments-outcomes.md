@@ -31,7 +31,8 @@ Unless a section specifies stage- or run-level evidence at a decision, figures b
 | `supervisor_standard_tier`         | Retired                          | Adopted permanently, 2026-12-08                            | About −9% tokens per merged family (−3.8M); quality neutral. Findings per PR rose slightly without more revisions.              |
 | `claude_lean_environment`          | Retired (restarted)              | Closed 2026-12-03; no outcome decision                     | Driver mix and arm imbalance; replaced by a fresh Claude-only window.                                                           |
 | `claude_lean_environment_v2`       | `off`                            | None                                                       | Same treatment, Claude-only enrollment; ships inert.                                                                            |
-| `ci_fix_standard_tier`             | `split`                          | None yet                                                   | Split turned on 2026-12-01; no outcome yet.                                                                                     |
+| `ci_fix_standard_tier`             | Retired (restarted)              | Closed 2026-12-08; replaced by `ci_fix_standard_tier_v2`   | Zero qualifying no-evidence runs recorded after match tracking landed; replaced by a v2 targeting Standard CI-fix revisions.    |
+| `ci_fix_standard_tier_v2`          | `off`                            | None                                                       | Lowers effort by one level (floored at `small`) for Standard CI-fix revisions; ships inert.                                     |
 | `ci_fix_detailed_brief`            | `off`                            | None                                                       | Ships inert; no family has recorded an arm.                                                                                     |
 | `investigation_routing`            | `off`                            | None                                                       | Never enabled; no family has recorded an arm.                                                                                   |
 | `post_merge_review_slim`           | Retired (permanent)              | Adopted and made permanent, 2026-12-03                     | Tokens per review about −32% mean / −33% median; quality monitored after adoption.                                              |
@@ -249,13 +250,21 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 - **Outcome so far:** none. Read the new window with `boss cost experiment claude_lean_environment_v2`; see [`token-experiments.md`](token-experiments.md#claude_lean_environment) for treatment details and per-run readout commands.
 - **Decision:** none.
 
-### `ci_fix_standard_tier`
+### `ci_fix_standard_tier` (retired: restarted 2026-12-08)
 
 - **Lane:** none.
 - **What it is:** a CI-fix revision minted with no failing check attached (a merge-queue rebounce or an eviction with no evidence) launches with standard reasoning at `medium` effort instead of the investigation tier. From R9; see design section 9 and [`token-experiments.md`](token-experiments.md#ci_fix_standard_tier).
-- **Status:** `split`, turned on 2026-12-01 (about 20:12 CT) by the repo owner. Merged inert in mono#3954 on 2026-11-30 (late evening CT), with the other two routing experiments.
-- **Outcome so far:** none yet; the split started at 20:12 CT. Its effect is read per CI-fix revision run (`boss cost rows`, stage `ci_fix_revision`, by model), with repeat CI-fix revisions per PR as the guardrail.
-- **Decision:** none yet. Running.
+- **Status:** closed on 2026-12-08, retired as `Restarted` with successor `ci_fix_standard_tier_v2`. The split began 2026-12-01 (about 20:12 CT).
+- **Closing readout:** over 30 days, 626 CI-fix revisions were minted at Standard reasoning and only one at Investigation reasoning (predating per-run match recording); zero qualifying runs were recorded after match tracking landed.
+- **Decision:** retired on 2026-12-08 by the repo owner with no outcome decision, and replaced by `ci_fix_standard_tier_v2`. Historical records remain readable with `boss cost experiment ci_fix_standard_tier`.
+
+### `ci_fix_standard_tier_v2`
+
+- **Lane:** none.
+- **What it is:** engine-minted CI-fix revisions carrying failing-check evidence (minted at Standard reasoning) run at one effort level lower than control would, floored at `small`, on the same model tier and reasoning. Control is unchanged. See [`token-experiments.md`](token-experiments.md#ci_fix_standard_tier_v2).
+- **Status:** `off`; ships inert. The repo owner can enable `ci_fix_standard_tier_v2` in Feature Flags with `token_experiments` on; `ci_fix_standard_tier_v2_ab_split` defaults on for a half-and-half split.
+- **Outcome so far:** none. Read the new window with `boss cost experiment ci_fix_standard_tier_v2`.
+- **Decision:** none.
 
 ### `ci_fix_detailed_brief`
 
