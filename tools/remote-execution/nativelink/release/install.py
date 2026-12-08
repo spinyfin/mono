@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import plistlib
 import re
 import shlex
 import shutil
@@ -24,6 +25,11 @@ from config import capacity, check_rendered_macos_service, inventory
 from health import Scheduler
 
 RESTORED_EXIT_CODE = 75
+MACOS_LABEL = "com.brianduff.nativelink"
+LAUNCHD_POLL_SECONDS = 0.1
+# launchd's default ExitTimeOut before escalating SIGTERM to SIGKILL is 20 s.
+LAUNCHD_STOP_ATTEMPTS = 300
+LAUNCHD_BOOTSTRAP_ATTEMPTS = 100
 
 
 class RestoredAfterFailure(RuntimeError):
@@ -31,7 +37,13 @@ class RestoredAfterFailure(RuntimeError):
 
 
 def run(*args):
-    return subprocess.run(args, check=True, text=True, capture_output=True).stdout.strip()
+    args = tuple(map(str, args))
+    proc = subprocess.run(args, check=False, text=True, capture_output=True)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        suffix = f": {detail}" if detail else ""
+        raise RuntimeError(f"{shlex.join(args)} failed (exit {proc.returncode}){suffix}")
+    return proc.stdout.strip()
 
 
 def atomic(path, data, mode=0o644):
@@ -158,7 +170,6 @@ class Installation:
 
     def active_binary(self):
         if self.mac:
-            import plistlib
             arguments = plistlib.loads(self.service.read_bytes())["ProgramArguments"]
             binary = Path(arguments[0])
         else:
@@ -272,23 +283,107 @@ class Installation:
                 raise RuntimeError(str(error)) from error
         return manifest
 
+    def _macos_domain(self):
+        return f"gui/{os.getuid()}"
+
+    def _macos_target(self):
+        return f"{self._macos_domain()}/{MACOS_LABEL}"
+
+    def _service_active(self):
+        command = (["launchctl", "print", self._macos_target()] if self.mac else
+                   ["systemctl", "--user", "is-active", "nativelink-worker.service"])
+        return subprocess.run(command, capture_output=True).returncode == 0
+
+    def _ensure_registered_service_started(self):
+        if not self._service_active():
+            # Recovery may precede the first managed Linux release, whose
+            # existing unit can legitimately use a different binary filename.
+            self.start(expected_binary=self.active_binary())
+
     def stop(self):
         if self.mac:
-            label = f"gui/{os.getuid()}/com.brianduff.nativelink"
+            target = self._macos_target()
             # A failed bootstrap may leave no loaded job. Check that specific
             # job, not process-name matches or an ignored bootout failure.
-            if subprocess.run(["launchctl", "print", label], capture_output=True).returncode == 0:
-                run("launchctl", "bootout", label)
+            if subprocess.run(["launchctl", "print", target], capture_output=True).returncode != 0:
+                return
+            bootout = subprocess.run(
+                ["launchctl", "bootout", target], capture_output=True, text=True
+            )
+            if bootout.returncode != 0:
+                if subprocess.run(["launchctl", "print", target], capture_output=True).returncode != 0:
+                    return
+                # Exit 36 (EINPROGRESS) means launchd teardown is already underway.
+                if bootout.returncode != 36:
+                    detail = (bootout.stderr or bootout.stdout).strip()
+                    suffix = f": {detail}" if detail else ""
+                    raise RuntimeError(
+                        f"launchctl bootout {target} failed (exit {bootout.returncode}){suffix}"
+                    )
+            # bootout returns before launchd finishes terminating the process
+            # and removing the service record; bootstrapping too early fails
+            # with exit status 5 (Input/output error).
+            for attempt in range(LAUNCHD_STOP_ATTEMPTS):
+                if subprocess.run(["launchctl", "print", target], capture_output=True).returncode != 0:
+                    return
+                if attempt == LAUNCHD_STOP_ATTEMPTS - 1:
+                    raise RuntimeError(
+                        f"Timed out waiting for launchd to unload {target} after bootout"
+                    )
+                time.sleep(LAUNCHD_POLL_SECONDS)
         else:
             run("systemctl", "--user", "stop", "nativelink-worker.service")
 
-    def start(self):
+    def start(self, expected_binary=None):
         if self.mac:
-            run("launchctl", "bootstrap", f"gui/{os.getuid()}", str(self.service))
+            plist = plistlib.loads(self.service.read_bytes())
+            for key in ("StandardOutPath", "StandardErrorPath"):
+                log_path = plist.get(key)
+                if isinstance(log_path, str) and log_path.startswith("/"):
+                    Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+            domain = self._macos_domain()
+            target = self._macos_target()
+            subprocess.run(["launchctl", "enable", target], capture_output=True, text=True)
+            last_result = None
+            for attempt in range(LAUNCHD_BOOTSTRAP_ATTEMPTS):
+                result = subprocess.run(
+                    ["launchctl", "bootstrap", domain, str(self.service)],
+                    capture_output=True, text=True,
+                )
+                if result.returncode == 0:
+                    last_result = None
+                    break
+                last_result = result
+                if attempt == LAUNCHD_BOOTSTRAP_ATTEMPTS - 1:
+                    break
+                if subprocess.run(["launchctl", "print", target], capture_output=True).returncode == 0:
+                    subprocess.run(["launchctl", "bootout", target], capture_output=True, text=True)
+                time.sleep(LAUNCHD_POLL_SECONDS)
+            if last_result is not None:
+                detail = (last_result.stderr or last_result.stdout).strip()
+                domain_check = subprocess.run(
+                    ["launchctl", "print", domain], capture_output=True, text=True
+                )
+                if domain_check.returncode != 0:
+                    domain_detail = (domain_check.stderr or domain_check.stdout).strip()
+                    raise RuntimeError(
+                        f"launchctl bootstrap {domain} {self.service} failed "
+                        f"(exit {last_result.returncode}): {detail or 'no output'}; "
+                        f"domain {domain} is unavailable "
+                        f"(exit {domain_check.returncode}: {domain_detail or 'no active GUI login session'})"
+                    )
+                suffix = f": {detail}" if detail else ""
+                raise RuntimeError(
+                    f"launchctl bootstrap {domain} {self.service} failed "
+                    f"(exit {last_result.returncode}){suffix}"
+                )
+            # A RunAtLoad job may remain a pending speculative launch on an idle Mac over SSH.
+            run("launchctl", "kickstart", target)
+            run("launchctl", "print", target)
         else:
             run("systemctl", "--user", "daemon-reload")
             run("systemctl", "--user", "start", "nativelink-worker.service")
-        if self.active_binary() != self.root / "nativelink":
+        if self.active_binary() != (expected_binary or self.root / "nativelink"):
             raise RuntimeError("Service override prevented activating the installed worker")
 
     def snapshot(self, bootstrap=False):
@@ -536,6 +631,7 @@ class Installation:
                     Path(self.state["release"]) if self.state.get("release") else self.release
                 )
                 self._verify_installed_matches_release(committed_release)
+                self._ensure_registered_service_started()
                 self.scheduler.healthy(
                     self.host, self.recovery_probe(str(committed_release)), "",
                     expected_slots=self._live_slots(),
@@ -570,6 +666,7 @@ class Installation:
                         f"baseline {binary} before snapshot creation",
                         file=sys.stderr, flush=True,
                     )
+            self._ensure_registered_service_started()
             self.scheduler.healthy(
                 self.host, self.recovery_probe(self.state.get("release")), "",
                 expected_slots=self._live_slots())
