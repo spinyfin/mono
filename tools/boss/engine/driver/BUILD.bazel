@@ -294,3 +294,15 @@ filegroup(
     srcs = ["src/kiro/testdata/transcript.jsonl"],
     visibility = ["//tools/boss/engine/core:__pkg__"],
 )
+
+filegroup(
+    name = "kiro_acceptance_lifecycle",
+    srcs = ["src/kiro/testdata/acceptance-lifecycle.jsonl"],
+    visibility = ["//tools/boss/engine/core:__pkg__"],
+)
+
+filegroup(
+    name = "kiro_acceptance_permissions",
+    srcs = ["src/kiro/testdata/acceptance-permissions.jsonl"],
+    visibility = ["//tools/boss/engine/core:__pkg__"],
+)

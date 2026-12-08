@@ -1146,3 +1146,9 @@ sh_test(
         "//:.ci.bazelrc",
     ],
 )
+
+filegroup(
+    name = "kiro_credit_fixture",
+    srcs = ["src/run_cost/testdata/kiro.jsonl"],
+    visibility = ["//tools/boss/engine/core:__pkg__"],
+)

@@ -5,8 +5,10 @@
 //!
 //! 1. **Byte-for-byte goldens** — Claude's spawn line, settings.json,
 //!    CLAUDE.md, and deny rules (`claude_goldens`), Grok's pane spawn
-//!    command (`grok_goldens`), and Antigravity's session-settings posture
-//!    plus published 1.5.5 samples and synthetic regression timelines (`agy_goldens`), all produced *through the
+//!    command (`grok_goldens`), Antigravity's session-settings posture
+//!    plus published 1.5.5 samples and synthetic regression timelines (`agy_goldens`),
+//!    and Kiro's pane spawn command, mediated profile, native-dialect
+//!    acceptance fixtures, and zero default allocation (`kiro_goldens`), all produced *through the
 //!    driver interface* (or a pure builder the real driver method delegates
 //!    to) — never by reaching past the trait into driver-only helpers.
 //! 2. **Ingress equivalence** — stdout-JSONL (Codex) and hook ingress
@@ -37,6 +39,11 @@
 //!    fixture-side pins carry the contract everywhere else. Authenticated
 //!    probes (rules discovery) are the non-test `agy_rules_probe` binary,
 //!    not tests under the mandatory sandbox.
+//!    Kiro is pinned at **exactly** `kiro-cli 3.8.1` / `KAS 0.66.145`
+//!    (`ADMITTED_KIRO_CLI_VERSION` / `ADMITTED_KAS_VERSION`). Live
+//!    `kiro-cli --version` soft-skips when the binary is absent or reports
+//!    any other version; set `BOSS_REQUIRE_KIRO_CLI=1` to require an exact
+//!    3.8.1 match. The host binary is not hermetically supplied under Bazel.
 //!    Claude Code is pinned for lean-environment flag acceptance at
 //!    `MIN_QUALIFIED_CLAUDE_LEAN_VERSION` (`2.1.332`). Live checks soft-skip
 //!    when `claude` is absent unless `BOSS_REQUIRE_CLAUDE_CLI=1` is set (also
@@ -71,11 +78,13 @@ mod fixtures;
 mod grok_goldens;
 mod guard_conformance;
 mod ingress_equivalence;
+mod kiro_goldens;
 mod native_transcript;
 mod version_pin;
 
 /// Truthy-env-var parsing shared by every driver's "require the live CLI"
-/// gate (`BOSS_REQUIRE_CODEX_CLI`, `BOSS_REQUIRE_GROK_CLI`, `BOSS_REQUIRE_AGY_CLI`),
+/// gate (`BOSS_REQUIRE_CODEX_CLI`, `BOSS_REQUIRE_GROK_CLI`, `BOSS_REQUIRE_AGY_CLI`,
+/// `BOSS_REQUIRE_KIRO_CLI`),
 /// so a new driver's pin does not add yet another copy of the same parsing.
 fn truthy_env(var: &str) -> bool {
     match std::env::var(var) {
@@ -124,6 +133,10 @@ fn require_agy_cli() -> bool {
     truthy_env("BOSS_REQUIRE_AGY_CLI")
 }
 
+fn require_kiro_cli() -> bool {
+    truthy_env("BOSS_REQUIRE_KIRO_CLI")
+}
+
 /// Optional explicit Claude binary override for live conformance pins (used by
 /// the opt-in `claude_cli_flags_live_test` twin under Bazel).
 const BOSS_CLAUDE_BIN_ENV: &str = "BOSS_CLAUDE_BIN";
@@ -164,6 +177,17 @@ fn agy_cli_binary() -> Option<std::path::PathBuf> {
         return Some(path.canonicalize().unwrap_or(path));
     }
     which(crate::driver::AgentDriver::descriptor(&crate::driver::AgyDriver::default()).binary)
+}
+
+/// Resolve the Kiro CLI the live pin exercises: `BOSS_KIRO_BIN` first, else
+/// `kiro-cli` on `PATH`. `None` is the caller's soft-skip case. Fixture-side
+/// pins still defend the admitted 3.8.1 / 0.66.145 contract.
+fn kiro_cli_binary() -> Option<std::path::PathBuf> {
+    if let Some(raw) = std::env::var_os(crate::driver::kiro::KIRO_BIN_ENV).filter(|v| !v.is_empty()) {
+        let path = std::path::PathBuf::from(raw);
+        return Some(path.canonicalize().unwrap_or(path));
+    }
+    which(crate::driver::AgentDriver::descriptor(&crate::driver::KiroDriver::default()).binary)
 }
 
 /// Resolve `bin` on `PATH` via `which`, same lookup every live-CLI pin needs

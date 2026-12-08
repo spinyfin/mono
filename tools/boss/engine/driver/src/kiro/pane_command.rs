@@ -13,11 +13,12 @@ use std::path::Path;
 
 use boss_ssh_transport::shell_quote;
 
-use super::environment::KiroProcessEnvironment;
 use super::profile::AGENT_PROFILE_NAME;
 
-pub(super) fn build_kiro_pane_command(
-    environment: &KiroProcessEnvironment,
+/// Pure pane-command builder the production [`crate::KiroDriver::spawn_invocation`]
+/// path delegates to. Conformance goldens pin this exact command line.
+pub fn build_kiro_pane_command(
+    kiro_binary: &Path,
     control_dir: &Path,
     model: &str,
     resume_session_id: Option<&str>,
@@ -26,7 +27,7 @@ pub(super) fn build_kiro_pane_command(
     let mut command = String::from("python3 -I ");
     command.push_str(&shell_quote(&exec_wrapper.display().to_string()));
     command.push(' ');
-    command.push_str(&shell_quote(&environment.kiro_binary().display().to_string()));
+    command.push_str(&shell_quote(&kiro_binary.display().to_string()));
     command.push_str(" chat --v3 --trust-workspace --agent ");
     command.push_str(&shell_quote(AGENT_PROFILE_NAME));
     command.push_str(" --trust-tools= --model ");
