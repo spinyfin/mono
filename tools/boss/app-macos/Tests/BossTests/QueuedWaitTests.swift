@@ -10,7 +10,7 @@ final class QueuedWaitTests: XCTestCase {
             "Unexpected state — the engine has no reason recorded for this wait",
             "Unexpected state — the engine sent no reason for this wait",
             "Queued — waiting for a dependency",
-            "Queued — waiting for T\(42)",
+            "Waiting on prerequisites — waiting for T\(42)",
             "Queued — waiting for P\(7)",
             "Queued — dispatch paused",
             "Queued — automation paused",
@@ -139,7 +139,7 @@ final class QueuedWaitTests: XCTestCase {
         for (reason, label) in waits {
             XCTAssertEqual(
                 WorkCardLiveStatus.queuedLabel(runtime: runtime(reason: reason, label: label), now: Date()),
-                "Queued — \(label)"
+                "\(reason == "waiting_dependency" ? "Waiting on prerequisites" : "Queued") — \(label)"
             )
         }
     }
@@ -321,7 +321,7 @@ final class QueuedWaitTests: XCTestCase {
         ]))
         XCTAssertEqual(pending.dispatchWaitLabel, "waiting for P7")
         XCTAssertEqual(pending.dispatchWaitBlocker?.label, "P7")
-        XCTAssertEqual(WorkCardLiveStatus.queuedLabel(runtime: pending, now: Date()), "Queued — waiting for P7")
+        XCTAssertEqual(WorkCardLiveStatus.queuedLabel(runtime: pending, now: Date()), "Waiting on prerequisites — waiting for P7")
     }
 
     func testPayloadReachesExistingStatusRowAndRevealTarget() throws {
@@ -341,7 +341,7 @@ final class QueuedWaitTests: XCTestCase {
         model.taskRuntimesByID = [waiting.id: pending]
         let snapshot = snapshot(model, waiting)
         let row = try XCTUnwrap(WorkBoardCardLiveStatusRowSlice(snapshot: snapshot))
-        XCTAssertEqual(row.liveStatus, "Queued — waiting for T\(42)")
+        XCTAssertEqual(row.liveStatus, "Waiting on prerequisites — waiting for T\(42)")
         XCTAssertEqual(row.blocker, blocker)
         XCTAssertEqual(model.revealCardTarget(for: blocker.workItemID), .revealed(cardID: blocking.id))
 
@@ -378,7 +378,7 @@ final class QueuedWaitTests: XCTestCase {
         XCTAssertEqual(WorkCardLiveStatus.queuedLabel(
             runtime: runtime(reason: "waiting_dependency", label: "waiting for a dependency", blocker: blocker),
             now: Date()
-        ), "Queued — waiting for a dependency")
+        ), "Waiting on prerequisites — waiting for a dependency")
     }
 
     func testCardSubtitleShowsDeclaredWaitIncludingCIRemediation() {
@@ -425,11 +425,19 @@ final class QueuedWaitTests: XCTestCase {
         XCTAssertEqual(WorkCardLiveStatus.resolve(
             task: task(status: "todo"), column: .doing,
             runtime: runtime(reason: "run_ended", label: label, status: "completed"), liveState: nil
-        ), "Queued — \(label)")
+        ), "Needs manual start — \(label)")
         XCTAssertEqual(WorkCardLiveStatus.resolve(
             task: task(status: "todo"), column: .doing,
             runtime: runtime(reason: nil, label: nil, status: "completed"), liveState: nil
         ), "Unexpected state — the engine sent no reason for this wait")
+    }
+
+    func testDependencyWaitDoesNotClaimToBeQueued() {
+        XCTAssertEqual(WorkCardLiveStatus.resolve(
+            task: task(status: "todo"), column: .doing,
+            runtime: runtime(reason: "waiting_dependency", label: "waiting for a dependency", status: "waiting_dependency"),
+            liveState: nil
+        ), "Waiting on prerequisites — waiting for a dependency")
     }
 
     func testIdleActiveReasonsReachResolveWithTerminalOrAbsentExecution() {

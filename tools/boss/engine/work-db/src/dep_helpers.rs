@@ -676,6 +676,7 @@ fn cancel_live_execution_for_block_in_tx(
     let Some(live) = query_live_execution_for_work_item(conn, work_item_id)? else {
         return Ok(None);
     };
+    exec_tail::preserve_execution_workspace_preference(conn, &live.id)?;
     conn.execute(
         "UPDATE work_executions
          SET status = 'cancelled',
@@ -687,6 +688,28 @@ fn cancel_live_execution_for_block_in_tx(
     let updated = query_execution(conn, &live.id)?
         .with_context(|| format!("execution vanished after block-cancel: {}", live.id))?;
     stage_execution_terminal(pending, conn, &live.id, work_item_id)?;
+    if matches!(
+        live.kind,
+        ExecutionKind::TaskImplementation
+            | ExecutionKind::ChoreImplementation
+            | ExecutionKind::InvestigationImplementation
+            | ExecutionKind::RevisionImplementation
+    ) && let Some(task) = query_task(conn, work_item_id)?.filter(crate::prerequisite_wait::can_wait)
+    {
+        crate::task_status_audit::execute(
+            conn,
+            "cancel_live_execution_for_block_in_tx",
+            "engine",
+            "UPDATE tasks SET autostart = 1 WHERE id = ?1",
+            [&task.id],
+        )?;
+        crate::prerequisite_question::queue_continuation_for_execution(
+            conn,
+            &task,
+            &live.id,
+            ExecutionStatus::WaitingDependency,
+        )?;
+    }
     tracing::info!(
         work_item_id,
         execution_id = %live.id,

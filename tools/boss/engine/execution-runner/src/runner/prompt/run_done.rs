@@ -322,6 +322,12 @@ fn run_done_directive(
      {boss} propose done --outcome blocked --summary \"<blocker>\" --answer-type create-prerequisite-task --prerequisite-name \"<short task name>\" --prerequisite-brief \"<self-contained description>\" --explanation-file /tmp/explanation.txt\n\
      ```\n\n\
      The description must stand alone: the prerequisite becomes a separate task that a different worker picks up cold, seeing only that description. Name the files, the failure and its evidence, and what done looks like; never refer to \"this task\", \"above\", or your own session. Do not pass `--question` — the engine words it for the repo owner (\"Create prerequisite task '<name>'? This task will wait for it.\"). The repo owner still answers Yes or No. Yes creates the task in this product (or, if an equivalent open task already exists, links to it instead), makes your task depend on it, appends a dated note to your task description, and redispatches your task once the prerequisite is done. No records the declined path (granting no authorization) and redispatches so the next worker takes it. `{boss} propose followup-task` remains only the non-blocking path for nice-to-have work later. The one-question-per-run rule applies here too.\n\n\
+     **When the prerequisites are already recorded as dependency edges**, finish with \
+     `{boss} propose done --outcome waiting-prerequisites --summary \"Waiting for recorded prerequisites\"`. \
+     This preserves the checkout, ends the attempt without a failure, and queues a continuation \
+     that starts automatically when all prerequisites settle. If edges are missing, use the \
+     structured link/create prerequisite question below instead; never use a bare blocked explanation \
+     to request automatic resumption.\n\n\
      **When that work already belongs to an existing open task** (for example one that owns an open PR), ask to wait for that task instead of creating a duplicate. Pass `--answer-type link-prerequisite-task` with `--prerequisite-pr` (a GitHub URL, `owner/repo#n`, or PR number) and/or `--prerequisite-id` (the canonical or friendly task id). The engine resolves the task from that id or PR; it never matches by name. Do not pass `--question` — the engine words it after it resolves the task (\"Wait for '<name>'? This task will wait for it.\"). Yes adds a dependency on that task and parks this one until it is done. No records the declined path and redispatches. Keep `--answer-type create-prerequisite-task` only when no existing open task owns the work. If a create request names a PR that already belongs to another open task, the engine stores a link question instead.\n\n\
      ```\n\
      {boss} propose done --outcome blocked --summary \"<blocker>\" --answer-type link-prerequisite-task --prerequisite-pr \"<github-pr>\" --explanation-file /tmp/explanation.txt\n\
@@ -344,7 +350,7 @@ fn run_done_directive(
         "\n## Declaring your run finished\n\n\
      When your run is over, say so — as the ABSOLUTE LAST thing you do:\n\n\
      ```\n\
-     {boss} propose done --outcome <delivered|no-changes-needed|blocked> --summary \"<one line>\"\n\
+     {boss} propose done --outcome <delivered|no-changes-needed|blocked|waiting-prerequisites> --summary \"<one line>\"\n\
      ```\n\n\
      **An accepted `delivered` or `blocked` declaration ends your run** — the engine tears your pane \
      down, with no turn after it, not even to see the response. Finish every other thing first, \
@@ -393,10 +399,23 @@ fn run_done_directive_slim(params: &RunDoneParams<'_>) -> String {
     let supports_file_count = execution_kind_supports_file_count_protocol(kind_str);
     let has_build_gate = execution_kind_has_build_gate(kind_str);
 
-    let outcomes_syntax = if supports_no_op {
-        "<delivered|no-changes-needed|blocked>"
+    let supports_prerequisite_wait = matches!(
+        params.execution_kind,
+        ExecutionKind::TaskImplementation
+            | ExecutionKind::ChoreImplementation
+            | ExecutionKind::InvestigationImplementation
+            | ExecutionKind::RevisionImplementation
+    );
+    let outcomes_syntax = match (supports_no_op, supports_prerequisite_wait) {
+        (true, true) => "<delivered|no-changes-needed|blocked|waiting-prerequisites>",
+        (false, true) => "<delivered|blocked|waiting-prerequisites>",
+        (true, false) => "<delivered|no-changes-needed|blocked>",
+        (false, false) => "<delivered|blocked>",
+    };
+    let prerequisite_wait_pointer = if supports_prerequisite_wait {
+        "If recorded prerequisite edges are unsettled, use `--outcome waiting-prerequisites`: this ends the attempt, preserves the checkout, and resumes automatically after all prerequisites settle. Missing edges require a structured link/create prerequisite question instead.\n\n"
     } else {
-        "<delivered|blocked>"
+        ""
     };
     let (blocked_file, blocked_while_continuing) = if params.worker_signal_seam_enabled {
         (
@@ -481,6 +500,7 @@ fn run_done_directive_slim(params: &RunDoneParams<'_>) -> String {
          not park a live worker or automatically retry the same attempt. Fix recoverable failures \
          first. Include the exact failed command, missing credential, or decision needed in the \
          summary. {blocked_file} so the blocker itself is recorded, not just the fact that you stopped.\n\n\
+         {prerequisite_wait_pointer}\
          {question_pointer}\
          {file_count_pointer}\
          {gate_exception}\

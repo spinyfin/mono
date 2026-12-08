@@ -741,11 +741,23 @@ fn queue_continuation_execution(
     question: &OperatorQuestionView,
     status: ExecutionStatus,
 ) -> Result<()> {
+    if execution_kind_for_work_item(conn, &task.id)? == ExecutionKind::RevisionImplementation {
+        return Ok(());
+    }
+    queue_continuation_for_execution(conn, task, &question.execution_id, status)
+}
+
+pub(crate) fn queue_continuation_for_execution(
+    conn: &Connection,
+    task: &Task,
+    execution_id: &str,
+    status: ExecutionStatus,
+) -> Result<()> {
     if !parking::upkeep_eligible(conn, &task.id)? {
         return Ok(());
     }
     let kind = execution_kind_for_work_item(conn, &task.id)?;
-    if kind == ExecutionKind::RevisionImplementation || primary_pr_awaits_review(conn, &task.id)? {
+    if primary_pr_awaits_review(conn, &task.id)? {
         return Ok(());
     }
     let Some(repo_remote_url) = resolve_repo_for_work_item(conn, &task.id)? else {
@@ -760,8 +772,8 @@ fn queue_continuation_execution(
     if query_latest_execution_for_work_item(conn, &task.id)?.is_some_and(|execution| !execution.status.is_terminal()) {
         return Ok(());
     }
-    let preferred = match (!question.execution_id.is_empty())
-        .then(|| query_execution(conn, &question.execution_id))
+    let preferred = match (!execution_id.is_empty())
+        .then(|| query_execution(conn, execution_id))
         .transpose()?
         .flatten()
         .filter(|asking| asking.work_item_id == task.id)

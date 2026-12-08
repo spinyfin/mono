@@ -83,6 +83,9 @@ pub(super) fn for_execution(
                 format!("Unexpected state — {label}")
             }
             Some(label) if wait.complete_caption => label.to_owned(),
+            Some(label) if wait.reason.as_deref() == Some("waiting_dependency") => {
+                format!("Waiting on prerequisites — {label}")
+            }
             Some(label) => format!("Queued — {label}"),
         };
         if execution.status == ExecutionStatus::Ready
@@ -155,7 +158,7 @@ fn previous_abnormal_outcome(conn: &Connection, execution: &WorkExecution) -> Re
     }
     let previous: Option<(String, Option<String>, String)> = conn
         .query_row(
-            "SELECT e.status, e.finished_at, e.kind
+            "SELECT CASE WHEN e.cancel_reason IN ('waiting for prerequisites', 'dependency blocked') THEN 'completed' ELSE e.status END, e.finished_at, e.kind
              FROM work_executions e
              WHERE e.work_item_id = ?1 AND e.id != ?2
                AND (e.created_at < ?3 OR (e.created_at = ?3 AND e.id < ?2))

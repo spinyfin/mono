@@ -1176,17 +1176,28 @@ impl WorkerCompletionHandler {
         let workspace_path = execution.workspace_path.clone();
         // Marked before the terminalizing write — see `super::teardown`.
         let teardown = self.begin_teardown(&execution.id);
-        let recorded = match question {
-            Some(question) => self
-                .work_db
-                .record_worker_awaiting_operator_answer(&execution.id, detail, question),
-            None if route_bare_blocked_to_gatekeeper => {
-                self.work_db
-                    .record_worker_failure_with_gatekeeper(&execution.id, detail, basis, true)
+        let prerequisite_wait = match self.work_db.execution_run_done_outcome(&execution.id) {
+            Ok(outcome) => outcome == Some(boss_protocol::RunDoneOutcome::WaitingPrerequisites),
+            Err(err) => {
+                tracing::error!(execution_id = %execution.id, ?err, "worker stop: declaration lookup failed");
+                return false;
             }
-            None => self
-                .work_db
-                .record_worker_failure_with_basis(&execution.id, detail, basis),
+        };
+        let recorded = if prerequisite_wait {
+            self.work_db.record_prerequisite_wait(&execution.id)
+        } else {
+            match question {
+                Some(question) => self
+                    .work_db
+                    .record_worker_awaiting_operator_answer(&execution.id, detail, question),
+                None if route_bare_blocked_to_gatekeeper => {
+                    self.work_db
+                        .record_worker_failure_with_gatekeeper(&execution.id, detail, basis, true)
+                }
+                None => self
+                    .work_db
+                    .record_worker_failure_with_basis(&execution.id, detail, basis),
+            }
         };
         let completion = match recorded {
             Ok(Some(completion)) => completion,
@@ -1200,7 +1211,9 @@ impl WorkerCompletionHandler {
                 return false;
             }
         };
-        let (label, event) = if question.is_some() {
+        let (label, event) = if prerequisite_wait {
+            ("prerequisite_wait", "prerequisite_wait_finalized")
+        } else if question.is_some() {
             ("worker_question", "worker_question_finalized")
         } else {
             ("worker_failure", "worker_failure_finalized")
@@ -1247,9 +1260,11 @@ impl WorkerCompletionHandler {
         tracing::warn!(
             execution_id = %execution.id,
             work_item_id = %work_item_id,
-            "worker failure finalize: cube lease and worker slot released; execution failed; \
-             task failure committed before terminal publication",
+            "worker stop finalized: cube lease and worker slot released after durable state transition",
         );
+        if prerequisite_wait {
+            self.publisher.kick_scheduler();
+        }
         true
     }
 }

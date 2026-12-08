@@ -274,7 +274,10 @@ impl WorkerCompletionHandler {
             StopOutcome::StalePr { .. } | StopOutcome::EmptyDiffPr { .. } => false,
             // Race with an already-finalized execution, or a stale Stop
             // from a superseded reused-workspace occupant.
-            StopOutcome::AlreadyTerminal | StopOutcome::UnknownExecution | StopOutcome::SupersededInWorkspace => false,
+            StopOutcome::WaitingPrerequisites
+            | StopOutcome::AlreadyTerminal
+            | StopOutcome::UnknownExecution
+            | StopOutcome::SupersededInWorkspace => false,
             // Incident-001 gates (mirrors conflict finalizer).
             StopOutcome::RunningNoStagedPr => false,
             StopOutcome::FallbackDisabledByFlag => false,

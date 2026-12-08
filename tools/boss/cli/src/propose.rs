@@ -623,6 +623,7 @@ pub(crate) struct RunDoneArgs {
     /// `no-changes-needed` = you verified there was nothing to produce;
     /// `blocked` = you are stopping without delivering. Explain the
     /// blocker in --summary and attach --question when a human decision is needed.
+    /// `waiting-prerequisites` = stop and resume once existing prerequisite edges settle.
     #[arg(long, value_enum)]
     outcome: RunDoneOutcomeArg,
 
@@ -810,6 +811,7 @@ pub(crate) enum RunDoneOutcomeArg {
     Delivered,
     NoChangesNeeded,
     Blocked,
+    WaitingPrerequisites,
 }
 
 impl From<RunDoneOutcomeArg> for RunDoneOutcome {
@@ -818,6 +820,7 @@ impl From<RunDoneOutcomeArg> for RunDoneOutcome {
             RunDoneOutcomeArg::Delivered => RunDoneOutcome::Delivered,
             RunDoneOutcomeArg::NoChangesNeeded => RunDoneOutcome::NoChangesNeeded,
             RunDoneOutcomeArg::Blocked => RunDoneOutcome::Blocked,
+            RunDoneOutcomeArg::WaitingPrerequisites => RunDoneOutcome::WaitingPrerequisites,
         }
     }
 }

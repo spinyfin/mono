@@ -1263,6 +1263,11 @@ fn apply_run_done(
     // `blocked`, a criterion on every question, no `no-changes-needed` for a
     // declared-blocker item. It is judged before anything is stamped.
     let execution = query_execution(tx, execution_id).require("execution", execution_id)?;
+    if payload.outcome == boss_protocol::RunDoneOutcome::WaitingPrerequisites
+        && let Err(err) = super::prerequisite_wait::validate(tx, &execution)
+    {
+        return Ok(ApplyDecision::Rejected(err.to_string()));
+    }
     let progression_run = execution.kind == boss_protocol::ExecutionKind::Progression;
     if progression_run
         && let Some(reason) = super::progression_done::refuse_progression_done(tx, &execution, &payload, payload_json)?

@@ -190,16 +190,24 @@ fn start_running_execution(
     kind: ExecutionKind,
     workspace: &std::path::Path,
 ) -> String {
+    // Revision creation may already have queued its implementation. Reuse it
+    // so a phantom pending writer does not hold later revisions behind it.
     let exec = db
-        .create_execution(
-            CreateExecutionInput::builder()
-                .work_item_id(work_item_id)
-                .kind(kind)
-                .status(ExecutionStatus::Ready)
-                .repo_remote_url(REPO)
-                .build(),
-        )
-        .unwrap();
+        .list_executions(Some(work_item_id))
+        .unwrap()
+        .into_iter()
+        .find(|execution| execution.kind == kind && execution.status == ExecutionStatus::Ready)
+        .unwrap_or_else(|| {
+            db.create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(work_item_id)
+                    .kind(kind)
+                    .status(ExecutionStatus::Ready)
+                    .repo_remote_url(REPO)
+                    .build(),
+            )
+            .unwrap()
+        });
     let (_, run) = db
         .start_execution_run(
             &exec.id,
@@ -482,6 +490,17 @@ async fn all_trigger_sites_agree_on_round_1_full_batch_and_round_2_delta_routing
     assert!(ctrl_batch.single_reviewer);
     assert_eq!(db.review_batch_members(&ctrl_batch.id).unwrap().len(), 1);
 
+    // Finish the preceding revision's review before starting another revision.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE pr_review_batches SET status = 'completed' WHERE id = ?1",
+            [&r2_batch.id],
+        )
+        .unwrap();
+    db.settle_revision_review_hold(&rev1.id, "sha-r2-finalize").unwrap();
+    assert!(db.gating_prereqs_for(&rev1.id).unwrap().is_empty());
+
     // 4. Trigger site B: `maybe_enqueue_declared_delivery_reviewer` (run_done path).
     let rev2 = db
         .create_revision(
@@ -674,6 +693,17 @@ async fn cycle_counting_and_prior_findings_carry_seamlessly_across_fanout_and_de
     assert_eq!(prior_for_r2.findings[0].title, "Missing empty-input guard");
 
     // Round 2: revision 1 completes -> one-member delta batch created.
+    let rev1_exec = start_running_execution(&db, &rev1_id, ExecutionKind::RevisionImplementation, workspace.path());
+    db.record_worker_pr_completion(
+        &rev1_exec,
+        pr_url,
+        Some("sha-r2"),
+        None,
+        WorkerPrCompletionTarget::PendingReview,
+        None,
+    )
+    .unwrap()
+    .unwrap();
     assert!(should_use_delta_rereview(&db, &rev1_id));
     let r2_input = ReviewBatchCreateInput::builder()
         .cycle_root_id(root_id.clone())
@@ -690,6 +720,7 @@ async fn cycle_counting_and_prior_findings_carry_seamlessly_across_fanout_and_de
         ReviewBatchDispatch::Created { batch, executions } => (batch, executions),
         other => panic!("expected round 2 solo batch, got {other:?}"),
     };
+    db.settle_revision_review_hold(&rev1_id, "sha-r2").unwrap();
     assert!(r2_batch.single_reviewer);
     assert_eq!(r2_execs.len(), 1);
     let solo_exec_id = &r2_execs[0].id;

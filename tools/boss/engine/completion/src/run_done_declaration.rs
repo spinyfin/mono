@@ -229,6 +229,21 @@ impl WorkerCompletionHandler {
             }
             boss_protocol::RunDoneOutcome::Delivered => self.finalize_declared_delivery(&execution).await,
             boss_protocol::RunDoneOutcome::Blocked => self.finalize_declared_blocked(&execution).await,
+            boss_protocol::RunDoneOutcome::WaitingPrerequisites => {
+                if self
+                    .finalize_worker_failure_or_question(
+                        &execution,
+                        "Waiting for prerequisites",
+                        None,
+                        WorkerFailureBasis::DeclaredBlocked,
+                    )
+                    .await
+                {
+                    StopOutcome::WaitingPrerequisites
+                } else {
+                    StopOutcome::DbError
+                }
+            }
         }
     }
 
