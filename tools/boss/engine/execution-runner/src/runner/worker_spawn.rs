@@ -1775,6 +1775,7 @@ pub async fn compose_worker_spawn(
             execution,
             workspace_path,
             slim_project,
+            &mut applications,
         )?))
     } else {
         super::prompt::compose_execution_prompt_with_evidence(

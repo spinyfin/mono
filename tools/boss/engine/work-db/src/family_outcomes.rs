@@ -532,6 +532,7 @@ fn read_family_outcomes_for_ledger(
         HashMap::new(),
         HashMap::new(),
         HashMap::new(),
+        HashMap::new(),
     );
 
     if !metric_roots.is_empty() {

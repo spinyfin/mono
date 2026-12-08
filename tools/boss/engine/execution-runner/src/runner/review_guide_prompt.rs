@@ -28,6 +28,7 @@ pub(super) fn compose_review_guide_prompt(
     execution: &WorkExecution,
     workspace_path: &Path,
     slim_project: bool,
+    applications: &mut crate::work::TreatmentApplications,
 ) -> anyhow::Result<String> {
     let comparison_id = &execution.work_item_id;
     let capture = match work_db.get_pr_review_guide_comparison_by_id(comparison_id) {
@@ -98,6 +99,13 @@ pub(super) fn compose_review_guide_prompt(
                 execution.id, packet.canonical_pr_url
             )
         })?;
+    super::worker_spawn::application::decision(
+        applications,
+        "containing_project_slim",
+        slim_project,
+        Some("prompt"),
+        "control",
+    );
     // Guide executions point to a comparison, not a task. The captured
     // series already carries the canonical root resolved at source capture.
     // Reuse the gallery's chain-wide query so revisions contribute evidence.

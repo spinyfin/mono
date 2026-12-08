@@ -388,6 +388,7 @@ fn compose_execution_prompt_body(
     // so the worker has the project's name/goal/description to
     // anchor against, regardless of the execution kind.
     if let Some(context) = slim_project_context {
+        super::worker_spawn::application::decision(applications, "containing_project_slim", true, Some("prompt"), "");
         prompt.push_str(context);
     } else if let Some(project) = parent_project {
         prompt.push_str(&format!("- parent project: `{}`\n", project.name));

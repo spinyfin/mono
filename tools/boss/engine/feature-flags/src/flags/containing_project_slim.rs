@@ -1,14 +1,17 @@
-use crate::{ApplicableDrivers, ExperimentFocus, ExperimentLane, ExperimentSpec, FeatureFlagSpec};
+use crate::{
+    ApplicableDrivers, ExperimentFocus, ExperimentLane, ExperimentSpec, FeatureFlagSpec, GuardrailSample,
+    QualificationSource,
+};
 
 pub const RANK: u32 = 320;
 pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     name: "containing_project_slim",
-    description: "Slim project context in worker briefs and review guides: retain declared dependencies and summarize other items. Ships inert. Held behind blocking_waits, terse_worker_output, ci_as_build and ci_fix_detailed_brief in worker_prompt; switching off restores subsequent launches.",
+    description: "Slim project context in worker briefs and review guides: retain declared dependencies and summarize other items. Ships inert. Held behind blocking_waits, terse_worker_output_instructions, ci_as_build, ci_fix_detailed_brief, ci_as_checkleft and slim_worker_brief in worker_prompt; switching off restores subsequent launches.",
     category: "experiments",
     default_enabled: false,
     capability_id: None,
 };
-pub const EXPERIMENT_PRIORITY: u32 = 160;
+pub const EXPERIMENT_PRIORITY: u32 = 180;
 pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
     key: "containing_project_slim",
     lane: Some(ExperimentLane::WorkerPrompt),
@@ -18,6 +21,8 @@ pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
         primary_stage: "review_guide",
         applicable_drivers: ApplicableDrivers::All,
         run_predicate: None,
+        guardrail: Some(GuardrailSample::Families),
+        qualification_source: QualificationSource::PrimaryStage,
     },
 };
 pub const COMPANIONS: &[(u32, FeatureFlagSpec)] = &[(
@@ -54,9 +59,11 @@ mod tests {
         );
         for holder in [
             "blocking_waits",
-            "terse_worker_output",
+            "terse_worker_output_instructions",
             "ci_as_build",
             "ci_fix_detailed_brief",
+            "ci_as_checkleft",
+            "slim_worker_brief",
         ] {
             store.set(holder, true).unwrap();
             assert_eq!(store.experiment_state(key), ExperimentState::Held { holder });

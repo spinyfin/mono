@@ -87,6 +87,15 @@ mod tests {
                 result.spawn_config.experiment_arms.as_deref(),
                 Some(arms.encode().as_str())
             );
+            if let Some(arm) = arm {
+                let expected = match arm {
+                    ExperimentArm::Treatment => crate::work::TreatmentApplication::applied(Some("prompt")),
+                    ExperimentArm::Control => crate::work::TreatmentApplication::not_applied("control"),
+                    ExperimentArm::Stopped => crate::work::TreatmentApplication::not_applied("stopped"),
+                    _ => unreachable!(),
+                };
+                assert_eq!(result.applications["containing_project_slim"], expected);
+            }
             if arm == Some(ExperimentArm::Treatment) {
                 assert!(result.prompt_text.contains("#### Containing project"));
                 assert!(result.prompt_text.contains("- Goal: Keep the goal"));
