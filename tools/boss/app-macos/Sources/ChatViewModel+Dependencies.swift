@@ -38,6 +38,7 @@ extension ChatViewModel {
             for task in tasks where index[task.id] == nil { index[task.id] = task }
         }
         taskIndexByID = index
+        cachedDeferredWorkIndex = DeferredWorkIndex(tasks: index, dependencies: dependenciesByProductID)
     }
 
     /// Resolve the human-readable label for the rows currently gating

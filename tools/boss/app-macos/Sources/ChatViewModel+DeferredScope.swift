@@ -1,6 +1,17 @@
 import Foundation
 
 extension ChatViewModel {
+    /// Shared board lookups, built once per task-index generation, never per card.
+    var deferredWorkIndex: DeferredWorkIndex {
+        if taskIndexByID == nil { rebuildTaskIndex() }
+        if cachedDeferredWorkIndex == nil {
+            cachedDeferredWorkIndex = DeferredWorkIndex(
+                tasks: taskIndexByID ?? [:], dependencies: dependenciesByProductID
+            )
+        }
+        return cachedDeferredWorkIndex!
+    }
+
     // MARK: Deferred scope (kanban review-lane affordance + first-class presentation)
 
     /// Open `deferred_scope` attention items filed against `workItemID`,
@@ -9,8 +20,12 @@ extension ChatViewModel {
     /// been fetched yet, or genuinely has none open.
     func deferredScopeAttentions(forWorkItemID workItemID: String) -> [DeferredScopeAttention] {
         guard let productID = currentSelectedProductID else { return [] }
-        return (deferredScopeAttentionsByProductID[productID] ?? [])
-            .filter { $0.sourceWorkItemID == workItemID }
+        if cachedDeferredScopeAttentions == nil {
+            cachedDeferredScopeAttentions = deferredScopeAttentionsByProductID.mapValues {
+                Dictionary(grouping: $0, by: \.sourceWorkItemID)
+            }
+        }
+        return cachedDeferredScopeAttentions?[productID]?[workItemID] ?? []
     }
 
     /// Accept an open `deferred_scope` attention item without filing a
@@ -71,6 +86,67 @@ extension ChatViewModel {
             deferredScopeAttentionsByProductID[productID] = items
         default:
             break
+        }
+    }
+}
+
+/// IDs only: presentation reads the current task index for titles and status.
+final class DeferredWorkIndex {
+    private(set) var rootByTaskID: [String: String] = [:]
+    private(set) var followupIDsByRootID: [String: [String]] = [:]
+    private(set) var originByFollowupID: [String: String] = [:]
+
+    init(tasks: [String: WorkTask], dependencies: [String: [WorkItemDependency]]) {
+        // Memoize ancestry so shared revision chains are walked only once.
+        for task in tasks.values {
+            var path: [String] = []
+            var visited = Set<String>()
+            var current = task.id
+            while rootByTaskID[current] == nil, visited.insert(current).inserted {
+                path.append(current)
+                guard let row = tasks[current], row.productID == task.productID else { break }
+                if let root = row.navigator?.rootTaskId, !root.isEmpty, root != current {
+                    current = root
+                    break
+                }
+                guard let parent = row.parentTaskId, !parent.isEmpty,
+                      tasks[parent]?.productID == task.productID else { break }
+                current = parent
+            }
+            // Malformed cycles still receive a stable, shared root.
+            let cycleStart = path.firstIndex(of: current) ?? path.endIndex
+            let root = rootByTaskID[current] ?? path[cycleStart...].min() ?? current
+            for id in path { rootByTaskID[id] = root }
+        }
+        let byProduct = Dictionary(grouping: tasks.values, by: \.productID)
+        for (productID, rows) in byProduct {
+            let byShortID = Dictionary(grouping: rows.compactMap { row in
+                row.shortID.map { ($0, row.id) }
+            }, by: { $0.0 })
+            let edges = Dictionary(grouping: dependencies[productID] ?? [], by: \.dependentID)
+            for row in rows.sorted(by: { $0.id < $1.id }) {
+                let prefix = "deferred-scope:"
+                guard row.createdVia.hasPrefix(prefix)
+                    || (row.kind == "followup" && row.name.hasPrefix("Deferred:")) else { continue }
+                var origin: String?
+                if row.createdVia.hasPrefix(prefix) {
+                    let rest = row.createdVia.dropFirst(prefix.count)
+                    if let colon = rest.firstIndex(of: ":") {
+                        let candidate = String(rest[..<colon])
+                        if tasks[candidate]?.productID == productID { origin = candidate }
+                    }
+                }
+                origin = origin ?? edges[row.id]?.first?.prerequisiteID
+                if origin == nil, let shortID = row.originTaskShortId {
+                    origin = byShortID[shortID]?.map { $0.1 }.sorted().first
+                }
+                guard let origin else { continue }
+                originByFollowupID[row.id] = origin
+                let root = rootByTaskID[origin] ?? origin
+                guard row.deletedAt == nil, row.status != "archived", row.kind != "revision",
+                      rootByTaskID[row.id] != root else { continue }
+                followupIDsByRootID[root, default: []].append(row.id)
+            }
         }
     }
 }
