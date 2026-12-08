@@ -1698,3 +1698,45 @@ async fn continuation_and_locally_rejected_done_do_not_freeze_output_bytes() {
     task.abort();
     let _ = task.await;
 }
+
+#[test]
+fn answer_reply_rejects_invalid_proposal_before_journaling_then_accepts_corrected() {
+    let root = tempfile::tempdir().unwrap();
+    let gateway = open(root.path());
+    let execution = execution(root.path());
+    save(&gateway, &execution);
+    let proposal = |path: &str| boss_protocol::ProposedEditInput {
+        version: 1,
+        title: "Fix the doc".into(),
+        instruction: "Replace the stale sentence".into(),
+        replacements: vec![boss_protocol::ProposedTextReplacement {
+            path: path.into(),
+            old_text: "old".into(),
+            new_text: "new".into(),
+        }],
+    };
+    let rejected = gateway
+        .submit_answer_reply(
+            &execution,
+            "Answer".into(),
+            Some(proposal("./doc.md")),
+            &stamp().unwrap(),
+        )
+        .unwrap();
+    match rejected {
+        FrontendEvent::ProposalRejected { error } => {
+            assert!(
+                error.field_errors.iter().any(|f| f.field == "proposed_edit"),
+                "{error:?}"
+            );
+        }
+        other => panic!("expected rejection, got {other:?}"),
+    }
+    let accepted = gateway
+        .submit_answer_reply(&execution, "Answer".into(), Some(proposal("doc.md")), &stamp().unwrap())
+        .unwrap();
+    assert!(
+        !matches!(accepted, FrontendEvent::ProposalRejected { .. }),
+        "{accepted:?}"
+    );
+}

@@ -25,7 +25,10 @@ extension ChatViewModel {
     func bindEngineEventStream() {
         commentBridge.onRevealRevision = { [weak self] id in
             guard let self else { return }
-            guard let productID = self.task(withID: id)?.productID ?? self.currentSelectedProductID else {
+            // Only the revision's own product is a valid reveal target. The
+            // currently selected board may belong to a different product than
+            // the review guide, so never fall back to it.
+            guard let productID = self.task(withID: id)?.productID else {
                 self.workErrorMessage = "The revision is not loaded yet. Refresh the board and try again."
                 return
             }

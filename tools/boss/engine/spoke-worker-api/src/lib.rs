@@ -1388,6 +1388,9 @@ impl Gateway {
         }
         let mut canonical = boss_protocol_spoke::proposal::answer_reply_body(&execution.execution_id, &body);
         if let Some(proposal) = proposed_edit {
+            if let Err(message) = boss_engine_proposal_validation::validate_proposed_edit(&proposal) {
+                fields.push(ProposalFieldError::new("proposed_edit", message));
+            }
             canonical["proposed_edit"] = serde_json::to_value(proposal)?;
         }
         self.submit_run_write(

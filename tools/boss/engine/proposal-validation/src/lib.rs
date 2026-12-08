@@ -1305,6 +1305,54 @@ impl<'a> PayloadReader<'a> {
     }
 }
 
+/// Bound a structured proposed edit (an answer's optional revision proposal)
+/// and require unambiguous repository-relative replacement paths. Shared by the
+/// spoke gateway (reject before journaling) and the hub's reply apply, so a
+/// proposal accepted on the wire is one the hub will also store.
+pub fn validate_proposed_edit(proposal: &boss_protocol::ProposedEditInput) -> Result<(), String> {
+    fn ensure(cond: bool, msg: &str) -> Result<(), String> {
+        if cond { Ok(()) } else { Err(msg.to_string()) }
+    }
+
+    ensure(proposal.version == 1, "unsupported proposed edit version")?;
+    ensure(
+        !proposal.title.trim().is_empty() && !proposal.instruction.trim().is_empty(),
+        "proposal title and instruction must not be empty",
+    )?;
+    ensure(
+        proposal.title.len() <= MAX_SHORT_FIELD_CHARS && proposal.instruction.len() <= MAX_LONG_FIELD_CHARS,
+        "proposal title or instruction exceeds size limit",
+    )?;
+    ensure(proposal.replacements.len() <= 100, "too many replacements")?;
+    let mut seen = std::collections::HashSet::new();
+    let mut total = proposal.title.len() + proposal.instruction.len();
+    for replacement in &proposal.replacements {
+        let path = &replacement.path;
+        ensure(
+            !path.trim().is_empty()
+                && path.len() <= MAX_SHORT_FIELD_CHARS
+                && !path.contains(['\\', ':', '\0'])
+                && path.split('/').all(|part| !matches!(part, "" | "." | "..")),
+            "replacement path must be a relative repository file path",
+        )?;
+        ensure(
+            !replacement.old_text.is_empty(),
+            "replacement old text must not be empty",
+        )?;
+        ensure(
+            replacement.old_text.len() <= MAX_LONG_FIELD_CHARS && replacement.new_text.len() <= MAX_LONG_FIELD_CHARS,
+            "replacement text exceeds size limit",
+        )?;
+        ensure(
+            seen.insert((path, &replacement.old_text)),
+            "duplicate replacement for the same path and old text",
+        )?;
+        total += path.len() + replacement.old_text.len() + replacement.new_text.len();
+        ensure(total <= 1024 * 1024, "proposal exceeds total size limit")?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests;
 
