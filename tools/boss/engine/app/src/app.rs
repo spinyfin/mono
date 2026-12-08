@@ -83,6 +83,7 @@ mod board_progress;
 mod broadcasts;
 mod ci_jobs;
 mod ci_remediation;
+mod clear_predecessor;
 mod comments;
 mod conditions;
 mod conflict_resolution;

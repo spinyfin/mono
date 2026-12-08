@@ -162,6 +162,13 @@ pub enum FrontendRequest {
         queue_ci_evidence: Option<crate::QueueCiEvidence>,
     },
 
+    /// Operator-only recovery of a ready execution held on predecessor preservation.
+    ClearPredecessor {
+        work_item_id: String,
+        #[serde(default)]
+        discard_predecessor_work: bool,
+    },
+
     /// App/Boss only: approve once, returning the same revision on retries.
     CommentsApproveEdit {
         entry_id: String,

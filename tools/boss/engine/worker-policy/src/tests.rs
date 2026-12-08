@@ -346,6 +346,10 @@ fn runtime_half_stays_closed() {
 
     for request in [
         FrontendRequest::GetDispatchState,
+        FrontendRequest::ClearPredecessor {
+            work_item_id: "chore_example".into(),
+            discard_predecessor_work: true,
+        },
         FrontendRequest::GetExecutionLaunchPrompt {
             execution_id: "exec_other".into(),
             launch_id: None,

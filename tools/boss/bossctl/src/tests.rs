@@ -1,6 +1,21 @@
 use super::*;
 use boss_protocol::{CreateChoreInput, CreateProductInput, DispatchPauseScope, WorkItemPatch, WorkerActivity};
 
+#[test]
+fn clear_predecessor_requires_explicit_discard_opt_in() {
+    for discard in [false, true] {
+        let mut args = vec!["bossctl", "work", "clear-predecessor", "chore_example"];
+        if discard {
+            args.push("--discard-predecessor-work");
+        }
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(matches!(cli.command, Command::Work {
+            action: WorkAction::ClearPredecessor { work_item_id, discard_predecessor_work },
+        } if work_item_id == "chore_example" && discard_predecessor_work == discard));
+    }
+    assert!(Cli::try_parse_from(["bossctl", "work", "clear-predecessor", "chore_example", "--force"]).is_err());
+}
+
 fn live(slot: u8, run: &str) -> LiveWorkerState {
     LiveWorkerState {
         slot_id: slot,

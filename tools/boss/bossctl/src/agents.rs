@@ -2370,3 +2370,31 @@ mod experiments_tests;
 #[cfg(test)]
 #[path = "agents_tests.rs"]
 mod tests;
+
+/// The engine owns preservation, liveness checks, lease release and auditing.
+pub(crate) async fn clear_predecessor(
+    socket_path: &Option<String>,
+    json: bool,
+    work_item_id: String,
+    discard_predecessor_work: bool,
+) -> Result<()> {
+    let response = connect(socket_path)
+        .await?
+        .send_request(&FrontendRequest::ClearPredecessor {
+            work_item_id,
+            discard_predecessor_work,
+        })
+        .await?;
+    match response {
+        FrontendEvent::PredecessorCleared { message } => {
+            if json {
+                println!("{}", serde_json::json!({ "message": message }));
+            } else {
+                println!("{message}");
+            }
+            Ok(())
+        }
+        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => bail!("{message}"),
+        other => bail!("engine returned unexpected response: {other:?}"),
+    }
+}

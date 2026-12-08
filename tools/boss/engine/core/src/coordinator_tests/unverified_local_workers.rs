@@ -465,3 +465,6 @@ async fn unrelated_task_launches_on_local_after_legacy_hold_migration() {
         .unwrap();
     assert_eq!(host_id, "local");
 }
+
+#[path = "clear_predecessor.rs"]
+mod clear_predecessor;

@@ -712,6 +712,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         | R::OpenReviewTerminal { .. }
         | R::ProbeRun { .. }
         | R::ReapRun { .. }
+        | R::ClearPredecessor { .. }
         | R::ReleaseReviewTerminal { .. }
         | R::RemoveHost { .. }
         | R::RemoveHostTag { .. }

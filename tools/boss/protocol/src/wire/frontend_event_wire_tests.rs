@@ -765,6 +765,11 @@ fn tag_cases() -> Vec<TagCase> {
             expected_tag: "execution_cancelled",
         },
         TagCase {
+            label: "PredecessorCleared",
+            event: FrontendEvent::PredecessorCleared { message: "preserved predecessor work".into() },
+            expected_tag: "predecessor_cleared",
+        },
+        TagCase {
             label: "RunReaped",
             event: FrontendEvent::RunReaped {
                 run_id: "run_1".into(),
@@ -2318,6 +2323,7 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::TmuxWorkerStatusesList { .. }
         | FrontendEvent::ExecutionCancelled { .. }
         | FrontendEvent::RunReaped { .. }
+        | FrontendEvent::PredecessorCleared { .. }
         | FrontendEvent::PaneRetired { .. }
         | FrontendEvent::HostedPaneStatusList { .. }
         | FrontendEvent::RunTranscriptTail { .. }

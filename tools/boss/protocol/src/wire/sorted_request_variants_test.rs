@@ -6,12 +6,9 @@
 /// spreads concurrent additions across the file and cuts merge conflicts.
 #[test]
 fn frontend_request_variants_are_alphabetically_sorted() {
-    let src = include_str!("requests.rs");
+    let src = concat!(include_str!("requests.rs"), "\n", include_str!("requests_tail.rs"));
     let variants: Vec<&str> = src
         .lines()
-        .skip_while(|l| !l.contains("pub enum FrontendRequest {"))
-        .skip(1)
-        .take_while(|l| *l != "}")
         .filter_map(|l| {
             let t = l.trim();
             if t.chars().next().is_some_and(|c| c.is_uppercase()) {
@@ -26,7 +23,10 @@ fn frontend_request_variants_are_alphabetically_sorted() {
         })
         .collect();
 
-    assert!(!variants.is_empty(), "No FrontendRequest variants were parsed");
+    assert_eq!(variants.first(), Some(&"AbandonCiRemediation"));
+    assert_eq!(variants.last(), Some(&"WriteGatekeeperNotes"));
+    assert!(variants.contains(&"ClearPredecessor"));
+    assert!(variants.contains(&"ReadCiJobLog"));
 
     let mut expected = variants.clone();
     expected.sort_by_key(|s| s.to_ascii_lowercase());

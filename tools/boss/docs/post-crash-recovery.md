@@ -228,6 +228,42 @@ bossctl executions cancel --work-item <id> --reason "…"
 `executions cancel` refuses rows that have already started and points
 at `bossctl agents stop` instead.
 
+## Clear a stuck predecessor-preservation wait
+
+When a ready execution reports `awaiting_predecessor_preservation`, an
+operator can explicitly reconcile its predecessor:
+
+```sh
+bossctl work clear-predecessor <work-item-id>
+```
+
+The engine identifies the predecessor, reports its workspace and lease,
+confirms that its worker and pane are gone, and preserves its working copy
+using the normal `preserved/<execution-id>` bookmark. Only after successful
+preservation does it release the old lease and clear the engine's hold.
+The ready execution then proceeds through normal dispatch and restores the
+preserved work. The command does not force dispatch past other holds.
+
+If the workspace or its working copy is gone, the command refuses and
+reports the missing path. To explicitly accept losing that missing work:
+
+```sh
+bossctl work clear-predecessor <work-item-id> --discard-predecessor-work
+```
+
+The flag applies only to a missing working copy. It does not override a live
+worker or pane, inconclusive liveness, an occupied or reassigned workspace,
+or a preservation error. The engine records the caller, time, predecessor,
+workspace, lease, and preserved tip or explicit discard in its audit trail
+and work-item reconciliation history. A lease already released in cube is
+reconciled without releasing another holder's lease.
+
+This is an operator-only command, never a sweep or timer action. It requires
+one ready execution with that wait reason. If the existing 1800-second guard
+has already failed the waiting attempt, request another execution with
+`bossctl work start <work-item-id>` and use this command once it reports the
+preservation wait. The guard remains unchanged.
+
 ## What happens after reap
 
 Once the predecessor is `orphaned`:
