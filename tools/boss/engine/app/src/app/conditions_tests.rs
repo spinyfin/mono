@@ -163,20 +163,23 @@ fn quota_near_limit_and_credential_conditions_retain_since_and_expire() {
     };
     use super::super::driver_availability::AvailabilityFingerprint;
     assert_eq!(
-        AvailabilityFingerprint::of(&availability, &first),
-        AvailabilityFingerprint::of(&availability, &later)
+        AvailabilityFingerprint::of(&availability, &first, t0 + 10),
+        AvailabilityFingerprint::of(&availability, &later, t0 + 15)
     );
 
     let mut updated = later.clone();
     updated[0].last_seen_epoch_s += 1;
     assert_ne!(
-        AvailabilityFingerprint::of(&availability, &first),
-        AvailabilityFingerprint::of(&availability, &updated)
+        AvailabilityFingerprint::of(&availability, &first, t0 + 10),
+        AvailabilityFingerprint::of(&availability, &updated, t0 + 15)
     );
     updated[0].kind = ConditionKind::CiInfrastructureFailure;
-    let before_decision = AvailabilityFingerprint::of(&availability, &updated);
+    let before_decision = AvailabilityFingerprint::of(&availability, &updated, t0 + 15);
     updated[0].evidence.push_str("; decisions: job: fallback_retry_failed");
-    assert_ne!(before_decision, AvailabilityFingerprint::of(&availability, &updated));
+    assert_ne!(
+        before_decision,
+        AvailabilityFingerprint::of(&availability, &updated, t0 + 15)
+    );
 
     // Next refresh keeps `since_epoch_s` at t0 while advancing `last_seen_epoch_s`.
     let snap2 = DriverQuotaSnapshot {
@@ -460,4 +463,125 @@ async fn auth_refusal_hold_expires_without_suppressing_near_limit() {
     assert!(combined.iter().all(|c| c.kind != ConditionKind::DriverQuotaExhausted));
     assert!(state.work_db.clear_driver_refusal("claude").unwrap());
     assert!(build_current_conditions(&state).is_empty());
+}
+
+#[test]
+fn availability_fingerprint_tracks_quota_health_countdown_buckets() {
+    use super::super::driver_availability::AvailabilityFingerprint;
+
+    let t0 = 1_796_590_000;
+    let availability = boss_work_db::DriverAvailability {
+        configured: DriverTrafficSplit::default(),
+        effective: None,
+        all_unavailable: true,
+        exclusions: vec!["claude".into()],
+        blocked: vec![boss_work_db::ActiveDriverBlock {
+            driver: "claude".into(),
+            provider_message: "Usage limit reached".into(),
+            until_epoch_s: t0 + 300,
+            probing: false,
+            reset_reported: true,
+        }],
+    };
+
+    // Both timestamps render "in about 5 minutes" in due_phrase.
+    assert_eq!(
+        AvailabilityFingerprint::of(&availability, &[], t0),
+        AvailabilityFingerprint::of(&availability, &[], t0 + 20),
+    );
+    // Crossing into "in about 4 minutes" changes the quota health issue text.
+    assert_ne!(
+        AvailabilityFingerprint::of(&availability, &[], t0),
+        AvailabilityFingerprint::of(&availability, &[], t0 + 60),
+    );
+}
+
+#[test]
+fn availability_fingerprint_changes_when_near_limit_window_switches_after_reset() {
+    use super::super::driver_availability::AvailabilityFingerprint;
+
+    let tracker = ConditionSinceTracker::default();
+    let empty_map = BTreeMap::new();
+    let t0 = 1_796_590_000;
+    let availability = boss_work_db::DriverAvailability {
+        configured: DriverTrafficSplit::default(),
+        effective: None,
+        all_unavailable: false,
+        exclusions: vec![],
+        blocked: vec![],
+    };
+
+    let snapshot = DriverQuotaSnapshot {
+        entries: vec![DriverQuotaEntry {
+            driver: "claude".into(),
+            observed_at_epoch_s: t0,
+            outcome: DriverQuotaOutcome::Reading(DriverQuotaReading::from_windows(
+                vec![
+                    sample_window("claude-5h", "Five-hour", 95.0, t0 + 600),
+                    sample_window("claude-weekly", "Weekly", 92.0, t0 + 3600),
+                ],
+                0,
+            )),
+        }],
+        generated_at_epoch_s: Some(t0),
+        ..Default::default()
+    };
+
+    let before_reset_a = aggregate_conditions(
+        ConditionInputs {
+            availability: None,
+            exhaustion_entries: &empty_map,
+            quota_snapshot: &snapshot,
+            spawn_streaks: &[],
+            active_ci_infra: &[],
+        },
+        &tracker,
+        t0 + 10,
+    );
+    let before_reset_b = aggregate_conditions(
+        ConditionInputs {
+            availability: None,
+            exhaustion_entries: &empty_map,
+            quota_snapshot: &snapshot,
+            spawn_streaks: &[],
+            active_ci_infra: &[],
+        },
+        &tracker,
+        t0 + 15,
+    );
+    assert_eq!(before_reset_a.len(), 1);
+    assert!(before_reset_a[0].evidence.contains("Five-hour"));
+    assert_ne!(before_reset_a[0].evidence, before_reset_b[0].evidence);
+    assert_eq!(
+        AvailabilityFingerprint::of(&availability, &before_reset_a, t0 + 10),
+        AvailabilityFingerprint::of(&availability, &before_reset_b, t0 + 15),
+    );
+
+    // Passing the five-hour reset switches the active window to Weekly on the
+    // same cached observation (same kind, scope, since_epoch_s, last_seen_epoch_s).
+    let after_first_reset = aggregate_conditions(
+        ConditionInputs {
+            availability: None,
+            exhaustion_entries: &empty_map,
+            quota_snapshot: &snapshot,
+            spawn_streaks: &[],
+            active_ci_infra: &[],
+        },
+        &tracker,
+        t0 + 601,
+    );
+    assert_eq!(after_first_reset.len(), 1);
+    assert_eq!(after_first_reset[0].kind, before_reset_a[0].kind);
+    assert_eq!(after_first_reset[0].scope, before_reset_a[0].scope);
+    assert_eq!(after_first_reset[0].since_epoch_s, before_reset_a[0].since_epoch_s);
+    assert_eq!(
+        after_first_reset[0].last_seen_epoch_s,
+        before_reset_a[0].last_seen_epoch_s
+    );
+    assert!(after_first_reset[0].evidence.contains("Weekly"));
+    assert!(after_first_reset[0].evidence.contains("92.0% used"));
+    assert_ne!(
+        AvailabilityFingerprint::of(&availability, &before_reset_a, t0 + 10),
+        AvailabilityFingerprint::of(&availability, &after_first_reset, t0 + 601),
+    );
 }
