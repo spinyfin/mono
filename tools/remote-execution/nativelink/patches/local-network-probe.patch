@@ -24,7 +24,7 @@ diff --git a/src/bin/nativelink.rs b/src/bin/nativelink.rs
  }
  
  async fn inner_main(
-@@ -87,12 +91,34 @@
+@@ -87,12 +91,32 @@
      Ok(())
  }
  
@@ -42,10 +42,8 @@ diff --git a/src/bin/nativelink.rs b/src/bin/nativelink.rs
 +    if let Some(address) = args.tcp_probe {
 +        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
 +        loop {
-+            match std::net::TcpStream::connect_timeout(
-+                &address,
-+                std::time::Duration::from_secs(1),
-+            ) {
++            match std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(1))
++            {
 +                Ok(_stream) => break,
 +                Err(error) => {
 +                    if std::time::Instant::now() >= deadline {
@@ -64,7 +62,7 @@ diff --git a/src/bin/nativelink.rs b/src/bin/nativelink.rs
      install_default_rustls_crypto_provider();
  
      // Set QoS to USER_INITIATED on the main thread *before* the tokio
-@@ -116,7 +142,7 @@
+@@ -116,7 +140,7 @@
      #[expect(clippy::disallowed_methods, reason = "tracing init on main runtime")]
      runtime.block_on(async { tokio::spawn(async { init_tracing().await }).await? })?;
  
