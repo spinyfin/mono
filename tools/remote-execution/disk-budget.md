@@ -66,18 +66,33 @@ mount | rg CoreSimulator
 
 On zakalwe, use the runtime list and mount output to identify the 18.08 GB simulator runtime, not a device's data directory. Remove that runtime with `xcrun simctl runtime delete <runtime-UUID-from-list>`; Xcode can download it again if needed. This host's disk plan moves its cache/output allocation externally before reinstalling runtimes, and the final free-space check still applies. Do not delete mounted simulator files directly.
 
-For the output-base root on each small Mac, the exact owner-run migration is below. Run it only while its Bazel servers and jobs are stopped; copying a live output base is invalid. `ditto` preserves metadata. The recursive diff must succeed before removal; confirm the source and destination paths on screen. No worker executes these commands automatically.
+For the output-base root on each small Mac, the exact owner-run migration is below. Run it as `brianduff` (the user that Mac CI Buildkite LaunchAgents and Bazel run as, primary group `staff`) only while its Bazel servers and jobs are stopped; copying a live output base is invalid. `ditto` preserves metadata. The recursive diff must succeed before removal; confirm the source and destination paths on screen. No worker executes these commands automatically.
 
 ```sh
 set -eu
 test -d /Volumes/build-storage
 test ! -e /Volumes/build-storage/ci-output-bases
 sudo mkdir -p /Volumes/build-storage/ci-output-bases
-sudo ditto /private/var/tmp/bazel_darwin_ci_output_base /Volumes/build-storage/ci-output-bases
-sudo diff -qr /private/var/tmp/bazel_darwin_ci_output_base /Volumes/build-storage/ci-output-bases
-sudo rm -rf /private/var/tmp/bazel_darwin_ci_output_base
-sudo ln -s /Volumes/build-storage/ci-output-bases /private/var/tmp/bazel_darwin_ci_output_base
+sudo chown brianduff:staff /Volumes/build-storage/ci-output-bases
+ditto /private/var/tmp/bazel_darwin_ci_output_base /Volumes/build-storage/ci-output-bases
+diff -qr /private/var/tmp/bazel_darwin_ci_output_base /Volumes/build-storage/ci-output-bases
+rm -rf /private/var/tmp/bazel_darwin_ci_output_base
+ln -s /Volumes/build-storage/ci-output-bases /private/var/tmp/bazel_darwin_ci_output_base
 ```
+
+Create the symlink as `brianduff` with no `sudo` (`/private/var/tmp` is world-writable with the sticky bit). If `sudo` is ever used for that path, follow it with `sudo chown -h brianduff:staff /private/var/tmp/bazel_darwin_ci_output_base` so `chown` updates the symlink itself (`-h`) rather than following it to the target.
+
+Verify ownership on both the symlink and the SSD target directory, and run a Bazel command as `brianduff` from a `mono` checkout that writes to the output base:
+
+```sh
+ls -ld /private/var/tmp/bazel_darwin_ci_output_base
+stat -f '%Su:%Sg %N' /Volumes/build-storage/ci-output-bases
+bazel --bazelrc=.ci.darwin.startup.bazelrc info output_base
+```
+
+Both `ls -ld` and `stat` must show `brianduff` / `staff`, and `bazel info output_base` must succeed.
+
+**Troubleshooting:** If Bazel fails with `mkdir … (error: 13)` (`EACCES`), ownership on `/private/var/tmp/bazel_darwin_ci_output_base` or `/Volumes/build-storage/ci-output-bases` is wrong (for example `root:wheel` from `sudo ln -s` or `sudo mkdir`). Fix it with `sudo chown -h brianduff:staff /private/var/tmp/bazel_darwin_ci_output_base` and `sudo chown -R brianduff:staff /Volumes/build-storage/ci-output-bases`.
 
 On zakalwe, also log out other applications using the user's caches and migrate that root while the user session is quiescent:
 
