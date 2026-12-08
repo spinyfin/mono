@@ -219,7 +219,7 @@ const GUIDANCE: &str = "architectural_mismatch is only for a real behavioural co
 the change onto main's new layout (for example, the PR extends a subsystem main deleted outright). Moved or deleted \
 files, split or renamed modules and crates, helpers that became private, migrations that must move, and every commit \
 conflicting are normal conflict work: port the change's intent onto the new layout and push. If the port is bigger \
-than the attempt's sizing, keep going and emit the effort-escalation marker";
+than the attempt's sizing, keep going and call `\"$BOSS_BIN\" propose effort-escalation --level <level> --reason \"<why>\"`";
 
 #[cfg(test)]
 mod tests {

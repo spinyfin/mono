@@ -155,7 +155,7 @@ fn the_treated_gate_keeps_the_blocked_exit_and_background_wait_declaration() {
         let section = &prompt[prompt.find(HEADING).unwrap()..];
         for wanted in [
             "attributable to your change but you cannot fix it",
-            "[blocked] reason=",
+            "propose blocked --reason",
             "declare it with `\"$BOSS_BIN\" propose wait",
             "never idle in a wait-loop without that declaration",
         ] {

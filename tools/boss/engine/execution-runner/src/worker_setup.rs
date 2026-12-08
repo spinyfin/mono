@@ -71,6 +71,11 @@ pub struct WorkerSetupInput {
     /// Whether the terminal proposal channel can carry operator questions.
     #[builder(default)]
     pub run_done_proposals_seam_enabled: bool,
+    /// Mirrors `worker_signal_proposals_seam` (composed with `worker_proposals`).
+    /// Retained for callers carrying the legacy read-path configuration;
+    /// worker instructions always teach the proposal channel.
+    #[builder(default)]
+    pub worker_signal_proposals_seam_enabled: bool,
     /// `true` when this [`WorkerKind::Reviewer`] execution is the batch's
     /// consolidating supervisor rather than a leaf reviewer — selects
     /// [`crate::pr_review::render_supervisor_claude_md`] over

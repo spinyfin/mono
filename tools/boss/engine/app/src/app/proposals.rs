@@ -21,10 +21,8 @@
 //! holds no registered worker run is refused with a typed error rather than
 //! admitted on trust. The design's open question — "fail closed for writes,
 //! open for reads… or strictly closed?" — resolves to strictly closed here,
-//! for the reason it gives: a worker that cannot be attributed still has the
-//! `[blocked]` bootstrap marker, so closing the door costs it nothing it
-//! cannot route around, while opening it would let one worker read another's
-//! work item.
+//! because opening it would let one worker read another's work item. An
+//! attribution failure must be corrected before a proposal can be accepted.
 //!
 //! ## What this module does not do
 //!
@@ -299,7 +297,7 @@ fn attribute_peer(
             ProposalErrorCode::NoLocalPeer,
             "this connection has no local socket peer, so the engine cannot verify which \
              execution is proposing. The proposal API is scoped to local workers in v1; a \
-             remote (SSH) worker must use the `[blocked]` marker instead.",
+             remote worker must submit through its configured worker gateway or restore a local worker connection and retry. Printed text is not a proposal.",
         ));
     };
 

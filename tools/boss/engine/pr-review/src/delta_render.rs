@@ -527,7 +527,7 @@ fn render_delta_rubric_section(scope: &ReviewScope, history_rewritten: bool) -> 
                duplicated infrastructure introduced by the PR.\n\
              - **Deferred-scope hygiene** (`deferred_scope`) — task or revision-ask items \
                silently dropped or deferred only in prose without an engine-recorded \
-               `[deferred-scope]` declaration (manual/interactive verification a headless \
+               `propose deferred-scope` declaration (manual/interactive verification a headless \
                worker cannot perform is exempt with a plain prose note).\n\
              - **Agent-isms** (`agent_isms`) — bare Boss work-item ids (`T<n>`/`P<n>`), \
                \"the operator\"/actor references, or lineage-narrating code comments added by \
@@ -566,7 +566,7 @@ fn render_delta_rubric_section(scope: &ReviewScope, history_rewritten: bool) -> 
                the **Changed files** list for left-behind duplicate copies/modules, plus any \
                duplicated infrastructure introduced in the delta.\n\
              - **Deferred-scope hygiene** (`deferred_scope`) — revision-ask items silently \
-               dropped or deferred only in prose without an engine-recorded `[deferred-scope]` \
+               dropped or deferred only in prose without an engine-recorded `propose deferred-scope` \
                declaration (manual/interactive verification a headless worker cannot perform \
                is exempt with a plain prose note).\n\
              - **Agent-isms** (`agent_isms`) — bare Boss work-item ids (`T<n>`/`P<n>`), \

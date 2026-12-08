@@ -479,7 +479,7 @@ fn rewrite_replaces_the_fix_with_a_port_sized_revision_ahead_of_review_revisions
         "Port PR #3405 onto the current `main` branch",
         "every earlier review fix",
         "Do not stop on the ground of architectural mismatch",
-        "effort-escalation marker",
+        "propose effort-escalation --level",
         "review-queue subsystem was deleted",
     ] {
         assert!(port.description.contains(needle), "{needle}\n{}", port.description);

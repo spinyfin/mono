@@ -372,7 +372,7 @@ pub fn render_brief_packet_block(packet: &ReviewBriefPacket) -> String {
         out.push_str("**Declared deferred scope:** none recorded by the engine.\n\n");
     } else {
         out.push_str(
-            "**Declared deferred scope** (engine-recorded `[deferred-scope]` proposals / audit lines; \
+            "**Declared deferred scope** (engine-recorded deferred-scope proposals / audit lines; \
              these are the only deferrals that count — PR-body prose alone does not):\n",
         );
         for line in &packet.deferred_scope_declarations {
@@ -562,7 +562,7 @@ pub fn render_brief_conformance_rubric() -> String {
      2. For each deliverable, classify it as exactly one of:\n\
         - **delivered** — cite the file/hunk/function in the **diff** (not \
           the PR body) that implements it.\n\
-        - **declared deferred** — an engine-recorded `[deferred-scope]` \
+        - **declared deferred** — an engine-recorded `propose deferred-scope` \
           proposal or audit line in **Declared deferred scope** covers it, \
           or the PR body explicitly states the deferral AND a matching \
           engine-recorded declaration exists. PR-body claims alone do not \

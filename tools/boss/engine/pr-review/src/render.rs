@@ -1124,17 +1124,17 @@ pub(crate) fn render_rubric_section(scope: &ReviewScope) -> String {
                Every confirmed duplication finding forces a revision regardless of the severity.\n\
              - **Deferred-scope hygiene** *(first-class, explicit check)* — use the Brief conformance comparison against **Task description**, or \
                **Chain-root brief** + **Revision ask**. Check (1) **Undeclared deferral**: requested scope absent from \
-               the diff without a recorded `[deferred-scope] summary=\"...\" reason=\"...\"`; (2) **Misdeclared \
+               the diff without an engine-recorded deferred-scope declaration. Submit new declarations using `propose deferred-scope --summary \"...\" --reason \"...\"`; (2) **Misdeclared \
                deferral**: PR body, summary or commit prose (\"## Deferred\", \"left for a followup\", \"out of scope \
-               for this PR\", \"will address later\") without a matching recorded marker; prose creates no tracked \
-               record; (3) **Malformed markers**: missing `summary=`/`reason=` or improper quoting, even though \
-               malformed markers are recorded with parse warnings. Require corrected grammar while the PR is open. \
+               for this PR\", \"will address later\") without a matching recorded declaration; prose creates no tracked \
+               record; (3) **Rejected declarations**: a refused `propose deferred-scope` call does not record scope. \
+               Require a corrected, accepted proposal while the PR is open. \
                (`category: \"deferred_scope\"`) Every confirmed finding forces a revision regardless of the severity. \
                This is a process gap, not a style nit. See spinyfin/mono#1968 for prose-only scope loss.\n\
              **Exception — manual/interactive verification a headless worker cannot perform**: live GUI runs, \"spawn \
                real workers and watch the app\", screenshot-based checks, physical-device checks or other infeasible \
                interactive verification need only a precise prose Deferred/Validation note, which is acceptable and \
-               expected. Do NOT demand performance or a marker; do NOT raise a `deferred_scope` finding or affect \
+               expected. Do NOT demand performance or a proposal; do NOT raise a `deferred_scope` finding or affect \
                `revision_warranted`; optionally mention outstanding live verification in `summary`. This narrow \
                exception does not exempt headlessly feasible code, fixes or unit/integration tests merely because they \
                are called testing.\n\
@@ -1815,8 +1815,8 @@ mod tests {
             "rubric must call out prose \"## Deferred\" sections as a misdeclaration signal"
         );
         assert!(
-            prompt.contains("Malformed markers"),
-            "rubric must cover malformed [deferred-scope] markers"
+            prompt.contains("Rejected declarations"),
+            "rubric must cover rejected deferred-scope proposals"
         );
         assert!(
             prompt.contains("spinyfin/mono#1968"),

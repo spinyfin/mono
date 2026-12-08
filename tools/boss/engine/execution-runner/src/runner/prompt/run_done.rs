@@ -224,7 +224,6 @@ fn run_done_gate_exception_slim(conflict_resolution: bool, bazel_workspace: Opti
 /// gate is an absolute compile-or-do-not-push stop and never receives the
 /// unattributable-failure exception; the closing paragraph here must not
 /// read as overriding it.
-///
 /// `standard_worker` is true when
 /// [`crate::worker_setup::worker_kind_for_execution`] maps this execution to
 /// [`crate::worker_setup::WorkerKind::Standard`]. Question flags
@@ -266,25 +265,16 @@ fn run_done_directive(params: &RunDoneParams<'_>) -> String {
              run, releases the slot and lease, and parks the row for a human."
         )
     };
-    let (blocked_file, blocked_while_continuing) = {
-        let question_carve_out = if standard_worker {
-            ", unless the declaration carries a question as described below"
-        } else {
-            ""
-        };
-        (
-            format!(
-                "File `{boss} propose blocked --reason \"...\"` alongside it (before this call){question_carve_out}"
-            ),
-            format!("`{boss} propose blocked --reason \"...\"` alone records"),
-        )
-    };
+    let blocked_file = "Put the blocker reason in this call's `--summary`";
+    let blocked_while_continuing = format!("`{boss} propose blocked --reason \"...\"` alone records");
     let gate_exception = run_done_gate_exception(conflict_resolution, bazel_workspace);
     let operator_question_block = if standard_worker {
-        let question_companion = format!(
-            " A declaration that carries a question is its own blocker record: do NOT also file \
+        let question_companion = {
+            format!(
+                " A declaration that carries a question is its own blocker record: do NOT also file \
                  `{boss} propose blocked`, because that raises a separate attention item the answer never clears."
-        );
+            )
+        };
         let revision_footprint_recheck = if ci_as_checkleft {
             "**Revisions re-check the footprint:** check the non-deleted file count with `jj diff --stat` against the PR base before every push."
         } else {
@@ -346,7 +336,7 @@ fn run_done_directive(params: &RunDoneParams<'_>) -> String {
      ```\n\n\
      {ends_run_outcomes} — the engine tears your pane \
      down, with no turn after it, not even to see the response. Finish every other thing first, \
-     including opening or updating the PR; only declare once nothing is left to do.\n\n\
+     including opening or updating the PR for delivery; blockers do not require a push.\n\n\
      Pick the outcome that is true:\n\n\
      - `delivered` — the deliverable exists (you opened or pushed to the PR, wrote the review, \
      posted the reply). If you closed the bound PR as superseded with approval, also pass \
@@ -377,7 +367,7 @@ fn run_done_directive(params: &RunDoneParams<'_>) -> String {
 /// long-form question contract and file-count protocol in the worker rules.
 ///
 /// Must keep every invariant documented on [`run_done_directive`]: the
-/// declaration comes after the push, blocker proposals are unconditional,
+/// delivery declarations come after the push, blockers go in `--summary`,
 /// and question flags are Standard-only.
 fn run_done_directive_slim(params: &RunDoneParams<'_>) -> String {
     let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
@@ -401,12 +391,8 @@ fn run_done_directive_slim(params: &RunDoneParams<'_>) -> String {
     } else {
         ""
     };
-    let (blocked_file, blocked_while_continuing) = (
-        format!(
-            "File `{boss} propose blocked --reason \"...\"` alongside it (before this call), unless the declaration carries a question"
-        ),
-        format!("`{boss} propose blocked --reason \"...\"` alone records"),
-    );
+    let blocked_file = "Put the blocker reason in this call's `--summary`";
+    let blocked_while_continuing = format!("`{boss} propose blocked --reason \"...\"` alone records");
     let delivered_example = match params.execution_kind {
         ExecutionKind::CiRemediation => "you completed the CI remediation",
         ExecutionKind::ProductDesign => "you completed the assigned work",
@@ -481,7 +467,7 @@ fn run_done_directive_slim(params: &RunDoneParams<'_>) -> String {
          {ends_run_outcomes} — the engine tears your \
          pane down immediately, with no turn after it, not even to see the response. Finish every \
          other thing first, including opening or updating the PR; PR creation/update still gives you a \
-         turn to declare. Never declare before pushing.\n\n\
+         turn to declare. Never declare delivered before pushing.\n\n\
          Pick the outcome that is true:\n\n\
          - `delivered` — the deliverable exists ({delivered_example}).{superseded_clause}\n\
          {no_op_bullet}\

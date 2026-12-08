@@ -300,8 +300,8 @@ pub(crate) fn draft_directive(draft_pr_mode: bool, cube: &str) -> String {
 }
 
 /// The revision-rules sentence about what to do when blocked.
-pub(crate) fn revision_blocked_sentence(boss: &str) -> String {
+pub(crate) fn revision_blocked_sentence(boss: &str, _worker_signal_seam: bool) -> String {
     format!(
-        "If a guard, policy, or decision blocks progress, use `{boss} propose blocked --reason \"<specific question>\"` instead of declaring you could not complete."
+        "If a guard, policy, or decision blocks progress, use `{boss} propose blocked --reason \"<specific question>\"`; end through `{boss} propose done --outcome blocked --summary \"<blocker>\"` with question flags when a decision is needed. Never substitute a text marker after a refused proposal."
     )
 }

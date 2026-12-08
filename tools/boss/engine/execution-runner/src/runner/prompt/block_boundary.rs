@@ -251,8 +251,8 @@ mod tests {
                 "the prompt must not duplicate the classification in generated rules:\n{prompt}",
             );
             assert!(
-                prompt.contains("[blocked] reason="),
-                "assembled prompt must still teach the blocked marker:\n{prompt}",
+                prompt.contains("propose blocked --reason"),
+                "assembled prompt must teach the blocked proposal:\n{prompt}",
             );
             assert!(
                 !prompt.contains("conflict you cannot resolve"),

@@ -76,6 +76,14 @@ pub(super) struct ExecutionPromptParams<'a> {
     pr_template_set: &'a crate::pr_template::PrTemplateSet,
     #[builder(default)]
     editorial_enabled: bool,
+    /// Legacy read-path configuration; new instructions always teach proposals.
+    /// The flag still controls proposal-first detection of legacy signals at Stop.
+    #[builder(default)]
+    worker_signal_proposals_seam_enabled: bool,
+    #[builder(default)]
+    deferred_scope_proposals_seam_enabled: bool,
+    #[builder(default)]
+    followup_proposals_seam_enabled: bool,
     /// Whether `run_done_proposals_seam` is on — gates the worker-facing
     /// prompt half of the terminal-declaration migration:
     /// [`run_done::render`], and the sentence
@@ -465,6 +473,14 @@ fn compose_execution_prompt_body(
             prompt.push_str(
                 "Expected outcome for this run:\n- make concrete progress on the assigned work,\n- leave the workspace in a reviewable state,\n- stop with a concise review summary.\n",
             );
+            if matches!(
+                execution.kind,
+                ExecutionKind::ConflictResolution | ExecutionKind::CiRemediation
+            ) {
+                prompt.push_str(&worker_escalation_protocol_directive(
+                    worker_signal_proposals_seam_enabled,
+                ));
+            }
             if execution.kind == ExecutionKind::ConflictResolution {
                 prompt.push_str(check_bypass_prohibition(slim_worker_brief));
             }
@@ -593,12 +609,12 @@ fn compose_execution_prompt_body(
         // so it stops once CI is effectively green rather than polling
         // forever on human-gated checks (e.g. LinkedIn's `Owner Approval`).
         prompt.push_str(&ci_monitoring_directive(execution, review_signal_checks));
-        // Incident 2026-07-02 (exec_18b5243e65ff188_2d): teach the
-        // effort proposal and blocker syntax so a synchronous proposal is
-        // the default, not a lucky accident — see the function doc for why.
-        prompt.push_str(&worker_escalation_protocol_directive());
+        // Teach the structured blocker channel before workers encounter a refusal.
+        prompt.push_str(&worker_escalation_protocol_directive(
+            worker_signal_proposals_seam_enabled,
+        ));
         prompt.push_str(&worker_wait_protocol_directive());
-        // Teach chore/task workers the deferred-scope proposal command so a
+        // Teach chore/task workers the deferred-scope proposal so a
         // deliberate scope narrowing is recorded, not just claimed in prose
         // ("filed as a followup") that nothing actually tracks (root cause:
         // PR #765).
@@ -625,8 +641,8 @@ fn compose_execution_prompt_body(
         }
     }
     // Attentions creation pipeline (design: attentions.md): implementation
-    // workers may surface out-of-scope follow-on work as a `FOLLOWUPS:` block
-    // the engine parses at completion. Design workers use the questions
+    // workers may propose out-of-scope follow-on work through the CLI
+    // for the engine to validate immediately. Design workers use the questions
     // manifest instead, so they are excluded here.
     if matches!(
         execution.kind,
@@ -741,7 +757,7 @@ fn bazel_no_shell_timeout_clause(run_done_seam_enabled: bool) -> &'static str {
 /// The escalation sentence a gate gives a worker whose build or CI failure it
 /// cannot fix. Shared by the control gate and the `ci_as_build` treatment so
 /// both name the same exit.
-pub(super) fn prepush_blocked_action() -> &'static str {
+pub(super) fn prepush_blocked_action(_worker_signal_seam_enabled: bool) -> &'static str {
     "Call `\"$BOSS_BIN\" propose blocked --reason \"...\"` naming the failing/timed-out command and its output, and stop (see \"If you are blocked or the work is bigger than estimated\" below for the exact syntax)"
 }
 
@@ -764,8 +780,12 @@ pub(super) fn prepush_blocked_action() -> &'static str {
 /// terminal outcome, so a worker who reaches this gate is told they MAY
 /// push a still-red target that is evidenced as pre-existing or
 /// environmental — not merely which outcome to declare after the fact.
-pub(crate) fn bazel_prepush_gate_text(run_done_seam_enabled: bool, slim_worker_brief: bool) -> String {
-    let blocked_action = prepush_blocked_action();
+pub(crate) fn bazel_prepush_gate_text(
+    worker_signal_seam_enabled: bool,
+    run_done_seam_enabled: bool,
+    slim_worker_brief: bool,
+) -> String {
+    let blocked_action = prepush_blocked_action(worker_signal_seam_enabled);
     let clean_bullet = if run_done_seam_enabled {
         "- Both `bazel build` and `bazel test` must finish clean — exit 0, no build errors, no failing tests — before you push, unless a still-red target is evidence-backed as pre-existing or environmental (see the validation-failure exception in \"Declaring your run finished\"). A plain `bazel build` may not run lint checks such as Clippy; run them as the repository's AGENTS.md describes before pushing (they also gate CI).\n"
     } else {
@@ -840,8 +860,9 @@ pub(crate) fn bazel_prepush_gate_text(run_done_seam_enabled: bool, slim_worker_b
 ///
 /// The conflict-resolution pre-push gate prompt block, independent of any
 /// filesystem probe. Remote composition selects it via the Bazel override
-/// on [`ExecutionPromptParams`]. Failures use the synchronous blocker proposal.
-pub(super) fn bazel_conflict_resolution_gate_text(slim_worker_brief: bool) -> String {
+/// on [`ExecutionPromptParams`]. See [`bazel_prepush_gate_text`] for what
+/// `seam_enabled` selects.
+pub(super) fn bazel_conflict_resolution_gate_text(_seam_enabled: bool, slim_worker_brief: bool) -> String {
     let background_wait =
         crate::prompt_fragments::background_wait_declaration(boss_engine_worker_bin::WORKER_BOSS_INVOCATION);
     let timeout_clause = if slim_worker_brief {
@@ -1052,7 +1073,7 @@ fn pr_terminal_directive(seam_enabled: bool, slim_worker_brief: bool) -> String 
         )
     } else if seam_enabled {
         format!(
-            "## Important: declaring done is your terminal act\nFinish everything, open or update the PR with `{cube} pr create` / `{cube} pr update`, then call `{boss} propose done` as your last tool call. An accepted declaration ends the run immediately, before you see its response; PR creation/update still gives you a turn to declare. Never declare before pushing.\n"
+            "## Important: declaring done is your terminal act\nFinish everything, open or update the PR with `{cube} pr create` / `{cube} pr update`, then call `{boss} propose done` as your last tool call. An accepted declaration ends the run immediately, before you see its response; PR creation/update still gives you a turn to declare. Never declare delivered before pushing.\n"
         )
     } else {
         format!(
@@ -1064,59 +1085,28 @@ fn pr_terminal_directive(seam_enabled: bool, slim_worker_brief: bool) -> String 
     )
 }
 
-/// Teach synchronous blocker and effort-escalation proposals.
-pub(crate) fn worker_escalation_protocol_directive() -> String {
+/// Worker escalation guidance always uses the validated proposal API.
+/// Legacy parser flags do not change what new workers are taught to submit.
+pub(crate) fn worker_escalation_protocol_directive(_seam_enabled: bool) -> String {
     crate::worker_setup::effort_escalation_directive(boss_engine_worker_bin::WORKER_BOSS_INVOCATION)
-        + "\n## If you are blocked or the work is bigger than estimated\n\n\
-     The blocked proposal on the `boss` CLI flags that you need help. Calling it is always the \
-     right move over pushing broken/unvalidated work or idling silently. Submission is synchronous \
-     and validated immediately, so a malformed call fails right away with a typed error you can fix \
-     and retry — unlike a marker line, which the engine only reads long after you've moved on:\n\n\
-     - **`\"$BOSS_BIN\" propose blocked --reason \"<why>\"`** — you cannot proceed without a \
-     human decision: a build failure you can't resolve, an ambiguous requirement, \
-     conflicting instructions, a missing credential. Example:\n\n\
-     ```\n\
-     \"$BOSS_BIN\" propose blocked --reason \"bazel build fails with E0583 for a newly added file, survives clean --expunge; need guidance or explicit direction before proceeding\"\n\
-     ```\n\n\
-     `--reason` must name an external fact — a command that ran and failed (with its output), a \
-     missing credential, an instruction that genuinely conflicts with another. Citing the run's \
-     own duration, your own context usage, your own decision to stop, or that a required step \
-     \"was not completed\" is not a valid reason: none of those are blockers, they are you \
-     choosing to stop, and this call is not a channel for that.\n\n\
-     This call files an attention item for a human immediately and pauses the \"produce a \
-     PR\" auto-nudge loop for this run until it is acknowledged, so you will not be re-prompted \
-     to \"produce a PR\" while one is pending. Do NOT stop silently or push code you know is broken \
-     to work around a blocker: call `\"$BOSS_BIN\" propose` instead.\n\n\
-     **Bootstrap fallback only:** if `\"$BOSS_BIN\" propose` itself is unreachable (the mechanism is down, \
-     the socket is gone, or you are a remote worker with no local peer to attribute the call to), \
-     fall back to a bare `[blocked] reason=\"<why>\"` line on its own line in your final response — \
-     the one marker kept specifically because it must still work when the mechanism itself is \
-     broken. If the underlying problem is an effort escalation rather than a blocker, state the \
-     requested level in the reason (e.g. `[blocked] reason=\"boss propose unreachable; requesting \
-     effort escalation to large — <why>\"`) — this bootstrap channel is the only one guaranteed to \
-     work when `\"$BOSS_BIN\" propose` itself is down, so it carries both signal kinds rather than teaching \
-     a second marker grammar back. Do not use it once `\"$BOSS_BIN\" propose` has already succeeded for this \
-     signal; it is a last resort, not a second channel.\n"
+        + r#"
+## If you are blocked or the work is bigger than estimated
+
+Report blockers through the CLI, never through a text marker in your reply.
+
+- If you cannot proceed, call `"$BOSS_BIN" propose blocked --reason "<blocker>"`. The required reason must name the missing credential, conflicting instruction, or decision needed. For a failed command, include the exact command, exit code, and relevant error output.
+- To end the run, use `"$BOSS_BIN" propose done --outcome blocked --summary "<blocker and evidence>"`. When a human decision is needed, include `--question`, `--answer-type`, and `--explanation-file` as described in the question-writing instructions. A declaration carrying a question is its own blocker record; do not also file `propose blocked` for that question.
+
+`propose blocked` records attention and pauses nudges; it does not end the run or release its resources. An accepted `propose done --outcome blocked` ends the run and releases its slot and lease. Do not claim the run ended unless that terminal declaration was accepted.
+
+If another `propose` call is refused, including `propose done --outcome delivered`, read the refusal and fix recoverable errors. If you cannot proceed, you must still use `propose blocked --reason "<refused command, exit code, error output, and blocker>"`, then follow the refusal's next action to submit a valid terminal declaration. Never substitute printed text for a proposal. A merge-queue evidence refusal still requires the stated verification before `propose done --outcome blocked` can be accepted; `propose blocked` reports that obstacle without declaring a CI verdict or waiving the gate.
+
+Inspect every proposal's exit code and printed result. Correct malformed arguments and retry. If the CLI or socket is unavailable, report the exact transport failure and restore the connection before retrying; prose is not a successful submission. The run's duration, context usage, or a decision to stop is not an external blocker.
+"#
 }
 
-/// `[deferred-scope]` marker protocol directive (root-caused to PR #765).
-/// A worker that deliberately narrows its own scope — delivers part of the
-/// brief and consciously defers a piece of it, rather than merely running
-/// out of turns — had no sanctioned way to record that decision: task
-/// completion is binary (PR merged => done) and nothing reconciles
-/// delivered scope against the brief. The PR #765 worker wired part
-/// of a feature, deferred the rest because it needed new data plumbing, and
-/// wrote "I've filed it as a followup" in the PR body — workers cannot file
-/// anything, so the remainder silently died until an operator noticed weeks
-/// later. This directive gives deferred scope a parseable channel mirroring
-/// `[effort-escalation]`'s grammar; see [`crate::deferred_scope`] for the
-/// parser and
-/// `completion::WorkerCompletionHandler::detect_and_record_deferred_scope`
-/// for what the engine does with it: appends a durable audit line to the
-/// work item's description and files a coordinator-visible attention item.
-///
-/// Deferred scope always uses the synchronous proposal command.
-pub(crate) fn deferred_scope_directive() -> String {
+/// Record deliberately undelivered scope through the proposal API.
+pub(crate) fn deferred_scope_directive(_seam_enabled: bool) -> String {
     "\n## If you deliver less than the task asks: declare the gap\n\n\
      If you consciously decide to narrow scope — implement part of what was asked and \
      deliberately leave a piece undone (it needs plumbing/data/access this run doesn't have, \
@@ -1174,7 +1164,7 @@ pub(crate) fn deferred_scope_directive() -> String {
 /// broader "Declaring your run finished" section, but the engine reads the
 /// no-op declaration's durable stamp unconditionally, so the verb must always
 /// be taught here.
-fn no_op_completion_directive(slim_worker_brief: bool) -> String {
+fn no_op_completion_directive(_seam_enabled: bool, slim_worker_brief: bool) -> String {
     if slim_worker_brief {
         return "\n## If the work is already done: signal a sanctioned no-op\n\n\
              If `jj diff -r @` is empty because the change is already on `main`, follow \"Empty diff \
@@ -1231,7 +1221,7 @@ fn no_op_completion_directive(slim_worker_brief: bool) -> String {
 /// conflict/CI-remediation framing, because the engine's
 /// `worker_signalled_no_op` check is itself unconditional on
 /// `revision_implementation` executions.
-fn revision_no_op_completion_directive(slim_worker_brief: bool) -> String {
+fn revision_no_op_completion_directive(_seam_enabled: bool, slim_worker_brief: bool) -> String {
     if slim_worker_brief {
         return "\n## If the finding needs no code change: signal a sanctioned no-op\n\n\
              If, after investigating, the finding needs no code change, follow \"Empty diff and \
@@ -1315,8 +1305,8 @@ fn postmortem_followups_emission_block(output_path: &str) -> String {
 /// a worker that notices concrete, out-of-scope follow-on work near task
 /// completion surfaces it for the human.
 ///
-/// Teach synchronous proposals, retaining the structured-output fallback.
-fn followups_emission_block(output_path: &str) -> String {
+/// Submit optional follow-on work through the proposal API.
+fn followups_emission_block(output_path: &str, _seam_enabled: bool) -> String {
     let mut out = String::new();
     out.push_str("\n## Optional: surface follow-on work as followups\n\n");
     out.push_str(
@@ -1337,8 +1327,9 @@ fn followups_emission_block(output_path: &str) -> String {
     out.push_str(
         "Do NOT call this at all if you have no followups — never calling it means \"no followups\", which is the normal case. Calling it does not block this PR — it upserts into the originating task's followup group for the human to review; task creation still requires the human's own batch-accept gesture.\n\n",
     );
+    // Remote composition relocates this embedded path even for proposal-only guidance.
     out.push_str(&format!(
-        "As a fallback only (e.g. if `\"$BOSS_BIN\" propose` is unreachable), you may instead **write** a JSON array to this exact file (also exported as `$BOSS_STRUCTURED_OUTPUT`): `{output_path}`. Each array element is an object with `proposed_name` (required), `proposed_description` (required), `proposed_effort` (optional), `proposed_work_kind` (optional), and `rationale` (optional) — or append a `FOLLOWUPS:` sentinel plus fenced ```json array to your final message. Prefer `\"$BOSS_BIN\" propose followup-task` — it validates synchronously and is visible to the human immediately, instead of waiting until this run completes.\n\n",
+        "The legacy artifact location `{output_path}` (`$BOSS_STRUCTURED_OUTPUT`) is reserved for compatibility. Submit every new follow-up with `propose followup-task`.\n\n",
     ));
     out.push_str(
         "**Phrasing matters:** a `followup-task` proposal is submitted, not filed — task creation still needs a human's batch-accept gesture. If your PR body or summary references one, say \"proposed follow-up `prp_…`\" (the id the command prints on success), never \"filed as a followup\" or \"tracked separately\" — you have no ability to file or track anything directly, and that phrasing would be false.\n",
@@ -1663,6 +1654,7 @@ fn compose_revision_directive(
         out.push_str(
                 "- If a guard, policy, or decision blocks progress, use `\"$BOSS_BIN\" propose blocked --reason \"<specific question>\"` instead of declaring you could not complete.\n",
             );
+
         out.push_str("- Push to the existing parent branch.\n");
         out.push_str("- Before pushing, verify your changes are real with `jj diff -r @`. If the diff is empty and this is NOT a rebase-only revision, stop and explain.\n");
         out.push('\n');
@@ -1671,10 +1663,15 @@ fn compose_revision_directive(
     out.push('\n');
     // Include the escalation section so every revision gate (Bazel, non-Bazel
     // or unresolved) has the blocker syntax, --level sibling verb, and
-    // bootstrap-fallback guidance it references.
-    out.push_str(&worker_escalation_protocol_directive());
-    out.push_str(&deferred_scope_directive());
-    out.push_str(&revision_no_op_completion_directive(slim_worker_brief));
+    // proposal guidance it references.
+    out.push_str(&worker_escalation_protocol_directive(
+        worker_signal_proposals_seam_enabled,
+    ));
+    out.push_str(&deferred_scope_directive(deferred_scope_proposals_seam_enabled));
+    out.push_str(&revision_no_op_completion_directive(
+        worker_signal_proposals_seam_enabled,
+        slim_worker_brief,
+    ));
     out.push_str("The revision's post-push steps remain your responsibility: finish them before your final response; a push or staged PR URL alone does not mean the revision is done. The driver-resolved boundary after that response is the completion handshake.\n");
     if let Some(attempt) = conflict_attempt {
         out.push_str(&compose_conflict_resolution_fragment(
@@ -1893,7 +1890,7 @@ fn conflict_porting_and_stop_conditions(attempt: &ConflictResolution) -> String 
          where it now lives. Preserve the PR's behaviour and every earlier review fix. A resolution \
          that only makes the textual conflict disappear is not enough.\n\n\
          **Effort is not a reason to stop.** If the port is bigger than this attempt's sizing, keep \
-         going and call the effort-escalation proposal command described above. Never exit because the work \
+         going and call the effort-escalation proposal command (`propose effort-escalation`) described above. Never exit because the work \
          is large.\n\n",
     );
     out.push_str("### Stop conditions\n\n");
@@ -2542,6 +2539,9 @@ fn compose_ci_remediation_prompt(
     }
     prompt.push_str(&format!("**Task**: `{}`\n\n", work_item_name(work_item),));
     prompt.push_str(project_terms_directive().trim_start());
+
+    // This bespoke composer returns before the shared worker guidance is appended.
+    prompt.push_str(&worker_escalation_protocol_directive(true));
 
     if crate::work::queue_ci_evidence::queue_ci_verification_required(attempt) {
         prompt.push_str(&compose_queue_ci_fragment(attempt, bazel_workspace, None));

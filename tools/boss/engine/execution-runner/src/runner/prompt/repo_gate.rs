@@ -40,6 +40,7 @@ fn detected_manifests(workspace_path: &Path) -> Vec<&'static str> {
 pub(super) fn non_bazel_gate_text(
     workspace_path: Option<&Path>,
     conflict_resolution: bool,
+    _worker_signal_seam_enabled: bool,
     slim_worker_brief: bool,
 ) -> String {
     let manifests = workspace_path.map(detected_manifests).unwrap_or_default();

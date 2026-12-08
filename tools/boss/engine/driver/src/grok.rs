@@ -179,7 +179,11 @@ const GROK_AGENT_RULES_PREAMBLE_TEMPLATE: &str = agent_rules_preamble!(
      surface, not an interactive prompt mid-run. This does not change the\n\
      genuinely blocking cases above (unsafe, destructive, or irreversible\n\
      actions, or a missing credential) — those remain reasons to stop\n\
-     and emit a blocked marker, not reasons to open an approval UI."
+     and call `\"$BOSS_BIN\" propose blocked --reason \"<blocker>\"`, then\n\
+     `\"$BOSS_BIN\" propose done --outcome blocked --summary \"<blocker>\"`\n\
+     with the documented question flags when a decision is needed. If a\n\
+     proposal is refused, follow its next action; never substitute a printed\n\
+     marker or an interactive approval UI."
 );
 
 // ---------------------------------------------------------------------------
