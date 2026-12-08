@@ -86,16 +86,21 @@ rust_test(
 rust_test(
     name = "service_test",
     size = "small",
-    srcs = ["tests/service.rs"],
+    srcs = [
+        "tests/service.rs",
+        "tests/service/turn_boundary.rs",
+    ],
     crate_root = "tests/service.rs",
     data = [
         "//tools/boss/agent-host:boss-agent-host",
         "//tools/boss/agent-host:boss-agent-host-scripted-child",
+        "//tools/boss/claude-agent-acp:turn_boundary_agent",
     ],
     edition = "2024",
     env = {
         "BOSS_AGENT_HOST_TEST_BIN": "$(rootpath //tools/boss/agent-host:boss-agent-host)",
         "BOSS_AGENT_HOST_TEST_CHILD": "$(rootpath //tools/boss/agent-host:boss-agent-host-scripted-child)",
+        "BOSS_TURN_BOUNDARY_AGENT": "$(rootpath //tools/boss/claude-agent-acp:turn_boundary_agent)",
     },
     proc_macro_deps = all_crate_deps(
         proc_macro = True,

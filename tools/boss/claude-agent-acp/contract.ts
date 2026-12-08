@@ -11,9 +11,8 @@ import {
 } from "./context-window.js";
 import { AcpToolCallRenderer } from "./tool-calls/renderer.js";
 import { ToolCallFieldTracker } from "./tool-calls/field-tracker.js";
-import { Pushable } from "./utils.js";
 import { ClaudeAcpAgent, taskNotificationDuration } from "./v1/acp-agent.js";
-import { SessionBackgroundWork } from "./v1/background-work.js";
+import { makeLiveFixture } from "./session-fixture.js";
 
 const renderer = AcpToolCallRenderer.for({
   _meta: { jetbrains: { air: { version: 1, nativeSubagentSessions: true } } },
@@ -578,159 +577,6 @@ console.log("PASS: replay uses persisted launch input and keeps missing input un
 // - Fallback result.modelUsage.contextWindow tagged context_window, then upgraded by late getContextUsage
 // - Mid-session model switch clears stale limit and publishes new model's limit (or 0 on failure)
 {
-  type UsageEvent = Extract<AcpSessionNotification["update"], { sessionUpdate: "usage_update" }>;
-
-  function makeLiveFixture(
-    getContextUsage: (opts?: { detail?: "summary" | "full" }) => Promise<unknown>,
-  ) {
-    const updates: AcpSessionNotification[] = [];
-    const input = new Pushable<{ uuid: string; message: unknown }>();
-    const stream = new Pushable<Record<string, unknown>>();
-    const models = {
-      currentModelId: "claude-opus-4-6",
-      availableModels: [
-        { modelId: "claude-opus-4-6", name: "Claude Opus", description: "Capable" },
-        { modelId: "claude-haiku-4-5", name: "Claude Haiku", description: "Fast" },
-      ],
-    };
-    const agent = new ClaudeAcpAgent(
-      {
-        sessionUpdate: async (notification: AcpSessionNotification) => {
-          updates.push(notification);
-        },
-      } as unknown as ConstructorParameters<typeof ClaudeAcpAgent>[0],
-      { log() {}, error() {} },
-    );
-    (agent as unknown as { authStatus: Record<string, unknown> }).authStatus = {
-      useSettings() {},
-      async probe() {},
-      async publishSessionAccount() {},
-      changed() {},
-    };
-    const streamIter = stream[Symbol.asyncIterator]();
-    const query = Object.assign(stream, {
-      next: () => streamIter.next(),
-      initializationResult: async () => ({ models: [] }),
-      setModel: async () => {},
-      setPermissionMode: async () => {},
-      supportedCommands: async () => [],
-      mcpServerStatus: async () => [],
-      setMcpServers: async () => ({ added: [], removed: [], errors: {} }),
-      applyFlagSettings: async () => {},
-      getContextUsage,
-      getSettings: async () => ({ applied: {} }),
-      close: () => stream.end(),
-      interrupt: async () => undefined,
-    });
-    const sessionRecord: Record<string, unknown> = {
-      query,
-      input,
-      cancelled: false,
-      resumedFromHistory: false,
-      cwd: "/tmp",
-      settingsManager: {
-        getCwd: () => "/tmp",
-        getSettings: () => ({}),
-        getCompactionSettings: () => ({ env: {} }),
-        getShowClearContextOnPlanAccept: () => false,
-        getApiKeyHelper: () => undefined,
-        getManagedDeniedModels: () => [],
-        getModelSelectionSettings: () => ({}),
-      },
-      titles: {
-        onPrompt() {},
-        onPromptQueued() {},
-        onAssistantText() {},
-        reset() {},
-        async onTurnEnd() {},
-        async setExplicitTitle() {},
-        async publishCurrent() {},
-        rememberStoredTitle() {},
-      },
-      accumulatedUsage: {
-        inputTokens: 0,
-        outputTokens: 0,
-        cachedReadTokens: 0,
-        cachedWriteTokens: 0,
-      },
-      accumulatedModelUsage: {},
-      lastModelUsageReading: {},
-      modes: {
-        currentModeId: "default",
-        availableModes: [{ id: "default", name: "Default", description: "Standard" }],
-      },
-      models: structuredClone(models),
-      modelInfos: models.availableModels.map((m) => ({
-        value: m.modelId,
-        displayName: m.name,
-        description: m.description,
-        supportsEffort: true,
-        supportedEffortLevels: ["low", "medium", "high"],
-      })),
-      configOptions: [
-        {
-          id: "model",
-          name: "Model",
-          type: "select",
-          category: "model",
-          currentValue: "claude-opus-4-6",
-          options: models.availableModels.map((m) => ({
-            value: m.modelId,
-            name: m.name,
-            description: m.description,
-          })),
-        },
-        {
-          id: "mode",
-          name: "Mode",
-          type: "select",
-          category: "mode",
-          currentValue: "default",
-          options: [{ value: "default", name: "Default", description: "Standard" }],
-        },
-      ],
-      agents: [],
-      currentAgent: "default",
-      fastModeEnabled: false,
-      ultracodeEnabled: false,
-      ultracodeWorkflowsEnabled: false,
-      abortController: new AbortController(),
-      emitRawSDKMessages: false,
-      forwardSubagentText: false,
-      contextWindowSize: 0,
-      contextWindowAuthoritative: false,
-      contextLimitEpoch: 0,
-      providerCacheKey: "default",
-      taskState: new Map(),
-      subagentChecklists: new Set(),
-      toolUseCache: {},
-      emittedToolCalls: new Set(),
-      eagerToolCallSessions: new Map(),
-      liveBackgroundTasks: new Map(),
-      background: new SessionBackgroundWork("s1"),
-      stopsWorkflowsOnCancel: false,
-      nativeSubagentsByTaskId: new Map(),
-      nativeSubagentTaskIdByToolUseId: new Map(),
-      nativeSubagentParentByToolUseId: new Map(),
-      emittedAssistantText: false,
-      owedTrailingIdles: 0,
-      messageIdToUuid: new Map(),
-      sessionFailureState: { failures: new Map() },
-    };
-    (agent as unknown as { sessions: Record<string, unknown> }).sessions["s1"] = sessionRecord;
-    const usageUpdates = (): UsageEvent[] =>
-      updates
-        .map((n) => n.update)
-        .filter((u): u is UsageEvent => u.sessionUpdate === "usage_update");
-    const refreshInBackground = () =>
-      (
-        agent as unknown as {
-          refreshContextWindowInBackground(id: string, s: unknown): void;
-        }
-      ).refreshContextWindowInBackground("s1", sessionRecord);
-    return { agent, input, stream, updates, usageUpdates, sessionRecord, refreshInBackground };
-  }
-
   async function runTurn(
     f: ReturnType<typeof makeLiveFixture>,
     opts: {
@@ -1089,6 +935,133 @@ console.log("PASS: SDK duration mapping and emitted lifecycle sequences match re
   assert(finished?.sessionUpdate === "subagent_state_update");
   assert.equal(finished.subagentSessionId, resumed);
   console.log("PASS: late launch A completion enriches A while resumed launch B stays running");
+}
+
+// Stale task_notification summaries must not label a later unrelated autonomous turn,
+// while a notification whose own follow-up request follows an owed idle keeps its summary.
+{
+  const f = makeLiveFixture(async () => ({}));
+  await f.agent.initialize({
+    protocolVersion: 1,
+    clientCapabilities: {
+      _meta: {
+        jetbrains: {
+          air: { version: 1, capabilities: ["asyncTasks", "nativeSubagentSessions"] },
+        },
+      },
+    },
+  });
+  const iter = f.input[Symbol.asyncIterator]();
+  let serial = 0;
+  const send = (message: Record<string, unknown>) =>
+    f.sendSdk({ uuid: `nt-${++serial}`, session_id: "s1", ...message });
+  const resultFrame = () => ({
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    duration_ms: 1,
+    duration_api_ms: 1,
+    num_turns: 1,
+    result: "ok",
+    stop_reason: "end_turn",
+    total_cost_usd: 0,
+    usage: { input_tokens: 1, output_tokens: 1 },
+    modelUsage: {},
+  });
+  const runUserPrompt = async (text: string) => {
+    const promptPromise = f.agent.prompt({
+      sessionId: "s1",
+      prompt: [{ type: "text", text }],
+    });
+    const sent = await iter.next();
+    assert(!sent.done);
+    await send({
+      type: "user",
+      uuid: sent.value.uuid,
+      parent_tool_use_id: null,
+      isReplay: true,
+      message: sent.value.message,
+    });
+    await send({ type: "system", subtype: "session_state_changed", state: "running" });
+    await send(resultFrame());
+    await promptPromise;
+  };
+  const autonomousSpawns = () =>
+    f.updates
+      .map((e) => e.update)
+      .filter(
+        (
+          u,
+        ): u is Extract<
+          AcpSessionNotification["update"],
+          { sessionUpdate: "async_task_spawned" }
+        > => u.sessionUpdate === "async_task_spawned" && u.taskType === "turn",
+      );
+
+  // Case 1: Transcript-only notification before a user prompt is discarded when the prompt activates.
+  await runUserPrompt("first");
+  await send({
+    type: "system",
+    subtype: "task_notification",
+    task_id: "bg-1",
+    status: "completed",
+    summary: "stale summary from transcript-only wake",
+  });
+  await send({ type: "system", subtype: "session_state_changed", state: "idle" });
+  await runUserPrompt("second");
+  await send({ type: "system", subtype: "session_state_changed", state: "idle" });
+  await send({ type: "system", subtype: "status", status: "requesting" });
+  assert.equal(autonomousSpawns().length, 1);
+  assert.equal(
+    autonomousSpawns().at(-1)?.description,
+    "Claude Code started a turn without a prompt.",
+  );
+  await send({ ...resultFrame(), origin: { kind: "task-notification" } });
+  await send({ type: "system", subtype: "session_state_changed", state: "idle" });
+
+  // Case 2: Transcript-only notification followed by an un-owed idle is discarded when the cycle ends.
+  await send({ type: "system", subtype: "session_state_changed", state: "running" });
+  await send({
+    type: "system",
+    subtype: "task_notification",
+    task_id: "bg-2",
+    status: "completed",
+    summary: "stale summary ended by idle",
+  });
+  await send({ type: "system", subtype: "session_state_changed", state: "idle" });
+  await send({ type: "system", subtype: "status", status: "requesting" });
+  assert.equal(autonomousSpawns().length, 2);
+  assert.equal(
+    autonomousSpawns().at(-1)?.description,
+    "Claude Code started a turn without a prompt.",
+  );
+  await send({ ...resultFrame(), origin: { kind: "task-notification" } });
+  await send({ type: "system", subtype: "session_state_changed", state: "idle" });
+
+  // Case 3: Notification whose own follow-up request starts after an owed idle keeps its summary.
+  await runUserPrompt("third");
+  await send({
+    type: "system",
+    subtype: "task_notification",
+    task_id: "bg-3",
+    status: "completed",
+    summary: "follow-up summary preserved across owed idle",
+  });
+  await send({ type: "system", subtype: "session_state_changed", state: "idle" });
+  await send({ type: "system", subtype: "session_state_changed", state: "running" });
+  await send({ type: "system", subtype: "status", status: "requesting" });
+  assert.equal(autonomousSpawns().length, 3);
+  assert.equal(
+    autonomousSpawns().at(-1)?.description,
+    "follow-up summary preserved across owed idle",
+  );
+  await send({ ...resultFrame(), origin: { kind: "task-notification" } });
+  await send({ type: "system", subtype: "session_state_changed", state: "idle" });
+
+  f.stream.end();
+  console.log(
+    "PASS: stale notification summaries are discarded across prompts and un-owed idles while follow-ups keep theirs",
+  );
 }
 
 process.exit(0);

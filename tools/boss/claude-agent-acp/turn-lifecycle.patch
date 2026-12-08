@@ -1,0 +1,122 @@
+diff --git a/src/async-tasks.ts b/src/async-tasks.ts
+--- a/src/async-tasks.ts
++++ b/src/async-tasks.ts
+@@ -410,6 +410,7 @@
+ 
+   async finishAll(state: Extract<AsyncTaskState, "failed" | "stopped">): Promise<void> {
+     this.autonomousTurn = undefined;
++    this.lastNotificationSummary = undefined;
+     const errors: unknown[] = [];
+     for (const task of this.tasks.values()) {
+       if ((task.announced || task.held) && !task.ignored && !isTerminal(task.state)) {
+@@ -519,6 +520,11 @@
+     this.autonomousTurn = undefined;
+     await this.finish(task, state, undefined, "event");
+   }
++
++  /** Discards a pending notification summary once it can no longer describe the next cycle. */
++  clearNotificationSummary(): void {
++    this.lastNotificationSummary = undefined;
++  }
+ 
+   /** Whether the task stands for an autonomous turn, which a stop interrupts. */
+   isAutonomousTurn(taskId: string): boolean {
+diff --git a/src/v1/acp-agent.ts b/src/v1/acp-agent.ts
+--- a/src/v1/acp-agent.ts
++++ b/src/v1/acp-agent.ts
+@@ -3598,6 +3598,7 @@
+       // while the corrective level is still in flight, and they interact
+       // with no tasks — a later real turn still bounds growth.
+       if (!turn.isLocalOnlyCommand) {
++        asyncTasks.clearNotificationSummary();
+         for (const [taskId, record] of session.liveBackgroundTasks) {
+           if (!record.endedPerLevel) {
+             continue;
+@@ -4656,7 +4657,7 @@
+               // CLIs 2.1.307+ (capability lifecycle_wakeup_source_v1) mark a
+               // command that a scheduler fire started. With no prompt of ours
+               // open, it starts an autonomous turn: name the fire as its cause,
+-              // whether `session_state_changed` already opened the task or not.
++              // whether a model request already opened the task or not.
+               const cause = scheduledFireCause(frame);
+               if (cause && asyncTasks.enabled && noTurnOwnsCycle()) {
+                 await asyncTasks.autonomousTurnStarted(cause);
+@@ -4764,9 +4765,8 @@
+ 
+         this.startAutonomousCycle(params.sessionId, session, message);
+ 
+-        // From CLI 2.1.270 the state stays `running` while background agents
+-        // run, so a turn that their notification starts has no `running`
+-        // transition. Its first output with no prompt open starts its task.
++        // A CLI without request status events opens the autonomous turn task
++        // at the cycle's first root output when no prompt owns the cycle.
+         if (
+           asyncTasks.enabled &&
+           !asyncTasks.autonomousTurnOpen &&
+@@ -4886,7 +4886,15 @@
+                   // The stopped work's tail has drained, as at activation.
+                   compaction.resume();
+                 }
+-                if (message.status === "requesting") session.modelRequestSinceResult = true;
++                if (message.status === "requesting") {
++                  session.modelRequestSinceResult = true;
++                  // A request is real model work. Session-wide `running` also
++                  // covers transcript-only task notifications and background
++                  // subagents, neither of which promises a root turn result.
++                  if (asyncTasks.enabled && noTurnOwnsCycle()) {
++                    await asyncTasks.autonomousTurnStarted();
++                  }
++                }
+                 if (message.status === "compacting") {
+                   await compaction.start(message.uuid);
+                 } else if (message.compact_result === "success") {
+@@ -4965,18 +4973,10 @@
+                 sessionIndex.noteSessionState(session, previousState, message.state);
+                 if (message.state === "running") this.sessionIndex.onTurnStarted(params.sessionId);
+                 this.sessionIndex.onOwnSessionChanged(params.sessionId);
+-                // With no prompt active or queued, the agent runs a turn of
+-                // its own, for example for a task notification. The client
+-                // sees it as an async task (see autonomousTurnStarted).
+-                if (
+-                  asyncTasks.enabled &&
+-                  message.state === "running" &&
+-                  previousState !== "running" &&
+-                  !session.activeTurn &&
+-                  !firstUnsettledQueuedTurn()
+-                ) {
+-                  await asyncTasks.autonomousTurnStarted();
+-                }
++                // `running` is session activity, not a model-turn boundary.
++                // A transcript-only wake may produce no request or result, so
++                // announce autonomous work at its request (or first output on
++                // older CLIs), never from this state transition alone.
+                 if (
+                   message.state === "running" &&
+                   previousState !== "running" &&
+@@ -5009,7 +5009,8 @@
+                   if (session.owedTrailingIdles === 0) {
+                     if (asyncTasks.autonomousTurnOpen) {
+                       await asyncTasks.autonomousTurnEnded("completed");
+                     }
++                    asyncTasks.clearNotificationSummary();
+                     await closeCycleToolCalls();
+                     this.endAutonomousCycle(params.sessionId);
+                   }
+@@ -5672,12 +5673,11 @@
+             const endsOwnCycle = isAutonomousResult || noTurnOwnsCycle();
+             // A placeholder result (`num_turns: 0`, see below) comes before
+             // the followup that answers it, so the autonomous turn goes on.
+-            if (
+-              endsOwnCycle &&
+-              asyncTasks.autonomousTurnOpen &&
+-              (message.num_turns > 0 || message.is_error)
+-            ) {
+-              await asyncTasks.autonomousTurnEnded(message.is_error ? "failed" : "completed");
++            if (endsOwnCycle && (message.num_turns > 0 || message.is_error)) {
++              if (asyncTasks.autonomousTurnOpen) {
++                await asyncTasks.autonomousTurnEnded(message.is_error ? "failed" : "completed");
++              }
++              asyncTasks.clearNotificationSummary();
+             }
+             const pendingExitPlanModeInterruption = session.pendingExitPlanModeInterruption;
+             const pendingExitPlanContextReset = session.pendingExitPlanContextReset;

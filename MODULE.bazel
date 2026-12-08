@@ -572,6 +572,7 @@ acp_source(
     patch = "//tools/boss/claude-agent-acp:native-launch.patch",
     retry = "//tools/boss/claude-agent-acp:api-retry.ts",
     retry_patch = "//tools/boss/claude-agent-acp:api-retry.patch",
+    turn_lifecycle_patch = "//tools/boss/claude-agent-acp:turn-lifecycle.patch",
 )
 
 http_archive(
