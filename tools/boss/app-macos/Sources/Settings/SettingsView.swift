@@ -27,7 +27,7 @@ struct SettingsView: View {
                 chatModel.refreshEngineHealth()
                 chatModel.refreshDriverTrafficSplit()
                 // Cheap: the engine serves its cache unless the TTL has expired,
-                // so this is not three provider calls per Settings open. It is
+                // so this is not a round of provider calls per Settings open. It is
                 // fire-and-forget either way — the window never waits on it.
                 chatModel.refreshDriverQuota()
             }

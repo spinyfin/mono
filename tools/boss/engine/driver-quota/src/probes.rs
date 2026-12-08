@@ -1,7 +1,8 @@
-//! The three driver probes. One module each, because the three
+//! The Claude, Codex, and Grok quota probes. One module each, because their
 //! mechanisms have nothing in common beyond the trait they implement —
 //! a local slash command, a JSON-RPC handshake, and an HTTPS read.
 //! See the crate doc for the table of what each one does and why.
+//! The Antigravity probe is supplied separately by the composition root.
 
 /// Claude quota probe: `claude -p "/usage" --output-format json`.
 ///

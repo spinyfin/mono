@@ -223,7 +223,7 @@ final class DriverQuotaSectionTests: XCTestCase {
         XCTAssertNil(reading(percent: 3).resetsText(now: Date()))
     }
 
-    /// All three drivers normalise to `resetsAtEpochS` at the engine's parse
+    /// Every driver normalises to `resetsAtEpochS` at the engine's parse
     /// boundary; this view formats every one of them identically. Within the
     /// coming week: weekday name and local time, never the zone name.
     func testResetInstantWithinTheComingWeekUsesWeekdayAndTime() {
