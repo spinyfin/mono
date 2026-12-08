@@ -76,11 +76,12 @@ sudo mkdir -p /Volumes/build-storage/ci-output-bases
 sudo chown brianduff:staff /Volumes/build-storage/ci-output-bases
 ditto /private/var/tmp/bazel_darwin_ci_output_base /Volumes/build-storage/ci-output-bases
 diff -qr /private/var/tmp/bazel_darwin_ci_output_base /Volumes/build-storage/ci-output-bases
-rm -rf /private/var/tmp/bazel_darwin_ci_output_base
+sudo rm -rf /private/var/tmp/bazel_darwin_ci_output_base
 ln -s /Volumes/build-storage/ci-output-bases /private/var/tmp/bazel_darwin_ci_output_base
+chown -h brianduff:staff /private/var/tmp/bazel_darwin_ci_output_base
 ```
 
-Create the symlink as `brianduff` with no `sudo` (`/private/var/tmp` is world-writable with the sticky bit). If `sudo` is ever used for that path, follow it with `sudo chown -h brianduff:staff /private/var/tmp/bazel_darwin_ci_output_base` so `chown` updates the symlink itself (`-h`) rather than following it to the target.
+`sudo rm -rf` is kept on the removal line because Bazel output bases contain read-only directories that an unprivileged `rm -rf` cannot unlink. Create the symlink as `brianduff` with no `sudo` (`/private/var/tmp` is world-writable with the sticky bit), then run `chown -h brianduff:staff` so the symlink's group is `staff` rather than `wheel` inherited from `/private/var/tmp` (`-h` updates the symlink itself rather than following it to the target; prefix with `sudo` if the symlink was created as `root`).
 
 Verify ownership on both the symlink and the SSD target directory, and run a Bazel command as `brianduff` from a `mono` checkout that writes to the output base:
 
