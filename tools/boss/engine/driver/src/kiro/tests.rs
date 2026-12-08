@@ -1982,3 +1982,21 @@ async fn python_gate_rejects_fabricated_ergo_effort_level() {
     assert_eq!(manifest.expected_effort, None);
     assert_python_gate_rejects(&control, &manifest, "offers no effort levels");
 }
+
+#[test]
+fn runtime_auth_expiry_is_permanent_and_diagnostic_has_login_remedy() {
+    let driver = KiroDriver::default();
+    // Authored runtime errors after a successful turn, not a signed-out preflight.
+    for error in [
+        "token has expired",
+        "refresh token expired",
+        "expired token",
+        "re-authenticate",
+    ] {
+        let output = format!("turn completed successfully\n{{\"level\":\"error\",\"message\":\"{error}\"}}");
+        assert_eq!(driver.classify_error(&output), WorkerErrorClass::Permanent, "{output}");
+        let diagnostic = classify_preflight_output(&output);
+        assert_eq!(diagnostic.kind, KiroPreflightFailureKind::LoginMissingOrExpired);
+        assert!(diagnostic.message.contains("kiro-cli login"), "{diagnostic}");
+    }
+}

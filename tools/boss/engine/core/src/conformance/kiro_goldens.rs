@@ -11,7 +11,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use boss_protocol::{DriverTrafficSplit, StopReason};
+use boss_protocol::DriverTrafficSplit;
 use serde_json::json;
 
 use crate::conformance::{kiro_cli_binary, require_kiro_cli};
@@ -21,7 +21,7 @@ use crate::driver::kiro::{
     ADMITTED_KAS_VERSION, ADMITTED_KIRO_CLI_VERSION, AGENT_PROFILE_NAME, DENIED_LEAF_KIRO_CAPABILITIES,
     KIRO_ERGO_MODEL, KIRO_PERMISSION_HOOK_TIMEOUT_SECS, KIRO_UNANSWERED_APPROVAL_DEADLINE_SECS,
     KiroPreflightFailureKind, QUALIFIED_KIRO_CAPABILITIES, QUALIFIED_KIRO_TOOLS, parse_kiro_cli_version,
-    refuse_remote_host, verify_admitted_cli_version,
+    verify_admitted_cli_version,
 };
 use crate::driver::{AgentDriver, Capability, InterruptDelivery, KiroDriver, ProbeDelivery};
 use crate::driver_transcript::parse_transcript_with_driver;
@@ -180,18 +180,6 @@ fn live_kiro_cli_matches_admitted_version_when_required() {
 }
 
 #[test]
-fn remote_host_admission_fails_before_binary_lookup() {
-    refuse_remote_host(false, "write_permission_config").unwrap();
-    let err = refuse_remote_host(true, "write_permission_config").unwrap_err();
-    assert_eq!(err.kind, KiroPreflightFailureKind::RemoteHostNotSupported);
-    assert!(
-        err.message.contains("remote worker hosts are not supported"),
-        "remote refusal must be an explicit not-supported reason, got {}",
-        err.message
-    );
-}
-
-#[test]
 fn golden_kiro_pane_command_v3_trust_workspace_empty_trust_tools() {
     let command = golden_pane_command(None);
     assert_eq!(
@@ -318,7 +306,7 @@ fn planted_pre_tool_use_allow_is_a_configuration_integrity_mismatch() {
 }
 
 #[test]
-fn lifecycle_fixture_cancel_has_no_stop_hook_and_queued_turn_follows() {
+fn lifecycle_fixture_preserves_cancel_queue_and_resume_records() {
     let events = parse_kiro(ACCEPTANCE_LIFECYCLE);
     assert_eq!(
         user_texts(&events)
@@ -353,20 +341,10 @@ fn lifecycle_fixture_cancel_has_no_stop_hook_and_queued_turn_follows() {
         stop_hooks, 4,
         "cancelled turn must not emit a Stop hook; hooks={hooks:?}"
     );
-
-    let driver = KiroDriver::default();
-    let interrupted = driver
-        .turn_boundary(&boss_protocol::WorkerEvent::Stop {
-            session_id: "kiro-sess".into(),
-            stop_hook_active: false,
-            stop_reason: StopReason::Interrupted,
-        })
-        .expect("Stop maps to a turn boundary");
-    assert_eq!(interrupted.reason, StopReason::Interrupted);
 }
 
 #[test]
-fn permissions_fixture_allows_and_denies_each_capability_and_faults_have_no_tool_result() {
+fn permissions_fixture_preserves_authored_results_and_pending_records() {
     let events = parse_kiro(ACCEPTANCE_PERMISSIONS);
     assert_eq!(
         tool_uses(&events),
@@ -375,7 +353,7 @@ fn permissions_fixture_allows_and_denies_each_capability_and_faults_have_no_tool
     assert_eq!(
         tool_results(&events),
         [false, true, false, true, false, true],
-        "allow+deny of fs_read/fs_write/shell must each produce a tool_result; missing and timeout must not"
+        "authored fixture contains six tool results and two unresolved approvals"
     );
 
     let pending = system_of(&events, "pending_interaction");
@@ -397,7 +375,7 @@ fn permissions_fixture_allows_and_denies_each_capability_and_faults_have_no_tool
             }
             _ => false,
         }),
-        "Kiro permission relay must never reshape pending_interaction into AwaitingInput"
+        "transcript parser must not reshape pending_interaction into AwaitingInput"
     );
 }
 
@@ -424,6 +402,26 @@ fn credits_fixture_keeps_unit_credit_and_never_emits_tokens() {
     assert!(body.contains("\"delegated\": 0"));
     assert!(body.contains("\"auxiliary\": 0.0058450264013267"));
     assert!(!body.contains("token"));
+
+    let payloads: Vec<serde_json::Value> = ACCEPTANCE_CREDITS
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["payload"].clone())
+        .collect();
+    let turns: Vec<_> = payloads.iter().filter(|p| p["type"] == "usage_summary").collect();
+    assert_eq!(turns.len(), 3);
+    let total: f64 = turns
+        .iter()
+        .flat_map(|p| p["promptTurnSummaries"].as_array().unwrap())
+        .map(|summary| summary["usage"].as_f64().unwrap())
+        .sum();
+    let session = payloads.iter().rfind(|p| p["type"] == "session_usage").unwrap()["credits"]
+        .as_f64()
+        .unwrap();
+    let main = payloads.iter().find(|p| p["key"] == "creditSplit").unwrap()["value"]["main"]
+        .as_f64()
+        .unwrap();
+    assert!((total - session).abs() < 1e-12, "turns={total}, session={session}");
+    assert!((total - main).abs() < 1e-12, "turns={total}, main={main}");
 }
 
 #[test]

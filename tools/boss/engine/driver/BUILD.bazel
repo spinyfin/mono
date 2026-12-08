@@ -306,9 +306,3 @@ filegroup(
     srcs = ["src/kiro/testdata/acceptance-permissions.jsonl"],
     visibility = ["//tools/boss/engine/core:__pkg__"],
 )
-
-filegroup(
-    name = "kiro_acceptance_credits",
-    srcs = ["src/kiro/testdata/acceptance-credits.jsonl"],
-    visibility = ["//tools/boss/engine/core:__pkg__"],
-)
