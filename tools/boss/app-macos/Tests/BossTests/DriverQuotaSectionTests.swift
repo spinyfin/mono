@@ -223,6 +223,19 @@ final class DriverQuotaSectionTests: XCTestCase {
         XCTAssertNil(reading(percent: 3).resetsText(now: Date()))
     }
 
+    func testUnusedFiveHourWindowNeverFormatsAnUnknownResetAs1969() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "America/Chicago")!
+        let now = dateFrom("2026-12-08T12:00:00-06:00")
+        for reset: Int? in [nil, 0] {
+            var r = reading(percent: 0)
+            r.window = .other(minutes: 300)
+            r.resetsAtEpochS = reset
+            XCTAssertEqual(DriverQuotaOutcome.reading(r).headline(checking: false), "0% used")
+            XCTAssertNil(r.resetsText(now: now, calendar: calendar))
+        }
+    }
+
     /// Every driver normalises to `resetsAtEpochS` at the engine's parse
     /// boundary; this view formats every one of them identically. Within the
     /// coming week: weekday name and local time, never the zone name.
