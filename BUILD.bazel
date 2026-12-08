@@ -18,6 +18,14 @@ exports_files(
     ],
 )
 
+exports_files(
+    [
+        ".ci.darwin.startup.bazelrc",
+        ".ci.linux.startup.bazelrc",
+    ],
+    visibility = ["//.buildkite/steps/tests:__pkg__"],
+)
+
 # Consumed by bazel_step_flags_test, which asserts `[tools.checkleft]` and
 # `[tools.checks]` dispatch through `//tools/checkleft:checkleft_opt`.
 exports_files(

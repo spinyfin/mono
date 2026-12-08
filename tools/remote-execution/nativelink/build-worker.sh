@@ -299,13 +299,41 @@ if [[ "$prepare_only" == 1 ]]; then
   exit 0
 fi
 
+# In CI, nativelink-release.sh exports CI_BAZEL_STARTUP_FLAGS. Apply those
+# startup options (SSD output root and 5-minute idle timeout) so this checkout
+# does not start a second Bazel server under ~/.cache/bazel. Relative --bazelrc
+# paths are resolved against the mono checkout this script lives in: this
+# NativeLink tree has no .ci.<os>.startup.bazelrc. Do not pass --config=ci-*;
+# this stays a plain local build. Outside CI (variable unset) the invocation
+# is unchanged.
+nativelink_startup=()
+if [[ -n "${CI_BAZEL_STARTUP_FLAGS:-}" ]]; then
+  _nl_mono_root="$(cd "$script_dir/../../.." && pwd)"
+  # shellcheck source=../../../.buildkite/steps/bazel-startup-flags.sh
+  source "${_nl_mono_root}/.buildkite/steps/bazel-startup-flags.sh"
+  _nl_argv="$(ci_bazel_startup_argv "$_nl_mono_root")"
+  while IFS= read -r _nl_flag; do
+    [[ -n "$_nl_flag" ]] && nativelink_startup+=("$_nl_flag")
+  done <<< "$_nl_argv"
+  unset _nl_mono_root _nl_flag _nl_argv
+fi
+nativelink_bazel() {
+  # CI_REAL_BAZEL bypasses ci-env.sh's execlog PATH shim so this upstream build
+  # writes no mono execution log; fall back to bazel on PATH outside CI.
+  local bazel_bin="${CI_REAL_BAZEL:-}"
+  if [[ -z "$bazel_bin" ]]; then
+    bazel_bin="$(command -v bazel)"
+  fi
+  "$bazel_bin" ${nativelink_startup[@]+"${nativelink_startup[@]}"} "$@"
+}
+
 echo "--- [build-worker] building and running the tests that cover the patches"
 (
   cd "$src"
   # Signing credentials are used only after Bazel has produced the binary.
   unset BOSS_DEVELOPER_ID_P12_BASE64 BOSS_DEVELOPER_ID_P12_PASSWORD
   unset BOSS_CODESIGN_KEYCHAIN_PASSWORD APP_STORE_CONNECT_PRIVATE_KEY
-  bazel test -c opt --remote_download_outputs=toplevel "${patch_tests[@]}" //:nativelink
+  nativelink_bazel test -c opt --remote_download_outputs=toplevel "${patch_tests[@]}" //:nativelink
 )
 
 mkdir -p "$out"
@@ -343,7 +371,7 @@ if [[ "$platform" == "Darwin" ]]; then
     cd "$src"
     unset BOSS_DEVELOPER_ID_P12_BASE64 BOSS_DEVELOPER_ID_P12_PASSWORD
     unset BOSS_CODESIGN_KEYCHAIN_PASSWORD APP_STORE_CONNECT_PRIVATE_KEY
-    bazel build -c opt --remote_download_outputs=toplevel //:nativelink
+    nativelink_bazel build -c opt --remote_download_outputs=toplevel //:nativelink
   )
   restore_developer_id
   stamped_developer_id=0

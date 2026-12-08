@@ -3,6 +3,8 @@ steps:
   - label: ":apple: build and sign NativeLink"
     key: "nativelink-build-darwin"
     command: "bash .buildkite/steps/nativelink-release.sh build darwin-arm64"
+    artifact_paths:
+      - "bazel-execlogs/**/*"
     agents:
       queue: "${BUILDKITE_MACOS_QUEUE:-macos-arm64}"
     concurrency: 1
@@ -13,6 +15,8 @@ steps:
   - label: ":linux: build NativeLink"
     key: "nativelink-build-linux"
     command: "bash .buildkite/steps/nativelink-release.sh build linux-x86_64"
+    artifact_paths:
+      - "bazel-execlogs/**/*"
     agents:
       queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"
       os: linux
@@ -29,6 +33,8 @@ steps:
   - label: ":rocket: roll out NativeLink workers"
     key: "nativelink-deploy"
     command: "bash .buildkite/steps/nativelink-release.sh deploy"
+    artifact_paths:
+      - "bazel-execlogs/**/*"
     depends_on:
       - "nativelink-approve"
       - "nativelink-build-darwin"

@@ -89,6 +89,11 @@ exports_files(
 )
 
 exports_files(
+    ["nativelink/build-worker.sh"],
+    visibility = ["//.buildkite/steps/tests:__pkg__"],
+)
+
+exports_files(
     ["root_fs.py"],
     visibility = [
         "//tools/remote-execution/grafana:__pkg__",
