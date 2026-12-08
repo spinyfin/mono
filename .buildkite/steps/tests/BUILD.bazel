@@ -145,16 +145,23 @@ sh_test(
 # mac-app-build-decide.sh share: the idle time, the per-OS startup rc file
 # when the checkout has one, and that neither script builds its own list.
 # Also that .ci.bazelrc's disk-cache GC idle delay is strictly less than
-# the idle time, so GC can finish before the server exits.
+# the idle time, so GC can finish before the server exits. The NativeLink
+# release step's bazel invocations (mono checkout via ci-env.sh, and the
+# upstream checkout via build-worker.sh) must carry the same output root
+# and idle timeout.
 sh_test(
     name = "bazel_startup_flags_test",
     size = "small",
     srcs = ["bazel_startup_flags_test.sh"],
     data = [
         "//:.ci.bazelrc",
+        "//:.ci.darwin.startup.bazelrc",
+        "//:.ci.linux.startup.bazelrc",
         "//.buildkite/steps:bazel-startup-flags.sh",
         "//.buildkite/steps:ci-env.sh",
         "//.buildkite/steps:mac-app-build-decide.sh",
+        "//.buildkite/steps:nativelink-release.sh",
+        "//tools/remote-execution:nativelink/build-worker.sh",
     ],
 )
 

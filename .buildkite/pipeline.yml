@@ -31,6 +31,8 @@ steps:
   - label: ":package: select NativeLink release"
     if: build.branch == "main" && build.pull_request.id == null && (build.source == "webhook" || build.env("NATIVELINK_RELEASE") == "1")
     command: "bash .buildkite/steps/nativelink-release.sh select"
+    artifact_paths:
+      - "bazel-execlogs/**/*"
     depends_on:
       - "bazel-build-test"
       - "mac-app-build"

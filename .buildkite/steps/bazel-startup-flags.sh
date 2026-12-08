@@ -2,8 +2,8 @@
 # bazel-startup-flags.sh -- the bazel startup options every CI invocation uses.
 #
 # Sourced by ci-env.sh, by mac-app-build-decide.sh (which runs bazel without
-# the rest of ci-env.sh) and by their tests; defines functions only, no side
-# effects.
+# the rest of ci-env.sh), by nativelink/build-worker.sh when CI_BAZEL_STARTUP_FLAGS
+# is set, and by their tests; defines functions only, no side effects.
 #
 # Why one place: Bazel starts a new server, and leaves the old one running for
 # its whole idle time, whenever the startup options differ from those of the
@@ -45,4 +45,38 @@ ci_bazel_startup_flags() {
     flags="$flags --bazelrc=$rc"
   fi
   printf '%s\n' "$flags"
+}
+
+# ci_bazel_startup_argv <mono_root>
+#
+# Prints the words in CI_BAZEL_STARTUP_FLAGS, one per line, with any relative
+# --bazelrc= path rewritten to an absolute path under <mono_root>. The NativeLink
+# release build runs bazel inside an upstream checkout that has no
+# .ci.<os>.startup.bazelrc; Bazel fails on a missing explicit --bazelrc, so the
+# relative path ci-env.sh exported must be resolved against the mono checkout
+# that produced the flags. Prints nothing when CI_BAZEL_STARTUP_FLAGS is unset
+# or empty so a non-CI invocation is unchanged. Fails if a rewritten rc file
+# is missing.
+ci_bazel_startup_argv() {
+  local mono_root="$1" flag rc
+  [[ -n "${CI_BAZEL_STARTUP_FLAGS:-}" ]] || return 0
+  # shellcheck disable=SC2086 # CI_BAZEL_STARTUP_FLAGS is a word list by design.
+  for flag in ${CI_BAZEL_STARTUP_FLAGS}; do
+    case "$flag" in
+      --bazelrc=*)
+        rc="${flag#--bazelrc=}"
+        if [[ "$rc" != /* ]]; then
+          rc="${mono_root%/}/${rc}"
+        fi
+        if [[ ! -f "$rc" ]]; then
+          echo "ci_bazel_startup_argv: --bazelrc file does not exist: ${rc}" >&2
+          return 1
+        fi
+        printf '%s\n' "--bazelrc=${rc}"
+        ;;
+      *)
+        printf '%s\n' "$flag"
+        ;;
+    esac
+  done
 }

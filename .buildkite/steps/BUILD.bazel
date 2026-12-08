@@ -4,7 +4,10 @@
 # execlog_config_test see every script that might source ci-env.sh.
 exports_files(
     ["nativelink-release.sh"],
-    visibility = ["//tools/remote-execution:__pkg__"],
+    visibility = [
+        "//.buildkite/steps/tests:__pkg__",
+        "//tools/remote-execution:__pkg__",
+    ],
 )
 
 exports_files(
