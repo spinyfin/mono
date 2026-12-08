@@ -60,6 +60,7 @@ MACOS_SIGNING_IDENTIFIER="com.brianduff.nativelink"
 PATCHES=(
   "macos-clonefile-executables.patch macos-clonefile Darwin worker"
   "stale-entry-recovery.patch stale-entry Darwin,Linux worker"
+  "local-network-probe.patch local-network Darwin worker"
   "compressed-upload-restart.patch compressed-restart Linux hub"
   "duration-histogram-buckets.patch duration-buckets Linux hub"
 )
@@ -243,6 +244,10 @@ diff --git a/BUILD.bazel b/BUILD.bazel
          ":nativelink_lib",
          "//nativelink-config",
 EOF
+  if [[ "$platform" == "Darwin" ]]; then
+    python3 -B "$script_dir/release/macos_metadata.py" embed-build "$1/BUILD.bazel" \
+      --plist "$script_dir/macos-worker-info.plist"
+  fi
 }
 
 # The checkout's difference from the pinned commit, as one patch. Comparing
@@ -355,6 +360,7 @@ if [[ "$platform" == "Darwin" ]]; then
     sign-tool "$stage/nativelink" "$MACOS_SIGNING_IDENTIFIER"
   python3 "$script_dir/release/macho_uuid.py" check \
     --signed "$stage/nativelink" --unsigned "$stage/nativelink.unsigned"
+  python3 -B "$script_dir/release/macos_metadata.py" verify "$stage/nativelink"
   (cd "$stage" && shasum -a 256 nativelink > nativelink.sha256)
 else
   (cd "$stage" && sha256sum nativelink > nativelink.sha256)

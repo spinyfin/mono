@@ -40,7 +40,7 @@ case "${1:-}" in
     [[ "$actual" == "$target" ]] || { echo 'Wrong NativeLink build platform' >&2; exit 1; }
     # The patched-source key gives each recipe its own persistent checkout;
     # ordinary Bazel action caches remain enabled across releases.
-    recipe="$(python3 -c 'import hashlib,pathlib,sys; p=pathlib.Path(sys.argv[1]); h=hashlib.sha256(); [h.update(f.read_bytes()) for f in [p/"build-worker.sh", *sorted((p/"patches").glob("*.patch"))]]; print(h.hexdigest())' "${release}/..")"
+    recipe="$(python3 -c 'import hashlib,pathlib,sys; p=pathlib.Path(sys.argv[1]); h=hashlib.sha256(); [h.update(f.read_bytes()) for f in [p/"build-worker.sh", p/"macos-worker-info.plist", p/"release/macos_metadata.py", *sorted((p/"patches").glob("*.patch"))]]; print(h.hexdigest())' "${release}/..")"
     source_dir="${HOME}/.cache/nativelink-release/${target}/${recipe}"
     binaries="${repo}/nativelink-build/${version}/${target}"
     mkdir -p "$(dirname "$source_dir")" "$binaries"

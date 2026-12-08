@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.brianduff.nativelink</string>
+    <key>CFBundleName</key>
+    <string>nativelink</string>
+    <key>CFBundleVersion</key>
+    <string>1.8.6</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>NativeLink connects to the build hub on your local network to receive build work and transfer build inputs and outputs.</string>
+</dict>
+</plist>

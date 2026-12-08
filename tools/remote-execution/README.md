@@ -173,7 +173,7 @@ Measured on 2026-11-22 against a hub with this `hub.json5` and three workers on 
 Every host runs NativeLink **1.8.6** (`37f3b206a8e6d55613abae2b18a0665fff24e096`), and the hub and the workers are upgraded together: an older binary rejects fields these configs use, and an older worker does not acknowledge a dispatch, which `dispatch_ack_timeout_s` relies on.
 
 - **The hub** runs that release with `compressed-upload-restart.patch` and `duration-histogram-buckets.patch`, built by `build-worker.sh --role hub` on the hub's own host (the Linux binary links the host's libc). `nativelink --version` prints `nativelink 1.8.6+compressed-restart.duration-buckets`. The workers' two patches are not in it: the hub stages no inputs and has no store to go stale. The upstream release the hub ran until 2026-11-23 is `nativelink-1.8.6-x86_64-unknown-linux-musl.tar.gz` from the [v1.8.6 release](https://github.com/TraceMachina/nativelink/releases/tag/v1.8.6), sha256 `9bad10aa1c11a00fb1544ddd28a5a5ab892cfa42817e96a6cf18f169df7f0472`, which prints `nativelink 1.8.6`; it is what to put back to take the patch out ("Updating the hub's binary").
-- **The workers** run that release with the patches in [`nativelink/patches/`](nativelink/patches/), built from source by `build-worker.sh` on a host of the worker's platform. The script's `PATCHES` list says which patch goes into which platform's binary, and stamps the version from it: a macOS worker reports `nativelink 1.8.6+macos-clonefile.stale-entry` and a Linux worker `nativelink 1.8.6+stale-entry`, so a worker that was given an upstream binary by mistake, or one that is a patch behind, can be told apart. Every worker of a platform runs the same file: compare its sha256 after copying it.
+- **The workers** run that release with the patches in [`nativelink/patches/`](nativelink/patches/), built from source by `build-worker.sh` on a host of the worker's platform. The script's `PATCHES` list says which patch goes into which platform's binary, and stamps the version from it: a macOS worker reports `nativelink 1.8.6+macos-clonefile.stale-entry.local-network` and a Linux worker `nativelink 1.8.6+stale-entry`, so a worker that was given an upstream binary by mistake, or one that is a patch behind, can be told apart. Every worker of a platform runs the same file: compare its sha256 after copying it.
 
 | Patch                                                                                       | Workers         | Why                                                                                                                                       |
 | ------------------------------------------------------------------------------------------- | --------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
@@ -798,7 +798,7 @@ REPO=<checkout>/tools/remote-execution/nativelink
 export BOSS_DEVELOPER_TEAM_ID=<the same ten-character team as Boss>
 bash "$REPO/install-macos-worker.sh" "$HOME/nativelink/nativelink-1.8.6"
 cd ~/nativelink
-./nativelink --version                                    # nativelink 1.8.6+macos-clonefile.stale-entry
+./nativelink --version                                    # nativelink 1.8.6+macos-clonefile.stale-entry.local-network
 copy_if_changed() {
   src=$1 dest=$2 mode=$3
   if [[ -e "$dest" ]] && cmp -s "$src" "$dest"; then

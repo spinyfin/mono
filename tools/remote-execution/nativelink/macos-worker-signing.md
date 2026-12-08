@@ -14,7 +14,7 @@ Boss's app entitlements are empty; its JavaScript adapter has separate JIT excep
 
 Use the same `BOSS_DEVELOPER_ID_APPLICATION` and `BOSS_DEVELOPER_TEAM_ID` as the Boss release, from the trusted release configuration. Never infer the expected team from the incoming worker. [Boss signing setup](../../boss/docs/boss-app-signing.md) describes the certificate and secrets. For a manual build, the certificate/private key may already be in the login keychain, optionally selected by `BOSS_CODESIGN_KEYCHAIN`. Alternatively supply `BOSS_DEVELOPER_ID_P12_BASE64` and `BOSS_DEVELOPER_ID_P12_PASSWORD`; the signer imports them into a temporary keychain and removes it on exit. A missing or unusable identity fails the build with no unsigned replacement output. Never commit these values or share the private key with every worker.
 
-Boss CI reads those same settings from Buildkite secrets via `.buildkite/steps/boss-signing-env.sh`, with the `.p12` required on pool hosts. NativeLink is still a manual build, not a new CI release job. Its Bazel subprocess does not receive the private-key/password variables. Only the build Mac needs signing credentials; the receiving Macs need the expected Team ID and the trusted checkout for verification.
+Boss CI reads those same settings from Buildkite secrets via `.buildkite/steps/boss-signing-env.sh`, with the `.p12` required on pool hosts. The gated [worker release pipeline](release/README.md) also uses this build/signing recipe. Its Bazel subprocess does not receive the private-key/password variables. Only the build Mac needs signing credentials; the receiving Macs need the expected Team ID and the trusted checkout for verification.
 
 ```sh
 # On the signing Mac, after configuring the Boss signing environment:
@@ -82,3 +82,62 @@ plutil -lint "$HOME/Library/LaunchAgents/com.brianduff.nativelink.plist"
 ```
 
 Leave the slot and store-cap settings unchanged. Refresh the [volume probe configuration](../README.md#mac-worker-volume-stalls) with the existing agent bazelrc paths, because it snapshots `NL_WORKER_DATA`. Grant access, bootstrap, and verify actual remote actions and TCC attribution as above. Only after that succeeds, remove the old **internal** `~/nativelink-data/v1.8` copy to reclaim space, after checking the exact path and the active plist. Do not delete either copy while actions are running. If validation fails, boot out and restore the old `NL_WORKER_DATA` value while diagnosing; retain both copies until recovery is verified.
+
+## One-time Local Network access
+
+The worker itself opens LAN connections to `rbe.local:50051` (CAS/client API) and `rbe.local:50061` (worker API). The release health client uses forwarded loopback ports, which does not remove the worker's Local Network permission requirement.
+
+Keep the per-user `com.brianduff.nativelink` LaunchAgent in `gui/501`. On anaplian, macOS 27.2.1, the newly Developer ID–signed worker (team `6ZYE3S7J62`, identifier `com.brianduff.nativelink`, hardened runtime) failed hub connections with errno 65, “No route to host”. A hardware experiment using a throwaway non-Apple TCP probe found:
+
+| Execution context                             | Effective user | Result                                         |
+| --------------------------------------------- | -------------- | ---------------------------------------------- |
+| User LaunchAgent, `gui/501`                   | 501            | Blocked, errno 65                              |
+| System LaunchDaemon                           | root           | Allowed; port 50051 returned `HTTP/1.0 200 OK` |
+| System LaunchDaemon with `UserName=brianduff` | 501            | Blocked, errno 65                              |
+
+Only root escaped this privacy restriction. Running workers as root is rejected, so changing to a user-account LaunchDaemon would not solve it. The selected procedure is one Local Network grant per Mac for the signed worker identity.
+
+Follow the [one-time grant command](release/README.md#one-time-local-network-grant) from your workstation while viewing each Mac's screen. It verifies and executes the signed candidate from the immutable staged release directory, using a temporary LaunchAgent in the worker's GUI domain. Click Allow, then press Enter when requested; success proves that this signed binary can open a TCP connection to the hub. It leaves the production worker running and cleans up the temporary job even when interrupted. A plain SSH child, `nc`, an Apple tool or a separately signed probe cannot prove permission for the worker identity.
+
+Developer ID signing stabilizes the designated requirement across releases: the same team and `com.brianduff.nativelink` identifier should keep the grant, unlike ad-hoc builds whose cdhash identity changes on rebuild. This persistence is an expectation, not a substitute for verification: every rollout checks the actual candidate on every Mac before any drain, with no skip flag and a bounded 15-second retry window. The Local Network prompt and the removable-disk grant above are independent. Future identity changes may need another grant.
+
+### Embedded metadata and unresolved grant persistence
+
+A subsequent on-screen test on anaplian used the signed staged release `33015-d241bc57baf6fd3c06ad14835b17c73c32197081` under a temporary `gui/501` agent. Its worker endpoint deliberately targeted the hub client port, where it could not register. Clicking Allow twice created two additional enabled `nativelink` entries in Local Network settings, yet every connection still failed with errno 65, even after fresh starts. The removable-volume grant worked. Inspection found `Info.plist=not bound` and no `__TEXT,__info_plist`; a separate read-only inspection confirmed a nonzero arm64 LC_UUID. Follow-up inspection on 2026-12-07 identified the cause: macOS looks up the executable LC_UUID before its signing identifier. A UUID previously associated with plain `nativelink` caused Allow to be saved under that stale identifier instead of `com.brianduff.nativelink`. The helper now rejects such UUID collisions before prompting and verifies the exact saved rule after Allow. A separate release change supplies a unique UUID. A process that exits immediately after denial can also disappear before nehelper resolves its identity, so both probe variants and the real candidate retry for at least 15 seconds; Apple tracks that issue as FB16131937 in TN3179.
+
+[Apple TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy) specifies an embedded Info.plist for standalone executables that need a Local Network usage description, and calls out valid signing and unique executable UUIDs. The build recipe now links `macos-worker-info.plist` as `__TEXT,__info_plist` before signing, with the stable bundle identifier, name and usage description. Its full contents are a declared Bazel input; metadata changes also select a new prepared source recipe. Build-time and candidate preflight checks require the metadata and a nonzero arm64 UUID. No entitlement exception or changed service model is involved. This implements Apple's metadata guidance; successful persistent grants still need the hardware comparison below.
+
+### Owner-run identity comparison
+
+This experiment needs a person to click Allow on anaplian. It does not stop, replace or register a production worker. Remove stale plain `nativelink` permission rows when the helper reports them; do not use sudo or treat an enabled settings row as a successful test. The two small binaries use the same TCP code and Developer ID identifier; only the metadata variant links the plist. Both must establish a real connection, and the helper then checks again in a fresh LaunchAgent. If the bare variant fails and the metadata variant succeeds repeatedly, that supports the missing-plist hypothesis. If both fail, preserve the output and settings observations; retain the saved-rule and UUID diagnostics and keep production preflight failing. If both succeed, the missing-plist hypothesis is not isolated by this experiment.
+
+From the repository root on a Mac with the Developer ID signing key available:
+
+```sh
+bazel build --remote_download_outputs=toplevel //tools/remote-execution:local_network_probe_bare //tools/remote-execution:local_network_probe_metadata
+comparison="$(mktemp -d)/local-network-comparison"
+mkdir -p "$comparison/bare" "$comparison/metadata"
+cp bazel-bin/tools/remote-execution/local_network_probe_bare "$comparison/bare/nativelink"
+cp bazel-bin/tools/remote-execution/local_network_probe_metadata "$comparison/metadata/nativelink"
+cp tools/remote-execution/nativelink/release/local_network.py tools/remote-execution/nativelink/release/identity_comparison.py "$comparison/"
+cp tools/boss/installer/sign-boss-app.sh tools/boss/installer/sign-standalone-tool.sh "$comparison/"
+export BOSS_DEVELOPER_TEAM_ID=6ZYE3S7J62
+export BOSS_DEVELOPER_ID_APPLICATION='Developer ID Application: Brian Duff (6ZYE3S7J62)'
+for variant in bare metadata; do
+  bash tools/boss/installer/sign-boss-app.sh sign-tool "$comparison/$variant/nativelink" com.brianduff.nativelink
+  codesign -d -r- -vv "$comparison/$variant/nativelink"
+  xcrun dwarfdump --uuid "$comparison/$variant/nativelink"
+done
+ssh -o StrictHostKeyChecking=yes brianduff@anaplian 'mkdir -p /Users/brianduff/nativelink/network-comparison'
+scp -o StrictHostKeyChecking=yes -r "$comparison/." brianduff@anaplian:/Users/brianduff/nativelink/network-comparison/
+```
+
+Check that both designated requirements contain the same identifier and team and both UUIDs are nonzero and distinct. From the workstation, while viewing anaplian's screen, run these individually and save each terminal result (a failed bare run is expected evidence, not a reason to skip the metadata run):
+
+```sh
+ssh -t -o StrictHostKeyChecking=yes brianduff@anaplian 'python3 -B /Users/brianduff/nativelink/network-comparison/identity_comparison.py bare --team 6ZYE3S7J62'
+ssh -t -o StrictHostKeyChecking=yes brianduff@anaplian 'python3 -B /Users/brianduff/nativelink/network-comparison/identity_comparison.py metadata --team 6ZYE3S7J62'
+ssh -t -o StrictHostKeyChecking=yes brianduff@anaplian 'python3 -B /Users/brianduff/nativelink/network-comparison/identity_comparison.py metadata --team 6ZYE3S7J62'
+```
+
+Record whether a prompt appears each time, whether it creates another settings entry, and whether the command reports two successful connections with exit status zero. The comparison helper deliberately permits the bare test fixture; it is separate from production preflight, which always checks the candidate's signature, metadata and connection. Finally build/stage the actual signed NativeLink release and run the [grant helper](release/README.md#one-time-local-network-grant) twice against that exact candidate. Both runs must succeed; fixture success alone is not sufficient. Subsequent real signed releases must continue passing the normal preflight to demonstrate persistence across releases.
