@@ -1,6 +1,6 @@
 //! Post-hoc audit of a queue-side CI-fix `delivered` or `blocked` declaration. The
-//! declaration gate is purely local (it runs on the termination path), so the
-//! facts it cannot check without GitHub are checked here, off that path:
+//! declaration gate accepts exact local runs or a fresh engine-verified CI
+//! result. Local claims and queue receipts still need this later GitHub audit:
 //! the verified head is the PR's head and contains the stated `main_sha`, and
 //! an unchanged-head requeue receipt names a live queue entry at that head.
 //! A contradiction files the flagged attention; it never reverses completion.

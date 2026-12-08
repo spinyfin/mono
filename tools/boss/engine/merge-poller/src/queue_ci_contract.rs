@@ -36,6 +36,59 @@ impl ContractFetcher for ProviderFetcher {
     }
 }
 
+#[async_trait::async_trait]
+impl boss_work_db::queue_ci_success::QueueCiJobVerifier for ProviderFetcher {
+    async fn verify_job(&self, url: &str, job_key: &str, verified_head_sha: &str) -> Result<()> {
+        let build = boss_ci_log_reader::fetch_buildkite_build("bk", url).await?;
+        verify_passed_step(&build, url, job_key, verified_head_sha)
+    }
+}
+
+fn verify_passed_step(
+    build: &boss_ci_log_reader::BuildkiteBuild,
+    url: &str,
+    job_key: &str,
+    verified_head_sha: &str,
+) -> Result<()> {
+    anyhow::ensure!(
+        build.commit == verified_head_sha,
+        "Buildkite build commit differs from verified head"
+    );
+    let (pipeline, _step) = job_key.split_once('/').context("invalid captured job key")?;
+    anyhow::ensure!(
+        boss_ci_log_reader::parse_buildkite_pipeline_slug(url).as_deref() == Some(pipeline),
+        "CI pipeline differs from captured job"
+    );
+    // Buildkite retains an `if: false` native job as `broken` on PR builds.
+    // Select the branch equivalent before checking every shard of that step.
+    let branch_step_present = build
+        .jobs
+        .iter()
+        .any(|job| job.step_key.as_deref() == Some("mac-app-build-branch") && !job.retry.superseded);
+    let step = boss_engine_storage_values::ci_contract::head_step_key(job_key, branch_step_present)
+        .context("invalid captured job key")?;
+    if let Some((_, id)) = url.split_once('#') {
+        anyhow::ensure!(
+            build.job(id).is_some_and(|job| job.step_key.as_deref() == Some(step)),
+            "CI result links to a different Buildkite step"
+        );
+    }
+    let jobs: Vec<_> = build
+        .jobs
+        .iter()
+        .filter(|job| job.step_key.as_deref() == Some(step) && !job.retry.superseded)
+        .collect();
+    anyhow::ensure!(
+        !jobs.is_empty()
+            && jobs.iter().all(|job| job.outcome.state == "passed"
+                && job.outcome.exit_status == Some(0)
+                && (boss_engine_storage_values::ci_contract::head_status_key(job_key) != "mono/mac-app-build"
+                    || job.command.as_deref() == Some(".buildkite/steps/mac-app-build.sh"))),
+        "Captured Buildkite step {job_key} has not passed in full on the pushed head"
+    );
+    Ok(())
+}
+
 pub(crate) async fn snapshot_with(fetcher: &dyn ContractFetcher, pr_url: &str, encoded_checks: &str) -> Result<String> {
     if encoded_checks == "[]" {
         return Ok(encoded_checks.to_owned());

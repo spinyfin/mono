@@ -1,5 +1,5 @@
 //! Declaration gates for queue failures. These are local checks, deliberately
-//! before terminal writes; neither a green PR head nor prose is verification.
+//! before terminal writes; CI success requires an engine-verified rebased head.
 
 use super::*;
 use boss_protocol::{QueueCiEvidence, RunDoneOutcome, RunDoneProposalPayload};
@@ -9,7 +9,7 @@ pub const EVIDENCE_UNAVAILABLE: &str = r#"
 Evidence-unavailable escalation: if an undeclared job has no accepted evidence command, stop as blocked naming the job and its rejected command. Call `"$BOSS_BIN" propose blocked --reason "..."` when worker-signal proposals are enabled; otherwise emit a `[blocked] reason="..."` marker in the final response. This raises attention without a terminal CI verdict. Do not use `propose done --outcome blocked` or `engine ci mark-failed` for this escalation: both still require verification evidence.
 "#;
 
-pub const REQUIRED: &str = "Merge-queue CI verification required: fetch origin, rebase the PR onto current origin/main, and run every command in each failed job's captured verification contract (BOSS_CI_VERIFICATION.json). For jobs without a declaration, the engine accepts as evidence: a Bazel build/test of the job's targets (the full job invocation for whole-job failures), `checkleft run` for a lint job, or the job's own npm/pnpm/yarn invocation. Cargo, go, make, and other undocumented invocations are not evidence; if the job is none of those and has no declaration, call `\"$BOSS_BIN\" propose blocked --reason \"<job and rejected command>\"` when worker-signal proposals are enabled, otherwise emit a `[blocked] reason=\"<job and rejected command>\"` marker. This escalation raises attention without a CI verdict; do not use `propose done --outcome blocked` or `engine ci mark-failed`, which still require evidence. Supply --queue-ci-evidence-file with main_sha, verified_head_sha, queue_sha, queue_base_sha and successful runs (check_name, source_url, command, exit_code, output, coverage). Workers hand both changed and unchanged heads to the engine whenever merge-request history exists, including withdrawn requests; no queue receipt is required for this handoff. Only legacy attempts without request history require queue_entry_id and queue_entry_enqueued_at from their enqueuePullRequest receipt. PR-head checks or isolated un-rebased reruns are not evidence. This gate does not expire; continue verification before declaring failure.";
+pub const REQUIRED: &str = "Merge-queue CI verification required: fetch origin, rebase the PR onto current origin/main, and either deliver with engine-verified passing head CI or run every command in each failed job's captured verification contract (BOSS_CI_VERIFICATION.json). For jobs without a declaration, the engine accepts as evidence: a Bazel build/test of the job's targets (the full job invocation for whole-job failures), `checkleft run` for a lint job, or the job's own npm/pnpm/yarn invocation. Cargo, go, make, and other undocumented invocations are not evidence; if the job is none of those and has no declaration, call `\"$BOSS_BIN\" propose blocked --reason \"<job and rejected command>\"` when worker-signal proposals are enabled, otherwise emit a `[blocked] reason=\"<job and rejected command>\"` marker. This escalation raises attention without a CI verdict; do not use `propose done --outcome blocked` or `engine ci mark-failed`, which still require evidence. Supply --queue-ci-evidence-file with main_sha, verified_head_sha, queue_sha, queue_base_sha and successful runs (check_name, source_url, command, exit_code, output, coverage). Workers hand both changed and unchanged heads to the engine whenever merge-request history exists, including withdrawn requests; no queue receipt is required for this handoff. Only legacy attempts without request history require queue_entry_id and queue_entry_enqueued_at from their enqueuePullRequest receipt. For delivered proposals, the engine can instead verify that every captured job passes on the pushed head containing current origin/main. Targeted Bazel runs covering failing targets and touched packages may accompany this CI proof instead of local //... sweeps; runs may be empty when CI covers every job. Old-head checks, worker claims of green CI and isolated un-rebased reruns are not evidence. This gate does not expire; continue verification before declaring failure.";
 
 pub fn queue_ci_verification_required(attempt: &CiRemediation) -> bool {
     // A Trunk construction rejection with no failing build is a conflict or
@@ -210,6 +210,15 @@ pub(crate) fn validate_give_up(
 }
 
 fn validate_evidence(attempt: &CiRemediation, evidence: &QueueCiEvidence) -> Result<()> {
+    validate_evidence_with_ci(attempt, evidence, None)
+}
+
+fn validate_evidence_with_ci(
+    attempt: &CiRemediation,
+    evidence: &QueueCiEvidence,
+    verified_ci: Option<&super::queue_ci_success::VerifiedQueueCi>,
+) -> Result<()> {
+    let ci_passed = verified_ci.is_some_and(|ci| ci.covers(attempt, evidence));
     for sha in [
         &evidence.main_sha,
         &evidence.verified_head_sha,
@@ -230,7 +239,7 @@ fn validate_evidence(attempt: &CiRemediation, evidence: &QueueCiEvidence) -> Res
         );
     }
     anyhow::ensure!(
-        !evidence.runs.is_empty(),
+        !evidence.runs.is_empty() || ci_passed,
         "{REQUIRED} No verification results supplied."
     );
     let checks: Vec<serde_json::Value> = serde_json::from_str(&attempt.failed_checks).unwrap_or_default();
@@ -280,6 +289,9 @@ fn validate_evidence(attempt: &CiRemediation, evidence: &QueueCiEvidence) -> Res
             let required: Vec<boss_engine_storage_values::ci_contract::RequiredRun> =
                 serde_json::from_value(contract.clone())?;
             boss_engine_storage_values::ci_contract::validate_contract(&required)?;
+            if ci_passed {
+                continue;
+            }
             let runs: Vec<_> = evidence
                 .runs
                 .iter()
@@ -291,6 +303,9 @@ fn validate_evidence(attempt: &CiRemediation, evidence: &QueueCiEvidence) -> Res
                     .all(|required| runs.iter().any(|r| r.command.trim() == required.command.trim())),
                 "{REQUIRED} Missing or mismatched declared command for {name} (job {job_key})."
             );
+            continue;
+        }
+        if ci_passed {
             continue;
         }
         let needs = job_needs(name);
@@ -393,6 +408,7 @@ pub(crate) fn validate_declaration(
     conn: &Connection,
     execution_id: &str,
     payload: &RunDoneProposalPayload,
+    verified_ci: Option<&super::queue_ci_success::VerifiedQueueCi>,
 ) -> Result<()> {
     let Some(attempt) = attempt_for_execution(conn, execution_id)? else {
         return Ok(());
@@ -409,7 +425,11 @@ pub(crate) fn validate_declaration(
         }
         return Ok(());
     }
-    validate(&attempt, payload.queue_ci_evidence.as_ref())?;
+    validate_evidence_with_ci(
+        &attempt,
+        payload.queue_ci_evidence.as_ref().context(REQUIRED)?,
+        verified_ci.filter(|_| payload.outcome == RunDoneOutcome::Delivered),
+    )?;
     anyhow::ensure!(
         payload.outcome != RunDoneOutcome::NoChangesNeeded,
         "Verified queue recovery is delivered, not no-changes-needed. Re-enqueue the verified head without an empty commit, then declare delivered with the evidence."
@@ -577,6 +597,8 @@ impl WorkDb {
             return Ok(false);
         };
         let payload: RunDoneProposalPayload = serde_json::from_str(&payload)?;
+        // An applied row passed the transactional gate (including any live CI
+        // proof). Do not require that ephemeral proof again during completion.
         Ok(payload.outcome == RunDoneOutcome::Delivered
             && payload
                 .queue_ci_evidence
@@ -584,8 +606,7 @@ impl WorkDb {
                 .is_some_and(|e| e.verified_head_sha == head_sha)
             && attempt_for_execution(&conn, execution_id)?.is_some_and(|a| {
                 boss_engine_storage_values::ci_contract::is_queue_side_failure_kind(a.failure_kind.as_deref())
-            })
-            && validate_declaration(&conn, execution_id, &payload).is_ok())
+            }))
     }
 }
 

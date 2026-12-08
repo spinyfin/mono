@@ -412,6 +412,22 @@ impl WorkDb {
         pid_is_alive: &dyn Fn(Option<i64>) -> bool,
         flags: ProposalApplyFlags,
     ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
+        self.submit_worker_proposal_with_verified_ci(input, guide, pid_is_alive, flags, Ok(None))
+    }
+
+    /// Submit with an engine-observed CI result, obtained before opening a transaction.
+    pub fn submit_worker_proposal_with_verified_ci(
+        &self,
+        input: SubmitWorkerProposalInput<'_>,
+        guide: Option<&Result<super::review_guide_submission::PreparedGuide>>,
+        pid_is_alive: &dyn Fn(Option<i64>) -> bool,
+        flags: ProposalApplyFlags,
+        ci_probe: std::result::Result<Option<&super::queue_ci_success::VerifiedQueueCi>, &str>,
+    ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
+        let (verified_ci, ci_probe_error) = match ci_probe {
+            Ok(proof) => (proof, None),
+            Err(error) => (None, Some(error)),
+        };
         let question_worker = if input.kind == ProposalKind::RunDone {
             let payload: boss_protocol::RunDoneProposalPayload = serde_json::from_str(input.payload_json)?;
             if payload.question.is_some() {
@@ -442,6 +458,7 @@ impl WorkDb {
         let (
             id,
             now,
+            stored_idempotency_key,
             state,
             applied_ref,
             decided_by,
@@ -519,6 +536,7 @@ impl WorkDb {
                     input.kind,
                     &id,
                     crate::proposal_apply::ApplyTransactionContext {
+                        verified_ci,
                         prepared_guide: guide,
                         question_worker: question_worker.as_ref(),
                         pr_created_proposals_seam_enabled: flags.pr_created_proposals_seam,
@@ -573,7 +591,10 @@ impl WorkDb {
                     ProposalState::Rejected,
                     None,
                     Some(ProposalDecider::Policy),
-                    Some(reason),
+                    Some(match ci_probe_error {
+                        Some(error) => format!("{reason}\nQueue CI could not be verified: {error}"),
+                        None => reason,
+                    }),
                     Some(now.clone()),
                     None,
                     None,
@@ -593,6 +614,21 @@ impl WorkDb {
                 None => (ProposalState::Proposed, None, None, None, None, None, None),
             };
 
+            // A failed CI probe (pending CI, provider outage, timeout) depends on
+            // live external state rather than the payload alone. Keep the rejected
+            // audit row, but retire its idempotency key (matching
+            // `clear_no_changes_needed_declaration`) so retrying the identical
+            // `propose done` command once CI is green or the provider recovers
+            // probes CI again instead of replaying the stale rejection.
+            let stored_idempotency_key = if input.kind == ProposalKind::RunDone
+                && state == ProposalState::Rejected
+                && ci_probe_error.is_some()
+            {
+                format!("{}#refused-{id}", input.idempotency_key)
+            } else {
+                input.idempotency_key.to_owned()
+            };
+
             tx.execute(
                 "INSERT INTO worker_proposals
                      (id, execution_id, work_item_id, kind, payload_json,
@@ -604,7 +640,7 @@ impl WorkDb {
                     input.work_item_id,
                     input.kind.as_str(),
                     &payload_json,
-                    input.idempotency_key,
+                    &stored_idempotency_key,
                     state.as_str(),
                     applied_ref,
                     decided_by.map(ProposalDecider::as_str),
@@ -621,6 +657,7 @@ impl WorkDb {
             (
                 id,
                 now,
+                stored_idempotency_key,
                 state,
                 applied_ref,
                 decided_by,
@@ -649,7 +686,7 @@ impl WorkDb {
                 .id(id)
                 .execution_id(input.execution_id)
                 .created_at(now)
-                .idempotency_key(input.idempotency_key)
+                .idempotency_key(stored_idempotency_key)
                 .kind(input.kind)
                 .payload_json(payload_json)
                 .state(state)

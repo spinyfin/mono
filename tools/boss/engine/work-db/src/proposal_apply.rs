@@ -182,7 +182,10 @@ pub enum ApplyDecision {
 /// the caller's composed `worker_proposals && pr_created_proposals_seam`
 /// value, not a raw flag lookup: [`apply_in_transaction`] has no
 /// `FeatureFlagsStore` of its own to query.
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
 pub(crate) struct ApplyTransactionContext<'a> {
+    pub verified_ci: Option<&'a super::queue_ci_success::VerifiedQueueCi>,
     pub prepared_guide: Option<&'a Result<super::review_guide_submission::PreparedGuide>>,
     pub question_worker: Option<&'a super::stuck_report::QuestionWorkerObservation>,
     pub pr_created_proposals_seam_enabled: bool,
@@ -241,15 +244,7 @@ pub(super) fn apply_in_transaction(
         ProposalKind::FindingDisposition => {
             super::finding_dispositions::apply_finding_disposition(tx, execution_id, payload_json, proposal_id)
         }
-        ProposalKind::RunDone => apply_run_done(
-            tx,
-            execution_id,
-            payload_json,
-            proposal_id,
-            ctx.question_worker,
-            ctx.background_coordinator_enabled,
-            ctx.preserved_attentions,
-        ),
+        ProposalKind::RunDone => apply_run_done(tx, execution_id, payload_json, proposal_id, ctx),
         ProposalKind::Wait => apply_wait(tx, execution_id, payload_json, proposal_id).map(ApplyDecision::Applied),
         ProposalKind::ReviewVerdict => apply_review_verdict(tx, execution_id, payload_json, proposal_id),
         ProposalKind::FollowupTask => anyhow::bail!(
@@ -1249,14 +1244,19 @@ fn apply_run_done(
     execution_id: &str,
     payload_json: &str,
     proposal_id: &str,
-    question_worker: Option<&super::stuck_report::QuestionWorkerObservation>,
-    background_coordinator_enabled: bool,
-    preserved_attentions: &mut Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>,
+    ctx: ApplyTransactionContext<'_>,
 ) -> Result<ApplyDecision> {
+    let ApplyTransactionContext {
+        question_worker,
+        background_coordinator_enabled,
+        preserved_attentions,
+        verified_ci,
+        ..
+    } = ctx;
     let payload: RunDoneProposalPayload =
         serde_json::from_str(payload_json).context("run_done proposal payload_json did not deserialize")?;
 
-    if let Err(err) = super::queue_ci_evidence::validate_declaration(tx, execution_id, &payload) {
+    if let Err(err) = super::queue_ci_evidence::validate_declaration(tx, execution_id, &payload, verified_ci) {
         return Ok(ApplyDecision::Rejected(err.to_string()));
     }
     // A progression run has its own rules for how it may end (design 2.5): no bare
@@ -2111,6 +2111,7 @@ mod tests {
             ProposalKind::FollowupTask,
             "prp_missing",
             ApplyTransactionContext {
+                verified_ci: None,
                 prepared_guide: None,
                 question_worker: None,
                 pr_created_proposals_seam_enabled: false,

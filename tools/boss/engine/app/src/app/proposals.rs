@@ -717,6 +717,27 @@ pub(super) async fn submit_for_caller(
         None
     };
 
+    let ci_probe = if kind == ProposalKind::RunDone
+        && !matches!(
+            work_db.find_worker_proposal_by_idempotency_key(&caller.execution_id, idempotency_key),
+            Ok(Some(_))
+        ) {
+        work_db
+            .prepare_queue_ci_success(
+                &caller.execution_id,
+                canonical_json,
+                &boss_github::gh_runner::CommandGhRunner,
+                &boss_engine_merge_poller::queue_ci_contract::ProviderFetcher,
+            )
+            .await
+    } else {
+        Ok(None)
+    };
+    let (verified_ci, ci_probe_error) = match ci_probe {
+        Ok(proof) => (proof, None),
+        Err(error) => (None, Some(format!("{error:#}"))),
+    };
+
     let submission = SubmitWorkerProposalInput {
         execution_id: &caller.execution_id,
         work_item_id: &caller.work_item_id,
@@ -739,13 +760,15 @@ pub(super) async fn submit_for_caller(
     let outcome = if kind.is_progression_verb() {
         work_db.submit_progression_verb(submission, server_state.pr_state_checker.as_ref())
     } else {
-        boss_engine_runtime::review_guide_validation::submit_worker_proposal_with_apply_flags(
+        boss_engine_runtime::review_guide_validation::submit_worker_proposal_with_verified_ci(
             work_db,
             submission,
             boss_work_db::ProposalApplyFlags {
                 pr_created_proposals_seam: pr_created_proposals_seam_enabled,
                 background_coordinator: background_coordinator_enabled,
             },
+            verified_ci.as_ref(),
+            ci_probe_error.as_deref(),
         )
     };
 

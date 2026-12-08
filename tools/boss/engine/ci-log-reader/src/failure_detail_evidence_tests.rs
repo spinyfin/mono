@@ -153,6 +153,7 @@ impl CiLogReader for WithMetadata {
     }
     async fn read_build_record(&self) -> anyhow::Result<Option<crate::BuildkiteBuild>> {
         Ok(Some(crate::BuildkiteBuild {
+            commit: String::new(),
             number: 42,
             jobs: vec![crate::BuildkiteJob {
                 id: "job".into(),
@@ -256,6 +257,7 @@ impl CiLogReader for EscapedWithBuildRecord {
     }
     async fn read_build_record(&self) -> anyhow::Result<Option<crate::BuildkiteBuild>> {
         Ok(Some(crate::BuildkiteBuild {
+            commit: String::new(),
             number: 42,
             jobs: vec![crate::BuildkiteJob {
                 id: "job".into(),
@@ -307,6 +309,7 @@ impl CiLogReader for FailedLogWithBuildRecord {
     }
     async fn read_build_record(&self) -> anyhow::Result<Option<crate::BuildkiteBuild>> {
         Ok(Some(crate::BuildkiteBuild {
+            commit: String::new(),
             number: 42,
             jobs: vec![crate::BuildkiteJob {
                 id: "job".into(),

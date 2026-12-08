@@ -1043,6 +1043,7 @@ FAILED: Build did NOT complete successfully
         let candidate = setup_in_review_chore(&db, pr_url, "sha-1");
         let mock = install_mock(MockBuildkiteState {
             build: Some(BuildkiteBuild {
+                commit: String::new(),
                 number: 32156,
                 branch: "feature/test".into(),
                 state: "failed".into(),
@@ -1123,6 +1124,7 @@ FAILED: Build did NOT complete successfully
         // First failure on rascal -> auto-retried.
         let mock = install_mock(MockBuildkiteState {
             build: Some(BuildkiteBuild {
+                commit: String::new(),
                 number: 32156,
                 branch: "feature/test".into(),
                 state: "failed".into(),
@@ -1155,6 +1157,7 @@ FAILED: Build did NOT complete successfully
         {
             let mut guard = mock.lock().unwrap();
             guard.build = Some(BuildkiteBuild {
+                commit: String::new(),
                 number: 32156,
                 branch: "feature/test".into(),
                 state: "failed".into(),
@@ -1276,6 +1279,7 @@ FAILED: Build did NOT complete successfully
         // Follow-up build 32196 on rascal hits Exit 34.
         let mock = install_mock(MockBuildkiteState {
             build: Some(BuildkiteBuild {
+                commit: String::new(),
                 number: 32196,
                 branch: "feature/test".into(),
                 state: "failed".into(),
@@ -1327,6 +1331,7 @@ FAILED: Build did NOT complete successfully
         let candidate = setup_in_review_chore(&db, pr_url, "sha-flag-off");
         let mock = install_mock(MockBuildkiteState {
             build: Some(BuildkiteBuild {
+                commit: String::new(),
                 number: 32156,
                 branch: "feature/test".into(),
                 state: "failed".into(),
@@ -1373,6 +1378,7 @@ FAILED: Build did NOT complete successfully
         let candidate = setup_in_review_chore(&db, pr_url, "sha-real-bug");
         let mock = install_mock(MockBuildkiteState {
             build: Some(BuildkiteBuild {
+                commit: String::new(),
                 number: 32182,
                 branch: "feature/test".into(),
                 state: "failed".into(),
@@ -1422,6 +1428,7 @@ FAILED: Build did NOT complete successfully
         let candidate = setup_in_review_chore(&db, pr_url, "sha-mixed");
         let mock = install_mock(MockBuildkiteState {
             build: Some(BuildkiteBuild {
+                commit: String::new(),
                 number: 40001,
                 branch: "feature/test".into(),
                 state: "failed".into(),
@@ -1480,6 +1487,7 @@ FAILED: Build did NOT complete successfully
         let candidate = setup_in_review_chore(&db, pr_url, "sha-siblings");
         let mock = install_mock(MockBuildkiteState {
             build: Some(BuildkiteBuild {
+                commit: String::new(),
                 number: 40002,
                 branch: "feature/test".into(),
                 state: "failed".into(),
@@ -1526,6 +1534,7 @@ FAILED: Build did NOT complete successfully
         let candidate = setup_in_review_chore(&db, pr_url, "sha-two-infra");
         let mock = install_mock(MockBuildkiteState {
             build: Some(BuildkiteBuild {
+                commit: String::new(),
                 number: 40003,
                 branch: "feature/test".into(),
                 state: "failed".into(),
@@ -1615,6 +1624,7 @@ FAILED: Build did NOT complete successfully
         let attempt_id = seed_follow_up_at_budget_limit(&db, &candidate, &checker, "sha-after-fix-err").await;
         let mock = install_mock(MockBuildkiteState {
             build: Some(BuildkiteBuild {
+                commit: String::new(),
                 number: 40004,
                 branch: "feature/test".into(),
                 state: "failed".into(),
@@ -1669,6 +1679,7 @@ FAILED: Build did NOT complete successfully
         let attempt_id = seed_follow_up_at_budget_limit(&db, &candidate, &checker, "sha-after-fix-to").await;
         let _mock = install_mock(MockBuildkiteState {
             build: Some(BuildkiteBuild {
+                commit: String::new(),
                 number: 40005,
                 branch: "feature/test".into(),
                 state: "failed".into(),
@@ -1731,6 +1742,7 @@ FAILED: Build did NOT complete successfully
         }
         let mock = install_mock(MockBuildkiteState {
             build: Some(BuildkiteBuild {
+                commit: String::new(),
                 number: 40006,
                 branch: "feature/test".into(),
                 state: "failed".into(),
@@ -1777,6 +1789,7 @@ FAILED: Build did NOT complete successfully
         .unwrap();
         let mock = install_mock(MockBuildkiteState {
             build: Some(BuildkiteBuild {
+                commit: String::new(),
                 number: 40007,
                 branch: "feature/test".into(),
                 state: "failed".into(),
@@ -1808,6 +1821,7 @@ FAILED: Build did NOT complete successfully
         let candidate = setup_in_review_chore(&db, pr_url, "sha-host");
         let mock = install_mock(MockBuildkiteState {
             build: Some(BuildkiteBuild {
+                commit: String::new(),
                 number: 40008,
                 branch: "feature/test".into(),
                 state: "failed".into(),
@@ -1830,6 +1844,7 @@ FAILED: Build did NOT complete successfully
         {
             let mut guard = mock.lock().unwrap();
             guard.build = Some(BuildkiteBuild {
+                commit: String::new(),
                 number: 40008,
                 branch: "feature/test".into(),
                 state: "running".into(),
@@ -1914,6 +1929,7 @@ FAILED: Build did NOT complete successfully
         let candidate = setup_in_review_chore(&db, pr_url, "sha-diff-host");
         let mock = install_mock(MockBuildkiteState {
             build: Some(BuildkiteBuild {
+                commit: String::new(),
                 number: 40010,
                 branch: "feature/test".into(),
                 state: "failed".into(),
@@ -1936,6 +1952,7 @@ FAILED: Build did NOT complete successfully
         {
             let mut guard = mock.lock().unwrap();
             guard.build = Some(BuildkiteBuild {
+                commit: String::new(),
                 number: 40010,
                 branch: "feature/test".into(),
                 state: "running".into(),
@@ -1992,6 +2009,7 @@ FAILED: Build did NOT complete successfully
         let candidate = setup_in_review_chore(&db, pr_url, "sha-dedup");
         let mock = install_mock(MockBuildkiteState {
             build: Some(BuildkiteBuild {
+                commit: String::new(),
                 number: 40009,
                 branch: "feature/test".into(),
                 state: "failed".into(),
@@ -2031,6 +2049,7 @@ FAILED: Build did NOT complete successfully
         let candidate = setup_in_review_chore(&db, pr_url, "sha-chain");
         let mock = install_mock(MockBuildkiteState {
             build: Some(BuildkiteBuild {
+                commit: String::new(),
                 number: 40011,
                 branch: "feature/test".into(),
                 state: "failed".into(),
@@ -2055,6 +2074,7 @@ FAILED: Build did NOT complete successfully
         {
             let mut guard = mock.lock().unwrap();
             guard.build = Some(BuildkiteBuild {
+                commit: String::new(),
                 number: 40011,
                 branch: "feature/test".into(),
                 state: "failed".into(),
@@ -2104,6 +2124,7 @@ FAILED: Build did NOT complete successfully
         let candidate = setup_in_review_chore(&db, pr_url, "sha-to-accept");
         let mock = install_mock(MockBuildkiteState {
             build: Some(BuildkiteBuild {
+                commit: String::new(),
                 number: 40012,
                 branch: "feature/test".into(),
                 state: "failed".into(),
@@ -2137,6 +2158,7 @@ FAILED: Build did NOT complete successfully
             let mut guard = mock.lock().unwrap();
             guard.retry_hangs = false;
             guard.build = Some(BuildkiteBuild {
+                commit: String::new(),
                 number: 40012,
                 branch: "feature/test".into(),
                 state: "failed".into(),
@@ -2196,6 +2218,7 @@ FAILED: Build did NOT complete successfully
         }
         let mock = install_mock(MockBuildkiteState {
             build: Some(BuildkiteBuild {
+                commit: String::new(),
                 number: 40013,
                 branch: "feature/test".into(),
                 state: "failed".into(),
@@ -2230,6 +2253,7 @@ FAILED: Build did NOT complete successfully
         let candidate = setup_in_review_chore(&db, pr_url, "sha-no-url");
         let mock = install_mock(MockBuildkiteState {
             build: Some(BuildkiteBuild {
+                commit: String::new(),
                 number: 40014,
                 branch: "feature/test".into(),
                 state: "failed".into(),
@@ -2255,6 +2279,7 @@ FAILED: Build did NOT complete successfully
         {
             let mut guard = mock.lock().unwrap();
             guard.build = Some(BuildkiteBuild {
+                commit: String::new(),
                 number: 40014,
                 branch: "feature/test".into(),
                 state: "running".into(),
@@ -2303,6 +2328,7 @@ FAILED: Build did NOT complete successfully
         let candidate = setup_in_review_chore(&db, pr_url, "sha-build-level");
         let _mock = install_mock(MockBuildkiteState {
             build: Some(BuildkiteBuild {
+                commit: String::new(),
                 number: 40015,
                 branch: "feature/test".into(),
                 state: "failed".into(),

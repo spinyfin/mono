@@ -1087,6 +1087,7 @@ mod proposal_apply;
 mod proposals;
 mod query_ensure;
 pub mod queue_ci_evidence;
+pub mod queue_ci_success;
 mod review_badge;
 mod review_batch_member_lookup;
 mod review_batch_quota;

@@ -55,3 +55,20 @@ pub fn validate_contract(runs: &[RequiredRun]) -> Result<()> {
 pub fn is_queue_side_failure_kind(kind: Option<&str>) -> bool {
     matches!(kind, Some("merge_queue_rebounce") | Some("trunk_queue_eviction"))
 }
+
+/// Native queue and branch macOS builds publish the same GitHub context.
+pub fn head_status_key(key: &str) -> &str {
+    match key {
+        "mono/mac-app-build-branch" => "mono/mac-app-build",
+        _ => key,
+    }
+}
+
+/// Select the active head step; branch builds retain an excluded native step.
+pub fn head_step_key(key: &str, branch_step_present: bool) -> Option<&str> {
+    match head_status_key(key) {
+        "mono/mac-app-build" if branch_step_present => Some("mac-app-build-branch"),
+        "mono/mac-app-build" => Some("mac-app-build"),
+        _ => key.split_once('/').map(|(_, step)| step),
+    }
+}
