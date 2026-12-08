@@ -52,6 +52,20 @@ Repeat on each Mac that fails preflight, then rerun the approved deploy job. A l
 
 ## Release and approve
 
+### Bounded macOS worker logs
+
+The next approved release installs a user LaunchAgent, `com.brianduff.nativelink-log`, on all eight Macs. No root files, cron jobs, or per-host setup are needed. The worker still launches the signed `~/nativelink/nativelink` directly, preserving its macOS privacy identity. Linux worker units have no `StandardOutput`/`StandardError` overrides and continue using journald unchanged.
+
+The rendered worker plist sends stdout and stderr to `~/Library/Logs/nativelink/nativelink.pipe`. The logger reads that FIFO and writes `nativelink.log`, with a **32 MiB active-file cap and eight retained generations** (`nativelink.log.1` newest through `.8` oldest), for at most **288 MiB** of retained log bytes. `hosts.json` declares the policy for each Mac. This reserves nine sizable chunks of recent action diagnostics while reducing the observed multi-gigabyte footprint; the time span depends on workload. Files contain the original bytes, and a record crossing the cap can span two files. Log levels are unchanged.
+
+The worker holds the pipe (`xpcproxy` opens `StandardOutPath`/`StandardErrorPath` with `O_RDWR`), not the rotating regular file. Only the logger opens, closes and renames the regular files, so rotation never restarts or signals the worker and has no copy/truncate race. Because the worker's own descriptors are opened `O_RDWR`, a logger restart does not cause `EPIPE` in the worker; writes buffer in the pipe until the logger resumes draining (if the logger stays down and the pipe buffer fills, worker log writes block). `KeepAlive` restarts an exited logger, whose startup or fatal errors go to the macOS unified log via syslog. If writing or rotating the log file fails (for example `ENOSPC`), the logger stays alive and keeps draining the pipe—dropping those chunks rather than exiting and stalling the worker—and reports the error and dropped byte count to syslog (rate-limited) plus recovery when writes succeed again. As with other process logging, a crash after a pipe read can lose that in-flight chunk (at most 64 KiB); routine rotation does not.
+
+The installer drains/stops the worker, then stops the logger after it drains the pipe. Before publishing the new plists, it creates the FIFO and migrates an oversized legacy log: it folds any pre-existing rotated generations together with the active file, stages the newest 288 MiB in capped generations, replaces the active log last, and prints the exact retained/discarded byte counts. **Older bytes beyond the retention window are discarded on the first rollout**, not archived elsewhere or compressed indefinitely. Staging needs at most another 288 MiB temporarily. The original files remain available if staging fails. Migration does not depend on how compressible the existing 1–2.5 GB logs happen to be.
+
+The logger must report readiness before the worker starts, and unchanged-release deploys and `recover_pending` check its `.ready` lock and start it if unloaded or stopped. The bundle manifest, preflight config diff, install checksums and rollback snapshots cover `log_writer.py`, `log-config.json`, and the logger plist. Rolling back with the new installer restores the previous logger files, or unloads/removes the logger, pipe and lock files when restoring a legacy plist. Retained log history stays available; returning to an older release also returns to its unbounded logging policy. For rollback or recovery across this transition, use a logger-aware release runtime: pre-logger release runtimes reject snapshots containing logger files, and even when restoring a legacy snapshot they leave the `com.brianduff.nativelink-log` LaunchAgent, its files (`~/nativelink/log_writer.py`, `~/nativelink/log-config.json`, `~/Library/LaunchAgents/com.brianduff.nativelink-log.plist`), and the FIFO/lock files in place.
+
+Merging does not change running hosts. The repo owner enables this policy by approving the existing Buildkite rollout block. No fleet installation is part of local validation.
+
 Relevant main-branch changes automatically upload [the release pipeline](../../../../.buildkite/pipeline-nativelink-release.yml). Inputs include the pinned source recipe, patches, worker config, inventory, release code, signing helpers, and pipeline wiring. To build manually, start the mono pipeline on main with `NATIVELINK_RELEASE=1`, for example:
 
 ```sh
@@ -92,7 +106,7 @@ sudo -u nativelink-publisher -H python3 -B \
   --known-hosts /tmp/nl-creds/nativelink-known-hosts --team APPLETEAM1
 ```
 
-If the failed candidate's installer or probe itself is defective, pass `--release` naming a known-good installed release directory on that host; the controller runs `recover_pending` from that release's runtime while still clearing the pending candidate:
+If the failed candidate's installer or probe itself is defective, pass `--release` naming a known-good installed release directory on that host; the controller runs `recover_pending` from that release's runtime while still clearing the pending candidate. Across the macOS bounded-logging transition, name a logger-aware installed release directory (for example, the current logger-enabled release, not a pre-logger release): a pre-logger runtime rejects snapshots that contain logger files, and even when restoring a legacy snapshot it leaves the `com.brianduff.nativelink-log` LaunchAgent, `~/nativelink/log_writer.py`, `~/nativelink/log-config.json`, `~/Library/LaunchAgents/com.brianduff.nativelink-log.plist`, and `~/Library/Logs/nativelink/nativelink.pipe` (plus `.lock`/`.ready`) in place:
 
 ```sh
 sudo -u nativelink-publisher -H python3 -B \
@@ -102,7 +116,7 @@ sudo -u nativelink-publisher -H python3 -B \
   --known-hosts /tmp/nl-creds/nativelink-known-hosts --team APPLETEAM1
 ```
 
-For an intentional rollback after a successful rollout, name the host and its installed release directory (from the deploy log):
+For an intentional rollback after a successful rollout, name the host and its current installed release directory (from the deploy log; across the macOS bounded-logging transition, pass the currently deployed logger-aware release directory rather than the earlier pre-logger release so the logger agent, its files, and the FIFO are unloaded and removed):
 
 ```sh
 sudo -u nativelink-publisher -H python3 -B \

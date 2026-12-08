@@ -11,7 +11,9 @@
       "hub_host": "rbe.local",
       "slots": 12,
       "store_cap": 40000000000,
-      "data": "/Users/brianduff/nativelink/v1.8"
+      "data": "/Users/brianduff/nativelink/v1.8",
+      "log_max_bytes": 33554432,
+      "log_backups": 8
     },
     {
       "name": "skaffen",
@@ -21,7 +23,9 @@
       "hub_host": "rbe.local",
       "slots": 12,
       "store_cap": 40000000000,
-      "data": "/Users/brianduff/nativelink/v1.8"
+      "data": "/Users/brianduff/nativelink/v1.8",
+      "log_max_bytes": 33554432,
+      "log_backups": 8
     },
     {
       "name": "arbitrary",
@@ -31,7 +35,9 @@
       "hub_host": "rbe.local",
       "slots": 10,
       "store_cap": 40000000000,
-      "data": "/Users/brianduff/nativelink/v1.8"
+      "data": "/Users/brianduff/nativelink/v1.8",
+      "log_max_bytes": 33554432,
+      "log_backups": 8
     },
     {
       "name": "determinist",
@@ -41,7 +47,9 @@
       "hub_host": "rbe.local",
       "slots": 10,
       "store_cap": 40000000000,
-      "data": "/Users/brianduff/nativelink/v1.8"
+      "data": "/Users/brianduff/nativelink/v1.8",
+      "log_max_bytes": 33554432,
+      "log_backups": 8
     },
     {
       "name": "rascal",
@@ -51,7 +59,9 @@
       "hub_host": "rbe.local",
       "slots": 10,
       "store_cap": 40000000000,
-      "data": "/Users/brianduff/nativelink/v1.8"
+      "data": "/Users/brianduff/nativelink/v1.8",
+      "log_max_bytes": 33554432,
+      "log_backups": 8
     },
     {
       "name": "zakalwe",
@@ -61,7 +71,9 @@
       "hub_host": "rbe.local",
       "slots": 12,
       "store_cap": 25000000000,
-      "data": "/Users/brianduff/nativelink-data/v1.8"
+      "data": "/Users/brianduff/nativelink-data/v1.8",
+      "log_max_bytes": 33554432,
+      "log_backups": 8
     },
     {
       "name": "gravitas",
@@ -71,7 +83,9 @@
       "hub_host": "rbe.local",
       "slots": 28,
       "store_cap": 40000000000,
-      "data": "/Users/brianduff/nativelink/v1.8"
+      "data": "/Users/brianduff/nativelink/v1.8",
+      "log_max_bytes": 33554432,
+      "log_backups": 8
     },
     {
       "name": "killingtime",
@@ -81,7 +95,9 @@
       "hub_host": "rbe.local",
       "slots": 28,
       "store_cap": 40000000000,
-      "data": "/Users/brianduff/nativelink/v1.8"
+      "data": "/Users/brianduff/nativelink/v1.8",
+      "log_max_bytes": 33554432,
+      "log_backups": 8
     },
     {
       "name": "empiricist",

@@ -31,9 +31,10 @@ import health
 import install
 import macos_metadata
 from local_network_test import LocalNetworkTests
+from log_rotation_test import LogReleaseMixin, LogWriterTests
 
 
-class ReleaseTests(unittest.TestCase):
+class ReleaseTests(LogReleaseMixin, unittest.TestCase):
     def setUp(self):
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
@@ -279,8 +280,11 @@ class ReleaseTests(unittest.TestCase):
             (release / "hosts" / host["name"] / name).write_bytes(data)
             if name == "service":
                 instance.service.parent.mkdir(parents=True)
-                instance.service.write_bytes(data)
-            else:
+                legacy = plistlib.loads(data)
+                for key in ("StandardOutPath", "StandardErrorPath"):
+                    legacy[key] = str(Path(host["home"]) / "Library/Logs/nativelink/nativelink.log")
+                instance.service.write_bytes(plistlib.dumps(legacy))
+            elif name not in install.log_service.FILES:
                 (instance.root / name).write_bytes(data)
         manifest = json.loads((release / "manifest.json").read_text())
         manifest["files"] = {name: bundle.digest(release / name) for name in manifest["files"]}
@@ -290,6 +294,7 @@ class ReleaseTests(unittest.TestCase):
         instance.stop = Mock()
         instance.start = Mock()
         instance._service_active = Mock(return_value=True)
+        instance._ensure_logger_started = Mock()
         return instance
 
     def scheduler_worker_row(self, host_name, slots, worker_id, draining=False, running=0,
@@ -973,6 +978,7 @@ class ReleaseTests(unittest.TestCase):
             inst.stop = Mock()
             inst.start = Mock()
             inst._service_active = Mock(return_value=True)
+            inst._ensure_logger_started = Mock()
             return inst
 
         make_inst(rel_a).deploy()
@@ -1022,6 +1028,7 @@ class ReleaseTests(unittest.TestCase):
             inst.stop = Mock()
             inst.start = Mock()
             inst._service_active = Mock(return_value=True)
+            inst._ensure_logger_started = Mock()
             return inst
 
         make_inst(rel_a).deploy()
@@ -1067,6 +1074,7 @@ class ReleaseTests(unittest.TestCase):
             inst.stop = Mock()
             inst.start = Mock()
             inst._service_active = Mock(return_value=True)
+            inst._ensure_logger_started = Mock()
             return inst
 
         make_inst(rel_a).deploy()
@@ -1148,6 +1156,7 @@ class ReleaseTests(unittest.TestCase):
             inst.stop = Mock()
             inst.start = Mock()
             inst._service_active = Mock(return_value=True)
+            inst._ensure_logger_started = Mock()
             return inst
 
         make_inst(rel_a).deploy()
@@ -1288,6 +1297,7 @@ class ReleaseTests(unittest.TestCase):
             inst.stop = Mock()
             inst.start = Mock()
             inst._service_active = Mock(return_value=True)
+            inst._ensure_logger_started = Mock()
             return inst
 
         make_inst(rel_a).deploy()
@@ -1331,6 +1341,7 @@ class ReleaseTests(unittest.TestCase):
             inst.stop = Mock()
             inst.start = Mock()
             inst._service_active = Mock(return_value=True)
+            inst._ensure_logger_started = Mock()
             return inst
 
         make_inst(rel_a).deploy()
@@ -1375,6 +1386,7 @@ class ReleaseTests(unittest.TestCase):
             inst.stop = Mock()
             inst.start = Mock()
             inst._service_active = Mock(return_value=True)
+            inst._ensure_logger_started = Mock()
             return inst
 
         inst_deploy = make_inst(rel_a)
@@ -1413,6 +1425,7 @@ class ReleaseTests(unittest.TestCase):
             inst.stop = Mock()
             inst.start = Mock()
             inst._service_active = Mock(return_value=True)
+            inst._ensure_logger_started = Mock()
             return inst
 
         # Before any snapshot or bootstrap_rollback exists, recover_pending accepts the unsigned baseline.
@@ -1583,6 +1596,8 @@ class ReleaseTests(unittest.TestCase):
             def cp(rc, stderr=""):
                 return subprocess.CompletedProcess(argv, rc, stdout="", stderr=stderr)
 
+            if str(argv[-1]).endswith(install.log_service.LABEL):
+                return cp(113)
             cmd = argv[1]
             if cmd == "print":
                 if argv[2] == f"gui/{os.getuid()}":
@@ -1621,7 +1636,8 @@ class ReleaseTests(unittest.TestCase):
             RuntimeError("New worker did not register: anaplian"),
             "restored-unsigned",
         ]
-        with patch.object(install.subprocess, "run", side_effect=fake_launchctl), \
+        with patch.object(install.log_service, "start"), \
+                patch.object(install.subprocess, "run", side_effect=fake_launchctl), \
                 patch.object(install.time, "sleep"):
             with self.assertRaisesRegex(install.RestoredAfterFailure, "New worker did not register"):
                 inst.deploy()
@@ -1641,7 +1657,8 @@ class ReleaseTests(unittest.TestCase):
         instance.scheduler.healthy.side_effect = [
             RuntimeError("New worker did not register: anaplian"),
         ]
-        with patch.object(install, "LAUNCHD_BOOTSTRAP_ATTEMPTS", 3), \
+        with patch.object(install.log_service, "start"), \
+                patch.object(install, "LAUNCHD_BOOTSTRAP_ATTEMPTS", 3), \
                 patch.object(install.subprocess, "run", side_effect=fail_on_restore), \
                 patch.object(install.time, "sleep"):
             with self.assertRaisesRegex(RuntimeError, "Bootstrap failed: 5: Input/output error") as ctx:
