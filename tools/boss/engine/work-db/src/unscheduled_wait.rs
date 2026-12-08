@@ -354,7 +354,7 @@ fn ci_names_if_outstanding_parts(state: Option<&str>, detail: Option<&str>) -> O
     }
 }
 
-fn ci_check_names(detail: Option<&str>) -> Vec<String> {
+pub(crate) fn ci_check_names(detail: Option<&str>) -> Vec<String> {
     let Some(raw) = detail.filter(|text| !text.trim().is_empty()) else {
         return Vec::new();
     };

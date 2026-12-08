@@ -351,6 +351,7 @@ fn engine_health_result_event_round_trips_healthy() {
             issues: Vec::new(),
             spawn_failure_streaks: Vec::new(),
             conditions: Vec::new(),
+            conditions_enabled: false,
         },
     };
     let json = serde_json::to_string(&original).unwrap();
@@ -392,6 +393,7 @@ fn engine_health_result_event_round_trips_with_issue() {
             issues: vec![issue.clone()],
             spawn_failure_streaks: Vec::new(),
             conditions: Vec::new(),
+            conditions_enabled: false,
         },
     };
     let json = serde_json::to_string(&original).unwrap();
@@ -429,6 +431,7 @@ fn engine_health_result_event_round_trips_spawn_failure_streaks() {
             issues: Vec::new(),
             spawn_failure_streaks: vec![streak.clone()],
             conditions: Vec::new(),
+            conditions_enabled: false,
             review_guide_reenqueue: None,
             engine_version: "1.0.4-dev-abc123".into(),
             engine_git_sha: "abc123".into(),

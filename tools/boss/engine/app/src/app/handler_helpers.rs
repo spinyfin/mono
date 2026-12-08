@@ -453,6 +453,7 @@ pub(super) fn build_engine_health_report(server_state: &Arc<ServerState>) -> bos
         issues,
         spawn_failure_streaks,
         conditions: conditions::build_current_conditions(server_state),
+        conditions_enabled: conditions::conditions_feed_enabled(server_state),
     }
 }
 

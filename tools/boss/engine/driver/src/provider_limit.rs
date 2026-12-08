@@ -403,6 +403,29 @@ pub fn redact_diagnostic(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn auth_refusal_text_requires_auth_marker_or_status_token() {
+        for text in [
+            "HTTP 401",
+            "401: rejected",
+            "Unauthorized",
+            "TOKEN EXPIRED",
+            "login required",
+        ] {
+            assert!(super::is_auth_refusal_text(text), "{text}");
+        }
+        for text in [
+            "",
+            "  ",
+            "HTTP 429 quota exhausted",
+            "HTTP 402 payment required",
+            "request 14012",
+            "connection reset",
+        ] {
+            assert!(!super::is_auth_refusal_text(text), "{text}");
+        }
+    }
+
     use super::*;
 
     #[test]

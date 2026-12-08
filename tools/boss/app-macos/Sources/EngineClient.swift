@@ -1439,7 +1439,7 @@ final class EngineClient: @unchecked Sendable {
             let issues = rawIssues.compactMap(parseEngineHealthIssue)
             let rawConditions = report["conditions"] as? [[String: Any]] ?? []
             let conditions = rawConditions.compactMap(EngineCondition.decode)
-            emit(.engineHealthResult(apiKeyPresent: apiKeyPresent, issues: issues, conditions: conditions))
+            emit(.engineHealthResult(apiKeyPresent: apiKeyPresent, issues: issues, conditions: conditions, conditionsEnabled: report["conditions_enabled"] as? Bool ?? false))
         case "driver_traffic_split_result":
             let raw = payload["split"] as? [String: Any] ?? [:]
             // Require the complete atomic value, including zero shares.

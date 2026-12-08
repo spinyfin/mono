@@ -1515,6 +1515,7 @@ fn tag_cases() -> Vec<TagCase> {
                     issues: vec![],
                     spawn_failure_streaks: vec![],
                     conditions: vec![],
+                    conditions_enabled: false,
                 },
             },
             expected_tag: "engine_health_result",

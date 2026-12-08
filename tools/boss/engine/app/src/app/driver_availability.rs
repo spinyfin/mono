@@ -17,35 +17,28 @@ pub(super) struct PublishedAvailability {
     last: StdMutex<Option<AvailabilityFingerprint>>,
 }
 
-#[derive(bon::Builder, Debug, Clone, PartialEq, Eq)]
-#[builder(on(String, into))]
-struct AvailabilityFingerprint {
-    configured: DriverTrafficSplit,
-    effective: Option<DriverTrafficSplit>,
-    all_unavailable: bool,
-    exclusions: Vec<String>,
-    issues: Vec<(String, String)>,
-    conditions: Vec<(boss_protocol::ConditionKind, boss_protocol::ConditionScope, String)>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct AvailabilityFingerprint {
+    availability: DriverAvailability,
+    conditions: Vec<boss_protocol::EngineCondition>,
 }
 
 impl AvailabilityFingerprint {
-    fn of(
-        availability: &DriverAvailability,
-        issues: &[EngineHealthIssue],
-        conditions: &[boss_protocol::EngineCondition],
-    ) -> Self {
+    pub(super) fn of(availability: &DriverAvailability, conditions: &[boss_protocol::EngineCondition]) -> Self {
         Self {
-            configured: availability.configured,
-            effective: availability.effective,
-            all_unavailable: availability.all_unavailable,
-            exclusions: availability.exclusions.clone(),
-            issues: issues
-                .iter()
-                .map(|issue| (issue.title.clone(), issue.body.clone()))
-                .collect(),
+            availability: availability.clone(),
             conditions: conditions
                 .iter()
-                .map(|c| (c.kind, c.scope.clone(), c.evidence.clone()))
+                .cloned()
+                .map(|mut condition| {
+                    // Driver evidence renders observation ages and reset countdowns.
+                    // Timestamps retain observation changes; CI evidence additionally
+                    // retains changing PR sets and retry decisions.
+                    if condition.kind != boss_protocol::ConditionKind::CiInfrastructureFailure {
+                        condition.evidence.clear();
+                    }
+                    condition
+                })
                 .collect(),
         }
     }
@@ -154,9 +147,8 @@ impl ServerState {
                 return;
             }
         };
-        let issues = quota_health_issues(&availability, boss_engine_utils::epoch_time::now_epoch_secs());
         let current_conditions = conditions::build_current_conditions(self);
-        let fingerprint = AvailabilityFingerprint::of(&availability, &issues, &current_conditions);
+        let fingerprint = AvailabilityFingerprint::of(&availability, &current_conditions);
         {
             let mut last = self
                 .driver_availability
