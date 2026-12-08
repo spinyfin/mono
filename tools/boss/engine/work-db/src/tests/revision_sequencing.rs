@@ -559,3 +559,56 @@ fn retired_absorbed_attempt_does_not_reserve_pr_but_live_dedicated_worker_does()
     }
 }
 
+#[test]
+fn done_revision_allows_queue_retirement_with_a_remaining_writer() {
+    for dedicated in [false, true] {
+        let (db, root) = setup();
+        let revision = revision(&db, &root, dedicated);
+        let pr = "https://github.com/spinyfin/mono/pull/42";
+        let attempt = db
+            .insert_conflict_resolution_with_source(
+                crate::ConflictResolutionInsertInput {
+                    product_id: revision.product_id.clone(),
+                    work_item_id: root.clone(),
+                    pr_url: pr.into(),
+                    pr_number: 42,
+                    head_branch: "feature".into(),
+                    base_branch: "main".into(),
+                    base_sha_at_trigger: Some("base-done".into()),
+                    head_sha_before: Some("head-done".into()),
+                },
+                crate::CONFLICT_EVENT_SOURCE_TRUNK_QUEUE_EVICTION,
+            )
+            .unwrap()
+            .unwrap();
+        db.set_conflict_resolution_revision_task_id(&attempt.id, &revision.id)
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET status = 'running' WHERE work_item_id = ?1",
+                [&revision.id],
+            )
+            .unwrap();
+        db.update_work_item(
+            &revision.id,
+            WorkItemPatch {
+                status: Some("done".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                db.clear_resolved_pr_signal(&root, pr, false).unwrap(),
+                crate::ClearResolvedSignal::Applied(_)
+            ),
+            "done revision must settle a queue conflict even before its writer record settles"
+        );
+        assert_eq!(
+            db.get_conflict_resolution(&attempt.id).unwrap().unwrap().status,
+            "succeeded"
+        );
+    }
+}
+
