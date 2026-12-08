@@ -363,14 +363,114 @@ async fn failed_ci_probe_preserves_local_diagnostic_and_records_rejection() {
         .unwrap()
         .unwrap();
     assert_eq!(outcome.proposal.state, ProposalState::Rejected);
+    assert!(
+        db.find_worker_proposal_by_idempotency_key(&execution, "probe-failed")
+            .unwrap()
+            .is_none(),
+        "failed CI probe rejection must retire its idempotency key so retries re-probe CI"
+    );
     let stored = db
-        .find_worker_proposal_by_idempotency_key(&execution, "probe-failed")
+        .find_worker_proposal_by_idempotency_key(&execution, &outcome.proposal.idempotency_key)
         .unwrap()
         .unwrap();
+    assert_eq!(
+        stored.idempotency_key,
+        format!("probe-failed#refused-{}", outcome.proposal.id)
+    );
     let reason = stored.decision_reason.unwrap();
     assert!(reason.contains("Missing or mismatched declared command"), "{reason}");
     assert!(
         reason.contains("Queue CI could not be verified") && reason.contains("provider unavailable"),
         "{reason}"
     );
+}
+
+#[tokio::test]
+async fn retry_with_same_key_after_failed_ci_probe_applies_once_ci_passes() {
+    let (_dir, db) = crate::test_support::open_db();
+    let (execution, revision, payload) = fixture(&db);
+    let encoded = serde_json::to_string(&payload).unwrap();
+    let mut pending = Github::default();
+    pending.statuses[0]["state"] = "pending".into();
+    let probe_err = match db
+        .prepare_queue_ci_success(&execution, &encoded, &pending, &pending)
+        .await
+    {
+        Err(error) => format!("{error:#}"),
+        Ok(_) => panic!("pending CI must fail the CI probe"),
+    };
+    let first = db
+        .submit_worker_proposal_with_verified_ci(
+            SubmitWorkerProposalInput {
+                execution_id: &execution,
+                work_item_id: &revision,
+                kind: ProposalKind::RunDone,
+                payload_json: &encoded,
+                idempotency_key: "same-key",
+            },
+            None,
+            &|_| false,
+            ProposalApplyFlags::default(),
+            Err(probe_err.as_str()),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.proposal.state, ProposalState::Rejected);
+    assert!(!first.already_submitted);
+    assert!(
+        db.find_worker_proposal_by_idempotency_key(&execution, "same-key")
+            .unwrap()
+            .is_none()
+    );
+
+    let proof = db
+        .prepare_queue_ci_success(&execution, &encoded, &Github::default(), &Github::default())
+        .await
+        .unwrap()
+        .unwrap();
+    let retry = db
+        .submit_worker_proposal_with_verified_ci(
+            SubmitWorkerProposalInput {
+                execution_id: &execution,
+                work_item_id: &revision,
+                kind: ProposalKind::RunDone,
+                payload_json: &encoded,
+                idempotency_key: "same-key",
+            },
+            None,
+            &|_| false,
+            ProposalApplyFlags::default(),
+            Ok(Some(&proof)),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry.proposal.state, ProposalState::Applied);
+    assert!(!retry.already_submitted);
+    assert_eq!(retry.proposal.idempotency_key, "same-key");
+    assert!(db.has_verified_queue_delivery(&execution, &"b".repeat(40)).unwrap());
+
+    let replay = db
+        .submit_worker_proposal_with_verified_ci(
+            SubmitWorkerProposalInput {
+                execution_id: &execution,
+                work_item_id: &revision,
+                kind: ProposalKind::RunDone,
+                payload_json: &encoded,
+                idempotency_key: "same-key",
+            },
+            None,
+            &|_| false,
+            ProposalApplyFlags::default(),
+            Ok(None),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(replay.proposal.state, ProposalState::Applied);
+    assert!(replay.already_submitted);
+    assert_eq!(replay.proposal.id, retry.proposal.id);
+
+    let audit = db
+        .list_worker_proposals_for_work_item(&revision, Some(ProposalKind::RunDone), None)
+        .unwrap();
+    assert_eq!(audit.len(), 2);
 }

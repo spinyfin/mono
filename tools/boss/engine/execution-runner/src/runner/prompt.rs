@@ -2028,7 +2028,7 @@ Shared preparation for both verification routes:
 Choose a verification route after the shared preparation:
 
 - Engine-verified head CI (delivered outcome only): rebase and push onto current origin/main and wait for every captured failed Buildkite job to pass on that exact head. The engine checks provider-reported build commits, real step identities and current main ancestry. Worker-written claims of green CI do not count. If main advances, rebase, push and wait again. When a contract contains a `//...` Bazel or Clippy sweep, use this route: run targeted Bazel builds/tests of all failing targets plus touched packages locally, alongside that passing CI job, instead of a forbidden local sweep. The CI route may use an empty `runs` array because CI verifies the complete invocation.
-- Local-only (also required for classification and blocked outcomes): use this route only when its complete required commands are permitted locally; contracts containing forbidden `//...` sweeps must use head CI for delivery instead. {step3}
+- Local-only (also required for classification and blocked outcomes): use this route only when its complete required commands are permitted locally; contracts containing forbidden `//...` sweeps must use head CI for delivery instead. {step3} After any fix, re-run `checkleft run`, push with `"$CUBE_BIN" pr update`, and record that pushed SHA as `verified_head_sha`.
 
 For both routes, keep queue_sha and queue_base_sha from the original failure and write a JSON evidence file, for example `/tmp/queue-ci-evidence.json`:
 ```json

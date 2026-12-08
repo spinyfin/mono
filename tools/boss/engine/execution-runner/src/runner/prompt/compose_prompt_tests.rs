@@ -1773,6 +1773,7 @@ fn merge_queue_brief_names_failure_source_and_requires_rebased_bazel_evidence() 
         "Checks from the old PR head do not verify a repair",
         "Shared preparation for both verification routes",
         "contracts containing forbidden `//...` sweeps must use head CI",
+        "After any fix, re-run `checkleft run`, push with `\"$CUBE_BIN\" pr update`, and record that pushed SHA as `verified_head_sha`.",
         "For the local-only route, include every failing check",
         "builds/20619",
         "queue-commit",
