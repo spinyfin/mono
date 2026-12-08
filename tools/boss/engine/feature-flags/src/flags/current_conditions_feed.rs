@@ -12,8 +12,13 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     name: CURRENT_CONDITIONS_FEED_FLAG,
     description: "Aggregate live engine-known operational conditions (driver quota exhaustion \
         and near-limit windows, driver credential failures, pre-start spawn-failure streaks, \
-        infrastructure-classified CI failures, and host disk headroom alerts) into `GetConditions`, \
-        `bossctl conditions`, and the Engine state pane. DEFAULT ON. Kill switch: set off \
+        infrastructure-classified CI failures) into `GetConditions`, \
+        `bossctl conditions`, and the Engine state pane. Quota near-limit and quota-probe \
+        sign-in conditions depend on client-triggered quota probes; they may be absent or \
+        stale without client requests. Sign-in observations expire after the re-probe \
+        interval; near-limit observations expire at the reported reset, or after the re-probe \
+        interval when no reset is known. Absence is not evidence of healthy quota or \
+        credentials. Host disk headroom is not yet monitored. DEFAULT ON. Kill switch: set off \
         (`bossctl flags set current_conditions_feed off`) to disable condition aggregation and \
         return an empty list immediately without restarting the engine.",
     category: "coordinator",

@@ -438,6 +438,14 @@ impl WorkDb {
                 AND t.deleted_at IS NULL
                 AND t.pr_url IS NOT NULL AND t.pr_url != ''
                 AND c.verdict = 'infra'
+                AND NOT EXISTS (
+                    SELECT 1 FROM ci_failure_classifications successor
+                     WHERE successor.work_item_id = c.work_item_id
+                       AND successor.head_sha = c.head_sha
+                       AND successor.job_id != c.job_id
+                       AND (successor.job_id = c.retry_job_id
+                            OR successor.retry_source_job_id = c.job_id)
+                )
                 AND (NULLIF(t.pr_head_sha, '') IS NULL OR c.head_sha = t.pr_head_sha)
                 AND COALESCE(t.ci_required_state, '') != 'success'
               ORDER BY c.created_at DESC, c.id DESC",
@@ -677,6 +685,50 @@ mod tests {
         // Once retry_host is persisted (same or different host), neither row is outstanding.
         let outstanding = db.list_outstanding_infra_retries(&chore.id, "sha").unwrap();
         assert!(outstanding.is_empty());
+    }
+
+    #[test]
+    fn active_infra_expires_only_for_its_classified_retry_lineage() {
+        for verdict in ["deterministic", "indeterminate", "infra"] {
+            for link_by_source in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+                let product = create_test_product_with_repo(&db, "mono", Some("git@github.com:spinyfin/mono.git"));
+                let chore = create_test_chore_manual(&db, product.id.clone(), "Open PR");
+                db.connect().unwrap().execute(
+                    "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/spinyfin/mono/pull/1', pr_head_sha = 'sha', ci_required_state = 'fail' WHERE id = ?1",
+                    params![chore.id],
+                ).unwrap();
+                seed_row(
+                    &db,
+                    &chore.id,
+                    &product.id,
+                    "original",
+                    "retried",
+                    (!link_by_source).then_some("retry"),
+                );
+                seed_row(&db, &chore.id, &product.id, "sibling", "retried", None);
+                assert_eq!(db.list_active_ci_infra_classifications().unwrap().len(), 2);
+                db.record_ci_failure_classification(
+                    CiFailureClassificationInsertInput::builder()
+                        .product_id(&product.id)
+                        .work_item_id(&chore.id)
+                        .pr_url("https://github.com/spinyfin/mono/pull/1")
+                        .head_sha("sha")
+                        .check_name("buildkite/mono/bazel-build-test")
+                        .job_id("retry")
+                        .verdict(verdict)
+                        .decision("fallback_retry_limit")
+                        .maybe_retry_source_job_id(link_by_source.then_some("original"))
+                        .build(),
+                )
+                .unwrap();
+                let active = db.list_active_ci_infra_classifications().unwrap();
+                assert!(active.iter().any(|row| row.job_id == "sibling"));
+                assert!(!active.iter().any(|row| row.job_id == "original"));
+                assert_eq!(active.len(), if verdict == "infra" { 2 } else { 1 });
+            }
+        }
     }
 
     #[test]

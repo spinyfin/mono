@@ -239,7 +239,11 @@ pub(super) fn aggregate_conditions(
                 credential_failures.entry(entry.driver.clone()).or_default().push(
                     entry.observed_at_epoch_s,
                     entry.observed_at_epoch_s,
-                    format!("quota check unauthenticated: {}", reason.trim()),
+                    format!(
+                        "quota check unauthenticated (client-triggered observation {}s ago): {}",
+                        now_epoch_s.saturating_sub(entry.observed_at_epoch_s),
+                        reason.trim()
+                    ),
                 );
             }
             DriverQuotaOutcome::Reading(reading) => {
@@ -398,7 +402,8 @@ pub(super) fn aggregate_conditions(
             if !signals.contains(&sig) {
                 signals.push(sig);
             }
-            let pr_ref = short_pr_ref(&row.pr_url);
+            let pr_ref =
+                boss_github::pr_url::compact_pr_label(&row.pr_url).unwrap_or_else(|| row.pr_url.trim().to_owned());
             if !prs.contains(&pr_ref) {
                 prs.push(pr_ref);
             }
@@ -432,8 +437,16 @@ pub(super) fn aggregate_conditions(
         } else {
             String::new()
         };
+        let decisions = rows
+            .iter()
+            .map(|row| format!("{}: {}", row.job_id, row.decision))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let retry_exhausted = rows
+            .iter()
+            .any(|row| matches!(row.decision.as_str(), "fallback_retry_failed" | "fallback_retry_limit"));
         let evidence = format!(
-            "{} across {} open PR(s) ({pr_list}) on check(s) {}{same_host_suffix}{excerpt_suffix}",
+            "{} across {} open PR(s) ({pr_list}) on check(s) {}; decisions: {decisions}{same_host_suffix}{excerpt_suffix}",
             signals.join(", "),
             prs.len(),
             checks.join(", "),
@@ -445,12 +458,14 @@ pub(super) fn aggregate_conditions(
                 .since_epoch_s(since)
                 .last_seen_epoch_s(last_seen.max(since))
                 .evidence(evidence)
-                .recommended_handling(
+                .recommended_handling(if retry_exhausted {
+                    "The automatic infrastructure retry failed or its limit is exhausted; no further automatic retry is promised. Inspect the latest job result and allow the engine CI-fix fallback to proceed where appropriate. A manual retry is allowed; escalate for host repair when needed."
+                } else {
                     "CI failure was classified as infrastructure rather than a code defect. Retry or wait \
                      for the Buildkite job retry — do not fix code, do not dispatch a CI-fix revision for \
                      this check, and do not escalate a retry request to the human unless retries fail \
-                     across hosts and host-level repair is required.",
-                )
+                     across hosts and host-level repair is required."
+                })
                 .build(),
         );
     }
@@ -534,7 +549,8 @@ fn collect_near_limit_window<'a>(
             None => "reset time not reported".to_owned(),
         };
         let evidence = format!(
-            "{label} quota near limit ({used:.1}% used, {reset_note}; source: {})",
+            "{label} quota near limit ({used:.1}% used, {reset_note}; client-triggered observation {}s ago; source: {})",
+            sample.now_epoch_s.saturating_sub(sample.observed_at_epoch_s),
             sample.source
         );
         out.insert(sample.driver.to_owned(), (sample.observed_at_epoch_s, evidence));
@@ -545,38 +561,10 @@ fn ci_scope_for_row(row: &CiFailureClassification) -> ConditionScope {
     if let Some(host) = row.host.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
         return ConditionScope::Host(host.to_owned());
     }
-    if let Some(repo) = repo_slug_from_pr_url(&row.pr_url) {
-        return ConditionScope::Repo(repo);
+    if let Some(repo) = boss_github::pr_url::repo_from_pr_url_lenient(&row.pr_url) {
+        return ConditionScope::Repo(repo.to_owned());
     }
     ConditionScope::Queue("ci".to_owned())
-}
-
-fn repo_slug_from_pr_url(pr_url: &str) -> Option<String> {
-    let trimmed = pr_url.trim();
-    let after_host = trimmed
-        .strip_prefix("https://github.com/")
-        .or_else(|| trimmed.strip_prefix("http://github.com/"))?;
-    let mut parts = after_host.split('/');
-    let owner = parts.next()?.trim();
-    let repo = parts.next()?.trim();
-    if owner.is_empty() || repo.is_empty() {
-        return None;
-    }
-    Some(format!("{owner}/{repo}"))
-}
-
-fn short_pr_ref(pr_url: &str) -> String {
-    let trimmed = pr_url.trim();
-    if let Some(after_host) = trimmed
-        .strip_prefix("https://github.com/")
-        .or_else(|| trimmed.strip_prefix("http://github.com/"))
-    {
-        let parts: Vec<&str> = after_host.split('/').collect();
-        if parts.len() >= 4 && parts[2] == "pull" && !parts[3].is_empty() {
-            return format!("{}/{}#{}", parts[0], parts[1], parts[3]);
-        }
-    }
-    trimmed.to_owned()
 }
 
 fn single_line_excerpt(raw: &str, max_chars: usize) -> String {
@@ -744,6 +732,7 @@ mod tests {
             .expect("credential condition");
         assert_eq!(cred.scope, ConditionScope::Driver("codex".into()));
         assert_eq!(cred.since_epoch_s, t0);
+        assert!(cred.evidence.contains("observation 10s ago"));
         let near = first
             .iter()
             .find(|c| {
@@ -752,6 +741,7 @@ mod tests {
             .expect("claude near-limit condition");
         assert_eq!(near.since_epoch_s, t0);
         assert!(near.evidence.contains("93.5% used"));
+        assert!(near.evidence.contains("observation 10s ago"));
         let agy_3p_near = first
             .iter()
             .find(|c| {
@@ -918,6 +908,28 @@ mod tests {
         assert!(cond.evidence.contains("2 open PR(s)"));
         assert!(cond.evidence.contains("No space left on device"));
         assert!(cond.recommended_handling.contains("do not escalate"));
+
+        for decision in ["fallback_retry_failed", "fallback_retry_limit"] {
+            state
+                .work_db
+                .update_ci_failure_classification(
+                    &chore_a.id,
+                    "sha_live",
+                    "job_4310",
+                    boss_work_db::CiFailureClassificationPatch {
+                        decision: Some(decision.into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let conditions = build_current_conditions(&state);
+            assert_eq!(conditions.len(), 1);
+            assert!(conditions[0].evidence.contains(decision));
+            assert!(conditions[0].recommended_handling.contains("manual retry is allowed"));
+            assert!(conditions[0].recommended_handling.contains("escalate for host repair"));
+            assert!(conditions[0].recommended_handling.contains("CI-fix fallback"));
+            assert!(!conditions[0].recommended_handling.contains("do not escalate"));
+        }
 
         // Kill switch disables both build_current_conditions and EngineHealthReport.conditions.
         state.feature_flags.set(CURRENT_CONDITIONS_FEED_FLAG, false).unwrap();

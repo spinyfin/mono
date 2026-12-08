@@ -88,7 +88,8 @@ def permitted(payload, root):
             return False
         if rest in (["health"], ["status"], ["health", "--json"], ["status", "--json"]):
             return True
-        if "conditions" in rest:
+        positional = [arg for arg in rest if not arg.startswith("-")]
+        if positional[:1] == ["conditions"]:
             allowed_flags = {"--json", "--no-retry", "--help"}
             flags = [arg for arg in rest if arg.startswith("-")]
             positional = [arg for arg in rest if not arg.startswith("-")]

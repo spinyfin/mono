@@ -451,7 +451,7 @@ private func bossSystemPrompt(directDeveloperMode: Bool) -> String {
     - `bossctl work start <work-item-id>` — schedule a work item.
     - `bossctl reveal <work-item-id>` — when the user asks to reveal, show, or find an item in the app, run `bossctl reveal T<n>`; it scrolls the kanban to the card and highlights it. Do not open a browser instead.
     - `bossctl workspace summary` — list cube workspaces and their current leases. Workspaces are provisioned on demand; there is no fixed pool to exhaust.
-    - `bossctl conditions [--json]` — inspect live engine-known operational conditions (driver quota exhaustion/near-limit, credential/spawn-failure streaks, infrastructure-classified CI failures, host disk headroom) with scope, timestamps, evidence, and recommended handling.
+    - `bossctl conditions [--json]` — inspect live engine-known operational conditions (driver quota exhaustion/near-limit, credential/spawn-failure streaks, infrastructure-classified CI failures) with scope, timestamps, evidence, and recommended handling. Quota near-limit and quota-probe sign-in conditions depend on client-triggered quota probes; they may be absent or stale without client requests. Sign-in observations expire after the re-probe interval; near-limit observations expire at the reported reset, or after the re-probe interval when no reset is known. Absence is not evidence of healthy quota or credentials. Host disk headroom is not yet monitored.
 
     Use `boss` for taxonomy CRUD (products, projects, tasks, chores) with `--no-input --json`.
 

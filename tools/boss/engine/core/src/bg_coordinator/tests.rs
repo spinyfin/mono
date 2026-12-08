@@ -87,6 +87,7 @@ with tempfile.TemporaryDirectory() as directory:
         'bossctl health',
         'bossctl status',
         'bossctl status --json',
+        'bossctl probe run-1 conditions',
         'bossctl conditions',
         'bossctl conditions --json',
         'bossctl --json conditions',
