@@ -28,7 +28,7 @@ The rules live in `lib/rust/workspace_procs` and are shared by the engine and cu
 - **Descendant**: its parent chain still reaches the run's pane shell, whatever its process group. This catches everything still attached.
 - **Working directory**: its current directory is inside the run's workspace, or inside that workspace's Bazel output base. The kernel reports a process's working directory by the directory's _current_ path, so this survives re-parenting and follows a rename: a loop started in `mono-agent-549` is found inside `.removing-mono-agent-549` once cube has staged the directory for removal. Staged removal retains the original workspace identity for Bazel server discovery while the original path is unoccupied. Once the original path has been reused by a new workspace, a leftover sweep covers only the staged tree and never follows its `bazel-out` link, because that output base now belongs to the new checkout. The output base is found from the workspace's `bazel-out` symlink and from the `--output_base=` argument of a live Bazel server whose `--workspace_directory=` is the workspace; that is what reaches a test binary stranded in a Bazel sandbox.
 
-Cube's kill sweeps add a third directory to the working-directory rule: the workspace's Claude Code scratch tree, `/tmp/claude-<uid>/<slug>/` (`/private/tmp/…` on macOS), where `<slug>` is the workspace path with every character outside `[A-Za-z0-9]` replaced by `-`. A session keeps its scratchpad there, and a job it backgrounds from the scratchpad never has a working directory in the workspace. The tree is keyed by workspace path and shared by every session started there, so it is swept only where the workspace itself is (release, force-release, setup-failure release and removal), never by the read-only expiry and claim checks. A session that sets its own temp directory is outside this rule.
+The engine's background orphan reaper (`tools/boss/engine/core/src/orphan_reaper.rs`) adds a third directory to the working-directory rule for unleased and non-reused `.removing-*` workspaces, as well as a separate directory-deletion pass: the workspace's Claude Code scratch tree, `/tmp/claude-<uid>/<slug>/` (`/private/tmp/…` on macOS), where `<slug>` is the workspace path with every character outside `[A-Za-z0-9]` replaced by `-` (`lib/rust/workspace_procs/src/scratchpad.rs`). A session keeps its scratchpad there, and a job it backgrounds from the scratchpad never has a working directory in the workspace. Because the tree is keyed by workspace path and shared by every session ever started there, it is only eligible while the workspace holds no Cube lease, has no non-terminal or shell-alive execution in `WorkDb`, and (for `.removing-<id>`) has not had `<id>` re-minted. A session that sets its own temp directory is outside this rule.
 
 The process running the sweep and its own ancestors are never candidates, so `cube workspace release` typed from a shell inside the workspace cannot kill that shell. Direct children of the sweeper’s parent are also protected as sibling helpers (for example a concurrent `jj` operation), unless they belong to an explicitly recorded pane tree. This protection does not apply when the parent is pid 1: unrelated re-parented jobs remain cleanup candidates.
 
@@ -45,11 +45,29 @@ macOS does not return the environment of platform binaries (`/bin/sh`, `/bin/sle
 Where the run-identity cleanup runs:
 
 - **Lease release** (`HostOccupancy::cleanup`, behind `apply_release`): every local release that follows a worker having run, including the dead-pid and pane-death reconciles, the stale-worker reap, forced release and normal completion. It runs before preservation and before cube is called. A survivor keeps the lease and files `workspace_lease_unreleased` naming the pids; the leftover-lease sweep retries every minute.
-- **Runs with no lease** (`reap_leaseless_run_processes`): a `progression` run, or a row whose lease columns are already clear, never reaches the release gate. The dead-pid and pane-death reconciles stop its processes directly, and a survivor files `run_processes_survived_cleanup` naming the pids.
+- **Runs with no lease and background orphan/scratch sweep** (`orphan_reaper` and `reap_leaseless_run_processes`): a `progression` run, an escaped process from an earlier run inside a workspace that has since been released and re-leased to a newer run, or a re-parented tool in `.removing-<workspace>` or an unleased workspace's scratch tree is handled by `tools/boss/engine/core/src/orphan_reaper.rs`. Both the inferred-death leaseless path and the periodic 120-second pass reload `WorkDb` and Cube's workspace inventory so non-terminal runs, live workers awaiting or completing post-restart re-adoption, active lease holders, warm Bazel servers, Boss's own tmux server, the active background coordinator, and unknown `BOSS_RUN_ID`s from other engine instances are spared. When enforcement is enabled, a leaseless-run survivor files `run_processes_survived_cleanup` naming the pids.
 - **Session teardown** (`kill_session_verified`, and the session-already-gone branch of `reap_tmux_worker`): the same cleanup keyed on the session's `BOSS_SPAWN_TOKEN`.
 - **Remote hosts**: the owning host runs the same script through its adapter (`cleanup_execution_processes`).
 
 Two paths deliberately do not clean up: a pane that is still present, and a pane-death reconcile whose run the live registry still tracks. In both the worker may be alive, and the lease is kept instead.
+
+## Engine orphan-reaper modes and reading the audit log
+
+The engine's orphan-process reaper and scratch-tree sweeper have separate three-mode controls (`off`, `log-only`, `enforce`), defaulting to `log-only`:
+
+| Control               | Live feature flags (`feature-flags.toml` / debug pane)                              | Environment override                  | Default    |
+| --------------------- | ----------------------------------------------------------------------------------- | ------------------------------------- | ---------- |
+| Orphan-process reaper | `orphan_process_reaper` (`true`), `orphan_process_reaper_enforce` (`false`)         | `BOSS_ORPHAN_PROCESS_REAPER_MODE`     | `log-only` |
+| Scratch-tree sweeper  | `orphan_scratch_tree_sweep` (`true`), `orphan_scratch_tree_sweep_enforce` (`false`) | `BOSS_ORPHAN_SCRATCH_TREE_SWEEP_MODE` | `log-only` |
+
+To enforce process killing first while keeping scratch-tree deletion in dry-run mode, toggle `orphan_process_reaper_enforce = true` in the debug pane (or in `~/Library/Application Support/Boss/feature-flags.toml`, or start the engine with `BOSS_ORPHAN_PROCESS_REAPER_MODE=enforce`). Once scratch-tree candidates have been reviewed, toggle `orphan_scratch_tree_sweep_enforce = true` (or `BOSS_ORPHAN_SCRATCH_TREE_SWEEP_MODE=enforce`) to enable deletion of unoccupied unleased scratch trees. Setting `orphan_process_reaper = false` or `orphan_scratch_tree_sweep = false` (or `=off` in the environment variable) disables the corresponding pass completely.
+
+In `log-only` mode the engine neither signals processes nor deletes directories; instead it emits structured events under target `boss_engine::orphan_reaper` in `~/Library/Application Support/Boss/engine-trace.jsonl` with `kind` (`process` or `scratch_tree`), `mode` (`log_only` or `enforce`), `action` (`would_kill`, `killed`, `survived`, `would_delete`, `deleted`, or `skipped_occupied`), `pid`, `command`, `argv`, `age_secs`, `cwd`/`path`, `run`, `workspace`, and `reason`. Review recent candidates with `jq`:
+
+```sh
+jq -c 'select(.target == "boss_engine::orphan_reaper") | {timestamp, level, fields}' \
+  "$HOME/Library/Application Support/Boss/engine-trace.jsonl"
+```
 
 ## Killing and logging
 
@@ -57,7 +75,7 @@ The ladder sends `SIGTERM` to owned processes and retains their (pid, start-time
 
 Every process killed is logged with pid, command, age, which signal, why it was owned and its argument vector:
 
-- engine: the engine does not reap run workspaces itself. Its teardown paths release through Cube, so every kill is logged by Cube.
+- engine: `boss_engine::orphan_reaper` logs `would_kill` / `killed` / `survived` (and `would_delete` / `deleted` / `skipped_occupied` for scratch trees) in `engine-trace.jsonl`; lease-gated workspace releases still flow through Cube below.
 - cube: `cube release: <workspace>: killed leftover process pid … (…) age …s SIGTERM [working directory inside …]: …` on stderr, plus a `workspace.processes_reaped` audit event (`phase` is `release`, `force-release`, `setup_failed`, `retention`, `remove`, `remove-leftover` or `remove-staged`; a refused removal audits its partial signals with `refused: true`) carrying the killed, surviving, spared and unknown-cwd lists, and a `processes` object in the `--json` output of `workspace release`.
 
 Read-only expiry and candidate checks emit `workspace.processes_quarantined` with phase `expire` or `lease` when occupants or inspection failures are found. The post-claim check emits `workspace.processes_inspected` with phase `lease` for the same conditions. All phases gate their audit on a noteworthy report.

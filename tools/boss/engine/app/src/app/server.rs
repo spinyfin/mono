@@ -1862,6 +1862,20 @@ async fn serve_scoped(
         boss_engine_runtime::workspace_lease_release::DEFAULT_INTERVAL,
     );
 
+    let orphan_reaper_policy = boss_engine_runtime::orphan_reaper::OrphanReaperPolicy::from_runtime(
+        &cfg.work,
+        server_state.feature_flags.clone(),
+    );
+    boss_engine_runtime::orphan_reaper::install_policy(orphan_reaper_policy.clone());
+    let _orphan_reaper_handle = boss_engine_runtime::orphan_reaper::spawn_loop(
+        server_state.work_db.clone(),
+        server_state.cube_client.clone(),
+        server_state.live_worker_states.clone(),
+        server_state.execution_coordinator.clone(),
+        orphan_reaper_policy,
+        boss_engine_runtime::orphan_reaper::DEFAULT_INTERVAL,
+    );
+
     // Periodic stranded-`answering` recovery. Every sweep above reconciles
     // `work_executions`; none of them know `work_comments` exists. So an
     // answer-agent execution that dies without a Stop hook is correctly

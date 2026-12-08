@@ -510,10 +510,21 @@ pub async fn reconcile_if_pane_dead(
                 )
                 .await;
             }
-        } else if !live_states.is_some_and(|live| live.is_run_live(&execution.id)) {
+        } else if cube_client.is_some()
+            && execution.cube_lease_id.is_none()
+            && !live_states.is_some_and(|live| live.is_run_live(&execution.id))
+        {
             // No lease means no release gate to stop the run's detached
-            // processes at; stop them here, under the same registry gate.
-            crate::workspace_lease_release::reap_leaseless_run_processes(work_db, execution).await;
+            // processes at; run the gated leaseless reaper here only when a
+            // real host reconciler (`cube_client.is_some()`) is driving, not
+            // from the DB-only inline redundant-spawn guard.
+            crate::workspace_lease_release::reap_leaseless_run_processes_with_mode(
+                work_db,
+                execution,
+                live_states,
+                crate::orphan_reaper::active_policy().process_mode(),
+            )
+            .await;
         }
     }
 

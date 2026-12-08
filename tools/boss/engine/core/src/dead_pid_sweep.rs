@@ -1271,10 +1271,11 @@ mod tests {
         );
     }
 
-    /// A run that holds no lease has no release gate to stop its jobs at; the
-    /// reap stops them itself.
+    /// A run that holds no lease has no release gate to stop its jobs at; in
+    /// the default `log-only` mode its escaped jobs are logged without being
+    /// signalled, and in `enforce` mode the reap stops them itself.
     #[tokio::test]
-    async fn observed_death_of_a_run_without_a_lease_stops_its_escaped_jobs() {
+    async fn observed_death_of_a_run_without_a_lease_logs_by_default_and_stops_escaped_jobs_when_enforced() {
         let (_dir, db) = open_db();
         let product_id = create_product(&db);
         let work_item_id = create_active_chore(&db, &product_id, "leaseless escaped jobs");
@@ -1290,10 +1291,12 @@ mod tests {
         coordinator.worker_pool().claim_worker(&execution_id, None).await;
         let sink = RecordingDispatchEventSink::new();
 
+        // Default `log-only` policy: reconciles the dead worker and logs the
+        // escaped job without killing it.
         let reaped = reap_observed_worker_death(
             db.as_ref(),
             &live_states,
-            coordinator,
+            coordinator.clone(),
             &sink,
             &NoopCube,
             &execution_id,
@@ -1302,9 +1305,24 @@ mod tests {
         .await;
 
         assert!(reaped);
+        assert!(job.is_alive(), "default log-only mode must not kill escaped job");
+
+        // Flipping process killing to `enforce` stops the escaped job.
+        crate::orphan_reaper::with_scoped_policy(
+            crate::orphan_reaper::OrphanReaperPolicy::fixed(
+                crate::config::ReaperMode::Enforce,
+                crate::config::ReaperMode::LogOnly,
+            ),
+            crate::workspace_lease_release::reap_leaseless_run_processes(
+                db.as_ref(),
+                &db.get_execution(&execution_id).unwrap(),
+            ),
+        )
+        .await;
+
         assert!(
             job.exited_within(std::time::Duration::from_secs(5)),
-            "the job outlived the reap"
+            "the job outlived the enforced reap"
         );
         assert!(db.list_attention_items(&execution_id).unwrap().iter().all(
             |item| item.kind != boss_engine_storage_values::attention_kinds::RUN_PROCESSES_SURVIVED_ATTENTION_KIND
