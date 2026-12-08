@@ -1807,6 +1807,57 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
             self.assertFalse(case["plist_path"].exists())
             self.assertIn(["/bin/launchctl", "bootout", case["target"]], seen)
 
+        already_gone = []
+
+        def unloaded_runner(argv, **_kwargs):
+            already_gone.append(argv)
+            return subprocess.CompletedProcess(argv, 113, stdout="", stderr="")
+
+        self.assertTrue(mod._bootout_and_wait(
+            "system/com.brianduff.nativelink.lnp-probe-daemon-root",
+            runner=unloaded_runner, sleep=lambda _s: None,
+        ))
+        self.assertEqual(already_gone, [[
+            "/bin/launchctl", "print",
+            "system/com.brianduff.nativelink.lnp-probe-daemon-root",
+        ]])
+
+        stuck = []
+
+        def still_loaded(argv, **_kwargs):
+            stuck.append(argv)
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        self.assertFalse(mod._bootout_and_wait(
+            "system/com.brianduff.nativelink.lnp-probe-daemon-user",
+            runner=still_loaded, sleep=lambda _s: None,
+        ))
+        self.assertIn(["/bin/launchctl", "bootout",
+                       "system/com.brianduff.nativelink.lnp-probe-daemon-user"], stuck)
+
+        leftover_stage = self.root / "lnp-leftover"
+        leftover_home = self.root / "mac-home-leftover"
+        leftover_root = self.root / "mac-root-leftover"
+        leftover_steps = mod.plan(
+            leftover_stage, "brianduff", 501, leftover_home, root=leftover_root
+        )
+        leftover_stage.mkdir(parents=True)
+        leftover_targets = []
+        for case in leftover_steps["cases"]:
+            case["plist_path"].parent.mkdir(parents=True, exist_ok=True)
+            case["plist_path"].write_text("plist")
+            leftover_targets.append(case["target"])
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaisesRegex(
+                    RuntimeError, "throwaway launchd jobs still loaded after cleanup"):
+                mod.cleanup_plan(leftover_steps, runner=still_loaded, sleep=lambda _s: None)
+        stderr = err.getvalue()
+        self.assertFalse(leftover_stage.exists())
+        for target in leftover_targets:
+            self.assertIn(f"sudo launchctl bootout {target}", stderr)
+        for case in leftover_steps["cases"]:
+            self.assertFalse(case["plist_path"].exists())
+
         ssh_cmd = mod.emit_ssh_command("anaplian", hub_host="hub'custom",
                                        specs=("12345:tcp",), explicit_user="worker")
         remote = shlex.split(ssh_cmd)

@@ -375,13 +375,15 @@ def compile_probe(stage_dir, identifier, runner=subprocess.run):
 
 
 def _bootout_and_wait(target, runner=subprocess.run, sleep=time.sleep):
+    """Unload `target` and return True if it is no longer loaded."""
     if runner(["/bin/launchctl", "print", target], capture_output=True, text=True).returncode != 0:
-        return
+        return True
     runner(["/bin/launchctl", "bootout", target], check=False, capture_output=True, text=True)
     for _ in range(BOOTOUT_ATTEMPTS):
         if runner(["/bin/launchctl", "print", target], capture_output=True, text=True).returncode != 0:
-            return
+            return True
         sleep(POLL_SECONDS)
+    return False
 
 
 def _write_plist(path, job, owner_uid, owner_gid):
@@ -410,7 +412,10 @@ def _run_case(case, owner_gid, runner=subprocess.run, sleep=time.sleep):
     if result_path.exists():
         result_path.unlink()
 
-    _bootout_and_wait(target, runner=runner, sleep=sleep)
+    if not _bootout_and_wait(target, runner=runner, sleep=sleep):
+        raise RuntimeError(
+            f"Timed out waiting for launchd to unload {target} after bootout"
+        )
     _write_plist(
         plist_path,
         case["job"],
@@ -449,17 +454,34 @@ def _run_case(case, owner_gid, runner=subprocess.run, sleep=time.sleep):
 
 
 def cleanup_plan(steps, runner=subprocess.run, sleep=time.sleep):
-    """Unconditionally unload all throwaway launchd jobs and delete plists and stage_dir."""
+    """Unload throwaway launchd jobs and delete plists and stage_dir.
+
+    Remaining loaded targets are printed to stderr with the exact
+    `sudo launchctl bootout <target>` command, then this raises so the
+    run cannot report success while a throwaway job is still registered.
+    """
+    leftover = []
     for case in steps["cases"]:
+        target = case["target"]
         try:
-            _bootout_and_wait(case["target"], runner=runner, sleep=sleep)
+            unloaded = _bootout_and_wait(target, runner=runner, sleep=sleep)
         except Exception:
-            pass
+            unloaded = False
+        if not unloaded:
+            leftover.append(target)
         try:
             Path(case["plist_path"]).unlink(missing_ok=True)
         except OSError:
             pass
     shutil.rmtree(steps["stage_dir"], ignore_errors=True)
+    if leftover:
+        for target in leftover:
+            print(f"throwaway launchd job still loaded after cleanup: {target}",
+                  file=sys.stderr)
+            print(f"sudo launchctl bootout {target}", file=sys.stderr)
+        raise RuntimeError(
+            "throwaway launchd jobs still loaded after cleanup: " + ", ".join(leftover)
+        )
 
 
 def run_verification(hub_host=DEFAULT_HUB_HOST, specs=DEFAULT_SPECS, explicit_user=None,
@@ -482,6 +504,7 @@ def run_verification(hub_host=DEFAULT_HUB_HOST, specs=DEFAULT_SPECS, explicit_us
         sig: signal.signal(sig, handle_signal)
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
     }
+    report = None
     try:
         steps["user_out"].mkdir(parents=True, exist_ok=True)
         os.chown(steps["user_out"], uid, gid)
@@ -499,7 +522,7 @@ def run_verification(hub_host=DEFAULT_HUB_HOST, specs=DEFAULT_SPECS, explicit_us
         for case in steps["cases"]:
             results[case["name"]] = _run_case(case, gid, runner=runner, sleep=sleep)
         summary = classify_results(results, expected_uid=uid)
-        return {
+        report = {
             "host": platform.node().split(".")[0],
             "macos_version": platform.mac_ver()[0],
             "target_user": username,
@@ -512,7 +535,12 @@ def run_verification(hub_host=DEFAULT_HUB_HOST, specs=DEFAULT_SPECS, explicit_us
     finally:
         for sig, handler in previous_handlers.items():
             signal.signal(sig, handler)
-        cleanup_plan(steps, runner=runner, sleep=sleep)
+        try:
+            cleanup_plan(steps, runner=runner, sleep=sleep)
+        except Exception:
+            if report is not None:
+                raise
+    return report
 
 
 def build_parser():
