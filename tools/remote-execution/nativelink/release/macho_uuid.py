@@ -31,7 +31,7 @@ def _thin_layout(magic_bytes):
     return None
 
 
-def _uuid_commands(blob, offset, size):
+def _uuid_commands(blob, offset, size, cputype=None):
     if size < 4 or offset < 0 or offset + size > len(blob):
         raise ValueError("truncated Mach-O")
     layout = _thin_layout(blob[offset:offset + 4])
@@ -43,6 +43,8 @@ def _uuid_commands(blob, offset, size):
         raise ValueError("truncated Mach-O header")
     header = struct.unpack(endian + ("IIIIIIII" if is_64 else "IIIIIII"),
                            blob[offset:offset + header_size])
+    if cputype is not None and header[1] != cputype:
+        return []
     ncmds = header[4]
     sizeofcmds = header[5]
     cursor = offset + header_size
@@ -88,7 +90,7 @@ def _fat_offsets(blob, magic):
     return slices
 
 
-def read_uuids(path):
+def read_uuids(path, *, cputype=None):
     path = Path(path)
     if not path.is_file() or path.is_symlink():
         raise ValueError(f"expected a regular file: {path}")
@@ -99,16 +101,16 @@ def read_uuids(path):
     if magic in (FAT_MAGIC, FAT_CIGAM, FAT_MAGIC_64, FAT_CIGAM_64):
         found = []
         for offset, size in _fat_offsets(blob, magic):
-            found.extend(_uuid_commands(blob, offset, size))
+            found.extend(_uuid_commands(blob, offset, size, cputype))
         return found
     if _thin_layout(blob[:4]) is not None:
-        return _uuid_commands(blob, 0, len(blob))
+        return _uuid_commands(blob, 0, len(blob), cputype)
     raise ValueError(f"not a Mach-O: {path}")
 
 
-def require_uuid(path):
+def require_uuid(path, *, cputype=None):
     try:
-        found = read_uuids(path)
+        found = read_uuids(path, cputype=cputype)
     except ValueError as error:
         raise RuntimeError(
             f"{path} has no LC_UUID ({error}); macOS Local Network privacy "

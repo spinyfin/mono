@@ -44,6 +44,26 @@ class MachOUuidTests(unittest.TestCase):
         self.assertEqual(macho_uuid.read_uuids(path), [macho_uuid.format_uuid(raw)])
         self.assertEqual(macho_uuid.require_uuid(path), [macho_uuid.format_uuid(raw)])
 
+    def test_architecture_filter_handles_fat_slices_and_endianness(self):
+        path = self.root / "universal"
+        for endian, magic in [(">", macho_uuid.FAT_MAGIC), ("<", macho_uuid.FAT_CIGAM)]:
+            with self.subTest(endian=endian):
+                slices = []
+                for cpu, raw in [(CPU_TYPE_ARM64, b"\xaa" * 16), (0x01000007, b"\xbb" * 16)]:
+                    slices.append(struct.pack(endian + "IIIIIIII", MH_MAGIC_64, cpu, 0, 2, 1, 24, 0, 0)
+                                  + struct.pack(endian + "II", LC_UUID, 24) + raw)
+                header = struct.pack(">I", magic) + struct.pack(endian + "I", 2)
+                entries = b"".join(struct.pack(endian + "IIIII", cpu, 0, 48 + index * 56, 56, 0)
+                                   for index, cpu in enumerate([CPU_TYPE_ARM64, 0x01000007]))
+                path.write_bytes(header + entries + b"".join(slices))
+                self.assertEqual(macho_uuid.read_uuids(path),
+                                 [macho_uuid.format_uuid(b"\xaa" * 16),
+                                  macho_uuid.format_uuid(b"\xbb" * 16)])
+                self.assertEqual(macho_uuid.require_uuid(path, cputype=CPU_TYPE_ARM64),
+                                 [macho_uuid.format_uuid(b"\xaa" * 16)])
+                with self.assertRaisesRegex(RuntimeError, "no LC_UUID"):
+                    macho_uuid.require_uuid(path, cputype=7)
+
     def test_missing_uuid_fails_loudly(self):
         path = self.root / "no-uuid"
         write_macho64(path, None)
