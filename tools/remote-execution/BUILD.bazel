@@ -18,6 +18,7 @@ sh_test(
     size = "small",
     srcs = ["tests/release_test.sh"],
     data = [
+        "nativelink/verify-launchdaemon-network.py",
         "tests/release_test.py",
         ":release_files",
         "//.buildkite:pipeline_ymls",

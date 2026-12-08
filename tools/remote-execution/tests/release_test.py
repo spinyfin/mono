@@ -2,6 +2,8 @@
 
 import contextlib
 import copy
+import errno
+import importlib.util
 import io
 import json
 import os
@@ -1325,6 +1327,316 @@ class ReleaseTests(unittest.TestCase):
         saved = json.loads(instance.state_path.read_text())
         self.assertTrue(saved["signed_baseline"])
         self.assertEqual(saved["bootstrap_rollback"], rollback_record)
+
+    def test_run_surfaces_stderr_and_exit_status_on_failure(self):
+        failed = subprocess.CompletedProcess(
+            ("launchctl", "bootstrap", "gui/501", "/tmp/x.plist"),
+            5,
+            stdout="",
+            stderr="Bootstrap failed: 5: Input/output error\n",
+        )
+        with patch.object(install.subprocess, "run", return_value=failed):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                r"launchctl bootstrap gui/501 /tmp/x\.plist failed \(exit 5\): "
+                r"Bootstrap failed: 5: Input/output error",
+            ):
+                install.run("launchctl", "bootstrap", "gui/501", "/tmp/x.plist")
+
+    def test_macos_stop_waits_for_launchd_teardown_and_handles_races(self):
+        _, release = self.package()
+        host = copy.deepcopy(self.fleet["hosts"][0])
+        host["home"] = str(self.root / "stop-home")
+        host["data"] = host["home"] + "/nativelink/v1.8"
+        inst = install.Installation(release, host, "ABCDE12345", Mock())
+        target = inst._macos_target()
+
+        def cp(rc, stderr=""):
+            return subprocess.CompletedProcess(("launchctl",), rc, stdout="", stderr=stderr)
+
+        # Already unloaded: no bootout call.
+        with patch.object(install.subprocess, "run", side_effect=[cp(113)]) as run_mock, \
+                patch.object(install.time, "sleep"):
+            inst.stop()
+            self.assertEqual(len(run_mock.call_args_list), 1)
+
+        # Loaded -> bootout 0 -> two polls still terminating (0) -> unloaded (113).
+        seq = [cp(0), cp(0), cp(0), cp(0), cp(113)]
+        with patch.object(install.subprocess, "run", side_effect=seq) as run_mock, \
+                patch.object(install.time, "sleep") as sleep_mock:
+            inst.stop()
+            self.assertEqual(run_mock.call_args_list[1].args[0], ["launchctl", "bootout", target])
+            self.assertEqual(sleep_mock.call_count, 2)
+
+        # Race: loaded at initial print, exits before bootout (exit 3), next print is 113.
+        with patch.object(install.subprocess, "run", side_effect=[cp(0), cp(3, "No such process"), cp(113)]), \
+                patch.object(install.time, "sleep"):
+            inst.stop()
+
+        # EINPROGRESS (36): waits until print returns non-zero.
+        with patch.object(install.subprocess, "run", side_effect=[cp(0), cp(36), cp(0), cp(113)]), \
+                patch.object(install.time, "sleep"):
+            inst.stop()
+
+        # Genuine bootout error while job remains loaded fails immediately with stderr.
+        with patch.object(install.subprocess, "run",
+                          side_effect=[cp(0), cp(1, "Operation not permitted"), cp(0)]):
+            with self.assertRaisesRegex(RuntimeError, "Operation not permitted"):
+                inst.stop()
+
+        # Wedged teardown times out loudly rather than proceeding to bootstrap.
+        with patch.object(install, "LAUNCHD_STOP_ATTEMPTS", 3), \
+                patch.object(install.subprocess, "run", return_value=cp(0)), \
+                patch.object(install.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "Timed out waiting for launchd to unload"):
+                inst.stop()
+
+    def test_macos_start_retries_exit_5_bootstrap_creates_logs_and_kickstarts(self):
+        instance = self.transaction()
+        # Use the real start() implementation rather than self.transaction()'s Mock.
+        real_inst = install.Installation(
+            instance.release, instance.host, "ABCDE12345", instance.scheduler
+        )
+        log_dir = Path(instance.host["home"]) / "Library/Logs/nativelink"
+        self.assertFalse(log_dir.exists())
+        domain = real_inst._macos_domain()
+        target = real_inst._macos_target()
+
+        def cp(rc, stderr=""):
+            return subprocess.CompletedProcess(("launchctl",), rc, stdout="", stderr=stderr)
+
+        # enable -> bootstrap exit 5 (stale job still visible -> bootout) ->
+        # bootstrap exit 5 (print 113) -> bootstrap 0 -> kickstart 0 -> print 0.
+        seq = [
+            cp(0),
+            cp(5, "Bootstrap failed: 5: Input/output error"),
+            cp(0),
+            cp(0),
+            cp(5, "Bootstrap failed: 5: Input/output error"),
+            cp(113),
+            cp(0),
+            cp(0),
+            cp(0),
+        ]
+        with patch.object(install.subprocess, "run", side_effect=seq) as run_mock, \
+                patch.object(install.time, "sleep") as sleep_mock:
+            real_inst.start()
+        self.assertTrue(log_dir.is_dir())
+        self.assertEqual(sleep_mock.call_count, 2)
+        cmds = [list(call.args[0]) for call in run_mock.call_args_list]
+        self.assertEqual(cmds[0], ["launchctl", "enable", target])
+        self.assertEqual(cmds[1], ["launchctl", "bootstrap", domain, str(real_inst.service)])
+        self.assertEqual(cmds[-2], ["launchctl", "kickstart", target])
+        self.assertEqual(cmds[-1], ["launchctl", "print", target])
+
+        # Permanent exit 5 when gui/<uid> domain itself is absent reports missing GUI session.
+        def missing_domain_runner(argv, **_kwargs):
+            if argv[:2] == ["launchctl", "enable"]:
+                return cp(1)
+            if argv[:2] == ["launchctl", "bootstrap"]:
+                return cp(5, "Bootstrap failed: 5: Input/output error")
+            if argv == ["launchctl", "print", target]:
+                return cp(113)
+            if argv == ["launchctl", "print", domain]:
+                return cp(113, "Could not find domain for uid 501")
+            raise AssertionError(f"Unexpected command: {argv}")
+
+        with patch.object(install, "LAUNCHD_BOOTSTRAP_ATTEMPTS", 3), \
+                patch.object(install.subprocess, "run", side_effect=missing_domain_runner), \
+                patch.object(install.time, "sleep"):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                r"Input/output error; domain gui/\d+ is unavailable.*Could not find domain",
+            ):
+                real_inst.start()
+
+    def test_bootstrap_rollback_recovers_across_launchctl_exit_5_and_fences_if_unrecoverable(self):
+        instance = self.transaction()
+        host = instance.host
+        (instance.root / "nativelink").write_text("unsigned-baseline")
+        rel_a = self.staged_release(host, "1-" + "a" * 40, "signed-a")
+
+        def verify_signed_only(binary):
+            if Path(binary).read_text() != "signed-a":
+                raise subprocess.CalledProcessError(1, "verify-tool")
+
+        state = {"loaded": True, "teardown_polls": 0, "transient_eio": 0, "permanent_eio": False}
+
+        def fake_launchctl(argv, **_kwargs):
+            def cp(rc, stderr=""):
+                return subprocess.CompletedProcess(argv, rc, stdout="", stderr=stderr)
+
+            cmd = argv[1]
+            if cmd == "print":
+                if argv[2] == f"gui/{os.getuid()}":
+                    return cp(0)
+                if state["teardown_polls"] > 0:
+                    state["teardown_polls"] -= 1
+                    if state["teardown_polls"] == 0:
+                        state["loaded"] = False
+                    return cp(0)
+                return cp(0 if state["loaded"] else 113)
+            if cmd == "bootout":
+                if not state["loaded"]:
+                    return cp(3, "No such process")
+                # Simulate asynchronous launchd teardown still visible for 2 polls
+                # and causing one transient exit-5 bootstrap response afterwards.
+                state["teardown_polls"] = 2
+                state["transient_eio"] = 1
+                return cp(0)
+            if cmd == "enable":
+                return cp(0)
+            if cmd == "bootstrap":
+                if state["permanent_eio"] or state["loaded"]:
+                    return cp(5, "Bootstrap failed: 5: Input/output error")
+                if state["transient_eio"] > 0:
+                    state["transient_eio"] -= 1
+                    return cp(5, "Bootstrap failed: 5: Input/output error")
+                state["loaded"] = True
+                return cp(0)
+            if cmd == "kickstart":
+                return cp(0 if state["loaded"] else 113)
+            raise AssertionError(f"Unexpected launchctl command: {argv}")
+
+        inst = install.Installation(rel_a, host, "ABCDE12345", instance.scheduler)
+        inst.signature = Mock(side_effect=verify_signed_only)
+        instance.scheduler.healthy.side_effect = [
+            RuntimeError("New worker did not register: anaplian"),
+            "restored-unsigned",
+        ]
+        with patch.object(install.subprocess, "run", side_effect=fake_launchctl), \
+                patch.object(install.time, "sleep"):
+            with self.assertRaisesRegex(install.RestoredAfterFailure, "New worker did not register"):
+                inst.deploy()
+
+        self.assertTrue(state["loaded"])
+        self.assertEqual((instance.root / "nativelink").read_text(), "unsigned-baseline")
+        self.assertNotIn("pending", json.loads(instance.state_path.read_text()))
+
+        # If bootstrap permanently fails with exit 5 during restore, pending fence stays set.
+        def fail_on_restore(argv, **kwargs):
+            if argv[1] == "bootstrap" and (instance.root / "nativelink").read_text() == "unsigned-baseline":
+                state["permanent_eio"] = True
+            return fake_launchctl(argv, **kwargs)
+
+        inst_fail = install.Installation(rel_a, host, "ABCDE12345", instance.scheduler)
+        inst_fail.signature = Mock(side_effect=verify_signed_only)
+        instance.scheduler.healthy.side_effect = [
+            RuntimeError("New worker did not register: anaplian"),
+        ]
+        with patch.object(install, "LAUNCHD_BOOTSTRAP_ATTEMPTS", 3), \
+                patch.object(install.subprocess, "run", side_effect=fail_on_restore), \
+                patch.object(install.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "Bootstrap failed: 5: Input/output error") as ctx:
+                inst_fail.deploy()
+        self.assertNotIsInstance(ctx.exception, install.RestoredAfterFailure)
+        self.assertFalse(state["loaded"])
+        self.assertIn("pending", json.loads(instance.state_path.read_text()))
+
+    def test_recover_pending_restarts_unloaded_verified_baseline(self):
+        instance = self.transaction()
+        # Simulate worker not registered with scheduler when recover_pending runs.
+        instance.scheduler.worker.side_effect = RuntimeError("Expected one registered worker, got 0")
+        instance.recover_pending()
+        instance.stop.assert_called_once()
+        instance.start.assert_called_once()
+        instance.scheduler.healthy.assert_called_once()
+
+    def test_verify_launchdaemon_network_plan_classification_and_cleanup(self):
+        script_path = SOURCE / "verify-launchdaemon-network.py"
+        spec = importlib.util.spec_from_file_location("verify_launchdaemon_network", script_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        stage = self.root / "lnp-stage"
+        home = self.root / "mac-home"
+        (home / "nativelink").mkdir(parents=True)
+        root_dir = self.root / "mac-root"
+        steps = mod.plan(stage, "brianduff", 501, home, root=root_dir)
+        self.assertEqual([c["name"] for c in steps["cases"]],
+                         ["agent_user", "daemon_root", "daemon_user"])
+
+        by_name = {c["name"]: c for c in steps["cases"]}
+        self.assertEqual(by_name["agent_user"]["domain"], "gui/501")
+        self.assertEqual(by_name["daemon_root"]["domain"], "system")
+        self.assertEqual(by_name["daemon_user"]["domain"], "system")
+        for case in steps["cases"]:
+            self.assertNotEqual(case["label"], "com.brianduff.nativelink")
+            self.assertEqual(case["job"]["ProgramArguments"][0], str(stage / "probe"))
+            self.assertEqual(case["job"]["ProcessType"], "Interactive")
+            self.assertNotIn("KeepAlive", case["job"])
+        self.assertNotIn("UserName", by_name["agent_user"]["job"])
+        self.assertNotIn("UserName", by_name["daemon_root"]["job"])
+        self.assertEqual(by_name["daemon_user"]["job"]["UserName"], "brianduff")
+        self.assertEqual(by_name["daemon_user"]["job"]["WorkingDirectory"], str(home / "nativelink"))
+
+        ok_endpoints = [
+            {"port": "50051", "ok": True, "errno": 0, "http_status": "HTTP/1.1 200 OK"},
+            {"port": "50061", "ok": True, "errno": 0, "http_status": ""},
+        ]
+        blocked_endpoints = [
+            {"port": "50051", "ok": False, "errno": errno.EHOSTUNREACH, "error": "No route to host"},
+            {"port": "50061", "ok": False, "errno": errno.EHOSTUNREACH, "error": "No route to host"},
+        ]
+
+        confirmed = mod.classify_results({
+            "agent_user": {"uid": 501, "euid": 501, "endpoints": blocked_endpoints},
+            "daemon_root": {"uid": 0, "euid": 0, "endpoints": ok_endpoints},
+            "daemon_user": {"uid": 501, "euid": 501, "endpoints": ok_endpoints},
+        }, expected_uid=501)
+        self.assertEqual(confirmed["verdict"], "PREMISE_CONFIRMED")
+
+        false_user = mod.classify_results({
+            "agent_user": {"uid": 501, "euid": 501, "endpoints": blocked_endpoints},
+            "daemon_root": {"uid": 0, "euid": 0, "endpoints": ok_endpoints},
+            "daemon_user": {"uid": 501, "euid": 501, "endpoints": blocked_endpoints},
+        }, expected_uid=501)
+        self.assertEqual(false_user["verdict"], "PREMISE_FALSE")
+        self.assertIn("UserName", false_user["detail"])
+
+        false_both = mod.classify_results({
+            "agent_user": {"uid": 501, "euid": 501, "endpoints": blocked_endpoints},
+            "daemon_root": {"uid": 0, "euid": 0, "endpoints": blocked_endpoints},
+            "daemon_user": {"uid": 501, "euid": 501, "endpoints": blocked_endpoints},
+        }, expected_uid=501)
+        self.assertEqual(false_both["verdict"], "PREMISE_FALSE")
+
+        unblocked = mod.classify_results({
+            "agent_user": {"uid": 501, "euid": 501, "endpoints": ok_endpoints},
+            "daemon_root": {"uid": 0, "euid": 0, "endpoints": ok_endpoints},
+            "daemon_user": {"uid": 501, "euid": 501, "endpoints": ok_endpoints},
+        }, expected_uid=501)
+        self.assertEqual(unblocked["verdict"], "CONTROL_NOT_BLOCKED")
+
+        # Cleanup removes all throwaway plists, boots out loaded targets, and deletes stage_dir.
+        stage.mkdir(parents=True)
+        for case in steps["cases"]:
+            case["plist_path"].parent.mkdir(parents=True, exist_ok=True)
+            case["plist_path"].write_text("plist")
+        seen = []
+
+        def fake_runner(argv, **_kwargs):
+            seen.append(argv)
+            # First print per target returns 0 (loaded), second returns 113 (unloaded).
+            rc = 0 if seen.count(argv) == 1 and argv[1] == "print" else 113
+            if argv[1] == "bootout":
+                rc = 0
+            return subprocess.CompletedProcess(argv, rc, stdout="", stderr="")
+
+        mod.cleanup_plan(steps, runner=fake_runner, sleep=lambda _s: None)
+        self.assertFalse(stage.exists())
+        for case in steps["cases"]:
+            self.assertFalse(case["plist_path"].exists())
+            self.assertIn(["/bin/launchctl", "bootout", case["target"]], seen)
+
+        ssh_cmd = mod.emit_ssh_command("anaplian")
+        prefix = "ssh -t anaplian 'sudo /usr/bin/python3 -u - << \"PY\"\n"
+        suffix = "\nPY'"
+        self.assertTrue(ssh_cmd.startswith(prefix))
+        self.assertTrue(ssh_cmd.endswith(suffix))
+        embedded_py = ssh_cmd[len(prefix):-len(suffix)]
+        self.assertNotIn("'", embedded_py)
+        compile(embedded_py, "<verify-ssh-command>", "exec")
 
 
 if __name__ == "__main__":
