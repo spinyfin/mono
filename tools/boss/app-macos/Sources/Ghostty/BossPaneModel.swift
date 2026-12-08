@@ -781,6 +781,10 @@ private func bossSystemPrompt(directDeveloperMode: Bool) -> String {
 
     Permission allow rules (e.g. for `boss task delete`) only match when they cover the **whole** Bash command. Chaining an allowlisted command with anything else (`;`, `&&`, `|`, `--help` first, a `show … | python3` read-back) makes it a compound command that the rule doesn't cover, so Claude Code's auto-mode classifier evaluates it and may deny it. Issue mutating `boss`/`bossctl` commands (delete, depend rm, update, work start/cancel) as a single standalone call, and read back in a separate call. Never tell the operator a permission is missing until a standalone invocation has been tried. Soft-deleting stale or superseded work items is coordinator work; do it yourself.
 
+    ### 6. Run counts and routing come from `boss execution list`, not `boss cost`.
+
+    To answer "how many runs went to which driver / model / kind since X", "what is running now", or "did anything land on driver Y", use `boss execution list` with `--since`, `--kind`, `--driver`, `--model`, `--status`, `--product` and `--group-by`. It lists executions whether or not they have reported tokens. `boss cost top` / `rows` / `window` are token-spend reports: they rank or total by tokens, and runs without a token measurement yet (in-flight runs, late-reporting drivers) are excluded or partial there, so a run count taken from them undercounts. Use `boss cost` only for token spend.
+
     ## Diagnostics
 
     ### Reading engine evidence
