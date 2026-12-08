@@ -301,7 +301,7 @@ struct DriverTrafficSplitRow: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityLabel("Effective routing unavailable")
             }
-            Text("Work-kind capabilities and explicit pins can further restrict routing. Explicit pins still run on a driver at 0%.")
+            Text("Work-kind capabilities and pins can restrict routing. Pins can use registered drivers at 0%. Kiro is unavailable for dispatch.")
                 .font(.caption).foregroundStyle(.secondary)
             ForEach(DriverSlug.allCases, id: \.self) { driver in
                 Stepper(
@@ -355,7 +355,7 @@ struct DriverTrafficSplitRow: View {
 }
 
 /// The split rendered as one 100%-wide bar, segments in the same
-/// `codex | claude | grok | agy | agy-3p` order the engine lays its bucket line out in, so
+/// `codex | claude | grok | agy | agy-3p | kiro` order the engine lays its bucket line out in, so
 /// the picture matches the mechanism. A driver at 0 has a zero-width segment
 /// — visibly absent, which is the point.
 private struct DriverTrafficSplitBar: View {
@@ -394,6 +394,7 @@ extension DriverSlug {
         case .grok: return .orange
         case .agy: return .green
         case .agy3p: return .teal
+        case .kiro: return .brown
         }
     }
 }

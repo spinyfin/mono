@@ -489,10 +489,10 @@ enum LiveStatusAction {
 
 #[derive(Subcommand, Debug)]
 enum DispatchAction {
-    /// Show or set the five-way driver traffic split. 0% is off for allocated work.
+    /// Show or set the six-way driver traffic split. 0% is off for allocated work.
     TrafficSplit {
-        /// Set the five-way split, e.g. `--set grok=10,claude=60,codex=30,agy=0,agy-3p=0`.
-        #[arg(long, value_name = "DRIVER=PCT,...", conflicts_with_all = ["grok", "claude", "codex", "agy", "agy_3p"])]
+        /// Set the six-way split, e.g. `--set grok=10,claude=60,codex=30,agy=0,agy-3p=0`.
+        #[arg(long, value_name = "DRIVER=PCT,...", conflicts_with_all = ["grok", "claude", "codex", "agy", "agy_3p", "kiro"])]
         set: Option<String>,
         /// Set the Grok share percentage (omitted drivers default to 0).
         #[arg(long)]
@@ -509,6 +509,9 @@ enum DispatchAction {
         /// Set the Antigravity Claude/GPT share percentage (omitted drivers default to 0).
         #[arg(long = "agy-3p")]
         agy_3p: Option<u8>,
+        /// Kiro share (driver registration is pending).
+        #[arg(long)]
+        kiro: Option<u8>,
     },
     /// Items without live work, grouped by the reason they are waiting.
     Stuck {
@@ -1598,6 +1601,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     codex,
                     agy,
                     agy_3p,
+                    kiro,
                 },
         } => {
             traffic_split::run(
@@ -1610,6 +1614,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     .maybe_codex(codex)
                     .maybe_agy(agy)
                     .maybe_agy_3p(agy_3p)
+                    .maybe_kiro(kiro)
                     .build(),
             )
             .await

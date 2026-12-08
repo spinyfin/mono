@@ -9,8 +9,32 @@ import XCTest
 /// ever produce a valid split, and that every valid split is reachable
 /// through it without passing through a rejected intermediate.
 final class DriverTrafficSplitTests: XCTestCase {
+    func testKiroDefaultsAndEditsPreserveExistingShares() {
+        let old: [String: Any] = ["grok": 10, "claude": 20, "codex": 30, "agy": 25, "agy-3p": 15]
+        let legacy = DriverTrafficSplit(grok: 10, claude: 20, codex: 30, agy: 25, agy3p: 15)
+        XCTAssertEqual(DriverTrafficSplit.decode(old), legacy)
+        XCTAssertEqual(DriverTrafficSplit.engineDefault.kiro, 0)
+        let edited = legacy.adjusting(.kiro, to: 10)
+        XCTAssertEqual(edited, DriverTrafficSplit(grok: 10, claude: 10, codex: 30, agy: 25, agy3p: 15, kiro: 10))
+        XCTAssertEqual(edited.adjusting(.kiro, to: 0), legacy)
+        var raw = old
+        raw["kiro"] = 10
+        raw["claude"] = 10
+        XCTAssertEqual(DriverTrafficSplit.decode(raw), edited)
+        raw["kiro"] = "invalid"
+        XCTAssertNil(DriverTrafficSplit.decode(raw))
+        for driver in DriverSlug.allCases where driver != .kiro {
+            for target in 0...100 {
+                XCTAssertEqual(legacy.adjusting(driver, to: target).kiro, 0)
+            }
+        }
+        XCTAssertEqual(DriverSlug.kiro.displayName, "Kiro")
+        XCTAssertEqual(DriverSlug.kiro.tint, .brown)
+        XCTAssertNotEqual(DriverSlug.kiro.tint, DriverSlug.codex.tint)
+    }
+
     @MainActor
-    func testSettingsRowHasFiveSteppersNoTogglesAndUpdatesSnapshot() throws {
+    func testSettingsRowHasSixSteppersNoTogglesAndUpdatesSnapshot() throws {
         let firstSplit = DriverTrafficSplit(grok: 35, claude: 10, codex: 20, agy: 35)
         let firstPng = try renderAndAssertStructure(
             split: firstSplit,
@@ -155,7 +179,7 @@ final class DriverTrafficSplitTests: XCTestCase {
         }
         walkViews(host)
         XCTAssertEqual(toggleCount, 0, "DriverTrafficSplitRow must have no launch-flag toggles")
-        XCTAssertEqual(stepperCount, 5, "DriverTrafficSplitRow must render one stepper per driver")
+        XCTAssertEqual(stepperCount, 6, "DriverTrafficSplitRow must render one stepper per driver")
 
         let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: bitmap)
@@ -258,7 +282,7 @@ final class DriverTrafficSplitTests: XCTestCase {
 
     /// The bar and stepper list render in the engine's bucket-line order.
     func testDriverOrderMatchesTheEngineBucketLine() {
-        XCTAssertEqual(DriverSlug.allCases, [.codex, .claude, .grok, .agy, .agy3p])
+        XCTAssertEqual(DriverSlug.allCases, [.codex, .claude, .grok, .agy, .agy3p, .kiro])
     }
 
     func testAntigravityOnlyReceivesTrafficWhenExplicitlyRaised() {

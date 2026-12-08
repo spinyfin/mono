@@ -5,15 +5,15 @@ document is where the detail that used to live in those captions moved to.
 
 ## Driver traffic split
 
-The five shares (Codex / Claude / Grok / Antigravity / Antigravity Claude/GPT)
+The six shares (Codex / Claude / Grok / Antigravity / Antigravity Claude/GPT / Kiro)
 control what percentage of new work is sent to each driver. They always sum
 to 100%. **0% is off** for allocated work: that driver receives none. Any share
 above 0 is eligible in proportion to its share. Work-kind and model
 restrictions can narrow the eligible set further. The split survives
 restarts and applies to new and queued allocations; explicit pins remain
-available for a driver at 0%.
+available for a registered driver at 0%. Kiro remains unregistered and unavailable for dispatch, even with a positive share or a pin.
 
-`bossctl dispatch traffic-split` shows and sets the percentages (with `--set grok=10,claude=60,codex=30,agy=0,agy-3p=0` or per-driver `--grok`/`--claude`/`--codex`/`--agy`/`--agy-3p` flags, plus `--json`). Connected sessions receive the updated split. Allocation snapshots in
+`bossctl dispatch traffic-split` shows and sets the percentages (with `--set grok=10,claude=60,codex=30,agy=0,agy-3p=0` or per-driver `--grok`/`--claude`/`--codex`/`--agy`/`--agy-3p`/`--kiro` flags, plus `--json`). Connected sessions receive the updated split. Allocation snapshots in
 `execution_driver_decisions.split_at_decision` include an `exclusions` array
 such as `agy excluded: 0% share` when a driver holds no share, including when
 allocation is refused because every eligible driver is at 0%.
@@ -34,11 +34,11 @@ allocation is refused because every eligible driver is at 0%.
 - **Allocation is deterministic per work item** — the same row under the
   same split always lands on the same driver.
 - **Raising a share drains Claude first, then Codex, then Grok, then
-  Antigravity, then Antigravity Claude/GPT, each only as far as zero; lowering a share hands the whole
-  surplus to Claude (or to Codex when Claude itself is lowered).** The five
+  Antigravity, then Antigravity Claude/GPT, then Kiro, each only as far as zero; lowering a share hands the whole
+  surplus to Claude (or to Codex when Claude itself is lowered).** The six
   shares therefore always sum to 100% at every intermediate step, so the
   split is never in a state the engine would reject mid-edit.
-- **Up to four drivers may sit at 0%.** A driver at zero receives no work
+- **Up to five drivers may sit at 0%.** A driver at zero receives no work
   at all, and every such state is reachable by repeated single-share edits.
   Fresh installations start both Antigravity shares at 0%. If every eligible driver is
   at 0%, allocation fails visibly rather than selecting a driver at zero.
@@ -48,7 +48,7 @@ allocation is refused because every eligible driver is at 0%.
 When a driver reports quota exhaustion, the engine withholds it from
 allocated work until the provider reset (or a short re-probe hold). The
 configured split in Settings and `bossctl dispatch traffic-split` is
-unchanged. Allocation renormalises those same five shares over the
+unchanged. Allocation renormalises those same six shares over the
 drivers that remain available, using the same cumulative-flooring rule
 already used when a work-kind cannot run on every driver. That
 renormalised split is the **effective** routing shown beside the
@@ -90,10 +90,10 @@ exhaustion does not spill over automatically; allocation snapshots record
 - **Enabling (funding a share).** Raise the **Antigravity · Claude/GPT**
   stepper in **Settings → Engine → Driver Traffic** (the Settings stepper
   drains `claude`, then `codex`, then `grok`, then `agy` down to zero so all
-  five shares sum to 100%). From the CLI, read the current split first with
-  `bossctl dispatch traffic-split`, then apply a full five-driver split that
+  six shares sum to 100%). From the CLI, read the current split first with
+  `bossctl dispatch traffic-split`, then apply a full six-driver split that
   sums to 100 with
-  `bossctl dispatch traffic-split --set claude=...,codex=...,grok=...,agy=...,agy-3p=...`
+  `bossctl dispatch traffic-split --set claude=...,codex=...,grok=...,agy=...,agy-3p=...,kiro=...`
   (omitted drivers default to `0` and totals other than `100` are rejected).
   Once both `claude` and `agy-3p` hold positive shares, effective routing
   automatically redistributes `claude`'s share across the remaining available
@@ -210,3 +210,11 @@ Where it's stored depends on the build:
 Either way the entry is keyed by `APIKeyStore.service` — check that
 service identifier first when debugging where a key actually went (e.g.
 inspecting Keychain Access, or finding the Application Support file).
+
+## Kiro settings foundation (dispatch unavailable)
+
+Kiro ships with **zero allocation and remains unregistered and unavailable for dispatch**. The settings model, `bossctl dispatch traffic-split --kiro`, and `--set kiro=...` accept its share, but setting a nonzero share does not enable the driver. A later registration change is required before the owner can enable Kiro. Existing saved settings decode a missing `kiro` share as zero; existing percentages and selection buckets remain unchanged.
+
+The admitted version is **kiro-cli 3.8.1 / KAS 0.66.145**, qualified for the local Mac only. Sign in with `kiro-cli login` using an account with the required Kiro entitlement and credits. Authentication alone does not establish entitlement or available credits. Remote hosts are outside the qualified scope.
+
+Kiro usage is measured in **credits**, not tokens or dollars. Credit records must not be converted to token counts or dollar estimates. Driver registration, local-Mac admission enforcement and dispatch enablement are still pending; these settings do not change production allocation or enable pinned Kiro runs.

@@ -453,10 +453,10 @@ struct DriverQuotaSection: View {
     /// having produced no result. Silently dropping it would be exactly the
     /// "quietly skip a driver that failed" behaviour this pane exists to
     /// prevent — the roster is the app's own guarantee that the reader sees
-    /// five drivers or is told why they do not.
+    /// six drivers or is told why they do not.
     static func roster(from snapshot: DriverQuotaSnapshot) -> [DriverQuotaEntry] {
         let known = Dictionary(uniqueKeysWithValues: snapshot.entries.map { ($0.driver, $0) })
-        return [DriverSlug.agy, .agy3p, .claude, .codex, .grok]
+        return [DriverSlug.agy, .agy3p, .claude, .codex, .grok, .kiro]
             .map(\.rawValue)
             .sorted()
             .map { slug in
