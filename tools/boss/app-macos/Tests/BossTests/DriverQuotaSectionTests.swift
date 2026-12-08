@@ -16,7 +16,7 @@ final class DriverQuotaSectionTests: XCTestCase {
         guard case .reading(var reading) = snapshot.entries[0].outcome else { return XCTFail("reading") }
         XCTAssertEqual(reading.displayWindows.count, 2)
         let roster = DriverQuotaSection.roster(from: snapshot)
-        XCTAssertEqual(roster.map(\.driver), ["agy", "agy-3p", "claude", "codex", "grok"])
+        XCTAssertEqual(roster.map(\.driver), ["agy", "agy-3p", "claude", "codex", "grok", "kiro"])
         let pending = roster.filter { $0.outcome == .pending }
         XCTAssertEqual(pending.count, 3)
         for entry in pending {
@@ -180,8 +180,8 @@ final class DriverQuotaSectionTests: XCTestCase {
             "generated_at_epoch_s": 11,
         ])
         let roster = DriverQuotaSection.roster(from: decoded)
-        XCTAssertEqual(roster.map(\.driver), ["agy", "agy-3p", "claude", "codex", "grok"])
-        for slug in ["agy", "agy-3p", "codex", "grok"] {
+        XCTAssertEqual(roster.map(\.driver), ["agy", "agy-3p", "claude", "codex", "grok", "kiro"])
+        for slug in ["agy", "agy-3p", "codex", "grok", "kiro"] {
             let entry = roster.first { $0.driver == slug }
             guard case .unavailable = entry?.outcome else {
                 return XCTFail("\(slug) must be shown as unavailable, never quietly skipped")
@@ -191,7 +191,7 @@ final class DriverQuotaSectionTests: XCTestCase {
 
     func testRosterOnAnEmptySnapshotSaysNotCheckedRatherThanFailed() {
         let roster = DriverQuotaSection.roster(from: .empty)
-        XCTAssertEqual(roster.count, 5)
+        XCTAssertEqual(roster.count, 6)
         for entry in roster {
             guard case .pending = entry.outcome else {
                 return XCTFail("nothing should render as a reading or a failure before the first check")

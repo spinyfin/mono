@@ -103,14 +103,17 @@ async fn set_driver_traffic_split_replies_and_publishes_to_subscribers() {
             .build()
     };
 
-    let incoming = boss_protocol::DriverTrafficSplit::new(0, 40, 30, 30);
+    let incoming = boss_protocol::DriverTrafficSplit {
+        kiro: 10,
+        ..boss_protocol::DriverTrafficSplit::with_agy_3p(0, 30, 30, 20, 10)
+    };
     crate::app::engine_meta::handle_set_driver_traffic_split(
         dispatch("shares"),
         FrontendRequest::SetDriverTrafficSplit { split: incoming },
     )
     .await;
     let applied = next_split(&caller, Some("shares")).await;
-    assert_eq!((applied.claude, applied.codex, applied.agy), (40, 30, 30));
+    assert_eq!(applied, incoming);
     assert_eq!(next_split(&subscriber, None).await, applied);
     assert_eq!(state.work_db.get_driver_traffic_split().unwrap(), applied);
     assert!(

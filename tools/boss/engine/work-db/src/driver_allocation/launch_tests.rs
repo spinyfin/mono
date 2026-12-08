@@ -57,7 +57,11 @@ fn zero_share_reallocates_queued_work_and_records_the_exclusion() {
     let snapshot = decision_snapshot(&db, &execution.id);
     assert_eq!(
         snapshot["exclusions"],
-        serde_json::json!(["agy excluded: 0% share", "agy-3p excluded: 0% share"])
+        serde_json::json!([
+            "agy excluded: 0% share",
+            "agy-3p excluded: 0% share",
+            "kiro excluded: 0% share"
+        ])
     );
     assert!(snapshot.get("launch_enabled").is_none());
     let actual = super::tests::allocated_drivers(&db, &product.id, 200);
@@ -113,7 +117,11 @@ fn insertion_records_zero_share_exclusions() {
     let snapshot = decision_snapshot(&db, &execution.id);
     assert_eq!(
         snapshot["exclusions"],
-        serde_json::json!(["agy excluded: 0% share", "agy-3p excluded: 0% share"])
+        serde_json::json!([
+            "agy excluded: 0% share",
+            "agy-3p excluded: 0% share",
+            "kiro excluded: 0% share"
+        ])
     );
 }
 

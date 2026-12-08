@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, bail};
 use boss_protocol::{
-    DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK,
+    DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, DRIVER_SLUG_KIRO,
     DriverEffectiveRouting, DriverTrafficSplit, FrontendEvent, FrontendRequest,
 };
 
@@ -15,6 +15,7 @@ pub(crate) struct TrafficSplitArgs {
     pub(crate) codex: Option<u8>,
     pub(crate) agy: Option<u8>,
     pub(crate) agy_3p: Option<u8>,
+    pub(crate) kiro: Option<u8>,
 }
 
 impl TrafficSplitArgs {
@@ -32,16 +33,18 @@ impl TrafficSplitArgs {
             && self.codex.is_none()
             && self.agy.is_none()
             && self.agy_3p.is_none()
+            && self.kiro.is_none()
         {
             return Ok(None);
         }
-        let split = DriverTrafficSplit::with_agy_3p(
+        let mut split = DriverTrafficSplit::with_agy_3p(
             self.grok.unwrap_or(0),
             self.claude.unwrap_or(0),
             self.codex.unwrap_or(0),
             self.agy.unwrap_or(0),
             self.agy_3p.unwrap_or(0),
         );
+        split.kiro = self.kiro.unwrap_or(0);
         split.validate()?;
         Ok(Some(split))
     }
@@ -59,6 +62,7 @@ fn parse_set_spec(spec: &str) -> Result<DriverTrafficSplit> {
     let mut codex: Option<u8> = None;
     let mut agy: Option<u8> = None;
     let mut agy_3p: Option<u8> = None;
+    let mut kiro: Option<u8> = None;
     for entry in trimmed.split(',') {
         let Some((raw_driver, raw_pct)) = entry.split_once('=') else {
             bail!("invalid driver share '{entry}'; expected driver=percentage");
@@ -74,20 +78,23 @@ fn parse_set_spec(spec: &str) -> Result<DriverTrafficSplit> {
             DRIVER_SLUG_CODEX => &mut codex,
             DRIVER_SLUG_AGY => &mut agy,
             DRIVER_SLUG_AGY_3P => &mut agy_3p,
-            _ => bail!("unknown driver '{driver}'; expected one of grok, claude, codex, agy, agy-3p"),
+            DRIVER_SLUG_KIRO => &mut kiro,
+            _ => bail!("unknown driver '{driver}'; expected one of grok, claude, codex, agy, agy-3p, kiro"),
         };
         if slot.is_some() {
             bail!("duplicate driver '{driver}' in --set");
         }
         *slot = Some(pct);
     }
-    Ok(DriverTrafficSplit::with_agy_3p(
+    let mut split = DriverTrafficSplit::with_agy_3p(
         grok.unwrap_or(0),
         claude.unwrap_or(0),
         codex.unwrap_or(0),
         agy.unwrap_or(0),
         agy_3p.unwrap_or(0),
-    ))
+    );
+    split.kiro = kiro.unwrap_or(0);
+    Ok(split)
 }
 
 #[derive(Debug)]
@@ -195,6 +202,80 @@ mod tests {
     }
 
     #[test]
+    fn kiro_flags_and_set_preserve_all_six_explicit_shares() {
+        let cli = crate::Cli::try_parse_from([
+            "bossctl",
+            "dispatch",
+            "traffic-split",
+            "--grok",
+            "10",
+            "--claude",
+            "20",
+            "--codex",
+            "30",
+            "--agy",
+            "15",
+            "--agy-3p",
+            "15",
+            "--kiro",
+            "10",
+        ])
+        .unwrap();
+        let crate::Command::Dispatch {
+            action:
+                crate::DispatchAction::TrafficSplit {
+                    set,
+                    grok,
+                    claude,
+                    codex,
+                    agy,
+                    agy_3p,
+                    kiro,
+                },
+        } = cli.command
+        else {
+            panic!("unexpected command")
+        };
+        let split = TrafficSplitArgs::builder()
+            .maybe_set(set)
+            .maybe_grok(grok)
+            .maybe_claude(claude)
+            .maybe_codex(codex)
+            .maybe_agy(agy)
+            .maybe_agy_3p(agy_3p)
+            .maybe_kiro(kiro)
+            .build()
+            .into_target_split()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            split,
+            DriverTrafficSplit {
+                kiro: 10,
+                ..DriverTrafficSplit::with_agy_3p(10, 20, 30, 15, 15)
+            }
+        );
+        assert_eq!(
+            parse_set_spec("grok=10,claude=20,codex=30,agy=15,agy-3p=15,kiro=10").unwrap(),
+            split
+        );
+        assert!(parse_set_spec("kiro=50,kiro=50").is_err());
+        assert!(
+            crate::Cli::try_parse_from([
+                "bossctl",
+                "dispatch",
+                "traffic-split",
+                "--set",
+                "claude=100",
+                "--kiro",
+                "0"
+            ])
+            .is_err()
+        );
+        assert!(render(&configured_view(split), false).unwrap().contains("kiro: 10%"));
+    }
+
+    #[test]
     fn zero_share_exclusions_are_visible() {
         assert!(crate::Cli::try_parse_from(["bossctl", "dispatch", "traffic-split", "--disable", "agy"]).is_err());
         assert!(crate::Cli::try_parse_from(["bossctl", "dispatch", "traffic-split", "--enable", "agy"]).is_err());
@@ -268,6 +349,7 @@ mod tests {
                     codex: None,
                     agy: None,
                     agy_3p: None,
+                    kiro: None,
                 }
             }
         ));
@@ -301,6 +383,7 @@ mod tests {
                     codex,
                     agy,
                     agy_3p,
+                    kiro,
                 },
         } = cli.command
         else {
@@ -314,6 +397,7 @@ mod tests {
                 .maybe_codex(codex)
                 .maybe_agy(agy)
                 .maybe_agy_3p(agy_3p)
+                .maybe_kiro(kiro)
                 .build()
                 .into_target_split()
                 .unwrap(),
@@ -339,6 +423,7 @@ mod tests {
                     codex,
                     agy,
                     agy_3p,
+                    kiro,
                 },
         } = cli.command
         else {
@@ -352,6 +437,7 @@ mod tests {
                 .maybe_codex(codex)
                 .maybe_agy(agy)
                 .maybe_agy_3p(agy_3p)
+                .maybe_kiro(kiro)
                 .build()
                 .into_target_split()
                 .unwrap(),
@@ -368,6 +454,7 @@ mod tests {
                     codex,
                     agy,
                     agy_3p,
+                    kiro,
                 },
         } = cli.command
         else {
@@ -381,6 +468,7 @@ mod tests {
                 .maybe_codex(codex)
                 .maybe_agy(agy)
                 .maybe_agy_3p(agy_3p)
+                .maybe_kiro(kiro)
                 .build()
                 .into_target_split()
                 .unwrap(),
