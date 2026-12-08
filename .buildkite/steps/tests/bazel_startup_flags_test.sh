@@ -187,59 +187,201 @@ grep -q 'startup --output_user_root=/mnt/ssd/bazel/output_base' \
   "${mono_root}/.ci.linux.startup.bazelrc" \
   || fail "rewritten --bazelrc does not set the SSD output_user_root"
 
-# Simulate both invocation sites with a recording bazel: the mono wrapper
-# (startup flags as ci-env.sh exports them from the checkout) and the
-# NativeLink checkout (rewritten argv).
-recorded="${tmpdir}/recorded-bazel-argv"
-stub_bazel="${tmpdir}/stub-bazel"
-printf '%s\n' '#!/bin/bash' "printf '%s\\n' \"\$*\" >> \"${recorded}\"" 'exit 0' > "$stub_bazel"
+# Exercise the production invocation code for both sites against a recording
+# bazel stub:
+#   1. Mono checkout: ci-env.sh's flag setup, execlog setup, _ci_run_bazel()
+#      and bazel() wrapper (as sourced by nativelink-release.sh's build branch).
+#   2. NativeLink checkout: build-worker.sh's nativelink_startup block and
+#      nativelink_bazel() function, invoked from a foreign cwd with script_dir
+#      at tools/remote-execution/nativelink under the fake mono root so the
+#      relative '../' traversal to mono root is exercised too.
+mkdir -p "${mono_root}/.buildkite/steps" "${mono_root}/tools/remote-execution/nativelink"
+cp "$darwin_rc" "${mono_root}/.ci.darwin.startup.bazelrc"
+cp "${workspace}/.buildkite/steps/bazel-startup-flags.sh" "${mono_root}/.buildkite/steps/bazel-startup-flags.sh"
+cp "${workspace}/.buildkite/steps/bazel-step-flags.sh" "${mono_root}/.buildkite/steps/bazel-step-flags.sh"
+cp "${workspace}/.buildkite/steps/ci-execlog.sh" "${mono_root}/.buildkite/steps/ci-execlog.sh"
+
+nl_block="${tmpdir}/nativelink-bazel-block.sh"
+mono_wrapper="${mono_root}/.buildkite/steps/ci-env-bazel-wrapper.sh"
+python3 - "$worker_sh" "$nl_block" "${workspace}/.buildkite/steps/ci-env.sh" "$mono_wrapper" <<'PY'
+import sys
+
+worker_path, nl_out, ci_env_path, mono_out = sys.argv[1:5]
+
+worker_src = open(worker_path, encoding="utf-8").read()
+nl_start = worker_src.index("nativelink_startup=()")
+fn_start = worker_src.index("nativelink_bazel() {", nl_start)
+fn_end = worker_src.index("\n}\n", fn_start) + 3
+with open(nl_out, "w", encoding="utf-8") as fh:
+    fh.write(worker_src[nl_start:fn_end])
+
+ci_env_src = open(ci_env_path, encoding="utf-8").read()
+
+def slice_block(src, start_marker, end_marker, include_end=True):
+    s = src.index(start_marker)
+    e = src.index(end_marker, s)
+    if include_end:
+        e += len(end_marker)
+    return src[s:e]
+
+flags_block = slice_block(
+    ci_env_src,
+    'export CI_BAZEL_FLAGS="--config=ci-${OS_TYPE}',
+    'export REPOBIN_BAZEL_BUILD_FLAGS="$CI_BAZEL_STEP_FLAGS"\n',
+)
+startup_block = slice_block(
+    ci_env_src,
+    'source "$(dirname "${BASH_SOURCE[0]}")/bazel-startup-flags.sh"',
+    'export CI_BAZEL_STARTUP_FLAGS="$BAZEL_STARTUP_FLAGS"\n',
+)
+run_bazel_fn = slice_block(ci_env_src, "\n_ci_run_bazel() {", "\n}\n").lstrip("\n")
+execlog_block = slice_block(
+    ci_env_src,
+    'source "$(dirname "${BASH_SOURCE[0]}")/ci-execlog.sh"',
+    '_ci_execlog_setup "$(dirname "${BASH_SOURCE[0]}")/ci-execlog.sh"\n',
+)
+bazel_fn = slice_block(ci_env_src, "\nbazel() {", "\n}\n").lstrip("\n")
+
+with open(mono_out, "w", encoding="utf-8") as fh:
+    fh.write(flags_block + "\n")
+    fh.write(startup_block + "\n")
+    fh.write(run_bazel_fn + "\n")
+    fh.write(execlog_block + "\n")
+    fh.write(bazel_fn + "\n")
+PY
+
+stub_bin="${tmpdir}/stub-bin"
+mkdir -p "$stub_bin"
+stub_bazel="${stub_bin}/bazel"
+printf '%s\n' \
+  '#!/bin/bash' \
+  'printf '\''%s\n'\'' "$*" >> "${RECORDED_BAZEL_ARGV:?}"' \
+  'exit 0' > "$stub_bazel"
 chmod +x "$stub_bazel"
 
-: > "$recorded"
-# Mono checkout: cwd has the relative startup rc, matching ci-env.sh.
-pushd "$mono_root" >/dev/null
-# shellcheck disable=SC2086
-"$stub_bazel" $(ci_bazel_startup_flags linux) build --remote_download_outputs=toplevel //tools/remote-execution/nativelink/release-probe:release-probe
-"$stub_bazel" $(ci_bazel_startup_flags linux) test //tools/remote-execution/nativelink/release-probe:release-probe_test //tools/remote-execution:release_test
-popd >/dev/null
-
-# NativeLink checkout: relative --bazelrc does not exist here.
-export CI_BAZEL_STARTUP_FLAGS="--max_idle_secs=300 --bazelrc=.ci.linux.startup.bazelrc"
-pushd "$foreign" >/dev/null
-startup_words=()
-_nl_argv="$(ci_bazel_startup_argv "$mono_root")"
-while IFS= read -r flag; do
-  [[ -n "$flag" ]] && startup_words+=("$flag")
-done <<< "$_nl_argv"
-"$stub_bazel" "${startup_words[@]}" test -c opt --remote_download_outputs=toplevel //:nativelink
-"$stub_bazel" "${startup_words[@]}" build -c opt --remote_download_outputs=toplevel //:nativelink
-popd >/dev/null
-
-invocations=0
-while IFS= read -r line; do
-  invocations=$((invocations + 1))
-  printf '%s\n' "$line" | grep -q -- '--max_idle_secs=300' \
-    || fail "invocation missing --max_idle_secs=300: ${line}"
-  printf '%s\n' "$line" | grep -q -- '--bazelrc=' \
-    || fail "invocation missing --bazelrc: ${line}"
-  rc_path="$(printf '%s\n' "$line" | tr ' ' '\n' | sed -n 's/^--bazelrc=//p' | head -1)"
-  if [[ "$rc_path" != /* ]]; then
-    rc_path="${mono_root}/${rc_path}"
+assert_before_subcmd() {
+  local line="$1" subcmd="$2" needle="$3" msg="$4"
+  local prefix="${line%% "${subcmd}" *}"
+  if [[ "$prefix" == "$line" ]]; then
+    fail "${msg}: subcommand '${subcmd}' not found after startup flags in: ${line}"
+    return
   fi
-  [[ -f "$rc_path" ]] || fail "invocation --bazelrc is not a file: ${rc_path} (${line})"
-  grep -q 'startup --output_user_root=/mnt/ssd/bazel/output_base' "$rc_path" \
-    || fail "invocation --bazelrc does not set the SSD output_user_root: ${rc_path}"
-  if printf '%s\n' "$line" | grep -q -- '--config=ci-'; then
-    fail "invocation must not pass --config=ci-*: ${line}"
+  if ! printf '%s\n' "$prefix" | tr ' ' '\n' | grep -qxF -- "$needle"; then
+    fail "${msg}: expected '${needle}' before '${subcmd}', got: ${line}"
   fi
-done < "$recorded"
-[[ "$invocations" == 4 ]] || fail "expected 4 recorded bazel invocations, got ${invocations}"
+}
 
-# NativeLink invocations must use the absolute rc; a relative path would miss
-# the file in that checkout and Bazel would refuse to start.
-native_lines="$(sed -n '3,4p' "$recorded")"
-printf '%s\n' "$native_lines" | grep -q -- "--bazelrc=${mono_root}/.ci.linux.startup.bazelrc" \
-  || fail "NativeLink invocations must pass an absolute --bazelrc: ${native_lines}"
+assert_after_subcmd() {
+  local line="$1" subcmd="$2" needle="$3" msg="$4"
+  local suffix="${line#*" ${subcmd} "}"
+  if [[ "$suffix" == "$line" ]]; then
+    fail "${msg}: subcommand '${subcmd}' not found in: ${line}"
+    return
+  fi
+  if ! printf '%s\n' "$suffix" | tr ' ' '\n' | grep -qF -- "$needle"; then
+    fail "${msg}: expected '${needle}' after '${subcmd}', got: ${line}"
+  fi
+}
+
+for os_spec in \
+  "linux:/mnt/ssd/bazel/output_base" \
+  "darwin:/private/var/tmp/bazel_darwin_ci_output_base"; do
+  os_type="${os_spec%%:*}"
+  expected_root="${os_spec#*:}"
+  recorded_mono="${tmpdir}/recorded-mono-${os_type}"
+  recorded_nl="${tmpdir}/recorded-nl-${os_type}"
+  : > "$recorded_mono"
+  : > "$recorded_nl"
+
+  if ! (
+    set -euo pipefail
+    unset CI_BAZEL_STARTUP_FLAGS CI_BAZEL_FLAGS CI_BAZEL_STEP_FLAGS \
+      CI_BAZEL_VERIFY_ONLY CI_BAZEL_CHECKLEFT CI_REAL_BAZEL \
+      CI_EXECLOG_SETUP_DONE CI_EXECLOG_DIR CI_EXECLOG_ROOT CI_EXECLOG_LIB \
+      CI_REMOTE_BAZEL_FLAGS
+    export PATH="${stub_bin}:${PATH}"
+    export OS_TYPE="$os_type"
+    export CI_DISK_CACHE_GC_MAX_SIZE="100G"
+    export CI_REMOTE_EXECUTION="off"
+    export BUILDKITE_JOB_ID="startup-flags-test-${os_type}"
+    export TMPDIR="$tmpdir"
+
+    cd "$mono_root"
+    # shellcheck disable=SC1090
+    source "$mono_wrapper"
+
+    export RECORDED_BAZEL_ARGV="$recorded_mono"
+    bazel build --remote_download_outputs=toplevel //tools/remote-execution/nativelink/release-probe:release-probe
+    bazel test //tools/remote-execution/nativelink/release-probe:release-probe_test //tools/remote-execution:release_test
+
+    # Child NativeLink checkout build inherits CI_BAZEL_STARTUP_FLAGS,
+    # CI_REAL_BAZEL, and the execlog-wrapped PATH from ci-env.sh.
+    export RECORDED_BAZEL_ARGV="$recorded_nl"
+    script_dir="${mono_root}/tools/remote-execution/nativelink"
+    cd "$foreign"
+    # shellcheck disable=SC1090
+    source "$nl_block"
+    nativelink_bazel test -c opt --remote_download_outputs=toplevel //:nativelink
+    nativelink_bazel build -c opt --remote_download_outputs=toplevel //:nativelink
+  ); then
+    fail "${os_type}: production wrapper/nativelink_bazel harness exited non-zero"
+    continue
+  fi
+
+  mono_count=0
+  expected_mono_subcmds=(build test)
+  while IFS= read -r line; do
+    subcmd="${expected_mono_subcmds[$mono_count]:-}"
+    mono_count=$((mono_count + 1))
+    assert_before_subcmd "$line" "$subcmd" "--max_idle_secs=300" "mono ${os_type} ${subcmd}"
+    assert_before_subcmd "$line" "$subcmd" "--bazelrc=.ci.${os_type}.startup.bazelrc" "mono ${os_type} ${subcmd}"
+    assert_after_subcmd "$line" "$subcmd" "--config=ci-${os_type}" "mono ${os_type} ${subcmd}"
+    assert_after_subcmd "$line" "$subcmd" "--execution_log_compact_file=" "mono ${os_type} ${subcmd}"
+    if printf '%s\n' "$line" | grep -q -- '--config=ci-strip'; then
+      fail "mono ${os_type} ${subcmd} must not pass --config=ci-strip: ${line}"
+    fi
+    grep -q "startup --output_user_root=${expected_root}" "${mono_root}/.ci.${os_type}.startup.bazelrc" \
+      || fail "mono ${os_type} startup rc does not set ${expected_root}"
+  done < "$recorded_mono"
+  assert_eq "2" "$mono_count" "mono ${os_type} recorded bazel invocation count"
+
+  nl_count=0
+  expected_nl_subcmds=(test build)
+  while IFS= read -r line; do
+    subcmd="${expected_nl_subcmds[$nl_count]:-}"
+    nl_count=$((nl_count + 1))
+    assert_before_subcmd "$line" "$subcmd" "--max_idle_secs=300" "nativelink ${os_type} ${subcmd}"
+    assert_before_subcmd "$line" "$subcmd" "--bazelrc=${mono_root}/.ci.${os_type}.startup.bazelrc" "nativelink ${os_type} ${subcmd}"
+    if printf '%s\n' "$line" | grep -q -- '--config=ci-'; then
+      fail "nativelink ${os_type} ${subcmd} must not pass --config=ci-*: ${line}"
+    fi
+    if printf '%s\n' "$line" | grep -q -- '--execution_log_compact_file'; then
+      fail "nativelink ${os_type} ${subcmd} must bypass the mono execlog PATH shim: ${line}"
+    fi
+  done < "$recorded_nl"
+  assert_eq "2" "$nl_count" "nativelink ${os_type} recorded bazel invocation count"
+done
+
+# Outside CI (CI_BAZEL_STARTUP_FLAGS unset, CI_REAL_BAZEL unset): nativelink_bazel
+# falls back to bazel on PATH and argv starts directly with the subcommand.
+recorded_non_ci="${tmpdir}/recorded-nl-non-ci"
+: > "$recorded_non_ci"
+if ! (
+  set -euo pipefail
+  unset CI_BAZEL_STARTUP_FLAGS CI_REAL_BAZEL
+  export PATH="${stub_bin}:${PATH}"
+  export RECORDED_BAZEL_ARGV="$recorded_non_ci"
+  script_dir="${mono_root}/tools/remote-execution/nativelink"
+  cd "$foreign"
+  # shellcheck disable=SC1090
+  source "$nl_block"
+  nativelink_bazel build -c opt --remote_download_outputs=toplevel //:nativelink
+); then
+  fail "nativelink_bazel non-CI invocation exited non-zero"
+fi
+assert_eq "build -c opt --remote_download_outputs=toplevel //:nativelink" \
+  "$(cat "$recorded_non_ci")" \
+  "nativelink_bazel with CI_BAZEL_STARTUP_FLAGS unset must start directly with the subcommand"
 
 # An already-absolute --bazelrc is left alone.
 export CI_BAZEL_STARTUP_FLAGS="--max_idle_secs=300 --bazelrc=${mono_root}/.ci.linux.startup.bazelrc"

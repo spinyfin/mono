@@ -318,8 +318,8 @@ if [[ -n "${CI_BAZEL_STARTUP_FLAGS:-}" ]]; then
   unset _nl_mono_root _nl_flag _nl_argv
 fi
 nativelink_bazel() {
-  # CI_REAL_BAZEL skips ci-env.sh's PATH execlog wrap; this checkout is not
-  # a mono build and must not inherit --config=ci-* from that wrapper either.
+  # CI_REAL_BAZEL bypasses ci-env.sh's execlog PATH shim so this upstream build
+  # writes no mono execution log; fall back to bazel on PATH outside CI.
   local bazel_bin="${CI_REAL_BAZEL:-}"
   if [[ -z "$bazel_bin" ]]; then
     bazel_bin="$(command -v bazel)"
