@@ -549,3 +549,9 @@ The usage table in Token Usage and `boss cost rows/series --experiment <key>` gr
 For Claude-only experiments, apply `--filter driver=claude` to usage rows and series (or the Driver filter in Token Usage). This selects Claude runs, not Claude-first families: a later Claude review of a Grok-first family can still carry a historical treatment/control arm in usage while the outcomes table classifies its family as `not_applicable`. Use the outcomes table for family arm balance; usage rows describe recorded launch assignments and are not a second family balance estimate.
 
 Experiment outcome notes also count ledger families excluded because they have no PR (`no_pr`) or their root was deleted (`deleted` takes precedence when both apply), grouped by enrolment and first driver. These counts use the same first-launch window as the headline arms but never enter outcome metrics or the comparability gate. Compare them alongside the headline counts when auditing arm balance: PR publication and deletion occur after assignment and can change the visible split.
+
+## Kiro credit accounting
+
+Kiro is not applicable to any token experiment, including experiments otherwise scoped to all drivers. Driver-scoped enrollment records `not_applicable` for a family first launched on Kiro without drawing a treatment/control bucket. The existing left-out count includes those families; credits are never treated as zero tokens, converted to tokens or dollars, or added to token totals.
+
+Registration ships at 0% and preserves all saved shares. Kiro requires an entitled account authenticated with `kiro-cli login` on the local Mac, pinned CLI 3.8.1 / KAS 0.66.145, and owner enablement after acceptance. See [Kiro setup](driver-traffic-and-api-key-settings.md#kiro-setup-and-zero-allocation-rollout) for installation, the qualified model menu and effort behavior.

@@ -56,8 +56,8 @@ pub(crate) fn resolve_launch_experiment_arms(
 /// does not already have a recorded `first_driver`.
 ///
 /// The `resolve_launch_driver` closure receives whether this family is treated
-/// under `ci_fix_standard_tier` (which applies to all drivers, so its arm is
-/// driver-independent) so no-evidence CI-fix revisions can resolve their driver
+/// under `ci_fix_standard_tier` before driver applicability is known, so
+/// no-evidence CI-fix revisions can resolve their driver
 /// through the same spawn-config pipeline without a second DB lookup.
 pub(crate) fn resolve_launch_experiment_arms_with_driver<F, E>(
     flags: &FeatureFlagsStore,
@@ -135,18 +135,25 @@ where
             };
             let arms = flags.resolve_experiment_arms_for_driver(&family_driver, |key| experiment_bucket(&family, key));
             if let Some(ci_fix_treated) = ci_fix_treated_hint {
+                // The routing hint precedes driver resolution. Credit-only
+                // drivers are excluded once that resolution establishes them.
+                let ci_fix_treated = ci_fix_treated
+                    && crate::feature_flags::experiment_applicable_drivers(
+                        crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT,
+                    )
+                    .includes(&family_driver);
                 if arms.is_treated(crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT) != ci_fix_treated {
                     tracing::error!(
                         execution_id = %execution.id,
                         applicability_driver = boss_engine_effort::ENGINE_DEFAULT_DRIVER,
                         launched_driver = %family_driver,
-                        "ci_fix_standard_tier arm changed with the resolved driver",
+                        "ci_fix_standard_tier arm disagrees with resolved driver applicability",
                     );
                 }
                 debug_assert_eq!(
                     arms.is_treated(crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT),
                     ci_fix_treated,
-                    "ci_fix_standard_tier arm must be driver-independent"
+                    "ci_fix_standard_tier arm must match the hint after driver applicability"
                 );
             }
             Ok(arms)

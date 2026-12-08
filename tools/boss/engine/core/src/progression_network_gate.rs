@@ -1235,15 +1235,10 @@ mod tests {
             max_probes_per_pass: 8,
             model_api_urls: boss_engine_driver::DriverRegistry::shared()
                 .slugs()
-                .map(|slug| {
-                    (
-                        slug.to_owned(),
-                        boss_engine_driver::DriverRegistry::shared()
-                            .get(slug)
-                            .unwrap()
-                            .model_api_base_url(&|_| None)
-                            .unwrap(),
-                    )
+                .filter_map(|slug| {
+                    let driver = boss_engine_driver::DriverRegistry::shared().get(slug)?;
+                    let url = driver.model_api_base_url(&|_| None)?;
+                    Some((slug.to_owned(), url))
                 })
                 .collect(),
         })
@@ -2691,10 +2686,25 @@ mod tests {
                 "UPDATE work_executions SET driver = ?1 WHERE work_item_id = ?2",
                 rusqlite::params![slug, item],
             );
-            let expected =
-                Endpoint::parse(&registry.get(slug).unwrap().model_api_base_url(&|_| None).unwrap()).unwrap();
-            fx.pass(NOW).await;
-            assert_eq!(fx.prober.probed(&expected.key()), 1, "{slug}");
+            let url = registry.get(slug).unwrap().model_api_base_url(&|_| None);
+            let (gated, _) = fx.pass(NOW).await;
+            if let Some(url) = url {
+                let expected = Endpoint::parse(&url).unwrap();
+                assert_eq!(fx.prober.probed(&expected.key()), 1, "{slug}");
+            } else {
+                assert_eq!(
+                    fx.prober.calls(),
+                    REFERENCES.len(),
+                    "{slug}: only connectivity references"
+                );
+                for reference in REFERENCES {
+                    assert_eq!(fx.prober.probed(reference), 1);
+                }
+                assert_eq!(fx.prober.probed("https://api.anthropic.com:443"), 0);
+                assert_eq!((gated.retried, gated.held), (0, 0), "{gated:?}");
+                let record = fx.db.progression_network_record(&item).unwrap().unwrap();
+                assert_eq!(record.verdict, NetworkVerdict::Unverified);
+            }
             assert_eq!(fx.prober.probed("https://github.com:443"), 0);
         }
         for (slug, variable) in [

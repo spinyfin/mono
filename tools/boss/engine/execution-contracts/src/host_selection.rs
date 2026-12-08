@@ -89,6 +89,15 @@ pub fn select_host(requirements: &ChoreRequirements, slots: &[HostSlot]) -> (Opt
         if slot.free_slots() <= 0 {
             reasons.push(IneligibilityReason::NoFreeSlots);
         }
+        // Kiro is qualified only on the local Mac. A durable pin must not
+        // bypass this driver admission boundary, even with a forged driver tag.
+        if requirements.required_capabilities.contains("driver=kiro")
+            && (slot.host.id != "local" || slot.host.ssh_target.is_some() || !slot.capabilities.contains("os=macos"))
+        {
+            reasons.push(IneligibilityReason::MissingCapabilities(vec![
+                "kiro-qualified-host=local-macos".into(),
+            ]));
+        }
         let selected_pin = requirements
             .requested_host_id
             .as_ref()
@@ -184,5 +193,62 @@ mod tests {
     #[test]
     fn driver_capability_uses_slug_tag() {
         assert_eq!(driver_capability("codex"), "driver=codex");
+    }
+
+    #[test]
+    fn kiro_requires_the_local_mac_even_when_pinned_or_advertised_remotely() {
+        use super::*;
+        let slot = |id: &str, ssh: Option<&str>, os: &str| HostSlot {
+            host: Host {
+                id: id.into(),
+                ssh_target: ssh.map(str::to_owned),
+                pool_size: 2,
+                enabled: true,
+                last_seen_at: None,
+                last_error_text: None,
+                consecutive_failures: 0,
+                created_at: "0".into(),
+            },
+            capabilities: ["driver=kiro", "drivers-probed=true", os]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            active_runs: 0,
+            had_prior_run_on_branch: false,
+        };
+        for candidate in [
+            slot("remote", Some("remote"), "os=macos"),
+            slot("remote", None, "os=macos"),
+            slot("local", Some("remote"), "os=macos"),
+            slot("local", None, "os=linux"),
+        ] {
+            for pin in 0..3 {
+                let requirements = ChoreRequirements {
+                    required_capabilities: ["driver=kiro".into()].into_iter().collect(),
+                    pinned_host_id: (pin == 1).then(|| candidate.host.id.clone()),
+                    requested_host_id: (pin == 2).then(|| candidate.host.id.clone()),
+                };
+                let (picked, report) = select_host(&requirements, std::slice::from_ref(&candidate));
+                assert_eq!(picked, None);
+                assert!(!report[0].eligible);
+                assert!(
+                    report[0]
+                        .reasons
+                        .contains(&IneligibilityReason::MissingCapabilities(vec![
+                            "kiro-qualified-host=local-macos".into()
+                        ]))
+                );
+            }
+        }
+        let requirements = ChoreRequirements {
+            required_capabilities: ["driver=kiro".into()].into_iter().collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            select_host(&requirements, &[slot("local", None, "os=macos")])
+                .0
+                .as_deref(),
+            Some("local")
+        );
     }
 }

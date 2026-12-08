@@ -1749,3 +1749,52 @@ fn critical_rows_are_oldest_first_despite_execution_priority_and_class() {
     assert_eq!(ready[0].work_item_id, older.id);
     assert_eq!(ready[1].work_item_id, newer.id);
 }
+
+#[tokio::test]
+async fn kiro_requested_host_rejects_remote_mac_even_with_advertised_driver_and_full_share() {
+    let dir = tempdir().unwrap();
+    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    db.add_host("remote-mac", "user@remote-mac", 1, &[]).unwrap();
+    for host in ["local", "remote-mac"] {
+        for cap in ["driver=kiro", "drivers-probed=true", "os=macos"] {
+            crate::test_support::insert_host_capability(&db, host, cap, "auto");
+        }
+    }
+    db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit {
+        kiro: 100,
+        ..boss_protocol::DriverTrafficSplit::new(0, 0, 0, 0)
+    })
+    .unwrap();
+    let product = create_test_product(&db);
+    db.set_product_default_driver(&product.id, Some("kiro")).unwrap();
+    let chore = create_test_chore(&db, product.id, "Kiro local admission");
+    let coordinator = Arc::new(ExecutionCoordinator::new(
+        db.clone(),
+        WorkerPool::new(1),
+        Arc::new(FakeCubeClient::default()),
+        Arc::new(FakeExecutionRunner::default()),
+    ));
+    let err = coordinator
+        .request_execution_via_db(
+            RequestExecutionInput::builder()
+                .work_item_id(chore.id.clone())
+                .requested_host_id("remote-mac")
+                .build(),
+            Arc::new(crate::live_worker_state::LiveWorkerStateRegistry::new()),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("kiro-qualified-host=local-macos"), "{err}");
+    assert!(db.list_executions(Some(&chore.id)).unwrap().is_empty());
+    let execution = coordinator
+        .request_execution_via_db(
+            RequestExecutionInput::builder()
+                .work_item_id(chore.id)
+                .requested_host_id("local")
+                .build(),
+            Arc::new(crate::live_worker_state::LiveWorkerStateRegistry::new()),
+        )
+        .unwrap();
+    assert_eq!(execution.status, ExecutionStatus::Ready);
+    assert!(db.execution_pinned_host(&execution.id).unwrap().is_none());
+    assert_eq!(db.list_executions(Some(&execution.work_item_id)).unwrap().len(), 1);
+}

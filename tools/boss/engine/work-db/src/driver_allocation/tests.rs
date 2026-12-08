@@ -1408,7 +1408,7 @@ fn set_driver_traffic_split_overwrites_an_unreadable_persisted_row() {
 }
 
 #[test]
-fn kiro_settings_persist_without_registering_or_allocating_the_driver() {
+fn kiro_registration_preserves_saved_shares_and_zero_share_exclusion() {
     let (_dir, db) = open_db();
     assert_eq!(db.get_driver_traffic_split().unwrap().kiro, 0);
     db.set_metadata(
@@ -1433,19 +1433,33 @@ fn kiro_settings_persist_without_registering_or_allocating_the_driver() {
     assert!(
         boss_engine_driver::DriverRegistry::default()
             .get(boss_protocol::DRIVER_SLUG_KIRO)
-            .is_none()
+            .is_some()
     );
-    for kind in TaskKind::ALL {
-        assert!(
-            !eligible_drivers_for(kind, &ExecutionKind::ChoreImplementation, None, false)
-                .contains(&boss_protocol::DRIVER_SLUG_KIRO)
-        );
-    }
+    assert!(
+        eligible_drivers_for(&TaskKind::Chore, &ExecutionKind::ChoreImplementation, None, false)
+            .contains(&boss_protocol::DRIVER_SLUG_KIRO)
+    );
     db.set_driver_traffic_split(legacy).unwrap();
     let product = create_test_product(&db);
     assert!(
         allocated_drivers(&db, &product.id, 100)
             .iter()
             .all(|driver| driver.as_deref() != Some(boss_protocol::DRIVER_SLUG_KIRO))
+    );
+}
+
+#[test]
+fn kiro_can_be_allocated_only_after_explicitly_funding_its_share() {
+    let (_dir, db) = open_db();
+    db.set_driver_traffic_split(DriverTrafficSplit {
+        kiro: 100,
+        ..DriverTrafficSplit::new(0, 0, 0, 0)
+    })
+    .unwrap();
+    let product = create_test_product(&db);
+    assert!(
+        allocated_drivers(&db, &product.id, 20)
+            .iter()
+            .all(|driver| driver.as_deref() == Some("kiro"))
     );
 }

@@ -301,7 +301,7 @@ struct DriverTrafficSplitRow: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityLabel("Effective routing unavailable")
             }
-            Text("Work-kind capabilities and pins can restrict routing. Pins can use registered drivers at 0%. Kiro is unavailable for dispatch.")
+            Text("Work-kind capabilities and pins can restrict routing. Pins can use registered drivers at 0%. Kiro requires the local Mac.")
                 .font(.caption).foregroundStyle(.secondary)
             ForEach(DriverSlug.allCases, id: \.self) { driver in
                 Stepper(

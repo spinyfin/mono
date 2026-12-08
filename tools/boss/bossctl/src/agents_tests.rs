@@ -1050,7 +1050,7 @@ fn parse_transcript_tail_events_errors_when_driver_slug_is_unknown() {
 }
 
 #[test]
-fn parse_transcript_tail_events_falls_back_to_unregistered_kiro() {
+fn parse_transcript_tail_events_normalizes_registered_kiro() {
     let jsonl = concat!(
         r#"{"id":"u","timestamp":"2026-12-03T17:31:13.158Z","payload":{"type":"user","content":[{"type":"text","text":"do the work"}]}}"#,
         "\n",

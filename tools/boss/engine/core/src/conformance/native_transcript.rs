@@ -85,9 +85,7 @@ fn native_blocked_marker_jsonl(harness: &str) -> Option<String> {
         HARNESS_AGY => Some(AGY_BLOCKED_MARKER_CAPTURE.to_owned()),
         // Kiro writes `{id, timestamp, payload:{type,…}}` to messages.jsonl
         // under `$KIRO_HOME/sessions/<workspace-key>/<session-id>/` (measured
-        // 3.8.1 layout). Kiro stays unregistered, so registry-coverage tests
-        // do not hit this arm; `unregistered_kiro_guard_surfaces_blocked_marker`
-        // exercises it through `require_for_transcript("kiro")`.
+        // 3.8.1 layout), exercised by registry coverage and retained reads.
         HARNESS_KIRO => Some(format!(
             concat!(
                 r#"{{"id":"u","timestamp":"2026-12-03T17:31:13.158Z","payload":{{"type":"user","content":[{{"type":"text","text":"do the work"}}]}}}}"#,
@@ -193,11 +191,11 @@ fn every_registered_driver_surfaces_blocked_marker_from_its_native_dialect() {
 }
 
 #[test]
-fn unregistered_kiro_guard_surfaces_blocked_marker_from_native_dialect() {
+fn registered_kiro_surfaces_blocked_marker_from_native_dialect() {
     let registry = DriverRegistry::default();
     let driver = registry
         .require_for_transcript("kiro")
-        .expect("kiro remains available through require_for_transcript while unregistered");
+        .expect("registered kiro resolves through require_for_transcript");
     let jsonl = native_blocked_marker_jsonl(driver.descriptor().harness).unwrap_or_else(|| {
         panic!(
             "kiro (harness={}) must resolve a native transcript fixture",

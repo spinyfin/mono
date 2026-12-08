@@ -158,7 +158,7 @@ Select login method:\n\
 }
 
 #[tokio::test]
-async fn kiro_rechecks_integrity_and_blocks_approval_dialogs_while_unregistered() {
+async fn registered_kiro_rechecks_integrity_and_blocks_approval_dialogs() {
     use std::os::unix::fs::PermissionsExt;
 
     use boss_engine_driver::kiro::{
@@ -169,8 +169,8 @@ async fn kiro_rechecks_integrity_and_blocks_approval_dialogs_while_unregistered(
     use boss_engine_driver::{AgentDriver, DriverRegistry, KiroDriver, PermissionInput, WorkerKind};
 
     assert!(
-        DriverRegistry::default().get("kiro").is_none(),
-        "kiro must stay unregistered in DriverRegistry::default()"
+        DriverRegistry::default().get("kiro").is_some(),
+        "kiro must be registered in DriverRegistry::default()"
     );
 
     let root = tempfile::tempdir().unwrap();

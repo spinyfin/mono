@@ -54,7 +54,7 @@ Approved prior headless observations on CLI 3.8.1 / KAS 0.66.145 are transcribed
 
 The terminal matrix separately measures Ergo without effort and both Claude models at all five rungs, with fresh and explicitly resumed sessions, native turn boundaries and correlated credits. Ergo omits `effortLevel`; its terminal `/effort` command reports that effort is unavailable.
 
-The menu lives in `tools/boss/engine/driver/src/kiro/model_menu.rs`. DriverRegistry registration, allocation, host eligibility, token-experiment exclusion and settings surfaces remain a later entry; this qualification does not move traffic.
+The menu lives in `tools/boss/engine/driver/src/kiro/model_menu.rs`. Registration uses this measured menu: Amazon Ergo is the Standard default without effort control, Sonnet remains a Standard alternative, and Opus serves investigation and review roles. Kiro declares no awaiting-input capability, remains at zero default allocation, is eligible only on the local Mac even when pinned, and is not applicable to token experiments. The existing launcher verifies effective model and effort before the brief; registration does not repeat or broaden the qualification. Production enablement still requires the separate end-to-end acceptance and a deliberate allocation change by the repo owner.
 
 ## Goals
 

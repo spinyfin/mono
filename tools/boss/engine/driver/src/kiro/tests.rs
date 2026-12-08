@@ -603,14 +603,14 @@ pub(super) fn populate_ready_session_artifacts(run_id: &str, model: &str, effort
 }
 
 #[test]
-fn kiro_remains_unregistered_in_default_production_registry() {
+fn kiro_is_registered_with_qualified_capabilities() {
     let _guard = KIRO_HOMES_ENV_TEST_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let default_reg = DriverRegistry::default();
     assert!(
-        default_reg.get("kiro").is_none(),
-        "kiro must stay unregistered in DriverRegistry::default() at 0% traffic"
+        default_reg.get("kiro").is_some(),
+        "kiro must be registered independently of its zero allocation"
     );
 
     let fixture_reg = DriverRegistry::default().with_driver("kiro", Arc::new(KiroDriver::default()));
@@ -622,6 +622,15 @@ fn kiro_remains_unregistered_in_default_production_registry() {
     assert!(model_belongs_to_driver(KIRO_SONNET_MODEL));
     assert!(model_belongs_to_driver(KIRO_OPUS_MODEL));
     assert_eq!(driver.descriptor().model_menu.engine_default, KIRO_ERGO_MODEL);
+    assert!(!driver.capabilities().provides(crate::Capability::AwaitingInputSignal));
+    assert!(
+        !driver
+            .capabilities()
+            .provides(crate::Capability::CommandOutcomeObservation)
+    );
+    assert!(driver.natively_owns_model(KIRO_ERGO_MODEL));
+    assert!(!driver.natively_owns_model(KIRO_OPUS_MODEL));
+    assert!(!driver.natively_owns_model(KIRO_SONNET_MODEL));
 }
 
 #[tokio::test]
