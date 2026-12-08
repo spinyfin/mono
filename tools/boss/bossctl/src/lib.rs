@@ -512,8 +512,7 @@ enum DispatchAction {
         /// Set the Antigravity Gemini share percentage (omitted drivers default to 0).
         #[arg(long)]
         agy: Option<u8>,
-        /// Set the Antigravity Claude/GPT share percentage (omitted drivers default to 0).
-        #[arg(long = "agy-3p")]
+        #[arg(long = "agy-3p", help = format!("Set the {} share percentage (omitted drivers default to 0).", boss_protocol::DRIVER_LABEL_AGY_3P))]
         agy_3p: Option<u8>,
         /// Kiro share (driver registration is pending).
         #[arg(long)]

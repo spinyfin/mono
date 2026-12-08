@@ -120,7 +120,7 @@ exhaustion does not spill over automatically; allocation snapshots record
     (`first launch on agy-3p`), separate from both `claude` and `agy`. See
     [Token experiments](token-experiments.md).
   - End-to-end acceptance runs and open caveats:
-    [Antigravity (Claude) acceptance ledger](designs/antigravity-claude-gpt-acceptance-ledger.md).
+    [`agy-3p` acceptance ledger](designs/antigravity-claude-gpt-acceptance-ledger.md).
 - **Rolling back.** Set the share back to `0%` in **Settings → Engine → Driver
   Traffic** (the Settings stepper returns the surplus to `claude`). From the
   CLI, read the current split first with `bossctl dispatch traffic-split`, then
