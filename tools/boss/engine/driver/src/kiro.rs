@@ -13,10 +13,12 @@
 //!   preflight gates,
 //! - automatic updates disabled (`app.disableAutoupdates: true` + `KIRO_NO_AUTO_UPDATE=1`),
 //! - a five-part configuration-integrity gate (digests, on-disk scopes,
-//!   `KIRO_DUMP_CONFIGURATION`, `/effort` + `session.json`, and a fixed check
-//!   line blocked by `UserPromptSubmit` exit 2) that holds back the private
-//!   brief until the live session proves Boss's configuration is in force, plus
-//!   first-turn `SessionStart` confirmation.
+//!   `KIRO_DUMP_CONFIGURATION`, in-session `/effort` when the model advertises
+//!   a ladder plus `session.json`, and a fixed check line blocked by
+//!   `UserPromptSubmit` exit 2) that holds back the private brief until the
+//!   live session proves Boss's configuration is in force, plus first-turn
+//!   `SessionStart` confirmation. Amazon Ergo records effort as unsupported
+//!   rather than a fabricated rung.
 //!
 //! `$KIRO_HOME/sessions` is a symlink into Boss's durable per-execution
 //! transcript store. [`KiroTranscriptSession`] normalises the native
@@ -32,7 +34,7 @@ use async_trait::async_trait;
 use boss_engine_codex_hook_trust::sha256_hex_prefixed;
 use boss_engine_structured_output::StructuredOutputKind;
 use boss_engine_structured_output::fallback::FallbackCandidate;
-use boss_protocol::{EffortLevel, NormalizeError, PaneMonitorSpec, ReasoningMode, ReviewModelTier, WorkerEvent};
+use boss_protocol::{NormalizeError, PaneMonitorSpec, WorkerEvent};
 use boss_ssh_transport::shell_quote;
 
 use super::{
@@ -49,6 +51,7 @@ pub mod classify_error;
 pub mod environment;
 pub mod home;
 pub mod integrity;
+mod model_menu;
 mod native_records;
 pub mod pane_command;
 mod pending_input;
@@ -61,6 +64,8 @@ mod turn_end_recovery;
 
 #[cfg(test)]
 mod approval_watch_tests;
+#[cfg(test)]
+mod model_menu_tests;
 #[cfg(test)]
 mod permissions_tests;
 #[cfg(test)]
@@ -101,67 +106,15 @@ pub use profile::{
 };
 use transcript::KiroTranscriptSession;
 
+pub use model_menu::{
+    KIRO_EFFORT_VALUES, KIRO_ERGO_MODEL, KIRO_OPUS_MODEL, KIRO_SONNET_MODEL, QUALIFIED_KIRO_MODELS,
+    model_belongs_to_driver,
+};
+
 /// Namespace this driver's durable transcripts are filed under in Boss's
 /// worker transcript store. Every caller that resolves, provisions, or grants
 /// access to that directory must agree on it.
 pub const TRANSCRIPT_DRIVER_SLUG: &str = "kiro";
-
-pub const KIRO_SONNET_MODEL: &str = "claude-sonnet-5.5";
-pub const KIRO_OPUS_MODEL: &str = "claude-opus-5.5";
-pub const KIRO_EFFORT_VALUES: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
-
-fn effort_value_for_level(level: EffortLevel) -> Option<&'static str> {
-    Some(match level {
-        EffortLevel::Trivial => "low",
-        EffortLevel::Small => "medium",
-        EffortLevel::Medium => "high",
-        EffortLevel::Large => "xhigh",
-        EffortLevel::Max => "max",
-    })
-}
-
-fn default_model_for_level(level: EffortLevel) -> &'static str {
-    match level {
-        EffortLevel::Trivial | EffortLevel::Small | EffortLevel::Medium => KIRO_SONNET_MODEL,
-        EffortLevel::Large | EffortLevel::Max => KIRO_OPUS_MODEL,
-    }
-}
-
-fn model_for_reasoning(reasoning: ReasoningMode) -> &'static str {
-    match reasoning {
-        ReasoningMode::Standard => KIRO_SONNET_MODEL,
-        ReasoningMode::Investigation => KIRO_OPUS_MODEL,
-    }
-}
-
-fn review_model_for_tier(tier: ReviewModelTier) -> &'static str {
-    match tier {
-        ReviewModelTier::Fast | ReviewModelTier::Balanced => KIRO_SONNET_MODEL,
-        ReviewModelTier::Strong => KIRO_OPUS_MODEL,
-    }
-}
-
-fn design_investigation_model() -> &'static str {
-    KIRO_OPUS_MODEL
-}
-
-fn prompt_addendum_for_level(level: EffortLevel) -> Option<&'static str> {
-    match level {
-        EffortLevel::Trivial | EffortLevel::Small => None,
-        EffortLevel::Medium => Some("Sketch a brief plan before you start editing."),
-        EffortLevel::Large | EffortLevel::Max => Some(crate::LARGE_EFFORT_PROMPT_ADDENDUM),
-    }
-}
-
-fn model_requires_auto_permissions(_model: &str) -> bool {
-    false
-}
-
-/// Qualified v1 Kiro models only. Kiro `auto` is explicitly rejected so an
-/// unobserved mid-session switch cannot leave credits unattributable to a model.
-pub fn model_belongs_to_driver(model: &str) -> bool {
-    matches!(model, KIRO_SONNET_MODEL | KIRO_OPUS_MODEL)
-}
 
 static KIRO_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
     name: "kiro",
@@ -173,16 +126,16 @@ static KIRO_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
     initial_prompt_filename: "initial-prompt.txt",
     model_menu: ModelMenu {
         work_type_policy: None,
-        resolve_model_effort: None,
-        engine_default: KIRO_SONNET_MODEL,
-        effort_value_for_level,
-        default_model_for_level,
-        model_for_reasoning,
-        review_model_for_tier,
-        design_investigation_model: Some(design_investigation_model),
+        resolve_model_effort: Some(model_menu::resolve_model_effort),
+        engine_default: KIRO_ERGO_MODEL,
+        effort_value_for_level: model_menu::effort_value_for_level,
+        default_model_for_level: model_menu::default_model_for_level,
+        model_for_reasoning: model_menu::model_for_reasoning,
+        review_model_for_tier: model_menu::review_model_for_tier,
+        design_investigation_model: Some(model_menu::design_investigation_model),
         investigation_routing: None,
-        prompt_addendum_for_level,
-        model_requires_auto_permissions,
+        prompt_addendum_for_level: model_menu::prompt_addendum_for_level,
+        model_requires_auto_permissions: model_menu::model_requires_auto_permissions,
         model_belongs_to_driver,
     },
 };
@@ -213,7 +166,8 @@ fn refuse_kiro_plan(env: Vec<EnvDirective>, reason: &str) -> SpawnPlan {
 
 impl KiroDriver {
     /// Build a [`SpawnPlan`] for resuming an existing parent `session_id` with
-    /// `--resume-id`, rerunning the full pre-brief integrity and `/effort` check.
+    /// `--resume-id`, rerunning the full pre-brief integrity gate and confirming
+    /// in-session effort when the model advertises a ladder.
     pub fn spawn_resume_invocation(&self, request: SpawnRequest<'_>, resume_session_id: &str) -> SpawnPlan {
         if resume_session_id.trim().is_empty() {
             return refuse_kiro_plan(Vec::new(), "kiro resume refused: empty resume_session_id");
@@ -229,16 +183,38 @@ impl KiroDriver {
             );
         };
 
+        if model_menu::is_auto_model(request.model) {
+            return refuse_kiro_plan(
+                Vec::new(),
+                "kiro spawn refused: model \"auto\" is not admitted; an unobserved mid-session switch would leave credits unattributable to a model",
+            );
+        }
         if !model_belongs_to_driver(request.model) {
             return refuse_kiro_plan(
                 Vec::new(),
                 &format!(
-                    "kiro spawn refused: unsupported model {:?}; only qualified models ({KIRO_SONNET_MODEL}, {KIRO_OPUS_MODEL}) are admitted",
-                    request.model
+                    "kiro spawn refused: unsupported model {:?}; only qualified models ({}) are admitted",
+                    request.model,
+                    QUALIFIED_KIRO_MODELS.join(", ")
                 ),
             );
         }
-        if let Some(effort) = request.effort
+        let request = SpawnRequest {
+            model: model_menu::canonicalize_model(request.model).expect("admitted Kiro model"),
+            ..request
+        };
+        if !model_menu::model_offers_effort(request.model)
+            && let Some(effort) = request.effort
+        {
+            return refuse_kiro_plan(
+                Vec::new(),
+                &format!(
+                    "kiro spawn refused: model {KIRO_ERGO_MODEL:?} offers no effort levels (requested {effort:?}); omit effort rather than fabricating a rung"
+                ),
+            );
+        }
+        if model_menu::model_offers_effort(request.model)
+            && let Some(effort) = request.effort
             && !KIRO_EFFORT_VALUES.contains(&effort)
         {
             return refuse_kiro_plan(

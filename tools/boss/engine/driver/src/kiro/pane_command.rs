@@ -4,9 +4,10 @@
 //! (`initial-prompt.py`) and the strict allow-list environment wrapper
 //! (`kiro-exec.py`). Always passes `--trust-workspace`, `--agent boss-worker`,
 //! and `--trust-tools=` (empty); never passes a trust-all flag or puts the
-//! work brief in `argv`. Effort is established in-session via `/effort <level>`
-//! inside `PreBriefGateRunner` and confirmed in `session.json` before the
-//! brief is released.
+//! work brief in `argv`. When the model advertises a ladder, effort is
+//! established in-session via `/effort <level>` inside `PreBriefGateRunner`
+//! and confirmed in `session.json` before the brief is released. Amazon Ergo
+//! has no picker: the gate sends no `/effort` and records effort as unsupported.
 
 use std::path::Path;
 

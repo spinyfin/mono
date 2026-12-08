@@ -25,11 +25,12 @@ use super::home::{
     provision_kiro_home_with_kind, reclaim_kiro_run, validate_private_layout,
 };
 use super::integrity::{
-    INTEGRITY_MANIFEST_FILENAME, read_manifest, verify_merged_configuration_dump, verify_on_disk_scopes,
-    verify_post_handshake, verify_pre_handshake, verify_runtime_state, verify_turn_boundary, workspace_root_key,
+    INTEGRITY_MANIFEST_FILENAME, PRE_BRIEF_GATE_FILENAME, read_manifest, verify_merged_configuration_dump,
+    verify_on_disk_scopes, verify_post_handshake, verify_pre_handshake, verify_runtime_state, verify_turn_boundary,
+    workspace_root_key,
 };
 use super::profile::{ALL_KIRO_CAPABILITIES, parse_and_validate_agent_profile};
-use super::{KIRO_OPUS_MODEL, KIRO_SONNET_MODEL, KiroDriver, model_belongs_to_driver};
+use super::{KIRO_ERGO_MODEL, KIRO_OPUS_MODEL, KIRO_SONNET_MODEL, KiroDriver, model_belongs_to_driver};
 use crate::{
     AgentDriver, DriverRegistry, ExecutionWorkspaceKind, PermissionInput, SettingsLogCheck, SpawnRequest,
     WorkerErrorClass, WorkerKind, initial_prompt, render_env_directive,
@@ -215,7 +216,7 @@ def main():
     cli_hist_dir = kiro_home / "sessions" / "cli"
     cli_hist_dir.mkdir(parents=True, exist_ok=True)
 
-    def write_session(effort: str):
+    def write_session(effort):
         (sess_dir / "session.json").write_text(
             json.dumps({
                 "id": session_id,
@@ -226,8 +227,10 @@ def main():
             })
         )
 
-    # Kiro starts at `high` regardless of `--effort` until `/effort <level>` is submitted.
-    write_session("high")
+    # Claude 5.5 starts at `high` regardless of `--effort` until `/effort <level>`
+    # is submitted. Amazon Ergo offers no picker and records effortLevel as null.
+    current_effort = None if model == "amazon-ergo" else "high"
+    write_session(current_effort)
 
     log_dir = kiro_home / "logs" / "20261203T000000-1"
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -286,14 +289,14 @@ def main():
         with (sess_dir / "messages.jsonl").open("a") as f:
             f.write(json.dumps({"id": "m", "timestamp": "2026-12-03T23:00:00Z", "payload": payload}) + "\n")
 
-    def draw_composer(effort: str):
+    def draw_composer(effort):
+        effort_label = effort if effort else "-"
         os.write(
             1,
-            f"\r\nboss-worker \xc2\xb7 {model} \xc2\xb7 {effort} \xc2\xb7 0%\r\n"
+            f"\r\nboss-worker \xc2\xb7 {model} \xc2\xb7 {effort_label} \xc2\xb7 0%\r\n"
             f"\xe2\x80\xba  ask a question or describe a task \xe2\x86\xb5\r\n".encode(),
         )
 
-    current_effort = "high"
     draw_composer(current_effort)
 
     buf = b""
@@ -332,7 +335,14 @@ def main():
                     hf.write(submitted + "\n")
 
                 if submitted.startswith("/effort "):
-                    current_effort = submitted.split(None, 1)[1].strip()
+                    requested = submitted.split(None, 1)[1].strip()
+                    if model == "amazon-ergo":
+                        sys.stderr.write(
+                            f"[warn] failed to set effort '{requested}': model 'amazon-ergo' offers no effort levels\n"
+                        )
+                        draw_composer(current_effort)
+                        continue
+                    current_effort = requested
                     write_session(current_effort)
                     os.write(1, f"\r\n\xe2\x80\xa2 Effort set to {current_effort}\r\n".encode())
                     draw_composer(current_effort)
@@ -508,7 +518,7 @@ pub(super) fn populate_ready_session_artifacts(run_id: &str, model: &str, effort
         serde_json::to_vec_pretty(&json!({
             "id": session_id,
             "modelId": model,
-            "effortLevel": effort.unwrap_or("high"),
+            "effortLevel": effort,
             "rootPaths": [manifest.workspace_path],
             "_meta": {"kiro": {"modeId": "boss-worker"}},
         }))
@@ -608,8 +618,10 @@ fn kiro_remains_unregistered_in_default_production_registry() {
     assert_eq!(driver.descriptor().name, "kiro");
     assert_eq!(driver.descriptor().binary, "kiro-cli");
     assert!(!model_belongs_to_driver("auto"), "kiro `auto` must be rejected");
+    assert!(model_belongs_to_driver(KIRO_ERGO_MODEL));
     assert!(model_belongs_to_driver(KIRO_SONNET_MODEL));
     assert!(model_belongs_to_driver(KIRO_OPUS_MODEL));
+    assert_eq!(driver.descriptor().model_menu.engine_default, KIRO_ERGO_MODEL);
 }
 
 #[tokio::test]
@@ -1765,4 +1777,199 @@ async fn inner_session_json_symlink_is_rejected() {
         &read_manifest(&control.join(INTEGRITY_MANIFEST_FILENAME)).unwrap(),
         "symlink",
     );
+}
+
+fn spawn_request<'a>(model: &'a str, effort: Option<&'a str>, run_id: &'a str) -> SpawnRequest<'a> {
+    SpawnRequest::builder()
+        .model(model)
+        .maybe_effort(effort)
+        .non_opus_auto_mode(false)
+        .run_id(run_id)
+        .build()
+}
+
+fn gate_setup_commands(control_dir: &Path) -> Value {
+    let gate: Value = serde_json::from_slice(&fs::read(control_dir.join(PRE_BRIEF_GATE_FILENAME)).unwrap()).unwrap();
+    gate["setup_commands"].clone()
+}
+
+#[test]
+fn spawn_refuses_auto_unknown_models_and_unsupported_effort_combinations() {
+    let driver = KiroDriver::default();
+    let auto = driver.spawn_invocation(spawn_request("auto", None, "run-auto"));
+    assert!(
+        auto.command.contains("model \"auto\" is not admitted"),
+        "{}",
+        auto.command
+    );
+    let auto_case = driver.spawn_invocation(spawn_request("AUTO", Some("low"), "run-auto-case"));
+    assert!(
+        auto_case.command.contains("model \"auto\" is not admitted"),
+        "{}",
+        auto_case.command
+    );
+
+    let unknown = driver.spawn_invocation(spawn_request("claude-sonnet-4.5", Some("low"), "run-unknown"));
+    assert!(unknown.command.contains("unsupported model"), "{}", unknown.command);
+    assert!(unknown.command.contains(KIRO_ERGO_MODEL), "{}", unknown.command);
+
+    let ergo_low = driver.spawn_invocation(spawn_request(KIRO_ERGO_MODEL, Some("low"), "run-ergo-low"));
+    assert!(
+        ergo_low.command.contains("offers no effort levels"),
+        "{}",
+        ergo_low.command
+    );
+    assert!(ergo_low.command.contains("low"), "{}", ergo_low.command);
+
+    let sonnet_bogus = driver.spawn_invocation(spawn_request(KIRO_SONNET_MODEL, Some("ultra"), "run-sonnet-bogus"));
+    assert!(
+        sonnet_bogus.command.contains("unsupported effort"),
+        "{}",
+        sonnet_bogus.command
+    );
+}
+
+#[tokio::test]
+async fn spawn_seals_claude_effort_rungs_and_omits_effort_for_ergo() {
+    let fx = KiroTestFixture::new(None, true);
+    let driver = KiroDriver::default();
+    let run_id = "run-menu-seal";
+    driver
+        .provision_workspace(&fx.workspace, "brief", run_id)
+        .await
+        .unwrap();
+    driver
+        .write_permission_config(
+            &fx.permission_input(run_id, WorkerKind::Standard, false),
+            fx._temp.path(),
+        )
+        .await
+        .unwrap();
+    let control = control_dir_for_run(run_id).unwrap();
+
+    for (model, effort) in [
+        (KIRO_SONNET_MODEL, "low"),
+        (KIRO_SONNET_MODEL, "medium"),
+        (KIRO_SONNET_MODEL, "high"),
+        (KIRO_SONNET_MODEL, "xhigh"),
+        (KIRO_SONNET_MODEL, "max"),
+        (KIRO_OPUS_MODEL, "low"),
+        (KIRO_OPUS_MODEL, "max"),
+    ] {
+        let plan = driver.spawn_invocation(spawn_request(&model.to_ascii_uppercase(), Some(effort), run_id));
+        assert!(
+            !plan.command.contains("kiro spawn refused"),
+            "model={model} effort={effort}: {}",
+            plan.command
+        );
+        let manifest = read_manifest(&control.join(INTEGRITY_MANIFEST_FILENAME)).unwrap();
+        assert_eq!(manifest.expected_model, model);
+        assert_eq!(manifest.expected_effort.as_deref(), Some(effort));
+        assert_eq!(
+            gate_setup_commands(&control),
+            json!([{
+                "text": format!("/effort {effort}"),
+                "expect_screen": format!("Effort set to {effort}"),
+            }]),
+            "model={model} effort={effort}"
+        );
+    }
+
+    let plan = driver.spawn_invocation(spawn_request("AMAZON-ERGO", None, run_id));
+    assert!(!plan.command.contains("kiro spawn refused"), "{}", plan.command);
+    let manifest = read_manifest(&control.join(INTEGRITY_MANIFEST_FILENAME)).unwrap();
+    assert_eq!(manifest.expected_model, KIRO_ERGO_MODEL);
+    assert_eq!(manifest.expected_effort, None);
+    assert_eq!(gate_setup_commands(&control), json!([]));
+}
+
+#[tokio::test]
+async fn ergo_delivers_brief_without_effort_command_and_records_null_effort_level() {
+    let fx = KiroTestFixture::new(Some("normal"), true);
+    let driver = KiroDriver::default();
+    let run_id = "run-e2e-ergo";
+    let secret_brief = "PRIVATE_KIRO_ERGO_BRIEF_5510";
+
+    let state = driver
+        .provision_workspace(&fx.workspace, secret_brief, run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let runtime = KiroRuntimeState::from_driver_runtime_state(&state).unwrap();
+    driver
+        .write_permission_config(
+            &fx.permission_input(run_id, WorkerKind::Standard, false),
+            fx._temp.path(),
+        )
+        .await
+        .unwrap();
+
+    let plan = driver.spawn_invocation(spawn_request(KIRO_ERGO_MODEL, None, run_id));
+    let rules_dest = driver.agent_rules_destination(&fx.workspace, run_id);
+    fs::write(&rules_dest, "# Boss worker rules for Kiro\n").unwrap();
+    driver.attest_worker_rules(run_id).unwrap();
+    assert_eq!(
+        read_manifest(&runtime.control_dir.join(INTEGRITY_MANIFEST_FILENAME))
+            .unwrap()
+            .expected_effort,
+        None
+    );
+    assert_eq!(gate_setup_commands(&runtime.control_dir), json!([]));
+
+    let output = execute_spawn_plan(&plan, &fx.workspace, &[]);
+    assert!(
+        output.status.success(),
+        "expected exit 0, got {:?}\nstderr: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let delivery_home = driver.delivery_home(&fx.workspace, run_id);
+    assert!(initial_prompt::delivered_marker_present(&delivery_home));
+    let delivered_prompts = fs::read_to_string(runtime.tmp_dir.join("delivered-prompts.txt")).unwrap();
+    assert!(delivered_prompts.contains(secret_brief), "{delivered_prompts}");
+
+    let ws_key = workspace_root_key(std::slice::from_ref(&fx.workspace));
+    let session: Value = serde_json::from_slice(
+        &fs::read(
+            runtime
+                .kiro_home
+                .join("sessions")
+                .join(&ws_key)
+                .join("sess_test_1111_2222")
+                .join("session.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(session["modelId"], KIRO_ERGO_MODEL);
+    assert!(session["effortLevel"].is_null(), "{session}");
+
+    let history =
+        fs::read_to_string(runtime.kiro_home.join("sessions/cli/sess_test_1111_2222.history")).unwrap_or_default();
+    assert!(!history.contains("/effort"), "Ergo must not send /effort: {history}");
+}
+
+#[tokio::test]
+async fn python_gate_rejects_fabricated_ergo_effort_level() {
+    let fx = KiroTestFixture::new(None, true);
+    let driver = KiroDriver::default();
+    let run_id = "run-ergo-fabricated-effort";
+    driver
+        .provision_workspace(&fx.workspace, "brief", run_id)
+        .await
+        .unwrap();
+    driver
+        .write_permission_config(
+            &fx.permission_input(run_id, WorkerKind::Standard, false),
+            fx._temp.path(),
+        )
+        .await
+        .unwrap();
+    let _ = driver.spawn_invocation(spawn_request(KIRO_ERGO_MODEL, None, run_id));
+    populate_ready_session_artifacts(run_id, KIRO_ERGO_MODEL, Some("high"));
+    let control = control_dir_for_run(run_id).unwrap();
+    let manifest = read_manifest(&control.join(INTEGRITY_MANIFEST_FILENAME)).unwrap();
+    assert_eq!(manifest.expected_effort, None);
+    assert_python_gate_rejects(&control, &manifest, "offers no effort levels");
 }

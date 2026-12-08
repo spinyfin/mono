@@ -243,6 +243,11 @@ pub enum SpawnResolutionError {
     IneligibleDesignInvestigationDriver {
         driver: String,
     },
+    UnsupportedExplicitEffort {
+        driver: String,
+        model: String,
+        effort: String,
+    },
     IncompatibleModel {
         driver: String,
         driver_source: DriverResolutionSource,
@@ -258,6 +263,10 @@ impl fmt::Display for SpawnResolutionError {
             Self::IneligibleDesignInvestigationDriver { driver } => write!(
                 f,
                 "driver {driver:?} is ineligible for the dedicated design/investigation tier"
+            ),
+            Self::UnsupportedExplicitEffort { driver, model, effort } => write!(
+                f,
+                "model {model:?} for driver {driver:?} does not support explicitly requested effort {effort:?}",
             ),
             Self::IncompatibleModel {
                 driver,
@@ -818,6 +827,14 @@ pub fn resolve_spawn_config_in_with_evidence(
         Some(resolve) => resolve(&model, effort_value),
         None => (model, effort_value),
     };
+
+    if explicit_xhigh && effort_value.is_none() {
+        return Err(SpawnResolutionError::UnsupportedExplicitEffort {
+            driver,
+            model,
+            effort: "xhigh".to_owned(),
+        });
+    }
 
     Ok(SpawnConfig {
         effort_level,
