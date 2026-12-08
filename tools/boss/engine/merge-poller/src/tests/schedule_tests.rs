@@ -135,79 +135,53 @@ fn activation_kick_after_quiesce_window_triggers_pass() {
     );
 }
 
-/// Acceptance test for the `pr_reconcile_requests` arm of [`spawn_loop`]'s
-/// `'wait` select loop: this reimplements that arm's exact guard logic
-/// (`if !pr_requests_closed`, `pr_requests_closed = true`
-/// on `None`) against a real [`boss_event_bus::EventBus`] subscription —
-/// the same harness pattern the kick tests above use rather than driving
-/// the full `spawn_loop` task, which would need fake `WorkDb`/`MergeProbe`/
-/// `ExecutionPublisher`/`CubeClient` wiring unrelated to this arm.
-///
-/// Covers: (a) an event published immediately after a sweep reconciles its
-/// named PR exactly once; (b) once the subscription closes, the arm's
-/// `None` branch fires exactly once and the guard then stops the arm from
-/// being polled again — the busy-spin regression an unguarded `recv()`
-/// on a closed subscription previously caused, since a closed `recv()`
-/// resolves instantly and forever.
+/// The production keyed path must probe immediately after a sweep and
+/// stop polling the subscription after closure.
 #[tokio::test]
 async fn pr_reconcile_requests_arm_reconciles_once_and_parks_after_close() {
     use boss_event_bus::{Event, EventBus, EventKind, TopicFilter};
-
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/example/repo/pull/1";
+    make_chore_in_review(&db, "keyed request", pr);
+    let probe = StubProbe::new();
+    probe.set(pr, PrLifecycleState::Open(OpenPrStatus::clean()));
+    let publisher = RecordingPublisher::default();
+    let metrics = Registry::new();
+    crate::init(&metrics);
+    run_one_pass(&db, probe.as_ref(), &publisher, None, None, None).await;
+    let last_sweep = Instant::now();
+    probe.calls.lock().unwrap().clear();
     let bus = EventBus::new();
     let mut sub = bus.subscribe(TopicFilter::kind(EventKind::PrReconcileRequested));
-
-    let mut pr_requests_closed = false;
-    let mut reconciled: Vec<String> = Vec::new();
-    let mut none_branch_hits = 0u32;
-    let mut arm_polls_after_close = 0u32;
-
-    bus.publish(Event::PrReconcileRequested {
-        pr_url: "https://github.com/spinyfin/mono/pull/1".to_owned(),
-    });
-    // Close the sender side (drop the bus) so a later poll of the same
-    // subscription sees the closed-channel `None`.
+    bus.publish(Event::PrReconcileRequested { pr_url: pr.into() });
     drop(bus);
-
-    // Drive the loop exactly like `spawn_loop`'s `'wait` loop: a bounded
-    // number of iterations, each racing the guarded arm against an
-    // always-ready `yield_now`. If the guard failed to stop the arm being
-    // polled after `None`, every remaining iteration would re-select the
-    // arm and re-observe `None`; the guard must cap that at one hit.
+    let mut closed = false;
+    let mut none_branch_hits = 0;
+    let mut parked = 0;
     for _ in 0..8 {
         tokio::select! {
             biased;
-            event = sub.recv(), if !pr_requests_closed => {
-                match event {
-                    Some(Event::PrReconcileRequested { pr_url }) => {
-                        reconciled.push(pr_url);
-                    }
-                    Some(_) => {}
-                    None => {
-                        pr_requests_closed = true;
-                        none_branch_hits += 1;
-                    }
-                }
+            event = sub.recv(), if !closed => {
+                none_branch_hits += u32::from(event.is_none());
+                handle_pr_reconcile_request(
+                    event, &mut closed,
+                    PrReconcileServices::builder()
+                        .work_db(&db).probe(probe.as_ref()).publisher(&publisher).build(),
+                    &metrics,
+                ).await;
             }
-            _ = tokio::task::yield_now(), if pr_requests_closed => {
-                arm_polls_after_close += 1;
-            }
+            _ = tokio::task::yield_now(), if closed => { parked += 1; }
         }
     }
-
-    assert_eq!(
-        reconciled,
-        vec!["https://github.com/spinyfin/mono/pull/1".to_owned()],
-        "the queued event must be reconciled before the subscription closes",
-    );
-    assert_eq!(
-        none_branch_hits, 1,
-        "the None branch must fire exactly once, not repeatedly"
-    );
-    assert_eq!(
-        arm_polls_after_close, 6,
-        "once closed, the guard must route every remaining iteration away from `recv()` \
-         instead of re-polling it — proof the arm cannot busy-spin",
-    );
+    assert!(!kick_clears_quiesce(
+        last_sweep,
+        Instant::now(),
+        Duration::from_secs(15)
+    ));
+    assert_eq!(*probe.calls.lock().unwrap(), [pr.to_owned()]);
+    assert_eq!(none_branch_hits, 1);
+    assert_eq!(parked, 6);
 }
 
 // ── Pass budget ────────────────────────────────────────────────────────

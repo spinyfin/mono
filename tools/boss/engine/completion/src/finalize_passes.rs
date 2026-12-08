@@ -1895,6 +1895,7 @@ impl WorkerCompletionHandler {
                 return StopOutcome::DbError;
             }
         }
+        self.publisher.request_pr_reconcile(&batch.pr_url).await;
         self.finish_worker_teardown(
             &execution.id,
             &execution.work_item_id,

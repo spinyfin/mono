@@ -573,6 +573,70 @@ pub struct LoopServices<C> {
     pub detection_stall: Arc<DetectionStallSignal>,
 }
 
+/// Services for the keyed request path, also used by event-driven regressions.
+#[derive(bon::Builder)]
+pub struct PrReconcileServices<'a> {
+    work_db: &'a WorkDb,
+    probe: &'a dyn MergeProbe,
+    publisher: &'a dyn ExecutionPublisher,
+    cube_client: Option<&'a dyn CubeClient>,
+    completion_handler: Option<&'a dyn CompletionRequests>,
+    host: Option<&'a dyn SweepHost>,
+    #[builder(default)]
+    due: Vec<String>,
+}
+
+/// Reconcile a keyed readiness event independently of broad-sweep quiescence.
+/// The caller keeps a closed subscription out of its select loop.
+pub async fn handle_pr_reconcile_request(
+    event: Option<Event>,
+    closed: &mut bool,
+    services: PrReconcileServices<'_>,
+    metrics: &Registry,
+) -> Option<Vec<PollObservation>> {
+    let pr_url = match event {
+        Some(Event::PrReconcileRequested { pr_url }) => pr_url,
+        Some(_) => {
+            tracing::warn!("unexpected event on PR reconcile subscription");
+            return None;
+        }
+        None => {
+            *closed = true;
+            tracing::warn!("PR reconcile subscription closed; periodic sweep remains the backstop");
+            return None;
+        }
+    };
+    let mut requested = vec![pr_url.clone()];
+    requested.extend(services.due.into_iter().filter(|url| url != &pr_url));
+    let (outcome, observations) = reconcile_batch_within_budget(
+        metrics,
+        gh_scope(
+            callers::MERGE_POLLER_REQUESTED,
+            reconcile_batch(
+                services.work_db,
+                services.probe,
+                services.publisher,
+                services.cube_client,
+                services.completion_handler,
+                services.host,
+                &requested,
+            ),
+        ),
+        &requested,
+    )
+    .await?;
+    record_sweep_metrics(metrics, &outcome);
+    if outcome.total_transitions() > 0 {
+        tracing::info!(
+            pr_url,
+            pr_count = requested.len(),
+            transitions = outcome.total_transitions(),
+            "merge poller: PrReconcileRequested reconcile transitions",
+        );
+    }
+    Some(observations)
+}
+
 /// Spawn a tokio task that runs [`run_one_pass`] forever at `interval`.
 /// The returned `JoinHandle` is detached by callers — the poller has no
 /// shutdown path.
@@ -966,81 +1030,24 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
                         // continue listening; periodic sleep arm will eventually fire
                     }
                     event = pr_reconcile_requests.recv(), if !pr_requests_closed => {
-                        match event {
-                            Some(Event::PrReconcileRequested { pr_url }) => {
-                                let now = Instant::now();
-                                let since_last = now.saturating_duration_since(last_run_at);
-                                tracing::debug!(
-                                    pr_url,
-                                    since_last_ms = since_last.as_millis(),
-                                    "merge poller: PrReconcileRequested → reconciling named PR",
-                                );
-                                // A keyed request names one PR, but anything
-                                // already due rides along for free: the batch
-                                // costs the same two round trips either way,
-                                // and the passengers would otherwise each have
-                                // cost their own pair moments later.
-                                let mut requested = vec![pr_url.clone()];
-                                requested.extend(
-                                    schedule
-                                        .drain_due_within(Instant::now(), ADAPTIVE_COALESCE_WINDOW)
-                                        .into_iter()
-                                        .filter(|url| url != &pr_url),
-                                );
-                                let Some((outcome, observations)) = reconcile_batch_within_budget(
-                                    &metrics,
-                                    gh_scope(
-                                        callers::MERGE_POLLER_REQUESTED,
-                                        reconcile_batch(
-                                            work_db.as_ref(),
-                                            probe.as_ref(),
-                                            publisher.as_ref(),
-                                            Some(cube_client.as_ref()),
-                                            Some(completion_handler.as_ref()),
-                                            Some(host.as_ref()),
-                                            &requested,
-                                        ),
-                                    ),
-                                    &requested,
-                                )
-                                .await
-                                else {
-                                    continue;
-                                };
-                                record_sweep_metrics(&metrics, &outcome);
-                                if outcome.total_transitions() > 0 {
-                                    tracing::info!(
-                                        pr_url,
-                                        pr_count = requested.len(),
-                                        merged = outcome.merged,
-                                        conflict_flagged = outcome.conflict_flagged,
-                                        conflict_cleared = outcome.conflict_cleared,
-                                        ci_flagged = outcome.ci_flagged,
-                                        ci_cleared = outcome.ci_cleared,
-                                        merge_queue_rebounced = outcome.merge_queue_rebounced,
-                                        "merge poller: PrReconcileRequested reconcile transitions",
-                                    );
-                                }
-                                let now = Instant::now();
-                                for (url, tier) in &observations {
-                                    schedule.reschedule(url, *tier, now, interval);
-                                }
-                                ADAPTIVE_TRACKED.set(&metrics, schedule.tracked() as i64);
+                        // Due passengers retain the batched query savings of the adaptive path.
+                        let due = if matches!(&event, Some(Event::PrReconcileRequested { .. })) {
+                            schedule.drain_due_within(Instant::now(), ADAPTIVE_COALESCE_WINDOW)
+                        } else {
+                            Vec::new()
+                        };
+                        let services = PrReconcileServices::builder()
+                            .work_db(work_db.as_ref()).probe(probe.as_ref()).publisher(publisher.as_ref())
+                            .cube_client(cube_client.as_ref()).completion_handler(completion_handler.as_ref())
+                            .host(host.as_ref()).due(due).build();
+                        if let Some(observations) = handle_pr_reconcile_request(
+                            event, &mut pr_requests_closed, services, &metrics,
+                        ).await {
+                            let now = Instant::now();
+                            for (url, tier) in &observations {
+                                schedule.reschedule(url, *tier, now, interval);
                             }
-                            Some(_) => {
-                                tracing::warn!(
-                                    "merge poller: pr_reconcile_requests subscription received an \
-                                     unexpected event kind (the subscribing filter should have excluded it)",
-                                );
-                            }
-                            None => {
-                                pr_requests_closed = true;
-                                tracing::warn!(
-                                    "merge poller: pr_reconcile_requests subscription closed \
-                                     (event bus dropped) — keyed PR reconcile requests will no \
-                                     longer be delivered; the periodic full sweep remains the backstop",
-                                );
-                            }
+                            ADAPTIVE_TRACKED.set(&metrics, schedule.tracked() as i64);
                         }
                         // continue listening; a keyed PR reconcile is not a full sweep
                     }

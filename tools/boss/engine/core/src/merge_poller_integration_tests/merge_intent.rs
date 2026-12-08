@@ -303,7 +303,27 @@ async fn run_repair_sequence(number: i64, ci_fix: bool, ai_review: bool) {
         probe.set_with_base_head(pr, PrLifecycleState::Open(OpenPrStatus::clean()), "new-base", after);
         // The completion/review event reconciles just this PR. It must submit
         // and publish Merging in this call, before any later queue observation.
-        boss_engine_merge_poller::reconcile_one(&db, probe.as_ref(), &publisher, None, None, Some(&host), pr).await;
+        let bus = boss_event_bus::EventBus::new();
+        let mut requests = bus.subscribe(boss_event_bus::TopicFilter::kind(
+            boss_event_bus::EventKind::PrReconcileRequested,
+        ));
+        bus.publish(boss_event_bus::Event::PrReconcileRequested { pr_url: pr.to_owned() });
+        let mut closed = false;
+        let metrics = boss_metrics::Registry::new();
+        boss_engine_merge_poller::init(&metrics);
+        boss_engine_merge_poller::handle_pr_reconcile_request(
+            requests.recv().await,
+            &mut closed,
+            boss_engine_merge_poller::PrReconcileServices::builder()
+                .work_db(&db)
+                .probe(probe.as_ref())
+                .publisher(&publisher)
+                .host(&host)
+                .build(),
+            &metrics,
+        )
+        .await;
+        assert!(!closed);
         let card = db.get_work_item(&id).unwrap();
         let (boss_protocol::WorkItem::Task(card) | boss_protocol::WorkItem::Chore(card)) = card else {
             panic!("expected repaired card");

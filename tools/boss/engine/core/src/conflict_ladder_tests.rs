@@ -281,6 +281,10 @@ async fn rung1_clean_rebase_retires_attempt_at_rung_1_with_no_worker() {
 
     let outcome = try_mechanical_rungs(&db, pub_.as_ref(), &cube, &candidate, &attempt).await;
 
+    assert_eq!(
+        pub_.pr_reconcile_requests.lock().await.as_slice(),
+        std::slice::from_ref(&candidate.pr_url)
+    );
     assert_eq!(outcome, LadderOutcome::Retired);
     // Attempt retired at rung 1.
     let row = db.get_conflict_resolution(&attempt.id).unwrap().unwrap();
@@ -1564,6 +1568,10 @@ async fn retire_with_already_terminal_attempt_still_clears_signal_and_broadcasts
 
     retire_attempt_at_rung(&db, pub_.as_ref(), &candidate, &attempt, 1, &[], None).await;
 
+    assert_eq!(
+        pub_.pr_reconcile_requests.lock().await.as_slice(),
+        std::slice::from_ref(&candidate.pr_url)
+    );
     let row = db.get_conflict_resolution(&attempt.id).unwrap().unwrap();
     assert_eq!(row.status, "abandoned");
     let (status, _) = chore_state(&db, &chore_id);
