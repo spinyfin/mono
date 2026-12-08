@@ -778,13 +778,13 @@ fn prepush_gate_text(
 /// cannot fix. Shared by the local and CI build gates so
 /// both name the same exit.
 pub(super) fn prepush_blocked_action() -> String {
-    let action = "End the run with `\"$BOSS_BIN\" propose done --outcome blocked --summary \"...\"` naming the failing/timed-out command and its output";
+    let action = "End the run with `\"$BOSS_BIN\" propose done --outcome blocked --summary \"...\"` with `--blocked-command-evidence-file` for a failed command, or the question or prerequisite flags for a decision";
     format!("{action} (see \"If you are blocked\" below for the exact syntax)")
 }
 
 /// [`prepush_blocked_action`] for gates that name their own blocker.
 pub(super) fn gate_blocked_action(naming: &str) -> String {
-    format!("end the run with `\"$BOSS_BIN\" propose done --outcome blocked --summary \"...\"` naming {naming}")
+    format!("end the run with `\"$BOSS_BIN\" propose done --outcome blocked --summary \"...\"` naming {naming}, with `--blocked-command-evidence-file` for a failed command or the question/prerequisite flags for a decision")
 }
 
 /// Pre-push build gate for Bazel workspaces (issue #804). Workers were
@@ -1787,7 +1787,7 @@ For both routes, keep queue_sha and queue_base_sha from the original failure and
 For local-only verification of a failing lint job (the captured check name's last `/` segment is the Buildkite job label), record `checkleft run` and its output as that job's verification command. For the local-only route, include every failing check name and job URL and every required build/test invocation; exact contract matching applies only to that route. Only successful verification of this tree permits claiming the repair or recording a CI verdict. The engine rejects such a claim on missing, incomplete, wrong-queue or failing evidence every time; repeating the declaration does not waive the gate. Do not classify from old PR-head checks, hand resubmission back to someone else, or use branch-CI noop/retrigger shortcuts for this queue failure. Delivery may use the engine-verified head CI route above. `engine ci classify` requires `--queue-ci-evidence-file` for every class except `tractable`; `tractable` is metadata and can be recorded before verification.
 
 If a genuine external blocker prevents recovery, declare `"$BOSS_BIN" propose done --outcome blocked --summary <reason>`. It claims no repair, so it is accepted without verification evidence; when another PR must land first, declare it as a `link-prerequisite-task` question so the work waits for that PR and resumes when it merges. `"$BOSS_BIN" engine ci mark-failed --attempt-id <attempt> --reason <reason> --queue-ci-evidence-file /tmp/queue-ci-evidence.json` records a CI verdict and still requires that evidence. State the main SHA, targets and results in the summary where you have them. An unsatisfied gate must stay loud; do not claim the repair.
-If an infrastructure command prevents verification, write JSON with its exact `command`, nonzero `exit_code`, and full error `output`; submit `"$BOSS_BIN" propose done --outcome blocked --summary <reason> --blocked-command-evidence-file <path>`. Blocked decision requests, including splits and prerequisites, use the appropriate question/prerequisite flags and do not require successful queue verification.
+If an infrastructure command prevents verification, write JSON with its exact `command`, nonzero `exit_code`, and error `output` (the tail of a long log); submit `"$BOSS_BIN" propose done --outcome blocked --summary <reason> --blocked-command-evidence-file <path>`. Blocked decision requests, including splits and prerequisites, use the appropriate question/prerequisite flags and do not require successful queue verification.
 For an undeclared job with no accepted evidence command, use the evidence-unavailable escalation above; it records no verification verdict.
 "#
     ));

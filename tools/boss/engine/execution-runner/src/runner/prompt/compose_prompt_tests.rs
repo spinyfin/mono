@@ -44,6 +44,8 @@ mod proposal_guidance;
 mod review_fix_evidence;
 #[path = "compose_prompt_tests/revision_rebase.rs"]
 mod revision_rebase;
+#[path = "compose_prompt_tests/run_done_blocked.rs"]
+mod run_done_blocked;
 #[path = "compose_prompt_tests/slim_worker_brief.rs"]
 mod slim_worker_brief;
 #[path = "compose_prompt_tests/terse_worker_output.rs"]
