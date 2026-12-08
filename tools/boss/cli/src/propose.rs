@@ -609,6 +609,10 @@ struct ExplanationSource {
 
 #[derive(Debug, Clone, Args)]
 pub(crate) struct RunDoneArgs {
+    /// JSON with exact command, nonzero exit_code and output when required verification cannot run.
+    #[arg(long)]
+    blocked_command_evidence_file: Option<PathBuf>,
+
     /// JSON evidence required to finish a merge-queue CI-fix revision.
     #[arg(long)]
     queue_ci_evidence_file: Option<PathBuf>,
@@ -1161,6 +1165,16 @@ fn payload_for(command: ProposeCommand) -> Result<(ProposalKind, serde_json::Val
                 superseded_by: args.superseded_by,
             })
             .map_err(CliError::internal)?;
+            if let Some(path) = args.blocked_command_evidence_file {
+                let value = read_json_object_file("blocked command evidence", path)?;
+                let evidence: boss_protocol::BlockedCommandEvidence =
+                    serde_json::from_value(value).map_err(|err| CliError::usage(err.to_string()))?;
+                evidence.validate().map_err(CliError::usage)?;
+                payload.as_object_mut().expect("run-done object").insert(
+                    "blocked_command_evidence".into(),
+                    serde_json::to_value(evidence).map_err(CliError::internal)?,
+                );
+            }
             if let (Some(id), Some(object)) = (same_as, payload.as_object_mut()) {
                 object.insert("same_as".to_owned(), serde_json::Value::String(id));
             }

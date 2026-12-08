@@ -1256,7 +1256,17 @@ fn apply_run_done(
     let payload: RunDoneProposalPayload =
         serde_json::from_str(payload_json).context("run_done proposal payload_json did not deserialize")?;
 
-    if let Err(err) = super::queue_ci_evidence::validate_declaration(tx, execution_id, &payload) {
+    let raw: serde_json::Value = serde_json::from_str(payload_json)?;
+    let blocked_command = raw
+        .get("blocked_command_evidence")
+        .map(|value| serde_json::from_value::<boss_protocol::BlockedCommandEvidence>(value.clone()))
+        .transpose()?;
+    let reports_failed_command = payload.outcome == boss_protocol::RunDoneOutcome::Blocked
+        && blocked_command.as_ref().is_some_and(|e| e.validate().is_ok());
+    let blocked_escalation = payload.outcome == boss_protocol::RunDoneOutcome::Blocked
+        && (reports_failed_command || payload.question.is_some());
+    if !blocked_escalation && let Err(err) = super::queue_ci_evidence::validate_declaration(tx, execution_id, &payload)
+    {
         return Ok(ApplyDecision::Rejected(err.to_string()));
     }
     // A progression run has its own rules for how it may end (design 2.5): no bare
@@ -1276,13 +1286,18 @@ fn apply_run_done(
 
     // A revision that rejected findings the owner must rule on cannot finish
     // or block on an unrelated/mismatched question until the confirm/overturn
-    // decision is raised; the refusal tells the worker how.
-    if let Some(reason) = super::finding_confirmation::refuse_unconfirmed_finish(
-        tx,
-        execution_id,
-        payload.outcome,
-        payload.question.as_ref(),
-    )? {
+    // decision is raised; the refusal tells the worker how. A failed-command
+    // blocker with no question may end the run while those findings stay
+    // owed; a supplied question is still checked against the required
+    // confirmation.
+    if !(reports_failed_command && payload.question.is_none())
+        && let Some(reason) = super::finding_confirmation::refuse_unconfirmed_finish(
+            tx,
+            execution_id,
+            payload.outcome,
+            payload.question.as_ref(),
+        )?
+    {
         return Ok(ApplyDecision::Rejected(reason));
     }
 
@@ -1347,6 +1362,15 @@ fn apply_run_done(
     }
     supersede_prior_run_done_declarations(tx, execution_id, proposal_id)?;
     super::queue_ci_evidence::record_delivery(tx, execution_id, &payload)?;
+    if reports_failed_command && let Some(evidence) = &blocked_command {
+        create_attention_item_row(
+            tx,
+            execution_id,
+            boss_engine_storage_values::attention_kinds::RUN_DONE_BLOCKED_ATTENTION_KIND,
+            "Verification blocked by a failed command",
+            format!("{}\n\n{}", payload.summary, evidence.detail()),
+        )?;
+    }
     let mut pending_events = PendingEvents::new();
     if let Some(question) = &stored_question {
         // Over-limit splits are applied after the execution becomes terminal; storing an

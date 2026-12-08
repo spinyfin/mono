@@ -495,12 +495,13 @@ fn claude_md_routes_revision_blocking_prs_to_prerequisite_and_later_work_to_foll
         "worker rules must keep followup-task as the non-blocking path; got:\n{rendered}",
     );
     assert!(
-        rendered.contains("[blocked] reason=\"<specific question>\""),
-        "worker rules, seam off: must steer a blocked guard/policy/decision to the marker; got:\n{rendered}",
+        rendered.contains("propose done --outcome blocked --summary \"<blocker>\"")
+            && rendered.contains("--blocked-command-evidence-file"),
+        "worker rules, run_done seam on: must steer a blocked guard/policy/decision to propose done; got:\n{rendered}",
     );
     assert!(
         !rendered.contains("propose blocked --reason"),
-        "worker rules, seam off: must not teach propose blocked; got:\n{rendered}",
+        "worker rules, worker_signal seam off: must not teach propose blocked; got:\n{rendered}",
     );
 }
 
@@ -516,6 +517,27 @@ fn claude_md_steers_blocked_progress_to_propose_blocked_when_seam_is_on() {
     assert!(
         !rendered.contains("[blocked] reason=\"<specific question>\""),
         "worker rules, seam on: must not teach the marker as the primary channel; got:\n{rendered}",
+    );
+}
+
+#[test]
+fn claude_md_steers_blocked_progress_to_propose_done_when_run_done_seam_is_on() {
+    let mut input = sample_input();
+    input.worker_signal_proposals_seam_enabled = true;
+    input.run_done_proposals_seam_enabled = true;
+    let rendered = claude_md_for(&input);
+    assert!(
+        rendered.contains("propose done --outcome blocked --summary \"<blocker>\"")
+            && rendered.contains("--blocked-command-evidence-file"),
+        "worker rules, both seams on: must steer a run-ending block to propose done; got:\n{rendered}",
+    );
+    assert!(
+        rendered.contains("propose blocked") && rendered.contains("only flags a concern while continuing"),
+        "worker rules, both seams on: propose blocked remains the live-run flag; got:\n{rendered}",
+    );
+    assert!(
+        !rendered.contains("[blocked] reason=\"<specific question>\""),
+        "worker rules, both seams on: must not teach the marker as the primary channel; got:\n{rendered}",
     );
 }
 

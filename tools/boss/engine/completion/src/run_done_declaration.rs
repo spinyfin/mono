@@ -804,13 +804,72 @@ impl WorkerCompletionHandler {
                 return StopOutcome::DbError;
             }
         };
+        let blocked_command = match self.work_db.execution_blocked_command_evidence(&execution.id) {
+            Ok(evidence) => evidence,
+            Err(err) => {
+                tracing::error!(execution_id = %execution.id, ?err, "failed to read blocked command");
+                return StopOutcome::DbError;
+            }
+        };
+        let summary = match self.work_db.execution_run_done_summary(&execution.id) {
+            Ok(summary) => summary,
+            Err(err) => {
+                tracing::error!(execution_id = %execution.id, ?err, "failed to read blocked summary");
+                return StopOutcome::DbError;
+            }
+        };
         let detail = format!(
             "Execution `{}` failed: worker declared it could not complete. The submitted \
              explanation is recorded on the task. This attempt will not be retried automatically.",
             execution.id
         );
+        // `record_worker_failure_or_question` already appends every applied
+        // `run_done` / `blocked` proposal's `summary` and `reason`. Command
+        // evidence is the extra piece that path does not add.
+        let detail = if let Some(evidence) = blocked_command.as_ref() {
+            format!("{detail}\nVerification could not run:\n{}", evidence.detail())
+        } else {
+            detail
+        };
+        if blocked_command.is_some() {
+            match self
+                .publish_open_execution_attention(execution, RUN_DONE_BLOCKED_ATTENTION_KIND)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    let body = match (summary.as_deref(), blocked_command.as_ref()) {
+                        (Some(summary), Some(evidence)) => {
+                            format!("{summary}\n\n{}", evidence.detail())
+                        }
+                        (_, Some(evidence)) => evidence.detail(),
+                        _ => detail.clone(),
+                    };
+                    if let Err(err) = self
+                        .upsert_execution_attention(
+                            execution,
+                            RUN_DONE_BLOCKED_ATTENTION_KIND,
+                            "Verification blocked by a failed command",
+                            &body,
+                        )
+                        .await
+                    {
+                        tracing::error!(
+                            execution_id = %execution.id,
+                            ?err,
+                            "failed to surface blocked verification"
+                        );
+                        return StopOutcome::DbError;
+                    }
+                }
+                Err(err) => {
+                    tracing::error!(execution_id = %execution.id, ?err, "failed to surface blocked verification");
+                    return StopOutcome::DbError;
+                }
+            }
+        }
         let route_bare_blocked_to_gatekeeper =
-            question.is_none() && self.feature_flags.is_enabled("background_coordinator");
+            question.is_none() && blocked_command.is_none() && self.feature_flags.is_enabled("background_coordinator");
         if !self
             .finalize_worker_failure_or_question_with_gatekeeper(
                 execution,

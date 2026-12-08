@@ -38,6 +38,29 @@ impl WorkerCompletionHandler {
         Ok(())
     }
 
+    /// Publish an already-filed open execution attention without replacing
+    /// its title or body. Returns whether such a row existed.
+    pub(super) async fn publish_open_execution_attention(
+        &self,
+        execution: &crate::work::WorkExecution,
+        kind: &str,
+    ) -> Result<bool> {
+        let Some(item) = self
+            .work_db
+            .list_attention_items(&execution.id)?
+            .into_iter()
+            .find(|item| item.kind == kind && item.status == "open")
+        else {
+            return Ok(false);
+        };
+        if let Ok(work_item) = self.work_db.get_work_item(&execution.work_item_id) {
+            self.publisher
+                .publish_frontend_event_on_product(work_item.product_id(), FrontendEvent::AttentionItemCreated { item })
+                .await;
+        }
+        Ok(true)
+    }
+
     /// File an execution-scoped attention item and publish the resulting
     /// `AttentionItemCreated` event on the work item's product.
     ///
