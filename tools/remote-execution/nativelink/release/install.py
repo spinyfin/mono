@@ -289,12 +289,16 @@ class Installation:
     def _macos_target(self):
         return f"{self._macos_domain()}/{MACOS_LABEL}"
 
+    def _service_active(self):
+        command = (["launchctl", "print", self._macos_target()] if self.mac else
+                   ["systemctl", "--user", "is-active", "nativelink-worker.service"])
+        return subprocess.run(command, capture_output=True).returncode == 0
+
     def _ensure_registered_service_started(self):
-        try:
-            self.scheduler.worker(self.host)
-        except (RuntimeError, OSError):
-            self.stop()
-            self.start()
+        if not self._service_active():
+            # Recovery may precede the first managed Linux release, whose
+            # existing unit can legitimately use a different binary filename.
+            self.start(expected_binary=self.active_binary())
 
     def stop(self):
         if self.mac:
@@ -330,7 +334,7 @@ class Installation:
         else:
             run("systemctl", "--user", "stop", "nativelink-worker.service")
 
-    def start(self):
+    def start(self, expected_binary=None):
         if self.mac:
             plist = plistlib.loads(self.service.read_bytes())
             for key in ("StandardOutPath", "StandardErrorPath"):
@@ -379,7 +383,7 @@ class Installation:
         else:
             run("systemctl", "--user", "daemon-reload")
             run("systemctl", "--user", "start", "nativelink-worker.service")
-        if self.active_binary() != self.root / "nativelink":
+        if self.active_binary() != (expected_binary or self.root / "nativelink"):
             raise RuntimeError("Service override prevented activating the installed worker")
 
     def snapshot(self, bootstrap=False):

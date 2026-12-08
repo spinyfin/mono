@@ -1,5 +1,6 @@
 """Exercise real files and transaction control with isolated service/scheduler adapters."""
 
+import ast
 import contextlib
 import copy
 import errno
@@ -11,6 +12,7 @@ from pathlib import Path
 import plistlib
 import re
 import subprocess
+import shlex
 import sys
 import tarfile
 import tempfile
@@ -183,6 +185,7 @@ class ReleaseTests(unittest.TestCase):
         instance.signature = Mock()
         instance.stop = Mock()
         instance.start = Mock()
+        instance._service_active = Mock(return_value=True)
         return instance
 
     def scheduler_worker_row(self, host_name, slots, worker_id, draining=False, running=0,
@@ -865,6 +868,7 @@ class ReleaseTests(unittest.TestCase):
             inst.signature = Mock()
             inst.stop = Mock()
             inst.start = Mock()
+            inst._service_active = Mock(return_value=True)
             return inst
 
         make_inst(rel_a).deploy()
@@ -913,6 +917,7 @@ class ReleaseTests(unittest.TestCase):
             inst.signature = Mock()
             inst.stop = Mock()
             inst.start = Mock()
+            inst._service_active = Mock(return_value=True)
             return inst
 
         make_inst(rel_a).deploy()
@@ -957,6 +962,7 @@ class ReleaseTests(unittest.TestCase):
             inst.signature = Mock()
             inst.stop = Mock()
             inst.start = Mock()
+            inst._service_active = Mock(return_value=True)
             return inst
 
         make_inst(rel_a).deploy()
@@ -1037,6 +1043,7 @@ class ReleaseTests(unittest.TestCase):
             inst.signature = Mock()
             inst.stop = Mock()
             inst.start = Mock()
+            inst._service_active = Mock(return_value=True)
             return inst
 
         make_inst(rel_a).deploy()
@@ -1081,6 +1088,7 @@ class ReleaseTests(unittest.TestCase):
         inst.signature = Mock(side_effect=verify_signed_only)
         inst.stop = Mock()
         inst.start = Mock()
+        inst._service_active = Mock(return_value=True)
         instance.scheduler.healthy.side_effect = healthy_check
 
         stderr = io.StringIO()
@@ -1127,6 +1135,7 @@ class ReleaseTests(unittest.TestCase):
         inst.signature = Mock(side_effect=verify_signed_only)
         inst.stop = Mock()
         inst.start = Mock()
+        inst._service_active = Mock(return_value=True)
         instance.scheduler.healthy.side_effect = [RuntimeError("probe failed"), "restored-unsigned"]
 
         stderr = io.StringIO()
@@ -1174,6 +1183,7 @@ class ReleaseTests(unittest.TestCase):
             inst.signature = Mock(side_effect=verify_signed_only)
             inst.stop = Mock()
             inst.start = Mock()
+            inst._service_active = Mock(return_value=True)
             return inst
 
         make_inst(rel_a).deploy()
@@ -1216,6 +1226,7 @@ class ReleaseTests(unittest.TestCase):
             inst.signature = Mock(side_effect=verify_signed_only)
             inst.stop = Mock()
             inst.start = Mock()
+            inst._service_active = Mock(return_value=True)
             return inst
 
         make_inst(rel_a).deploy()
@@ -1259,6 +1270,7 @@ class ReleaseTests(unittest.TestCase):
             inst.signature = Mock(side_effect=verify_signed_only)
             inst.stop = Mock()
             inst.start = Mock()
+            inst._service_active = Mock(return_value=True)
             return inst
 
         inst_deploy = make_inst(rel_a)
@@ -1296,6 +1308,7 @@ class ReleaseTests(unittest.TestCase):
             inst.signature = Mock(side_effect=verify_signed_only)
             inst.stop = Mock()
             inst.start = Mock()
+            inst._service_active = Mock(return_value=True)
             return inst
 
         # Before any snapshot or bootstrap_rollback exists, recover_pending accepts the unsigned baseline.
@@ -1533,14 +1546,55 @@ class ReleaseTests(unittest.TestCase):
         self.assertFalse(state["loaded"])
         self.assertIn("pending", json.loads(instance.state_path.read_text()))
 
-    def test_recover_pending_restarts_unloaded_verified_baseline(self):
+    def test_recover_pending_preserves_loaded_service_on_scheduler_errors(self):
         instance = self.transaction()
-        # Simulate worker not registered with scheduler when recover_pending runs.
-        instance.scheduler.worker.side_effect = RuntimeError("Expected one registered worker, got 0")
-        instance.recover_pending()
-        instance.stop.assert_called_once()
-        instance.start.assert_called_once()
-        instance.scheduler.healthy.assert_called_once()
+        del instance._service_active
+        for mac in (True, False):
+            for error in (OSError("tunnel unavailable"), RuntimeError("slot drift")):
+                with self.subTest(mac=mac, error=error):
+                    instance.mac = mac
+                    instance.active_binary = Mock(return_value=instance.root / "baseline")
+                    instance.scheduler.worker.side_effect = error
+                    instance.scheduler.healthy.side_effect = error
+                    with patch.object(install.subprocess, "run", return_value=
+                                      subprocess.CompletedProcess([], 0)) as runner:
+                        with self.assertRaises(type(error)):
+                            instance.recover_pending()
+                    expected = (["launchctl", "print", instance._macos_target()] if mac else
+                                ["systemctl", "--user", "is-active", "nativelink-worker.service"])
+                    runner.assert_called_once_with(expected, capture_output=True)
+                    instance.stop.assert_not_called()
+                    instance.start.assert_not_called()
+                    instance.scheduler.worker.assert_not_called()
+
+    def test_recover_pending_starts_unloaded_verified_baseline(self):
+        instance = self.transaction()
+        del instance._service_active
+        for mac in (True, False):
+            with self.subTest(mac=mac):
+                instance.start.reset_mock()
+                instance.scheduler.healthy.reset_mock()
+                instance.mac = mac
+                baseline = instance.root / "baseline"
+                instance.active_binary = Mock(return_value=baseline)
+                with patch.object(install.subprocess, "run", return_value=
+                                  subprocess.CompletedProcess([], 3)):
+                    instance.recover_pending()
+                instance.stop.assert_not_called()
+                instance.start.assert_called_once_with(expected_binary=baseline)
+                instance.scheduler.healthy.assert_called_once()
+
+    def test_linux_start_accepts_existing_baseline_path_only_during_recovery(self):
+        instance = self.transaction()
+        instance.mac = False
+        baseline = instance.root / "baseline"
+        instance.active_binary = Mock(return_value=baseline)
+        with patch.object(install, "run") as runner:
+            install.Installation.start(instance, expected_binary=baseline)
+            self.assertEqual(runner.call_args_list[-1].args,
+                             ("systemctl", "--user", "start", "nativelink-worker.service"))
+            with self.assertRaisesRegex(RuntimeError, "Service override"):
+                install.Installation.start(instance)
 
     def test_verify_launchdaemon_network_plan_classification_and_cleanup(self):
         script_path = SOURCE / "verify-launchdaemon-network.py"
@@ -1599,7 +1653,7 @@ class ReleaseTests(unittest.TestCase):
             "daemon_root": {"uid": 0, "euid": 0, "endpoints": blocked_endpoints},
             "daemon_user": {"uid": 501, "euid": 501, "endpoints": blocked_endpoints},
         }, expected_uid=501)
-        self.assertEqual(false_both["verdict"], "PREMISE_FALSE")
+        self.assertEqual(false_both["verdict"], "INCONCLUSIVE")
 
         unblocked = mod.classify_results({
             "agent_user": {"uid": 501, "euid": 501, "endpoints": ok_endpoints},
@@ -1629,14 +1683,32 @@ class ReleaseTests(unittest.TestCase):
             self.assertFalse(case["plist_path"].exists())
             self.assertIn(["/bin/launchctl", "bootout", case["target"]], seen)
 
-        ssh_cmd = mod.emit_ssh_command("anaplian")
-        prefix = "ssh -t anaplian 'sudo /usr/bin/python3 -u - << \"PY\"\n"
-        suffix = "\nPY'"
-        self.assertTrue(ssh_cmd.startswith(prefix))
-        self.assertTrue(ssh_cmd.endswith(suffix))
-        embedded_py = ssh_cmd[len(prefix):-len(suffix)]
-        self.assertNotIn("'", embedded_py)
-        compile(embedded_py, "<verify-ssh-command>", "exec")
+        ssh_cmd = mod.emit_ssh_command("anaplian", hub_host="hub'custom",
+                                       specs=("12345:tcp",), explicit_user="worker")
+        remote = shlex.split(ssh_cmd)
+        self.assertEqual(remote[:3], ["ssh", "-t", "anaplian"])
+        embedded_py = remote[3].split('<< "PY"\n', 1)[1].removesuffix("\nPY")
+        tree = ast.parse(embedded_py)
+        # Load the transported source, then intercept only its hardware boundary.
+        namespace = {}
+        exec(compile(ast.Module(body=tree.body[:2], type_ignores=[]),
+                     "<verify-ssh-command>", "exec"), namespace)
+        embedded = namespace["namespace"]
+        self.assertEqual(ast.literal_eval(tree.body[1].value.args[0].args[0]),
+                         script_path.read_text())
+        report = {"verdict": "INCONCLUSIVE", "detail": "root control failed"}
+        verifier = Mock(return_value=report)
+        embedded["run_verification"] = verifier
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as result:
+            exec(compile(ast.Module(body=tree.body[2:], type_ignores=[]),
+                         "<verify-ssh-command>", "exec"), namespace)
+        self.assertEqual(result.exception.code, 1)
+        verifier.assert_called_once_with(hub_host="hub'custom", specs=("12345:tcp",),
+                                         explicit_user="worker")
+        with patch.dict(os.environ, {}, clear=True), patch.object(os, "geteuid", return_value=0):
+            with self.assertRaises(ValueError):
+                embedded["resolve_target_user"](None)
+
 
 
 if __name__ == "__main__":

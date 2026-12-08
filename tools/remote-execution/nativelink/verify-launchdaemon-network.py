@@ -25,6 +25,7 @@ import platform
 import plistlib
 import pwd
 import shutil
+import shlex
 import signal
 import subprocess
 import sys
@@ -328,8 +329,8 @@ def classify_results(results, expected_uid):
                 ),
             }
         return {
-            "verdict": "PREMISE_FALSE",
-            "detail": "System LaunchDaemon was also blocked by Local Network privacy.",
+            "verdict": "INCONCLUSIVE",
+            "detail": "Root connectivity control failed; cannot distinguish network failure from Local Network privacy.",
         }
     if _all_ok(agent) and root_ok and user_ok:
         return {
@@ -531,112 +532,29 @@ def build_parser():
     return parser
 
 
-def emit_ssh_command(mac="anaplian", hub_host=DEFAULT_HUB_HOST):
-    """Return a single self-contained `ssh -t <mac> 'sudo ...'` verification command block."""
-    c_lines = PROBE_C_SOURCE.strip().splitlines()
-    script_lines = [
-        "import errno, json, os, pathlib, platform, plistlib, pwd, shutil, signal, subprocess, sys, tempfile, time",
-        f'HUB_HOST = "{hub_host}"',
-        "C_LINES = " + json.dumps(c_lines, indent=2),
-        'if os.geteuid() != 0: raise SystemExit("run via sudo")',
-        'user = os.environ.get("SUDO_USER") or "brianduff"',
-        "pw = pwd.getpwnam(user)",
-        "uid, gid, home = pw.pw_uid, pw.pw_gid, pathlib.Path(pw.pw_dir)",
-        'stage = pathlib.Path(tempfile.mkdtemp(prefix="nl-lnp-probe.", dir="/private/tmp"))',
-        "os.chown(stage, 0, 0); os.chmod(stage, 0o755)",
-        'uout, rout = stage / "user-out", stage / "root-out"',
-        "uout.mkdir(); os.chown(uout, uid, gid); os.chmod(uout, 0o755)",
-        "rout.mkdir(); os.chown(rout, 0, 0); os.chmod(rout, 0o755)",
-        'cwd = str(home / "nativelink") if (home / "nativelink").is_dir() else "/"',
-        "cases = [",
-        f'  ("agent_user", f"gui/{{uid}}", "{AGENT_LABEL}", home / "Library/LaunchAgents/{AGENT_LABEL}.plist", uid, gid, uout, None, "/"),',
-        f'  ("daemon_root", "system", "{DAEMON_ROOT_LABEL}", pathlib.Path("/Library/LaunchDaemons/{DAEMON_ROOT_LABEL}.plist"), 0, 0, rout, None, "/"),',
-        f'  ("daemon_user", "system", "{DAEMON_USER_LABEL}", pathlib.Path("/Library/LaunchDaemons/{DAEMON_USER_LABEL}.plist"), 0, 0, uout, user, cwd),',
-        "]",
-        "def bootout(target):",
-        '    if subprocess.run(["/bin/launchctl", "print", target], capture_output=True).returncode != 0: return',
-        '    subprocess.run(["/bin/launchctl", "bootout", target], capture_output=True)',
-        "    for _ in range(100):",
-        '        if subprocess.run(["/bin/launchctl", "print", target], capture_output=True).returncode != 0: return',
-        "        time.sleep(0.1)",
-        "def cleanup():",
-        "    for _, dom, lbl, plist_path, *_ in cases:",
-        '        try: bootout(f"{dom}/{lbl}")',
-        "        except Exception: pass",
-        "        try: plist_path.unlink(missing_ok=True)",
-        "        except OSError: pass",
-        "    shutil.rmtree(stage, ignore_errors=True)",
-        "for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):",
-        '    signal.signal(sig, lambda s, _f: (_ for _ in ()).throw(RuntimeError(f"signal {s}")))',
-        "try:",
-        '    src, probe = stage / "probe.c", stage / "probe"',
-        '    src.write_text("\\n".join(C_LINES) + "\\n")',
-        '    subprocess.run(["/usr/bin/cc", "-O2", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(probe)], check=True)',
-        "    os.chown(probe, 0, 0); os.chmod(probe, 0o755)",
-        '    ident = f"com.brianduff.nativelink.lnp-probe.{os.getpid()}.{time.time_ns()}"',
-        '    subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", "--options", "runtime", "--identifier", ident, str(probe)], check=True)',
-        '    subprocess.run(["/usr/bin/codesign", "--verify", "--strict", str(probe)], check=True)',
-        "    results = {}",
-        "    for name, dom, lbl, plist_path, ouid, ogid, outdir, uname, wdir in cases:",
-        '        target = f"{dom}/{lbl}"',
-        '        res_file, log_file = outdir / f"{name}.json", outdir / f"{name}.log"',
-        "        bootout(target)",
-        "        job = {",
-        '            "Label": lbl,',
-        '            "ProgramArguments": [str(probe), HUB_HOST, str(res_file), "50051:http", "50061:tcp"],',
-        '            "WorkingDirectory": wdir,',
-        '            "ProcessType": "Interactive",',
-        '            "RunAtLoad": True,',
-        '            "StandardOutPath": str(log_file),',
-        '            "StandardErrorPath": str(log_file),',
-        "        }",
-        '        if uname is not None: job["UserName"] = uname',
-        "        plist_path.parent.mkdir(parents=True, exist_ok=True)",
-        "        plist_path.write_bytes(plistlib.dumps(job))",
-        "        os.chown(plist_path, ouid, ogid); os.chmod(plist_path, 0o644)",
-        '        subprocess.run(["/bin/launchctl", "enable", target], capture_output=True)',
-        "        for i in range(100):",
-        '            r = subprocess.run(["/bin/launchctl", "bootstrap", dom, str(plist_path)], capture_output=True, text=True)',
-        "            if r.returncode == 0: break",
-        '            if i == 99: raise RuntimeError(f"bootstrap {target} failed: {r.stderr.strip()}")',
-        "            time.sleep(0.1)",
-        '        subprocess.run(["/bin/launchctl", "kickstart", target], capture_output=True)',
-        "        for _ in range(150):",
-        "            if res_file.is_file():",
-        "                results[name] = json.loads(res_file.read_text())",
-        "                break",
-        "            time.sleep(0.1)",
-        "        else:",
-        '            raise RuntimeError(f"timeout waiting for {name}")',
-        "        bootout(target); plist_path.unlink(missing_ok=True)",
-        "    denial = {errno.EHOSTUNREACH, errno.ENETUNREACH, errno.EACCES, errno.EPERM}",
-        '    all_ok = lambda r: bool(r.get("endpoints")) and all(e.get("ok") for e in r["endpoints"])',
-        '    denied = lambda r: any((not e.get("ok")) and e.get("errno") in denial for e in r.get("endpoints", []))',
-        '    ag, dr, du = results["agent_user"], results["daemon_root"], results["daemon_user"]',
-        '    if denied(ag) and all_ok(dr) and dr.get("euid") == 0 and all_ok(du) and du.get("euid") == uid:',
-        '        verdict = "PREMISE_CONFIRMED"',
-        "    elif denied(du):",
-        '        verdict = "PREMISE_FALSE"',
-        '    elif all_ok(ag) and all_ok(dr) and all_ok(du):',
-        '        verdict = "CONTROL_NOT_BLOCKED"',
-        "    else:",
-        '        verdict = "INCONCLUSIVE"',
-        '    print(json.dumps({"host": platform.node().split(".")[0], "macos": platform.mac_ver()[0], "target_user": user, "target_uid": uid, "probe_identifier": ident, "verdict": verdict, "results": results}, indent=2))',
-        '    sys.exit(0 if verdict == "PREMISE_CONFIRMED" else 1)',
-        "finally:",
-        "    cleanup()",
-    ]
-    body = "\n".join(script_lines)
-    if "'" in body:
-        raise AssertionError("Single quote inside SSH single-quoted command body")
-    return f"ssh -t {mac} 'sudo /usr/bin/python3 -u - << \"PY\"\n{body}\nPY'"
+def emit_ssh_command(mac="anaplian", hub_host=DEFAULT_HUB_HOST, specs=DEFAULT_SPECS,
+                     explicit_user=None):
+    """Carry this implementation to the Mac rather than maintaining another probe."""
+    argv = ["--hub-host", hub_host]
+    for endpoint in specs:
+        argv.extend(["--endpoint", endpoint])
+    if explicit_user is not None:
+        argv.extend(["--user", explicit_user])
+    source = Path(__file__).read_text()
+    # Use a separate module name so the source's entry point waits for our argv.
+    body = (f"namespace = {{'__name__': 'embedded_probe'}}\n"
+            f"exec(compile({source!r}, '<launchdaemon-network-probe>', 'exec'), namespace)\n"
+            f"raise SystemExit(namespace['main']({argv!r}))")
+    remote = f'sudo /usr/bin/python3 -u - << "PY"\n{body}\nPY'
+    return f"ssh -t {shlex.quote(mac)} {shlex.quote(remote)}"
 
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
     specs = tuple(args.endpoints) if args.endpoints else DEFAULT_SPECS
     if args.print_ssh_command is not None:
-        print(emit_ssh_command(mac=args.print_ssh_command, hub_host=args.hub_host))
+        print(emit_ssh_command(mac=args.print_ssh_command, hub_host=args.hub_host,
+                               specs=specs, explicit_user=args.user))
         return 0
     if args.compile_only is not None:
         args.compile_only.mkdir(parents=True, exist_ok=True)
