@@ -32,6 +32,8 @@ class LocalNetworkTests(unittest.TestCase):
         stack.enter_context(patch.object(local_network.os, "geteuid", return_value=501))
         stack.enter_context(patch.object(local_network.time, "sleep"))
         stack.enter_context(patch.object(local_network, "launchctl", side_effect=self.launchctl))
+        stack.enter_context(patch.object(local_network, "verify_unique_identity"))
+        stack.enter_context(patch.object(local_network, "verify_grant"))
 
     def launchctl(self, *args):
         self.calls.append(args)
@@ -61,7 +63,7 @@ class LocalNetworkTests(unittest.TestCase):
     def test_success_uses_candidate_identity_and_user_domain_then_cleans_up(self):
         local_network.probe(self.binary, self.home, self.endpoint)
         self.assertEqual(self.job["ProgramArguments"],
-                         [str(self.binary), "--tcp-probe", self.endpoint])
+                         [str(self.binary.resolve()), "--tcp-probe", self.endpoint])
         self.assertIn(("print", "gui/501"), self.calls)
         self.assertNotIn("UserName", self.job)
         self.assertNotIn("KeepAlive", self.job)
@@ -105,7 +107,7 @@ class LocalNetworkTests(unittest.TestCase):
                 local_network.probe(self.binary, self.home, self.endpoint)
         self.assertEqual(list((self.home / "nativelink").iterdir()), [])
 
-    def test_precheck_is_one_attempt_and_grant_waits_for_owner_before_verification(self):
+    def test_precheck_runs_retrying_process_and_grant_verifies_identity(self):
         host = {"name": "mac", "hub_host": "rbe.local", "home": str(self.home)}
         with patch.object(local_network.socket, "getaddrinfo", return_value=[
                 (None, None, None, None, ("192.0.2.1", 50051))]), \
@@ -115,6 +117,7 @@ class LocalNetworkTests(unittest.TestCase):
                 local_network.check(self.binary, host)
             probe.assert_called_once()
             prompt.assert_not_called()
+
             probe.reset_mock()
             probe.side_effect = [local_network.ConnectionFailed("denied"), None]
             local_network.check(self.binary, host, grant=True)
@@ -137,3 +140,82 @@ class LocalNetworkTests(unittest.TestCase):
                 local_network.check(self.binary, host, grant=True)
             probe.assert_called_once()
             prompt.assert_not_called()
+
+    def test_named_launchd_exit_is_failure_without_waiting_for_timeout(self):
+        self.exit_code = "78: EX_CONFIG"
+        with self.assertRaisesRegex(local_network.ConnectionFailed, "exit=78"):
+            local_network.probe(self.binary, self.home, self.endpoint)
+        local_network.time.sleep.assert_not_called()
+        self.assert_cleaned()
+
+    def test_relative_paths_are_absolute_in_job(self):
+        local_network.probe(Path("nativelink"), self.home, self.endpoint)
+        self.assertTrue(Path(self.job["ProgramArguments"][0]).is_absolute())
+        self.assertTrue(Path(self.job["WorkingDirectory"]).is_absolute())
+
+    def test_collision_fails_before_prompt_and_miskeyed_grant_prevents_success(self):
+        host = {"name": "mac", "hub_host": "rbe.local", "home": str(self.home)}
+        with patch.object(local_network.socket, "getaddrinfo", return_value=[
+                (None, None, None, None, ("192.0.2.1", 50051))]), \
+                patch.object(local_network, "probe") as probe, patch("builtins.input") as prompt:
+            local_network.verify_unique_identity.side_effect = RuntimeError("LC_UUID collision")
+            with self.assertRaisesRegex(RuntimeError, "LC_UUID collision"):
+                local_network.check(self.binary, host, grant=True)
+            probe.assert_not_called()
+            prompt.assert_not_called()
+            local_network.verify_unique_identity.side_effect = None
+            local_network.verify_grant.side_effect = RuntimeError("stale identifier")
+            with self.assertRaisesRegex(RuntimeError, "stale identifier"):
+                local_network.check(self.binary, host, grant=True)
+            probe.assert_called_once()
+
+
+class IdentityTests(unittest.TestCase):
+    def test_saved_rule_requires_exact_identifier_and_explicit_allow(self):
+        with tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"]) as directory:
+            path = Path(directory) / "rules.plist"
+            for identifier, denied, allowed in [
+                    ("nativelink", False, False),
+                    (local_network.IDENTIFIER, True, False),
+                    (local_network.IDENTIFIER, False, True)]:
+                with self.subTest(identifier=identifier, denied=denied):
+                    path.write_bytes(plistlib.dumps({"Settings": [{"PathRules": [{
+                        "SigningIdentifier": identifier, "DenyAll": denied}]}]}))
+                    if allowed:
+                        local_network.verify_grant(path)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "Remove stale.*rerun"):
+                            local_network.verify_grant(path)
+            path.write_bytes(plistlib.dumps({"Settings": []}))
+            with self.assertRaisesRegex(RuntimeError, "No enabled NEPathRule"):
+                local_network.verify_grant(path)
+
+    def test_uuid_collision_rejects_different_identifier_but_accepts_same_identity(self):
+        with tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"]) as directory:
+            binary = Path(directory) / "nativelink"
+            binary.write_bytes(b"\xcf\xfa\xed\xfe")
+            candidate = Path(directory) / "candidate/nativelink"
+            result = subprocess.CompletedProcess([], 0, os.fsencode(binary) + b"\0", b"")
+            with patch.object(local_network.subprocess, "run", return_value=result), \
+                    patch.object(local_network, "binary_identity") as identity:
+                identity.side_effect = [(local_network.IDENTIFIER, {"A"}), ("nativelink", {"A"})]
+                with self.assertRaisesRegex(RuntimeError, "LC_UUID collision.*unique"):
+                    local_network.verify_unique_identity(candidate)
+                identity.side_effect = [(local_network.IDENTIFIER, {"A"}),
+                                        (local_network.IDENTIFIER, {"A"})]
+                local_network.verify_unique_identity(candidate)
+                identity.side_effect = [(local_network.IDENTIFIER, {"A"}), ("nativelink", {"B"})]
+                local_network.verify_unique_identity(candidate)
+                identity.side_effect = [(local_network.IDENTIFIER, {"A"})]
+                result.returncode, result.stderr = 1, b"Permission denied"
+                with self.assertRaisesRegex(RuntimeError, "inventory readable"):
+                    local_network.verify_unique_identity(candidate)
+
+    def test_codesign_identifier_comes_from_stderr_and_all_architecture_uuids_are_read(self):
+        results = [subprocess.CompletedProcess([], 0, "", "Identifier=com.brianduff.nativelink\n"),
+                   subprocess.CompletedProcess([], 0, "UUID: aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa (arm64)\n"
+                                               "UUID: bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb (x86_64)\n", "")]
+        with patch.object(local_network.subprocess, "run", side_effect=results):
+            identifier, uuids = local_network.binary_identity(Path("/candidate/nativelink"))
+        self.assertEqual(identifier, local_network.IDENTIFIER)
+        self.assertEqual(len(uuids), 2)
