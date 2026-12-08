@@ -471,6 +471,11 @@ final class CoordinatorChatCodeBlockCopyTests: XCTestCase {
             ("-\titem\n    ```sh\n    cmd\n    ```", "cmd"),
             ("- Run this:\nthen check.\n\n    ```sh\n    make\n    ```", "make"),
             ("-    item\n     ```sh\n     cmd\n  after", "cmd"),
+            ("- item\n\n> ```sh\n> cmd\n> ```", "cmd"),
+            ("- item\n> ```sh\n> cmd\n> ```", "cmd"),
+            ("- item\n  > ```sh\n  > cmd\n  > ```", "cmd"),
+            ("> - item\n>\n> > ```sh\n> > cmd\n> > ```", "cmd"),
+            ("> - Run this:\nthen check.\n>\n>     ```sh\n>     make\n>     ```", "make"),
         ]
         for (markdown, expected) in examples {
             XCTAssertEqual(
@@ -481,6 +486,11 @@ final class CoordinatorChatCodeBlockCopyTests: XCTestCase {
         XCTAssertTrue(CoordinatorChatMarkdownSegments.fencedSources(
             in: ">     ```sh\n>     echo hi\n>     ```"
         ).isEmpty)
+        for rule in ["***", "---"] {
+            XCTAssertTrue(CoordinatorChatMarkdownSegments.fencedSources(
+                in: "- item\n\(rule)\n\n    ```sh\n    echo hi\n    ```"
+            ).isEmpty, rule)
+        }
     }
 
     @MainActor
@@ -490,11 +500,17 @@ final class CoordinatorChatCodeBlockCopyTests: XCTestCase {
         let examples: [(String, String?)] = [
             ("> - item\n>   ```sh\n>   cmd\n> prose", "cmd"),
             (">     ```sh\n>     echo hi\n>     ```", nil),
+            ("- item\n***\n\n    ```sh\n    echo hi\n    ```", nil),
             ("-    item\n      ```sh\n      cmd\n      ```", "cmd"),
             ("10.    item\n        ```sh\n        cmd\n        ```", "cmd"),
             ("-\titem\n    ```sh\n    cmd\n    ```", "cmd"),
             ("- Run this:\nthen check.\n\n    ```sh\n    make\n    ```", "make"),
             ("-    item\n     ```sh\n     cmd\n  after", "cmd"),
+            ("- item\n\n> ```sh\n> cmd\n> ```", "cmd"),
+            ("- item\n> ```sh\n> cmd\n> ```", "cmd"),
+            ("- item\n  > ```sh\n  > cmd\n  > ```", "cmd"),
+            ("> - item\n>\n> > ```sh\n> > cmd\n> > ```", "cmd"),
+            ("> - Run this:\nthen check.\n>\n>     ```sh\n>     make\n>     ```", "make"),
         ]
         for (markdown, expected) in examples {
             let hosted = hostedMarkdown(markdown, pasteboard: pasteboard)

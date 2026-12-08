@@ -190,12 +190,15 @@ enum CoordinatorChatMarkdownSegments {
                 let active = listIndents[depth]?.last ?? 0
                 let trimmed = content.drop(while: { $0 == " " || $0 == "\t" })
                 guard leading <= active + 3, trimmed.first == ">" else { break }
+                // A quote marker left of a list item's content column ends it.
+                if var stack = listIndents[depth] {
+                    while let top = stack.last, leading < top { stack.removeLast() }
+                    listIndents[depth] = stack
+                }
                 content = trimmed.dropFirst()
                 if content.first == " " || content.first == "\t" { content = content.dropFirst() }
                 depth += 1
             }
-            listIndents = listIndents.filter { $0.key <= depth }
-            paragraphDepths = paragraphDepths.filter { $0 <= depth }
             let isBlank = content.allSatisfy { $0 == " " || $0 == "\t" }
             let leading = leadingIndentWidth(content)
             let trimmed = content.drop(while: { $0 == " " || $0 == "\t" })
@@ -203,6 +206,11 @@ enum CoordinatorChatMarkdownSegments {
             let isParagraph = !isBlank && marker == nil
                 && CoordinatorChatMarkdownFence.parseOpening(content) == nil
                 && !trimmed.hasPrefix("#") && !trimmed.hasPrefix(">")
+                && !isThematicBreak(trimmed)
+            // A shallower-quote paragraph line continues a deeper open paragraph lazily.
+            if isParagraph, paragraphDepths.contains(where: { $0 > depth }) { return }
+            listIndents = listIndents.filter { $0.key <= depth }
+            paragraphDepths = paragraphDepths.filter { $0 <= depth }
             let lazyContinuation = paragraphDepths.contains(depth) && isParagraph
             var indents = listIndents[depth] ?? []
             if !isBlank && !lazyContinuation {
@@ -458,6 +466,12 @@ enum CoordinatorChatMarkdownSegments {
             idx = line.index(after: idx)
         }
         return CoordinatorChatMarkdownFence.isClosing(line[idx...], char: char, minLength: minLength)
+    }
+
+    private static func isThematicBreak(_ trimmed: Substring) -> Bool {
+        let chars = trimmed.filter { $0 != " " && $0 != "\t" }
+        guard chars.count >= 3, let first = chars.first, "*-_".contains(first) else { return false }
+        return chars.allSatisfy { $0 == first }
     }
 
     private static func leadingSpaceCount(_ line: Substring) -> Int {
