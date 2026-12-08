@@ -419,6 +419,23 @@ pub fn validate_payload_with_options(
                     }
                 }
             });
+            let blocked_command_evidence = reader.raw("blocked_command_evidence").cloned();
+            if let Some(value) = &blocked_command_evidence {
+                match serde_json::from_value::<boss_protocol::BlockedCommandEvidence>(value.clone()) {
+                    Ok(evidence) => {
+                        if let Err(err) = evidence.validate() {
+                            reader.error("blocked_command_evidence", err);
+                        }
+                    }
+                    Err(err) => reader.error("blocked_command_evidence", err.to_string()),
+                }
+                if outcome != Some(RunDoneOutcome::Blocked) {
+                    reader.error(
+                        "blocked_command_evidence",
+                        "only a blocked outcome can report a failed command",
+                    );
+                }
+            }
             let superseded_by = reader.optional_text("superseded_by", MAX_SHORT_FIELD_CHARS);
             if let Some(ref pr) = superseded_by {
                 let is_blocked_yes_no = outcome == Some(RunDoneOutcome::Blocked)
@@ -488,6 +505,7 @@ pub fn validate_payload_with_options(
                 queue_ci_evidence,
                 superseded_by,
             });
+            let canonical = with_side_key(canonical, "blocked_command_evidence", blocked_command_evidence);
             let canonical = with_side_key(canonical, "same_as", same_as.map(Value::String));
             let canonical = with_side_key(
                 canonical,
