@@ -15,8 +15,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use boss_protocol::{
-    CostBucket, CostCreditTopRow, CostTopRow, CostUnmeasuredCoordinatorRow, ExecutionCostRow, RunHistoryRow,
-    RunProviderCredits, RunsListReport, TaskCostReport, TopCostReport, UsageCaveat, WindowCostReport,
+    CostBucket, CostCreditTopRow, CostTopRow, CostUnmeasuredCoordinatorRow, ExecutionCostRow, RunCoverage,
+    RunHistoryRow, RunProviderCredits, RunsListReport, TaskCostReport, TopCostReport, UsageCaveat, WindowCostReport,
 };
 
 use boss_usage_report::{
@@ -911,16 +911,9 @@ pub fn build_runs_list_report(
         .iter()
         .map(|record| {
             let tokens = run_tokens(record);
-            let measured = tokens.is_measured();
-            let partial = measured
-                && [
-                    record.input_tokens,
-                    record.output_tokens,
-                    record.cache_creation_tokens,
-                    record.cache_read_tokens,
-                ]
-                .iter()
-                .any(Option::is_none);
+            let coverage = tokens.coverage();
+            let measured = coverage != RunCoverage::Unmeasured;
+            let partial = coverage == RunCoverage::Partial;
             RunHistoryRow::builder()
                 .execution_id(record.execution_id.clone())
                 .run_id(record.run_id.clone())
@@ -939,11 +932,12 @@ pub fn build_runs_list_report(
                 .tokens_measured(measured)
                 .tokens_partial(partial)
                 .maybe_cache_creation_tokens(record.cache_creation_tokens)
-                .maybe_cache_read_tokens(record.cache_read_tokens)
+                .maybe_cache_read_tokens(tokens.cache_read)
                 .maybe_driver(record.driver.clone())
                 .maybe_effort_level(record.effort_level.clone())
                 .maybe_finished_at_epoch_s(record.finished_at_epoch_s)
-                .maybe_input_tokens(record.input_tokens)
+                .maybe_input_tokens(tokens.input)
+                .input_convention(input_convention(record_driver_slug(record)))
                 .maybe_model(record.model.clone())
                 .maybe_output_tokens(record.output_tokens)
                 .maybe_reasoning(record.reasoning.clone())
@@ -1850,13 +1844,16 @@ mod tests {
         let mut partial = output_and_cache_read_only(record("run_partial", "exec_3"), 50, 20);
         partial.driver = Some("claude".to_owned());
 
+        let mut codex = measured(record("run_codex", "exec_4"), 100, 10, 0, 60);
+        codex.driver = Some("codex".to_owned());
+
         let report = build_runs_list_report(
-            &[unmeasured, zero, partial],
+            &[unmeasured, zero, partial, codex],
             &RunsListQuery::builder().since_epoch_s(50).until_epoch_s(200).build(),
             false,
             200,
         );
-        assert_eq!(report.rows.len(), 3);
+        assert_eq!(report.rows.len(), 4);
 
         assert!(!report.rows[0].tokens_measured);
         assert!(!report.rows[0].tokens_partial);
@@ -1875,5 +1872,21 @@ mod tests {
         assert!(report.rows[2].tokens_measured);
         assert!(report.rows[2].tokens_partial);
         assert_eq!(report.rows[2].total_tokens, Some(70));
+        let codex = &report.rows[3];
+        assert!(codex.tokens_measured);
+        assert!(!codex.tokens_partial);
+        assert_eq!(codex.input_tokens, Some(40));
+        assert_eq!(codex.cache_read_tokens, Some(60));
+        assert_eq!(codex.total_tokens, Some(110));
+        assert_eq!(codex.input_convention, boss_protocol::InputConvention::Net);
+        assert_eq!(
+            codex.total_tokens,
+            Some(
+                codex.input_tokens.unwrap()
+                    + codex.output_tokens.unwrap()
+                    + codex.cache_creation_tokens.unwrap()
+                    + codex.cache_read_tokens.unwrap()
+            )
+        );
     }
 }

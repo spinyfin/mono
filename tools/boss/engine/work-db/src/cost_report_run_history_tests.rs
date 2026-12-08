@@ -5,6 +5,63 @@ use super::*;
 use crate::test_support::{create_product, create_ready_chore_execution, create_test_chore, open_db};
 
 #[test]
+fn run_records_resolves_missing_drivers_before_filtering_and_limiting() {
+    let (_dir, db) = open_db();
+    let product_id = create_product(&db);
+    let task = create_test_chore(&db, &product_id, "Fallback attribution");
+    let fallback = create_ready_chore_execution(&db, &task.id);
+    let other_task = create_test_chore(&db, &product_id, "Other fallback attribution");
+    let other = create_ready_chore_execution(&db, &other_task.id);
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET driver = 'codex' WHERE id = ?1", [&task.id])
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET driver = 'claude' WHERE id = ?1", [&other_task.id])
+        .unwrap();
+    let fallback_run = create_run(&db, &fallback.id, "failed");
+    let other_run = create_run(&db, &other.id, "failed");
+    let conn = db.connect().unwrap();
+    conn.execute("UPDATE work_runs SET created_at = '100' WHERE id = ?1", [&fallback_run])
+        .unwrap();
+    conn.execute("UPDATE work_runs SET created_at = '200' WHERE id = ?1", [&other_run])
+        .unwrap();
+    let launch_driver: Option<String> = conn
+        .query_row(
+            "SELECT driver FROM work_executions WHERE id = ?1",
+            [&fallback.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(launch_driver, None);
+    drop(conn);
+
+    let all = db.run_records(&RunQueryFilter::default()).unwrap();
+    assert_eq!(
+        all.iter().find(|r| r.run_id == fallback_run).unwrap().driver.as_deref(),
+        Some("codex")
+    );
+    for limit in [None, Some(1), Some(0)] {
+        let rows = db
+            .run_records(&RunQueryFilter {
+                driver: Some("codex"),
+                limit,
+                newest_first: true,
+                ..Default::default()
+            })
+            .unwrap();
+        if limit == Some(0) {
+            assert!(rows.is_empty());
+        } else {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].run_id, fallback_run);
+            assert_eq!(rows[0].driver.as_deref(), Some("codex"));
+        }
+    }
+}
+
+#[test]
 fn run_records_filters_by_driver_kind_status_and_orders_newest_first() {
     let (_dir, db) = open_db();
     let product_id = create_product(&db);

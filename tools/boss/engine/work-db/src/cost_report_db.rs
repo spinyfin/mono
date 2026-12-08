@@ -645,7 +645,10 @@ fn compose_run_records_sql(filter: &RunQueryFilter<'_>) -> (String, Vec<rusqlite
     }
     if let Some(driver) = filter.driver {
         values.push(driver.to_owned().into());
-        clauses.push(format!("we.driver = ?{}", values.len()));
+        clauses.push(format!(
+            "(we.driver = ?{} OR we.driver IS NULL OR we.driver = '')",
+            values.len()
+        ));
     }
     if let Some(kind) = filter.kind {
         values.push(kind.to_owned().into());
@@ -689,7 +692,7 @@ fn compose_run_records_sql(filter: &RunQueryFilter<'_>) -> (String, Vec<rusqlite
     } else {
         format!("ORDER BY {order_expr} ASC, wr.id ASC")
     };
-    let limit_sql = if let Some(limit) = filter.limit {
+    let limit_sql = if let Some(limit) = filter.limit.filter(|_| filter.driver.is_none()) {
         values.push(i64::from(limit).into());
         format!("LIMIT ?{}", values.len())
     } else {
@@ -720,6 +723,17 @@ impl WorkDb {
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
+        }
+        drop(stmt);
+        drop(conn);
+        self.resolve_cost_record_drivers(&mut out);
+        if let Some(driver) = filter.driver {
+            // Resolve before filtering and limiting: failures before launch may
+            // have no launch tuple but still belong to this driver.
+            out.retain(|record| record.driver.as_deref() == Some(driver));
+            if let Some(limit) = filter.limit {
+                out.truncate(limit as usize);
+            }
         }
         Ok(out)
     }

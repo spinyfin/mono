@@ -37,3 +37,6 @@ __pycache__/
 # repobin installs tool symlinks into bin/ at the workspace root; these are
 # local artifacts, not source files.
 /bin/
+
+# Conflict-resolution backup files
+*.orig

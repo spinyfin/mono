@@ -525,6 +525,9 @@ pub struct RunHistoryRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at_epoch_s: Option<i64>,
     pub input_tokens: Option<i64>,
+    #[serde(default)]
+    #[builder(default)]
+    pub input_convention: crate::InputConvention,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     pub output_tokens: Option<i64>,
@@ -1371,15 +1374,16 @@ mod experiment_outcomes_wire_tests {
     #[test]
     fn run_history_row_emits_driver_null_when_unrecorded() {
         let encoded = serde_json::to_value(sample_run_history_row()).unwrap();
+        assert!(encoded.as_object().unwrap().contains_key("driver"));
         assert_eq!(encoded["driver"], Value::Null);
         let decoded: RunHistoryRow = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded.driver, None);
     }
 
     #[test]
-    fn cost_top_row_emits_driver_null_when_unrecorded() {
+    fn cost_top_row_omits_driver_when_unrecorded() {
         let encoded = serde_json::to_value(sample_top_row()).unwrap();
-        assert_eq!(encoded["driver"], Value::Null);
+        assert!(!encoded.as_object().unwrap().contains_key("driver"));
         let decoded: CostTopRow = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded.driver, None);
     }
