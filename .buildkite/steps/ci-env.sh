@@ -25,13 +25,13 @@ OS_TYPE=$(uname -s | tr '[:upper:]' '[:lower:]')
 # value: if the cache's filesystem cannot be determined, the step fails.
 # Linux: 80% of the filesystem holding the cache. Darwin: 5% of the APFS
 # container (`diskutil info /`) on the ~245 GB (256 GB Mac) hosts and 10%
-# on larger containers, not `df` of /Volumes/ssd — that volume shares the
-# container with macOS and the output bases, so 80% of df never fires and
-# the 256 GB Macs fill up. 5% of 245 GB is 11G, below the 20 GB cache
-# measured when rascal ran out of space, so idle GC actually evicts. On
-# Darwin the cache is on an external volume; if that volume is not mounted
-# the step fails immediately and never tries to mkdir the mount point
-# under /Volumes.
+# on larger containers, not 80% of `df /Volumes/ssd`. Sibling-volume
+# quotas versus zakalwe's separate external disk, and why 80% of `df` is
+# the wrong budget, are documented in disk-cache-gc-cap.sh. 5% of 245 GB
+# is 11G, below the 20 GB cache measured when rascal ran out of space, so
+# idle GC actually evicts. On Darwin the cache is on an external volume;
+# if that volume is not mounted the step fails immediately and never
+# tries to mkdir the mount point under /Volumes.
 # shellcheck source=disk-cache-gc-cap.sh
 source "$(dirname "${BASH_SOURCE[0]}")/disk-cache-gc-cap.sh"
 
