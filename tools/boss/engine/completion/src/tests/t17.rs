@@ -676,6 +676,13 @@ async fn failed_verification_command_ends_run_and_surfaces_error_without_gatekee
     assert!(
         attention[0]
             .body_markdown
+            .contains("Cannot rebase for queue verification"),
+        "the worker summary stays on the attention card: {}",
+        attention[0].body_markdown
+    );
+    assert!(
+        attention[0]
+            .body_markdown
             .contains("packed-refs lock could not be obtained")
     );
     assert_eq!(publisher.attention_items_created().await, 1);

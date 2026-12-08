@@ -368,7 +368,7 @@ fn run_done_directive(
      nudge loop; it does NOT end the run. Only `{boss} propose done --outcome blocked` ends the \
      run, releases the slot and lease, and parks the row for a human.\n\n\
      If a failed infrastructure command prevents required verification, write its exact `command`, \
-     nonzero `exit_code`, and full error `output` to JSON and pass \
+     nonzero `exit_code`, and error `output` (the tail of a long log) to JSON and pass \
      `--blocked-command-evidence-file <path>` to the blocked declaration. Merge-queue verification \
      and review-confirmation gates accept this terminal blocker without claiming recovery or \
      approving findings. Blocked decision requests, including splits and prerequisites, do not \
@@ -494,7 +494,7 @@ fn run_done_directive_slim(params: &RunDoneParams<'_>) -> String {
          nudge loop; it does NOT end the run. Only `{boss} propose done --outcome blocked` ends the \
          run, releases the slot and lease, and parks the row for a human.\n\n\
      If a failed infrastructure command prevents required verification, write its exact `command`, \
-     nonzero `exit_code`, and full error `output` to JSON and pass \
+     nonzero `exit_code`, and error `output` (the tail of a long log) to JSON and pass \
      `--blocked-command-evidence-file <path>` to the blocked declaration. Merge-queue verification \
      and review-confirmation gates accept this terminal blocker without claiming recovery or \
      approving findings. Blocked decision requests, including splits and prerequisites, do not \

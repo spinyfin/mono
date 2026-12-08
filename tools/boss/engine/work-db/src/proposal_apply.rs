@@ -1286,8 +1286,11 @@ fn apply_run_done(
 
     // A revision that rejected findings the owner must rule on cannot finish
     // or block on an unrelated/mismatched question until the confirm/overturn
-    // decision is raised; the refusal tells the worker how.
-    if !reports_failed_command
+    // decision is raised; the refusal tells the worker how. A failed-command
+    // blocker with no question may end the run while those findings stay
+    // owed; a supplied question is still checked against the required
+    // confirmation.
+    if !(reports_failed_command && payload.question.is_none())
         && let Some(reason) = super::finding_confirmation::refuse_unconfirmed_finish(
             tx,
             execution_id,

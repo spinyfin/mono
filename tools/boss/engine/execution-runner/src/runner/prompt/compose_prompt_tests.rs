@@ -33,6 +33,8 @@ mod prepush_rebase;
 mod reconcile_history;
 #[path = "compose_prompt_tests/revision_rebase.rs"]
 mod revision_rebase;
+#[path = "compose_prompt_tests/run_done_blocked.rs"]
+mod run_done_blocked;
 #[path = "compose_prompt_tests/slim_worker_brief.rs"]
 mod slim_worker_brief;
 #[path = "compose_prompt_tests/terse_worker_output.rs"]
@@ -2209,9 +2211,14 @@ fn revision_directive_routes_blocking_pr_work_to_prerequisite_and_later_work_to_
         "revision prompt must keep followup-task as the non-blocking path:\n{prompt}",
     );
     assert!(
-        prompt.contains("[blocked] reason=\"<specific question>\""),
-        "revision prompt, seam off: must steer a blocked guard/policy/decision to a specific \
-             question marker rather than a could-not-complete exit:\n{prompt}",
+        prompt.contains("propose done --outcome blocked --summary \"<blocker>\"")
+            && prompt.contains("--blocked-command-evidence-file"),
+        "revision prompt, run_done seam on: must steer a blocked guard/policy/decision to \
+             propose done rather than a could-not-complete exit:\n{prompt}",
+    );
+    assert!(
+        !prompt.contains("[blocked] reason=\"<specific question>\""),
+        "revision prompt, run_done seam on: must not teach the marker as the primary channel:\n{prompt}",
     );
 }
 

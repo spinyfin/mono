@@ -32,6 +32,20 @@ fn detected_manifests(workspace_path: &Path) -> Vec<&'static str> {
         .collect()
 }
 
+fn missing_command_blocked_action(
+    worker_signal_seam_enabled: bool,
+    run_done_seam_enabled: bool,
+    named: &str,
+) -> String {
+    if run_done_seam_enabled {
+        format!("call `\"$BOSS_BIN\" propose done --outcome blocked --summary \"<blocker>\"` naming {named}")
+    } else if worker_signal_seam_enabled {
+        format!("call `\"$BOSS_BIN\" propose blocked --reason \"...\"` naming {named} and stop")
+    } else {
+        format!("emit a `[blocked] reason=\"...\"` marker naming {named} and stop")
+    }
+}
+
 /// The pre-push gate for a confirmed non-Bazel repository. `conflict_resolution`
 /// selects the merge-correctness variant, which still requires the repo's
 /// documented compile, type-check AND test commands with exit codes
@@ -41,6 +55,7 @@ pub(super) fn non_bazel_gate_text(
     workspace_path: Option<&Path>,
     conflict_resolution: bool,
     worker_signal_seam_enabled: bool,
+    run_done_seam_enabled: bool,
     slim_worker_brief: bool,
 ) -> String {
     let manifests = workspace_path.map(detected_manifests).unwrap_or_default();
@@ -52,11 +67,8 @@ pub(super) fn non_bazel_gate_text(
             manifests.join("; ")
         )
     };
-    let blocked_action = if worker_signal_seam_enabled {
-        "call `\"$BOSS_BIN\" propose blocked --reason \"...\"` naming the missing command and stop"
-    } else {
-        "emit a `[blocked] reason=\"...\"` marker naming the missing command and stop"
-    };
+    let blocked_action =
+        missing_command_blocked_action(worker_signal_seam_enabled, run_done_seam_enabled, "the missing command");
     let (heading, scope, tests) = if conflict_resolution {
         (
             "Pre-push gate for conflict resolution (non-Bazel repository) — merge correctness first, then push",
@@ -109,11 +121,11 @@ pub(super) fn unresolved_gate_text(
     run_done_seam_enabled: bool,
     slim_worker_brief: bool,
 ) -> String {
-    let blocked_action = if worker_signal_seam_enabled {
-        "call `\"$BOSS_BIN\" propose blocked --reason \"...\"` naming that no build command was found and stop"
-    } else {
-        "emit a `[blocked] reason=\"...\"` marker naming that no build command was found and stop"
-    };
+    let blocked_action = missing_command_blocked_action(
+        worker_signal_seam_enabled,
+        run_done_seam_enabled,
+        "that no build command was found",
+    );
     let (heading, scope) = if conflict_resolution {
         (
             "Pre-push gate for conflict resolution (build system unresolved) — discover, then merge correctness",
@@ -131,7 +143,7 @@ pub(super) fn unresolved_gate_text(
         "- If any of those Bazel markers is present, apply the conditional Bazel policy below."
     };
     let bazel_gate = if conflict_resolution {
-        super::bazel_conflict_resolution_gate_text(worker_signal_seam_enabled, slim_worker_brief)
+        super::bazel_conflict_resolution_gate_text(worker_signal_seam_enabled, run_done_seam_enabled, slim_worker_brief)
     } else {
         super::bazel_prepush_gate_text(worker_signal_seam_enabled, run_done_seam_enabled, slim_worker_brief)
     };

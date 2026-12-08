@@ -300,8 +300,22 @@ pub(crate) fn draft_directive(draft_pr_mode: bool, cube: &str) -> String {
 }
 
 /// The revision-rules sentence about what to do when blocked.
-pub(crate) fn revision_blocked_sentence(boss: &str, worker_signal_seam: bool) -> String {
-    if worker_signal_seam {
+///
+/// When the run-done seam is on, a guard, policy, or unresolvable failed
+/// command ends the run through `propose done --outcome blocked`. `propose
+/// blocked` is taught only when the worker-signal seam is also on, and only
+/// as the live-run flag, never as a stop.
+pub(crate) fn revision_blocked_sentence(boss: &str, worker_signal_seam: bool, run_done_seam: bool) -> String {
+    if run_done_seam {
+        let while_continuing = if worker_signal_seam {
+            format!(" `{boss} propose blocked` only flags a concern while continuing.")
+        } else {
+            String::new()
+        };
+        format!(
+            "If a guard, policy, or decision blocks progress, use `{boss} propose done --outcome blocked --summary \"<blocker>\"` with the question or prerequisite flags, or `--blocked-command-evidence-file` for a failed command.{while_continuing}"
+        )
+    } else if worker_signal_seam {
         format!(
             "If a guard, policy, or decision blocks progress, use `{boss} propose blocked --reason \"<specific question>\"` instead of declaring you could not complete."
         )

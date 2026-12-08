@@ -753,6 +753,44 @@ fn run_done_requires_a_summary() {
 }
 
 #[test]
+fn run_done_rejects_oversized_blocked_command_evidence() {
+    let long_command = "x".repeat(MAX_SHORT_FIELD_CHARS + 1);
+    let command_errors = errs(
+        ProposalKind::RunDone,
+        json!({
+            "outcome": "blocked",
+            "summary": "verification could not run",
+            "blocked_command_evidence": {
+                "command": long_command,
+                "exit_code": 1,
+                "output": "error"
+            }
+        }),
+    );
+    assert!(
+        message_for(&command_errors, "blocked_command_evidence.command").contains("over the"),
+        "{command_errors:?}"
+    );
+    let long_output = "y".repeat(MAX_LONG_FIELD_CHARS + 1);
+    let output_errors = errs(
+        ProposalKind::RunDone,
+        json!({
+            "outcome": "blocked",
+            "summary": "verification could not run",
+            "blocked_command_evidence": {
+                "command": "bazel test //tools/boss/engine/...",
+                "exit_code": 1,
+                "output": long_output
+            }
+        }),
+    );
+    assert!(
+        message_for(&output_errors, "blocked_command_evidence.output").contains("over the"),
+        "{output_errors:?}"
+    );
+}
+
+#[test]
 fn wait_rejects_duration_above_the_per_declaration_cap() {
     let errors = errs(
         ProposalKind::Wait,

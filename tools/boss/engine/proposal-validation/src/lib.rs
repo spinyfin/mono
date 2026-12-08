@@ -330,6 +330,24 @@ pub fn validate_payload(kind: ProposalKind, payload: &Value) -> Result<Validated
                         if let Err(err) = evidence.validate() {
                             reader.error("blocked_command_evidence", err);
                         }
+                        let command_len = evidence.command.chars().count();
+                        if command_len > MAX_SHORT_FIELD_CHARS {
+                            reader.error(
+                                "blocked_command_evidence.command",
+                                format!(
+                                    "is {command_len} characters, over the {MAX_SHORT_FIELD_CHARS}-character limit for this field"
+                                ),
+                            );
+                        }
+                        let output_len = evidence.output.chars().count();
+                        if output_len > MAX_LONG_FIELD_CHARS {
+                            reader.error(
+                                "blocked_command_evidence.output",
+                                format!(
+                                    "is {output_len} characters, over the {MAX_LONG_FIELD_CHARS}-character limit for this field"
+                                ),
+                            );
+                        }
                     }
                     Err(err) => reader.error("blocked_command_evidence", err.to_string()),
                 }
