@@ -944,6 +944,7 @@ mod coordinator_handoff_store;
 mod coordinator_tmux;
 pub mod coordinator_usage;
 mod cost_report_db;
+pub use cost_report_db::RunQueryFilter;
 mod create_entities;
 mod critical_priority;
 mod critical_requests;

@@ -422,3 +422,13 @@ pub(super) fn token_usage_series_report() -> crate::TokenUsageSeriesReport {
         .groups(vec!["(all)".into()])
         .build()
 }
+
+pub(super) fn runs_list_report() -> crate::RunsListReport {
+    crate::RunsListReport::builder()
+        .rows(vec![])
+        .generated_at_epoch_s(1_747_000_000)
+        .truncated(false)
+        .since_epoch_s(1_746_000_000)
+        .until_epoch_s(1_747_000_000)
+        .build()
+}

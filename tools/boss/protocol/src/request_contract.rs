@@ -471,6 +471,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         | R::GetTokenUsageRows(_)
         | R::GetTokenUsageSeries(_)
         | R::GetTopCostConsumers { .. }
+        | R::GetRunHistory(_)
         | R::GetWorkItemCostReport { .. }
         | R::GitHubAuthStatus
         | R::ListAttentionMerges { .. }

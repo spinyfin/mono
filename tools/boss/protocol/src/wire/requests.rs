@@ -954,7 +954,8 @@ pub enum FrontendRequest {
     GetRun {
         id: String,
     },
-
+    /// Read-only run history for `boss runs list`; replies with [`FrontendEvent::RunHistory`].
+    GetRunHistory(crate::GetRunHistoryRequest),
     /// Which product the Boss UI's product chooser is currently set to,
     /// as last reported by the registered app session
     /// ([`FrontendRequest::ReportSelectedProduct`]). Replies with

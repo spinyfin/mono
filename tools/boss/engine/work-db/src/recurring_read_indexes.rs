@@ -39,6 +39,21 @@ pub(super) fn migrate_merge_queue_index(conn: &Connection) -> Result<()> {
     apply_with_stat1_guard(conn, MERGE_QUEUE_INDEX_SQL, "ANALYZE tasks_merge_queue_live_idx;")
 }
 
+/// Composite `work_runs` creation-time index that replaces the single-column
+/// `work_runs_created_at_epoch_idx` so windowed run-history reads ordered by
+/// `(CAST(created_at AS INTEGER), id)` avoid a temp B-tree sort.
+pub(super) const WORK_RUNS_CREATED_AT_INDEX_MIGRATION_ID: &str = "20261130_1940_work_runs_created_at_idx";
+
+pub(super) fn migrate_work_runs_created_at_index(conn: &Connection) -> Result<()> {
+    apply_with_stat1_guard(
+        conn,
+        "CREATE INDEX IF NOT EXISTS work_runs_created_at_idx
+             ON work_runs(CAST(created_at AS INTEGER), id);
+         DROP INDEX IF EXISTS work_runs_created_at_epoch_idx;",
+        "ANALYZE work_runs_created_at_idx;",
+    )
+}
+
 fn execution_statuses_sql(terminal: bool) -> String {
     boss_protocol::ExecutionStatus::ALL
         .iter()

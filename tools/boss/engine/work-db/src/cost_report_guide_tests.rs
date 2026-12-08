@@ -586,7 +586,7 @@ fn the_guide_owner_joins_and_the_per_task_fetches_seek_indexes() {
         ),
     );
     assert!(
-        window.contains("work_runs_created_at_epoch_idx"),
+        window.contains("work_runs_created_at_idx"),
         "the window read must use the expression index, plan was:\n{window}"
     );
 
