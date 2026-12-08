@@ -285,7 +285,11 @@ async fn notes_require_session_secret_and_digest_never_returns_it() {
     }
     assert_eq!(request(&state, json!({"type": "write_gatekeeper_notes", "event_id": "gk_test", "spawn_token": "spawn-secret", "body": "Background observations"})).await["type"], "gatekeeper_notes_written");
     let digest = request(&state, json!({"type": "get_gatekeeper_digest", "limit": 200})).await;
-    assert_eq!(digest["digest"]["notes"], "Background observations");
+    assert_eq!(digest["digest"]["notes"], "");
+    let action = &digest["digest"]["events"][0]["actions"][0];
+    let detail: serde_json::Value = serde_json::from_str(action["detail_json"].as_str().unwrap()).unwrap();
+    assert_eq!(detail["body"], "Background observations");
+    assert_eq!(detail["scope"], "event");
     assert!(!digest.to_string().contains("spawn-secret"));
 }
 

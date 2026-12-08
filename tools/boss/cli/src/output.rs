@@ -1400,6 +1400,11 @@ pub(crate) fn format_background_activity_lines(digest: &boss_protocol::Gatekeepe
                     action_line.push_str(&format!(" — {note}"));
                 }
                 lines.push(action_line);
+                if let Some(body) = action.event_note_body() {
+                    for line in boss_engine_utils::notes_fence::render_bg_coordinator_notes_fence(&body).lines() {
+                        lines.push(format!("      {line}"));
+                    }
+                }
             }
         }
     }
@@ -2283,7 +2288,7 @@ mod project_list_filter_tests {
                         .gatekeeper_event_id("gk_9")
                         .action_kind(boss_protocol::GatekeeperActionKind::WriteNotes)
                         .target_id("task_9")
-                        .detail_json(r#"{"body":"long note body"}"#)
+                        .detail_json(r#"{"body":"long note body","scope":"event"}"#)
                         .created_at("1756800040")
                         .build(),
                 ],
@@ -2323,11 +2328,8 @@ mod project_list_filter_tests {
         assert!(rendered.contains("gk_9 on task_9"), "{rendered}");
         assert!(!rendered.contains("evaluation requeues"), "{rendered}");
         assert!(rendered.contains("update_brief on task_9"), "{rendered}");
-        assert!(
-            rendered.contains("updated bg_coordinator.notes (14 bytes)"),
-            "{rendered}"
-        );
-        assert!(!rendered.contains("long note body"), "{rendered}");
+        assert!(rendered.contains("recorded coordinator note (14 bytes)"), "{rendered}");
+        assert!(rendered.contains("long note body"), "{rendered}");
 
         let json = background_activity_json(&digest);
         assert_eq!(json["authored_by"], "bg_coordinator");

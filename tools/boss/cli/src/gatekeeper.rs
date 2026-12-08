@@ -32,6 +32,9 @@ pub(crate) enum NotesCommand {
         gatekeeper_event: String,
         #[arg(long)]
         spawn_token: String,
+        /// Replace cross-cutting session notes instead of adding an event/item note.
+        #[arg(long)]
+        session: bool,
     },
 }
 
@@ -166,11 +169,15 @@ pub(crate) async fn run(command: GatekeeperCommand, ctx: &RunContext) -> Result<
                     file,
                     gatekeeper_event,
                     spawn_token,
+                    session,
                 },
         } => FrontendRequest::WriteGatekeeperNotes {
-            event_id: gatekeeper_event,
-            spawn_token,
-            body: read_file(&file)?,
+            input: boss_protocol::WriteGatekeeperNotesInput {
+                event_id: gatekeeper_event,
+                spawn_token,
+                body: read_file(&file)?,
+                session,
+            },
         },
     };
     let mut client = connect_for_work(ctx).await?;
@@ -286,6 +293,7 @@ mod tests {
                     file,
                     gatekeeper_event,
                     spawn_token,
+                    session,
                 },
         } = parse(&[
             "boss",
@@ -304,6 +312,24 @@ mod tests {
         assert_eq!(file, std::path::PathBuf::from("/tmp/bg-coordinator/scratch/notes.md"));
         assert_eq!(gatekeeper_event, "gk_event");
         assert_eq!(spawn_token, "gen-secret");
+        assert!(!session);
+        assert!(matches!(
+            parse(&[
+                "boss",
+                "gatekeeper",
+                "notes",
+                "write",
+                "/tmp/notes.md",
+                "--gatekeeper-event",
+                "gk_event",
+                "--spawn-token",
+                "secret",
+                "--session"
+            ]),
+            GatekeeperCommand::Notes {
+                command: NotesCommand::Write { session: true, .. }
+            }
+        ));
     }
 
     #[test]

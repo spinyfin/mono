@@ -84,11 +84,15 @@ mod tests {
         let dir = crate::admission_transport_tests::FixtureDir::new();
         let pid = dir.0.join("descendant");
         let program = dir.script(&format!("sleep 60 & echo $! > '{}'; wait", pid.display()));
-        let report = ClaudeQuotaProbe::with_program(program)
-            .admission_with_timeout("test-model", std::time::Duration::from_millis(500))
-            .await;
+        let task = tokio::spawn(async move {
+            ClaudeQuotaProbe::with_program(program)
+                .admission_with_timeout("test-model", std::time::Duration::from_secs(3))
+                .await
+        });
+        crate::admission_transport_tests::wait_for_pid_file(&pid).await;
+        let report = task.await.unwrap();
         assert_eq!(report.outcome, AdmissionOutcome::Failed(AdmissionFailure::Timeout));
-        assert!(report.elapsed < std::time::Duration::from_secs(5));
+        assert!(report.elapsed < std::time::Duration::from_secs(10));
         assert_gone(&pid).await;
     }
 
@@ -98,13 +102,7 @@ mod tests {
         let pid = dir.0.join("descendant");
         let program = dir.script(&format!("sleep 60 & echo $! > '{}'; wait", pid.display()));
         let task = tokio::spawn(async move { ClaudeQuotaProbe::with_program(program).admission("test-model").await });
-        for _ in 0..250 {
-            if pid.exists() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert!(pid.exists());
+        crate::admission_transport_tests::wait_for_pid_file(&pid).await;
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert_gone(&pid).await;

@@ -82,11 +82,13 @@ mod tests {
         let program = dir.script(&format!("sleep 60 & echo $! > '{}'; wait", pid.display()));
         let probe = CodexQuotaProbe {
             program,
-            timeout: std::time::Duration::from_millis(300),
+            timeout: std::time::Duration::from_secs(3),
         };
-        let report = probe.admission("gpt-5.6-terra").await;
+        let task = tokio::spawn(async move { probe.admission("gpt-5.6-terra").await });
+        crate::admission_transport_tests::wait_for_pid_file(&pid).await;
+        let report = task.await.unwrap();
         assert_eq!(report.outcome, AdmissionOutcome::Failed(AdmissionFailure::Timeout));
-        assert!(report.elapsed < std::time::Duration::from_secs(5));
+        assert!(report.elapsed < std::time::Duration::from_secs(10));
         assert_gone(&pid).await;
     }
 
@@ -129,13 +131,7 @@ sleep 60 & wait
         let pid = dir.0.join("descendant");
         let program = dir.script(&format!("sleep 60 & echo $! > '{}'; wait", pid.display()));
         let task = tokio::spawn(async move { CodexQuotaProbe::with_program(program).admission("gpt-5.6-terra").await });
-        for _ in 0..250 {
-            if pid.exists() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert!(pid.exists());
+        crate::admission_transport_tests::wait_for_pid_file(&pid).await;
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert_gone(&pid).await;

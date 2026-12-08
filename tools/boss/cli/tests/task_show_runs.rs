@@ -510,6 +510,16 @@ async fn handoff_show_and_task_show_surface_background_activity_and_notes() -> R
             [&chore.id],
         )?;
         conn.execute(
+            "INSERT INTO gatekeeper_actions (id, gatekeeper_event_id, action_kind, target_id, detail_json, created_at)
+             VALUES ('gka_cli_note', 'gk_cli_1', 'write_notes', ?1, ?2, '1756800026'),
+                    ('gka_cli_legacy', 'gk_cli_1', 'write_notes', ?1, ?3, '1756800027')",
+            (
+                &chore.id,
+                serde_json::json!({"body": "Build command details for this chore", "scope": "event"}).to_string(),
+                serde_json::json!({"body": "Legacy mixed-item notes"}).to_string(),
+            ),
+        )?;
+        conn.execute(
             "INSERT INTO metadata (key, value) VALUES ('bg_coordinator.notes', '- Shared test fixture needs refresh')
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             [],
@@ -554,10 +564,10 @@ async fn handoff_show_and_task_show_surface_background_activity_and_notes() -> R
         task_json["background_activity"]["events"].as_array().map(Vec::len),
         Some(1)
     );
-    assert_eq!(
-        task_json["background_activity"]["notes"],
-        "- Shared test fixture needs refresh"
-    );
+    assert_eq!(task_json["background_activity"]["notes"], "");
+    assert!(task_json.to_string().contains("Build command details for this chore"));
+    assert!(!task_json.to_string().contains("Shared test fixture needs refresh"));
+    assert!(!task_json.to_string().contains("Legacy mixed-item notes"));
     assert!(!task_json.to_string().contains("bg-secret-token"));
     let task_human = run_boss_human(engine.socket_str(), &["task", "show", &chore.id])?;
     assert!(
@@ -565,9 +575,14 @@ async fn handoff_show_and_task_show_surface_background_activity_and_notes() -> R
         "{task_human}"
     );
     assert!(
-        task_human.contains("Background coordinator notes (background-authored):"),
+        task_human.contains("Build command details for this chore"),
         "{task_human}"
     );
+    assert!(
+        !task_human.contains("Shared test fixture needs refresh"),
+        "{task_human}"
+    );
+    assert!(!task_human.contains("Legacy mixed-item notes"), "{task_human}");
     assert!(task_human.contains("gk_cli_1"), "{task_human}");
     assert!(task_human.contains("update_brief"), "{task_human}");
 
@@ -576,5 +591,15 @@ async fn handoff_show_and_task_show_surface_background_activity_and_notes() -> R
         other_json["background_activity"]["events"].as_array().map(Vec::len),
         Some(0)
     );
+    assert_eq!(other_json["background_activity"]["notes"], "");
+    assert!(!other_json.to_string().contains("Build command details for this chore"));
+    let other_human = run_boss_human(engine.socket_str(), &["task", "show", &other.id])?;
+    for note in [
+        "Build command details for this chore",
+        "Shared test fixture needs refresh",
+        "Legacy mixed-item notes",
+    ] {
+        assert!(!other_human.contains(note), "{other_human}");
+    }
     Ok(())
 }

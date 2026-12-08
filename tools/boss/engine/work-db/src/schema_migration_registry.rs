@@ -598,6 +598,16 @@ pub(super) fn all() -> Vec<Migration> {
             apply: schema_gatekeeper_guard::migrate,
         },
         Migration {
+            id: "20261206_1919_gatekeeper_scoped_notes".into(),
+            legacy_version: None,
+            apply: |conn| {
+                // The old shared note mixed item-specific and session state;
+                // its scope cannot safely be inferred. Audit rows remain intact.
+                conn.execute("DELETE FROM metadata WHERE key = 'bg_coordinator.notes'", [])?;
+                Ok(())
+            },
+        },
+        Migration {
             id: crate::github_dequeue_identity::MIGRATION_ID.into(),
             legacy_version: None,
             apply: crate::github_dequeue_identity::migrate,

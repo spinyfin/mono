@@ -128,11 +128,10 @@ fn withdraw_unbound_question(conn: &Connection, event: &boss_protocol::Gatekeepe
     Ok(())
 }
 
-/// Metadata key storing the background coordinator's rolling scratchpad.
+/// Metadata key storing explicitly cross-cutting background session notes.
 pub const BG_COORDINATOR_NOTES_KEY: &str = "bg_coordinator.notes";
 
-/// Maximum size in bytes of the background coordinator's rolling scratchpad
-/// (`metadata["bg_coordinator.notes"]`).
+/// Maximum size in bytes of one event note or the session notes document.
 pub const MAX_GATEKEEPER_NOTES_BYTES: usize = 8 * 1024;
 
 impl WorkDb {
@@ -148,7 +147,15 @@ impl WorkDb {
         event.coordinator_spawn_token = None;
         Ok(GatekeeperEventDetail {
             event,
-            actions: self.list_gatekeeper_actions_for_event(event_id)?,
+            actions: self
+                .list_gatekeeper_actions_for_event(event_id)?
+                .into_iter()
+                .filter(|action| {
+                    // Legacy rolling notes could concern any item. Preserve their audit
+                    // rows, but only expose explicitly scoped notes on events.
+                    action.action_kind != Kind::WriteNotes || action.event_note_body().is_some()
+                })
+                .collect(),
         })
     }
 
@@ -183,8 +190,8 @@ impl WorkDb {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let notes = conn
                 .query_row(
-                    "SELECT value FROM metadata WHERE key = ?1",
-                    [BG_COORDINATOR_NOTES_KEY],
+                    "SELECT value FROM metadata WHERE key = ?1 AND ?2 IS NULL AND ?3 IS NULL",
+                    params![BG_COORDINATOR_NOTES_KEY, work_item_id, product_id],
                     |row| row.get(0),
                 )
                 .optional()?
@@ -193,7 +200,15 @@ impl WorkDb {
         };
         let events = ids
             .iter()
-            .map(|id| self.gatekeeper_event_detail(id))
+            .map(|id| {
+                let mut detail = self.gatekeeper_event_detail(id)?;
+                if let Some(item) = work_item_id {
+                    detail
+                        .actions
+                        .retain(|action| action.action_kind != Kind::WriteNotes || action.target_id == item);
+                }
+                Ok(detail)
+            })
             .collect::<Result<Vec<_>>>()?;
         let evaluation_requeues = events
             .iter()
@@ -206,7 +221,13 @@ impl WorkDb {
         })
     }
 
-    pub fn write_gatekeeper_notes(&self, binding: &GatekeeperBinding, credential: &str, body: &str) -> Result<()> {
+    pub fn write_gatekeeper_notes(
+        &self,
+        binding: &GatekeeperBinding,
+        credential: &str,
+        body: &str,
+        session: bool,
+    ) -> Result<()> {
         let credential_ok = !binding.spawn_token.is_empty()
             && boss_engine_utils::token::constant_time_eq(binding.spawn_token.as_bytes(), credential.as_bytes());
         if !credential_ok {
@@ -216,16 +237,18 @@ impl WorkDb {
             return Err(refuse(Refusal::Scope, "Notes are at most 8 KiB."));
         }
         self.gatekeeper_transaction(binding, |tx, _, event| {
-            tx.execute(
-                "INSERT INTO metadata (key, value) VALUES (?1, ?2)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![BG_COORDINATOR_NOTES_KEY, body],
-            )?;
+            if session {
+                tx.execute(
+                    "INSERT INTO metadata (key, value) VALUES (?1, ?2)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![BG_COORDINATOR_NOTES_KEY, body],
+                )?;
+            }
             Ok((
                 (),
                 Kind::WriteNotes,
                 event.work_item_id.clone(),
-                serde_json::json!({"body": body}),
+                serde_json::json!({"body": body, "scope": if session { "session" } else { "event" }}),
             ))
         })
     }
@@ -462,5 +485,41 @@ impl WorkDb {
             crate::prerequisite_question::queue_ready_execution(tx, &task, &view)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod scoped_notes_tests {
+    use super::*;
+
+    #[test]
+    fn upgrade_clears_legacy_shared_notes_once_without_erasing_new_session_notes() {
+        let (_dir, db) = crate::test_support::open_db();
+        let path = db.path().to_path_buf();
+        db.set_metadata(BG_COORDINATOR_NOTES_KEY, "Mixed legacy observations")
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "DELETE FROM schema_migrations WHERE id = '20261206_1919_gatekeeper_scoped_notes'",
+                [],
+            )
+            .unwrap();
+        drop(db);
+        let db = WorkDb::open(path.clone()).unwrap();
+        assert_eq!(db.gatekeeper_notes().unwrap(), "");
+        db.set_metadata(BG_COORDINATOR_NOTES_KEY, "New cross-cutting state")
+            .unwrap();
+        drop(db);
+        let db = WorkDb::open(path).unwrap();
+        assert_eq!(db.gatekeeper_notes().unwrap(), "New cross-cutting state");
+        assert_eq!(db.gatekeeper_digest(None, 10).unwrap().notes, "New cross-cutting state");
+        assert!(db.gatekeeper_digest(Some("product"), 10).unwrap().notes.is_empty());
+        assert!(
+            db.gatekeeper_digest_filtered(None, Some("item"), 10)
+                .unwrap()
+                .notes
+                .is_empty()
+        );
     }
 }

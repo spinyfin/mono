@@ -2992,8 +2992,7 @@ pub enum FrontendRequest {
     /// the engine's own knowledge of which leases back which executions.
     WorkspacePoolSummary,
     WriteGatekeeperNotes {
-        event_id: String,
-        spawn_token: String,
-        body: String,
+        #[serde(flatten)]
+        input: crate::WriteGatekeeperNotesInput,
     },
 }

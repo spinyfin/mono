@@ -116,8 +116,8 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
         return;
     };
     let requested_event = match &request {
-        FrontendRequest::ResolveGatekeeperEvent { event_id, .. }
-        | FrontendRequest::WriteGatekeeperNotes { event_id, .. } => Some(event_id),
+        FrontendRequest::ResolveGatekeeperEvent { event_id, .. } => Some(event_id),
+        FrontendRequest::WriteGatekeeperNotes { input } => Some(&input.event_id),
         _ => None,
     };
     if requested_event.is_some_and(|id| id != &binding.event_id) {
@@ -156,17 +156,17 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
             .work_db
             .resolve_gatekeeper_event(&binding, &decision_summary, resolution)
             .map(|detail| FrontendEvent::GatekeeperEvent { detail }),
-        FrontendRequest::WriteGatekeeperNotes { spawn_token, body, .. } => {
+        FrontendRequest::WriteGatekeeperNotes { input } => {
             let result = ctx
                 .work_db
-                .write_gatekeeper_notes(&binding, &spawn_token, &body)
+                .write_gatekeeper_notes(&binding, &input.spawn_token, &input.body, input.session)
                 .map(|()| FrontendEvent::GatekeeperNotesWritten);
             match &result {
                 Ok(_) => boss_engine_runtime::audit::record_event(
                     "bg_coordinator_notes_written",
                     &serde_json::json!({
                         "event_id": binding.event_id,
-                        "bytes": body.len(),
+                        "bytes": input.body.len(),
                         "pid": ctx.peer_pid,
                     }),
                 ),
@@ -174,7 +174,7 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
                     "bg_coordinator_notes_rejected",
                     &serde_json::json!({
                         "event_id": binding.event_id,
-                        "bytes": body.len(),
+                        "bytes": input.body.len(),
                         "pid": ctx.peer_pid,
                         "reason": format!("{error:#}"),
                     }),
