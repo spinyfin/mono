@@ -18,12 +18,6 @@ sys.path.append(str(HERE.parent))
 import install
 from validate import load_inventory, run_promtool, validate_config
 
-# Live jobs on headcrash referenced by grafana/dashboards/buildkite-pipelines.json
-# whose targets and intervals are not yet checked into the repo. Diff against the
-# live /etc/prometheus/prometheus.yml on headcrash, add them to prometheus.yml and
-# REQUIRED_JOBS in validate.py, and remove them here before enabling the helper.
-UNVERSIONED_LIVE_JOBS = frozenset({"buildkite", "buildkite-agents"})
-
 
 def _extract_job_names(text):
     """Collect job names from PromQL job="a" and job=~"a|b" label matchers."""
@@ -57,8 +51,22 @@ class PrometheusConfigTest(unittest.TestCase):
         config = validate_config(self.valid_text)
         jobs = {job["job_name"]: job for job in config["scrape_configs"]}
         self.assertEqual(
-            {"prometheus", "nativelink", "nativelink-pool", "node", "nativelink-volume", "fseventsd"},
+            {
+                "prometheus",
+                "nativelink",
+                "nativelink-pool",
+                "node",
+                "nativelink-volume",
+                "fseventsd",
+                "buildkite",
+                "buildkite-agents",
+            },
             set(jobs),
+        )
+        self.assertEqual(["127.0.0.1:9109"], jobs["buildkite"]["static_configs"][0]["targets"])
+        self.assertEqual(
+            ["127.0.0.1:9110"],
+            jobs["buildkite-agents"]["static_configs"][0]["targets"],
         )
         self.assertEqual("15s", jobs["nativelink-volume"]["scrape_interval"])
         self.assertEqual("5s", jobs["nativelink-volume"]["scrape_timeout"])
@@ -156,6 +164,8 @@ class PrometheusConfigTest(unittest.TestCase):
             self.valid_text.replace("job_name: nativelink-volume", "job_name: nativelink-volumes"),
             self.valid_text.replace("100.97.39.14:9111", "100.97.39.14:9113"),
             self.valid_text.replace("100.97.39.14:9112", "192.168.1.50:9112"),
+            self.valid_text.replace("127.0.0.1:9109", "100.96.159.44:9109"),
+            self.valid_text.replace("job_name: buildkite-agents", "job_name: buildkite"),
             "global:\n\tscrape_interval: 15s\n",
             "global:\n  scrape_interval: 15s\n  scrape_interval: 30s\n",
         ]
@@ -226,11 +236,7 @@ class PrometheusConfigTest(unittest.TestCase):
             for text in _iter_strings(data):
                 referenced.update(_extract_job_names(text))
         self.assertTrue(referenced, "grafana/dashboards must name at least one Prometheus job")
-        self.assertTrue(
-            UNVERSIONED_LIVE_JOBS.isdisjoint(jobs),
-            f"remove now-versioned jobs from UNVERSIONED_LIVE_JOBS: {sorted(UNVERSIONED_LIVE_JOBS & jobs)}",
-        )
-        missing = referenced - jobs - UNVERSIONED_LIVE_JOBS
+        missing = referenced - jobs
         self.assertFalse(
             missing,
             f"dashboards reference scrape jobs missing from prometheus.yml: {sorted(missing)}",
