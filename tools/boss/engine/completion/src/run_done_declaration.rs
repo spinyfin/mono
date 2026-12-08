@@ -894,18 +894,13 @@ impl WorkerCompletionHandler {
             detail.push(' ');
             detail.push_str(&note);
         }
-        let detail = match (summary.as_deref(), blocked_command.as_ref()) {
-            (Some(summary), Some(evidence)) => {
-                format!(
-                    "{detail}\n{summary}\nVerification could not run:\n{}",
-                    evidence.detail()
-                )
-            }
-            (None, Some(evidence)) => {
-                format!("{detail}\nVerification could not run:\n{}", evidence.detail())
-            }
-            (Some(summary), None) => format!("{detail}\n{summary}"),
-            (None, None) => detail,
+        // `record_worker_failure_or_question` already appends every applied
+        // `run_done` / `blocked` proposal's `summary` and `reason`. Command
+        // evidence is the extra piece that path does not add.
+        let detail = if let Some(evidence) = blocked_command.as_ref() {
+            format!("{detail}\nVerification could not run:\n{}", evidence.detail())
+        } else {
+            detail
         };
         if blocked_command.is_some() {
             match self

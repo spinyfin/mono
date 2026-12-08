@@ -1126,7 +1126,7 @@ fn pr_terminal_directive(seam_enabled: bool, slim_worker_brief: bool) -> String 
 pub(crate) fn worker_escalation_protocol_directive(run_done_seam_enabled: bool) -> String {
     let (exit, refused) = if run_done_seam_enabled {
         (
-            r#"- If you cannot proceed, end the run with `"$BOSS_BIN" propose done --outcome blocked --summary "<blocker and evidence>"`. The summary must name the missing credential, conflicting instruction, or decision needed. For a failed command, include the exact command, exit code, and relevant error output. When a human decision is needed, add `--question`, `--answer-type`, and `--explanation-file` as described in the question-writing instructions. A declaration carrying a question is its own blocker record; do not also file `propose blocked` for it.
+            r#"- If you cannot proceed, end the run with `"$BOSS_BIN" propose done --outcome blocked --summary "<blocker and evidence>"`. The summary must name the missing credential, conflicting instruction, or decision needed. For a failed command, include the exact command, exit code, and relevant error output, and pass `--blocked-command-evidence-file` with that evidence as JSON. Blocked decision requests may use the question or prerequisite flags without claiming verified recovery. When a human decision is needed, add `--question`, `--answer-type`, and `--explanation-file` as described in the question-writing instructions. A declaration carrying a question is its own blocker record; do not also file `propose blocked` for it.
 - `"$BOSS_BIN" propose blocked --reason "<blocker>"` is only for flagging a problem while the run continues, or when no terminal declaration can be accepted. It records attention and pauses nudges; it does not end the run or release its resources.
 
 An accepted `propose done --outcome blocked` ends the run and releases its slot and lease. Do not claim the run ended unless that declaration was accepted."#,
@@ -1134,7 +1134,7 @@ An accepted `propose done --outcome blocked` ends the run and releases its slot 
         )
     } else {
         (
-            r#"- If you cannot proceed, call `"$BOSS_BIN" propose blocked --reason "<blocker>"`, then stop your turn. The reason must name the missing credential, conflicting instruction, or decision needed. For a failed command, include the exact command, exit code, and relevant error output.
+            r#"- If you cannot proceed, call `"$BOSS_BIN" propose blocked --reason "<blocker>"`, then stop your turn. The reason must name the missing credential, conflicting instruction, or decision needed. For a failed command, include the exact command, exit code, and relevant error output, and pass `--blocked-command-evidence-file` with that evidence as JSON. Blocked decision requests may use the question or prerequisite flags without claiming verified recovery.
 
 `propose blocked` records attention for a human and pauses nudges. Completion declarations are not enabled for this run, so it does not end the run or release its resources; do not claim that it did."#,
             r#"If you cannot proceed, you must still call `propose blocked --reason "<refused command, exit code, error output, and blocker>"` and stop your turn."#,
