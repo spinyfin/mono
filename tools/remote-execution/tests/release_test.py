@@ -30,7 +30,8 @@ import controller
 import health
 import install
 import macos_metadata
-from local_network_test import LocalNetworkTests
+from local_network_test import IdentityTests, LocalNetworkTests
+from local_network_scan_test import LocalNetworkScanTests
 from log_rotation_test import LogReleaseMixin, LogWriterTests
 
 

@@ -7,6 +7,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import tempfile
 import time
@@ -149,23 +150,38 @@ def verify_unique_identity(binary, *, home=None, scan_roots=None):
             f"Cannot inspect {failed_path} while scanning for nativelink binaries; "
             f"grant not attempted: {err}")
 
-    for root in roots:
-        for dirpath, dirnames, filenames in os.walk(root, onerror=on_walk_error, followlinks=False):
-            current = Path(dirpath)
-            try:
-                stat = os.lstat(current)
-            except FileNotFoundError:
-                dirnames[:] = []
-                continue
-            key = (stat.st_dev, stat.st_ino)
-            if key in visited_dirs:
-                dirnames[:] = []
+    # Keep physical Bazel outputs/caches, cube trees, and VCS internals: their
+    # names cannot prove that a nativelink copy was never executed. Instead use
+    # directory-entry types without following links, avoiding os.walk's target
+    # stats and second islink check across large runfiles symlink forests.
+    # Directory symlinks remain untraversed, as with followlinks=False before;
+    # explicitly supplied roots are resolved above, including external volumes.
+    # File links named nativelink MUST still be inspected, even outside a root.
+    pending = [str(root) for root in reversed(roots)]
+    home_path = str(home)
+    while pending:
+        current = pending.pop()
+        try:
+            info = os.lstat(current)
+            key = (info.st_dev, info.st_ino)
+            if key in visited_dirs or not stat.S_ISDIR(info.st_mode):
                 continue
             visited_dirs.add(key)
-            if current == home:
-                dirnames[:] = [name for name in dirnames if name not in PRUNED_HOME_DIRS]
-            if "nativelink" in filenames:
-                candidates.append(current / "nativelink")
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    if entry.name == "nativelink":
+                        candidates.append(Path(entry.path))
+                    try:
+                        is_directory = entry.is_dir(follow_symlinks=False)
+                    except OSError as err:
+                        on_walk_error(err)
+                        continue
+                    if is_directory:
+                        if current == home_path and entry.name in PRUNED_HOME_DIRS:
+                            continue
+                        pending.append(entry.path)
+        except OSError as err:
+            on_walk_error(err)
 
     seen_files = set()
     for path in candidates:

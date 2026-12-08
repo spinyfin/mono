@@ -51,6 +51,7 @@ sh_test(
     srcs = ["tests/release_test.sh"],
     data = [
         "nativelink/verify-launchdaemon-network.py",
+        "tests/local_network_scan_test.py",
         "tests/local_network_test.py",
         "tests/log_rotation_test.py",
         "tests/release_test.py",
