@@ -263,7 +263,7 @@ mod tests {
         let known_writer_markers: &[&str] = &[
             DOC_DETECTOR_MARKER,
             ENGINE_RECONCILE_MARKER,
-            crate::deferred_scope::DEFERRED_SCOPE_MARKER,
+            crate::work::deferred_scope::DEFERRED_SCOPE_MARKER,
             PR_REVIEW_SKIP_MARKER,
             crate::postmortem_followups::PROCESSED_MARKER,
             PARKING_MARKER,

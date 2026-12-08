@@ -1098,9 +1098,11 @@ pub trait DesignDetection: Send + Sync {
 pub type AttentionsCreated = Option<(AttentionGroup, Vec<Attention>)>;
 
 /// Design-question and follow-up attention extraction that runs when a
-/// worker's PR completes. Each `reconcile_*` is the primary channel and each
-/// `extract_*_backstop` the supervisor-extraction fallback the caller gates
-/// behind a feature flag.
+/// worker's PR completes. [`Self::reconcile_design_doc_questions`] is the
+/// primary questions channel; [`Self::extract_doc_questions_backstop`] is
+/// the supervisor-extraction fallback the caller gates behind a feature
+/// flag. Follow-ups come from `boss propose followup-task` and the
+/// structured-output artifact — worker transcripts are not scanned.
 #[async_trait]
 pub trait AttentionsDetection: Send + Sync {
     async fn reconcile_design_doc_questions(
@@ -1127,15 +1129,6 @@ pub trait AttentionsDetection: Send + Sync {
         work_item_id: &str,
         execution_id: &str,
         structured_output_dir: Option<&Path>,
-        transcript_path: Option<&str>,
-    ) -> AttentionsCreated;
-
-    async fn extract_followups_backstop(
-        &self,
-        work_db: &WorkDb,
-        work_item_id: &str,
-        execution_id: &str,
-        transcript_path: Option<&str>,
     ) -> AttentionsCreated;
 }
 
@@ -1178,18 +1171,7 @@ impl AttentionsDetection for NoopDocDetection {
         None
     }
 
-    async fn reconcile_task_followups(
-        &self,
-        _: &WorkDb,
-        _: &str,
-        _: &str,
-        _: Option<&Path>,
-        _: Option<&str>,
-    ) -> AttentionsCreated {
-        None
-    }
-
-    async fn extract_followups_backstop(&self, _: &WorkDb, _: &str, _: &str, _: Option<&str>) -> AttentionsCreated {
+    async fn reconcile_task_followups(&self, _: &WorkDb, _: &str, _: &str, _: Option<&Path>) -> AttentionsCreated {
         None
     }
 }

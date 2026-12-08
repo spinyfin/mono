@@ -636,28 +636,34 @@ async fn a_progression_driver_error_stop_records_a_failed_execution_and_run_but_
 async fn background_coordinator_routes_bare_declared_blocked_and_stop_signals_in_completion() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
-    write_assistant_transcript(
-        &db,
-        workspace.path(),
-        &execution_id,
-        "[blocked] reason=\"waiting on fixture update\"\n",
-    );
-
     let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
         workspace.path().join("gk-flags.toml"),
     ));
     flags.load().unwrap();
     flags.set("background_coordinator", true).unwrap();
 
-    // 1. Live Stop marker fallback (`[blocked]`) enqueues a `live_blocked` gatekeeper event.
+    // 1. A live `boss propose blocked` enqueues a `live_blocked` gatekeeper event.
     let TestHarness { handler, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
     let handler = handler.with_feature_flags(flags.clone());
-    let exec = db.get_execution(&execution_id).unwrap();
-    handler.detect_and_file_worker_signals(&exec).await;
+    db.submit_worker_proposal_with_apply_flags(
+        crate::work::SubmitWorkerProposalInput {
+            execution_id: &execution_id,
+            work_item_id: &chore_id,
+            kind: boss_protocol::ProposalKind::Blocked,
+            payload_json: r#"{"reason":"waiting on fixture update"}"#,
+            idempotency_key: "live-blocked-1",
+        },
+        crate::work::ProposalApplyFlags {
+            pr_created_proposals_seam: false,
+            background_coordinator: true,
+        },
+    )
+    .unwrap()
+    .unwrap();
     let live_ev = db
         .get_active_gatekeeper_event_for_item(&chore_id)
         .unwrap()
-        .expect("Stop marker fallback must enqueue live_blocked gatekeeper event when flag is on");
+        .expect("blocked proposal must enqueue live_blocked gatekeeper event when flag is on");
     assert_eq!(live_ev.trigger_kind, boss_protocol::GatekeeperTriggerKind::LiveBlocked);
 
     // 2. Bare `done --outcome blocked` supersedes the live event, queues `declared_blocked`,

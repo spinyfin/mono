@@ -1322,7 +1322,7 @@ impl WorkerCompletionHandler {
                 // task rows, not a mention in the doc — see
                 // `postmortem_followups` for why this is a stronger,
                 // mandatory-artifact path distinct from the generic
-                // best-effort `FOLLOWUPS:` mechanism below (which is
+                // best-effort followups artifact below (which is
                 // skipped entirely for this kind, see that block).
                 if task.kind == TaskKind::DesignPostmortem {
                     // Collect the remote worker's postmortem-followups artifact
@@ -1403,33 +1403,24 @@ impl WorkerCompletionHandler {
         }
 
         // Followups: any completing implementation worker may surface
-        // out-of-scope follow-on work. PRIMARY (design implementation task
-        // 10): a `followup_task` proposal — `boss propose followup-task`
-        // already upserted the member into the `followup` attention group
-        // synchronously at submission time
-        // (`crate::work::proposal_apply::stage_followup_task_in_transaction`),
-        // for each follow-up submitted that way. LEGACY (counted fallback for
-        // whatever a proposal did not already cover, or unconditionally when
-        // the seam is off): the engine-owned structured-output artifact (a
-        // `FollowupEntry` JSON array), falling back to a `FOLLOWUPS:` block
-        // scraped from the transcript tail, and finally the
-        // `attentions_followups_backstop` LLM pass. A no-op (no artifact / no
-        // transcript / no block) when absent; idempotent across re-runs via
-        // the store's content dedup.
+        // out-of-scope follow-on work. PRIMARY: a `followup_task` proposal —
+        // `boss propose followup-task` already upserted the member into the
+        // `followup` attention group synchronously at submission time
+        // (`crate::work::proposal_apply::stage_followup_task_in_transaction`).
+        // FALLBACK (counted when `followup_proposals_seam` is on): the
+        // engine-owned structured-output artifact (a `FollowupEntry` JSON
+        // array). A no-op when the artifact is absent; idempotent across
+        // re-runs via the store's content dedup. Worker transcripts are not
+        // scanned.
         //
-        // Follow-ups are inherently multi-item — the prompt sanctions a
-        // worker mixing channels within one run (e.g. `boss propose
-        // followup-task` for item 1, then falling back to the artifact for
-        // item 2 if the CLI call fails) — so unlike the worker-signal /
-        // deferred-scope seams, this is NOT a single execution-scoped
+        // Follow-ups are inherently multi-item — a worker may mix
+        // `boss propose followup-task` with the artifact for items the CLI
+        // call did not cover — so this is NOT a single execution-scoped
         // skip-or-run gate: [`WorkDb::reconcile_attentions`]' member-level
         // `content_key` dedup (keyed on `proposed_name` for the `followup`
         // kind) already runs against every existing member of the group,
-        // proposal-staged members included, so the legacy chain always runs
-        // and lands only the entries a proposal did not already stage —
-        // exactly the "filter to uncovered entries" behaviour, driven off
-        // the same group the proposal path writes into rather than a
-        // separate in-memory predicate.
+        // proposal-staged members included, so the artifact read lands only
+        // the entries a proposal did not already stage.
         //
         // Skipped for `design_postmortem`: its worker prompt never asks for
         // a `FollowupEntry`-shaped artifact (only the stronger
@@ -1439,14 +1430,12 @@ impl WorkerCompletionHandler {
         if !is_design_postmortem {
             let followup_proposals_first = self.feature_flags.is_enabled("worker_proposals")
                 && self.feature_flags.is_enabled("followup_proposals_seam");
-            let transcript_path = self.work_db.transcript_path_for_execution(execution_id).ok().flatten();
             // Same generalisation as the postmortem branch above: collect a
             // remote worker's Followups artifact before reading it. Best
             // effort — followups are optional by design (module doc on
             // `reconcile_task_followups`), so a collection failure here must
-            // never block the PR transition; it just falls through to the
-            // transcript-sentinel / backstop channels below exactly as an
-            // absent artifact already does.
+            // never block the PR transition; it just continues without the
+            // artifact.
             if let RemoteCollectionResult::Failed { host_id, reason } = self
                 .collect_remote_structured_output(
                     &completion.execution,
@@ -1469,7 +1458,6 @@ impl WorkerCompletionHandler {
                     &work_item_id,
                     execution_id,
                     Some(&self.structured_output_dir),
-                    transcript_path.as_deref(),
                 )
                 .await;
             if let Some((ref group, ref created)) = followups_result {
@@ -1479,22 +1467,6 @@ impl WorkerCompletionHandler {
                     }
                 }
                 self.publish_attentions_created(group, created).await;
-            } else if self.feature_flags.is_enabled("attentions_followups_backstop") {
-                // Primary found no FOLLOWUPS: block; fall back to the supervisor
-                // extraction backstop (flagged `confidence_source = extracted`).
-                if let Some((group, created)) = self
-                    .collaborators
-                    .attentions_detection
-                    .extract_followups_backstop(&self.work_db, &work_item_id, execution_id, transcript_path.as_deref())
-                    .await
-                {
-                    if followup_proposals_first {
-                        for _ in &created {
-                            self.record_followup_fallback_hit(&completion.execution, "attentions_followups_backstop");
-                        }
-                    }
-                    self.publish_attentions_created(&group, &created).await;
-                }
             }
         }
         // Reap every engine-owned structured-output artifact this execution

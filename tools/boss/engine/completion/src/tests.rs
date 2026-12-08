@@ -2456,17 +2456,6 @@ async fn merged_design_pr_skips_design_doc_question_reconcile() {
             _: &str,
             _: &str,
             _: Option<&Path>,
-            _: Option<&str>,
-        ) -> boss_observation_contracts::AttentionsCreated {
-            None
-        }
-
-        async fn extract_followups_backstop(
-            &self,
-            _: &WorkDb,
-            _: &str,
-            _: &str,
-            _: Option<&str>,
         ) -> boss_observation_contracts::AttentionsCreated {
             None
         }

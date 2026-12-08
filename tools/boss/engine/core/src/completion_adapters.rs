@@ -104,26 +104,8 @@ impl AttentionsDetection for CoreDocDetection {
         work_item_id: &str,
         execution_id: &str,
         structured_output_dir: Option<&Path>,
-        transcript_path: Option<&str>,
     ) -> AttentionsCreated {
-        attentions_detector::reconcile_task_followups(
-            work_db,
-            work_item_id,
-            execution_id,
-            structured_output_dir,
-            transcript_path,
-        )
-        .await
-    }
-
-    async fn extract_followups_backstop(
-        &self,
-        work_db: &WorkDb,
-        work_item_id: &str,
-        execution_id: &str,
-        transcript_path: Option<&str>,
-    ) -> AttentionsCreated {
-        attentions_detector::extract_followups_backstop(work_db, work_item_id, execution_id, transcript_path).await
+        attentions_detector::reconcile_task_followups(work_db, work_item_id, execution_id, structured_output_dir).await
     }
 }
 

@@ -785,8 +785,8 @@ impl AgentDriver for AgyDriver {
     /// Prose fallback for the structured-output file contract.
     ///
     /// The conventions the engine teaches a worker for its final message —
-    /// the PR URL on its own line, the `FOLLOWUPS:` block, the triage marker,
-    /// the reviewer's fenced JSON — live in the driver-neutral worker brief,
+    /// the PR URL on its own line, the triage marker, the reviewer's fenced
+    /// JSON — live in the driver-neutral worker brief,
     /// which an `agy` worker receives unchanged, and `agy`'s final message is
     /// the same plain prose (its last `PLANNER_RESPONSE`, normalised to an
     /// assistant text block). They are therefore declared for this driver
@@ -1661,11 +1661,7 @@ mod tests {
         let followups =
             "Summary.\n\nFOLLOWUPS:\n```json\n[{\"proposed_name\":\"n\",\"proposed_description\":\"d\"}]\n```\n";
         let review = "Review.\n```json\n{\"verdict\":\"approve\"}\n```\n";
-        for (kind, text) in [
-            (Kind::PrUrl, pr),
-            (Kind::Followups, followups),
-            (Kind::ReviewResult, review),
-        ] {
+        for (kind, text) in [(Kind::PrUrl, pr), (Kind::ReviewResult, review)] {
             let candidates = driver.structured_output_fallback(kind, text);
             assert!(!candidates.is_empty(), "{kind:?} has a declared convention");
             assert_eq!(
@@ -1679,7 +1675,8 @@ mod tests {
                 .structured_output_fallback(Kind::PrUrl, "no url in this message")
                 .is_empty()
         );
-        // The postmortem manifest has never had a prose sentinel.
+        // Follow-ups and the postmortem manifest have no prose sentinel.
+        assert!(driver.structured_output_fallback(Kind::Followups, followups).is_empty());
         assert!(
             driver
                 .structured_output_fallback(Kind::PostmortemFollowups, followups)

@@ -1561,40 +1561,16 @@ async fn run_declared_delivery_doc_link_detection(
         }
     }
 
-    let transcript_path = work_db.transcript_path_for_execution(&execution.id).ok().flatten();
     let proposals_first =
         feature_flags.is_enabled("worker_proposals") && feature_flags.is_enabled("followup_proposals_seam");
     if let Some((group, created)) = collaborators
         .attentions_detection
-        .reconcile_task_followups(
-            work_db,
-            work_item_id,
-            &execution.id,
-            Some(structured_output_dir),
-            transcript_path.as_deref(),
-        )
+        .reconcile_task_followups(work_db, work_item_id, &execution.id, Some(structured_output_dir))
         .await
     {
         if proposals_first {
             tracing::info!(execution_id = %execution.id, count = created.len(), "run_done post-effects: reconciled uncovered follow-up fallback entries");
         }
-        for attention in created {
-            publisher
-                .publish_frontend_event_on_product(
-                    &task.product_id,
-                    FrontendEvent::AttentionCreated {
-                        attention,
-                        group: group.clone(),
-                    },
-                )
-                .await;
-        }
-    } else if feature_flags.is_enabled("attentions_followups_backstop")
-        && let Some((group, created)) = collaborators
-            .attentions_detection
-            .extract_followups_backstop(work_db, work_item_id, &execution.id, transcript_path.as_deref())
-            .await
-    {
         for attention in created {
             publisher
                 .publish_frontend_event_on_product(

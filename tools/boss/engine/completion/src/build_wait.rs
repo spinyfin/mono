@@ -22,8 +22,7 @@
 //! can suppress the nudge instead of dogging a worker that just explained it
 //! is waiting on something outside its control. Detection is a small,
 //! deliberately narrow set of phrases lifted from the real incident
-//! transcript — mirroring [`crate::worker_escalation::detect_heuristic_blocker`]'s
-//! low-confidence-net style — not a general sentiment classifier. A false
+//! transcript — a low-confidence net, not a general sentiment classifier. A false
 //! negative here just means the normal nudge/park path runs as it always
 //! has; a false positive would suppress a nudge that should have fired, so
 //! the phrase list stays conservative.
