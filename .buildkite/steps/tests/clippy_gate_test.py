@@ -60,7 +60,7 @@ echo 'not-a-label progress line'
 
 
 class ClippyGateTest(unittest.TestCase):
-    def test_merge_group_builds_without_running_tests(self):
+    def test_merge_group_build_and_test_selection(self):
         workspace = Path(os.environ['TEST_SRCDIR']) / os.environ['TEST_WORKSPACE']
         steps = workspace / '.buildkite/steps'
         modes = (
@@ -113,8 +113,9 @@ class ClippyGateTest(unittest.TestCase):
                                             env=env, capture_output=True, text=True)
                     queue = event == 'merge_group'
                     rust = name == 'bazel-build-test.sh'
+                    skip_tests = queue and rust
                     failed = (failure == 'build' or (failure == 'manual' and rust)
-                              or (failure == 'test' and not queue))
+                              or (failure == 'test' and not skip_tests))
                     self.assertEqual(result.returncode != 0, failed,
                                      result.stdout + result.stderr)
                     commands = [line.split() for line in calls.read_text().splitlines()]
@@ -122,7 +123,7 @@ class ClippyGateTest(unittest.TestCase):
                     if failure != 'build':
                         if rust:
                             expected.append('build')  # Manual-target Clippy.
-                        if not queue and not (rust and failure == 'manual'):
+                        if not skip_tests and not (rust and failure == 'manual'):
                             expected += ['test'] if rust or failure == 'test' else ['test', 'test']
                     self.assertEqual([cmd[0] for cmd in commands], expected)
                     build = commands[0]
@@ -135,10 +136,16 @@ class ClippyGateTest(unittest.TestCase):
                         if len(commands) > 1:
                             self.assertIn('--output_groups=clippy_checks', commands[1])
                     elif queue:
-                        self.assertEqual(targets, ['//tools/boss/app-macos/...',
-                                                   '//tools/boss/installer/...'])
+                        self.assertEqual(targets, [
+                            '//tools/boss/app-macos/...', '//tools/boss/installer/...',
+                            '-//tools/boss/app-macos:Boss',
+                            '-//tools/boss/installer:boss_pkg_payload',
+                            '-//tools/boss/installer:boss_pkg_unsigned',
+                            '-//tools/boss/installer:release',
+                            '-//tools/boss/installer:boss_pkg_payload_contains_engine_binary_test',
+                            '-//tools/boss/installer:sign_boss_app_plan_test'])
                     self.assertEqual(report.exists(), rust and 'test' in expected)
-                    if queue and not failed:
+                    if skip_tests and not failed:
                         self.assertIn('skipping test execution', result.stdout)
 
     def test_build_and_test_targets_and_failure_propagation(self):

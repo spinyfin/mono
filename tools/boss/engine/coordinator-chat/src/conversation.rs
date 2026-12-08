@@ -1239,14 +1239,15 @@ mod tests {
 
     #[test]
     fn unterminated_credentials_do_not_consume_later_quoted_values() {
+        // A non-hex secret cannot collide with the random hexadecimal fence nonce.
         for newline in ["\n", "\r\n"] {
             for quote in ['"', '\''] {
                 let text = format!(
-                    "token={quote}abc{newline}password={quote}correct horse battery{quote}{newline}aws_access_key_id={quote}aws multi word value{quote} keep-me"
+                    "token={quote}token-secret{newline}password={quote}correct horse battery{quote}{newline}aws_access_key_id={quote}aws multi word value{quote} keep-me"
                 );
                 let page = page_for(&text);
                 let combined = combined_text(&page);
-                for secret in ["abc", "correct", "horse", "battery", "aws multi word value"] {
+                for secret in ["token-secret", "correct", "horse", "battery", "aws multi word value"] {
                     assert!(!combined.contains(secret), "{combined}");
                     assert!(!page.fenced_text.contains(secret), "{}", page.fenced_text);
                 }

@@ -912,6 +912,17 @@ class AssemblySelectionTest(unittest.TestCase):
             with self.subTest(metadata=metadata):
                 self.assert_selection(False, **metadata)
 
+    def test_native_merge_group_skips_assembly_and_runs_independent_tests(self):
+        # The event must take precedence even if branch/PR metadata is absent.
+        for branch in ['gh-readonly-queue/main/pr-4407', '', 'main']:
+            with self.subTest(branch=branch):
+                self.assert_selection(False, BUILDKITE_GITHUB_EVENT='merge_group',
+                                      BUILDKITE_BRANCH=branch, BUILDKITE_PULL_REQUEST='false')
+        commands = self.commands(BUILDKITE_GITHUB_EVENT='merge_group',
+                                 BUILDKITE_BRANCH='gh-readonly-queue/main/pr-4407')
+        for command in commands:
+            print('merge-group dry run: bazel ' + ' '.join(command), flush=True)
+
     def test_release_skips_debug_bundle(self):
         for source in ['schedule', 'ui', 'api']:
             self.assert_selection(False, BUILDKITE_BRANCH='main', BUILDKITE_SOURCE=source)
