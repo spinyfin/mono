@@ -66,7 +66,7 @@ Auto-merge is turned off because GitHub's auto-merge is not tied to a head: left
 
 ## When the item is mergeable again
 
-Repair publication, mechanical conflict resolution, and a committed review verdict request a targeted reconciliation of the PR. These requests are not discarded during the full sweep's quiet period: the local write may have happened after that sweep's observation. The poller probes GitHub again and applies the same readiness gates; the periodic sweep remains the recovery path. A repaired, mergeable head awaiting running checks or an active repair/review shows an automatic waiting status. Failed checks, unresolved findings, missing review, and blocked repairs identify the gate and the human action needed when no fix is in flight.
+Repair publication, mechanical conflict resolution, and a committed review verdict request a targeted reconciliation of the PR. These requests are not discarded during the full sweep's quiet period: the local write may have happened after that sweep's observation. The poller probes GitHub again and applies the same readiness gates; the periodic sweep remains the recovery path. After a succeeded conflict repair, a mergeable head accounted for by the recorded repair chain shows an automatic waiting status while checks run or repair/review is active. Failed checks, unresolved findings, missing review, and blocked repairs identify the gate and the human action needed when no fix is in flight. A changed head without a recorded repair keeps the conflict warning and requires human action; it does not promise an automatic merge retry.
 
 On every clean probe of an open PR that is not parked, the merge poller's host settles the item's standing intent (`tools/boss/engine/core/src/merge_intent.rs`). It acts only when all of these hold:
 
@@ -133,6 +133,6 @@ The app logs through `MergeRequestDiagnostics`, in unified logging under `dev.sp
 
 ## Stale badge timing investigation
 
-The historical timeline for mono#4432 establishes a delay but does not establish its cause. Before that change, re-enqueue already published a structural invalidation after committing the queued state. No available frontend timing connects the full-board read to the reported minute-long stale badge. Using a card runtime invalidation avoids that full-board read, but is an unverified mitigation for the observed lag.
+The historical timeline for mono#4415 establishes a delay but does not establish its cause. Before mono#4432, re-enqueue already published a structural invalidation after committing the queued state. No available frontend timing connects the full-board read to the reported minute-long stale badge. Using a card runtime invalidation avoids that full-board read, but is an unverified mitigation for the observed lag.
 
 The remaining investigation is tracked here: capture timestamps for the re-arm transaction, invalidation publication, app receipt, card or board read start/completion, and rendered badge update for the same PR head during a reproduction. Compare those timestamps to locate the delay before attributing it to event delivery, read admission, projection work, or rendering. The automated tests establish immediate persisted state and the emitted event class; they do not measure frontend delivery or prove the observed lag is fixed.

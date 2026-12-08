@@ -213,8 +213,6 @@ pub(crate) struct MergeBlockingSignals {
     pub has_active_conflict_resolution: bool,
     #[builder(default)]
     pub has_finished_conflict_resolution: bool,
-    #[builder(default)]
-    pub has_recorded_conflict_resolution: bool,
     pub stopped_conflict_reason: Option<String>,
     #[builder(default)]
     pub has_github_ci_eviction: bool,
@@ -352,23 +350,6 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
                 status,
                 last_trunk_state,
             });
-        }
-    }
-
-    // Recorded repairs must satisfy the ownership checks below before they can
-    // replace a conflict warning; a different head alone is insufficient.
-    let recorded_sql = format!(
-        "SELECT DISTINCT work_item_id, pr_url FROM conflict_resolutions
-         WHERE work_item_id IN ({placeholders})"
-    );
-    let mut stmt = conn.prepare(&recorded_sql)?;
-    let rows = stmt.query_map(params_from_iter(ids.iter().copied()), |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })?;
-    for row in rows {
-        let (id, pr) = row?;
-        if pr_by_id.get(id.as_str()).copied() == Some(pr.as_str()) {
-            result.entry(id).or_default().has_recorded_conflict_resolution = true;
         }
     }
 
@@ -653,6 +634,15 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
             && task.has_in_progress_revision
             && !task.in_revision_blocked_only);
     if is_resolving_conflict {
+        if !live_github_submission
+            && !has_active_conflict_resolution
+            && signals.is_some_and(|s| s.has_finished_conflict_resolution)
+            && task.pr_mergeable_state.as_deref() == Some("mergeable")
+            && !is_conflict_blocked
+            && task.merge_queue_state.as_deref() != Some(RESOLVING_MERGE_CONFLICT)
+        {
+            return Some(waiting_after_conflict(task));
+        }
         let standing_request = has_active_trunk_intent
             || task
                 .merge_intent
@@ -705,19 +695,6 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
     // resolution already matched rule 1.
     if !live_github_submission {
         if has_github_conflict_eviction {
-            if task.pr_mergeable_state.as_deref() == Some("mergeable")
-                && !is_conflict_blocked
-                && !signals.is_some_and(|s| s.has_recorded_conflict_resolution)
-                && task.merge_intent.as_ref().is_some_and(|intent| {
-                    intent.is_active()
-                        && matches!(
-                            (intent.approved_head_sha.as_deref(), signals.and_then(|s| s.pr_head_sha.as_deref())),
-                            (Some(approved), Some(current)) if !same_head_sha(approved, current)
-                        )
-                })
-            {
-                return Some(waiting_after_conflict(task));
-            }
             return Some(queue_rejected_conflict());
         }
         if has_github_ci_eviction {
@@ -1826,7 +1803,7 @@ mod tests {
                 [&chore_id],
             )
             .unwrap();
-        assert_eq!(kind(), Some(MERGE_BLOCKING_KIND_RESOLVING_CONFLICT.to_owned()));
+        assert_eq!(kind(), Some(MERGE_BLOCKING_KIND_MERGE_PAUSED.to_owned()));
         db.connect()
             .unwrap()
             .execute(
@@ -1864,7 +1841,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             kind(),
-            Some(MERGE_BLOCKING_KIND_RESOLVING_CONFLICT.to_owned()),
+            Some(MERGE_BLOCKING_KIND_MERGE_PAUSED.to_owned()),
             "a later automatic CI fix continues the conflict repair's head chain"
         );
         db.connect()
@@ -2062,6 +2039,7 @@ mod tests {
             );
             let signals = MergeBlockingSignals {
                 has_github_conflict_eviction: true,
+                has_finished_conflict_resolution: true,
                 pr_head_sha: Some("repaired".into()),
                 ..Default::default()
             };
@@ -2429,8 +2407,21 @@ mod tests {
         let db = test_db();
         let (product_id, id) = seed_review_chore(&db, "repair-readiness");
         let intent = db.record_merge_intent(&id, PR, Some("original")).unwrap();
-        db.note_merge_intent_left_queue_at_head(&id, PR, "merge_conflict", i64::MAX / 2, Some("original"))
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE merge_intents SET created_at = CAST(strftime('%s','now') AS INTEGER) - 20 WHERE id = ?1",
+                [&intent.id],
+            )
             .unwrap();
+        db.note_merge_intent_left_queue_at_head(
+            &id,
+            PR,
+            "merge_conflict",
+            crate::now_string().parse::<i64>().unwrap() - 10,
+            Some("original"),
+        )
+        .unwrap();
         let mut model = None;
         let caches = BoardCaches::default();
         let mut card = || {
@@ -2456,6 +2447,22 @@ mod tests {
         db.connect().unwrap().execute(
             "UPDATE tasks SET pr_mergeable_state = 'mergeable', pr_head_sha = 'repaired', ci_required_state = 'in_progress' WHERE id = ?1", [&id],
         ).unwrap();
+        let unrecorded = card().merge_blocking_state.unwrap();
+        assert_eq!(unrecorded.kind, MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT);
+        assert_eq!(unrecorded.next_actor.as_deref(), Some(MERGE_NEXT_ACTOR_HUMAN));
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO conflict_resolutions
+             (id, work_item_id, product_id, pr_url, pr_number, head_branch, base_branch,
+              status, head_sha_before, head_sha_after, created_at, finished_at)
+             VALUES ('published_repair', ?1, ?2, ?3, 2143, 'feat', 'main',
+                     'succeeded', 'original', 'repaired', strftime('%s','now'), strftime('%s','now'))",
+                rusqlite::params![id, product_id, PR],
+            )
+            .unwrap();
+        let loaded = load_signals(&db.connect().unwrap(), &[(&id, PR)]).unwrap();
+        assert!(loaded[&id].has_finished_conflict_resolution);
         let waiting = card();
         let badge = waiting.merge_blocking_state.unwrap();
         assert_eq!(badge.next_actor.as_deref(), Some(MERGE_NEXT_ACTOR_BOSS));
