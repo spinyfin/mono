@@ -218,17 +218,7 @@ struct OperatorQuestionItemChoiceButtons: View {
                     HStack(spacing: 6) {
                         Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                             .accessibilityHidden(true)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(choice)
-                            if isRecommended {
-                                Label("Recommended", systemImage: "star.fill")
-                                    .font(.caption2.bold())
-                                    .foregroundStyle(Color.accentColor)
-                            }
-                        }
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        FindingRecommendationLabel(choice: choice, recommendedChoice: effectiveRecommended)
                     }
                 }
                 .buttonStyle(ChoiceButtonStyle(selected: selected, recommended: isRecommended))

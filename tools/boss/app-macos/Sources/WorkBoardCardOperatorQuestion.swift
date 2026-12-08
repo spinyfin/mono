@@ -199,7 +199,7 @@ struct OperatorQuestionBody: View {
                     Button {
                         onAnswer?(.multipleChoice(choice))
                     } label: {
-                        FindingRecommendationLabel(choice: choice, recommendation: FindingDecisionExplanation(question.explanation, choices: question.choices))
+                        FindingRecommendationLabel(choice: choice, recommendedChoice: FindingDecisionExplanation(question.explanation, choices: question.choices)?.choice)
                     }
                     .help(choice)
                     .accessibilityIdentifier("operator-question-choice-\(index)")

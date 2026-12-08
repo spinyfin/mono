@@ -1171,22 +1171,19 @@ pub(crate) fn apply_per_item_answer_in_tx(
 
     let mut audit_lines = Vec::new();
     for item in &accepted_scope {
-        let evidence_raw = item
-            .evidence
-            .clone()
-            .or_else(|| {
-                tx.query_row(
+        let evidence_raw = match item.evidence.clone() {
+            Some(evidence) => evidence,
+            None => tx
+                .query_row(
                     "SELECT evidence FROM pr_review_finding_dispositions
                      WHERE confirmation_question_id = ?1 AND finding_id = ?2
                      ORDER BY created_at DESC, id DESC LIMIT 1",
                     params![&question.id, &item.id],
                     |row| row.get::<_, String>(0),
                 )
-                .optional()
-                .ok()
-                .flatten()
-            })
-            .unwrap_or_else(|| "Accepted as deferred scope by the repo owner.".to_owned());
+                .optional()?
+                .unwrap_or_else(|| "Accepted as deferred scope by the repo owner.".to_owned()),
+        };
         let severity = item.severity.as_deref().unwrap_or("review");
         let summary_field = format!("{} [{severity}] {}", item.id, item.label);
         let marker = crate::deferred_scope::marker_line(&summary_field, &evidence_raw);
@@ -1254,6 +1251,19 @@ pub(crate) fn apply_per_item_answer_in_tx(
              Do not re-propose a disposition for rejected findings, and do not modify code for findings \
              accepted as deferred scope.\n",
         );
+    } else if items.iter().any(|item| !is_scope_item(item)) {
+        if !accepted_scope.is_empty() {
+            let ids = accepted_scope
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            block.push_str(&format!(
+                "\nAccepted scope findings ({ids}) were recorded as deferred scope with their evidence. \
+                 Do not modify code for them or re-ask about them.\n"
+            ));
+        }
+        block.push_str("\nAccepted rejections are confirmed as wrongly raised; do not fix them.\n");
     } else {
         block.push_str(
             "\nAll listed scope dispositions were accepted by the repo owner and recorded as deferred scope \

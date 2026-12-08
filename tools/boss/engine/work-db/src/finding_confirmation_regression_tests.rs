@@ -760,3 +760,133 @@ fn legacy_multiple_choice_scope_card_still_records_each_label() {
         }
     }
 }
+
+#[test]
+fn mixed_all_accept_distinguishes_deferred_scope_from_confirmed_rejections() {
+    let mut review = medium_findings(2);
+    review.findings[0].required_resolution = Some(ReviewFindingResolution::ScopeDisposition);
+    review.findings[0].resolution_rationale = Some("Cite mono#3780 and src/lib.rs:42.".into());
+    review.findings[1].severity = ReviewFindingSeverity::High;
+    let (db, task, execution, _) = fixture_for_review("mixed-per-item", &review);
+    dispose(&db, &task, &execution, "f_1", FindingDisposition::ScopeDisposition).unwrap();
+    dispose(&db, &task, &execution, "f_2", FindingDisposition::RejectedPremise).unwrap();
+    let conn = db.connect().unwrap();
+    let (owed, titles) = owed_rejections(&conn, &task).unwrap();
+    let subject = resolve_question_subject(&conn, &task).unwrap();
+    let question = build_decision_question(&owed, &titles, subject);
+    drop(conn);
+    run_done(&db, &task, &execution, RunDoneOutcome::Blocked, Some(question.clone())).unwrap();
+    db.record_worker_awaiting_operator_answer(&execution, "needs owner", &question)
+        .unwrap();
+    let stored = &db.list_operator_questions(&task).unwrap()[0].question;
+    let OperatorAnswerType::PerItemChoice { items, .. } = &stored.answer_type else {
+        panic!("expected per-item mixed card, got {:?}", stored.answer_type);
+    };
+    assert_eq!(items.len(), 2);
+    db.answer_operator_question(
+        &stored.id,
+        OperatorAnswer::PerItemChoice {
+            choices: BTreeMap::from([("f_1".into(), MIXED_ACCEPT.into()), ("f_2".into(), MIXED_ACCEPT.into())]),
+        },
+    )
+    .unwrap();
+    let rows = db.list_finding_dispositions_for_work_item(&task).unwrap();
+    let scope = rows.iter().find(|r| r.finding_id == "f_1").unwrap();
+    let rejection = rows.iter().find(|r| r.finding_id == "f_2").unwrap();
+    assert_eq!(scope.owner_answer.as_deref(), Some(ANSWER_CONFIRMED));
+    assert_eq!(rejection.owner_answer.as_deref(), Some(ANSWER_CONFIRMED));
+    let task_row = query_task(&db.connect().unwrap(), &task).unwrap().unwrap();
+    assert_eq!(task_row.status, TaskStatus::Todo);
+    assert!(
+        task_row
+            .description
+            .contains("Accepted scope findings (f_1) were recorded as deferred scope")
+    );
+    assert!(
+        task_row
+            .description
+            .contains("Accepted rejections are confirmed as wrongly raised; do not fix them.")
+    );
+    assert!(!task_row.description.contains("All listed scope dispositions"));
+    assert!(!task_row.description.contains("### Required to fix"));
+    let deferred = db
+        .list_open_deferred_scope_attentions_for_product(&task_row.product_id)
+        .unwrap();
+    assert_eq!(deferred.len(), 1, "only the accepted scope finding is deferred");
+    assert!(deferred[0].item.title.contains("f_1"));
+}
+
+#[test]
+fn evidence_lookup_error_rolls_back_owner_answer() {
+    let mut review = medium_findings(2);
+    review.findings[0].required_resolution = Some(ReviewFindingResolution::ScopeDisposition);
+    review.findings[0].resolution_rationale = Some("Cite mono#3780 and src/lib.rs:42.".into());
+    review.findings[1].severity = ReviewFindingSeverity::High;
+    let (db, task, execution, _) = fixture_for_review("mixed-per-item", &review);
+    dispose(&db, &task, &execution, "f_1", FindingDisposition::ScopeDisposition).unwrap();
+    dispose(&db, &task, &execution, "f_2", FindingDisposition::RejectedPremise).unwrap();
+    let conn = db.connect().unwrap();
+    let (owed, titles) = owed_rejections(&conn, &task).unwrap();
+    let subject = resolve_question_subject(&conn, &task).unwrap();
+    let question = build_decision_question(&owed, &titles, subject);
+    drop(conn);
+    run_done(&db, &task, &execution, RunDoneOutcome::Blocked, Some(question.clone())).unwrap();
+    db.record_worker_awaiting_operator_answer(&execution, "needs owner", &question)
+        .unwrap();
+    let stored = &db.list_operator_questions(&task).unwrap()[0].question;
+    let OperatorAnswerType::PerItemChoice { items, .. } = &stored.answer_type else {
+        panic!("expected per-item mixed card, got {:?}", stored.answer_type);
+    };
+    assert_eq!(items.len(), 2);
+    let mut question = question.clone();
+    let OperatorAnswerType::PerItemChoice { items, .. } = &mut question.answer_type else {
+        unreachable!();
+    };
+    items[0].evidence = None;
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE operator_questions SET question_json = ?1 WHERE id = ?2",
+        params![serde_json::to_string(&question).unwrap(), stored.id],
+    )
+    .unwrap();
+    // A malformed SQLite value forces the fallback SELECT to fail decoding evidence.
+    conn.execute(
+        "UPDATE pr_review_finding_dispositions SET evidence = x'80' WHERE finding_id = 'f_1'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let error = db
+        .answer_operator_question(
+            &stored.id,
+            OperatorAnswer::PerItemChoice {
+                choices: BTreeMap::from([("f_1".into(), MIXED_ACCEPT.into()), ("f_2".into(), MIXED_ACCEPT.into())]),
+            },
+        )
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("Invalid column type"), "{error:#}");
+    let conn = db.connect().unwrap();
+    let confirmed: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM pr_review_finding_dispositions WHERE owner_answer IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(confirmed, 0, "failed evidence lookup must roll back all answers");
+    let status: String = conn
+        .query_row(
+            "SELECT status FROM operator_questions WHERE id = ?1",
+            [&stored.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "open");
+    let task_row = query_task(&conn, &task).unwrap().unwrap();
+    drop(conn);
+    assert!(
+        db.list_open_deferred_scope_attentions_for_product(&task_row.product_id)
+            .unwrap()
+            .is_empty()
+    );
+}
