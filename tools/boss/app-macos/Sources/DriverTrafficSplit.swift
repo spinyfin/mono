@@ -154,8 +154,21 @@ struct DriverEffectiveRouting: Equatable, Sendable {
     var effective: DriverTrafficSplit?
     var exclusions: [String]
     var allUnavailable: Bool
+    var designInvestigationDrivers: [String]? = nil
 
     static let empty = DriverEffectiveRouting(effective: nil, exclusions: [], allUnavailable: false)
+
+    var capabilityHelp: String {
+        guard let drivers = designInvestigationDrivers else {
+            return "Design rows and rows with Investigation reasoning require a driver with a design/investigation model."
+        }
+        let names = drivers.map { DriverSlug(rawValue: $0)?.displayName ?? $0 }
+        let excluded = DriverSlug.allCases.filter { !drivers.contains($0.rawValue) && $0 != .kiro }
+            .map(\.displayName)
+        let eligible = names.isEmpty ? "No registered driver currently supports design rows or rows with Investigation reasoning."
+            : "Design rows and rows with Investigation reasoning can only go to \(names.formatted(.list(type: .and)))."
+        return eligible + (excluded.isEmpty ? "" : " \(excluded.formatted(.list(type: .and))) cannot receive them through this split.")
+    }
 
     static func decode(from payload: [String: Any]) -> DriverEffectiveRouting {
         let effective = (payload["effective"] as? [String: Any]).flatMap(DriverTrafficSplit.decode)
@@ -164,7 +177,8 @@ struct DriverEffectiveRouting: Equatable, Sendable {
         return DriverEffectiveRouting(
             effective: effective,
             exclusions: exclusions,
-            allUnavailable: allUnavailable
+            allUnavailable: allUnavailable,
+            designInvestigationDrivers: payload["design_investigation_drivers"] as? [String]
         )
     }
 }

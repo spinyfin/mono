@@ -336,4 +336,17 @@ final class DriverTrafficSplitTests: XCTestCase {
         XCTAssertNil(DriverTrafficSplit.decode(["grok": 10, "claude": 20, "codex": 30]))
         XCTAssertNil(DriverTrafficSplit.decode(["grok": 10, "claude": 20, "codex": 30, "agy": 40, "agy-3p": "nope"]))
     }
+
+    func testCapabilityHelpFollowsEngineDataAndHandlesOlderPayloads() {
+        let routing = DriverEffectiveRouting.decode(from: [
+            "design_investigation_drivers": ["codex", "claude", "agy"]
+        ])
+        XCTAssertTrue(routing.capabilityHelp.contains("Codex, Claude, and Antigravity"))
+        XCTAssertTrue(routing.capabilityHelp.contains("Grok and Antigravity (Claude/GPT) cannot"))
+        let expanded = DriverEffectiveRouting.decode(from: [
+            "design_investigation_drivers": ["codex", "claude", "agy", "grok", "agy-3p"]
+        ])
+        XCTAssertFalse(expanded.capabilityHelp.contains("cannot receive"))
+        XCTAssertTrue(DriverEffectiveRouting.decode(from: [:]).capabilityHelp.contains("require a driver"))
+    }
 }

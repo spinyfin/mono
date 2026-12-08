@@ -308,6 +308,7 @@ mod tests {
                 effective: Some(DriverTrafficSplit::new(0, 100, 0, 0)),
                 exclusions: vec!["agy excluded: quota exhausted until 2026-01-01T00:00:00Z".into()],
                 all_unavailable: false,
+                ..Default::default()
             },
         };
         let text = render(&view, false).unwrap();
@@ -330,6 +331,7 @@ mod tests {
                 effective: None,
                 exclusions: vec!["claude excluded: quota exhausted until 2026-01-01T00:00:00Z".into()],
                 all_unavailable: true,
+                ..Default::default()
             },
         };
         let text = render(&view, false).unwrap();

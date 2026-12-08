@@ -57,10 +57,15 @@ fn driver_traffic_split_result_round_trips_effective_routing() {
             effective: Some(DriverTrafficSplit::new(0, 33, 67, 0)),
             exclusions: vec!["agy excluded: quota exhausted until 2026-01-01T00:00:00Z".into()],
             all_unavailable: false,
+            design_investigation_drivers: Some(vec!["codex".into(), "claude".into(), "agy".into()]),
         },
     };
     let v = serde_json::to_value(&event).unwrap();
     assert_eq!(v["effective"]["codex"], 67);
+    assert_eq!(
+        v["design_investigation_drivers"],
+        serde_json::json!(["codex", "claude", "agy"])
+    );
     assert_eq!(
         v["exclusions"][0],
         "agy excluded: quota exhausted until 2026-01-01T00:00:00Z"

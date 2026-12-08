@@ -100,6 +100,13 @@ impl DriverAvailability {
             effective: self.effective,
             exclusions: self.exclusions.clone(),
             all_unavailable: self.all_unavailable,
+            design_investigation_drivers: Some(
+                boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER
+                    .into_iter()
+                    .filter(|slug| super::driver_allocation::driver_has_design_investigation_model(slug))
+                    .map(str::to_owned)
+                    .collect(),
+            ),
         }
     }
 }

@@ -61,6 +61,10 @@ pub struct DriverEffectiveRouting {
     /// True when no funded driver remains allocatable.
     #[serde(default, skip_serializing_if = "crate::types::common::is_false")]
     pub all_unavailable: bool,
+    /// Registered drivers with a design/investigation model, independent of shares or quota.
+    /// None means an older engine did not report capabilities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design_investigation_drivers: Option<Vec<String>>,
 }
 
 /// Default proxy base URL compiled into the Grok CLI.

@@ -304,8 +304,12 @@ struct DriverTrafficSplitRow: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityLabel("Effective routing unavailable")
             }
-            Text("Work-kind capabilities and pins can restrict routing. Pins can use registered drivers at 0%. Kiro requires the local Mac.")
+            Text(chatModel.driverEffectiveRouting.capabilityHelp)
                 .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text("For each row, shares are rescaled to total 100% across eligible drivers. A model override sends the row only to the driver that owns that model. Pins can use registered drivers at 0%. Kiro requires the local Mac.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             ForEach(DriverSlug.allCases, id: \.self) { driver in
                 Stepper(
                     value: Binding(
@@ -333,6 +337,7 @@ struct DriverTrafficSplitRow: View {
                     }
                 }
                 .accessibilityLabel(accessibilityLabel(for: driver))
+                .help(chatModel.driverEffectiveRouting.capabilityHelp + " Shares are rescaled across eligible drivers. A model override uses only the driver that owns that model. PR reviews and automation use their pool’s fixed driver.")
             }
         }
         .padding(.vertical, 2)
