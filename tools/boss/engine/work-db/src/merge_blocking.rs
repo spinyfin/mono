@@ -213,6 +213,8 @@ pub(crate) struct MergeBlockingSignals {
     pub has_active_conflict_resolution: bool,
     #[builder(default)]
     pub has_finished_conflict_resolution: bool,
+    #[builder(default)]
+    pub has_recorded_conflict_resolution: bool,
     pub stopped_conflict_reason: Option<String>,
     #[builder(default)]
     pub has_github_ci_eviction: bool,
@@ -350,6 +352,23 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
                 status,
                 last_trunk_state,
             });
+        }
+    }
+
+    // Recorded repairs must satisfy the ownership checks below before they can
+    // replace a conflict warning; a different head alone is insufficient.
+    let recorded_sql = format!(
+        "SELECT DISTINCT work_item_id, pr_url FROM conflict_resolutions
+         WHERE work_item_id IN ({placeholders})"
+    );
+    let mut stmt = conn.prepare(&recorded_sql)?;
+    let rows = stmt.query_map(params_from_iter(ids.iter().copied()), |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (id, pr) = row?;
+        if pr_by_id.get(id.as_str()).copied() == Some(pr.as_str()) {
+            result.entry(id).or_default().has_recorded_conflict_resolution = true;
         }
     }
 
@@ -688,6 +707,7 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
         if has_github_conflict_eviction {
             if task.pr_mergeable_state.as_deref() == Some("mergeable")
                 && !is_conflict_blocked
+                && !signals.is_some_and(|s| s.has_recorded_conflict_resolution)
                 && task.merge_intent.as_ref().is_some_and(|intent| {
                     intent.is_active()
                         && matches!(
