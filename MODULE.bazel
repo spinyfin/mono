@@ -561,6 +561,17 @@ test_runtime_repository(
 # Rebuild procedure: tools/boss/docs/runbooks/update-ghostty-prebuilt.md
 http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 
+# Match headcrash's collector; fetched by the explicit host installer only.
+http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
+
+http_file(
+    name = "buildkite_agent_metrics_linux_amd64",
+    downloaded_file_path = "buildkite-agent-metrics",
+    executable = True,
+    sha256 = "5a0d955b17982177c589ae884ce40c7e456e503164ac7d5326ec5274b1e290cf",
+    urls = ["https://github.com/buildkite/buildkite-agent-metrics/releases/download/v5.13.0/buildkite-agent-metrics-linux-amd64"],
+)
+
 # Maintained launch, retry, and lifecycle extensions, built from pinned upstream source.
 acp_source = use_repo_rule("//tools/boss/claude-agent-acp:repositories.bzl", "acp_source")
 

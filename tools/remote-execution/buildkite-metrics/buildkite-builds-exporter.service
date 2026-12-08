@@ -1,0 +1,10 @@
+[Unit]
+Description=Buildkite build and job figures, for Prometheus
+After=network-online.target
+[Service]
+ExecStart=/usr/bin/python3 %h/buildkite-metrics/buildkite-builds-exporter.py
+Restart=always
+RestartSec=10
+MemoryMax=300M
+[Install]
+WantedBy=default.target

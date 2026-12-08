@@ -1,5 +1,19 @@
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
+exports_files(
+    ["validate.py"],
+    visibility = ["//tools/remote-execution/buildkite-metrics:__pkg__"],
+)
+
+exports_files(
+    ["dashboards/buildkite-pipelines.json"],
+    visibility = [
+        "//tools/remote-execution:__pkg__",
+        "//tools/remote-execution/buildkite-metrics:__pkg__",
+        "//tools/remote-execution/prometheus:__pkg__",
+    ],
+)
+
 # Parent-package tests (config_test, fseventsd_monitor_test, volume_probe_test)
 # read these through runfiles at tools/remote-execution/grafana/...
 exports_files(
@@ -8,7 +22,6 @@ exports_files(
         "alerting/mac-fseventsd.yaml",
         "alerting/nativelink-hub.yaml",
         "alerting/nativelink-volumes.yaml",
-        "dashboards/buildkite-pipelines.json",
         "dashboards/mac-fseventsd.json",
         "dashboards/nativelink-overview.json",
         "dashboards/nativelink-workers.json",

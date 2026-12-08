@@ -1,0 +1,4 @@
+/api-token
+/agent-metrics.env
+/state.json*
+/buildkite-agent-metrics

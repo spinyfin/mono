@@ -1,0 +1,11 @@
+[Unit]
+Description=Buildkite queue and agent figures, for Prometheus
+After=network-online.target
+[Service]
+EnvironmentFile=%h/buildkite-metrics/agent-metrics.env
+ExecStart=%h/buildkite-metrics/buildkite-agent-metrics -backend prometheus -prometheus-addr 127.0.0.1:9110 -prometheus-include-default-metrics=false -interval 30s -quiet
+Restart=always
+RestartSec=10
+MemoryMax=200M
+[Install]
+WantedBy=default.target

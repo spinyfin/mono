@@ -1,0 +1,26 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+# Materialize the pinned download for install.py without executing it.
+genrule(
+    name = "collector",
+    srcs = ["@buildkite_agent_metrics_linux_amd64//file"],
+    outs = ["buildkite-agent-metrics"],
+    cmd = "cp $(location @buildkite_agent_metrics_linux_amd64//file) $@ && chmod 755 $@",
+    tags = ["manual"],
+)
+
+sh_test(
+    name = "buildkite_metrics_test",
+    size = "small",
+    srcs = ["test.sh"],
+    data = [
+        "buildkite-agent-metrics.service",
+        "buildkite-builds-exporter.py",
+        "buildkite-builds-exporter.service",
+        "install.py",
+        "make-dashboard.py",
+        "test_buildkite_metrics.py",
+        "//tools/remote-execution/grafana:dashboards/buildkite-pipelines.json",
+        "//tools/remote-execution/grafana:validate.py",
+    ],
+)

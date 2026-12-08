@@ -1,5 +1,7 @@
 # NativeLink Grafana dashboards
 
+The Buildkite exporter sources and manual installation instructions live in [`../buildkite-metrics`](../buildkite-metrics/README.md). Its `make-dashboard.py` is a verbatim historical snapshot that predates the Agent and job activity panel and Queue selector; keep editing this directory's `buildkite-pipelines.json` as the authoritative source.
+
 These four dashboards are the repo source of truth published onto headcrash: NativeLink Overview (`nativelink-overview.json`), NativeLink Workers (`nativelink-workers.json`), Buildkite Pipelines (`buildkite-pipelines.json`), and Mac fseventsd (`mac-fseventsd.json`). The overview includes Hub health and Cache eviction rows, Hub restart / OOM-kill annotations, a Queue time panel (p50/p90/p99/mean and oldest queued action), and workers host-resource queries that aggregate `by (instance, platform)` (fleet panels) or `by (instance)` (hub panels) so other target labels do not split series. Dashboard UIDs, queries, panel IDs and positions are preserved. Dashboard-level `id` and `version` are omitted, object keys are sorted, and each panel has an explicit datasource. Text and row panels use Grafana's built-in datasource; metric panels retain the host's Prometheus UID `PBFA97CFB590B2093`.
 
 ## Publishing
