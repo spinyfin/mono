@@ -725,18 +725,13 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let suppress_stale_intent = current_head.is_some() && ended_intent_suppressed(task, intent, current_head);
         let older_head = match (decided_head, current_head) {
-            (Some(decided), Some(current)) if !same_head_sha(decided, current) => {
-                if later_check_covers_current_head(task, current) {
-                    None
-                } else {
-                    Some((decided, current))
-                }
+            (Some(decided), Some(current)) if !same_head_sha(decided, current) && !suppress_stale_intent => {
+                Some((decided, current))
             }
             _ => None,
         };
-        let suppress_stale_intent =
-            matches!((decided_head, current_head), (Some(d), Some(c)) if !same_head_sha(d, c)) && older_head.is_none();
         if !suppress_stale_intent {
             let mut state = resolve_ended_merge_intent(task, intent, signals.and_then(|s| s.active_revision.as_ref()));
             if let Some((decided, current)) = older_head {
@@ -956,6 +951,48 @@ fn same_head_sha(lhs: &str, rhs: &str) -> bool {
         && b.len() >= 7
         && (a.to_ascii_lowercase().starts_with(&b.to_ascii_lowercase())
             || b.to_ascii_lowercase().starts_with(&a.to_ascii_lowercase()))
+}
+
+/// True when an ended merge intent belongs to an older PR head and a later AI
+/// review already covers the current head.
+///
+/// When `current_head` is supplied (inside `merge_blocking::resolve`), it
+/// compares `decided_head_sha` directly against `current_head`. When omitted
+/// (on a projected `Task` in `merge_popover::resolve`), it checks whether
+/// `last_reviewed_sha` is a newer head covered by a current AI review.
+pub(crate) fn ended_intent_suppressed(
+    task: &Task,
+    intent: &boss_protocol::MergeIntent,
+    current_head: Option<&str>,
+) -> bool {
+    if intent.is_active()
+        || !matches!(
+            intent.status.as_str(),
+            MERGE_INTENT_NEEDS_REVIEW | MERGE_INTENT_LAPSED | MERGE_INTENT_INVALIDATED
+        )
+    {
+        return false;
+    }
+    let Some(decided) = intent
+        .decided_head_sha
+        .as_deref()
+        .or(intent.stale_head_sha.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    match current_head.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(current) => !same_head_sha(decided, current) && later_check_covers_current_head(task, current),
+        None => task
+            .last_reviewed_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|reviewed| {
+                !same_head_sha(decided, reviewed) && later_check_covers_current_head(task, reviewed)
+            }),
+    }
 }
 
 fn later_check_covers_current_head(task: &Task, current_head: &str) -> bool {

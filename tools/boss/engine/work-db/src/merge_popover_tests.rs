@@ -300,7 +300,7 @@ fn merge_review_preserves_full_finding_and_removes_presentation_prefixes() {
     let result = resolve(&task, None);
     assert_eq!(
         result.detail,
-        "Removed from the merge queue.\ncheck why it was removed, then merge again."
+        "Removed from the merge queue.\nCheck why it was removed, then merge again."
     );
     task.merge_blocking_state = None;
     intent(
@@ -357,4 +357,273 @@ fn ordinary_review_wait_is_not_reported_as_a_dispatch_hold() {
         .dispatch_wait_label("Awaiting review batch")
         .build();
     assert_eq!(resolve(&task, Some(&runtime)).summary, "Merge: waiting for AI review");
+}
+
+fn intent_with(
+    task: &mut Task,
+    state: &str,
+    reason: Option<&str>,
+    detail: Option<&str>,
+    decided_head_sha: Option<&str>,
+) {
+    task.merge_intent = Some(
+        boss_protocol::MergeIntent::builder()
+            .id("request")
+            .work_item_id("card")
+            .pr_url(task.pr_url.as_deref().unwrap())
+            .status(state)
+            .approved_head_sha("abc1234")
+            .maybe_reason(reason)
+            .maybe_detail(detail)
+            .maybe_decided_head_sha(decided_head_sha)
+            .requested_at("1")
+            .build(),
+    );
+}
+
+#[test]
+fn green_pr_checks_with_queue_rejected_ci_and_no_or_lapsed_intent_reports_queue_failure() {
+    let mut task = card();
+    task.pr_mergeable_state = Some("mergeable".into());
+    task.ci_required_state = Some("success".into());
+    block(
+        &mut task,
+        "queue_rejected_ci",
+        "human",
+        "Merge queue rejected due to failing checks",
+        "Your action: fix the failing checks and merge again.",
+    );
+
+    let no_intent = resolve(&task, None);
+    assert_eq!(no_intent.summary, "Merge: needs attention");
+    assert_eq!(no_intent.tone, "attention");
+    assert!(no_intent.detail.contains("Merge queue rejected due to failing checks"));
+    assert!(no_intent.detail.contains("Fix the failing checks and merge again."));
+
+    intent_with(
+        &mut task,
+        "lapsed",
+        Some(MERGE_INTENT_REASON_ATTEMPT_ENDED),
+        Some("Merge again to retry: the merge at abc1234 did not complete and the PR is unchanged."),
+        Some("abc1234"),
+    );
+    let lapsed = resolve(&task, None);
+    assert_eq!(lapsed.summary, "Merge: needs attention");
+    assert_eq!(lapsed.tone, "attention");
+    assert!(lapsed.detail.contains("Merge queue rejected due to failing checks"));
+    assert!(lapsed.detail.contains("Fix the failing checks and merge again."));
+}
+
+#[test]
+fn ended_intent_producer_strings_omit_commit_ids_raw_errors_and_queue_codes() {
+    let cases = [
+        (
+            "needs_review",
+            MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION,
+            "Review before merging again: the PR changed beyond what the automatic fixes account for (abc1234 → def5678).",
+            "Merge: review needed",
+        ),
+        (
+            "lapsed",
+            MERGE_INTENT_REASON_ATTEMPT_ENDED,
+            "Merge again to retry: the merge at abc1234 did not complete and the PR is unchanged.",
+            "Merge: request ended",
+        ),
+        (
+            "lapsed",
+            MERGE_INTENT_REASON_REMERGE_REFUSED,
+            "Merge again when ready: GitHub refused the automatic merge at abc1234 (GraphQL: pull request is not mergeable).",
+            "Merge: paused",
+        ),
+        (
+            "lapsed",
+            MERGE_INTENT_REASON_REMERGE_UNANSWERED,
+            "Merge again when ready: GitHub did not answer 3 automatic requests to merge at abc1234 (HTTP 502 Bad Gateway).",
+            "Merge: paused",
+        ),
+        (
+            "lapsed",
+            MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE,
+            "Merge again when ready: the PR was removed from the merge queue (FAILED_CHECKS).",
+            "Merge: removed from queue",
+        ),
+    ];
+
+    for (status, reason, raw_detail, expected_summary) in cases {
+        for with_blocking in [false, true] {
+            let mut task = card();
+            intent_with(&mut task, status, Some(reason), Some(raw_detail), Some("abc1234"));
+            if with_blocking {
+                block(
+                    &mut task,
+                    "merge_blocked",
+                    "human",
+                    raw_detail,
+                    "Your action: review the pull request and merge again.",
+                );
+            }
+            let result = resolve(&task, None);
+            assert_eq!(result.summary, expected_summary, "{reason} blocking={with_blocking}");
+            for forbidden in [
+                "abc1234",
+                "def5678",
+                "GraphQL",
+                "HTTP 502",
+                "FAILED_CHECKS",
+                "Merge again to retry:",
+                "Merge again when ready:",
+                "Review before merging",
+                "Your action:",
+            ] {
+                assert!(
+                    !result.detail.contains(forbidden),
+                    "{reason} blocking={with_blocking}: leaked {forbidden:?} in {:?}",
+                    result.detail
+                );
+            }
+            for line in result.detail.lines() {
+                let first = line.chars().next().unwrap();
+                assert!(
+                    first.is_uppercase(),
+                    "{reason} blocking={with_blocking}: line not capitalized: {line:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn needs_review_pauses_choose_coherent_summary_and_single_action() {
+    let cases = [
+        (
+            Some(boss_protocol::MERGE_INTENT_REASON_NO_DECISION),
+            "Merge paused: GitHub has not finished checking mergeability.",
+            "Merge: paused",
+            "checking whether the pull request can merge",
+        ),
+        (
+            Some(boss_protocol::MERGE_INTENT_REASON_NO_DECISION),
+            "Merge paused: This PR needs an approving review before it can merge.",
+            "Merge: approval required",
+            "approving review",
+        ),
+        (
+            Some(boss_protocol::MERGE_INTENT_REASON_NO_DECISION),
+            "Merge paused: automatic PR repairs are disabled. Fix the PR, then merge again.",
+            "Merge: paused",
+            "repairs are disabled",
+        ),
+        (
+            Some(boss_protocol::MERGE_INTENT_REASON_NO_DECISION),
+            "Merge paused: GitHub still reports pending checks after they passed. Check the PR on GitHub, then merge again.",
+            "Merge: paused",
+            "pending checks",
+        ),
+        (
+            Some(boss_protocol::MERGE_INTENT_REASON_NO_DECISION),
+            "Merge cancelled: conflict resolution was stopped manually.",
+            "Merge: paused",
+            "Conflict resolution was stopped manually.",
+        ),
+        (
+            Some(boss_protocol::MERGE_INTENT_REASON_NO_DECISION),
+            "Merge paused: the CI-fix budget is spent and required checks still fail. Review the failing checks before merging again.",
+            "Merge: paused",
+            "Automatic CI repairs reached their limit",
+        ),
+        (
+            Some(MERGE_INTENT_REASON_REMERGE_LIMIT),
+            "Review before merging again: the merge was requested again automatically 3 times on the same head and has not completed.",
+            "Merge: paused",
+            "retried the merge automatically",
+        ),
+    ];
+
+    for (reason, raw_detail, expected_summary, expected_fragment) in cases {
+        let mut task = card();
+        intent_with(&mut task, "needs_review", reason, Some(raw_detail), Some("abc1234"));
+        let result = resolve(&task, None);
+        assert_eq!(result.summary, expected_summary, "{raw_detail}");
+        assert!(
+            result.detail.contains(expected_fragment),
+            "{raw_detail}: got {:?}",
+            result.detail
+        );
+        assert!(
+            !result.detail.contains("Review these changes"),
+            "{raw_detail}: unexpectedly appended review instruction in {:?}",
+            result.detail
+        );
+        assert!(
+            !result.detail.contains("Merge paused:") && !result.detail.contains("Merge cancelled:"),
+            "{raw_detail}: kept raw prefix in {:?}",
+            result.detail
+        );
+        assert!(
+            result.detail.matches("merge again").count() <= 1,
+            "{raw_detail}: emitted duplicate merge-again instructions in {:?}",
+            result.detail
+        );
+    }
+}
+
+#[test]
+fn required_human_approval_is_shown_with_and_without_active_request() {
+    let mut task = card();
+    task.pr_mergeable_state = Some("mergeable".into());
+    task.review_required_state = Some("required".into());
+    task.review_required_detail = Some(r#"["alice","bob"]"#.into());
+
+    let unrequested = resolve(&task, None);
+    assert_eq!(unrequested.summary, "Merge: approval required");
+    assert_eq!(unrequested.tone, "attention");
+    assert!(unrequested.detail.contains("alice, bob"));
+    assert!(unrequested.detail.contains("request the merge when ready"));
+
+    intent(&mut task, "active", None);
+    let requested = resolve(&task, None);
+    assert_eq!(requested.summary, "Merge: approval required");
+    assert_eq!(requested.tone, "attention");
+    assert!(requested.detail.contains("alice, bob"));
+    assert!(
+        requested
+            .detail
+            .contains("remains active and will continue once approved")
+    );
+
+    task.review_required_detail = None;
+    let unnamed = resolve(&task, None);
+    assert_eq!(unnamed.summary, "Merge: approval required");
+    assert!(unnamed.detail.contains("approving review"));
+}
+
+#[test]
+fn stale_ended_intent_covered_by_newer_clean_review_falls_through_to_current_state() {
+    for status in ["needs_review", "lapsed"] {
+        let mut task = card();
+        task.pr_mergeable_state = Some("mergeable".into());
+        task.last_reviewed_sha = Some("new5678".into());
+        task.ai_review_state = Some(crate::AI_REVIEW_STATE_REVIEWED_ALL_CLEAR.into());
+        intent_with(
+            &mut task,
+            status,
+            Some(MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION),
+            Some("Review before merging again: the PR changed without an automatic fix (old0000 → old1234)."),
+            Some("old1234"),
+        );
+
+        let result = resolve(&task, None);
+        assert_eq!(
+            result.summary, "Merge: no conflicts",
+            "status={status} should be suppressed when newer head has clean review"
+        );
+
+        // Control: when the newer head has not been reviewed yet, keep the ended intent.
+        task.ai_review_state = Some("stale".into());
+        let unsuppressed = resolve(&task, None);
+        assert_ne!(
+            unsuppressed.summary, "Merge: no conflicts",
+            "status={status} should stay visible while newer head is unreviewed"
+        );
+    }
 }
