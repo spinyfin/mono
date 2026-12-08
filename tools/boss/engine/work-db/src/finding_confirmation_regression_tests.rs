@@ -4,8 +4,42 @@ use crate::finding_dispositions::tests::fixture_for_review;
 use boss_pr_review::ReviewFindingResolution;
 use boss_protocol::{
     FindingDispositionProposalPayload, OperatorAnswer, OperatorAnswerType, OperatorChoiceOption, OperatorQuestion,
-    ProposalKind,
+    ProposalKind, ProposalState,
 };
+
+#[test]
+fn infrastructure_blocker_can_end_a_run_without_confirming_rejected_findings() {
+    let review = medium_findings(1);
+    let (db, task, execution, _) = fixture_for_review("infra-blocked", &review);
+    dispose(&db, &task, &execution, "f_1", FindingDisposition::AlreadyHandled).unwrap();
+    assert!(!triggered(&db, &task).is_empty());
+    assert!(run_done(&db, &task, &execution, RunDoneOutcome::Blocked, None).is_err());
+    let payload = serde_json::json!({
+        "outcome": "blocked", "summary": "Could not rebase to verify the review",
+        "blocked_command_evidence": {
+            "command": "cube workspace local-rebase --pr 42 --json",
+            "exit_code": 255, "output": "The lock for the packed-ref file could not be obtained"
+        }
+    });
+    let result = db
+        .submit_worker_proposal(SubmitWorkerProposalInput {
+            execution_id: &execution,
+            work_item_id: &task,
+            kind: ProposalKind::RunDone,
+            payload_json: &payload.to_string(),
+            idempotency_key: "infra-blocked",
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        result.proposal.state,
+        ProposalState::Applied,
+        "{:?}",
+        result.proposal.decision_reason
+    );
+    assert!(!owed_rejections(&db.connect().unwrap(), &task).unwrap().0.is_empty());
+    assert!(run_done(&db, &task, &execution, RunDoneOutcome::Delivered, None).is_err());
+}
 
 fn resume_execution(db: &WorkDb, task: &str) -> String {
     let id = next_id("exec");

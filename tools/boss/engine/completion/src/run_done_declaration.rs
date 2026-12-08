@@ -804,13 +804,36 @@ impl WorkerCompletionHandler {
                 return StopOutcome::DbError;
             }
         };
+        let blocked_command = match self.work_db.execution_blocked_command_evidence(&execution.id) {
+            Ok(evidence) => evidence,
+            Err(err) => {
+                tracing::error!(execution_id = %execution.id, ?err, "failed to read blocked command");
+                return StopOutcome::DbError;
+            }
+        };
         let detail = format!(
             "Execution `{}` failed: worker declared it could not complete. The submitted \
              explanation is recorded on the task. This attempt will not be retried automatically.",
             execution.id
         );
+        let detail = blocked_command.as_ref().map_or(detail.clone(), |evidence| {
+            format!("{detail}\nVerification could not run:\n{}", evidence.detail())
+        });
+        if blocked_command.is_some()
+            && let Err(err) = self
+                .upsert_execution_attention(
+                    execution,
+                    RUN_DONE_BLOCKED_ATTENTION_KIND,
+                    "Verification blocked by a failed command",
+                    &detail,
+                )
+                .await
+        {
+            tracing::error!(execution_id = %execution.id, ?err, "failed to surface blocked verification");
+            return StopOutcome::DbError;
+        }
         let route_bare_blocked_to_gatekeeper =
-            question.is_none() && self.feature_flags.is_enabled("background_coordinator");
+            question.is_none() && blocked_command.is_none() && self.feature_flags.is_enabled("background_coordinator");
         if !self
             .finalize_worker_failure_or_question_with_gatekeeper(
                 execution,

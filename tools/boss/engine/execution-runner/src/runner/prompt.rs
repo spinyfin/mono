@@ -1120,11 +1120,11 @@ fn pr_terminal_directive(seam_enabled: bool, slim_worker_brief: bool) -> String 
     let cube = boss_engine_worker_bin::WORKER_CUBE_INVOCATION;
     let terminal = if seam_enabled && slim_worker_brief {
         format!(
-            "## Important: declaring done is your terminal act\nFinish everything, open or update the PR with `{cube} pr create` / `{cube} pr update`, then call `{boss} propose done` as your last tool call (see \"Declaring your run finished\" below).\n"
+            "## Important: declaring done is your terminal act\nFor a delivered outcome, finish everything and open or update the PR with `{cube} pr create` / `{cube} pr update`, then call `{boss} propose done` as your last tool call (see \"Declaring your run finished\" below).\n"
         )
     } else if seam_enabled {
         format!(
-            "## Important: declaring done is your terminal act\nFinish everything, open or update the PR with `{cube} pr create` / `{cube} pr update`, then call `{boss} propose done` as your last tool call. An accepted declaration ends the run immediately, before you see its response; PR creation/update still gives you a turn to declare. Never declare before pushing.\n"
+            "## Important: declaring done is your terminal act\nFor a delivered outcome, finish everything and open or update the PR with `{cube} pr create` / `{cube} pr update`, then call `{boss} propose done` as your last tool call. An accepted declaration ends the run immediately, before you see its response; PR creation/update still gives you a turn to declare. Push code before declaring delivered; a blocked declaration needs no push.\n"
         )
     } else {
         format!(
@@ -2043,9 +2043,9 @@ Write a JSON evidence file, for example `/tmp/queue-ci-evidence.json`:
   }}]
 }}
 ```
-For a failing lint job (the captured check name's last `/` segment is the Buildkite job label), record `checkleft run` and its output as that job's verification command. Include every failing check name and job URL and every required build/test invocation. Only successful verification of this tree permits a terminal declaration. The engine rejects missing, incomplete, wrong-queue or failing evidence every time; repeating the declaration does not waive the gate. Do not classify from green PR-head checks, hand resubmission back to someone else, or use branch-CI noop/retrigger shortcuts for this queue failure. `engine ci classify` requires `--queue-ci-evidence-file` for every class except `tractable`; `tractable` is metadata and can be recorded before verification.
+For a failing lint job (the captured check name's last `/` segment is the Buildkite job label), record `checkleft run` and its output as that job's verification command. Include every failing check name and job URL and every required build/test invocation. Only successful verification of this tree permits a completion claim. The engine rejects missing, incomplete, wrong-queue or failing evidence every time; repeating the declaration does not waive the gate. Do not classify from green PR-head checks, hand resubmission back to someone else, or use branch-CI noop/retrigger shortcuts for this queue failure. `engine ci classify` requires `--queue-ci-evidence-file` for every class except `tractable`; `tractable` is metadata and can be recorded before verification.
 
-If verification passed but a genuine external blocker prevents recovery, both `"$BOSS_BIN" engine ci mark-failed --attempt-id <attempt> --reason <reason> --queue-ci-evidence-file /tmp/queue-ci-evidence.json` and `"$BOSS_BIN" propose done --outcome blocked --summary <reason> --queue-ci-evidence-file /tmp/queue-ci-evidence.json` require that evidence. State the main SHA, targets and results in the summary too. An unsatisfied gate must stay loud; do not claim completion.
+If an infrastructure command prevents verification, write JSON with its exact `command`, nonzero `exit_code`, and full error `output`; submit `"$BOSS_BIN" propose done --outcome blocked --summary <reason> --blocked-command-evidence-file <path>`. If resolving the remaining failure needs a human decision (including a file-count split, prerequisite, or check-relaxation approval), submit `propose done --outcome blocked` with the appropriate question/prerequisite flags. Neither blocked path needs successful queue verification; both end the run and surface the problem without claiming recovery. A `[blocked]` marker does not end the run. Successful completion and `engine ci mark-failed` still require `--queue-ci-evidence-file`. State the main SHA, targets and results when verification passed.
 "#
     ));
     if attempt.failure_kind.as_deref() == Some("merge_queue_rebounce") {

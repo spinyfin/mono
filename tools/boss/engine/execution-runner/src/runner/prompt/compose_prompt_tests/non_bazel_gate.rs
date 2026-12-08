@@ -533,9 +533,9 @@ fn non_bazel_ci_prompts_offer_evidence_unavailable_escalation() {
         assert!(prompt.contains("BOSS_CI_VERIFICATION.json"));
         assert!(prompt.contains("npm/pnpm/yarn invocation"));
         assert!(prompt.contains("`checkleft run` for a lint job"));
-        assert!(prompt.contains("propose blocked --reason"));
+        assert!(prompt.contains("--blocked-command-evidence-file"));
         assert!(prompt.contains("[blocked] reason="));
-        assert!(prompt.contains("Do not use `propose done --outcome blocked`"));
+        assert!(prompt.contains("These terminal declarations release the slot and lease"));
         assert!(prompt.contains("undeclared commands") || prompt.contains("are rejected"));
     }
 }

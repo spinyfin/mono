@@ -971,6 +971,27 @@ impl WorkDb {
         }
     }
 
+    /// Exact failed command retained with the accepted terminal declaration.
+    pub fn execution_blocked_command_evidence(
+        &self,
+        execution_id: &str,
+    ) -> Result<Option<boss_protocol::BlockedCommandEvidence>> {
+        let conn = self.connect()?;
+        let value: Option<String> = conn
+            .query_row(
+                "SELECT json_extract(payload_json, '$.blocked_command_evidence')
+             FROM worker_proposals WHERE execution_id = ?1 AND kind = 'run_done' AND state = 'applied'
+             ORDER BY rowid DESC LIMIT 1",
+                [execution_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        value
+            .map(|value| serde_json::from_str(&value).map_err(Into::into))
+            .transpose()
+    }
+
     /// Read the `superseded_by` PR reference from this execution's latest
     /// applied `run_done` proposal, if any.
     pub fn execution_run_done_superseded_by(&self, execution_id: &str) -> Result<Option<String>> {

@@ -596,9 +596,8 @@ pub enum RunDoneOutcome {
     /// The run is over without delivering: the worker cannot proceed. This
     /// is a *terminal* declaration, distinct from
     /// [`ProposalKind::Blocked`], which pauses a run that is still live —
-    /// a worker that is stopping for good after being blocked declares
-    /// both, and the pair is what tells the engine "the blocker is why
-    /// this run is finished" rather than "wake me when it clears".
+    /// a worker that is stopping declares this outcome with its blocker
+    /// or decision request. No companion live-run signal is required.
     Blocked,
 }
 
@@ -668,6 +667,33 @@ pub struct RunDoneProposalPayload {
     /// or when declaring `delivered` after closing it with approval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub superseded_by: Option<String>,
+}
+
+/// Exact failed command preventing a terminal run from producing required evidence.
+/// Carried beside the run-done payload, like its progression criterion.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BlockedCommandEvidence {
+    pub command: String,
+    pub exit_code: i32,
+    pub output: String,
+}
+
+impl BlockedCommandEvidence {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.command.trim().is_empty() || self.output.trim().is_empty() || self.exit_code == 0 {
+            return Err(
+                "blocked command evidence requires the exact failed command, nonzero exit_code and error output".into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn detail(&self) -> String {
+        format!(
+            "Command: {}\nExit code: {}\nError output:\n{}",
+            self.command, self.exit_code, self.output
+        )
+    }
 }
 
 /// Payload for [`ProposalKind::Wait`]. Auto-applies to a time-bounded

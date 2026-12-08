@@ -4,6 +4,34 @@ use super::*;
 use crate::{Cli, Commands, commands::TaskCommand};
 
 #[test]
+fn done_retains_exact_failed_command_from_evidence_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("blocked.json");
+    let evidence = serde_json::json!({
+        "command": "cube workspace local-rebase --pr 42 --json",
+        "exit_code": 255, "output": "packed-refs lock could not be obtained\nretry failed"
+    });
+    std::fs::write(&path, evidence.to_string()).unwrap();
+    let cli = Cli::try_parse_from([
+        "boss",
+        "propose",
+        "done",
+        "--outcome",
+        "blocked",
+        "--summary",
+        "Rebase failed",
+        "--blocked-command-evidence-file",
+        path.to_str().unwrap(),
+    ])
+    .unwrap();
+    let Commands::Propose(args) = cli.command else {
+        panic!("expected propose")
+    };
+    let (_, payload, _) = payload_for(args.command.unwrap()).unwrap();
+    assert_eq!(payload["blocked_command_evidence"], evidence);
+}
+
+#[test]
 fn operator_question_flags_require_a_complete_question_and_typed_answer() {
     let base = [
         "boss",
