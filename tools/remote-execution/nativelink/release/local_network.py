@@ -86,6 +86,8 @@ def default_scan_roots(binary, home):
         # Release locations recorded below may sit outside the roots above.
         worker / "releases",
         worker / "release-snapshots",
+        worker / "network-comparison",
+        home / "nativelink-src/bazel-bin/nativelink",
     ]
     state_path = worker / "release-state.json"
     if state_path.exists():
@@ -95,7 +97,7 @@ def default_scan_roots(binary, home):
         rollback = state.get("bootstrap_rollback") or {}
         if rollback.get("snapshot"):
             roots.append(Path(rollback["snapshot"]))
-    roots.extend((home / ".cache/nativelink-release").glob("*/bazel-bin"))
+    roots.extend((home / ".cache/nativelink-release").glob("*/*/bazel-bin/nativelink"))
     resolved = []
     seen = set()
     for root in roots:

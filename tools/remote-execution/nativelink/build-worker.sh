@@ -339,7 +339,12 @@ echo "--- [build-worker] building and running the tests that cover the patches"
 mkdir -p "$out"
 stage="$(mktemp -d "$out/.build.XXXXXX")"
 stamped_developer_id=0
+stamped_output_present=0
 cleanup() {
+  if [[ "$stamped_output_present" == 1 ]]; then
+    rm -f "$src/bazel-bin/nativelink"
+    stamped_output_present=0
+  fi
   if [[ "$stamped_developer_id" == 1 ]]; then
     restore_developer_id
     stamped_developer_id=0
@@ -367,6 +372,7 @@ if [[ "$platform" == "Darwin" ]]; then
   echo "--- [build-worker] rebuilding the Developer ID variant with a distinct LC_UUID"
   stamp_developer_id
   stamped_developer_id=1
+  stamped_output_present=1
   (
     cd "$src"
     unset BOSS_DEVELOPER_ID_P12_BASE64 BOSS_DEVELOPER_ID_P12_PASSWORD
@@ -376,6 +382,10 @@ if [[ "$platform" == "Darwin" ]]; then
   restore_developer_id
   stamped_developer_id=0
   install -m 755 "$src/bazel-bin/nativelink" "$stage/nativelink"
+  # Remove the unsigned stamped output from bazel-bin so it cannot collide with
+  # the signed release's LC_UUID if this Mac is also a worker.
+  rm -f "$src/bazel-bin/nativelink"
+  stamped_output_present=0
   reported="$("$stage/nativelink" --version)"
   [[ "$reported" == "nativelink ${reported_version}" ]] ||
     die "the signed variant reports '${reported}', expected 'nativelink ${reported_version}'"

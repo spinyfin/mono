@@ -160,6 +160,7 @@ class MachOUuidTests(unittest.TestCase):
         self.assertNotIn('#[link_section = "__DATA,__nlsign"]', script)
         self.assertIn("nativelink.rs.pre-stamp", script)
         self.assertIn("leftover Developer ID stamp", script)
+        self.assertIn('rm -f "$src/bazel-bin/nativelink"', script)
         self.assertNotIn('git -C "$src" checkout -- src/bin/nativelink.rs', script)
 
     def test_developer_id_stamp_compiles_with_edition_2024(self):
