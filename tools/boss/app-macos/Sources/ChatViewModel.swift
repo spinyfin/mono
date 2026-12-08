@@ -162,7 +162,9 @@ final class ChatViewModel: ObservableObject {
     }
     /// Open `deferred_scope` attention items keyed by product id. See
     /// `ChatViewModel+DeferredScope.swift`.
-    @Published var deferredScopeAttentionsByProductID: [String: [DeferredScopeAttention]] = [:]
+    @Published var deferredScopeAttentionsByProductID: [String: [DeferredScopeAttention]] = [:] {
+        didSet { cachedDeferredScopeAttentions = nil }
+    }
     /// Attention item ids for which `accept_deferred_scope_attention` or
     /// `create_task_from_deferred_scope_attention` has been sent but neither
     /// the success push (`attentionItemUpdated`/`attentionItemConverted`) nor
@@ -1383,6 +1385,8 @@ final class ChatViewModel: ObservableObject {
     /// Full invalidation drops this; a same-bucket single-item update patches
     /// the entry in place via `patchTaskIndex(with:)` instead.
     var taskIndexByID: [String: WorkTask]?
+    var cachedDeferredWorkIndex: DeferredWorkIndex?
+    var cachedDeferredScopeAttentions: [String: [String: [DeferredScopeAttention]]]?
     /// Backing storage for the `dependencyPrereqsByTaskID` / `gatingPrereqsByTaskID`
     /// accessors (in ChatViewModel+Dependencies). `nil` means "invalidated —
     /// rebuild on next read". Rebuilt lazily so a burst of engine events during
@@ -1461,8 +1465,10 @@ final class ChatViewModel: ObservableObject {
         }
         if keys.contains(.taskIndex) {
             taskIndexByID = nil
+            cachedDeferredWorkIndex = nil
         }
         if keys.contains(.dependencies) {
+            cachedDeferredWorkIndex = nil
             cachedDependencyPrereqs = nil
             cachedGatingPrereqs = nil
         }
@@ -1476,6 +1482,7 @@ final class ChatViewModel: ObservableObject {
     /// the index has not been built yet (lazy rebuild will pick up the new
     /// row). Call only when bucket membership is unchanged.
     func patchTaskIndex(with task: WorkTask) {
+        cachedDeferredWorkIndex = nil
         guard taskIndexByID != nil else { return }
         taskIndexByID?[task.id] = task
     }
