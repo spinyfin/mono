@@ -298,6 +298,10 @@ pub fn write_shell_environment(bin_dir: &Path) -> io::Result<PathBuf> {
 /// `export PATH`. The prepend does not depend on whether
 /// `<bin>.defaults/checkleft` exists; that directory is only appended onto
 /// `BOSS_WORKER_TOOL_PATH` when the default-mode launcher is present.
+/// Also clears Bazel's `BUILD_WORKING_DIRECTORY` and `BUILD_WORKSPACE_DIRECTORY`
+/// variables inherited from a `bazel run`-launched engine so tools like
+/// `checkleft` resolve the worker's own leased checkout instead of the engine's
+/// Bazel checkout across every driver's worker panes.
 pub fn shell_environment_clause(bin_dir: &Path) -> String {
     let dir = environment_dir(bin_dir);
     let defaults = defaults_bin_dir(bin_dir);
@@ -314,7 +318,7 @@ pub fn shell_environment_clause(bin_dir: &Path) -> String {
         )
     };
     format!(
-        "export BOSS_WORKER_TOOL_PATH={tool_path}; export PATH=\"$BOSS_WORKER_TOOL_PATH:$PATH\"; export BASH_ENV={}; export ZDOTDIR={}; ",
+        "unset BUILD_WORKING_DIRECTORY BUILD_WORKSPACE_DIRECTORY; export BOSS_WORKER_TOOL_PATH={tool_path}; export PATH=\"$BOSS_WORKER_TOOL_PATH:$PATH\"; export BASH_ENV={}; export ZDOTDIR={}; ",
         sh_quote(&dir.join("bash-env").to_string_lossy()),
         sh_quote(&dir.to_string_lossy()),
     )
@@ -538,5 +542,24 @@ mod tests {
             with_defaults.contains(&sh_quote(&defaults.to_string_lossy())),
             "defaults dir must still join BOSS_WORKER_TOOL_PATH: {with_defaults}"
         );
+    }
+
+    #[test]
+    fn shell_environment_clause_clears_inherited_bazel_run_directory_vars() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("worker-bin");
+        write_shell_environment(&bin).unwrap();
+        let script = format!(
+            "{}printf '%s|%s' \"${{BUILD_WORKING_DIRECTORY:-unset}}\" \"${{BUILD_WORKSPACE_DIRECTORY:-unset}}\"",
+            shell_environment_clause(&bin),
+        );
+        let result = Command::new("/bin/sh")
+            .env("BUILD_WORKING_DIRECTORY", "/outer/mono")
+            .env("BUILD_WORKSPACE_DIRECTORY", "/outer/mono")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(String::from_utf8(result.stdout).unwrap(), "unset|unset");
     }
 }

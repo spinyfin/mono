@@ -196,24 +196,80 @@ pub async fn discover_remote_driver_capabilities(transport: &impl RemoteRunner) 
 /// Probe registered driver binaries on the local host (same vocabulary as
 /// the remote probe). Used by local auto-capability refresh.
 pub fn discover_local_driver_capabilities() -> Vec<String> {
-    discover_local_driver_capabilities_with(local_command_on_path)
+    discover_local_driver_capabilities_with(local_driver_available)
 }
 
-fn discover_local_driver_capabilities_with(path_lookup: impl Fn(&str) -> bool) -> Vec<String> {
+fn discover_local_driver_capabilities_with(lookup: impl Fn(&str) -> bool) -> Vec<String> {
     let mut caps = Vec::new();
     for (slug, binary) in registered_driver_binaries() {
-        if path_lookup(binary) {
+        if lookup(binary) {
             caps.push(driver_capability(slug));
         } else {
             tracing::debug!(
                 driver = slug,
                 binary,
-                "host_capability_probe: local driver binary not on PATH"
+                "host_capability_probe: local driver binary not available"
             );
         }
     }
     caps.push(DRIVERS_PROBED_CAPABILITY.to_owned());
     caps
+}
+
+fn local_driver_override_path(binary: &str) -> Option<std::path::PathBuf> {
+    if binary == "agy" {
+        return std::env::var_os(crate::driver::agy::AGY_BIN_ENV)
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from);
+    }
+    None
+}
+
+pub(crate) fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Check whether `binary` is locally runnable, honouring explicit driver binary
+/// overrides (such as `BOSS_AGY_BIN`, which both `agy` and `agy-3p` launch by
+/// absolute path without consulting the pane login shell's `PATH`).
+///
+/// When an override is set, it is authoritative: a missing or non-executable
+/// override reports unavailable rather than falling back to `PATH`, matching
+/// `resolve_agy_binary`.
+fn local_driver_available(binary: &str) -> bool {
+    local_driver_available_with(binary, local_driver_override_path, local_command_on_path)
+}
+
+fn local_driver_available_with(
+    binary: &str,
+    override_path: impl Fn(&str) -> Option<std::path::PathBuf>,
+    path_lookup: impl Fn(&str) -> bool,
+) -> bool {
+    if let Some(path) = override_path(binary) {
+        let found = is_executable_file(&path);
+        tracing::info!(
+            %binary,
+            found,
+            override_path = %path.display(),
+            "host_capability_probe: local driver override checked",
+        );
+        return found;
+    }
+    path_lookup(binary)
 }
 
 /// Run a probe that is expected to print one line, returning `None` when it
@@ -488,6 +544,40 @@ mod tests {
     fn local_driver_probe_does_not_fabricate_missing_drivers() {
         let caps = discover_local_driver_capabilities_with(|_| false);
         assert_eq!(caps, vec![DRIVERS_PROBED_CAPABILITY.to_owned()]);
+    }
+
+    #[test]
+    fn local_driver_override_satisfies_both_agy_and_agy_3p_without_path_hit() {
+        let temp = tempfile::tempdir().unwrap();
+        let agy_bin = temp.path().join("agy");
+        fs::write(&agy_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&agy_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let caps = discover_local_driver_capabilities_with(|binary| {
+            local_driver_available_with(binary, |b| (b == "agy").then(|| agy_bin.clone()), |_| false)
+        });
+        assert!(caps.contains(&"driver=agy".to_owned()), "got {caps:?}");
+        assert!(caps.contains(&"driver=agy-3p".to_owned()), "got {caps:?}");
+        assert!(!caps.contains(&"driver=claude".to_owned()), "got {caps:?}");
+        assert!(caps.contains(&DRIVERS_PROBED_CAPABILITY.to_owned()), "got {caps:?}");
+    }
+
+    #[test]
+    fn missing_or_non_executable_override_does_not_fall_back_to_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let non_exec = temp.path().join("agy-non-exec");
+        fs::write(&non_exec, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+        let missing = temp.path().join("does-not-exist");
+
+        for bad in [&non_exec, &missing] {
+            let caps = discover_local_driver_capabilities_with(|binary| {
+                local_driver_available_with(binary, |b| (b == "agy").then(|| bad.clone()), |_| true)
+            });
+            assert!(!caps.contains(&"driver=agy".to_owned()), "bad={bad:?}, got {caps:?}");
+            assert!(!caps.contains(&"driver=agy-3p".to_owned()), "bad={bad:?}, got {caps:?}");
+            assert!(caps.contains(&"driver=claude".to_owned()), "bad={bad:?}, got {caps:?}");
+        }
     }
 
     #[test]

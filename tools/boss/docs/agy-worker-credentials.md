@@ -7,6 +7,14 @@ including model probes and quota queries, sets
 only its own token file. The login-keychain bridge remains available for
 host tools; agy no longer uses it for worker authentication.
 
+Both Antigravity driver slugs — `agy` (Gemini quota group) and `agy-3p`
+(Claude/GPT quota group) — share this exact authentication path: the same
+`agy` binary, host login account, credential owner lock, per-run private
+token lifecycle, and `credential-files-{provisioned,after-probe,teardown}.json`
+control-directory inventories. Separate quota groups do not imply separate
+logins: a missing, expired, or revoked host Antigravity credential fails
+admission and `/usage` quota probes for both `agy` and `agy-3p`.
+
 ## Credential ownership
 
 A short-lived credential owner runs when a new home needs a seed. Its

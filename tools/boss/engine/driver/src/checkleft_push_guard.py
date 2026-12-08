@@ -354,9 +354,17 @@ def main():
         emit("approve")
 
     try:
+        # Clear Bazel's `bazel run` directory vars so checkleft checks `root`
+        # rather than an inherited engine checkout.
+        checkleft_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("BUILD_WORKING_DIRECTORY", "BUILD_WORKSPACE_DIRECTORY")
+        }
         proc = subprocess.run(
             checkleft_cmd + ["run"],
             cwd=root,
+            env=checkleft_env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

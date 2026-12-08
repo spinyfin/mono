@@ -20,6 +20,8 @@ use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+use crate::host_capability_probe::is_executable_file;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -565,10 +567,6 @@ fn resolve_executable_path(program: &str) -> Option<PathBuf> {
         }
     }
     None
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
 }
 
 fn ensure_executable(path: &Path, label: &str) -> Result<()> {

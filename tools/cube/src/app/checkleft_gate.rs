@@ -144,18 +144,24 @@ pub(super) fn run_checkleft_gate_impl(
         .collect();
     args.push("run".to_string());
     // Explicitly clear CHECKS_PR_DESCRIPTION rather than merely not-setting it
-    // when `pr_description` is `None`: without this, the subprocess would
-    // inherit whatever CHECKS_PR_DESCRIPTION happens to be set in cube's own
-    // environment (e.g. left over from a wrapper or an earlier step), silently
-    // overriding checkleft's own branch->PR lookup instead of falling through
-    // to it as documented.
+    // when `pr_description` is `None`: an inherited CHECKS_PR_DESCRIPTION in
+    // cube's environment would silently override checkleft's own branch->PR
+    // lookup. Also clear Bazel's `bazel run` directory variables because
+    // checkleft honours BUILD_WORKING_DIRECTORY over cwd, so an inherited
+    // variable (for example from a `bazel run`-launched Boss engine or
+    // wrapper) would silently run checkleft against a different checkout
+    // instead of `cwd`.
     let env = pr_description
         .map(|pr_description| vec![("CHECKS_PR_DESCRIPTION".to_string(), pr_description.to_string())])
         .unwrap_or_default();
     let env_remove: &[&str] = if pr_description.is_some() {
-        &[]
+        &["BUILD_WORKING_DIRECTORY", "BUILD_WORKSPACE_DIRECTORY"]
     } else {
-        &["CHECKS_PR_DESCRIPTION"]
+        &[
+            "CHECKS_PR_DESCRIPTION",
+            "BUILD_WORKING_DIRECTORY",
+            "BUILD_WORKSPACE_DIRECTORY",
+        ]
     };
     let invocation = CommandInvocation {
         cwd: cwd.to_path_buf(),

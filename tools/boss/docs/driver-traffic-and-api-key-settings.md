@@ -71,6 +71,60 @@ blocked. Work-kind capabilities and explicit pins can still restrict
 routing further than this global effective split; a pin still reaches a
 driver at 0%.
 
+## Enabling, observing, and rolling back `agy-3p`
+
+`agy-3p` ("Antigravity · Claude/GPT") ships at **0%** allocated traffic on fresh
+and upgraded installs. At 0%, allocated work never routes to it and Claude Code
+exhaustion does not spill over automatically; allocation snapshots record
+`agy-3p excluded: 0% share`.
+
+- **Pinning while at 0%.** Explicit task or product pins (`--driver agy-3p`)
+  reach `agy-3p` without funding the share. Standard reasoning selects Claude
+  Sonnet 5.5 (`claude-sonnet-5-5-{low,medium,high}` by effort). Because
+  `design_investigation_model` is intentionally unset for `agy-3p` in v1,
+  `--driver agy-3p --reasoning investigation` without `--model` is refused
+  fail-closed at spawn; select Claude Opus 5.5 explicitly with
+  `--driver agy-3p --model opus` (or an exact `claude-opus-5-5-{low,medium,high}`
+  id). PR reviews, automation triage, conflict resolution, and CI remediation
+  remain on their existing drivers regardless of share.
+- **Enabling (funding a share).** Raise the **Antigravity · Claude/GPT**
+  stepper in **Settings → Engine → Driver Traffic** (the Settings stepper
+  drains `claude`, then `codex`, then `grok`, then `agy` down to zero so all
+  five shares sum to 100%). From the CLI, read the current split first with
+  `bossctl dispatch traffic-split`, then apply a full five-driver split that
+  sums to 100 with
+  `bossctl dispatch traffic-split --set claude=...,codex=...,grok=...,agy=...,agy-3p=...`
+  (omitted drivers default to `0` and totals other than `100` are rejected).
+  Once both `claude` and `agy-3p` hold positive shares, effective routing
+  automatically redistributes `claude`'s share across the remaining available
+  funded drivers (including `agy-3p`) when `claude` is held for quota.
+- **Observing.**
+  - Effective split and 0% exclusions: `bossctl dispatch traffic-split --json`
+    and **Settings → Engine → Driver Traffic**.
+  - Quota windows and active holds: **Settings → Engine → Driver Quota**
+    (`agy-3p` row: `3p-weekly`, `3p-5h`) and `bossctl state --json`
+    (`quota_issues`). See [Antigravity provider quota](agy-driver-quota.md).
+  - Usage and estimates: `boss cost window --since 24h --usd`,
+    `boss cost rows --since 24h --group-by driver`, `boss cost task <id> --usd`, and the
+    **Token Usage** window (`agy-3p` has its own driver series; `cache_write`
+    remains `unknown` / `NULL`, and `--usd` shows a clearly labelled
+    API-equivalent `subscription_estimate`). See
+    [Per-run token usage](run-token-usage.md).
+  - Experiments: `boss cost experiment` keeps `agy-3p` as its own population
+    (`first launch on agy-3p`), separate from both `claude` and `agy`. See
+    [Token experiments](token-experiments.md).
+  - End-to-end acceptance runs and open caveats:
+    [Antigravity Claude/GPT acceptance ledger](designs/antigravity-claude-gpt-acceptance-ledger.md).
+- **Rolling back.** Set the share back to `0%` in **Settings → Engine → Driver
+  Traffic** (the Settings stepper returns the surplus to `claude`). From the
+  CLI, read the current split first with `bossctl dispatch traffic-split`, then
+  set `agy-3p=0` in a full `--set` split that sums to 100 — for example,
+  returning a `10%` share to `claude` from `claude=50,codex=30,grok=10,agy=0,agy-3p=10`:
+  `bossctl dispatch traffic-split --set claude=60,codex=30,grok=10,agy=0,agy-3p=0`.
+  Rollback takes effect immediately for subsequent and queued allocations
+  without an engine restart, leaves already-running workers undisturbed, and
+  preserves recorded usage, quota, and experiment history.
+
 ## Codex Sol model
 
 The **Sol for eligible Codex work** control beside Driver Traffic is an
