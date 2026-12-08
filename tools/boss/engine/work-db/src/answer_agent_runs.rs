@@ -297,6 +297,15 @@ impl WorkDb {
         let comment = query_comment(&tx, &run.comment_id)
             .map_err(SpokeWriteError::from_work)?
             .ok_or_else(|| SpokeWriteError::refused("comment is unknown"))?;
+        let proposed_edit = if application.is_some()
+            && comment.artifact_kind != "pr_review_guide"
+            && proposed_edit.is_some()
+        {
+            tracing::warn!(comment_id = %comment.id, "dropping a remote proposal on a non-guide comment; retaining answer");
+            None
+        } else {
+            proposed_edit
+        };
         let stored_proposal = proposed_edit
             .map(|proposal| new_stored_proposal(&comment, proposal))
             .transpose()

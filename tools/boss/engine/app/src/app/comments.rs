@@ -1642,6 +1642,9 @@ pub(super) async fn handle_comments_post_answer(ctx: Dispatch, req: FrontendRequ
 }
 
 mod proposed_edit;
+
+#[cfg(test)]
+mod proposed_edit_tests;
 pub(super) use proposed_edit::handle_comments_proposed_edit;
 
 pub(super) async fn handle_comments_update_anchor(ctx: Dispatch, req: FrontendRequest) {
@@ -1684,7 +1687,7 @@ mod tests {
     use super::*;
     use boss_protocol::{ANSWER_AGENT_RUN_STATUS_SUPERSEDED, COMMENT_STATUS_IN_REVISION, THREAD_ENTRY_KIND_ANSWER};
 
-    fn test_server_state() -> (Arc<ServerState>, tempfile::TempDir) {
+    pub(super) fn test_server_state() -> (Arc<ServerState>, tempfile::TempDir) {
         let temp = tempfile::tempdir().unwrap();
         let cfg = Arc::new(RuntimeConfig::from_parts(
             boss_engine_runtime::config::WorkConfig::builder()
@@ -1698,7 +1701,7 @@ mod tests {
         (state, temp)
     }
 
-    fn make_session_sink() -> Arc<SessionSink> {
+    pub(super) fn make_session_sink() -> Arc<SessionSink> {
         let (shutdown_tx, _shutdown_rx) = oneshot::channel::<()>();
         Arc::new(SessionSink::new(
             shutdown_tx,
@@ -1775,7 +1778,11 @@ mod tests {
         (comment.id, execution.id)
     }
 
-    fn dispatch_ctx(server_state: &Arc<ServerState>, work_db: &Arc<WorkDb>, sink: &Arc<SessionSink>) -> Dispatch {
+    pub(super) fn dispatch_ctx(
+        server_state: &Arc<ServerState>,
+        work_db: &Arc<WorkDb>,
+        sink: &Arc<SessionSink>,
+    ) -> Dispatch {
         Dispatch::builder()
             .server_state(server_state.clone())
             .work_db(work_db.clone())
@@ -2442,7 +2449,7 @@ mod tests {
     /// A review-guide question mid-answer — the reported surface. Returns
     /// `(series, comment_id, execution_id)`; the guide's PR is open, so the
     /// Revise PR path is live for the series.
-    fn seed_answering_guide_question(work_db: &Arc<WorkDb>) -> (String, String, String) {
+    pub(super) fn seed_answering_guide_question(work_db: &Arc<WorkDb>) -> (String, String, String) {
         let (_root, series, comment) = boss_engine_runtime::test_support::seed_published_guide_comment(
             work_db,
             9,

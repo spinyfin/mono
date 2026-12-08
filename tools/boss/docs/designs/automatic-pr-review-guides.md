@@ -461,8 +461,11 @@ The established guide rule applies to first approval after merge or closure: ret
 
 The comment thread renders the proposal below its answer. Approve as revision is one click; Edit then approve expands an inline instruction editor; Dismiss removes the actions after the engine confirms the state. Approved cards show revision status and an Open revision action. Superseded cards explain that a later conversation replaced the proposal. Errors use the existing work-error banner, with no modal. The feature is live on deployment for newly produced structured proposals; old prose-only answers are not converted retroactively.
 
-Implementation entry points (line references at introduction):
+Implementation entry points (line numbers as of this revision; they drift, so search by symbol):
 
-- Answer-agent task/output protocol: `tools/boss/engine/execution-runner/src/runner/answer_agent_prompt.rs`; reply ingestion: `tools/boss/engine/app/src/app/run_writes.rs`.
-- Existing comment classification and question dispatch: `tools/boss/engine/app/src/app/comments.rs`.
-- Existing comment-to-revision path: `tools/boss/engine/work-db/src/guide_feedback.rs`; proposal approval enters the same transaction through `revise_guide_pr_with_approval`.
+- Answer-agent task/output protocol: `compose_guide_answer_prompt` at `tools/boss/engine/execution-runner/src/runner/answer_agent_prompt.rs:160`.
+- Reply ingestion: `run_writes::answer_reply` at `tools/boss/engine/app/src/app/run_writes.rs:52`; reply apply and proposal storage: `WorkDb::apply_answer_agent_reply` at `tools/boss/engine/work-db/src/answer_agent_runs.rs:261`.
+- Existing comment classification and question dispatch: `spawn_comment_classifier` (`tools/boss/engine/app/src/app/comments.rs:93`) and `spawn_answer_agent` (`comments.rs:261`).
+- Existing comment-to-revision path: `WorkDb::revise_guide_pr_with_approval` at `tools/boss/engine/work-db/src/guide_feedback.rs:48`; proposal approval enters the same transaction.
+
+Proposal schema (v1, `ProposedEditInput`): `version` (required, must be `1`), `title` (required, non-empty), `instruction` (required, non-empty), `replacements` (optional list of `{path, old_text, new_text}`; `path` is a repository-relative file path with no `.`, `..` or empty segments, `old_text` is non-empty, and no (path, old_text) pair repeats). Size limits live in `boss_engine_proposal_validation::validate_proposed_edit`, which both the spoke gateway and the hub apply path call, so an invalid proposal is rejected to the agent before the reply is journaled.

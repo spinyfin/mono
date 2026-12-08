@@ -1,0 +1,224 @@
+//! Engine-level tests for the proposed-edit approve / dismiss handler.
+
+use super::tests::{dispatch_ctx, make_session_sink, seed_answering_guide_question};
+use super::*;
+
+// ── Proposed-edit approve / dismiss handler ─────────────────────────────
+
+fn guide_proposal() -> boss_protocol::ProposedEditInput {
+    boss_protocol::ProposedEditInput {
+        version: 1,
+        title: "Clarify retries".into(),
+        instruction: "Explain why the call retries three times.".into(),
+        replacements: Vec::new(),
+    }
+}
+
+/// An answered guide question carrying a `proposed` edit; returns the
+/// thread entry id.
+fn seed_answered_proposal(work_db: &Arc<WorkDb>) -> String {
+    let (_series, comment_id, execution_id) = seed_answering_guide_question(work_db);
+    work_db
+        .apply_answer_agent_reply(
+            &execution_id,
+            "Because of flaky upstreams.",
+            Some(guide_proposal()),
+            None,
+        )
+        .unwrap();
+    work_db.list_comment_thread_entries(&comment_id).unwrap()[0].id.clone()
+}
+
+fn proposal_state(work_db: &Arc<WorkDb>, entry_id: &str) -> boss_protocol::ProposedEditState {
+    let comment = work_db.comment_for_proposed_edit(entry_id).unwrap();
+    work_db.list_comment_thread_entries(&comment.id).unwrap()[0]
+        .proposed_edit
+        .as_ref()
+        .unwrap()
+        .state
+}
+
+fn task_rows(work_db: &Arc<WorkDb>) -> i64 {
+    work_db
+        .connect()
+        .unwrap()
+        .query_row("SELECT count(*) FROM tasks", [], |r| r.get(0))
+        .unwrap()
+}
+
+fn open_checker() -> Arc<dyn boss_work_db::PrStateChecker> {
+    Arc::new(boss_work_db::FakePrStateChecker::always(
+        boss_work_db::PrOpenState::Open,
+    ))
+}
+
+async fn approve(ctx: Dispatch, entry_id: &str) {
+    handle_proposed_edit_request(
+        ctx,
+        FrontendRequest::CommentsApproveEdit {
+            entry_id: entry_id.to_owned(),
+            instruction: None,
+        },
+    )
+    .await;
+}
+
+async fn handle_proposed_edit_request(ctx: Dispatch, req: FrontendRequest) {
+    proposed_edit::handle_comments_proposed_edit(ctx, req).await;
+}
+
+/// Subscribe a watcher session to every product's work topic.
+async fn watch_products(server_state: &Arc<ServerState>, work_db: &Arc<WorkDb>) -> Arc<SessionSink> {
+    let watcher = make_session_sink();
+    server_state
+        .topic_broker
+        .register_session("session-watcher", watcher.clone())
+        .await;
+    let topics: Vec<String> = work_db
+        .list_products()
+        .unwrap()
+        .iter()
+        .map(|p| work_product_topic(&p.id))
+        .collect();
+    server_state.topic_broker.subscribe("session-watcher", &topics).await;
+    watcher
+}
+
+async fn invalidated_items(watcher: &Arc<SessionSink>) -> Vec<String> {
+    watcher.close();
+    let mut ids = Vec::new();
+    while let Some(envelope) = watcher.next().await {
+        if let FrontendEvent::TopicEvent {
+            event: boss_protocol::TopicEventPayload::WorkInvalidated { item_ids, .. },
+            ..
+        } = envelope.payload
+        {
+            ids.extend(item_ids);
+        }
+    }
+    ids
+}
+
+#[tokio::test]
+async fn proposed_edit_actions_refuse_a_peer_outside_app_or_boss_authority() {
+    let (server_state, _dir) = crate::app::tests::test_server_state_with_pr_state_checker(open_checker());
+    let work_db = server_state.work_db.clone();
+    let entry_id = seed_answered_proposal(&work_db);
+    let baseline_tasks = task_rows(&work_db);
+    // With a Boss trust root registered, a caller without a verifiable pid is refused.
+    server_state.set_boss_pid(std::process::id() as libc::pid_t);
+    let sink = make_session_sink();
+    approve(dispatch_ctx(&server_state, &work_db, &sink), &entry_id).await;
+    let envelope = sink.next().await.expect("a response");
+    assert!(
+        matches!(envelope.payload, FrontendEvent::WorkError { ref message } if message.contains("authority")),
+        "got {:?}",
+        envelope.payload
+    );
+    assert_eq!(
+        proposal_state(&work_db, &entry_id),
+        boss_protocol::ProposedEditState::Proposed
+    );
+    assert_eq!(task_rows(&work_db), baseline_tasks);
+}
+
+#[tokio::test]
+async fn approving_a_proposal_creates_one_revision_and_a_repeat_returns_the_same_one() {
+    let (server_state, _dir) = crate::app::tests::test_server_state_with_pr_state_checker(open_checker());
+    let work_db = server_state.work_db.clone();
+    let entry_id = seed_answered_proposal(&work_db);
+    let watcher = watch_products(&server_state, &work_db).await;
+
+    let sink = make_session_sink();
+    approve(dispatch_ctx(&server_state, &work_db, &sink), &entry_id).await;
+    let envelope = sink.next().await.expect("a response");
+    assert!(
+        matches!(envelope.payload, FrontendEvent::CommentResult { .. }),
+        "got {:?}",
+        envelope.payload
+    );
+    assert_eq!(
+        proposal_state(&work_db, &entry_id),
+        boss_protocol::ProposedEditState::Approved
+    );
+    let tasks_after_first = task_rows(&work_db);
+    let first_items = invalidated_items(&watcher).await;
+    let revision_id = work_db
+        .list_comment_thread_entries(&work_db.comment_for_proposed_edit(&entry_id).unwrap().id)
+        .unwrap()[0]
+        .proposed_edit
+        .as_ref()
+        .unwrap()
+        .revision_id
+        .clone()
+        .expect("approval records the revision id");
+    assert!(
+        first_items.contains(&revision_id),
+        "invalidation must carry the revision id; got {first_items:?}"
+    );
+
+    let watcher = watch_products(&server_state, &work_db).await;
+    let sink = make_session_sink();
+    approve(dispatch_ctx(&server_state, &work_db, &sink), &entry_id).await;
+    let envelope = sink.next().await.expect("a response");
+    assert!(
+        matches!(envelope.payload, FrontendEvent::CommentResult { .. }),
+        "got {:?}",
+        envelope.payload
+    );
+    assert_eq!(
+        task_rows(&work_db),
+        tasks_after_first,
+        "a repeat approval must not create a task"
+    );
+    assert!(invalidated_items(&watcher).await.contains(&revision_id));
+}
+
+#[tokio::test]
+async fn approving_against_a_closed_pr_is_a_work_error_and_leaves_the_proposal_proposed() {
+    let checker: Arc<dyn boss_work_db::PrStateChecker> = Arc::new(boss_work_db::FakePrStateChecker::always(
+        boss_work_db::PrOpenState::ClosedUnmerged,
+    ));
+    let (server_state, _dir) = crate::app::tests::test_server_state_with_pr_state_checker(checker);
+    let work_db = server_state.work_db.clone();
+    let entry_id = seed_answered_proposal(&work_db);
+    let baseline_tasks = task_rows(&work_db);
+    let sink = make_session_sink();
+    approve(dispatch_ctx(&server_state, &work_db, &sink), &entry_id).await;
+    let envelope = sink.next().await.expect("a response");
+    assert!(
+        matches!(envelope.payload, FrontendEvent::WorkError { .. }),
+        "got {:?}",
+        envelope.payload
+    );
+    assert_eq!(
+        proposal_state(&work_db, &entry_id),
+        boss_protocol::ProposedEditState::Proposed
+    );
+    assert_eq!(task_rows(&work_db), baseline_tasks);
+}
+
+#[tokio::test]
+async fn dismissing_a_proposal_replies_with_the_comment_and_marks_it_dismissed() {
+    let (server_state, _dir) = crate::app::tests::test_server_state_with_pr_state_checker(open_checker());
+    let work_db = server_state.work_db.clone();
+    let entry_id = seed_answered_proposal(&work_db);
+    let sink = make_session_sink();
+    handle_proposed_edit_request(
+        dispatch_ctx(&server_state, &work_db, &sink),
+        FrontendRequest::CommentsDismissEdit {
+            entry_id: entry_id.clone(),
+        },
+    )
+    .await;
+    let envelope = sink.next().await.expect("a response");
+    assert!(
+        matches!(envelope.payload, FrontendEvent::CommentResult { .. }),
+        "got {:?}",
+        envelope.payload
+    );
+    assert_eq!(
+        proposal_state(&work_db, &entry_id),
+        boss_protocol::ProposedEditState::Dismissed
+    );
+}

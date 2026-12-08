@@ -82,6 +82,7 @@ struct AnswerProposedEdit: Codable, Equatable, Sendable {
     let state: String
     let revisionID: String?
     let revisionStatus: String?
+    var revisionProductID: String? = nil
 
     var canAct: Bool { state == "proposed" && proposal.version == 1 }
     var stateLabel: String {
@@ -98,5 +99,6 @@ struct AnswerProposedEdit: Codable, Equatable, Sendable {
         case proposal, state
         case revisionID = "revision_id"
         case revisionStatus = "revision_status"
+        case revisionProductID = "revision_product_id"
     }
 }

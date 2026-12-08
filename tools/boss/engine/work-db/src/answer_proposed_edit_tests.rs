@@ -156,6 +156,24 @@ fn invalid_or_misplaced_proposal_refuses_the_reply_and_leaves_the_run_running() 
             .is_err()
     );
     assert_eq!(db.get_answer_agent_run(&run).unwrap().unwrap().status, "running");
+    for _ in 0..2 {
+        db.apply_answer_agent_reply(
+            &execution.id,
+            "Retained prose",
+            Some(proposal()),
+            Some(SpokeWriteApplication {
+                key: "non-guide-reply",
+                host_id: "host-1",
+                contract: "answer-reply",
+            }),
+        )
+        .unwrap();
+    }
+    let entries = db.list_comment_thread_entries(&other.id).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].body, "Retained prose");
+    assert!(entries[0].proposed_edit.is_none());
+    assert_eq!(db.get_answer_agent_run(&run).unwrap().unwrap().status, "replied");
 }
 
 #[test]
@@ -242,6 +260,17 @@ fn approval_creates_one_revision_carrying_the_edited_instruction_and_is_idempote
     assert_eq!(approved.state, ProposedEditState::Approved);
     assert_eq!(approved.revision_id.as_deref(), Some(task_id.as_str()));
     assert!(approved.revision_status.is_some());
+    assert_eq!(approved.revision_product_id.as_deref(), Some(task.product_id.as_str()));
+    let raw: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT proposed_edit FROM comment_thread_entries WHERE id = ?1",
+            [&entry],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!raw.contains("revision_product_id"));
     assert_eq!(
         db.get_comment(&comment).unwrap().unwrap().revise_task_id.as_deref(),
         Some(task_id.as_str())
@@ -334,6 +363,7 @@ fn approval_does_not_replay_an_earlier_approved_instruction() {
             state: ProposedEditState::Approved,
             revision_id: Some(root),
             revision_status: None,
+            revision_product_id: None,
         },
     )
     .unwrap();

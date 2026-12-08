@@ -32,7 +32,7 @@ protocol CommentBackend: AnyObject {
     func postFollowup(commentId: String, body: String)
     func approveEdit(entryID: String, instruction: String?)
     func dismissEdit(entryID: String)
-    func revealRevision(_ id: String)
+    func revealRevision(_ id: String, productID: String?)
     /// The `[Revise]`-banner action: batch-address every unaddressed
     /// `revision` comment on the artifact.
     func reviseDoc(artifactKind: String, artifactId: String)
@@ -69,7 +69,7 @@ final class CommentEngineBridge: CommentBackend {
     var onSubmissionRejected: ((String) -> Void)?
     /// Told when a submission is accepted, so a stale "not saved" notice clears.
     var onSubmissionAccepted: (() -> Void)?
-    var onRevealRevision: ((String) -> Void)?
+    var onRevealRevision: ((String, String?) -> Void)?
 
     /// Active registrations keyed by the layer's identity. Weak layer refs so a
     /// closed viewer deallocates; stale entries are pruned lazily on routing.
@@ -232,7 +232,7 @@ final class CommentEngineBridge: CommentBackend {
         engine.sendCommentsDismissEdit(entryID: entryID)
     }
 
-    func revealRevision(_ id: String) { onRevealRevision?(id) }
+    func revealRevision(_ id: String, productID: String?) { onRevealRevision?(id, productID) }
 
     func postFollowup(commentId: String, body: String) {
         engine.sendCommentsPostFollowup(commentId: commentId, body: body, author: author)

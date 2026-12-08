@@ -117,9 +117,15 @@ pub(crate) fn list_comment_thread_entries_on(conn: &Connection, comment_id: &str
         if let Some(proposal) = &mut entry.proposed_edit
             && let Some(id) = &proposal.revision_id
         {
-            proposal.revision_status = conn
-                .query_row("SELECT status FROM tasks WHERE id = ?1", [id], |r| r.get(0))
+            let revision: Option<(String, String)> = conn
+                .query_row("SELECT status, product_id FROM tasks WHERE id = ?1", [id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
                 .optional()?;
+            if let Some((status, product_id)) = revision {
+                proposal.revision_status = Some(status);
+                proposal.revision_product_id = Some(product_id);
+            }
         }
     }
     Ok(entries)
@@ -134,9 +140,10 @@ pub(crate) fn load_entry(conn: &Connection, id: &str) -> Result<CommentThreadEnt
 }
 
 pub(crate) fn save_proposal(conn: &Connection, id: &str, proposal: &AnswerProposedEdit) -> Result<()> {
-    // `revision_status` is hydrated on read; never persist a stale copy.
+    // Revision status and product are hydrated on read; never persist stale copies.
     let mut stored = proposal.clone();
     stored.revision_status = None;
+    stored.revision_product_id = None;
     conn.execute(
         "UPDATE comment_thread_entries SET proposed_edit = ?2 WHERE id = ?1",
         params![id, serde_json::to_string(&stored)?],
@@ -146,45 +153,7 @@ pub(crate) fn save_proposal(conn: &Connection, id: &str, proposal: &AnswerPropos
 
 /// Bound proposal input and require unambiguous repository-relative replacements.
 pub(crate) fn validate_proposal(proposal: &ProposedEditInput) -> Result<()> {
-    use boss_engine_proposal_validation::{MAX_LONG_FIELD_CHARS, MAX_SHORT_FIELD_CHARS};
-
-    anyhow::ensure!(proposal.version == 1, "unsupported proposed edit version");
-    anyhow::ensure!(
-        !proposal.title.trim().is_empty() && !proposal.instruction.trim().is_empty(),
-        "proposal title and instruction must not be empty"
-    );
-    anyhow::ensure!(
-        proposal.title.len() <= MAX_SHORT_FIELD_CHARS && proposal.instruction.len() <= MAX_LONG_FIELD_CHARS,
-        "proposal title or instruction exceeds size limit"
-    );
-    anyhow::ensure!(proposal.replacements.len() <= 100, "too many replacements");
-    let mut replacements = std::collections::HashSet::new();
-    let mut total = proposal.title.len() + proposal.instruction.len();
-    for replacement in &proposal.replacements {
-        let path = &replacement.path;
-        anyhow::ensure!(
-            !path.trim().is_empty()
-                && path.len() <= MAX_SHORT_FIELD_CHARS
-                && !path.contains(['\\', ':', '\0'])
-                && path.split('/').all(|part| !matches!(part, "" | "." | "..")),
-            "replacement path must be a relative repository file path"
-        );
-        anyhow::ensure!(
-            !replacement.old_text.is_empty(),
-            "replacement old text must not be empty"
-        );
-        anyhow::ensure!(
-            replacement.old_text.len() <= MAX_LONG_FIELD_CHARS && replacement.new_text.len() <= MAX_LONG_FIELD_CHARS,
-            "replacement text exceeds size limit"
-        );
-        anyhow::ensure!(
-            replacements.insert((path, &replacement.old_text)),
-            "duplicate replacement for the same path and old text"
-        );
-        total += path.len() + replacement.old_text.len() + replacement.new_text.len();
-        anyhow::ensure!(total <= 1024 * 1024, "proposal exceeds total size limit");
-    }
-    Ok(())
+    boss_engine_proposal_validation::validate_proposed_edit(proposal).map_err(|e| anyhow::anyhow!(e))
 }
 
 /// Build a validated proposal for a review-guide question. A comment already
@@ -208,6 +177,7 @@ pub(crate) fn new_stored_proposal(
         state,
         revision_id: None,
         revision_status: None,
+        revision_product_id: None,
     })
 }
 
