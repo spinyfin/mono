@@ -269,19 +269,19 @@ private struct EngineConfigPane: View {
 /// The driver traffic split control in the "Engine" Settings tab: a
 /// proportional bar plus one stepper per driver.
 ///
-/// Four interdependent values that must total 100 do not decompose into
-/// four independent steppers: independent steppers would require manual
+/// Six interdependent values that must total 100 do not decompose into
+/// six independent steppers: independent steppers would require manual
 /// enforcement of the sum constraint. They are not modelled as independent
 /// here either: each stepper moves ONE share and
-/// `DriverTrafficSplit.adjusting(_:to:)` makes the other three absorb the
+/// `DriverTrafficSplit.adjusting(_:to:)` makes the other five absorb the
 /// difference (Claude gives way first — it is the engine's default driver,
 /// so it holds the traffic nobody has deliberately claimed). The sum
 /// invariant therefore holds at every intermediate step, which means:
 ///
 /// - there is no "apply" button and no rejected intermediate state;
 /// - every valid split is reachable by repeated single-share edits,
-///   including up to four drivers at 0 — raising a driver to 100 drains
-///   the other four to zero in donor order;
+///   including up to five shares at 0 — raising a driver to 100 drains
+///   the other five to zero in donor order;
 /// - the engine's hard "shares must sum to exactly 100" rejection is a
 ///   backstop against a hand-written RPC, not something this UI can trip.
 ///

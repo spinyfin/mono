@@ -1,9 +1,10 @@
 //! Six-way driver traffic allocation (experiment, configured through Settings).
 //!
-//! One persisted [`DriverTrafficSplit`] — five shares summing to exactly
+//! One persisted [`DriverTrafficSplit`] — six shares summing to exactly
 //! 100 — decides how work that dispatches on its own row's driver is divided
-//! between the `grok`, `claude`, `codex`, `agy`, and `agy-3p` drivers. This generalises the
-//! earlier single Codex percentage; see [`boss_protocol::DriverTrafficSplit`]
+//! among the `grok`, `claude`, `codex`, `agy`, `agy-3p`, and `kiro` shares.
+//! Kiro remains unregistered for dispatch. This generalises the earlier
+//! single Codex percentage; see [`boss_protocol::DriverTrafficSplit`]
 //! for why the split is modelled as explicit integers with a hard sum
 //! constraint rather than an implied remainder or normalised weights.
 //!
@@ -12,7 +13,7 @@
 //! dispatch capability gate, `CapabilityResolver::check_dispatch`, resolving
 //! the row's `TaskKind` **and** the execution's own `ExecutionKind` (see
 //! [`eligible_drivers_for`]) against each driver's declared `CapabilitySet` —
-//! which of the five drivers may run a work item of that kind, then keeps
+//! which registered drivers may run a work item of that kind, then keeps
 //! only drivers whose `launch_implemented()` bit is set, then renormalises
 //! over that subset ([`DriverTrafficSplit::driver_for_bucket_among`]).
 //! Eligibility is the capability gate ∩ `launch_implemented()`. A share of
@@ -412,7 +413,7 @@ impl WorkDb {
     /// Persist `split`, or fail without writing anything when it does not
     /// sum to exactly 100. Nothing is clamped, redistributed, or normalised
     /// — an invalid split is the caller's error to surface, and
-    /// all-four-zero is rejected by the same rule as every other bad total.
+    /// all-six-zero is rejected by the same rule as every other bad total.
     ///
     /// Takes effect on new allocations and prevents queued allocations to
     /// zero-share drivers from launching. Running workers are unaffected.

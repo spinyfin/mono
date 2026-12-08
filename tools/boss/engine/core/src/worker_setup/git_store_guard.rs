@@ -2,7 +2,7 @@
 //! (`boss-git-store-guard.py`) next to the worker settings file.
 //!
 //! The script itself lives in the driver crate
-//! ([`boss_engine_driver::git_store_guard`]) because all three drivers run
+//! ([`boss_engine_driver::git_store_guard`]) because the supported harnesses run
 //! the same bytes; this module only owns how the engine lays it on disk —
 //! content-addressed and write-once, exactly like the path guard and the
 //! checkleft push guard — so a Codex worker that attested one build's bytes

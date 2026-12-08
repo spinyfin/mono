@@ -107,7 +107,7 @@ pub(crate) fn guard_commands_with_path_env(
     }
 
     // 5. Reviewer static-analysis guard. The shared Claude command is run by
-    // Grok's adapter, so the three drivers enforce the same command policy.
+    // Grok's adapter and Antigravity, so these harnesses enforce the same command policy.
     if config.is_reviewer {
         out.push(Guard {
             command: REVIEWER_STATIC_ANALYSIS_GUARD_COMMAND.to_owned(),

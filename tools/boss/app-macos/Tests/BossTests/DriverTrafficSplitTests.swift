@@ -225,7 +225,7 @@ final class DriverTrafficSplitTests: XCTestCase {
         XCTAssertEqual(start.adjusting(.claude, to: 0), DriverTrafficSplit(grok: 40, claude: 0, codex: 60, agy: 0))
     }
 
-    /// A driver can be taken to 100, zeroing the other four in one edit.
+    /// A driver can be taken to 100, zeroing the other five in one edit.
     func testRaisingToOneHundredZeroesTheOthers() {
         for driver in DriverSlug.allCases {
             let split = DriverTrafficSplit(grok: 33, claude: 33, codex: 34, agy: 0).adjusting(driver, to: 100)
@@ -237,8 +237,8 @@ final class DriverTrafficSplitTests: XCTestCase {
         }
     }
 
-    /// Every valid split is reachable, and no step along the way is invalid.
-    /// Four single-share edits are enough for any target: Claude takes the
+    /// Every valid split with Kiro at zero is reachable without an invalid step.
+    /// Four single-share edits are enough for those targets: Claude takes the
     /// remainder after setting Grok, both Antigravity shares, and Codex.
     func testEveryValidSplitIsReachableWithoutAnInvalidIntermediate() {
         for grok in stride(from: 0, through: 100, by: 10) {

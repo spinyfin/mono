@@ -1,4 +1,4 @@
-//! Tests for five-way driver traffic allocation.
+//! Tests for six-way driver traffic allocation.
 //!
 //! The end-to-end cases deliberately go through `create_ready_chore_execution`
 //! (which funnels into `insert_execution`) rather than calling
@@ -731,8 +731,7 @@ fn automation_sourced_rows_use_live_pin_when_spilled_to_ordinary_worker() {
 /// A restricted eligible set holding no share at all is a loud failure, not
 /// a quiet fallback to the engine default: zero means zero, and the default
 /// driver may be exactly the one the kind refuses. Exercised through
-/// `allocate_among` because no real work item can produce a restricted set
-/// today — all three built-in drivers clear every kind's gate.
+/// `allocate_among` to isolate the zero-share error from the capability gate.
 #[test]
 fn allocation_fails_loudly_when_no_eligible_driver_holds_a_share() {
     let split = DriverTrafficSplit::new(0, 100, 0, 0);
@@ -1055,7 +1054,7 @@ fn a_driver_at_zero_receives_no_rows_end_to_end() {
     }
 }
 
-/// Four of five at zero: every eligible row goes to the funded registered driver.
+/// Five of six shares at zero: every eligible row goes to the funded registered driver.
 #[test]
 fn sole_funded_driver_receives_every_allocated_row() {
     for (split, expected) in [

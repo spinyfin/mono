@@ -1,7 +1,7 @@
 import Foundation
 
-/// The six drivers global traffic allocation distributes eligible dispatch
-/// between, in the order they occupy the engine's `[0, 100)` bucket line
+/// The six driver shares in global traffic allocation, in the order they
+/// occupy the engine's `[0, 100)` bucket line
 /// (`codex | claude | grok | agy | agy-3p | kiro`, low to high — see the engine's
 /// `work::driver_allocation`). The Settings bar and stepper list render in
 /// this order so the on-screen bar reads left to right as the same line the
@@ -35,7 +35,7 @@ enum DriverSlug: String, CaseIterable, Sendable {
 /// driver's share and the others absorb the difference, so the sum invariant
 /// holds by construction at every intermediate step. There is no "apply"
 /// button, no rejected intermediate, and every valid state — including any
-/// up to five drivers at zero — is reachable by repeated single-share
+/// up to five shares at zero — is reachable by repeated single-share
 /// edits.
 struct DriverTrafficSplit: Equatable, Sendable {
     var grok: Int

@@ -301,7 +301,7 @@ extension DriverQuotaReading {
         return nil
     }
 
-    /// The one shared formatter for all three drivers' reset instants, so a
+    /// The one shared formatter for the drivers' reset instants, so a
     /// provider-specific string never reaches this view — the engine
     /// normalises every driver's reading to `resets_at_epoch_s` at parse
     /// time, and this is the single place that turns it into text.
