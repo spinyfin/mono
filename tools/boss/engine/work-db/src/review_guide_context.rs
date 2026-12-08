@@ -231,7 +231,12 @@ impl WorkDb {
     fn post_merge_followup_context(&self, root: &Task) -> Result<Option<PostMergeReviewFollowup>> {
         let proposal_id = if let Some(id) = root.created_via.strip_prefix(CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX) {
             Some(id.to_owned())
-        } else if let Some(id) = root.created_via.strip_prefix(CREATED_VIA_PR_REVIEW_PREFIX) {
+        } else if let Some(id) = root
+            .created_via
+            .strip_prefix(CREATED_VIA_FOLLOWUP_PREFIX)
+            .or_else(|| root.created_via.strip_prefix(CREATED_VIA_ACCEPTED_PREFIX))
+            .or_else(|| root.created_via.strip_prefix(CREATED_VIA_PR_REVIEW_PREFIX))
+        {
             let conn = self.connect()?;
             let is_post_merge: bool = conn.query_row(
                 "SELECT EXISTS (
@@ -449,7 +454,9 @@ fn build_post_merge_findings(
                 && ((finding.id.is_some() && held.finding_id == finding.id)
                     || crate::review_scope_gate::finding_identity_key(&held.prior.file, &held.prior.title) == key)
         });
-        let (included, exclusion_reason) = if let Some(decision) = answers.get(&key) {
+        let (included, exclusion_reason) = if listed_here {
+            (true, None)
+        } else if let Some(decision) = answers.get(&key) {
             scope_decision_inclusion(conn, decision, listed_here, description_lists_findings)?
         } else if finding.scope_expanding {
             let reason = match finding.scope_reason.as_deref() {
@@ -463,14 +470,10 @@ fn build_post_merge_findings(
                 Some("excluded due to a prior standing scope rejection on this PR".to_owned()),
             )
         } else if description_lists_findings {
-            if listed_here {
-                (true, None)
-            } else {
-                (
-                    false,
-                    Some("not included in this follow-up's recorded findings".to_owned()),
-                )
-            }
+            (
+                false,
+                Some("not included in this follow-up's recorded findings".to_owned()),
+            )
         } else {
             (true, None)
         };
@@ -1093,6 +1096,86 @@ mod tests {
             by_id["f-open"].exclusion_reason.as_deref(),
             Some("awaiting scope-gate decision")
         );
+    }
+
+    #[test]
+    fn post_merge_scope_gate_followup_gets_origin_block_and_includes_listed_findings() {
+        let (_dir, db) = open_db();
+        let product_id = create_product(&db);
+        let origin = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(product_id.clone())
+                    .name("Merged origin")
+                    .description("Origin work.")
+                    .build(),
+            )
+            .unwrap();
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE tasks SET status = 'done', pr_url = 'https://github.com/acme/widget/pull/3910' WHERE id = ?1",
+                [&origin.id],
+            )
+            .unwrap();
+        }
+        let (batch, exec_id) = seed_post_merge_batch(&db, &origin.id, 3910);
+        let proposal_id = "prop_scope_followup_guide";
+        seed_post_merge_proposal(
+            &db,
+            &batch.id,
+            &exec_id,
+            proposal_id,
+            vec![scope_finding("f-follow", "Route notes migration", "src/notes.rs")],
+        );
+        insert_scope_decision(
+            &db,
+            &origin.id,
+            proposal_id,
+            "f-follow",
+            "src/notes.rs",
+            "Route notes migration",
+            "follow_up",
+        );
+        let followup = db
+            .create_review_findings_followup(
+                ReviewFindingsFollowupInsert::builder()
+                    .product_id(product_id)
+                    .name("Notes migration follow-up")
+                    .created_via(format!("{CREATED_VIA_FOLLOWUP_PREFIX}{proposal_id}"))
+                    .description(finding_description(
+                        "f-follow",
+                        "medium",
+                        "Route notes migration",
+                        "src/notes.rs",
+                    ))
+                    .chain_root_id(&origin.id)
+                    .build(),
+            )
+            .unwrap();
+
+        let context = db
+            .review_guide_task_context(&followup.id, "https://github.com/acme/widget/pull/3920", "head")
+            .unwrap();
+        let pm = context
+            .post_merge_review_followup
+            .as_ref()
+            .expect("scope-gate follow-up from a post-merge verdict must get origin context");
+        let origin_pr = pm.origin_pr.as_ref().expect("origin_pr must be populated");
+        assert_eq!(origin_pr.pr_number, Some(3910));
+        let review = pm.review.as_ref().expect("review must be populated");
+        assert_eq!(review.findings.len(), 1);
+        assert_eq!(review.findings[0].title, "Route notes migration");
+        assert!(
+            review.findings[0].included_in_followup,
+            "finding listed in this follow-up must be included, not labelled as routed elsewhere"
+        );
+        assert!(review.findings[0].exclusion_reason.is_none());
+        let rendered = boss_review_guide::render_guide_context(&context);
+        assert!(rendered.contains("#### Post-merge review follow-up origin"));
+        assert!(rendered.contains("- Merged original PR: #3910"));
+        assert!(rendered.contains("Route notes migration"));
+        assert!(!rendered.contains("routed to separate work"));
     }
 
     fn seed_post_merge_batch(db: &WorkDb, origin_id: &str, pr_number: i64) -> (boss_protocol::ReviewBatch, String) {
