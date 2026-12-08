@@ -247,7 +247,7 @@ extension ChatViewModel {
             }
             updateBoardLoad { $0.noteSnapshot(product.id) }
             applyDoneMetadata(doneMetadata, productID: product.id)
-            workErrorMessage = nil
+            if workErrorMessage != nil { workErrorMessage = nil }
             if doneMetadata.countsOnly {
                 finishDoneRevealLoad(productID: product.id)
                 finishPendingDoneReveal(productID: product.id)

@@ -46,7 +46,8 @@ extension ChatViewModel {
                 WorkBoardSection(id: section.id, title: section.title, items: replace(section.items),
                     isCollapsible: section.isCollapsible, defaultExpanded: section.defaultExpanded,
                     projectID: section.projectID, groupKey: section.groupKey,
-                    queueBannerText: section.queueBannerText, countLabel: section.countLabel)
+                    queueBannerText: section.queueBannerText, countLabel: section.countLabel,
+                    expandedOverride: section.expandedOverride, totalCount: section.totalCount)
             }
         }
         cachedNavigatorSections = nil
