@@ -1,6 +1,7 @@
 """LaunchAgent lifecycle tests; no live launchd or network access."""
 
 import contextlib
+import io
 import os
 from pathlib import Path
 import plistlib
@@ -34,6 +35,7 @@ class LocalNetworkTests(unittest.TestCase):
         stack.enter_context(patch.object(local_network, "launchctl", side_effect=self.launchctl))
         stack.enter_context(patch.object(local_network, "verify_unique_identity"))
         stack.enter_context(patch.object(local_network, "verify_grant"))
+        stack.enter_context(patch.object(local_network, "grant_developer_tools"))
 
     def launchctl(self, *args):
         self.calls.append(args)
@@ -182,6 +184,102 @@ class LocalNetworkTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "stale identifier"):
                 local_network.check(self.binary, host, grant=True)
             probe.assert_called_once()
+
+    def test_grant_session_adds_developer_tools_after_local_network(self):
+        host = {"name": "mac", "hub_host": "rbe.local", "home": str(self.home)}
+        with patch.object(local_network.socket, "getaddrinfo", return_value=[
+                (None, None, None, None, ("192.0.2.1", 50051))]), \
+                patch.object(local_network, "probe"):
+            local_network.check(self.binary, host, grant=True)
+            local_network.grant_developer_tools.assert_not_called()
+            local_network.check(self.binary, host, grant=True, developer_tools=True)
+            local_network.grant_developer_tools.assert_called_once_with(self.binary, host)
+
+    def test_exec_probe_uses_candidate_identity_and_cleans_up(self):
+        child = self.home / "fresh-child"
+        child.write_text("")
+        self.stdout = f"NATIVELINK_EXEC_OK {child.resolve()} 1234\n"
+        local_network.exec_probe(self.binary, self.home, child)
+        self.assertEqual(self.job["ProgramArguments"],
+                         [str(self.binary.resolve()), "--exec-probe", str(child.resolve())])
+        self.assert_cleaned()
+
+    def test_exec_probe_names_missing_flag_on_old_binaries(self):
+        child = self.home / "fresh-child"
+        child.write_text("")
+        self.exit_code = 1
+        self.stdout = ""
+        original = self.launchctl
+
+        def launchctl_with_stderr(*args):
+            result = original(*args)
+            if args[0] == "bootstrap":
+                Path(self.job["StandardErrorPath"]).write_text(
+                    "error: unexpected argument '--exec-probe'\n")
+            return result
+
+        with patch.object(local_network, "launchctl", side_effect=launchctl_with_stderr):
+            with self.assertRaisesRegex(RuntimeError, "accepts --exec-probe"):
+                local_network.exec_probe(self.binary, self.home, child)
+
+
+class DeveloperToolsTests(unittest.TestCase):
+    def test_parse_requires_this_identifier_and_auth_value(self):
+        allowed = (
+            "AUTHREQ_SUBJECT: msgID=525.1, subject=com.brianduff.nativelink,\n"
+            "AUTHREQ_RESULT: msgID=525.1, authValue=2, authReason=4\n")
+        other = (
+            "AUTHREQ_SUBJECT: msgID=525.2, subject=dev.spinyfin.bossmacapp,\n"
+            "AUTHREQ_RESULT: msgID=525.2, authValue=2, authReason=4\n")
+        denied = (
+            "AUTHREQ_SUBJECT: msgID=525.3, subject=com.brianduff.nativelink,\n"
+            "AUTHREQ_RESULT: msgID=525.3, authValue=0, authReason=5\n"
+            "Service kTCCServiceDeveloperTool does not allow prompting; returning denied.\n")
+        handling = (
+            "Handling access request to kTCCServiceDeveloperTool, from "
+            "Sub:{com.brianduff.nativelink}Resp:{TCCDProcess: identifier=com.brianduff.nativelink}, "
+            "ReqResult(Auth Right: Allowed (System Set), promptType: 1,DB Action:None)\n")
+        self.assertEqual(local_network.parse_developer_tools_decision(allowed), "allowed")
+        self.assertEqual(local_network.parse_developer_tools_decision(other), "missing")
+        self.assertEqual(local_network.parse_developer_tools_decision(denied), "denied")
+        self.assertEqual(local_network.parse_developer_tools_decision(handling), "allowed")
+        self.assertEqual(local_network.parse_developer_tools_decision(""), "missing")
+
+    def test_verify_uses_log_text_without_launching(self):
+        allowed = (
+            "AUTHREQ_SUBJECT: msgID=1.1, subject=com.brianduff.nativelink,\n"
+            "AUTHREQ_RESULT: msgID=1.1, authValue=2, authReason=4\n")
+        denied = (
+            "AUTHREQ_SUBJECT: msgID=1.1, subject=com.brianduff.nativelink,\n"
+            "AUTHREQ_RESULT: msgID=1.1, authValue=0, authReason=5\n")
+        local_network.verify_developer_tools("/bin/nativelink", "/tmp", log_text=allowed)
+        with self.assertRaises(local_network.DeveloperToolsDenied):
+            local_network.verify_developer_tools("/bin/nativelink", "/tmp", log_text=denied)
+        with self.assertRaisesRegex(RuntimeError, "No tccd Developer Tools decision"):
+            local_network.verify_developer_tools("/bin/nativelink", "/tmp", log_text="unrelated")
+
+    def test_grant_prints_settings_steps_then_verifies(self):
+        host = {"name": "anaplian", "home": "/Users/brianduff"}
+        binary = Path("/Users/brianduff/nativelink/releases/candidate/nativelink")
+        with patch("builtins.input") as prompt, \
+                patch.object(local_network.subprocess, "run") as run, \
+                patch.object(local_network, "make_exec_child", return_value=Path("/tmp/fresh")), \
+                patch.object(local_network, "verify_developer_tools") as verify, \
+                patch.object(local_network.shutil, "rmtree"), \
+                patch.object(local_network.tempfile, "mkdtemp", return_value="/tmp/dt-child"), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            local_network.grant_developer_tools(binary, host)
+        prompt.assert_called_once()
+        opened = any(
+            list(call.args[0][:2]) == ["/usr/bin/open", local_network.DEVELOPER_TOOLS_SETTINGS]
+            for call in run.call_args_list if call.args)
+        self.assertTrue(opened)
+        text = output.getvalue()
+        self.assertIn("System Settings → Privacy & Security → Developer Tools", text)
+        self.assertIn("Command-Shift-G", text)
+        self.assertIn(str(binary), text)
+        self.assertIn("does not prompt", text)
+        verify.assert_called_once()
 
 
 class IdentityTests(unittest.TestCase):
