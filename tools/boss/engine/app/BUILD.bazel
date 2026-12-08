@@ -19,6 +19,7 @@ APP_DEPS = [
     "//tools/boss/comment_anchor",
     "//tools/boss/engine/attachments",
     "//tools/boss/engine/board-gesture",
+    "//tools/boss/engine/ci-log-reader",
     "//tools/boss/engine/comment-classifier",
     "//tools/boss/engine/completion",
     "//tools/boss/engine/coordinator-chat",

@@ -27,6 +27,7 @@ pub(super) fn is_event_mutation(request: &FrontendRequest) -> bool {
             | FrontendRequest::CancelExecution { .. }
             | FrontendRequest::StopRun { .. }
             | FrontendRequest::ProbeRun { .. }
+            | FrontendRequest::RetryCiJob { .. }
     )
 }
 
@@ -147,6 +148,11 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
                 }
                 Err(error) => Err(error),
             }
+        }
+        FrontendRequest::RetryCiJob { pr, job, reason } => {
+            boss_engine_utils::heap_future::on_heap(|| ci_jobs::handle_bg_retry_ci_job(ctx, binding, pr, job, reason))
+                .await;
+            return;
         }
         FrontendRequest::ResolveGatekeeperEvent {
             resolution,

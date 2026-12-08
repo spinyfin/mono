@@ -486,6 +486,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         | R::ListEditorialActions { .. }
         | R::ListIdeas { .. }
         | R::ListPlannerRuns { .. }
+        | R::ReadCiJobLog { .. }
         | R::TrunkStatus => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 
         // Runtime reads stay isolated (design §"Non-goals"). Transcripts are
@@ -648,6 +649,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         | R::ReportCoordinatorDraftState { .. }
         | R::ReportSelectedProduct { .. }
         | R::RequestWorkerPaneAttach { .. }
+        | R::RetryCiJob { .. }
         | R::RetryCiRemediation { .. }
         | R::RetryConflictResolution { .. }
         | R::RunAutomation { .. }

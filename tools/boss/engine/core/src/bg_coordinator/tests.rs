@@ -90,6 +90,12 @@ with tempfile.TemporaryDirectory() as directory:
         'bossctl work cancel exec_1',
         'bossctl executions cancel exec_1 --reason "superseded"',
         'bossctl executions cancel --work-item item-1',
+        'bossctl ci log --pr mono#4336',
+        'bossctl ci log --pr spinyfin/mono#4336 --job bazel-build-test --json',
+        'bossctl ci log --help',
+        'bossctl ci retry --pr mono#4336 --job bazel-build-test --reason "CI host disk full"',
+        'bossctl ci retry --pr mono#4336 --job bazel-build-test --reason "CI host disk full" --json',
+        'bossctl ci retry --help',
     ]:
         assert bash(command), command
     for command in ['boss task show x && gh pr merge 1', 'gh api -X POST repos/x/y',
@@ -106,7 +112,13 @@ with tempfile.TemporaryDirectory() as directory:
                     'bossctl agents send run-1 hello',
                     'bossctl pause dispatch --reason test',
                     'bossctl flags set background_coordinator false',
-                    'bossctl executions prune']:
+                    'bossctl executions prune',
+                    'bossctl ci log',
+                    'bossctl ci log --pr mono#4336 # trailing comment',
+                    'bossctl ci log --pr mono#4336 --socket-path /tmp/other.sock',
+                    'bossctl ci retry --pr mono#4336 --job bazel-build-test',
+                    'bossctl ci retry --pr mono#4336 --job bazel-build-test --reason x --force',
+                    'bossctl ci cancel --pr mono#4336']:
         assert not bash(command), command
     for path in [root / 'CLAUDE.md', root / '.claude/settings.local.json',
                  root / 'scratch/../../outside', root / 'scratch/escape/outside']:

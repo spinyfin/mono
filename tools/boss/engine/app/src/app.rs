@@ -81,6 +81,7 @@ mod bg_coordinator;
 mod blocking_dialog;
 mod board_progress;
 mod broadcasts;
+mod ci_jobs;
 mod ci_remediation;
 mod comments;
 mod conflict_resolution;
@@ -597,6 +598,8 @@ struct ServerStateOverrides {
     org_recheck: Option<Arc<github_auth::OrgRecheck>>,
     /// Fake live-CI probe. `None` uses `CommandMergeProbe`.
     merge_probe: Option<Arc<dyn MergeProbe>>,
+    /// Fake CI log reader / job retry factory. `None` uses `boss_ci_log_reader::reader_for`.
+    ci_log_reader: Option<ci_jobs::DynamicCiLogReaderFactory>,
     /// Fake Trunk token store. `None` uses `boss_trunk_auth::TrunkTokenStore`.
     trunk_token_store: Option<Arc<dyn trunk_auth::TrunkTokenSource>>,
     /// Fake Trunk REST client. `None` builds a production `TrunkClient`.
@@ -696,6 +699,13 @@ struct ServerState {
     /// without shelling out to `gh`. Defaults to `CommandMergeProbe::new()`
     /// in production (see [`Self::new_arc_with_app_pid_and_merge_probe`]).
     merge_probe: Arc<dyn MergeProbe>,
+    /// Provider log reader / per-job retry factory for `ReadCiJobLog` and `RetryCiJob`.
+    #[builder(default = ci_jobs::default_ci_log_reader_factory())]
+    ci_log_reader: ci_jobs::DynamicCiLogReaderFactory,
+    /// Serializes background coordinator CI job retries so rate-limit checks and
+    /// Buildkite retry calls cannot race.
+    #[builder(default = Arc::new(Mutex::new(())))]
+    bg_ci_retry_lock: Arc<Mutex<()>>,
     /// Engine-wide bound on `boss pr status --refresh` live probes — see
     /// [`pr_status::PrStatusRefreshBudget`]. Defaults to an empty (fresh)
     /// window via `#[builder(default)]`; not threaded through the
@@ -1491,6 +1501,7 @@ impl ServerState {
             guidance_fetches: guidance_fetches_override,
             org_recheck: org_recheck_override,
             merge_probe: merge_probe_override,
+            ci_log_reader: ci_log_reader_override,
             trunk_token_store: trunk_token_store_override,
             trunk_client: trunk_client_override,
             direct_merge_executor: direct_merge_executor_override,
@@ -2077,6 +2088,7 @@ impl ServerState {
                 .cube_client(cube_client_for_state)
                 .publisher(publisher_for_state)
                 .merge_probe(merge_probe_for_state)
+                .ci_log_reader(ci_log_reader_override.unwrap_or_else(ci_jobs::default_ci_log_reader_factory))
                 .direct_merge_executor(direct_merge_executor_for_state)
                 .dispatch_events(dispatch_events_for_state)
                 .dispatch_event_root(dispatch_event_root_for_state)

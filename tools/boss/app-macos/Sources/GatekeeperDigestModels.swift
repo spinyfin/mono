@@ -168,6 +168,7 @@ enum GatekeeperActionKind: Equatable, Hashable, Sendable {
     case addDependency
     case forwardCard
     case raiseCard
+    case retryCiJob
     case unknown(String)
 
     init(rawValue: String) {
@@ -185,6 +186,7 @@ enum GatekeeperActionKind: Equatable, Hashable, Sendable {
         case "add_dependency": self = .addDependency
         case "forward_card": self = .forwardCard
         case "raise_card": self = .raiseCard
+        case "retry_ci_job": self = .retryCiJob
         default: self = .unknown(rawValue)
         }
     }
@@ -204,6 +206,7 @@ enum GatekeeperActionKind: Equatable, Hashable, Sendable {
         case .addDependency: return "add_dependency"
         case .forwardCard: return "forward_card"
         case .raiseCard: return "raise_card"
+        case .retryCiJob: return "retry_ci_job"
         case .unknown(let raw): return raw
         }
     }
@@ -218,6 +221,7 @@ enum GatekeeperActionKind: Equatable, Hashable, Sendable {
         case .addDependency: return "Linked prerequisite"
         case .forwardCard: return "Rewrote card"
         case .raiseCard: return "Raised card"
+        case .retryCiJob: return "Retried CI job"
         case .probeLiveWorker: return "Probed worker"
         case .stopWorker: return "Stopped worker"
         case .restartWorker: return "Restarted worker"
@@ -237,6 +241,7 @@ enum GatekeeperActionKind: Equatable, Hashable, Sendable {
         case .addDependency: return "link"
         case .forwardCard: return "rectangle.and.pencil.and.ellipsis"
         case .raiseCard: return "questionmark.bubble"
+        case .retryCiJob: return "arrow.clockwise"
         case .probeLiveWorker: return "bubble.left.and.text.bubble.right"
         case .stopWorker: return "stop.circle"
         case .restartWorker: return "arrow.clockwise"

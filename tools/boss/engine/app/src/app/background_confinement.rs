@@ -41,6 +41,19 @@ impl ServerState {
         let reason = if human_only && (background || interactive) {
             WorkerTierDenialReason::HumanOnly
         } else if background {
+            if matches!(request, R::ReadCiJobLog { .. } | R::RetryCiJob { .. })
+                && !self
+                    .feature_flags
+                    .is_enabled(boss_feature_flags::BG_COORDINATOR_CI_VERBS_FLAG)
+            {
+                return Some(WorkerTierDenial {
+                    verb: variant_name(request),
+                    reason: WorkerTierDenialReason::HumanOnly,
+                    message: "Background coordinator CI verbs are disabled (`bg_coordinator_ci_verbs` is off)."
+                        .to_owned(),
+                    use_instead: None,
+                });
+            }
             if background_read(request) {
                 return None;
             }
@@ -182,6 +195,7 @@ fn background_read(request: &FrontendRequest) -> bool {
             | R::ListEditorialActions { .. }
             | R::ListIdeas { .. }
             | R::ListPlannerRuns { .. }
+            | R::ReadCiJobLog { .. }
             | R::TrunkStatus
             | R::DebugLiveStatusPipeline
             | R::ExecutionTranscript { .. }

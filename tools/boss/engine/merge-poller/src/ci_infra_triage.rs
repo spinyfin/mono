@@ -15,11 +15,13 @@ use boss_feature_flags::CI_INFRA_FAILURE_RETRY_FLAG;
 
 use crate::RequiredCheckFailure;
 use crate::ci_log_reader::transient::{JobEvidence, LOG_TAIL_LINES, Verdict, classify_job, clean_buildkite_log};
-use crate::ci_log_reader::{
-    BuildkiteBuild, BuildkiteJob, CiLogReader, CiLogReaderFactory, CiProvider, parse_buildkite_build_id,
-    parse_buildkite_job_id,
-};
+use crate::ci_log_reader::{BuildkiteJob, CiLogReader, CiLogReaderFactory, CiProvider, parse_buildkite_build_id};
 use crate::work::{CiFailureClassificationInsertInput, CiFailureClassificationPatch, PendingMergeCheck, WorkDb};
+#[cfg(test)]
+use boss_ci_log_reader::BuildkiteBuild;
+use boss_ci_log_reader::{
+    follow_retry_chain, is_in_flight_or_passed_state, is_terminal_failure_state, parse_retry_job_id,
+};
 
 /// Bound on individual Buildkite CLI calls (`bk api`, `bk job log`, `bk job retry`)
 /// so a slow provider never stalls a merge-poller sweep.
@@ -63,48 +65,6 @@ impl InfraTriageOutcome {
             Self::FallbackToFix { excluded_check_names } => excluded_check_names,
         }
     }
-}
-
-fn is_terminal_failure_state(state: &str) -> bool {
-    matches!(state, "failed" | "timed_out" | "expired" | "canceled" | "cancelled")
-}
-
-fn is_in_flight_or_passed_state(state: &str) -> bool {
-    matches!(
-        state,
-        "scheduled" | "assigned" | "accepted" | "running" | "waiting" | "passed" | "soft_failed"
-    )
-}
-
-/// Follow Buildkite's `retry_source.job_id` chain forward from `start_job_id`
-/// to the newest job in the chain.
-fn follow_retry_chain<'a>(build: &'a BuildkiteBuild, start_job_id: &str) -> Option<&'a BuildkiteJob> {
-    let mut current = build.job(start_job_id)?;
-    let mut hops = 0usize;
-    while current.retry.superseded && hops < 16 {
-        let Some(next) = build
-            .jobs
-            .iter()
-            .find(|j| j.retry.source_job_id.as_deref() == Some(current.id.as_str()))
-        else {
-            break;
-        };
-        current = next;
-        hops += 1;
-    }
-    Some(current)
-}
-
-fn parse_retry_job_id(stdout: &str) -> Option<String> {
-    if let Some(id) = parse_buildkite_job_id(stdout.trim()) {
-        return Some(id);
-    }
-    for token in stdout.split_whitespace() {
-        if let Some(id) = parse_buildkite_job_id(token) {
-            return Some(id);
-        }
-    }
-    None
 }
 
 fn build_log_excerpt(verdict: &Verdict, cleaned_log: Option<&str>) -> Option<String> {

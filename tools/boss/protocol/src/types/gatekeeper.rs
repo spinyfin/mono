@@ -60,6 +60,8 @@ pub enum GatekeeperRefusal {
     CreationLimit,
     HumanOnly,
     InvalidResolution,
+    NonInfraFailure,
+    RateLimited,
 }
 
 /// Validate rewritten cards at the wire boundary as well as in the CLI.
@@ -428,6 +430,7 @@ pub enum GatekeeperActionKind {
     ForwardCard,
     RaiseCard,
     RequeueEvent,
+    RetryCiJob,
 }
 
 impl GatekeeperActionKind {
@@ -446,6 +449,7 @@ impl GatekeeperActionKind {
         Self::ForwardCard,
         Self::RaiseCard,
         Self::RequeueEvent,
+        Self::RetryCiJob,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -464,6 +468,7 @@ impl GatekeeperActionKind {
             Self::ForwardCard => "forward_card",
             Self::RaiseCard => "raise_card",
             Self::RequeueEvent => "requeue_event",
+            Self::RetryCiJob => "retry_ci_job",
         }
     }
 }
@@ -493,6 +498,7 @@ impl std::str::FromStr for GatekeeperActionKind {
             "forward_card" => Ok(Self::ForwardCard),
             "raise_card" => Ok(Self::RaiseCard),
             "requeue_event" => Ok(Self::RequeueEvent),
+            "retry_ci_job" => Ok(Self::RetryCiJob),
             other => Err(format!("unknown gatekeeper action_kind `{other}`")),
         }
     }
@@ -563,6 +569,40 @@ impl GatekeeperAction {
                 Some(len) => format!("updated bg_coordinator.notes ({len} bytes)"),
                 None => "updated bg_coordinator.notes".to_owned(),
             });
+        }
+        if self.action_kind == GatekeeperActionKind::RetryCiJob {
+            let job = parsed
+                .get("job_name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("ci job");
+            let signal = parsed
+                .get("signal_label")
+                .or_else(|| parsed.get("matched_signature"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("infra");
+            let reason = parsed
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let evidence = parsed
+                .get("evidence")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let outcome = match parsed.get("status").and_then(serde_json::Value::as_str) {
+                Some("pending") => "retry pending for",
+                Some("failed") => "retry failed for",
+                _ => "retried",
+            };
+            let mut out = format!("{outcome} {job} ({signal})");
+            if !reason.is_empty() {
+                out.push_str(&format!(": {reason}"));
+            }
+            if !evidence.is_empty() {
+                out.push_str(&format!(" [evidence: {evidence}]"));
+            }
+            return Some(out);
         }
         if let Some(summary) = parsed.get("summary").and_then(serde_json::Value::as_str)
             && !summary.trim().is_empty()
@@ -714,6 +754,45 @@ mod tests {
             requeue.detail_summary().as_deref(),
             Some("requeued after session ended (attempt 2)")
         );
+
+        let retry = GatekeeperAction::builder()
+            .id("gka_5")
+            .gatekeeper_event_id("gk_1")
+            .action_kind(GatekeeperActionKind::RetryCiJob)
+            .target_id("task_1")
+            .detail_json(
+                r#"{"job_name":"bazel-build-test","signal_label":"disk full","reason":"CI host disk full","evidence":"No space left on device"}"#,
+            )
+            .created_at("1")
+            .build();
+        assert_eq!(
+            retry.detail_summary().as_deref(),
+            Some("retried bazel-build-test (disk full): CI host disk full [evidence: No space left on device]")
+        );
+    }
+
+    #[test]
+    fn retry_summary_distinguishes_pending_failed_and_succeeded() {
+        for (status, expected) in [
+            ("pending", "retry pending for"),
+            ("failed", "retry failed for"),
+            ("succeeded", "retried"),
+        ] {
+            let action = GatekeeperAction::builder()
+                .id("gka_retry")
+                .gatekeeper_event_id("gk_retry")
+                .action_kind(GatekeeperActionKind::RetryCiJob)
+                .target_id("task_retry")
+                .detail_json(
+                    serde_json::json!({"status": status, "job_name": "build", "signal_label": "disk full"}).to_string(),
+                )
+                .created_at("1")
+                .build();
+            assert_eq!(
+                action.detail_summary().unwrap(),
+                format!("{expected} build (disk full)")
+            );
+        }
     }
 
     #[test]

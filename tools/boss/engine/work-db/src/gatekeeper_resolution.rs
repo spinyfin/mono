@@ -94,6 +94,38 @@ fn finish_dependency_gate(
     Ok(())
 }
 
+fn finish_ci_retry_gate(
+    tx: &rusqlite::Transaction<'_>,
+    event: &boss_protocol::GatekeeperEvent,
+    now: &str,
+) -> Result<()> {
+    let task = query_task(tx, &event.work_item_id)?.context("retry item missing")?;
+    let root_id = crate::chain_helpers::chain_root(tx, &task.id)?;
+    let root = query_task(tx, &root_id)?.context("retry chain root missing")?;
+    if task.pr_url.as_deref().is_none_or(|url| url.trim().is_empty())
+        && root.pr_url.as_deref().is_none_or(|url| url.trim().is_empty())
+    {
+        return Err(refuse(
+            Refusal::InvalidResolution,
+            "Resolving after a CI retry requires a PR on the item or its revision parent.",
+        ));
+    }
+    crate::task_status_audit::execute(
+        tx,
+        "gatekeeper_ci_retry",
+        ACTOR,
+        "UPDATE tasks
+            SET status = 'in_review',
+                blocked_reason = NULL,
+                blocked_detail = NULL,
+                updated_at = ?2,
+                last_status_actor = ?3
+          WHERE id = ?1 AND status = 'blocked' AND blocked_reason = 'awaiting_gatekeeper'",
+        params![event.work_item_id, now, ACTOR],
+    )?;
+    Ok(())
+}
+
 fn withdraw_unbound_question(conn: &Connection, event: &boss_protocol::GatekeeperEvent) -> Result<()> {
     if event.operator_question_id.is_none() {
         return Ok(());
@@ -300,9 +332,25 @@ impl WorkDb {
                         AND EXISTS (SELECT 1 FROM gatekeeper_actions a WHERE a.gatekeeper_event_id = ?2
                             AND a.action_kind = 'add_dependency' AND a.target_id = ?1))",
                         params![event.work_item_id, event.id], |row| row.get(0))?;
-                    if !linked { return Err(refuse(Refusal::InvalidResolution, "An answer is required unless an audited prerequisite link handles the blocker.")); }
+                    let retried_ci: bool = tx.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM gatekeeper_actions a
+                         WHERE a.gatekeeper_event_id = ?1 AND a.action_kind = 'retry_ci_job'
+                         AND json_extract(a.detail_json, '$.status') = 'succeeded')",
+                        [&event.id],
+                        |row| row.get(0),
+                    )?;
+                    if !linked && !retried_ci {
+                        return Err(refuse(
+                            Refusal::InvalidResolution,
+                            "An answer is required unless an audited prerequisite link or CI job retry handles the blocker.",
+                        ));
+                    }
                     withdraw_unbound_question(tx, event)?;
-                    finish_dependency_gate(tx, pending, event, &now)?;
+                    if linked {
+                        finish_dependency_gate(tx, pending, event, &now)?;
+                    } else {
+                        finish_ci_retry_gate(tx, event, &now)?;
+                    }
                     (Disposition::Answered, None, Kind::ResolveEvent, event.work_item_id.clone())
                 }
                 GatekeeperResolution::Answer { answer: Some(answer) } => {

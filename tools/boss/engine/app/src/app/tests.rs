@@ -729,5 +729,6 @@ async fn publish_output_citing_the_origin_pr_first_binds_the_pr_on_the_execution
 }
 
 mod background_confinement;
+mod bg_ci_verbs;
 mod bg_coordinator_handoff_sync;
 mod gatekeeper_adversarial;

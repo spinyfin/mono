@@ -8,6 +8,7 @@ rust_library(
         "src/agents_experiments.rs",
         "src/agents_experiments_tests.rs",
         "src/agents_tests.rs",
+        "src/ci.rs",
         "src/command_types.rs",
         "src/comments.rs",
         "src/dispatch_concurrency.rs",

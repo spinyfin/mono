@@ -23,6 +23,7 @@ use anyhow::{Context, Result, bail};
 use boss_client::{BossClient, Discovery};
 
 mod agents;
+mod ci;
 mod command_types;
 mod comments;
 mod dispatch_concurrency;
@@ -169,6 +170,11 @@ enum Command {
     Review {
         #[command(subcommand)]
         action: review::ReviewAction,
+    },
+    /// Read failing CI job logs and retry infrastructure-failed CI jobs.
+    Ci {
+        #[command(subcommand)]
+        action: ci::CiAction,
     },
     /// Diagnose the live-status pipeline (engine build SHA, API key
     /// presence, per-slot trigger/outcome/transcript-path detail).
@@ -1620,6 +1626,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             .await
         }
         Command::Flags { action } => flags::run(&cli.socket_path, cli.json, action).await,
+        Command::Ci { action } => ci::run(&cli.socket_path, cli.json, action).await,
         Command::Automation {
             action: AutomationAction::Pause { reason },
         } => pause::automation_set_paused(&cli.socket_path, cli.json, Some(reason)).await,
