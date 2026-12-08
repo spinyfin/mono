@@ -589,7 +589,14 @@ fn every_control_rule_appears_exactly_once_in_treated_rules_plus_brief_across_ki
                 !combined.contains("[effort-escalation] requested_level="),
                 "{ctx} rules and prompt must agree with the seam off"
             );
-            assert!(combined.contains("Submission does not change effort or release the run"));
+            assert!(combined.contains("Submission is synchronous and validated immediately."));
+            assert!(
+                combined
+                    .contains("Read the returned decision to learn whether effort changed or the run was released.")
+            );
+            assert!(combined.contains(
+                "Attention-only decisions require acknowledgement and pause auto-nudges until acknowledged."
+            ));
 
             // 11. Worker rules teach `propose effort-escalation` with `--level` and `--reason` on every driver.
             assert!(

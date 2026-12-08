@@ -99,6 +99,20 @@ pub struct ProposalApplyFlags {
     pub background_coordinator: bool,
 }
 
+impl ProposalApplyFlags {
+    #[must_use]
+    pub fn with_pr_created_proposals_seam(mut self, enabled: bool) -> Self {
+        self.pr_created_proposals_seam = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_background_coordinator(mut self, enabled: bool) -> Self {
+        self.background_coordinator = enabled;
+        self
+    }
+}
+
 // ---- mapper ----
 
 pub(super) const SELECT_WORKER_PROPOSAL: &str = "SELECT id, execution_id, work_item_id, kind, payload_json,
