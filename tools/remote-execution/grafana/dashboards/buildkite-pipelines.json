@@ -147,7 +147,7 @@
           "color": {
             "mode": "thresholds"
           },
-          "decimals": 0,
+          "decimals": 1,
           "noValue": "\u2013",
           "thresholds": {
             "mode": "absolute",
@@ -166,7 +166,7 @@
               }
             ]
           },
-          "unit": "s"
+          "unit": "dtdurations"
         }
       },
       "gridPos": {
@@ -532,11 +532,15 @@
             "properties": [
               {
                 "id": "unit",
-                "value": "s"
+                "value": "dtdurations"
               },
               {
                 "id": "custom.width",
                 "value": 90
+              },
+              {
+                "id": "decimals",
+                "value": 1
               }
             ]
           },
@@ -933,7 +937,7 @@
           "color": {
             "mode": "thresholds"
           },
-          "decimals": 0,
+          "decimals": 1,
           "noValue": "\u2013",
           "thresholds": {
             "mode": "absolute",
@@ -944,7 +948,7 @@
               }
             ]
           },
-          "unit": "s"
+          "unit": "dtdurations"
         }
       },
       "gridPos": {
@@ -984,7 +988,7 @@
           "color": {
             "mode": "thresholds"
           },
-          "decimals": 0,
+          "decimals": 1,
           "noValue": "\u2013",
           "thresholds": {
             "mode": "absolute",
@@ -995,7 +999,7 @@
               }
             ]
           },
-          "unit": "s"
+          "unit": "dtdurations"
         }
       },
       "gridPos": {
@@ -1035,7 +1039,7 @@
           "color": {
             "mode": "thresholds"
           },
-          "decimals": 0,
+          "decimals": 1,
           "noValue": "\u2013",
           "thresholds": {
             "mode": "absolute",
@@ -1054,7 +1058,7 @@
               }
             ]
           },
-          "unit": "s"
+          "unit": "dtdurations"
         }
       },
       "gridPos": {
@@ -1355,8 +1359,9 @@
             "showPoints": "never",
             "spanNulls": false
           },
+          "decimals": 1,
           "min": 0,
-          "unit": "s"
+          "unit": "dtdurations"
         }
       },
       "gridPos": {
@@ -1403,8 +1408,9 @@
             "showPoints": "never",
             "spanNulls": false
           },
+          "decimals": 1,
           "min": 0,
-          "unit": "s"
+          "unit": "dtdurations"
         }
       },
       "gridPos": {
@@ -1601,10 +1607,10 @@
             "fixedColor": "blue",
             "mode": "fixed"
           },
-          "decimals": null,
+          "decimals": 1,
           "min": 0,
           "noValue": "none",
-          "unit": "s"
+          "unit": "dtdurations"
         }
       },
       "gridPos": {
@@ -1735,8 +1741,9 @@
             "showPoints": "never",
             "spanNulls": false
           },
+          "decimals": 1,
           "min": 0,
-          "unit": "s"
+          "unit": "dtdurations"
         }
       },
       "gridPos": {
@@ -1786,8 +1793,9 @@
               "mode": "normal"
             }
           },
+          "decimals": 1,
           "min": 0,
-          "unit": "s"
+          "unit": "dtdurations"
         }
       },
       "gridPos": {
@@ -2155,6 +2163,7 @@
               "mode": "dashed"
             }
           },
+          "decimals": 1,
           "min": 0,
           "thresholds": {
             "mode": "absolute",
@@ -2173,7 +2182,7 @@
               }
             ]
           },
-          "unit": "s"
+          "unit": "dtdurations"
         }
       },
       "gridPos": {
@@ -2333,8 +2342,9 @@
               "mode": "normal"
             }
           },
+          "decimals": 1,
           "min": 0,
-          "unit": "s"
+          "unit": "dtdurations"
         }
       },
       "gridPos": {
@@ -2394,7 +2404,7 @@
           "color": {
             "mode": "thresholds"
           },
-          "decimals": 0,
+          "decimals": 1,
           "noValue": "\u2013",
           "thresholds": {
             "mode": "absolute",
@@ -2413,7 +2423,7 @@
               }
             ]
           },
-          "unit": "s"
+          "unit": "dtdurations"
         }
       },
       "gridPos": {

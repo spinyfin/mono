@@ -105,11 +105,11 @@
             "properties": [
               {
                 "id": "unit",
-                "value": "s"
+                "value": "dtdurations"
               },
               {
                 "id": "decimals",
-                "value": 0
+                "value": 1
               }
             ]
           },
@@ -491,8 +491,9 @@
       "description": "Time since fseventsd started. A drop to zero is a restart (the footprint starts again from a few megabytes).",
       "fieldConfig": {
         "defaults": {
+          "decimals": 1,
           "min": 0,
-          "unit": "s"
+          "unit": "dtdurations"
         }
       },
       "gridPos": {
@@ -591,7 +592,25 @@
           "decimals": 0,
           "min": 0,
           "unit": "short"
-        }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "last-check age$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "dtdurations"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              }
+            ]
+          }
+        ]
       },
       "gridPos": {
         "h": 8,

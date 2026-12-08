@@ -308,6 +308,7 @@
             "fixedColor": "text",
             "mode": "fixed"
           },
+          "decimals": 1,
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -317,7 +318,7 @@
               }
             ]
           },
-          "unit": "m"
+          "unit": "dtdurations"
         }
       },
       "gridPos": {
@@ -346,6 +347,28 @@
         }
       ],
       "title": "Queue drain time",
+      "transformations": [
+        {
+          "id": "calculateField",
+          "options": {
+            "alias": "Drain time",
+            "binary": {
+              "left": {
+                "matcher": {
+                  "id": "byName",
+                  "options": "Drain time"
+                }
+              },
+              "operator": "*",
+              "right": {
+                "fixed": "60"
+              }
+            },
+            "mode": "binary",
+            "replaceFields": true
+          }
+        }
+      ],
       "type": "stat"
     },
     {
@@ -362,7 +385,8 @@
             "showPoints": "never",
             "spanNulls": false
           },
-          "unit": "s"
+          "decimals": 1,
+          "unit": "dtdurations"
         }
       },
       "gridPos": {
@@ -439,6 +463,7 @@
           "color": {
             "mode": "thresholds"
           },
+          "decimals": 1,
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -452,7 +477,7 @@
               }
             ]
           },
-          "unit": "s"
+          "unit": "dtdurations"
         }
       },
       "gridPos": {
@@ -1690,7 +1715,7 @@
               }
             ]
           },
-          "unit": "s"
+          "unit": "dtdurations"
         }
       },
       "gridPos": {
@@ -1917,8 +1942,9 @@
       "description": "Oldest cached entry: now minus the median atime of the last 1000 evicted entries. Lifetime: median time from write to eviction of those entries. Oldest atime on disk (from a walk every 15 min) overstates retention: the hub's LRU also promotes entries on existence checks, which do not update atime, so a few old files linger. Measured by worker-slots-exporter.py (inotify on the hub's CAS directories; see its comments).",
       "fieldConfig": {
         "defaults": {
+          "decimals": 1,
           "min": 0,
-          "unit": "s"
+          "unit": "dtdurations"
         }
       },
       "gridPos": {
@@ -2152,8 +2178,9 @@
       "description": "Loopback /status probe wall latency (seconds; FilesystemStore::check_health times out at 2 s) and non-200 probe counts (5m increase).",
       "fieldConfig": {
         "defaults": {
+          "decimals": 1,
           "min": 0,
-          "unit": "s"
+          "unit": "dtdurations"
         },
         "overrides": [
           {
@@ -2454,8 +2481,9 @@
       "description": "I/O completion latency (write/read await in ms, left axis) and busy percentage (right axis) for nvme1n1 backing /mnt/cache on headcrash (1m rate from node_exporter).",
       "fieldConfig": {
         "defaults": {
+          "decimals": 1,
           "min": 0,
-          "unit": "ms"
+          "unit": "dtdurationms"
         },
         "overrides": [
           {
