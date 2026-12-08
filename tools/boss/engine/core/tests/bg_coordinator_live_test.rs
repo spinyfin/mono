@@ -144,10 +144,9 @@ fn submit_question(db: &WorkDb, exec_id: &str, item_id: &str, question: &Operato
         },
         None,
         &|_| false,
-        ProposalApplyFlags {
-            pr_created_proposals_seam: false,
-            background_coordinator: true,
-        },
+        ProposalApplyFlags::default()
+            .with_pr_created_proposals_seam(false)
+            .with_background_coordinator(true),
     )
     .unwrap()
     .unwrap();

@@ -159,8 +159,8 @@ pub(crate) fn effort_escalation_directive(boss: &str) -> String {
          \n\
          Call `{boss} propose effort-escalation --level <trivial|small|medium|large|max> --reason \"<why>\"` \
          when the assigned work needs a higher effort tier than it was classified at. \
-         Submission is synchronous and validated immediately: the engine files an attention item for review and pauses auto-nudges \
-         until it is acknowledged. Submission does not change effort or release the run. Never print a text marker for effort escalation.\n"
+         Submission is synchronous and validated immediately. Read the returned decision to learn whether effort changed or the run was released. \
+         Attention-only decisions require acknowledgement and pause auto-nudges until acknowledged. Never print a text marker for effort escalation.\n"
     )
 }
 
