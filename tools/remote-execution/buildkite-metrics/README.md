@@ -13,7 +13,7 @@ The collector is pinned in the root [`MODULE.bazel`](../../../MODULE.bazel) to [
 
 ## Install and activate
 
-This change does not deploy anything. The repo owner can run the installer later on headcrash (or a replacement Linux x86_64 host) as `bduff`, without `sudo`. The host needs Python 3, Bazel with access to the repo's configured dependencies, and a working systemd user session.
+Installation is manual: merging changes here deploys nothing. Run the installer on headcrash (or a replacement Linux x86_64 host) as `bduff`, without `sudo`. The host needs Python 3, Bazel with access to the repo's configured dependencies, and a working systemd user session.
 
 Provision the secrets outside the checkout first. Create `~/buildkite-metrics` with mode `0700` and put these two nonempty files there, owned by the service user with mode `0600`:
 
@@ -47,7 +47,7 @@ For a rebuilt host, an administrator must enable lingering (`sudo loginctl enabl
 
 ## Dashboard source
 
-The existing [`../grafana/dashboards/buildkite-pipelines.json`](../grafana/dashboards/buildkite-pipelines.json) remains the single authoritative dashboard source. `make-dashboard.py` was not previously versioned and is preserved verbatim as a historical recovery source. Its 43-panel output predates the committed dashboard's 44th panel, “Agent and job activity”, and Queue selector. The current JSON includes those additions and shifts the later rows down eight grid units. Do not regenerate over the current JSON with this older script: that would remove those features.
+The existing [`../grafana/dashboards/buildkite-pipelines.json`](../grafana/dashboards/buildkite-pipelines.json) remains the single authoritative dashboard source. `make-dashboard.py` was not previously versioned and is preserved verbatim as a historical recovery source. Its output predates later dashboard additions and edits. Do not regenerate over the canonical JSON with this older script: that would discard those changes.
 
 To inspect the historical output on a host with Prometheus on loopback (the generator checks its queries before writing):
 
@@ -55,8 +55,8 @@ To inspect the historical output on a host with Prometheus on loopback (the gene
 python3 /absolute/path/to/mono/tools/remote-execution/buildkite-metrics/make-dashboard.py /tmp/buildkite-pipelines.raw.json
 ```
 
-Make future dashboard changes in the canonical JSON using the existing [Grafana editing and publication workflow](../grafana/README.md), not through the exporter installer or historical generator. There is no second committed JSON copy, and the old host-local JSON is not an additional publication source. The Bazel test verifies the generator's exact relationship to the current dashboard, including the newer panel, selector, and row positions.
+Make future dashboard changes in the canonical JSON using the existing [Grafana editing and publication workflow](../grafana/README.md), not through the exporter installer or historical generator. There is no second committed JSON copy, and the old host-local JSON is not an additional publication source. The Bazel test checks the historical generator offline without comparing its output to the evolving canonical dashboard.
 
 ## Validation
 
-Run `bazel test //tools/remote-execution/buildkite-metrics:buildkite_metrics_test`. It imports the unmodified exporter without reading runtime files, making network requests, or starting threads/listeners; exercises installation with a fixture collector in a temporary home; verifies missing/empty secrets fail before any mutation, runtime files survive repeated installs, and unit paths resolve to installed files. It also generates the historical dashboard with query responses stubbed and checks the documented difference from the committed JSON. This verifies consistency, not live PromQL execution or authenticated scraping.
+Run `bazel test //tools/remote-execution/buildkite-metrics:buildkite_metrics_test`. It imports the unmodified exporter without reading runtime files, making network requests, or starting threads/listeners; exercises installation with a fixture collector in a temporary home; verifies missing/empty secrets fail before any mutation, runtime files survive repeated installs, and unit paths resolve to installed files. It also generates the historical dashboard with query responses stubbed and checks one query per expression and validates the output with the existing Grafana normalizer and the expected dashboard UID. This verifies offline generation, not live PromQL execution or authenticated scraping.

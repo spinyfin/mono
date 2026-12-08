@@ -20,7 +20,6 @@ sh_test(
         "install.py",
         "make-dashboard.py",
         "test_buildkite_metrics.py",
-        "//tools/remote-execution/grafana:dashboards/buildkite-pipelines.json",
         "//tools/remote-execution/grafana:validate.py",
     ],
 )
