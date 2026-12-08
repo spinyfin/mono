@@ -362,7 +362,7 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 
 ### `ci_as_build`
 
-- **Lane:** `worker_prompt` (registered after `blocking_waits` and `terse_worker_output_instructions`, so it is held while either is on).
+- **Lane:** `worker_prompt` (registered after `blocking_waits` and `terse_worker_output_instructions`, so it is held while either is splitting).
 - **What it is:** in Bazel repositories with Buildkite CI, treated implementation and conflict-resolution workers skip the full local build and test before pushing; they push and monitor the PR's CI as their build, fixing failures in the same session until it is green. See [`token-experiments.md`](token-experiments.md#ci_as_build).
 - **Status:** registered, `off` (ships inert). The owner switches `ci_as_build` on to start a split.
 - **Outcome so far:** none.
@@ -372,7 +372,7 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 
 ### `ci_as_checkleft`
 
-- **Lane:** `worker_prompt` (registered after `blocking_waits`, `terse_worker_output_instructions`, `ci_as_build`, and `ci_fix_detailed_brief`, so it is held while any of them is on and cannot run concurrently with `ci_as_build`).
+- **Lane:** `worker_prompt` (registered after `blocking_waits`, `terse_worker_output_instructions`, `ci_as_build`, and `ci_fix_detailed_brief`, so it is held while any of them is splitting). An earlier experiment treating every family does not hold the lane, so this one can run at the same time as `ci_as_build` when that experiment is on for every family.
 - **What it is:** in local repositories with Buildkite CI and `CHECKS.yaml`/`CHECKS.toml`, treated Standard workers skip the pre-push `checkleft run` gate (cube push gate, PreToolUse push guard, and rules/prompt requirements) and wait on CI in the same run, treating CI's checkleft findings like local lint output until green. See [`token-experiments.md`](token-experiments.md#ci_as_checkleft).
 - **Status:** registered, `off` (ships inert). The owner switches `ci_as_checkleft` on to start a split.
 - **Outcome so far:** none.

@@ -232,9 +232,10 @@ enum EngineEvent {
     /// `boss engine ci retry <work-item-id>`).
     case ciRemediationExhausted(productID: String, workItemID: String, prURL: String, attemptsUsed: Int, budget: Int)
     /// Response to `list_feature_flags` — a snapshot of every
-    /// registered engine feature flag and its current value. Drives
-    /// the Feature Flags debug pane.
-    case featureFlagsList(flags: [FeatureFlag])
+    /// registered engine feature flag and its current value, plus the
+    /// live experiment listing (including lane holds). Drives the
+    /// Feature Flags debug pane.
+    case featureFlagsList(flags: [FeatureFlag], experiments: [ExperimentListEntry])
     /// Echoed result of a `set_feature_flag` toggle: the engine has
     /// persisted the new value and consumer-side `is_enabled` checks
     /// will see it immediately. The debug pane uses this as the

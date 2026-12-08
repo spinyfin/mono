@@ -191,6 +191,79 @@ final class FeatureFlagFilterTests: XCTestCase {
         XCTAssertTrue(FeatureFlagFilter.grouped(flags, query: query).isEmpty)
     }
 
+    func testHeldByBadgeNamesTheExperimentHoldingTheLane() {
+        let experiments = [
+            ExperimentListEntry(key: "delta_rereview", state: "all", lane: "pre_merge_review", splits: true),
+            ExperimentListEntry(
+                key: "revision_gate_bar",
+                state: "held",
+                lane: "pre_merge_review",
+                splits: true,
+                heldBy: "blocking_waits"
+            ),
+        ]
+        XCTAssertEqual(
+            FeatureFlagExperimentState.heldByBadge(
+                flagName: "revision_gate_bar",
+                experiments: experiments
+            ),
+            "held by blocking_waits"
+        )
+        XCTAssertNil(
+            FeatureFlagExperimentState.heldByBadge(
+                flagName: "delta_rereview",
+                experiments: experiments
+            )
+        )
+        XCTAssertNil(
+            FeatureFlagExperimentState.heldByBadge(
+                flagName: "revision_gate_bar_ab_split",
+                experiments: experiments
+            )
+        )
+        XCTAssertEqual(
+            FeatureFlagExperimentState.heldByBadge(
+                flagName: "held_exp",
+                experiments: [ExperimentListEntry(key: "held_exp", state: "held", splits: true)]
+            ),
+            "held by another experiment"
+        )
+    }
+
+    @MainActor
+    func testFeatureFlagsListEventStoresLaneHolds() {
+        let model = ChatViewModel(socketPath: "/tmp/boss-flag-held-\(UUID().uuidString).sock")
+        model.applyEventForTest(.featureFlagsList(
+            flags: [
+                FeatureFlag(
+                    name: "revision_gate_bar",
+                    description: "Raise the revision gate.",
+                    category: "experiments",
+                    defaultEnabled: false,
+                    enabled: true,
+                    capabilityPresent: nil
+                )
+            ],
+            experiments: [
+                ExperimentListEntry(
+                    key: "revision_gate_bar",
+                    state: "held",
+                    lane: "pre_merge_review",
+                    splits: true,
+                    heldBy: "delta_rereview"
+                )
+            ]
+        ))
+        XCTAssertEqual(
+            FeatureFlagExperimentState.heldByBadge(
+                flagName: "revision_gate_bar",
+                experiments: model.featureFlagExperiments
+            ),
+            "held by delta_rereview"
+        )
+        model.applyEventForTest(.disconnected)
+    }
+
     @MainActor
     func testCaptureFixtureQueryFindsTheCIFixPair() {
         let query = FeatureFlagFilter.Query(text: "ci fix")

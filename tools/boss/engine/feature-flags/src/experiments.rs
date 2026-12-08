@@ -50,11 +50,14 @@ pub const BATCHED_SEARCH_EXPERIMENT: &str = "batched_search";
 /// key is never reused; launch records still carry it for historical reads.
 pub const WORKER_AUTOCOMPACT_EXPERIMENT: &str = "worker_autocompact";
 
-/// A surface on which at most one experiment may be assigned at a time.
+/// A surface on which at most one splitting experiment occupies the lane at a
+/// time. An experiment treating every family does not hold the lane, so a later
+/// split can run on top of it.
 ///
 /// Two experiments that rewrite the same instructions, or reshape the same
 /// review, cannot be told apart by any amount of careful assignment, because
-/// the treated run received both.
+/// the treated run received both. Lanes with no split flag stay exclusive
+/// whenever more than one candidate would otherwise run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ExperimentLane {
     /// The rules and brief text a Standard worker is given.
@@ -335,8 +338,8 @@ pub enum ExperimentState {
     /// Not running: its own flag, the master switch or a required flag is
     /// off, or the key is not registered.
     Off,
-    /// Switched on, but another experiment in the same lane is also switched
-    /// on and has higher priority. Resolves to off.
+    /// Switched on and splitting, but another experiment in the same lane is
+    /// also splitting and has higher priority. Resolves to off.
     Held {
         /// The experiment that holds the lane.
         holder: &'static str,
@@ -399,12 +402,32 @@ fn candidate(spec: &ExperimentSpec, flag: &dyn Fn(&str) -> bool) -> bool {
     flag(TOKEN_EXPERIMENTS_FLAG) && flag(spec.key) && spec.requires.iter().all(|required| flag(required))
 }
 
+/// Whether `spec` occupies its lane under `flag`.
+///
+/// Only experiments that are actually splitting traffic occupy a lane. An
+/// experiment treating every family (`splits` is true and the split flag is
+/// off) keeps applying treatment and does not keep another experiment out of
+/// the lane. Experiments with no split flag occupy the lane whenever they
+/// would otherwise run, so coordinator-lane alternatives stay exclusive. An
+/// experiment held back by a missing required flag does not occupy either.
+fn occupies_lane(spec: &ExperimentSpec, flag: &dyn Fn(&str) -> bool) -> bool {
+    if !candidate(spec, flag) {
+        return false;
+    }
+    if spec.splits {
+        flag(&ab_split_flag_name(spec.key))
+    } else {
+        true
+    }
+}
+
 /// Resolve what `key` is doing from flag values, in `specs`.
 ///
 /// `flag` answers whether a registered flag is on. An unregistered key is
 /// [`ExperimentState::Off`]. The lane rule is enforced here: only experiments
-/// that would otherwise run compete for a lane, so one held back by a missing
-/// required flag does not keep another out of it.
+/// that are splitting traffic compete for a lane, first-registered wins, so
+/// one treating every family or held back by a missing required flag does not
+/// keep another out of it.
 pub fn experiment_state(specs: &[ExperimentSpec], key: &str, flag: &dyn Fn(&str) -> bool) -> ExperimentState {
     let Some(spec) = specs.iter().find(|spec| spec.key == key) else {
         return ExperimentState::Off;
@@ -412,10 +435,11 @@ pub fn experiment_state(specs: &[ExperimentSpec], key: &str, flag: &dyn Fn(&str)
     if !candidate(spec, flag) {
         return ExperimentState::Off;
     }
-    if let Some(lane) = spec.lane
+    if occupies_lane(spec, flag)
+        && let Some(lane) = spec.lane
         && let Some(holder) = specs
             .iter()
-            .find(|other| other.lane == Some(lane) && candidate(other, flag))
+            .find(|other| other.lane == Some(lane) && occupies_lane(other, flag))
         && holder.key != spec.key
     {
         return ExperimentState::Held { holder: holder.key };
@@ -444,7 +468,7 @@ pub enum ExperimentListState {
     Off,
     /// Switched on, but these required flags are off, so it resolves to off.
     WaitingOn(Vec<&'static str>),
-    /// Switched on, but another experiment holds its lane.
+    /// Switched on and splitting, but another experiment holds its lane.
     Held {
         /// The experiment that holds the lane.
         holder: &'static str,
@@ -1021,9 +1045,28 @@ mod tests {
     }
 
     #[test]
-    fn the_experiment_registered_first_wins_a_lane_and_the_other_is_held() {
-        let on = [TOKEN_EXPERIMENTS_FLAG, "alpha", "beta"];
+    fn an_all_experiment_does_not_hold_its_lane_against_a_later_split() {
+        let on = [TOKEN_EXPERIMENTS_FLAG, "alpha", "beta", "beta_ab_split"];
         assert_eq!(state(&on, "alpha"), ExperimentState::All);
+        assert_eq!(state(&on, "beta"), ExperimentState::Split);
+        let resolved = arms(&on, 0);
+        assert_eq!(resolved.get("alpha"), Some(ExperimentArm::Treatment));
+        assert_eq!(resolved.get("beta"), Some(ExperimentArm::Treatment));
+        let control = arms(&on, 90);
+        assert_eq!(control.get("alpha"), Some(ExperimentArm::Treatment));
+        assert_eq!(control.get("beta"), Some(ExperimentArm::Control));
+    }
+
+    #[test]
+    fn two_splitting_experiments_in_one_lane_hold_the_later() {
+        let on = [
+            TOKEN_EXPERIMENTS_FLAG,
+            "alpha",
+            "alpha_ab_split",
+            "beta",
+            "beta_ab_split",
+        ];
+        assert_eq!(state(&on, "alpha"), ExperimentState::Split);
         assert_eq!(state(&on, "beta"), ExperimentState::Held { holder: "alpha" });
         assert!(!state(&on, "beta").is_running());
         let resolved = arms(&on, 0);
@@ -1118,9 +1161,18 @@ mod tests {
 
     #[test]
     fn the_listing_names_the_experiment_holding_a_lane() {
-        let on = [TOKEN_EXPERIMENTS_FLAG, "alpha", "beta"];
-        assert_eq!(listed(&on, "alpha"), ExperimentListState::All);
+        let on = [
+            TOKEN_EXPERIMENTS_FLAG,
+            "alpha",
+            "alpha_ab_split",
+            "beta",
+            "beta_ab_split",
+        ];
+        assert_eq!(listed(&on, "alpha"), ExperimentListState::Split);
         assert_eq!(listed(&on, "beta"), ExperimentListState::Held { holder: "alpha" });
+        let all_then_split = [TOKEN_EXPERIMENTS_FLAG, "alpha", "beta", "beta_ab_split"];
+        assert_eq!(listed(&all_then_split, "alpha"), ExperimentListState::All);
+        assert_eq!(listed(&all_then_split, "beta"), ExperimentListState::Split);
     }
 
     #[test]

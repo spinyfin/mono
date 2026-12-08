@@ -202,7 +202,7 @@ The feature-flags README's safety contract is "Default ON unless the flag is kno
 
 ### 4. Lanes: what may not run together
 
-Two experiments that rewrite the same instructions, or that reshape the same review, cannot be told apart by any amount of careful assignment, because the treated run received both. A lane is a named surface on which only one experiment may be assigned at a time:
+Two experiments that rewrite the same instructions, or that reshape the same review, cannot be told apart by any amount of careful assignment, because the treated run received both. A lane is a named surface on which only one splitting experiment occupies the lane at a time. An experiment treating every family does not hold the lane:
 
 | Lane                  | Surface                                                         |
 | --------------------- | --------------------------------------------------------------- |
@@ -211,7 +211,7 @@ Two experiments that rewrite the same instructions, or that reshape the same rev
 | `post_merge_review`   | Whether a post-merge review runs, its shape, and what it mints. |
 | `coordinator_context` | How the coordinator's context is bounded.                       |
 
-**The rule is enforced, not advised.** If two experiments in one lane are switched on, the one registered first runs and the other resolves to off. `boss cost experiment` lists it as held and names the experiment holding the lane.
+**The rule is enforced, not advised.** Only experiments that are splitting traffic compete for a lane. If two experiments in one lane are both splitting, the one registered first runs and the other resolves to off. An experiment treating every family does not hold the lane. `boss cost experiment` lists a held experiment and names the one holding the lane.
 
 Experiments with no lane (a launch flag, a tool guard, a model choice for one role) may overlap with anything. They are kept apart by independent assignment: each one's arms are balanced across the other's, so its effect is read with the other averaged out, and the recorded arm sets let a suspicious result be re-read inside the other's control arm.
 

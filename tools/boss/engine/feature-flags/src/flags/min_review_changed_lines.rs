@@ -26,7 +26,7 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
              setting still applies to treated families, and it applies unchanged to control families. Which PR \
              families are treated is decided by `min_review_changed_lines_ab_split`, and every launch records \
              its family's arm in the execution's launch record. Has no effect while `token_experiments` is \
-             off, and is held back while another experiment in the `pre_merge_review` lane is also on. \
+             off, and is held back while an earlier-registered experiment in the `pre_merge_review` lane is splitting. \
              DEFAULT OFF: ships inert. Kill switch: set false and the next push uses today's threshold.",
     category: EXPERIMENT_FLAG_CATEGORY,
     default_enabled: false,

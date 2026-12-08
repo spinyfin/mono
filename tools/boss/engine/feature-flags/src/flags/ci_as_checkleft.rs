@@ -22,8 +22,8 @@ pub const EXPERIMENT_PRIORITY: u32 = 160;
 
 pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     name: KEY,
-    description: "Experiment `ci_as_checkleft` (lane `worker_prompt`, held behind `blocking_waits`, \
-        `terse_worker_output_instructions`, `ci_as_build`, and `ci_fix_detailed_brief`). In local \
+    description: "Experiment `ci_as_checkleft` (lane `worker_prompt`, held while `blocking_waits`, \
+        `terse_worker_output_instructions`, `ci_as_build`, or `ci_fix_detailed_brief` is splitting). In local \
         repositories with Buildkite CI and a root `CHECKS.yaml`/`CHECKS.toml`, treated Standard \
         workers skip the pre-push `checkleft run` gate (both cube's push gate and the PreToolUse \
         push hook, plus the pre-push checkleft rules/prompt instructions), push directly, wait on \

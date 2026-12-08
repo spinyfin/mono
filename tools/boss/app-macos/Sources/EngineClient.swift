@@ -1404,7 +1404,9 @@ final class EngineClient: @unchecked Sendable {
         case "feature_flags_list":
             let raw = payload["flags"] as? [[String: Any]] ?? []
             let flags = raw.compactMap(parseFeatureFlag)
-            emit(.featureFlagsList(flags: flags))
+            let experiments = (payload["experiments"] as? [[String: Any]] ?? [])
+                .compactMap(ExperimentListEntry.parse)
+            emit(.featureFlagsList(flags: flags, experiments: experiments))
         case "feature_flag_set":
             let name = payload["name"] as? String ?? ""
             let enabled = (payload["enabled"] as? NSNumber)?.boolValue ?? false

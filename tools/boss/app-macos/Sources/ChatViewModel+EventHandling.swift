@@ -436,8 +436,9 @@ extension ChatViewModel {
                 cachedSectionsByColumn[.doing] = nil
                 queuedDispatchByID = queuedDispatch
             }
-        case .featureFlagsList(let flags):
+        case .featureFlagsList(let flags, let experiments):
             featureFlags = flags
+            featureFlagExperiments = experiments
         case .featureFlagSet(let name, let enabled):
             // Patch the cached snapshot so the toggle commits without
             // a second round-trip. The engine has already persisted
@@ -453,6 +454,9 @@ extension ChatViewModel {
                     capabilityPresent: prior.capabilityPresent
                 )
             }
+            // Lane holds depend on the whole flag set; re-list so a
+            // "held by …" badge is current after this toggle.
+            refreshFeatureFlags()
         case .engineHealthResult(let apiKeyPresent, let issues):
             engineAnthropicApiKeyPresent = apiKeyPresent
             engineHealthIssues = issues

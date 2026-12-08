@@ -20,8 +20,8 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
              at medium severity or above. Critical and high findings always mint one. Findings below the bar \
              are posted in one PR comment rather than dropped. Which PR families are treated is decided by \
              `revision_gate_bar_ab_split`, and every launch records its family's arm in the execution's launch \
-             record. Has no effect while `token_experiments` is off, and is held back while another experiment \
-             in the `pre_merge_review` lane is also on. DEFAULT OFF: ships inert. Kill switch: set false and \
+             record. Has no effect while `token_experiments` is off, and is held back while an earlier-registered \
+             experiment in the `pre_merge_review` lane is splitting. DEFAULT OFF: ships inert. Kill switch: set false and \
              the next verdict uses today's gate.",
     category: EXPERIMENT_FLAG_CATEGORY,
     default_enabled: false,

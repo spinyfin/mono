@@ -26,8 +26,8 @@ pub const TERSE_WORKER_OUTPUT_INSTRUCTIONS_AB_SPLIT_FLAG: &str = "terse_worker_o
 pub const RANK: u32 = 300;
 pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     name: TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
-    description: "Experiment `terse_worker_output_instructions` (lane `worker_prompt`, held behind \
-             `blocking_waits`); version two of `terse_worker_output`, which put the same directive in the prompt \
+    description: "Experiment `terse_worker_output_instructions` (lane `worker_prompt`, held while \
+             `blocking_waits` is splitting); version two of `terse_worker_output`, which put the same directive in the prompt \
              body. Treated Standard workers are told not to narrate, announce next steps, or recap between tool \
              calls while preserving PR titles/bodies, commit messages, requested documents, required structured \
              markers, and answers to questions or probes. The directive is delivered through the driver's own \
@@ -38,7 +38,7 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
              family's arm in the execution's launch record so the arms can be compared in `boss cost experiment`, \
              separately from runs under the retired prompt placement. Has no effect while `token_experiments` is \
              off, and is held back while an earlier-registered experiment in the `worker_prompt` lane \
-             (`blocking_waits`) is on. DEFAULT OFF: ships inert. Kill switch: set false and the next launch gets \
+             (`blocking_waits`) is splitting. DEFAULT OFF: ships inert. Kill switch: set false and the next launch gets \
              today's prompt and launch line; a worker already running keeps the ones it started with.",
     category: EXPERIMENT_FLAG_CATEGORY,
     default_enabled: false,

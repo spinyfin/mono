@@ -21,7 +21,7 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
                  protocol and done-declaration options gated to the execution kinds that can use them. Which PR families \
                  are treated is decided by `slim_worker_brief_ab_split`, and every launch records its family's arm in \
                  the launch record. Has no effect while `token_experiments` is off, and is held back while another \
-                 earlier-registered experiment in the `worker_prompt` lane is on. DEFAULT OFF: ships inert. Kill switch: \
+                 earlier-registered experiment in the `worker_prompt` lane is splitting. DEFAULT OFF: ships inert. Kill switch: \
                  set false and the next launch gets today's rules and brief; a worker already running keeps what it \
                  started with.",
     category: EXPERIMENT_FLAG_CATEGORY,

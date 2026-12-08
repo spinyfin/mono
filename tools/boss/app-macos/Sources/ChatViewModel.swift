@@ -683,6 +683,9 @@ final class ChatViewModel: ObservableObject {
     /// (incident 001 AI #5). Empty when the pane has never been opened
     /// in this session.
     @Published var featureFlags: [FeatureFlag] = []
+    /// Live experiment listing from the same `list_feature_flags` snapshot,
+    /// used to badge a switched-on experiment that is held by its lane.
+    @Published var featureFlagExperiments: [ExperimentListEntry] = []
 
     /// Current GitHub OAuth auth state for github.com (OAuth device-flow
     /// design §3/§4). The engine owns a single per-host state; the app
