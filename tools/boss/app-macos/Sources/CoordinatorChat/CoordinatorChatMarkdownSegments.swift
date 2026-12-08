@@ -137,7 +137,8 @@ enum CoordinatorChatMarkdownSegments {
             rawStart: String.Index,
             openingLine: Int
         )?
-        var listIndents: [Int] = []
+        var listIndents: [Int: [Int]] = [:]
+        var paragraphDepths: Set<Int> = []
         var lineNumber = 0
 
         forEachLine(in: markdown) { line, lineStart, nextLineStart in
@@ -180,28 +181,50 @@ enum CoordinatorChatMarkdownSegments {
                 }
             }
 
-            let isBlank = line.allSatisfy { $0 == " " || $0 == "\t" }
-            let leading = leadingIndentWidth(line)
-            if !isBlank {
-                while let top = listIndents.last, leading < top {
-                    listIndents.removeLast()
-                }
+            // Inspect list indentation after quote prefixes, with an independent
+            // list stack at each quote depth. An outer list may precede a quote.
+            var content = line
+            var depth = 0
+            while true {
+                let leading = leadingIndentWidth(content)
+                let active = listIndents[depth]?.last ?? 0
+                let trimmed = content.drop(while: { $0 == " " || $0 == "\t" })
+                guard leading <= active + 3, trimmed.first == ">" else { break }
+                content = trimmed.dropFirst()
+                if content.first == " " || content.first == "\t" { content = content.dropFirst() }
+                depth += 1
             }
-            let activeListIndent = listIndents.last ?? 0
-            if !isBlank, leading <= activeListIndent + 3 {
-                let afterLeading = line.drop(while: { $0 == " " || $0 == "\t" })
-                if let markerWidth = CoordinatorChatMarkdownFence.listMarkerWidth(afterLeading) {
-                    listIndents.append(leading + markerWidth)
-                }
+            listIndents = listIndents.filter { $0.key <= depth }
+            paragraphDepths = paragraphDepths.filter { $0 <= depth }
+            let isBlank = content.allSatisfy { $0 == " " || $0 == "\t" }
+            let leading = leadingIndentWidth(content)
+            let trimmed = content.drop(while: { $0 == " " || $0 == "\t" })
+            let marker = CoordinatorChatMarkdownFence.listMarkerWidth(trimmed, column: leading)
+            let isParagraph = !isBlank && marker == nil
+                && CoordinatorChatMarkdownFence.parseOpening(content) == nil
+                && !trimmed.hasPrefix("#") && !trimmed.hasPrefix(">")
+            let lazyContinuation = paragraphDepths.contains(depth) && isParagraph
+            var indents = listIndents[depth] ?? []
+            if !isBlank && !lazyContinuation {
+                while let top = indents.last, leading < top { indents.removeLast() }
+            }
+            let activeListIndent = indents.last ?? 0
+            if !isBlank, leading <= activeListIndent + 3, let marker {
+                indents.append(leading + marker)
+            }
+            listIndents[depth] = indents
+            if isParagraph || marker != nil {
+                paragraphDepths.insert(depth)
+            } else {
+                paragraphDepths.remove(depth)
             }
             if leading <= activeListIndent + 3,
                let parsed = CoordinatorChatMarkdownFence.parseOpening(line) {
-                open = (
-                    parsed,
-                    parsed.requiredContainers(enclosingListIndent: activeListIndent),
-                    nextLineStart,
-                    lineNumber
-                )
+                var enclosing = listIndents
+                // Markers introduced on this line are already in the parsed prefix.
+                enclosing[depth] = indents.filter { $0 <= activeListIndent }
+                open = (parsed, parsed.requiredContainers(listIndents: enclosing), nextLineStart, lineNumber)
+                paragraphDepths.remove(depth)
             }
         }
 

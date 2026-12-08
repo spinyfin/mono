@@ -463,6 +463,51 @@ final class CoordinatorChatCodeBlockCopyTests: XCTestCase {
         hostedQuote.window.orderOut(nil)
     }
 
+    func testQuotedAndPaddedListFenceSources() {
+        let examples: [(String, String)] = [
+            ("> - item\n>   ```sh\n>   cmd\n> prose", "cmd"),
+            ("-    item\n      ```sh\n      cmd\n      ```", "cmd"),
+            ("10.    item\n        ```sh\n        cmd\n        ```", "cmd"),
+            ("-\titem\n    ```sh\n    cmd\n    ```", "cmd"),
+            ("- Run this:\nthen check.\n\n    ```sh\n    make\n    ```", "make"),
+            ("-    item\n     ```sh\n     cmd\n  after", "cmd"),
+        ]
+        for (markdown, expected) in examples {
+            XCTAssertEqual(
+                CoordinatorChatMarkdownSegments.fencedSources(in: markdown).map(\.rawCode),
+                [expected], markdown
+            )
+        }
+        XCTAssertTrue(CoordinatorChatMarkdownSegments.fencedSources(
+            in: ">     ```sh\n>     echo hi\n>     ```"
+        ).isEmpty)
+    }
+
+    @MainActor
+    func testQuotedAndPaddedListCopyButtons() {
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let examples: [(String, String?)] = [
+            ("> - item\n>   ```sh\n>   cmd\n> prose", "cmd"),
+            (">     ```sh\n>     echo hi\n>     ```", nil),
+            ("-    item\n      ```sh\n      cmd\n      ```", "cmd"),
+            ("10.    item\n        ```sh\n        cmd\n        ```", "cmd"),
+            ("-\titem\n    ```sh\n    cmd\n    ```", "cmd"),
+            ("- Run this:\nthen check.\n\n    ```sh\n    make\n    ```", "make"),
+            ("-    item\n     ```sh\n     cmd\n  after", "cmd"),
+        ]
+        for (markdown, expected) in examples {
+            let hosted = hostedMarkdown(markdown, pasteboard: pasteboard)
+            defer { hosted.window.orderOut(nil) }
+            let buttons = findCopyButtons(in: hosted.hosting)
+            XCTAssertEqual(buttons.count, expected == nil ? 0 : 1, markdown)
+            if let expected, let button = buttons.first {
+                clickCopy(button)
+                XCTAssertEqual(pasteboard.string(forType: .string), expected, markdown)
+            }
+        }
+    }
+
     func testQuoteThenListFenceExtractsPayload() {
         let markdown = "> - ```sh\n>   echo nested\n>   ```"
         XCTAssertEqual(

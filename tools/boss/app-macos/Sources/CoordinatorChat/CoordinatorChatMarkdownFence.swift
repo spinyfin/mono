@@ -25,16 +25,23 @@ enum CoordinatorChatMarkdownFence {
         /// list-marker prefixes, excluding optional 0–3 space fence indent).
         let lineRequiredContainers: [ContainerStrip]
 
-        /// Containers that subsequent lines must carry to remain inside this
-        /// fence, combining any enclosing list item's content indent with the
-        /// containers opened on the fence line itself.
-        func requiredContainers(enclosingListIndent: Int) -> [ContainerStrip] {
-            guard enclosingListIndent > 0 else { return lineRequiredContainers }
-            if case .indent(let width) = lineRequiredContainers.first,
-               width >= enclosingListIndent {
-                return lineRequiredContainers
+        /// Add enclosing list content columns at their respective quote depths.
+        func requiredContainers(listIndents: [Int: [Int]]) -> [ContainerStrip] {
+            var required = lineRequiredContainers
+            var insertion = 0
+            var depth = 0
+            while true {
+                let width = listIndents[depth]?.last ?? 0
+                if width > 0 {
+                    if insertion == required.count || required[insertion] == .quote {
+                        required.insert(.indent(width), at: insertion)
+                    }
+                }
+                guard let quote = required[insertion...].firstIndex(of: .quote) else { break }
+                insertion = quote + 1
+                depth += 1
             }
-            return [.indent(enclosingListIndent)] + lineRequiredContainers
+            return required
         }
     }
 
@@ -54,22 +61,39 @@ enum CoordinatorChatMarkdownFence {
         return line[idx...]
     }
 
-    /// Width of a leading bullet or ordered list marker including its trailing
-    /// space or tab, or `nil` when `content` does not begin with a list marker.
-    static func listMarkerWidth(_ content: Substring) -> Int? {
+    /// Content column of a list marker, including CommonMark's 1–4 columns
+    /// of padding. Wider padding contributes one column and leaves code indent.
+    static func listMarkerWidth(_ content: Substring, column: Int = 0) -> Int? {
+        listMarker(content, column: column)?.width
+    }
+
+    private static func listMarker(
+        _ content: Substring, column: Int
+    ) -> (width: Int, characters: Int)? {
         guard let first = content.first else { return nil }
+        let markerLength: Int
         if first == "-" || first == "*" || first == "+" {
-            let after = content.dropFirst()
-            guard after.first == " " || after.first == "\t" else { return nil }
-            return 2
+            markerLength = 1
+        } else {
+            let digits = content.prefix(while: { $0.isASCII && $0.isNumber })
+            guard (1...9).contains(digits.count) else { return nil }
+            let delimiter = content.dropFirst(digits.count).first
+            guard delimiter == "." || delimiter == ")" else { return nil }
+            markerLength = digits.count + 1
         }
-        let digits = content.prefix(while: { $0.isASCII && $0.isNumber })
-        guard (1...9).contains(digits.count) else { return nil }
-        var after = content.dropFirst(digits.count)
-        guard let delimiter = after.first, delimiter == "." || delimiter == ")" else { return nil }
-        after = after.dropFirst()
+        let after = content.dropFirst(markerLength)
         guard after.first == " " || after.first == "\t" else { return nil }
-        return digits.count + 2
+        var width = markerLength
+        var characters = markerLength
+        for ch in after {
+            guard ch == " " || ch == "\t" else { break }
+            width += ch == "\t" ? 4 - ((column + width) % 4) : 1
+            characters += 1
+        }
+        if width - markerLength > 4 || after.allSatisfy({ $0 == " " || $0 == "\t" }) {
+            return (markerLength + 1, markerLength + 1)
+        }
+        return (width, characters)
     }
 
     /// True when the line opens a bullet or ordered list item.
@@ -140,9 +164,9 @@ enum CoordinatorChatMarkdownFence {
                 }
                 break
             }
-            if let markerWidth = listMarkerWidth(rest) {
-                rest = rest.dropFirst(markerWidth)
-                let listIndent = ContainerStrip.indent(pendingIndent + markerWidth)
+            if let marker = listMarker(rest, column: pendingIndent) {
+                rest = rest.dropFirst(marker.characters)
+                let listIndent = ContainerStrip.indent(pendingIndent + marker.width)
                 containers.append(listIndent)
                 lineRequiredContainers.append(listIndent)
                 pendingIndent = 0
@@ -232,10 +256,10 @@ enum CoordinatorChatMarkdownFence {
                 rest = rest.dropFirst()
                 if rest.first == " " { rest = rest.dropFirst() }
             case .indent(let width):
-                var remaining = width
-                while remaining > 0, rest.first == " " || rest.first == "\t" {
+                var consumed = 0
+                while consumed < width, rest.first == " " || rest.first == "\t" {
+                    consumed += rest.first == "\t" ? 4 - (consumed % 4) : 1
                     rest = rest.dropFirst()
-                    remaining -= 1
                 }
             }
         }
@@ -254,8 +278,8 @@ enum CoordinatorChatMarkdownFence {
     private static func skipSpacesAndTabs(_ rest: inout Substring) -> Int {
         var count = 0
         while rest.first == " " || rest.first == "\t" {
+            count += rest.first == "\t" ? 4 - (count % 4) : 1
             rest = rest.dropFirst()
-            count += 1
         }
         return count
     }
