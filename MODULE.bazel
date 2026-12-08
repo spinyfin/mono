@@ -537,6 +537,7 @@ swift_deps.configure_package(
     patch_args = ["-p1"],
     patches = [
         "//third_party/patches:swiftpkg_textual-0.3.1-main-actor-with-attachments.patch",
+        "//third_party/patches:swiftpkg_textual-0.3.1-public-code-block-proxy-content.patch",
         "//third_party/patches:swiftpkg_textual-0.3.1-layout-feedback.patch",
     ],
 )

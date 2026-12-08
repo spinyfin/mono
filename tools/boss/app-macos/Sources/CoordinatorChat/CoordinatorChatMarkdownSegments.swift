@@ -40,9 +40,11 @@ struct CoordinatorChatFencedSource: Equatable, Sendable {
 enum CoordinatorChatCodeBlockCopy {
     /// Writes `text` to `pasteboard` as plain `.string` only, clearing any
     /// prior contents so no rich-text or syntax-highlight attributes leak.
-    static func copy(_ text: String, to pasteboard: NSPasteboard = .general) {
+    /// Returns `true` when the pasteboard accepted the write.
+    @discardableResult
+    static func copy(_ text: String, to pasteboard: NSPasteboard = .general) -> Bool {
         pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
+        return pasteboard.setString(text, forType: .string)
     }
 }
 
@@ -79,7 +81,7 @@ enum CoordinatorChatMarkdownSegments {
             }
 
             let isBlank = line.allSatisfy { $0 == " " || $0 == "\t" }
-            if startsListItem(line) {
+            if CoordinatorChatMarkdownFence.startsListItem(line) {
                 inList = true
             } else if !isBlank, leadingSpaceCount(line) == 0 {
                 inList = false
@@ -131,15 +133,32 @@ enum CoordinatorChatMarkdownSegments {
         var scanned: [CoordinatorChatFencedSource] = []
         var open: (
             opening: CoordinatorChatMarkdownFence.Opening,
+            requiredContainers: [CoordinatorChatMarkdownFence.ContainerStrip],
             rawStart: String.Index,
             openingLine: Int
         )?
+        var listIndents: [Int] = []
         var lineNumber = 0
 
         forEachLine(in: markdown) { line, lineStart, nextLineStart in
             lineNumber += 1
             if let current = open {
-                if CoordinatorChatMarkdownFence.isClosing(
+                if !CoordinatorChatMarkdownFence.continuesContainers(
+                    line,
+                    containers: current.requiredContainers
+                ) {
+                    scanned.append(CoordinatorChatFencedSource(
+                        rawCode: sliceRawCode(
+                            in: markdown,
+                            from: current.rawStart,
+                            beforeClosingLineAt: lineStart,
+                            containers: current.opening.containers
+                        ),
+                        openingLine: current.openingLine,
+                        closingLine: max(lineNumber - 1, current.openingLine)
+                    ))
+                    open = nil
+                } else if CoordinatorChatMarkdownFence.isClosing(
                     line,
                     char: current.opening.char,
                     minLength: current.opening.length
@@ -155,12 +174,34 @@ enum CoordinatorChatMarkdownSegments {
                         closingLine: lineNumber
                     ))
                     open = nil
+                    return
+                } else {
+                    return
                 }
-                return
             }
 
-            if let parsed = CoordinatorChatMarkdownFence.parseOpening(line) {
-                open = (parsed, nextLineStart, lineNumber)
+            let isBlank = line.allSatisfy { $0 == " " || $0 == "\t" }
+            let leading = leadingIndentWidth(line)
+            if !isBlank {
+                while let top = listIndents.last, leading < top {
+                    listIndents.removeLast()
+                }
+            }
+            let activeListIndent = listIndents.last ?? 0
+            if !isBlank, leading <= activeListIndent + 3 {
+                let afterLeading = line.drop(while: { $0 == " " || $0 == "\t" })
+                if let markerWidth = CoordinatorChatMarkdownFence.listMarkerWidth(afterLeading) {
+                    listIndents.append(leading + markerWidth)
+                }
+            }
+            if leading <= activeListIndent + 3,
+               let parsed = CoordinatorChatMarkdownFence.parseOpening(line) {
+                open = (
+                    parsed,
+                    parsed.requiredContainers(enclosingListIndent: activeListIndent),
+                    nextLineStart,
+                    lineNumber
+                )
             }
         }
 
@@ -252,7 +293,7 @@ enum CoordinatorChatMarkdownSegments {
                 index += 1
                 continue
             }
-            if isLinkReferenceDefinition(line) {
+            if CoordinatorChatMarkdownFence.isLinkReferenceDefinition(line) {
                 var trial = String(line)
                 var lastSilent: String?
                 var lastSilentIndex = index
@@ -405,6 +446,20 @@ enum CoordinatorChatMarkdownSegments {
         return count
     }
 
+    private static func leadingIndentWidth(_ line: Substring) -> Int {
+        var width = 0
+        for ch in line {
+            if ch == " " {
+                width += 1
+            } else if ch == "\t" {
+                width += 4 - (width % 4)
+            } else {
+                break
+            }
+        }
+        return width
+    }
+
     private static func isBlockQuoteLine(_ line: Substring) -> Bool {
         var idx = line.startIndex
         var spaces = 0
@@ -413,42 +468,6 @@ enum CoordinatorChatMarkdownSegments {
             idx = line.index(after: idx)
         }
         return idx < line.endIndex && line[idx] == ">"
-    }
-
-    private static func startsListItem(_ line: Substring) -> Bool {
-        let content = line.drop(while: { $0 == " " })
-        guard let first = content.first else { return false }
-        if first == "-" || first == "*" || first == "+" {
-            let rest = content.dropFirst()
-            return rest.first == " " || rest.first == "\t"
-        }
-        let digits = content.prefix(while: { $0.isASCII && $0.isNumber })
-        guard (1...9).contains(digits.count) else { return false }
-        let rest = content.dropFirst(digits.count)
-        guard let delimiter = rest.first, delimiter == "." || delimiter == ")" else { return false }
-        let after = rest.dropFirst().first
-        return after == " " || after == "\t"
-    }
-
-    private static func isLinkReferenceDefinition(_ line: Substring) -> Bool {
-        var idx = line.startIndex
-        var leadingSpaces = 0
-        while idx < line.endIndex, line[idx] == " ", leadingSpaces < 3 {
-            leadingSpaces += 1
-            idx = line.index(after: idx)
-        }
-        guard idx < line.endIndex, line[idx] == "[" else { return false }
-        idx = line.index(after: idx)
-        guard idx < line.endIndex else { return false }
-        while idx < line.endIndex {
-            if line[idx] == "]" {
-                let after = line.index(after: idx)
-                return after < line.endIndex && line[after] == ":"
-            }
-            if line[idx] == "[" { return false }
-            idx = line.index(after: idx)
-        }
-        return false
     }
 
     /// A real CommonMark reference definition contributes no rendered characters.

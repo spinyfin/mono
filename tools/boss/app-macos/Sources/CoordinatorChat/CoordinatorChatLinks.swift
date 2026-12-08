@@ -147,13 +147,14 @@ enum CoordinatorChatLinks {
                     continue
                 }
                 inIndentedCode = false
-                if !indented { inList = startsListItem(trimmedCR) }
+                if !indented { inList = CoordinatorChatMarkdownFence.startsListItem(trimmedCR) }
+                let isLinkDef = CoordinatorChatMarkdownFence.isLinkReferenceDefinition(trimmedCR)
                 previousLineWasParagraph = !inList
                     && !isATXHeading(trimmedCR)
                     && !isThematicBreak(trimmedCR)
-                    && !isLinkReferenceDefinition(trimmedCR)
+                    && !isLinkDef
 
-                if isLinkReferenceDefinition(trimmedCR) {
+                if isLinkDef {
                     emit(markdown[idx..<nextLineStart])
                     idx = nextLineStart
                     atLineStart = true
@@ -485,42 +486,5 @@ enum CoordinatorChatLinks {
             idx = line.index(after: idx)
         }
         return count >= 3
-    }
-
-    /// True when the line opens a bullet or ordered list item.
-    private static func startsListItem(_ line: Substring) -> Bool {
-        let content = line.drop(while: { $0 == " " })
-        guard let first = content.first else { return false }
-        if first == "-" || first == "*" || first == "+" {
-            let rest = content.dropFirst()
-            return rest.first == " " || rest.first == "\t"
-        }
-        let digits = content.prefix(while: { $0.isASCII && $0.isNumber })
-        guard (1...9).contains(digits.count) else { return false }
-        let rest = content.dropFirst(digits.count)
-        guard let delimiter = rest.first, delimiter == "." || delimiter == ")" else { return false }
-        let after = rest.dropFirst().first
-        return after == " " || after == "\t"
-    }
-
-    private static func isLinkReferenceDefinition(_ line: Substring) -> Bool {
-        var idx = line.startIndex
-        var leadingSpaces = 0
-        while idx < line.endIndex, line[idx] == " ", leadingSpaces < 3 {
-            leadingSpaces += 1
-            idx = line.index(after: idx)
-        }
-        guard idx < line.endIndex, line[idx] == "[" else { return false }
-        idx = line.index(after: idx)
-        guard idx < line.endIndex else { return false }
-        while idx < line.endIndex {
-            if line[idx] == "]" {
-                let after = line.index(after: idx)
-                return after < line.endIndex && line[after] == ":"
-            }
-            if line[idx] == "[" { return false }
-            idx = line.index(after: idx)
-        }
-        return false
     }
 }
