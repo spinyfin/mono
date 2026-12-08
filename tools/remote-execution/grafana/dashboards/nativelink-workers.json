@@ -1546,8 +1546,9 @@
       "description": "Time the action's own command ran on the worker, excluding fetching inputs and uploading outputs.",
       "fieldConfig": {
         "defaults": {
+          "decimals": 1,
           "min": 0,
-          "unit": "s"
+          "unit": "dtdurations"
         }
       },
       "gridPos": {
@@ -1587,8 +1588,9 @@
       },
       "fieldConfig": {
         "defaults": {
+          "decimals": 1,
           "min": 0,
-          "unit": "s"
+          "unit": "dtdurations"
         }
       },
       "gridPos": {
@@ -1629,8 +1631,21 @@
       "description": "Time to bring an action's inputs from the hub into the worker's store and stage them.",
       "fieldConfig": {
         "defaults": {
+          "decimals": 1,
+          "mappings": [
+            {
+              "options": {
+                "from": 1e-9,
+                "result": {
+                  "text": "<1 ms"
+                },
+                "to": 0.000999999
+              },
+              "type": "range"
+            }
+          ],
           "min": 0,
-          "unit": "s"
+          "unit": "dtdurations"
         }
       },
       "gridPos": {
@@ -1670,8 +1685,21 @@
       },
       "fieldConfig": {
         "defaults": {
+          "decimals": 1,
+          "mappings": [
+            {
+              "options": {
+                "from": 1e-9,
+                "result": {
+                  "text": "<1 ms"
+                },
+                "to": 0.000999999
+              },
+              "type": "range"
+            }
+          ],
           "min": 0,
-          "unit": "s"
+          "unit": "dtdurations"
         }
       },
       "gridPos": {
@@ -1712,8 +1740,21 @@
       "description": "How long the actions that ended up on this worker had waited for a slot.",
       "fieldConfig": {
         "defaults": {
+          "decimals": 1,
+          "mappings": [
+            {
+              "options": {
+                "from": 1e-9,
+                "result": {
+                  "text": "<1 ms"
+                },
+                "to": 0.000999999
+              },
+              "type": "range"
+            }
+          ],
           "min": 0,
-          "unit": "s"
+          "unit": "dtdurations"
         }
       },
       "gridPos": {
@@ -1753,8 +1794,9 @@
       },
       "fieldConfig": {
         "defaults": {
+          "decimals": 1,
           "min": 0,
-          "unit": "s"
+          "unit": "dtdurations"
         }
       },
       "gridPos": {
@@ -2013,9 +2055,9 @@
             "fixedColor": "blue",
             "mode": "fixed"
           },
-          "decimals": null,
+          "decimals": 1,
           "min": 0,
-          "unit": "s"
+          "unit": "dtdurations"
         }
       },
       "gridPos": {
@@ -2055,9 +2097,9 @@
             "fixedColor": "blue",
             "mode": "fixed"
           },
-          "decimals": null,
+          "decimals": 1,
           "min": 0,
-          "unit": "s"
+          "unit": "dtdurations"
         }
       },
       "gridPos": {
@@ -2182,8 +2224,9 @@
       },
       "fieldConfig": {
         "defaults": {
+          "decimals": 1,
           "min": 0,
-          "unit": "s"
+          "unit": "dtdurations"
         }
       },
       "gridPos": {
@@ -2444,7 +2487,7 @@
               }
             ]
           },
-          "unit": "s"
+          "unit": "dtdurations"
         }
       },
       "gridPos": {
@@ -2609,6 +2652,7 @@
               "mode": "line+area"
             }
           },
+          "decimals": 1,
           "min": 0,
           "thresholds": {
             "mode": "absolute",
@@ -2627,7 +2671,7 @@
               }
             ]
           },
-          "unit": "s"
+          "unit": "dtdurations"
         }
       },
       "gridPos": {
@@ -2667,6 +2711,7 @@
       "description": "Each configured worker/cache path must answer within 2 seconds. Alert after 60 seconds without any response (success or error); quick errors are shown in the probe errors panel. TCC captures: ~/Library/Logs/nativelink-volume/tcc-*.log on this host.",
       "fieldConfig": {
         "defaults": {
+          "decimals": 1,
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -2680,7 +2725,7 @@
               }
             ]
           },
-          "unit": "s"
+          "unit": "dtdurations"
         }
       },
       "gridPos": {
