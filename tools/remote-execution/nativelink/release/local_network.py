@@ -17,21 +17,8 @@ class ConnectionFailed(RuntimeError):
     """A completed probe did not establish a TCP connection."""
 
 
-class DeveloperToolsDenied(RuntimeError):
-    """tccd assessed this identity for Developer Tools and did not allow it."""
-
-
 IDENTIFIER = "com.brianduff.nativelink"
 RULES = Path("/Library/Preferences/com.apple.networkextension.plist")
-DEVELOPER_TOOLS_SETTINGS = (
-    "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_DevTools"
-)
-SUBJECT = re.compile(r"AUTHREQ_SUBJECT: msgID=([0-9.]+), subject=([^,\s]+)")
-RESULT = re.compile(r"AUTHREQ_RESULT: msgID=([0-9.]+), authValue=(\d+)")
-HANDLING = re.compile(
-    r"Handling access request to kTCCServiceDeveloperTool, from Sub:\{([^}]+)\}"
-    r".*?Auth Right: ([A-Za-z ]+)"
-)
 
 
 def verify_grant(path=RULES):
@@ -231,13 +218,13 @@ def cleanup(target, directory):
     raise RuntimeError(f"Temporary probe {target} did not unload; files retained at {directory}")
 
 
-def run_agent(binary, home, arguments, prefix, *, timeout_error):
+def probe(binary, home, endpoint):
     binary, home = Path(binary).resolve(), Path(home).resolve()
     if os.getuid() == 0 or os.geteuid() == 0:
-        raise RuntimeError("Run the grant helper probe as the worker login user, never root")
+        raise RuntimeError("Run the Local Network probe as the worker login user, never root")
     domain = f"gui/{os.getuid()}"
     require(launchctl("print", domain))
-    directory = Path(tempfile.mkdtemp(prefix=prefix, dir=home / "nativelink"))
+    directory = Path(tempfile.mkdtemp(prefix="local-network-", dir=home / "nativelink"))
     label = "com.brianduff.nativelink.network-check." + uuid.uuid4().hex
     target = f"{domain}/{label}"
     output = directory / "stdout"
@@ -245,7 +232,7 @@ def run_agent(binary, home, arguments, prefix, *, timeout_error):
     plist = directory / "probe.plist"
     job = {
         "Label": label,
-        "ProgramArguments": [str(binary), *arguments],
+        "ProgramArguments": [str(binary), "--tcp-probe", endpoint],
         "RunAtLoad": True,
         "ProcessType": "Interactive",
         "WorkingDirectory": str(home / "nativelink"),
@@ -269,10 +256,13 @@ def run_agent(binary, home, arguments, prefix, *, timeout_error):
                     raise RuntimeError(
                         f"Temporary LaunchAgent {target} failed to launch or run probe: "
                         f"exit={reason} {stderr.strip()} {stdout.strip()}")
-                return code, stdout, stderr
+                if code != 0 or stdout.strip() != f"NATIVELINK_TCP_OK {endpoint}":
+                    raise ConnectionFailed(f"Signed worker could not connect to {endpoint}: "
+                                           f"exit={code} {stderr.strip()} {stdout.strip()}")
+                return
             time.sleep(0.25)
         stderr = errors.read_text() if errors.exists() else ""
-        raise timeout_error(stderr.strip())
+        raise ConnectionFailed(f"Signed worker TCP check timed out for {endpoint}: {stderr.strip()}")
     finally:
         previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
         try:
@@ -281,140 +271,7 @@ def run_agent(binary, home, arguments, prefix, *, timeout_error):
             signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
-def probe(binary, home, endpoint):
-    def timeout(detail):
-        return ConnectionFailed(f"Signed worker TCP check timed out for {endpoint}: {detail}")
-
-    code, stdout, stderr = run_agent(
-        binary, home, ["--tcp-probe", endpoint], "local-network-",
-        timeout_error=timeout)
-    if code != 0 or stdout.strip() != f"NATIVELINK_TCP_OK {endpoint}":
-        raise ConnectionFailed(f"Signed worker could not connect to {endpoint}: "
-                               f"exit={code} {stderr.strip()} {stdout.strip()}")
-
-
-def make_exec_child(directory):
-    """Ad-hoc unique Mach-O so syspolicyd treats this as a first execution."""
-    source = Path(directory) / "probe.c"
-    binary = Path(directory) / "probe"
-    source.write_text("int main(void) { return 0; }\n")
-    require(subprocess.run(["/usr/bin/clang", "-O0", "-o", str(binary), str(source)],
-                           text=True, capture_output=True))
-    require(subprocess.run(["/usr/bin/codesign", "-s", "-", "-f", str(binary)],
-                           text=True, capture_output=True))
-    unique = Path(directory) / f"fresh-{uuid.uuid4().hex}"
-    shutil.copy2(binary, unique)
-    unique.chmod(0o755)
-    return unique
-
-
-def parse_developer_tools_decision(log_text, identifier=IDENTIFIER):
-    subjects = {match[1]: match[2] for match in SUBJECT.finditer(log_text)}
-    allowed = False
-    denied = False
-    for match in RESULT.finditer(log_text):
-        if subjects.get(match[1]) != identifier:
-            continue
-        if match[2] == "2":
-            allowed = True
-        else:
-            denied = True
-    for match in HANDLING.finditer(log_text):
-        if match[1] != identifier:
-            continue
-        right = match[2].strip()
-        if right.startswith("Allowed"):
-            allowed = True
-        elif right.startswith("Denied"):
-            denied = True
-    if allowed:
-        return "allowed"
-    if denied:
-        return "denied"
-    return "missing"
-
-
-def read_developer_tools_log(since):
-    result = subprocess.run(
-        ["/usr/bin/log", "show", "--start", since, "--style", "compact", "--predicate",
-         'process == "tccd" AND eventMessage CONTAINS "kTCCServiceDeveloperTool"'],
-        text=True, capture_output=True)
-    if result.returncode:
-        raise RuntimeError(f"log show failed: {result.stderr.strip() or result.stdout.strip()}")
-    return result.stdout
-
-
-def exec_probe(binary, home, child):
-    child = Path(child).resolve()
-
-    def timeout(detail):
-        return RuntimeError(f"Signed worker exec probe timed out for {child}: {detail}")
-
-    code, stdout, stderr = run_agent(
-        binary, home, ["--exec-probe", str(child)], "developer-tools-",
-        timeout_error=timeout)
-    expected = f"NATIVELINK_EXEC_OK {child}"
-    if code != 0 or not stdout.strip().startswith(expected):
-        hint = ""
-        if "--exec-probe" in stderr or "unexpected argument" in stderr.lower():
-            hint = (" Build a signed release whose nativelink accepts --exec-probe; "
-                    "an older staged binary cannot verify Developer Tools.")
-        raise RuntimeError(f"Signed worker exec probe failed for {child}: "
-                           f"exit={code} {stderr.strip()} {stdout.strip()}.{hint}")
-    return stdout.strip()
-
-
-def print_developer_tools_steps(host, binary):
-    path = Path(binary).resolve()
-    print(
-        f"macOS does not prompt for Developer Tools. On {host['name']}'s screen:\n"
-        "  1. Open System Settings → Privacy & Security → Developer Tools\n"
-        "  2. Click +\n"
-        "  3. Press Command-Shift-G and enter this exact path:\n"
-        f"       {path}\n"
-        "  4. Select that nativelink executable and click Open\n"
-        "  5. Enable the toggle for that NativeLink entry "
-        f"(identifier {IDENTIFIER}, team 6ZYE3S7J62)\n"
-        "Keep this terminal open.",
-        flush=True)
-    subprocess.run(["/usr/bin/open", DEVELOPER_TOOLS_SETTINGS], capture_output=True)
-
-
-def verify_developer_tools(binary, home, child=None, log_text=None):
-    if log_text is None:
-        if child is None:
-            raise RuntimeError("Developer Tools verification needs a child path or log text")
-        since = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 2))
-        exec_probe(binary, home, child)
-        log_text = read_developer_tools_log(since)
-    decision = parse_developer_tools_decision(log_text)
-    if decision == "allowed":
-        return
-    if decision == "denied":
-        raise DeveloperToolsDenied(
-            f"tccd denied kTCCServiceDeveloperTool for {IDENTIFIER}. "
-            "Enable the signed worker in System Settings → Privacy & Security → Developer Tools "
-            "and rerun grant-local-network.")
-    raise RuntimeError(
-        f"No tccd Developer Tools decision for {IDENTIFIER} in unified logs. "
-        "The signed worker must launch the fresh child so syspolicyd can query TCC; "
-        "rerun grant-local-network while viewing the Mac's screen.")
-
-
-def grant_developer_tools(binary, host):
-    home = Path(host["home"])
-    print_developer_tools_steps(host, binary)
-    input("After the Developer Tools toggle is on, press Enter to verify: ")
-    directory = Path(tempfile.mkdtemp(prefix="developer-tools-child-", dir=home / "nativelink"))
-    try:
-        child = make_exec_child(directory)
-        verify_developer_tools(binary, home, child=child)
-    finally:
-        shutil.rmtree(directory, ignore_errors=True)
-    print(f"Developer Tools grant for {IDENTIFIER} is allowed on {host['name']}.", flush=True)
-
-
-def check(binary, host, grant=False, developer_tools=False):
+def check(binary, host, grant=False):
     # Resolve on the target Mac, then pass one numeric LAN endpoint so the
     # signed process retries long enough for nehelper to resolve its live pid.
     address = socket.getaddrinfo(host["hub_host"], 50051, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
@@ -436,7 +293,5 @@ def check(binary, host, grant=False, developer_tools=False):
     probe(binary, home, endpoint)
     if grant:
         verify_grant()
-        if developer_tools:
-            grant_developer_tools(binary, host)
     print(f"Signed nativelink on {host['name']} connected to {host['hub_host']}:50051 "
           f"({endpoint}) in gui/{os.getuid()}.", flush=True)

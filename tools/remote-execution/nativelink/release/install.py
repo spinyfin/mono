@@ -349,8 +349,7 @@ class Installation:
             raise RuntimeError("Wrong release platform")
         self.signature(self.release / "nativelink")
         verify_macos_metadata(self.release / "nativelink")
-        check_local_network(self.release / "nativelink", self.host, grant=True,
-                            developer_tools=True)
+        check_local_network(self.release / "nativelink", self.host, grant=True)
 
     def stop(self):
         if self.mac:

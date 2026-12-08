@@ -67,8 +67,7 @@ class ReleaseTests(unittest.TestCase):
         instance.grant_local_network()
         instance.signature.assert_called_with(instance.release / "nativelink")
         self.network_check.assert_called_once_with(
-            instance.release / "nativelink", instance.host, grant=True,
-            developer_tools=True)
+            instance.release / "nativelink", instance.host, grant=True)
         self.network_check.reset_mock()
         instance.signature.side_effect = RuntimeError("wrong team")
         with self.assertRaisesRegex(RuntimeError, "wrong team"):
