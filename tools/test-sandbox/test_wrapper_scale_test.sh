@@ -14,10 +14,13 @@
 #      partition, build argv -- stays cheap. The original wrapper partitioned
 #      with a bash `for` loop, which on macOS bash 3.2 cost ~0.2 ms per
 #      enumerated test *per shard*; at 20,000 tests that is ~4 s of CPU per
-#      shard and ~40 s across 11 shards, before a single test runs. The awk
-#      partition does the same work in well under a second in total. The bound
-#      below is an order of magnitude above the awk cost so host contention
-#      cannot trip it, and an order of magnitude below the loop's.
+#      shard and ~40 s across 11 shards, before a single test runs. The
+#      python3 partition does the same work in well under a second in total.
+#      The bound below is an order of magnitude above that cost so host
+#      contention cannot trip it, and an order of magnitude below the loop's.
+#   3. Partitioning does not call awk. The hermetic test PATH's awk is an
+#      optional host symlink and dangles on NativeLink Linux workers that do
+#      not install it.
 #
 # The fake binary speaks just enough libtest to drive the wrapper: it answers
 # `--list --format terse` with "name: test" lines (honouring an optional
@@ -45,25 +48,23 @@ fake_name="fake_libtest"
 # "cannot create temp file for here document: Operation not permitted" the
 # wrapper itself guards against).
 printf '%s\n' \
-  '#!/bin/bash' \
-  'set -euo pipefail' \
-  'if [[ "${1:-}" == "--list" ]]; then' \
-  '  filter=""' \
-  '  if [[ "${4:-}" == "--" ]]; then' \
-  '    filter="${5:-}"' \
-  '  fi' \
-  '  awk -v n="${FAKE_TEST_COUNT:?}" -v filter="${filter}" '\''BEGIN {' \
-  '    for (i = 0; i < n; i++) {' \
-  '      name = sprintf("scale::group_%02d::tests::case_%06d", i % 7, i)' \
-  '      if (filter == "" || index(name, filter) > 0) {' \
-  '        printf "%s: test\n", name' \
-  '      }' \
-  '    }' \
-  '  }'\''' \
-  '  exit 0' \
-  'fi' \
-  'printf '\''%s\n'\'' "$@" >"${FAKE_ARGV_OUT:?}"' \
-  'printf '\''test result: ok. %d passed; 0 failed\n'\'' "$(( $# - 1 ))"' \
+  '#!/usr/bin/env python3' \
+  'import os, sys' \
+  'if len(sys.argv) > 1 and sys.argv[1] == "--list":' \
+  '    n = int(os.environ["FAKE_TEST_COUNT"])' \
+  '    filt = ""' \
+  '    if "--" in sys.argv:' \
+  '        dash = sys.argv.index("--")' \
+  '        if dash + 1 < len(sys.argv):' \
+  '            filt = sys.argv[dash + 1]' \
+  '    for i in range(n):' \
+  '        name = "scale::group_%02d::tests::case_%06d" % (i % 7, i)' \
+  '        if filt == "" or filt in name:' \
+  '            sys.stdout.write("%s: test\n" % name)' \
+  '    raise SystemExit(0)' \
+  'with open(os.environ["FAKE_ARGV_OUT"], "w") as out:' \
+  '    out.write("\n".join(sys.argv[1:]) + "\n")' \
+  'print("test result: ok. %d passed; 0 failed" % (len(sys.argv) - 1))' \
   >"${work}/${fake_name}"
 chmod +x "${work}/${fake_name}"
 
@@ -119,7 +120,14 @@ expected_shard() {
   (
     cd "${work}"
     FAKE_TEST_COUNT="${count}" "./${fake_name}" --list --format terse ${filter:+-- "${filter}"}
-  ) | sed 's/: test$//' | awk -v total="${total_shards}" -v shard="${shard_index}" '(NR - 1) % total == shard'
+  ) | sed 's/: test$//' | python3 -c '
+import sys
+total = int(sys.argv[1])
+shard = int(sys.argv[2])
+for i, line in enumerate(sys.stdin.read().splitlines()):
+    if i % total == shard:
+        print(line)
+' "${total_shards}" "${shard_index}"
 }
 
 count=20000
@@ -160,11 +168,11 @@ if [[ "${union_count}" != "${count}" || "${distinct_count}" != "${count}" ]]; th
 fi
 
 read -r cpu_user cpu_sys < <(tail -n 1 "${cpu_log}")
-cpu_total="$(awk -v u="${cpu_user}" -v s="${cpu_sys}" 'BEGIN { printf "%.2f", u + s }')"
+cpu_total="$(python3 -c 'import sys; print("%.2f" % (float(sys.argv[1]) + float(sys.argv[2])))' "${cpu_user}" "${cpu_sys}")"
 cpu_bound=10
 printf 'wrapper CPU across %d shards of %d tests (fake binary and verification included): user=%ss sys=%ss total=%ss (bound %ss)\n' \
   "${total}" "${count}" "${cpu_user}" "${cpu_sys}" "${cpu_total}" "${cpu_bound}"
-if awk -v t="${cpu_total}" -v b="${cpu_bound}" 'BEGIN { exit !(t > b) }'; then
+if python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) > float(sys.argv[2]) else 1)' "${cpu_total}" "${cpu_bound}"; then
   fail "wrapper spent ${cpu_total}s of CPU partitioning ${count} tests into ${total} shards; bound is ${cpu_bound}s. The per-test partition cost has regressed (the bash-loop wrapper this test guards against spent ~0.2 ms per test per shard on macOS bash 3.2)."
 fi
 
@@ -211,6 +219,25 @@ $(cat "${work}/sparse_argv.stdout")"
 elif [[ -e "${work}/sparse_argv" ]]; then
   fail "shard $((total - 1)) of ${total} with only 3 tests must not exec the test binary; argv:
 $(cat "${work}/sparse_argv")"
+fi
+
+# --- Case 5: a missing/dangling awk on PATH must not fail the partition.
+# NativeLink Linux workers leave the hermetic runtime's awk symlink dangling;
+# the wrapper used to die with `awk: command not found` before running tests.
+noawk="${work}/noawk"
+mkdir -p "${noawk}"
+printf '%s\n' '#!/bin/bash' 'echo "awk must not be invoked" >&2' 'exit 127' >"${noawk}/awk"
+chmod +x "${noawk}/awk"
+saved_path="${PATH}"
+PATH="${noawk}:${PATH}"
+run_shard 20 "" 0 4 "${work}/noawk_argv"
+PATH="${saved_path}"
+if [[ ${status} -ne 0 ]]; then
+  fail "partitioning 20 tests into shard 0 of 4 must succeed when awk is missing from PATH. Output:
+$(cat "${work}/noawk_argv.stdout")"
+elif [[ "$(sed '$d' "${work}/noawk_argv" | grep -c .)" != 5 ]]; then
+  fail "shard 0 of 4 of 20 tests must exec 5 names without awk; argv:
+$(cat "${work}/noawk_argv")"
 fi
 
 if [[ ${failures} -ne 0 ]]; then

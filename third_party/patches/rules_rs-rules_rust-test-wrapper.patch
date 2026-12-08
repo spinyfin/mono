@@ -262,7 +262,7 @@ diff -ruN a/rust/private/test_wrapper.bat b/rust/private/test_wrapper.bat
 diff -ruN a/rust/private/test_wrapper.sh b/rust/private/test_wrapper.sh
 --- /dev/null
 +++ b/rust/private/test_wrapper.sh
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,187 @@
 +#!/usr/bin/env bash
 +# Copyright 2024 The Bazel Authors. All rights reserved.
 +#
@@ -385,21 +385,39 @@ diff -ruN a/rust/private/test_wrapper.sh b/rust/private/test_wrapper.sh
 +# Filter tests for this shard.
 +# test_index % TEST_TOTAL_SHARDS == TEST_SHARD_INDEX
 +#
-+# The partition is a single awk pass, not a bash `for` loop over the list. A
++# Partition in python3, not awk and not a bash `for` loop over the list. A
 +# loop runs its body once per enumerated test, and macOS ships bash 3.2, where
 +# each `(( ))` + array-append iteration costs ~0.2 ms: at ~6,400 tests that was
 +# ~1.2 s of CPU per shard, paid by every shard on every run, and on a loaded
 +# host the loop's wall time stretched to tens of seconds before the shard
-+# exec'd its first test. awk does the same split in a few milliseconds
-+# regardless of suite size, and the assignment is unchanged: the k-th
-+# enumerated test (0-based) goes to shard k % TEST_TOTAL_SHARDS.
-+if ! shard_list=$(printf '%s\n' "${test_list}" | awk \
-+        -v total="${TEST_TOTAL_SHARDS}" -v shard="${TEST_SHARD_INDEX}" \
-+        '(NR - 1) % total == shard'); then
++# exec'd its first test. python3 does the same split in a few milliseconds.
++# awk is optional in the hermetic test runtime (a host symlink) and dangles
++# on NativeLink Linux workers that do not install it, so sharded rust_test
++# shards failed with `awk: command not found`. python3 is already on that
++# PATH because the run_under wrapper requires it.
++if ! command -v python3 >/dev/null 2>&1; then
++    echo "rust_test wrapper: python3 is required to partition enumerated tests into shard ${TEST_SHARD_INDEX} of ${TEST_TOTAL_SHARDS}; cannot run the shard." >&2
++    exit 1
++fi
++if ! partition_out=$(printf '%s\n' "${test_list}" | python3 -c '
++import sys
++total = int(sys.argv[1])
++shard = int(sys.argv[2])
++lines = sys.stdin.read().splitlines()
++sys.stdout.write(str(len(lines)) + "\n")
++for i, line in enumerate(lines):
++    if i % total == shard:
++        sys.stdout.write(line + "\n")
++' "${TEST_TOTAL_SHARDS}" "${TEST_SHARD_INDEX}"); then
 +    echo "rust_test wrapper: partitioning the enumerated tests into shard ${TEST_SHARD_INDEX} of ${TEST_TOTAL_SHARDS} failed; cannot run the shard." >&2
 +    exit 1
 +fi
-+enumerated=$(printf '%s\n' "${test_list}" | awk 'END { print NR }')
++enumerated="${partition_out%%$'\n'*}"
++if [[ "${partition_out}" == *$'\n'* ]]; then
++    shard_list="${partition_out#*$'\n'}"
++else
++    shard_list=""
++fi
 +
 +# Split the shard's names on newlines via IFS word-splitting, NOT a `<<<`
 +# here-string or a `read` loop over one. bash implements a here-string by
