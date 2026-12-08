@@ -77,6 +77,8 @@ def default_scan_roots(binary, home):
         Path("/Applications"),
         Path("/private/tmp"),
         Path("/private/var/tmp"),
+        # CI stores this output base on an external volume via a directory link.
+        Path("/private/var/tmp/bazel_darwin_ci_output_base"),
     ]
     resolved = []
     seen = set()
@@ -150,13 +152,12 @@ def verify_unique_identity(binary, *, home=None, scan_roots=None):
             f"Cannot inspect {failed_path} while scanning for nativelink binaries; "
             f"grant not attempted: {err}")
 
-    # Keep physical Bazel outputs/caches, cube trees, and VCS internals: their
-    # names cannot prove that a nativelink copy was never executed. Instead use
-    # directory-entry types without following links, avoiding os.walk's target
-    # stats and second islink check across large runfiles symlink forests.
-    # Directory symlinks remain untraversed, as with followlinks=False before;
-    # explicitly supplied roots are resolved above, including external volumes.
-    # File links named nativelink MUST still be inspected, even outside a root.
+    # Physical Bazel outputs/caches, cube trees, and VCS internals are scanned:
+    # their names cannot prove that a nativelink copy was never executed.
+    # Entry types are read without following links, so symlink forests require
+    # no target stats. Directory links are not traversed; roots are resolved,
+    # including the default CI output-base link to external storage.
+    # Entries named nativelink are always inspected, including file links.
     pending = [str(root) for root in reversed(roots)]
     home_path = str(home)
     while pending:

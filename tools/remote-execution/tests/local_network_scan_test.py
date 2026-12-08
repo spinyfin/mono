@@ -1,13 +1,10 @@
-"""Synthetic UUID scan measurements; never inspect the host's real build trees."""
+"""UUID scan traversal tests using isolated build trees."""
 
-import cProfile
 import contextlib
 import errno
 import os
 from pathlib import Path
-import pstats
 import tempfile
-import time
 import unittest
 from unittest.mock import patch
 
@@ -162,36 +159,45 @@ class LocalNetworkScanTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "grant not attempted.*metadata failure"):
                         self.scan()
 
+    def test_default_ci_output_base_link_is_resolved_and_scanned(self):
+        other = self.make_binary("ssd/output-base/execroot/nativelink")
+        temporary_root = self.home / "private/var/tmp"
+        temporary_root.mkdir(parents=True)
+        output_base = temporary_root / "bazel_darwin_ci_output_base"
+        output_base.symlink_to(other.parent.parent, target_is_directory=True)
+
+        def isolated_path(path):
+            if path == "/private/var/tmp":
+                return temporary_root
+            if path == "/private/var/tmp/bazel_darwin_ci_output_base":
+                return output_base
+            return self.home / "absent"
+
+        with patch.object(local_network, "Path", side_effect=isolated_path):
+            roots = local_network.default_scan_roots(self.candidate, self.home)
+        self.assertIn(other.parent.parent, roots)
+        with patch.object(local_network, "binary_identity", side_effect=self.identity):
+            with self.assertRaisesRegex(RuntimeError, "LC_UUID collision"):
+                self.scan(roots)
+
     def test_synthetic_build_tree_scan(self):
-        with tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"]) as directory:
-            home = Path(directory).resolve()
-            candidate = home / "release/nativelink"
-            candidate.parent.mkdir()
-            candidate.write_bytes(b"\xcf\xfa\xed\xfe")
-            # Include physical VCS/cache trees and runfiles file/directory links.
-            # Creation/cleanup is outside the measured interval. No timing gate:
-            # shared builders vary; the identity assertion is deterministic.
-            for prefix in (".local/share/cube/repos/repo/.jj/repo/index/operations",
-                           ".cache/bazel/repository_cache", "output/execroot/bazel-out",
-                           "output/test.runfiles"):
-                for index in range(1000):
-                    leaf = home / prefix / str(index)
-                    leaf.mkdir(parents=True)
-                    for number in range(10):
-                        (leaf / f"data-{number}").touch()
-                        (leaf / f"link-{number}").symlink_to(
-                            candidate if number % 2 else candidate.parent)
-            with patch.object(local_network, "binary_identity",
-                              return_value=(local_network.IDENTIFIER, {"A"})) as identity:
-                durations = []
-                for _ in range(3):
-                    started = time.perf_counter()
-                    local_network.verify_unique_identity(candidate, home=home, scan_roots=[home])
-                    durations.append(time.perf_counter() - started)
-                profiler = cProfile.Profile()
-                profiler.runcall(local_network.verify_unique_identity, candidate,
-                                 home=home, scan_roots=[home])
-                self.assertEqual(identity.call_count, 4)
-            print(f"Synthetic scan: 4,000 leaf directories, 40,000 files, 40,000 links; "
-                  f"seconds={durations}", flush=True)
-            pstats.Stats(profiler).sort_stats("tottime").print_stats(18)
+        prefixes = (".local/share/cube/repos/repo/.jj/repo/index/operations",
+                    ".cache/bazel/repository_cache", "output/execroot/bazel-out",
+                    "output/test.runfiles")
+        expected = {str(self.home), str(self.candidate.parent)}
+        for prefix in prefixes:
+            for index in range(2):
+                leaf = self.home / prefix / str(index)
+                leaf.mkdir(parents=True)
+                (leaf / "data").touch()
+                (leaf / "file-link").symlink_to(self.candidate)
+                (leaf / "directory-link").symlink_to(self.candidate.parent)
+                expected.add(str(leaf))
+                expected.update(str(parent) for parent in leaf.parents
+                                if self.home in parent.parents)
+        scandir = os.scandir
+        with patch.object(local_network.os, "scandir", wraps=scandir) as scans, \
+                patch.object(local_network, "binary_identity", side_effect=self.identity) as identity:
+            self.scan()
+        self.assertCountEqual([call.args[0] for call in scans.call_args_list], expected)
+        identity.assert_called_once_with(self.candidate)
