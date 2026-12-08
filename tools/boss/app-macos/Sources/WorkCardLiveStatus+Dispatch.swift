@@ -110,6 +110,12 @@ extension WorkCardLiveStatus {
         guard let label = runtime?.dispatchWaitLabel, !label.isEmpty else {
             return QueuedStatus(lead: unexpectedLead, detail: "the engine sent no reason for this wait")
         }
+        if runtime?.dispatchWaitReason == "run_ended" {
+            return QueuedStatus(lead: "Needs manual start", detail: label)
+        }
+        if runtime?.dispatchWaitReason == "waiting_dependency" {
+            return QueuedStatus(lead: "Waiting on prerequisites", detail: label)
+        }
         if runtime?.dispatchWaitReason == unclassifiedReason {
             return QueuedStatus(lead: unexpectedLead, detail: label)
         }

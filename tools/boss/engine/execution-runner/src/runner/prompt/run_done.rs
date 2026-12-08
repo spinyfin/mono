@@ -5,7 +5,7 @@
 use crate::prompt_fragments::{
     execution_kind_has_bound_pr, execution_kind_has_build_gate, execution_kind_supports_file_count_protocol,
     execution_kind_supports_multiple_choice_questions, execution_kind_supports_no_op_outcome,
-    execution_kind_supports_prerequisite_questions,
+    execution_kind_supports_prerequisite_questions, execution_kind_supports_prerequisite_wait,
 };
 use boss_protocol::ExecutionKind;
 
@@ -32,14 +32,7 @@ pub(super) fn render(params: RunDoneParams<'_>) -> String {
     if params.slim_worker_brief && params.standard_worker {
         run_done_directive_slim(&params)
     } else {
-        run_done_directive(
-            params.seam_enabled,
-            params.worker_signal_seam_enabled,
-            params.conflict_resolution,
-            params.standard_worker,
-            params.bazel_workspace,
-            params.ci_as_checkleft,
-        )
+        run_done_directive(&params)
     }
 }
 
@@ -256,18 +249,39 @@ fn run_done_gate_exception_slim(conflict_resolution: bool, bazel_workspace: Opti
 /// workers cannot file those questions. Non-standard fallbacks of this
 /// generic composer (a PrReview without a PR URL, an AutomationTriage
 /// without an automation row) still get `propose done`.
-fn run_done_directive(
-    seam_enabled: bool,
-    worker_signal_seam_enabled: bool,
-    conflict_resolution: bool,
-    standard_worker: bool,
-    bazel_workspace: Option<bool>,
-    ci_as_checkleft: bool,
-) -> String {
-    if !seam_enabled {
+fn run_done_directive(params: &RunDoneParams<'_>) -> String {
+    if !params.seam_enabled {
         return String::new();
     }
+    let worker_signal_seam_enabled = params.worker_signal_seam_enabled;
+    let conflict_resolution = params.conflict_resolution;
+    let standard_worker = params.standard_worker;
+    let bazel_workspace = params.bazel_workspace;
+    let ci_as_checkleft = params.ci_as_checkleft;
+    let supports_prerequisite_wait = execution_kind_supports_prerequisite_wait(params.execution_kind);
+    let outcomes_syntax = if supports_prerequisite_wait {
+        "<delivered|no-changes-needed|blocked|waiting-prerequisites>"
+    } else {
+        "<delivered|no-changes-needed|blocked>"
+    };
+    let ends_run_outcomes = if supports_prerequisite_wait {
+        "**An accepted `delivered`, `blocked`, or `waiting-prerequisites` declaration ends your run**"
+    } else {
+        "**An accepted `delivered` or `blocked` declaration ends your run**"
+    };
     let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
+    let terminal_done_sentence = if supports_prerequisite_wait {
+        format!(
+            "Only `{boss} propose done --outcome blocked` or `--outcome waiting-prerequisites` ends the \
+             run and releases the slot and lease. `blocked` parks the row for a human; `waiting-prerequisites` \
+             resumes automatically after recorded prerequisites settle."
+        )
+    } else {
+        format!(
+            "Only `{boss} propose done --outcome blocked` ends the \
+             run, releases the slot and lease, and parks the row for a human."
+        )
+    };
     let (blocked_file, blocked_while_continuing) = if worker_signal_seam_enabled {
         let question_carve_out = if standard_worker {
             ", unless the declaration carries a question as described below"
@@ -305,6 +319,18 @@ fn run_done_directive(
         } else {
             "**Revisions re-check the footprint:** re-run `checkleft run` before every push."
         };
+        let recorded_prerequisite_wait = if supports_prerequisite_wait {
+            format!(
+                "**When the prerequisites are already recorded as dependency edges**, finish with \
+     `{boss} propose done --outcome waiting-prerequisites --summary \"Waiting for recorded prerequisites\"`. \
+     This preserves the checkout, ends the attempt without a failure, and queues a continuation \
+     that starts automatically when all prerequisites settle. If edges are missing, use the \
+     structured link/create prerequisite question below instead; never use a bare blocked explanation \
+     to request automatic resumption.\n\n"
+            )
+        } else {
+            String::new()
+        };
         format!(
             "When delivery requires a human decision, attach one specific Yes/No question to that blocked declaration. Write the labelled explanation to a file first, then pass `--explanation-file <path>` on a single line (`--explanation-file -` or `--explanation -` reads stdin). Inline `--explanation` is accepted when the command can contain newlines; some PreToolUse guards reject any command string that contains a newline, even inside quotes.\n\n\
      ```\n\
@@ -322,6 +348,7 @@ fn run_done_directive(
      {boss} propose done --outcome blocked --summary \"<blocker>\" --answer-type create-prerequisite-task --prerequisite-name \"<short task name>\" --prerequisite-brief \"<self-contained description>\" --explanation-file /tmp/explanation.txt\n\
      ```\n\n\
      The description must stand alone: the prerequisite becomes a separate task that a different worker picks up cold, seeing only that description. Name the files, the failure and its evidence, and what done looks like; never refer to \"this task\", \"above\", or your own session. Do not pass `--question` — the engine words it for the repo owner (\"Create prerequisite task '<name>'? This task will wait for it.\"). The repo owner still answers Yes or No. Yes creates the task in this product (or, if an equivalent open task already exists, links to it instead), makes your task depend on it, appends a dated note to your task description, and redispatches your task once the prerequisite is done. No records the declined path (granting no authorization) and redispatches so the next worker takes it. `{boss} propose followup-task` remains only the non-blocking path for nice-to-have work later. The one-question-per-run rule applies here too.\n\n\
+     {recorded_prerequisite_wait}\
      **When that work already belongs to an existing open task** (for example one that owns an open PR), ask to wait for that task instead of creating a duplicate. Pass `--answer-type link-prerequisite-task` with `--prerequisite-pr` (a GitHub URL, `owner/repo#n`, or PR number) and/or `--prerequisite-id` (the canonical or friendly task id). The engine resolves the task from that id or PR; it never matches by name. Do not pass `--question` — the engine words it after it resolves the task (\"Wait for '<name>'? This task will wait for it.\"). Yes adds a dependency on that task and parks this one until it is done. No records the declined path and redispatches. Keep `--answer-type create-prerequisite-task` only when no existing open task owns the work. If a create request names a PR that already belongs to another open task, the engine stores a link question instead.\n\n\
      ```\n\
      {boss} propose done --outcome blocked --summary \"<blocker>\" --answer-type link-prerequisite-task --prerequisite-pr \"<github-pr>\" --explanation-file /tmp/explanation.txt\n\
@@ -344,9 +371,9 @@ fn run_done_directive(
         "\n## Declaring your run finished\n\n\
      When your run is over, say so — as the ABSOLUTE LAST thing you do:\n\n\
      ```\n\
-     {boss} propose done --outcome <delivered|no-changes-needed|blocked> --summary \"<one line>\"\n\
+     {boss} propose done --outcome {outcomes_syntax} --summary \"<one line>\"\n\
      ```\n\n\
-     **An accepted `delivered` or `blocked` declaration ends your run** — the engine tears your pane \
+     {ends_run_outcomes} — the engine tears your pane \
      down, with no turn after it, not even to see the response. Finish every other thing first, \
      including opening or updating the PR; only declare once nothing is left to do.\n\n\
      Pick the outcome that is true:\n\n\
@@ -365,8 +392,7 @@ fn run_done_directive(
      {operator_question_block}\
      {gate_exception}\n\n\
      To flag a concern while continuing, {blocked_while_continuing} the blocker and pauses the \
-     nudge loop; it does NOT end the run. Only `{boss} propose done --outcome blocked` ends the \
-     run, releases the slot and lease, and parks the row for a human.\n\n\
+     nudge loop; it does NOT end the run. {terminal_done_sentence}\n\n\
      If you simply stop without declaring, you are not left alone: the engine holds the run open \
      while it can see you working, then asks you once whether you are finished, then fails the attempt \
      with a visible diagnostic. That is worse for you and for the human than \
@@ -393,10 +419,17 @@ fn run_done_directive_slim(params: &RunDoneParams<'_>) -> String {
     let supports_file_count = execution_kind_supports_file_count_protocol(kind_str);
     let has_build_gate = execution_kind_has_build_gate(kind_str);
 
-    let outcomes_syntax = if supports_no_op {
-        "<delivered|no-changes-needed|blocked>"
+    let supports_prerequisite_wait = execution_kind_supports_prerequisite_wait(params.execution_kind);
+    let outcomes_syntax = match (supports_no_op, supports_prerequisite_wait) {
+        (true, true) => "<delivered|no-changes-needed|blocked|waiting-prerequisites>",
+        (false, true) => "<delivered|blocked|waiting-prerequisites>",
+        (true, false) => "<delivered|no-changes-needed|blocked>",
+        (false, false) => "<delivered|blocked>",
+    };
+    let prerequisite_wait_pointer = if supports_prerequisite_wait {
+        "If recorded prerequisite edges are unsettled, use `--outcome waiting-prerequisites`: this ends the attempt, preserves the checkout, and resumes automatically after all prerequisites settle. Missing edges require a structured link/create prerequisite question instead.\n\n"
     } else {
-        "<delivered|blocked>"
+        ""
     };
     let (blocked_file, blocked_while_continuing) = if params.worker_signal_seam_enabled {
         (
@@ -462,6 +495,23 @@ fn run_done_directive_slim(params: &RunDoneParams<'_>) -> String {
     } else {
         String::new()
     };
+    let ends_run_outcomes = if supports_prerequisite_wait {
+        "**An accepted `delivered`, `blocked`, or `waiting-prerequisites` declaration ends your run**"
+    } else {
+        "**An accepted `delivered` or `blocked` declaration ends your run**"
+    };
+    let terminal_done_sentence = if supports_prerequisite_wait {
+        format!(
+            "Only `{boss} propose done --outcome blocked` or `--outcome waiting-prerequisites` ends the \
+             run and releases the slot and lease. `blocked` parks the row for a human; `waiting-prerequisites` \
+             resumes automatically after recorded prerequisites settle."
+        )
+    } else {
+        format!(
+            "Only `{boss} propose done --outcome blocked` ends the \
+             run, releases the slot and lease, and parks the row for a human."
+        )
+    };
 
     format!(
         "\n## Declaring your run finished\n\n\
@@ -469,7 +519,7 @@ fn run_done_directive_slim(params: &RunDoneParams<'_>) -> String {
          ```\n\
          {boss} propose done --outcome {outcomes_syntax} --summary \"<one line>\"\n\
          ```\n\n\
-         **An accepted `delivered` or `blocked` declaration ends your run** — the engine tears your \
+         {ends_run_outcomes} — the engine tears your \
          pane down immediately, with no turn after it, not even to see the response. Finish every \
          other thing first, including opening or updating the PR; PR creation/update still gives you a \
          turn to declare. Never declare before pushing.\n\n\
@@ -481,12 +531,12 @@ fn run_done_directive_slim(params: &RunDoneParams<'_>) -> String {
          not park a live worker or automatically retry the same attempt. Fix recoverable failures \
          first. Include the exact failed command, missing credential, or decision needed in the \
          summary. {blocked_file} so the blocker itself is recorded, not just the fact that you stopped.\n\n\
+         {prerequisite_wait_pointer}\
          {question_pointer}\
          {file_count_pointer}\
          {gate_exception}\
          To flag a concern while continuing, {blocked_while_continuing} the blocker and pauses the \
-         nudge loop; it does NOT end the run. Only `{boss} propose done --outcome blocked` ends the \
-         run, releases the slot and lease, and parks the row for a human.\n\n\
+         nudge loop; it does NOT end the run. {terminal_done_sentence}\n\n\
          If you simply stop without declaring, you are not left alone: the engine holds the run open \
          while it can see you working, then asks you once whether you are finished, then fails the \
          attempt with a visible diagnostic. That is worse for you and for the human than one command.\n"

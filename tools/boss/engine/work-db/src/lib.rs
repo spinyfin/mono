@@ -1104,6 +1104,8 @@ pub use pr_terminal_watch::{
 mod prerequisite_edge_resolution;
 mod prerequisite_link;
 mod prerequisite_question;
+mod prerequisite_wait;
+pub use dispatch_claim::PrerequisiteDispatchHold;
 mod products_design;
 mod proposal_apply;
 mod proposals;

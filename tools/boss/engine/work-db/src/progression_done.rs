@@ -44,6 +44,9 @@ pub(crate) fn refuse_progression_done(
 ) -> Result<Option<String>> {
     match payload.outcome {
         RunDoneOutcome::Delivered => Ok(None),
+        RunDoneOutcome::WaitingPrerequisites => {
+            Ok(Some("only an implementation run can wait for prerequisites".into()))
+        }
         RunDoneOutcome::NoChangesNeeded => {
             let Some(task) = query_task(conn, &execution.work_item_id)? else {
                 return Ok(None);

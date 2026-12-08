@@ -553,6 +553,19 @@ impl ExecutionCoordinator {
                     .get_execution(&execution.id)
                     .map(|e| e.status.to_string())
                     .unwrap_or_else(|_| "unknown".to_owned());
+                if status == ExecutionStatus::WaitingDependency.as_str() {
+                    // The claim transaction rejects gated rows, so emit the
+                    // terminal timeline event here to keep the claim from being
+                    // reported as a stalled launch.
+                    self.dispatch_events
+                        .emit(
+                            DispatchEvent::new(Stage::HostSelected, DispatchOutcome::Error, &execution.id)
+                                .with_work_item(&execution.work_item_id)
+                                .with_worker(worker_id)
+                                .with_details(serde_json::json!({"reason": "gating_prereqs_blocked"})),
+                        )
+                        .await;
+                }
                 return Err(anyhow!(
                     "execution {} is not ready and cannot be dispatched from status `{status}`",
                     execution.id
@@ -2127,6 +2140,9 @@ impl ExecutionCoordinator {
                             .with_error(&err),
                     )
                     .await;
+                if err.is::<crate::work::PrerequisiteDispatchHold>() {
+                    return Err(err);
+                }
                 if had_requested_host {
                     self.cancel_requested_host_pre_start_failure(execution, "start_execution_run", &err)
                         .await;

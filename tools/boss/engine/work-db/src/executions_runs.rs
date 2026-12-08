@@ -1537,6 +1537,12 @@ impl WorkDb {
             );
         }
 
+        let mut pending = PendingEvents::new();
+        if super::dispatch_claim::demote_gated_execution(&tx, &mut pending, execution_id)? {
+            commit_and_publish(tx, pending, self.event_bus())?;
+            return Err(PrerequisiteDispatchHold.into());
+        }
+
         let now = now_string();
         let updated = tx.execute(
             "UPDATE work_executions

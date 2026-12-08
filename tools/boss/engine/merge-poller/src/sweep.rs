@@ -592,7 +592,7 @@ pub(crate) async fn sweep_pending_pr(handler: &dyn CompletionRequests, execution
         // is still alive, or the human flipped the
         // `detect_pr_cold_fallback` feature flag OFF (AI #5). No log
         // on these: they're not stuck-worker indicators.
-        StopOutcome::AlreadyTerminal
+        StopOutcome::WaitingPrerequisites | StopOutcome::AlreadyTerminal
         | StopOutcome::UnknownExecution
         | StopOutcome::SupersededInWorkspace
         | StopOutcome::NoWorkspace
@@ -725,7 +725,7 @@ pub(crate) async fn sweep_late_pr(
             );
         }
         // Genuinely silent: execution/task moved on between list and recheck.
-        StopOutcome::AlreadyTerminal
+        StopOutcome::WaitingPrerequisites | StopOutcome::AlreadyTerminal
         | StopOutcome::UnknownExecution
         | StopOutcome::SupersededInWorkspace
         | StopOutcome::NoWorkspace

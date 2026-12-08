@@ -1258,3 +1258,18 @@ fn require_run_id_rejects_empty_value() {
     }
     assert!(matches!(result, Err(CliError::Usage(_))));
 }
+
+#[test]
+fn waiting_prerequisites_is_a_structured_done_outcome() {
+    let (kind, payload, _) = payload_for(command_for(&[
+        "done",
+        "--outcome",
+        "waiting-prerequisites",
+        "--summary",
+        "Waiting for recorded dependencies",
+    ]))
+    .unwrap();
+    assert_eq!(kind, ProposalKind::RunDone);
+    assert_eq!(payload["outcome"], "waiting_prerequisites");
+    assert!(payload.get("question").is_none_or(serde_json::Value::is_null));
+}

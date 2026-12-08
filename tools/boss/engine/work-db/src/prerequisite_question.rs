@@ -741,11 +741,23 @@ fn queue_continuation_execution(
     question: &OperatorQuestionView,
     status: ExecutionStatus,
 ) -> Result<()> {
+    if execution_kind_for_work_item(conn, &task.id)? == ExecutionKind::RevisionImplementation {
+        return Ok(());
+    }
+    queue_continuation_for_execution(conn, task, &question.execution_id, status)
+}
+
+pub(crate) fn queue_continuation_for_execution(
+    conn: &Connection,
+    task: &Task,
+    execution_id: &str,
+    status: ExecutionStatus,
+) -> Result<()> {
     if !parking::upkeep_eligible(conn, &task.id)? {
         return Ok(());
     }
     let kind = execution_kind_for_work_item(conn, &task.id)?;
-    if kind == ExecutionKind::RevisionImplementation || primary_pr_awaits_review(conn, &task.id)? {
+    if primary_pr_awaits_review(conn, &task.id)? {
         return Ok(());
     }
     let Some(repo_remote_url) = resolve_repo_for_work_item(conn, &task.id)? else {
@@ -760,8 +772,8 @@ fn queue_continuation_execution(
     if query_latest_execution_for_work_item(conn, &task.id)?.is_some_and(|execution| !execution.status.is_terminal()) {
         return Ok(());
     }
-    let preferred = match (!question.execution_id.is_empty())
-        .then(|| query_execution(conn, &question.execution_id))
+    let preferred = match (!execution_id.is_empty())
+        .then(|| query_execution(conn, execution_id))
         .transpose()?
         .flatten()
         .filter(|asking| asking.work_item_id == task.id)
@@ -770,6 +782,15 @@ fn queue_continuation_execution(
         Some(ws) => Some(ws),
         None => blocked_workspace::blocked_workspace_predecessor(conn, &task.id, "")?
             .and_then(|prior| prior.preferred_workspace_id),
+    };
+    // Revisions never own a PR: stamp the chain-root URL so a Ready
+    // continuation dispatched before reconcile still briefs the parent PR.
+    let pr_url = if kind == ExecutionKind::RevisionImplementation {
+        get_chain_root_task(conn, &task.id)?
+            .and_then(|root| root.pr_url)
+            .filter(|url| !url.is_empty())
+    } else {
+        None
     };
     insert_execution(
         conn,
@@ -781,6 +802,7 @@ fn queue_continuation_execution(
             .allow_dirty(preferred.is_some())
             .prefer_is_soft(preferred.is_some())
             .maybe_preferred_workspace_id(preferred)
+            .maybe_pr_url(pr_url)
             .build(),
     )?;
     Ok(())

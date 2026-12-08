@@ -268,7 +268,10 @@ fn queued_variants_and_wait_age_are_engine_selected() {
             "Unexpected state — the engine has no reason recorded for this wait (unrecognised wait code `unknown`)",
         ),
         ("not_before", "Queued — held until its scheduled dispatch time"),
-        ("waiting_dependency", "Queued — waiting for a dependency"),
+        (
+            "waiting_dependency",
+            "Waiting on prerequisites — waiting for a dependency",
+        ),
         ("dispatch_paused", "Queued — dispatch paused"),
         ("automation_paused", "Queued — automation paused"),
         ("pool_exhausted", "Queued — worker pool full"),

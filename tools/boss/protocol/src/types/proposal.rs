@@ -600,6 +600,8 @@ pub enum RunDoneOutcome {
     /// both, and the pair is what tells the engine "the blocker is why
     /// this run is finished" rather than "wake me when it clears".
     Blocked,
+    /// Stop this attempt and resume automatically after the recorded prerequisites settle.
+    WaitingPrerequisites,
 }
 
 impl RunDoneOutcome {
@@ -607,6 +609,7 @@ impl RunDoneOutcome {
         RunDoneOutcome::Delivered,
         RunDoneOutcome::NoChangesNeeded,
         RunDoneOutcome::Blocked,
+        RunDoneOutcome::WaitingPrerequisites,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -614,6 +617,7 @@ impl RunDoneOutcome {
             RunDoneOutcome::Delivered => "delivered",
             RunDoneOutcome::NoChangesNeeded => "no_changes_needed",
             RunDoneOutcome::Blocked => "blocked",
+            RunDoneOutcome::WaitingPrerequisites => "waiting_prerequisites",
         }
     }
 }
@@ -631,9 +635,10 @@ impl std::str::FromStr for RunDoneOutcome {
             "delivered" => Ok(RunDoneOutcome::Delivered),
             "no_changes_needed" => Ok(RunDoneOutcome::NoChangesNeeded),
             "blocked" => Ok(RunDoneOutcome::Blocked),
+            "waiting_prerequisites" => Ok(RunDoneOutcome::WaitingPrerequisites),
             other => Err(format!(
                 "unknown run-done outcome `{other}`; expected one of: delivered, \
-                 no_changes_needed, blocked"
+                 no_changes_needed, blocked, waiting_prerequisites"
             )),
         }
     }
@@ -822,6 +827,7 @@ impl ProgressionDisposition {
             RunDoneOutcome::Delivered => ProgressionDisposition::Progressed,
             RunDoneOutcome::NoChangesNeeded => ProgressionDisposition::NoAction,
             RunDoneOutcome::Blocked => ProgressionDisposition::Asked,
+            RunDoneOutcome::WaitingPrerequisites => ProgressionDisposition::NoAction,
         }
     }
 }

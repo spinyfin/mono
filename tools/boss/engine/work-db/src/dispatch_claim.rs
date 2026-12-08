@@ -1,18 +1,25 @@
 //! Durable ready-to-claimed admission shared by queued and board launches.
 use super::*;
 
+/// A prerequisite arrived while workspace setup was in progress. This is an
+/// admission hold, not a failed spawn attempt.
+#[derive(Debug)]
+pub struct PrerequisiteDispatchHold;
+
+impl std::fmt::Display for PrerequisiteDispatchHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("execution is waiting for prerequisites and cannot start a run")
+    }
+}
+
+impl std::error::Error for PrerequisiteDispatchHold {}
+
 pub(crate) fn claim_execution_in_tx(
     conn: &Connection,
     pending: &mut PendingEvents,
     execution_id: &str,
 ) -> Result<DispatchClaimOutcome> {
-    if let Some(execution) = query_execution(conn, execution_id)?
-        && execution.status == ExecutionStatus::Ready
-        && execution.kind == ExecutionKind::RevisionImplementation
-        && !super::revision_sequencing::queued_behind_conflict_fixes(conn, &execution.work_item_id)?.is_empty()
-        && let Some(demoted) = update_execution_status(conn, execution_id, ExecutionStatus::WaitingDependency)?
-    {
-        stage_execution_status_changed(pending, &demoted);
+    if demote_gated_execution(conn, pending, execution_id)? {
         return Ok(DispatchClaimOutcome::Rejected);
     }
     // Provider holds must survive explicit claim requests too. Other backoff
@@ -67,4 +74,28 @@ pub(crate) fn claim_execution_in_tx(
         ExecutionStatus::Claimed => DispatchClaimOutcome::AlreadyHeld,
         _ => DispatchClaimOutcome::Rejected,
     })
+}
+
+/// Final admission runs in the same write transaction as claim/start. A
+/// checkout-free diagnostic run must still be able to inspect blocked work.
+pub(crate) fn demote_gated_execution(
+    conn: &Connection,
+    pending: &mut PendingEvents,
+    execution_id: &str,
+) -> Result<bool> {
+    let execution = query_execution(conn, execution_id).require("execution", execution_id)?;
+    if !matches!(execution.status, ExecutionStatus::Ready | ExecutionStatus::Claimed)
+        || !execution.kind.holds_cube_lease()
+        || deps::gating_prereqs_for(conn, &execution.work_item_id)?.is_empty()
+    {
+        return Ok(false);
+    }
+    // Unlike background reconciliation, this is the owner of the claim.
+    conn.execute(
+        "UPDATE work_executions SET status = 'waiting_dependency' WHERE id = ?1 AND status IN ('ready', 'claimed')",
+        [execution_id],
+    )?;
+    let demoted = query_execution(conn, execution_id).require("execution", execution_id)?;
+    stage_execution_status_changed(pending, &demoted);
+    Ok(true)
 }

@@ -1303,3 +1303,46 @@ async fn progression_completion_supersession_publishes_preserved_attention_and_s
         "committed progression completion must publish AttentionCreated for {expected_key}, got {events:?}"
     );
 }
+
+#[tokio::test]
+async fn declared_prerequisite_wait_releases_resources_without_failure_or_manual_question() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, product_id, task_id, execution_id) = fixture(workspace.path());
+    let prerequisite = create_test_chore(&db, product_id, "Land prerequisite");
+    // Simulate an edge observed by a running worker before edge reconciliation.
+    db.connect().unwrap().execute(
+        "INSERT INTO work_item_dependencies (dependent_id, prerequisite_id, relation, created_at) VALUES (?1, ?2, 'blocks', '1')",
+        rusqlite::params![task_id, prerequisite.id],
+    ).unwrap();
+    let submitted = db
+        .submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+            execution_id: &execution_id,
+            work_item_id: &task_id,
+            kind: boss_protocol::ProposalKind::RunDone,
+            payload_json: r#"{"outcome":"waiting_prerequisites","summary":"Wait for the recorded prerequisite"}"#,
+            idempotency_key: "prerequisite-wait",
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(submitted.proposal.state, boss_protocol::ProposalState::Applied);
+    let TestHarness {
+        handler, cube, probes, ..
+    } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let outcome = handler
+        .finalize_declared_run_done(&execution_id, boss_protocol::RunDoneOutcome::WaitingPrerequisites)
+        .await;
+    assert_eq!(outcome, StopOutcome::WaitingPrerequisites);
+    assert_eq!(*cube.release_calls.lock().await, vec!["lease-1".to_owned()]);
+    assert!(probes.calls.lock().unwrap().is_empty());
+    assert_eq!(
+        db.get_execution(&execution_id).unwrap().status,
+        boss_protocol::ExecutionStatus::Cancelled
+    );
+    assert_eq!(task_row(&db, &task_id).blocked_reason.as_deref(), Some("dependency"));
+    assert!(db.list_operator_questions(&task_id).unwrap().is_empty());
+    let executions = db.list_executions(Some(&task_id)).unwrap();
+    assert_eq!(executions.len(), 2);
+    let continuation = executions.iter().find(|e| e.id != execution_id).unwrap();
+    assert_eq!(continuation.status, boss_protocol::ExecutionStatus::WaitingDependency);
+    assert_eq!(continuation.preferred_workspace_id.as_deref(), Some("mono-agent-001"));
+}
