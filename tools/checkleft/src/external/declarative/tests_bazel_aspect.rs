@@ -510,8 +510,9 @@ fn aspect_owner_targets_are_linted_when_the_combined_query_is_rejected() {
         rejects_combined_query: true,
     });
     assert_eq!(subcommands(&run), ["query", "query", "build"], "{:?}", run.commands);
-    assert!(run.commands[0].contains("kind("), "{}", run.commands[0]);
-    assert!(!run.commands[1].contains("kind("), "{}", run.commands[1]);
+    assert!(run.commands[0].contains("let owners"), "{}", run.commands[0]);
+    assert!(!run.commands[1].contains("let owners"), "{}", run.commands[1]);
+    assert!(run.commands[1].contains("kind(\"rust_library"), "{}", run.commands[1]);
     assert!(run.commands[2].contains("//pkg:lib"), "{}", run.commands[2]);
     assert_eq!(run.findings.len(), 1, "{:?}", run.findings);
 }

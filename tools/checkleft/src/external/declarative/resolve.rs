@@ -548,41 +548,64 @@ pub(crate) fn resolve_bazel_target_executable(
     })
 }
 
-/// How many Bazel tool resolutions this process has in progress, counting the
-/// ones still waiting for another check's build of the same label.
+/// How many Bazel tool resolutions are in progress, counting the ones still
+/// waiting for another check's build of the same label.
 struct ResolutionsInFlight {
     count: Mutex<usize>,
     idle: std::sync::Condvar,
+    #[cfg(test)]
+    enters: std::sync::atomic::AtomicUsize,
+}
+
+impl ResolutionsInFlight {
+    const fn new() -> Self {
+        Self {
+            count: Mutex::new(0),
+            idle: std::sync::Condvar::new(),
+            #[cfg(test)]
+            enters: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn wait_idle(&self, max_wait: std::time::Duration) -> bool {
+        let count = self.count.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (count, _timed_out) = self
+            .idle
+            .wait_timeout_while(count, max_wait, |count| *count > 0)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *count == 0
+    }
 }
 
 fn resolutions_in_flight() -> &'static ResolutionsInFlight {
-    static IN_FLIGHT: ResolutionsInFlight = ResolutionsInFlight {
-        count: Mutex::new(0),
-        idle: std::sync::Condvar::new(),
-    };
+    static IN_FLIGHT: ResolutionsInFlight = ResolutionsInFlight::new();
     &IN_FLIGHT
 }
 
 /// Marks one resolution as in progress until dropped.
-struct ResolutionInFlight;
+struct ResolutionInFlight<'a> {
+    tracker: &'a ResolutionsInFlight,
+}
 
-impl ResolutionInFlight {
-    fn enter() -> Self {
-        *resolutions_in_flight()
-            .count
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) += 1;
-        Self
+impl<'a> ResolutionInFlight<'a> {
+    fn enter(tracker: &'a ResolutionsInFlight) -> Self {
+        #[cfg(test)]
+        tracker.enters.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *tracker.count.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) += 1;
+        Self { tracker }
     }
 }
 
-impl Drop for ResolutionInFlight {
+impl Drop for ResolutionInFlight<'_> {
     fn drop(&mut self) {
-        let in_flight = resolutions_in_flight();
-        let mut count = in_flight.count.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut count = self
+            .tracker
+            .count
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         *count = count.saturating_sub(1);
         if *count == 0 {
-            in_flight.idle.notify_all();
+            self.tracker.idle.notify_all();
         }
     }
 }
@@ -598,13 +621,7 @@ impl Drop for ResolutionInFlight {
 /// moments, well before a caller here has finished its own target query, so
 /// this orders the commands the way a person would: short ones first.
 pub(super) fn wait_for_bazel_tool_resolutions(max_wait: std::time::Duration) -> bool {
-    let in_flight = resolutions_in_flight();
-    let count = in_flight.count.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (count, _timed_out) = in_flight
-        .idle
-        .wait_timeout_while(count, max_wait, |count| *count > 0)
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *count == 0
+    resolutions_in_flight().wait_idle(max_wait)
 }
 
 /// Whether `target` names a target in an external repository (`@repo//...`),
@@ -623,8 +640,18 @@ fn resolve_bazel_target_executable_with(
     cache_root: Option<&Path>,
     build: impl FnOnce() -> Result<PathBuf>,
 ) -> Result<PathBuf> {
+    resolve_bazel_target_executable_with_tracker(repo_root, target, cache_root, resolutions_in_flight(), build)
+}
+
+fn resolve_bazel_target_executable_with_tracker(
+    repo_root: &Path,
+    target: &str,
+    cache_root: Option<&Path>,
+    in_flight: &ResolutionsInFlight,
+    build: impl FnOnce() -> Result<PathBuf>,
+) -> Result<PathBuf> {
     if !is_external_repository_label(target) {
-        let _in_flight = ResolutionInFlight::enter();
+        let _in_flight = ResolutionInFlight::enter(in_flight);
         return build();
     }
 
@@ -633,7 +660,7 @@ fn resolve_bazel_target_executable_with(
         return Ok(executable);
     }
 
-    let _in_flight = ResolutionInFlight::enter();
+    let _in_flight = ResolutionInFlight::enter(in_flight);
     let key = ResolvedToolKey {
         repo_root: repo_root.to_owned(),
         target: target.to_owned(),
@@ -901,13 +928,15 @@ mod tests {
     #[test]
     fn a_long_bazel_command_can_wait_for_tool_resolutions_to_finish() {
         let repo = tempfile::tempdir().unwrap();
+        let tracker = ResolutionsInFlight::new();
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let repo_root = repo.path();
         std::thread::scope(|scope| {
             // `move`: the channel ends used on the resolving thread are owned by it.
+            let tracker_ref = &tracker;
             scope.spawn(move || {
-                resolve_bazel_target_executable_with(repo_root, "@tools//:slow", None, || {
+                resolve_bazel_target_executable_with_tracker(repo_root, "@tools//:slow", None, tracker_ref, || {
                     started_tx.send(()).unwrap();
                     release_rx.recv().unwrap();
                     Ok(PathBuf::from("/out/slow"))
@@ -917,10 +946,10 @@ mod tests {
             started_rx.recv().unwrap();
             // The resolution is running: a bounded wait gives up rather than
             // reporting an idle state that is not there.
-            assert!(!wait_for_bazel_tool_resolutions(std::time::Duration::from_millis(20)));
+            assert!(!tracker.wait_idle(std::time::Duration::from_millis(20)));
             release_tx.send(()).unwrap();
             // Once it finishes, the wait returns.
-            assert!(wait_for_bazel_tool_resolutions(std::time::Duration::from_secs(60)));
+            assert!(tracker.wait_idle(std::time::Duration::from_secs(60)));
         });
     }
 
@@ -981,11 +1010,12 @@ mod tests {
     fn a_cached_tool_hit_does_not_block_a_waiting_aspect_build() {
         let repo = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();
+        let tracker = ResolutionsInFlight::new();
         std::fs::write(repo.path().join("MODULE.bazel"), "module(name = \"m\")\n").unwrap();
         std::fs::write(repo.path().join("MODULE.bazel.lock"), "{}\n").unwrap();
         let log = repo.path().join("bazel.log");
         let launcher = fake_bazel(repo.path(), &log);
-        resolve_bazel_target_executable_with(repo.path(), "@tools//:fmt", Some(cache.path()), || {
+        resolve_bazel_target_executable_with_tracker(repo.path(), "@tools//:fmt", Some(cache.path()), &tracker, || {
             build_and_locate_bazel_target(
                 repo.path(),
                 &launcher,
@@ -995,22 +1025,16 @@ mod tests {
             )
         })
         .unwrap();
+        assert_eq!(tracker.enters.load(std::sync::atomic::Ordering::SeqCst), 1);
         clear_resolved_tools_for(repo.path());
 
-        let in_flight_before = *resolutions_in_flight()
-            .count
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        resolve_bazel_target_executable_with(repo.path(), "@tools//:fmt", Some(cache.path()), || {
+        resolve_bazel_target_executable_with_tracker(repo.path(), "@tools//:fmt", Some(cache.path()), &tracker, || {
             panic!("cache hit must not call Bazel")
         })
         .unwrap();
-        let in_flight_after = *resolutions_in_flight()
-            .count
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         assert_eq!(
-            in_flight_before, in_flight_after,
+            tracker.enters.load(std::sync::atomic::Ordering::SeqCst),
+            1,
             "a cache hit must not count as a Bazel tool resolution in flight"
         );
     }

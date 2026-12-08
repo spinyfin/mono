@@ -912,7 +912,6 @@ fn run_bazel_aspect_invocation_with(
         .map(str::to_owned)
         .collect();
 
-
     targets.sort();
     targets.dedup();
     if targets.is_empty() {
