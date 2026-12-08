@@ -78,7 +78,7 @@ Keep (or, if the previous guide has no `## Orientation`, add) `## Orientation` a
         #[test]
         fn update_template_is_versioned_and_pinned() {
             assert_eq!(UPDATE_PROMPT_VERSION, "review-guide-update-v6");
-            assert_eq!(crate::PROMPT_VERSION, "review-guide-v12");
+            assert_eq!(crate::PROMPT_VERSION, "review-guide-v13");
             assert_eq!(
                 format!("{:x}", Sha256::digest(UPDATE_PROMPT_TEMPLATE.as_bytes())),
                 "880793c09faf6c9c7d9a100c75bb2a1adb7a3b2ed87bd1cc1b68164475a47e78"
@@ -128,7 +128,7 @@ use boss_pr_review_sources::{SourcePacket, SourceSide};
 /// version constant and prompt id — the desired-comparison key an attempt
 /// binds to includes the prompt version, so a prompt change never silently
 /// reinterprets an already-captured comparison's existing readable version.
-pub const PROMPT_VERSION: &str = "review-guide-v12";
+pub const PROMPT_VERSION: &str = "review-guide-v13";
 
 /// The exact production prompt template, byte-identical to the fenced block
 /// in `automatic-pr-review-guides.md`'s "Prompt contract" section. Only the
@@ -182,13 +182,13 @@ Use the Registered screenshots manifest to report the screenshots the authors at
 
 Use the complete revised PR comparison if this is a regenerated guide. Do not describe only the latest incremental commit. Existing comments may provide context, but the explanation must match the actual current source revisions.
 
-Submit the finished Markdown guide using `\"$BOSS_BIN\" propose review-guide --body '<finished Markdown guide>'`. Read-only source exploration through Read, Grep, Glob, and the pinned git commands above is permitted; submission is the only permitted write operation. Pass the entire Markdown as a literal single-quoted shell argument (escape any apostrophe with the standard shell quote sequence); do not write a file, pipe input, use command substitution, or run commands other than the permitted source reads and submission. The command is bound to your execution automatically. A final assistant message does not submit a guide. If submission fails, correct the reported error and retry the same command before ending. The guide must have a descriptive title, the Orientation section first, and then the five requested main sections. Put the worked example within the implementation walkthrough. Keep the guide as concise as the explanation permits while preserving useful reasoning and evidence. Do not use first-person narration or hedging about attribution, and do not include sections or phrasing about the guide's own limits, missing evidence, or what it did or did not verify. Do not include a chat preamble, model details, internal execution details, a merge recommendation, or an unsupported declaration that the PR is safe to merge.";
+Submit the finished Markdown guide using `\"$BOSS_BIN\" propose review-guide --body '<finished Markdown guide>'`. Read-only source exploration through Read, Grep, Glob, and the pinned git commands above is permitted; guide submission and effort-escalation proposals are the permitted state-changing operations. Pass the entire Markdown as a literal single-quoted shell argument (escape any apostrophe with the standard shell quote sequence); do not write a file, pipe input, use command substitution, or run commands other than the permitted source reads, guide submission, and effort-escalation proposals. The command is bound to your execution automatically. A final assistant message does not submit a guide. If submission fails, correct the reported error and retry the same command before ending. The guide must have a descriptive title, the Orientation section first, and then the five requested main sections. Put the worked example within the implementation walkthrough. Keep the guide as concise as the explanation permits while preserving useful reasoning and evidence. Do not use first-person narration or hedging about attribution, and do not include sections or phrasing about the guide's own limits, missing evidence, or what it did or did not verify. Do not include a chat preamble, model details, internal execution details, a merge recommendation, or an unsupported declaration that the PR is safe to merge.";
 
 /// SHA-256 of [`PROMPT_TEMPLATE`] (UTF-8, excluding any fence/terminal
 /// newline) — matches the value recorded in the design doc, computed
 /// independently from the doc's own fenced block as a second source of
 /// truth. See `prompt_template_hash_is_pinned`.
-pub const PROMPT_TEMPLATE_SHA256: &str = "5d6b6acbad43304b90e405f48419ecbcf4edca2f0052280a570f9f27d92d972c";
+pub const PROMPT_TEMPLATE_SHA256: &str = "96f4525e45ac3daae886e56ad366eebfe1a6b10cfc61ab3ee47c19efe6027708";
 
 /// The metadata substituted into [`PROMPT_TEMPLATE`] for one comparison.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
@@ -1051,7 +1051,7 @@ mod tests {
 
     #[test]
     fn prompt_directs_the_model_to_its_pinned_workspace() {
-        assert_eq!(PROMPT_VERSION, "review-guide-v12");
+        assert_eq!(PROMPT_VERSION, "review-guide-v13");
         assert!(PROMPT_TEMPLATE.contains("read-only checkout of the repository"));
         assert!(PROMPT_TEMPLATE.contains("git --git-dir {{GIT_DIR}} show {{BASE_SHA}}:<path>"));
         assert!(PROMPT_TEMPLATE.contains(
@@ -1063,7 +1063,11 @@ mod tests {
         // Source exploration must remain permitted throughout the prompt.
         assert!(!PROMPT_TEMPLATE.contains("Use only this supplied context."));
         assert!(PROMPT_TEMPLATE.contains("Read-only source exploration through Read, Grep, Glob"));
-        assert!(PROMPT_TEMPLATE.contains("submission is the only permitted write operation"));
+        assert!(
+            PROMPT_TEMPLATE.contains(
+                "guide submission and effort-escalation proposals are the permitted state-changing operations"
+            )
+        );
         assert!(!PROMPT_TEMPLATE.contains("only permitted tool command"));
         assert!(!PROMPT_TEMPLATE.contains("run any other command"));
         assert!(

@@ -108,6 +108,123 @@ fn allowed_request() -> FrontendRequest {
 }
 
 #[tokio::test]
+async fn specialized_effort_requests_stay_on_the_originating_item() {
+    use boss_protocol::{CreateExecutionInput, ExecutionKind, ExecutionStatus, FrontendEvent};
+    for kind in [
+        ExecutionKind::AnswerAgent,
+        ExecutionKind::PrReviewGuide,
+        ExecutionKind::Progression,
+    ] {
+        let (state, _dir) = test_server_state();
+        state.feature_flags.set("worker_rpc_tier", true).unwrap();
+        let product = boss_engine_runtime::test_support::create_test_product(&state.work_db);
+        let (item_id, execution, product_id) = match kind {
+            ExecutionKind::Progression => {
+                let chore = boss_engine_runtime::test_support::create_test_chore_manual(
+                    &state.work_db,
+                    &product.id,
+                    "Needs broader analysis",
+                );
+                let execution = state
+                    .work_db
+                    .create_execution(
+                        CreateExecutionInput::builder()
+                            .work_item_id(&chore.id)
+                            .repo_remote_url("https://github.com/example/repo")
+                            .kind(kind.clone())
+                            .status(ExecutionStatus::Ready)
+                            .build(),
+                    )
+                    .unwrap();
+                (chore.id, execution, product.id.clone())
+            }
+            ExecutionKind::AnswerAgent => {
+                let (root, series) = boss_work_db::test_support::seed_published_guide(&state.work_db, 11);
+                let comment = boss_work_db::test_support::add_guide_comment(&state.work_db, &series, "why?");
+                let execution = state
+                    .work_db
+                    .create_answer_agent_execution(&comment.id, "https://github.com/example/repo")
+                    .unwrap();
+                let product_id = state.work_db.get_work_item(&root).unwrap().product_id().to_owned();
+                (comment.id, execution, product_id)
+            }
+            ExecutionKind::PrReviewGuide => {
+                let root = boss_engine_runtime::test_support::create_test_chore_manual(
+                    &state.work_db,
+                    &product.id,
+                    "Needs a guide",
+                );
+                let (_, comparison) = boss_work_db::test_support::seed_review_guide_series(&state.work_db, &root.id);
+                let execution = state
+                    .work_db
+                    .create_pr_review_guide_execution(&comparison, "https://github.com/example/repo")
+                    .unwrap();
+                (comparison, execution, product.id.clone())
+            }
+            _ => unreachable!(),
+        };
+        let push_session = format!("push-{kind:?}");
+        let push_sink = make_session_sink();
+        state
+            .topic_broker
+            .register_session(&push_session, push_sink.clone())
+            .await;
+        state
+            .topic_broker
+            .subscribe(&push_session, &[boss_protocol::work_product_topic(&product_id)])
+            .await;
+        if kind == ExecutionKind::Progression {
+            state
+                .worker_registry
+                .register_progression(self_pid(), &execution.id, &state.work_db)
+                .unwrap();
+        } else {
+            state.worker_registry.register(self_pid(), &execution.id);
+        }
+        let request = |run_id: &str| {
+            serde_json::json!({"request_id":"effort", "payload": {
+                "type":"submit_proposal", "run_id":run_id, "kind":"effort_escalation",
+                "payload":{"requested_level":"large", "reason":"requires broader analysis"}
+            }})
+            .to_string()
+        };
+        let refused = round_trip(state.clone(), Some(self_pid()), &request("another-run")).await;
+        assert_eq!(refused["payload"]["type"], "proposal_rejected", "{kind:?}: {refused}");
+        assert_eq!(refused["payload"]["error"]["code"], "attribution_mismatch");
+        let accepted = round_trip(state.clone(), Some(self_pid()), &request(&execution.id)).await;
+        assert_eq!(
+            accepted["payload"]["type"], "proposal_submitted",
+            "{kind:?}: {accepted}"
+        );
+        assert_eq!(accepted["payload"]["proposal"]["work_item_id"], item_id);
+        let items = state.work_db.list_attention_items(&execution.id).unwrap();
+        assert!(
+            items
+                .iter()
+                .any(|item| item.kind == "worker_escalation" && item.status == "open")
+        );
+        assert_eq!(
+            state.work_db.get_execution(&execution.id).unwrap().status,
+            ExecutionStatus::Ready
+        );
+        let applied_ref = accepted["payload"]["proposal"]["applied_ref"]
+            .as_str()
+            .expect("applied attention id")
+            .to_owned();
+        push_sink.close();
+        let mut found = false;
+        while let Some(pushed) = push_sink.next().await {
+            if let FrontendEvent::AttentionItemCreated { item } = pushed.payload {
+                assert_eq!(item.id, applied_ref, "{kind:?}");
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "{kind:?}: AttentionItemCreated must be published");
+    }
+}
+
+#[tokio::test]
 async fn progression_gate_is_unconditional_and_precedes_proposal_dispatch() {
     let (state, _dir) = test_server_state();
     state.feature_flags.set("worker_rpc_tier", false).unwrap();

@@ -720,3 +720,45 @@ fn compact_instructions_apply_to_every_worker_kind() {
         );
     }
 }
+
+#[test]
+fn worker_rules_teach_effort_escalation_command_for_every_kind_and_driver() {
+    use super::super::worker_boss_invocation;
+    let registry = crate::driver::DriverRegistry::default();
+    let cases: &[(WorkerKind, bool, bool, bool)] = &[
+        (WorkerKind::Standard, false, false, false),
+        (WorkerKind::Standard, false, false, true),
+        (WorkerKind::Reviewer, false, false, false),
+        (WorkerKind::Reviewer, true, false, false),
+        (WorkerKind::Reviewer, false, true, false),
+        (WorkerKind::Triage, false, false, false),
+        (WorkerKind::AnswerAgent, false, false, false),
+        (WorkerKind::Progression, false, false, false),
+        (WorkerKind::ReviewGuide, false, false, false),
+    ];
+    for slug in registry.slugs() {
+        let driver = registry.require(slug).expect("driver registered");
+        let preamble = driver.agent_rules_preamble(true);
+        let config_dir = driver.descriptor().config_dir;
+        for (kind, is_supervisor, is_post_merge, slim) in cases {
+            let mut input = sample_input();
+            input.worker_kind = kind.clone();
+            input.is_review_supervisor = *is_supervisor;
+            input.is_post_merge_reviewer = *is_post_merge;
+            input.slim_worker_brief = *slim;
+            let boss = worker_boss_invocation(slug, kind);
+            let rendered = render_claude_md_with_invocation(&input, &preamble, config_dir, boss);
+            let expected =
+                format!("{boss} propose effort-escalation --level <trivial|small|medium|large|max> --reason \"<why>\"");
+            assert!(
+                rendered.contains(&expected),
+                "driver={slug} kind={kind:?} supervisor={is_supervisor} post_merge={is_post_merge} slim={slim} \
+                 must teach `{expected}`:\n{rendered}"
+            );
+            assert!(
+                !rendered.contains("[effort-escalation]"),
+                "driver={slug} kind={kind:?} must not teach the retired text marker"
+            );
+        }
+    }
+}

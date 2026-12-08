@@ -1742,17 +1742,25 @@ pub async fn compose_worker_spawn(
         // (doc content, comment, thread history, reply instructions) instead
         // of the ordinary implementer prompt. Its `work_item_id` is the
         // comment id (see `WorkDb::create_answer_agent_execution`).
-        with_bazel_caching_rule(compose_answer_agent_prompt(work_db, execution).await)
+        append_effort_escalation_directive(with_bazel_caching_rule(
+            compose_answer_agent_prompt(work_db, execution).await,
+        ))
     } else if execution.kind == ExecutionKind::Progression {
         // Administrative unstick agent: no checkout, so the diagnosis packet
         // is the brief. Bookmark-recovery instructions do not apply.
-        with_bazel_caching_rule(compose_progression_prompt(work_db, execution, workspace_path).await)
+        append_effort_escalation_directive(with_bazel_caching_rule(
+            compose_progression_prompt(work_db, execution, workspace_path).await,
+        ))
     } else if execution.kind == ExecutionKind::PrReviewGuide {
         // A `pr_review_guide` execution renders the review-guide prompt
         // (exact versioned template + embedded source packet) instead of
         // the ordinary implementer prompt. Its `work_item_id` is the
         // comparison id (see `WorkDb::create_pr_review_guide_execution`).
-        append_bazel_caching_rule(compose_review_guide_prompt(work_db, execution, workspace_path)?)
+        append_effort_escalation_directive(append_bazel_caching_rule(compose_review_guide_prompt(
+            work_db,
+            execution,
+            workspace_path,
+        )?))
     } else {
         super::prompt::compose_execution_prompt_with_evidence(
             ExecutionPromptParams::builder()
@@ -2015,6 +2023,17 @@ pub async fn compose_worker_spawn(
         spawn_config,
         embedded_output_path,
     })
+}
+
+fn append_effort_escalation_directive(prompt: String) -> String {
+    let mut out = prompt;
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&crate::worker_setup::effort_escalation_directive(
+        boss_engine_worker_bin::WORKER_BOSS_INVOCATION,
+    ));
+    out
 }
 
 fn prompt_with_boss_invocation(prompt: String, driver: &str, kind: &ExecutionKind) -> String {

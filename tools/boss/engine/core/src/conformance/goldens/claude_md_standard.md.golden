@@ -356,3 +356,7 @@ Trivial means the correct fix is mechanical and obviously correct — the canoni
 The engine already mints CI-fix revisions. That path is the fallback for failures that genuinely need a separate change (the unrelated-and-not-trivial case). It is not a reason to punt a failure you could fix in this run.
 
 
+## If the work is bigger than estimated
+
+Call `"$BOSS_BIN" propose effort-escalation --level <trivial|small|medium|large|max> --reason "<why>"` when the assigned work needs a higher effort tier than it was classified at. Submission is synchronous and validated immediately: the engine files an attention item for review and pauses auto-nudges until it is acknowledged. Submission does not change effort or release the run. Never print a text marker for effort escalation.
+

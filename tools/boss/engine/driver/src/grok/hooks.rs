@@ -144,6 +144,7 @@ pub fn forwarder_hooks_map(config: &ProgressObservationConfig) -> serde_json::Ma
 pub(super) const VARIABLE_BOSS_PROGRAM_GUARD_COMMAND: &str = concat!(
     "python3 -c \"\n",
     "import json,re,sys\n",
+    crate::render_review_guide_guard!("", ""),
     "def emit(d):\n",
     "    print(json.dumps(d))\n",
     "    sys.exit(0)\n",
@@ -151,6 +152,8 @@ pub(super) const VARIABLE_BOSS_PROGRAM_GUARD_COMMAND: &str = concat!(
     "    cmd=json.load(sys.stdin)['tool_input']['command']\n",
     "except Exception:\n",
     "    emit({'decision':'approve'})\n",
+    "if isinstance(cmd,str) and effort_escalation_attempt(cmd) and effort_escalation_masked_command(cmd) is None:\n",
+    "    emit({'decision':'block','reason':'Effort escalation requires one literal command with --level and --reason; no chaining or expansion.'})\n",
     "d=chr(36)\n",
     "if not isinstance(cmd,str) or not re.search(re.escape(d)+r'(BOSS_BIN\\b|[{]BOSS_BIN[}])',cmd):\n",
     "    emit({'decision':'approve'})\n",
@@ -892,6 +895,20 @@ mod tests {
             serde_json::from_str(&stdout).unwrap_or_else(|error| panic!("{error}: {stdout} {stderr}"))
         };
 
+        for command in [
+            "boss propose effort-escalation --level large --reason 'x'; true",
+            "boss propose effort-escalation --level large --reason 'x' --run-id other",
+            "boss propose effort-escalation --level large --reason \"$(id)\"",
+        ] {
+            assert_eq!(decide(json!(command))["decision"], "deny");
+        }
+        assert_eq!(
+            decide(json!(
+                "boss propose effort-escalation --level large --reason 'needs more analysis'"
+            ))["decision"],
+            "allow"
+        );
+
         for refused in [
             "\"$BOSS_BIN\" task show abc",
             "$BOSS_BIN propose done --outcome delivered --summary ok",
@@ -1167,6 +1184,38 @@ mod tests {
             assert_eq!(code, 0);
             let decision: serde_json::Value = serde_json::from_str(&stdout).expect(&stdout);
             assert_eq!(decision["decision"], "deny", "must refuse to launch Boss.app: {stdout}");
+        }
+    }
+
+    #[test]
+    fn standard_launch_guard_admits_reordered_and_idempotency_key_effort_forms() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        let decide = |command: &str| -> serde_json::Value {
+            let mut child = Command::new("sh")
+                .arg("-c")
+                .arg(BOSS_LAUNCH_GUARD_COMMAND)
+                .env("BOSS_BIN", "/usr/bin/true")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("start launch guard");
+            let payload = serde_json::json!({"tool_input": {"command": command}}).to_string();
+            child
+                .stdin
+                .as_mut()
+                .expect("guard stdin")
+                .write_all(payload.as_bytes())
+                .expect("write hook payload");
+            let output = child.wait_with_output().expect("wait for launch guard");
+            assert!(output.status.success(), "guard process failed: {output:?}");
+            serde_json::from_slice(&output.stdout).expect("guard decision JSON")
+        };
+        for command in [
+            r#""$BOSS_BIN" propose effort-escalation --reason "needs more analysis" --level large"#,
+            r#""$BOSS_BIN" propose effort-escalation --level large --reason "needs more analysis" --idempotency-key k"#,
+        ] {
+            assert_eq!(decide(command)["decision"], "approve", "{command}");
         }
     }
 

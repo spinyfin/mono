@@ -20,6 +20,7 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
          — the counter is this seam's explicit exit criterion for eventually deleting the marker \
          parser. The [blocked] marker itself is never deleted (bootstrap fallback of last resort); only \
          its role as the *primary* channel goes away once this flag is on and fallback goes quiet. \
+         New prompts teach the effort proposal command regardless of this read-side flag. \
          DEFAULT OFF: enable per operator once the proposal path is validated in staging. Kill switch: \
          set false to restore the pre-migration marker-only detection exactly.",
     category: "completion",

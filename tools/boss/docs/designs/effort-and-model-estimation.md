@@ -264,23 +264,25 @@ A worker mid-run discovers the work is bigger than the estimate. What happens?
 
 ### Decision
 
-**First cut: Stop-boundary signal, no in-flight model swap.**
+**Synchronous `boss propose effort-escalation` command, no in-flight model swap.**
 
-When a worker decides it needs to escalate, it writes a structured marker on a `Stop` hook boundary that the coordinator reads on probe. The marker is a single line in the worker's final response, in a format the coordinator already parses for other Stop-boundary signals:
+When a worker decides the work is bigger than estimated, it submits a typed proposal via the `boss` CLI:
 
+```sh
+"$BOSS_BIN" propose effort-escalation --level large --reason "ran into a multi-subsystem race; rule-3 missed because the description didn't mention engine/app boundary"
 ```
-[effort-escalation] requested_level=large reason="ran into a multi-subsystem race; rule-3 missed because the description didn't mention engine/app boundary"
-```
 
-The coordinator's probe handler reads this, updates the chore row's `effort_level`, posts a comment back to the worker ("acknowledged; the next dispatch on this chore will use the new level"), and lets the current run finish on its existing model. The next dispatch for this chore — whether because the worker hit a deferred TODO and is being re-spawned, or because the human reset the chore to `todo` and re-runs it — picks up the new level.
+Submission is synchronous and validated immediately (`--level` must be one of `trivial|small|medium|large|max`; `--reason` is required), so a malformed call returns a typed error the worker can fix in-run.
 
-### Why not swap mid-flight
+The engine files a `worker_escalation` attention item on the originating work item and pauses auto-nudges until it is acknowledged. It does not change effort, write an `effort_escalations` audit row, or release the run. This applies to task and non-task executions alike. A human or coordinator must reclassify the work before a later dispatch uses a different effort level.
 
-Three reasons:
+Legacy `[effort-escalation]` markers still file attention items at Stop. New workers are taught the synchronous command regardless of `worker_signal_proposals_seam`; that flag controls proposal-first marker detection, not command admission.
 
-- **Claude's session is bound to one model.** Mid-task model swapping requires either a new `claude` feature or terminating the worker and restarting from scratch. The first is out of our control; the second loses everything the worker has accumulated in context. Neither is worth it for the rare "I underestimated this" case.
-- **Estimation accuracy is the larger problem.** If escalation is common, the heuristic is wrong, not the dispatch. The Stop-boundary signal _also_ feeds back into the heuristic — the coordinator records each escalation against the row's original markers and the human can review which markers under-classified.
-- **The cost of finishing a `medium` on a Sonnet that should have been Opus is bounded.** Worst case the worker stops short and asks for help. That is fine; the human re-runs with the new level. The cost of _aborting_ a partial run to swap models is unbounded — context is lost, tools have to be re-run, the user pays for both worker invocations.
+Automatic effort updates and run release under `auto_apply_effort_escalation`, plus corrective-only handling of leftover markers, belong to [PR #4357](https://github.com/spinyfin/mono/pull/4357) and are not current behavior.
+
+### Rationale
+
+Synchronous validation lets workers fix malformed requests immediately. The current run keeps its existing model; effort changes require review and apply on a later dispatch.
 
 ### Out of scope for this design
 
@@ -310,13 +312,13 @@ These are deliberately _not_ answered in v1, to keep the implementation tasks na
 
 **R3 — Effort-level mistuning under-scopes legitimate work.** Claude's effort parameter is a behavioural signal, not a strict cap, but a worker spawned at `--effort low` will systematically explore less than the same chore at `--effort high`. If our `trivial → low` and `small → medium` defaults are too aggressive for some chore shape, the worker stops short. Mitigation: the dispatcher logs the effort value it set; the existing dispatch instrumentation ([`engine-dispatch-instrumentation`](engine-dispatch-instrumentation.md)) surfaces this on the live-status pane. If we see workers stalling at lower effort levels, retune the Q2 table or escalate via Q5.
 
-**R4 — A "trivial" we labelled wrong is under-modelled.** A misclassified `trivial` runs at `--effort low`, which explores less than the same chore would at a higher effort. (The model floor is no longer a factor here: per #746 `trivial` runs on Sonnet, not Haiku — see Q2/Q3 — so the only mis-tuning lever left at the trivial tier is the effort value.) Mitigation: the Stop-boundary escalation path (Q5) covers this; the worker stops short, the coordinator re-classifies, the next dispatch uses a higher effort level.
+**R4 — A "trivial" we labelled wrong is under-modelled.** A misclassified `trivial` runs at `--effort low`, which explores less than the same chore would at a higher effort. (The model floor is no longer a factor here: per #746 `trivial` runs on Sonnet, not Haiku — see Q2/Q3 — so the only mis-tuning lever left at the trivial tier is the effort value.) Mitigation: the `boss propose effort-escalation` path (Q5) covers this; the worker submits an escalation proposal, an attention item requests reclassification, and a later dispatch uses any approved effort change.
 
 **R5 — Coordinator-side estimation is non-deterministic.** Because the heuristic runs inside an LLM session (this one), the same chore could in principle get a different level on different days. Mitigation: the _rules_ in Q4 are explicit and the coordinator commits to following them as the _minimum_; the reasons string makes the decision auditable. A human who disagrees overrides with `--effort`.
 
 **R6 — Estimation surface adds friction at chore-creation time.** Asking the coordinator to attach an estimate to every new chore could slow chore creation by a few seconds of LLM time per call. Mitigation: the heuristic is cheap (string matching plus an LLM judgement call only when the rules don't decisively match); the cost is negligible compared to running the wrong-tier worker.
 
-**R7 — Workers can lie on the escalation signal.** A `trivial` worker that decides it would rather run on Opus emits the escalation marker to force a re-classification. Mitigation: the next dispatch is what changes; the current run finishes on the existing model. The cost is bounded to one wasted re-dispatch. If this becomes a pattern, add a rate limit per chore.
+**R7 — Workers can lie on the escalation signal.** A `trivial` worker that decides it would rather run on Opus calls `boss propose effort-escalation` to request reclassification. Mitigation: a human or coordinator reviews the attention item before changing effort. If this becomes a pattern, add a rate limit per chore.
 
 ---
 

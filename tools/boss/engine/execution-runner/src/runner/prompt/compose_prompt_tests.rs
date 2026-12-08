@@ -902,9 +902,8 @@ fn bazel_gate_present_for_chore_on_bazel_workspace_seam_off() {
         "bazel pre-push gate must fire for code chores on a Bazel workspace:\n{prompt}",
     );
     assert!(
-        !prompt.contains("\"$BOSS_BIN\" propose blocked")
-            && !prompt.contains("\"$BOSS_BIN\" propose effort-escalation"),
-        "with the seam flag off, the gate must not teach the seam-gated propose verbs:\n{prompt}",
+        !prompt.contains("\"$BOSS_BIN\" propose blocked") && prompt.contains("\"$BOSS_BIN\" propose effort-escalation"),
+        "with the seam flag off, the gate must teach effort proposals while keeping blocked on its marker:\n{prompt}",
     );
     assert!(
         prompt.contains("[blocked] reason=\"...\""),
@@ -947,11 +946,8 @@ fn worker_escalation_directive_teaches_boss_propose_verbs_when_seam_is_on() {
 }
 
 #[test]
-fn worker_escalation_directive_teaches_legacy_markers_when_seam_is_off() {
-    // Flag off (builder default = registry default): the directive must
-    // reproduce the pre-migration marker-only text byte-for-byte in
-    // spirit — no seam-gated `"$BOSS_BIN" propose blocked` / `effort-escalation`
-    // verbs, both markers taught. `propose wait` is always available.
+fn worker_escalation_directive_teaches_command_when_seam_is_off() {
+    // Effort proposals are available with the seam off; blocked retains its marker.
     let ws = tempfile::TempDir::new().unwrap();
     let prompt = compose_execution_prompt(
         ExecutionPromptParams::builder()
@@ -963,13 +959,12 @@ fn worker_escalation_directive_teaches_legacy_markers_when_seam_is_off() {
             .build(),
     );
     assert!(
-        !prompt.contains("\"$BOSS_BIN\" propose blocked")
-            && !prompt.contains("\"$BOSS_BIN\" propose effort-escalation"),
-        "seam off: the escalation directive must not teach the seam-gated propose verbs:\n{prompt}",
+        !prompt.contains("\"$BOSS_BIN\" propose blocked") && prompt.contains("\"$BOSS_BIN\" propose effort-escalation"),
+        "seam off: the escalation directive must teach effort proposals while keeping blocked on its marker:\n{prompt}",
     );
     assert!(
-        prompt.contains("[effort-escalation] requested_level=<level> reason=\"<why>\""),
-        "seam off: the directive must teach the full [effort-escalation] marker grammar:\n{prompt}",
+        !prompt.contains("[effort-escalation] requested_level="),
+        "seam off: effort escalation must use the proposal command:\n{prompt}",
     );
     assert!(
         prompt.contains("[blocked] reason=\"<why>\""),
@@ -1424,9 +1419,8 @@ fn conflict_revision_gate_points_at_legacy_marker_when_seam_is_off() {
              sentence must direct a wedged build to the legacy [blocked] marker:\n{prompt}",
     );
     assert!(
-        !prompt.contains("\"$BOSS_BIN\" propose blocked")
-            && !prompt.contains("\"$BOSS_BIN\" propose effort-escalation"),
-        "seam off: conflict-resolution gate must not teach the seam-gated propose verbs:\n{prompt}",
+        !prompt.contains("\"$BOSS_BIN\" propose blocked") && prompt.contains("\"$BOSS_BIN\" propose effort-escalation"),
+        "seam off: conflict-resolution gate must teach effort proposals while keeping blocked on its marker:\n{prompt}",
     );
 }
 
@@ -2136,9 +2130,8 @@ fn escalation_protocol_directive_present_for_revision_implementation_seam_off() 
         "revision prompt, seam off: escalation section must teach the legacy [blocked] marker:\n{prompt}",
     );
     assert!(
-        !prompt.contains("\"$BOSS_BIN\" propose blocked")
-            && !prompt.contains("\"$BOSS_BIN\" propose effort-escalation"),
-        "revision prompt, seam off: escalation section must not teach the seam-gated propose verbs:\n{prompt}",
+        !prompt.contains("\"$BOSS_BIN\" propose blocked") && prompt.contains("\"$BOSS_BIN\" propose effort-escalation"),
+        "revision prompt, seam off: escalation section must teach effort proposals while keeping blocked on its marker:\n{prompt}",
     );
 }
 

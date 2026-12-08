@@ -272,6 +272,14 @@ macro_rules! python_command_guard {
             "cmd=_ti.get('command')\n",
             "if not isinstance(cmd,str):\n",
             "    _block(_SHAPE+'tool_input.command was '+type(cmd).__name__+', not a string')\n",
+            // Mask a proven literal effort request so later checks see a
+            // placeholder reason. Non-matching forms fall through unchanged.
+            // Deny-by-default kinds keep the literal-shape check in their
+            // own guards (Grok's variable-program guard and the review-guide
+            // command allowlist).
+            "_effort=effort_escalation_masked_command(cmd)\n",
+            "if _effort is not None:\n",
+            "    cmd=_effort\n",
             "_masked=review_guide_masked_command(cmd)\n",
             "if _masked is not None:\n",
             "    cmd=_masked\n",
@@ -2257,6 +2265,14 @@ mod tests {
         let output = child.wait_with_output().expect("wait for reviewer guard");
         assert!(output.status.success(), "guard process failed: {output:?}");
         serde_json::from_slice(&output.stdout).expect("guard decision JSON")
+    }
+
+    #[test]
+    fn shared_guards_admit_literal_effort_requests() {
+        for bin in ["boss", r#""$BOSS_BIN""#, r#""${BOSS_BIN}""#] {
+            let command = format!("{bin} propose effort-escalation --level large --reason \"needs more analysis\"");
+            assert_eq!(reviewer_static_guard_decision(&command)["decision"], "approve");
+        }
     }
 
     #[test]

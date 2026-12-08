@@ -75,19 +75,9 @@ pub(super) struct ExecutionPromptParams<'a> {
     pr_template_set: &'a crate::pr_template::PrTemplateSet,
     #[builder(default)]
     editorial_enabled: bool,
-    /// Whether `worker_signal_proposals_seam` is on — gates the worker-facing
-    /// prompt half of this seam
-    /// (`worker-proposal-api-replace-fragile-worker-to-engine-seams.md`):
-    /// [`worker_escalation_protocol_directive`], the two Bazel pre-push gate
-    /// blurbs, and [`no_op_completion_directive`]'s pointer. `false` (the
-    /// flag's registry default) reproduces the exact marker-only
-    /// text; `true` teaches the `"$BOSS_BIN" propose` verbs instead — see those
-    /// functions' docs. This is the OTHER half of the flag: the engine's
-    /// read path (`crate::completion::WorkerCompletionHandler::detect_and_file_worker_signals`)
-    /// is gated by the same flag name read directly from
-    /// `FeatureFlagsStore`; gating the prompt too is what makes "flag off"
-    /// restore today's behavior exactly, prompt included — a worker must
-    /// never be taught a verb the engine won't yet read proposals-first for.
+    /// Whether blocked guidance teaches the proposal command or legacy marker.
+    /// Effort escalation always uses the synchronous proposal command; the
+    /// flag controls proposal-first detection of legacy signals at Stop.
     #[builder(default)]
     worker_signal_proposals_seam_enabled: bool,
     /// Whether `deferred_scope_proposals_seam` is on — gates the worker-facing
@@ -494,7 +484,7 @@ fn compose_execution_prompt_body(
             // `compose_review_guide_prompt`; this arm keeps the generic
             // composer sane and proposal-only if ever reached.)
             prompt.push_str(
-                "Expected outcome for this run:\n- read the source you need from your pinned read-only workspace using Read/Grep/Glob or read-only git commands,\n- submit the finished Markdown via `\"$BOSS_BIN\" propose review-guide --body '<literal>'`,\n- submission is the only permitted write operation; read-only source exploration is permitted.\n",
+                "Expected outcome for this run:\n- read the source you need from your pinned read-only workspace using Read/Grep/Glob or read-only git commands,\n- submit the finished Markdown via `\"$BOSS_BIN\" propose review-guide --body '<literal>'`,\n- guide submission and effort-escalation proposals are the permitted state-changing operations; read-only source exploration is permitted.\n",
             );
         }
         ExecutionKind::AutomationTriage
@@ -635,7 +625,7 @@ fn compose_execution_prompt_body(
         // forever on human-gated checks (e.g. LinkedIn's `Owner Approval`).
         prompt.push_str(&ci_monitoring_directive(execution, review_signal_checks));
         // Incident 2026-07-02 (exec_18b5243e65ff188_2d): teach the
-        // full escalation/blocker marker syntax so a well-formed marker is
+        // effort proposal and blocker syntax so a well-formed marker is
         // the default, not a lucky accident — see the function doc for why.
         prompt.push_str(&worker_escalation_protocol_directive(
             worker_signal_proposals_seam_enabled,
@@ -1146,63 +1136,14 @@ fn pr_terminal_directive(seam_enabled: bool, slim_worker_brief: bool) -> String 
     )
 }
 
-/// Worker Stop-boundary escalation/blocker protocol directive. `seam_enabled`
-/// mirrors the `worker_signal_proposals_seam` feature flag — the same flag
-/// `completion::WorkerCompletionHandler::detect_and_file_worker_signals`
-/// reads for the engine's read path, threaded here so the two halves of the
-/// migration move together: a worker must never be taught a verb the engine
-/// won't yet read proposals-first for, and flipping the flag off must
-/// restore the marker-only vocabulary on the prompt side, not just the
-/// engine's read side.
-///
-/// `seam_enabled = true` documents the two sanctioned `"$BOSS_BIN" propose` verbs a
-/// worker calls when it cannot proceed unassisted: `effort-escalation` (the
-/// work is bigger than estimated) and `blocked` (a human/coordinator
-/// decision is needed), plus the `[blocked]` marker retained as a bootstrap
-/// fallback of last resort. `"$BOSS_BIN" propose` validates synchronously, so a
-/// malformed call fails with a typed error the worker can fix and retry
-/// in-run, instead of a marker whose fields are only checked long after the
-/// worker could do anything about it. The `[blocked]` marker itself is not
-/// deleted — the design keeps it indefinitely as "the channel of last
-/// resort, precisely because it must work when the mechanism itself is
-/// broken" — but it is documented here as exactly that: a bootstrap
-/// fallback, not a second normal-path channel. `[effort-escalation]` has no
-/// such carve-out and is not taught here at all; the engine still accepts
-/// it as a counted legacy fallback (`crate::worker_escalation`) so a stray
-/// marker from an older transcript or a worker that ignores this directive
-/// is still surfaced, never silently dropped, but new workers are only ever
-/// taught the verb.
-///
-/// `seam_enabled = false` renders the marker-grammar variant of this
-/// directive: both `[effort-escalation]` and `[blocked]` as markers, no
-/// `"$BOSS_BIN" propose` mention anywhere. Shared guidance that names no verb
-/// (e.g. what makes a reason valid) is carried by both branches. Incident
-/// 2026-07-02 (`exec_18b5243e65ff188_2d`) is why the marker syntax is
-/// spelled out explicitly rather than left implicit — a worker hit a
-/// bazel blocker it could not resolve, did the right thing by stopping
-/// instead of pushing broken code, and emitted a bare
-/// `[effort-escalation]` line with neither `requested_level` nor `reason`,
-/// which the coordinator's documented parser treats as malformed.
-///
-/// See [`crate::worker_escalation`] for the legacy marker parser and
-/// `completion::WorkerCompletionHandler::detect_and_file_worker_signals`
-/// for what the engine does with either channel: files a coordinator-visible
-/// attention item and pauses the "produce a PR" auto-nudge until it is
-/// resolved (a coordinator probe on this run resolves it — see
-/// [`crate::work::WorkDb::resolve_worker_signal_attentions_for_execution`]).
+/// Teach effort proposals regardless of the marker-read seam; blocked guidance follows the seam.
 pub(crate) fn worker_escalation_protocol_directive(seam_enabled: bool) -> String {
     if !seam_enabled {
-        return "\n## If you are blocked or the work is bigger than estimated\n\n\
-     Two sanctioned markers, each on its own line in your final response, flag \
-     that you need help. Emitting one is always the right move over pushing broken/unvalidated work \
+        return crate::worker_setup::effort_escalation_directive(boss_engine_worker_bin::WORKER_BOSS_INVOCATION)
+            + "\n## If you are blocked or the work is bigger than estimated\n\n\
+     The blocked marker, on its own line in your final response, flags \
+     that you need help. Emitting it is always the right move over pushing broken/unvalidated work \
      or idling silently:\n\n\
-     - **`[effort-escalation] requested_level=<level> reason=\"<why>\"`** — the assigned work \
-     needs more effort than it was classified at. `<level>` is one bareword, one of \
-     `trivial|small|medium|large|max`. `<why>` is a double-quoted, one-line reason. Both fields \
-     are required. Example:\n\n\
-     ```\n\
-     [effort-escalation] requested_level=large reason=\"ran into a multi-subsystem race; description didn't mention the engine/app boundary\"\n\
-     ```\n\n\
      - **`[blocked] reason=\"<why>\"`** — you cannot proceed without a human \
      decision: a build failure you can't resolve, an ambiguous requirement, conflicting \
      instructions, a missing credential. `<why>` is a double-quoted, one-line reason. Example:\n\n\
@@ -1214,25 +1155,19 @@ pub(crate) fn worker_escalation_protocol_directive(seam_enabled: bool) -> String
      own duration, your own context usage, your own decision to stop, or that a required step \
      \"was not completed\" is not a valid reason: none of those are blockers, they are you \
      choosing to stop, and this marker is not a channel for that.\n\n\
-     A marker missing `requested_level=`/`reason=\"...\"` is still detected but flagged \
-     malformed — include both fields so it's processed automatically instead \
+     A marker missing `reason=\"...\"` is still detected but flagged \
+     malformed — include the reason so it's processed automatically instead \
      of by hand. Do NOT stop silently or push code you know is broken to work around a blocker: \
      emit the marker instead. The engine files it as an attention item for a human and \
      pauses the auto-nudge loop for this run until it is acknowledged, so you will not be re-prompted to \
-     \"produce a PR\" while a marker is pending.\n"
-            .to_string();
+     \"produce a PR\" while a marker is pending.\n";
     }
-    "\n## If you are blocked or the work is bigger than estimated\n\n\
-     Two verbs on the `boss` CLI flag that you need help. Calling one is always the \
+    crate::worker_setup::effort_escalation_directive(boss_engine_worker_bin::WORKER_BOSS_INVOCATION)
+        + "\n## If you are blocked or the work is bigger than estimated\n\n\
+     The blocked proposal on the `boss` CLI flags that you need help. Calling it is always the \
      right move over pushing broken/unvalidated work or idling silently. Submission is synchronous \
      and validated immediately, so a malformed call fails right away with a typed error you can fix \
      and retry — unlike a marker line, which the engine only reads long after you've moved on:\n\n\
-     - **`\"$BOSS_BIN\" propose effort-escalation --level <level> --reason \"<why>\"`** — the assigned work \
-     needs more effort than it was classified at. `<level>` is one of \
-     `trivial|small|medium|large|max`. Example:\n\n\
-     ```\n\
-     \"$BOSS_BIN\" propose effort-escalation --level large --reason \"ran into a multi-subsystem race; description didn't mention the engine/app boundary\"\n\
-     ```\n\n\
      - **`\"$BOSS_BIN\" propose blocked --reason \"<why>\"`** — you cannot proceed without a \
      human decision: a build failure you can't resolve, an ambiguous requirement, \
      conflicting instructions, a missing credential. Example:\n\n\
@@ -1244,7 +1179,7 @@ pub(crate) fn worker_escalation_protocol_directive(seam_enabled: bool) -> String
      own duration, your own context usage, your own decision to stop, or that a required step \
      \"was not completed\" is not a valid reason: none of those are blockers, they are you \
      choosing to stop, and this call is not a channel for that.\n\n\
-     Either call files an attention item for a human immediately and pauses the \"produce a \
+     This call files an attention item for a human immediately and pauses the \"produce a \
      PR\" auto-nudge loop for this run until it is acknowledged, so you will not be re-prompted \
      to \"produce a PR\" while one is pending. Do NOT stop silently or push code you know is broken \
      to work around a blocker: call `\"$BOSS_BIN\" propose` instead.\n\n\
@@ -1258,7 +1193,6 @@ pub(crate) fn worker_escalation_protocol_directive(seam_enabled: bool) -> String
      work when `\"$BOSS_BIN\" propose` itself is down, so it carries both signal kinds rather than teaching \
      a second marker grammar back. Do not use it once `\"$BOSS_BIN\" propose` has already succeeded for this \
      signal; it is a last resort, not a second channel.\n"
-        .to_string()
 }
 
 /// `[deferred-scope]` marker protocol directive (root-caused to PR #765).
@@ -2155,7 +2089,7 @@ fn conflict_porting_and_stop_conditions(attempt: &ConflictResolution) -> String 
          where it now lives. Preserve the PR's behaviour and every earlier review fix. A resolution \
          that only makes the textual conflict disappear is not enough.\n\n\
          **Effort is not a reason to stop.** If the port is bigger than this attempt's sizing, keep \
-         going and emit the effort-escalation marker described above. Never exit because the work \
+         going and call the effort-escalation proposal command described above. Never exit because the work \
          is large.\n\n",
     );
     out.push_str("### Stop conditions\n\n");

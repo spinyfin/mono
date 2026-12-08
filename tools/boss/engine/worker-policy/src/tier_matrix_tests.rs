@@ -517,7 +517,11 @@ fn progression_denials_carry_no_worker_guidance() {
 fn proposal_kinds_split_into_worker_only_shared_and_progression_verbs() {
     // The classification is explicit per kind, so a new kind cannot silently
     // inherit either agent tier's access.
-    let shared = [ProposalKind::FollowupTask, ProposalKind::RunDone];
+    let shared = [
+        ProposalKind::FollowupTask,
+        ProposalKind::RunDone,
+        ProposalKind::EffortEscalation,
+    ];
     for &kind in ProposalKind::ALL {
         let progression = proposal_kind_decision(RpcTier::Progression, kind).is_allowed();
         let worker = proposal_kind_decision(RpcTier::Worker, kind).is_allowed();

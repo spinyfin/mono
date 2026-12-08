@@ -83,7 +83,6 @@ pub fn proposal_kind_decision(tier: RpcTier, kind: ProposalKind) -> WorkerVerbDe
     let verb = || format!("SubmitProposal:{}", kind.as_str());
     match kind {
         ProposalKind::Attention
-        | ProposalKind::EffortEscalation
         | ProposalKind::Blocked
         | ProposalKind::DeferredScope
         | ProposalKind::AutomationOutcome
@@ -101,7 +100,9 @@ pub fn proposal_kind_decision(tier: RpcTier, kind: ProposalKind) -> WorkerVerbDe
             ))),
             RpcTier::Worker | RpcTier::User | RpcTier::AppOrBoss | RpcTier::BossOnly => WorkerVerbDecision::Allow,
         },
-        ProposalKind::FollowupTask | ProposalKind::RunDone => WorkerVerbDecision::Allow,
+        ProposalKind::FollowupTask | ProposalKind::RunDone | ProposalKind::EffortEscalation => {
+            WorkerVerbDecision::Allow
+        }
         ProposalKind::Revise
         | ProposalKind::SupersedeRevision
         | ProposalKind::Precursor

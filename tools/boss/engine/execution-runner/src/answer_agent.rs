@@ -2,13 +2,13 @@
 //! `tools/boss/docs/designs/comment-triggered-document-revisions.md`).
 //!
 //! This module owns the answer agent's **worker-facing** surface: the
-//! read-only agent-rules file it is spawned with, and the one command name it
-//! is allowed to run that changes state (posting its reply). The
+//! read-only agent-rules file it is spawned with and its thread-reply command.
+//! It also permits synchronous effort-escalation proposals. The
 //! *capability-restricted dispatch* itself — the `dontAsk` permission mode, the
 //! `permissions.allow` allowlist, and the deny belt — lives in
 //! [`crate::worker_setup`], keyed on [`crate::worker_setup::WorkerKind::AnswerAgent`],
 //! so the whole permission surface is assembled in one place. The two are
-//! linked by [`THREAD_REPLY_COMMAND`] (the sole allowlisted mutation) so the
+//! linked by [`THREAD_REPLY_COMMAND`] (the thread-reply mutation) so the
 //! allowlist and the prose can never drift apart.
 //!
 //! ## Enforcement model (resolves the design's open question)
@@ -31,12 +31,11 @@
 //! PreToolUse guard blocks at the tool-availability layer, applied to a much
 //! smaller allowed set.
 
-/// The single state-mutating command the answer agent is permitted to run:
+/// The thread-reply command the answer agent is permitted to run:
 /// post its comprehensive reply as an engine-authored thread entry on the
-/// comment. Every other write/push/mutate surface is denied.
+/// comment. Effort requests are admitted separately; other mutations are denied.
 ///
-/// This is the one entry in the answer agent's `permissions.allow` allowlist
-/// beyond read-only tools (see
+/// This is the thread-reply entry in the answer agent's `permissions.allow` allowlist (see
 /// engine worker-setup answer-agent allowlist). The command itself — a
 /// `boss` subcommand that appends an `entry_kind='answer'` thread entry and
 /// flips the comment `answering → answered`. This constant is shared by the
@@ -94,7 +93,7 @@ pub fn render_answer_agent_claude_md(
      \n\
      ## Read-only mandate (HARD CONSTRAINT)\n\
      \n\
-     **Your only state-changing action is posting your reply to the comment\n\
+     **Your state-changing actions are requesting effort escalation and posting your reply to the comment\n\
      thread.** Tool calls for anything else are denied at the dispatch layer\n\
      (deny-by-default `dontAsk` permission mode + an explicit deny list) —\n\
      this is enforced, not advisory.\n\

@@ -150,6 +150,20 @@ pub fn render_claude_md(input: &WorkerSetupInput, preamble: &str, config_dir: &s
     )
 }
 
+/// Short effort-escalation section appended to worker rules and specialized
+/// spawn prompts so every worker kind and driver is taught the synchronous
+/// `propose effort-escalation` command rather than a text marker.
+pub(crate) fn effort_escalation_directive(boss: &str) -> String {
+    format!(
+        "\n## If the work is bigger than estimated\n\
+         \n\
+         Call `{boss} propose effort-escalation --level <trivial|small|medium|large|max> --reason \"<why>\"` \
+         when the assigned work needs a higher effort tier than it was classified at. \
+         Submission is synchronous and validated immediately: the engine files an attention item for review and pauses auto-nudges \
+         until it is acknowledged. Submission does not change effort or release the run. Never print a text marker for effort escalation.\n"
+    )
+}
+
 /// Same as [`render_claude_md`], with an explicit Boss CLI spelling.
 /// Restricted Grok kinds pass `boss`; every other spawn passes
 /// [`boss_engine_worker_bin::WORKER_BOSS_INVOCATION`].
@@ -174,6 +188,7 @@ pub fn render_claude_md_with_invocation(
             rules.push_str(operator_question::GUIDANCE);
         }
     }
+    rules.push_str(&effort_escalation_directive(boss));
     rules.push('\n');
     rules
 }
@@ -231,11 +246,11 @@ fn render_review_guide_claude_md(lease_id: &str, workspace_path: &str, boss: &st
          You are running inside a Boss-managed **review-guide** session. The\n\
          engine spawned you to write one review guide for a single captured PR\n\
          comparison. Your initial prompt carries the pinned sources. You change\n\
-         nothing except by submitting that guide.\n\
+         nothing except by submitting that guide or requesting effort escalation.\n\
          \n\
          ## Read-only mandate (HARD CONSTRAINT)\n\
          \n\
-         **Your only state-changing action is submitting the guide with\n\
+         **Your state-changing actions are requesting effort escalation and submitting the guide with\n\
          `{boss} propose review-guide`.** Anything else is denied by the\n\
          engine's read-only sandbox and command guard — this is enforced, not\n\
          advisory.\n\

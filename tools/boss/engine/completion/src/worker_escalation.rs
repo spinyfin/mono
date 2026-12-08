@@ -1,23 +1,18 @@
 //! Worker Stop-boundary escalation/blocker signal detection.
 //!
-//! Background: incident 2026-07-02 (`exec_18b5243e65ff188_2d`) — a
-//! worker hit a bazel blocker, did exactly the right thing (stopped,
-//! emitted an `[effort-escalation]` marker, refused to push unvalidated
-//! code, asked for guidance), and the system did nothing with it. Nothing
-//! scanned worker Stop payloads for the marker, so the coordinator only
-//! found out because a human happened to read the transcript. Meanwhile the
-//! engine's "produce a PR" auto-nudge kept firing at the parked worker.
+//! Effort escalation uses `boss propose effort-escalation --level <level> --reason "<why>"`.
+//! Submission synchronously files an attention item for the originating work item.
+//! Legacy effort markers still file attention items at Stop; they are not corrective-only.
+//! Effort changes and run release are not automatic.
 //!
-//! This module defines the two sanctioned markers a worker emits on its
+//! This module defines the two legacy markers a worker may emit on its
 //! Stop boundary when it cannot proceed unassisted, and the parser
 //! [`crate::WorkerCompletionHandler`] uses to detect them:
 //!
 //! - **`[effort-escalation]`** — the assigned work is bigger than it was
-//!   classified at. Pre-existing convention (design
-//!   `effort-and-model-estimation.md`); previously only ever noticed
-//!   manually by whichever human/coordinator happened to read the
-//!   transcript.
-//! - **`[blocked]`** — new convention: the worker needs a human/coordinator
+//!   classified at. Legacy transcripts remain supported; new workers use
+//!   the synchronous proposal command.
+//! - **`[blocked]`** — the worker needs a human/coordinator
 //!   decision before it can continue (a build failure it can't resolve, an
 //!   ambiguous requirement, conflicting instructions, a missing credential).
 //!
@@ -36,8 +31,7 @@ use boss_engine_utils::quoted_field::extract_quoted;
 /// `[effort-escalation]` marker prefix (design `effort-and-model-estimation.md`).
 pub const EFFORT_ESCALATION_MARKER: &str = "[effort-escalation]";
 
-/// `[blocked]` marker prefix — the new blocker convention this module
-/// introduces. Documented for workers in
+/// `[blocked]` marker prefix for workers awaiting a decision. Documented for workers in
 /// `runner::prompt::worker_escalation_protocol_directive`.
 pub const BLOCKED_MARKER: &str = "[blocked]";
 

@@ -1574,6 +1574,16 @@ mod compose_worker_spawn_tests {
                 "{kind:?}: must not prepend the implementation addendum; first line: {:?}",
                 composed.prompt_text.lines().next(),
             );
+            if kind == ExecutionKind::AnswerAgent {
+                assert!(
+                    composed.prompt_text.contains(
+                        "\"$BOSS_BIN\" propose effort-escalation --level <trivial|small|medium|large|max> --reason \"<why>\""
+                    ),
+                    "AnswerAgent prompt must teach propose effort-escalation with --level and --reason: {}",
+                    composed.prompt_text
+                );
+                assert!(!composed.prompt_text.contains("[effort-escalation]"));
+            }
         }
     }
 
@@ -1626,6 +1636,14 @@ mod compose_worker_spawn_tests {
             composed.prompt_text
         );
         assert!(composed.prompt_text.contains("## Verb catalogue"));
+        assert!(
+            composed.prompt_text.contains(
+                "\"$BOSS_BIN\" propose effort-escalation --level <trivial|small|medium|large|max> --reason \"<why>\""
+            ),
+            "Progression prompt must teach propose effort-escalation with --level and --reason: {}",
+            composed.prompt_text
+        );
+        assert!(!composed.prompt_text.contains("[effort-escalation]"));
         assert!(
             !composed.prompt_text.contains("## Workspace state"),
             "progression holds no checkout, so bookmark-recovery instructions must not be prepended:\n{}",
@@ -1965,6 +1983,25 @@ mod compose_worker_spawn_tests {
             "{}",
             composed.prompt_text
         );
+        assert!(
+            composed.prompt_text.contains(
+                "\"$BOSS_BIN\" propose effort-escalation --level <trivial|small|medium|large|max> --reason \"<why>\""
+            ),
+            "PrReviewGuide prompt must teach propose effort-escalation with --level and --reason: {}",
+            composed.prompt_text
+        );
+        assert!(!composed.prompt_text.contains("[effort-escalation]"));
+        for slug in crate::driver::DriverRegistry::default().slugs() {
+            let normalized =
+                super::prompt_with_boss_invocation(composed.prompt_text.clone(), slug, &ExecutionKind::PrReviewGuide);
+            let boss = crate::worker_setup::worker_boss_invocation(slug, &crate::worker_setup::WorkerKind::ReviewGuide);
+            let expected =
+                format!("{boss} propose effort-escalation --level <trivial|small|medium|large|max> --reason \"<why>\"");
+            assert!(
+                normalized.contains(&expected),
+                "driver={slug} PrReviewGuide prompt must teach `{expected}`:\n{normalized}"
+            );
+        }
     }
 
     /// Unit coverage for the yield helper itself: a pin that clears the gate
@@ -2421,4 +2458,11 @@ fn rebased_amended_merged_or_unreadable_history_is_rewritten() {
     assert_eq!(classify_delta_history(""), DeltaHistory::Rewritten);
     assert_eq!(classify_delta_history("ahead"), DeltaHistory::Rewritten);
     assert_eq!(classify_delta_history("ahead\tmany"), DeltaHistory::Rewritten);
+}
+#[test]
+fn source_mention_does_not_replace_effort_instructions() {
+    let prompt =
+        super::append_effort_escalation_directive("Source mentions propose effort-escalation --level large".into());
+    assert!(prompt.contains("## If the work is bigger than estimated"));
+    assert!(prompt.contains("Submission does not change effort or release the run"));
 }
