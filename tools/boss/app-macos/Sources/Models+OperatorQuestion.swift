@@ -155,7 +155,8 @@ struct OperatorQuestion: Hashable {
                         recommendation: Self.nonEmpty(item["recommendation"]),
                         recommendedChoice: recommended,
                         sourceURL: Self.nonEmpty(item["source_url"]),
-                        sourceLabel: Self.nonEmpty(item["source_label"])
+                        sourceLabel: Self.nonEmpty(item["source_label"]),
+                        scopeDeferral: ScopeDeferralStatus.parse(item["scope_deferral"])
                     )
                 )
             }
@@ -259,6 +260,7 @@ struct OperatorChoiceItem: Hashable {
     var sourceURL: String? = nil
     /// Display text for `sourceURL`.
     var sourceLabel: String? = nil
+    var scopeDeferral: ScopeDeferralStatus? = nil
 }
 
 /// What the engine calls the two answers of a two-path question

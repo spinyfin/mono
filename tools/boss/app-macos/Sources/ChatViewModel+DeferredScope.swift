@@ -6,6 +6,7 @@ extension ChatViewModel {
         if taskIndexByID == nil { rebuildTaskIndex() }
         if cachedDeferredWorkIndex == nil {
             NavigatorWorkCounters.shared.record(.deferredIndexBuild)
+            cachedDeferredScopeAttentions = nil
             cachedDeferredWorkIndex = DeferredWorkIndex(
                 tasks: taskIndexByID ?? [:], dependencies: dependenciesByProductID
             )
@@ -35,21 +36,19 @@ extension ChatViewModel {
         }
         if cachedDeferredScopeAttentions == nil {
             cachedDeferredScopeAttentions = deferredScopeAttentionsByProductID.mapValues {
-                Dictionary(grouping: $0, by: \.sourceWorkItemID)
+                Dictionary(grouping: $0, by: { index.rootByTaskID[$0.sourceWorkItemID] ?? $0.sourceWorkItemID })
             }
         }
         if let productID = task(withID: workItemID)?.productID ?? currentSelectedProductID {
-            for sourceID in index.familyIDsByRootID[root] ?? [workItemID] {
-                for var entry in cachedDeferredScopeAttentions?[productID]?[sourceID] ?? [] {
-                    if let id = entry.item.convertedTaskID {
-                        guard seen.insert(id).inserted else { continue }
-                        if let followup = task(withID: id) {
-                            guard followup.deletedAt == nil, followup.status != "archived" else { continue }
-                            entry.item.title = followup.shortID.map { "T\($0): \(followup.name)" } ?? followup.name
-                        }
+            for var entry in cachedDeferredScopeAttentions?[productID]?[root] ?? [] {
+                if let id = entry.item.convertedTaskID {
+                    guard seen.insert(id).inserted else { continue }
+                    if let followup = task(withID: id) {
+                        guard followup.deletedAt == nil, followup.status != "archived" else { continue }
+                        entry.item.title = followup.shortID.map { "T\($0): \(followup.name)" } ?? followup.name
                     }
-                    results.append(entry)
                 }
+                results.append(entry)
             }
         }
         return results
@@ -142,7 +141,6 @@ extension ChatViewModel {
 
 /// IDs only: presentation reads the current task index for titles and status.
 final class DeferredWorkIndex {
-    private(set) var familyIDsByRootID: [String: [String]] = [:]
     private(set) var rootByTaskID: [String: String] = [:]
     private(set) var followupIDsByRootID: [String: [String]] = [:]
     private(set) var originByFollowupID: [String: String] = [:]
@@ -169,7 +167,6 @@ final class DeferredWorkIndex {
             let root = rootByTaskID[current] ?? path[cycleStart...].min() ?? current
             for id in path { rootByTaskID[id] = root }
         }
-        for (id, root) in rootByTaskID { familyIDsByRootID[root, default: []].append(id) }
         let byProduct = Dictionary(grouping: tasks.values, by: \.productID)
         for (productID, rows) in byProduct {
             let byShortID = Dictionary(grouping: rows.compactMap { row in

@@ -1000,6 +1000,31 @@ final class OperatorQuestionKanbanTests: XCTestCase {
         XCTAssertEqual(unrecordedDeferral.confirmEffect, "Confirm drops this work; nothing will be filed.")
     }
 
+    func testPerFindingScopeTrackingSurvivesParsingAndPresentation() throws {
+        var payload = basePayload()
+        payload["operator_question"] = [
+            "id": "oq_per_finding", "text": "Decide which findings to fix?",
+            "asked_at": "1790000000", "execution_id": "exec_scope",
+            "answer_type": [
+                "kind": "per_item_choice", "choices": ["Accept", "Fix"],
+                "items": [[
+                    "id": "C1", "label": "Geometry coverage",
+                    "scope_deferral": [
+                        "claimed_tracking": true, "gives_up": "Geometry coverage",
+                        "confirm_effect": "Accept leaves the follow-up scheduled.",
+                        "records": [["id": "followup", "work_item_id": "followup", "summary": "Geometry coverage"]]
+                    ]
+                ]]
+            ]
+        ]
+        let client = EngineClient(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        let task = try XCTUnwrap(client.parseTask(payload))
+        let question = try XCTUnwrap(task.operatorQuestion)
+        let presentation = OperatorQuestionPresentation(question: question, answerInFlight: false, errorMessage: nil)
+        XCTAssertEqual(presentation.choiceItems.first?.scopeDeferral?.records.first?.workItemID, "followup")
+        XCTAssertEqual(presentation.choiceItems.first?.scopeDeferral?.confirmEffect, "Accept leaves the follow-up scheduled.")
+    }
+
     // MARK: - Helpers
 
     private func basePayload() -> [String: Any] {

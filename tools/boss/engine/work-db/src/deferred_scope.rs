@@ -26,7 +26,9 @@
 
 use anyhow::{Context, Result, bail};
 use boss_engine_utils::quoted_field::extract_quoted;
-use boss_protocol::{CREATED_VIA_DEFERRED_SCOPE_PREFIX, CreateAttentionItemInput, CreateChoreInput, Task, TaskKind, WorkAttentionItem};
+use boss_protocol::{
+    CREATED_VIA_DEFERRED_SCOPE_PREFIX, CreateAttentionItemInput, CreateChoreInput, Task, TaskKind, WorkAttentionItem,
+};
 use rusqlite::{Connection, params};
 
 /// `[deferred-scope]` marker prefix.
@@ -50,17 +52,14 @@ pub(crate) fn marker_line(summary: &str, reason: &str) -> String {
     )
 }
 
-/// Attention id (when an execution was available) plus the audit line to
-/// append to the work item description.
+/// Audit line to append after recording an owner-accepted scope disposition.
 pub(crate) struct RecordedDeferredScope {
-    pub attention_id: Option<String>,
     pub audit_line: String,
 }
 
 /// File a `deferred_scope` attention item (when `execution_id` is present) and
-/// render the matching `[deferred-scope] epoch …` audit line. Shared by
-/// `proposal_apply::apply_deferred_scope` and owner-accepted scope
-/// dispositions so both paths emit one marker format.
+/// render the matching `[deferred-scope] epoch …` audit line for an
+/// owner-accepted scope disposition that has no existing follow-up.
 pub(crate) fn record_deferred_scope_in_tx(
     tx: &Connection,
     execution_id: Option<&str>,
@@ -69,19 +68,16 @@ pub(crate) fn record_deferred_scope_in_tx(
     marker_line: String,
     epoch: i64,
 ) -> Result<RecordedDeferredScope> {
-    let attention_id = if let Some(execution_id) = execution_id {
+    if let Some(execution_id) = execution_id {
         let input = CreateAttentionItemInput::builder()
             .execution_id(execution_id.to_owned())
             .kind(DEFERRED_SCOPE_ATTENTION_KIND.to_owned())
             .title(title.to_owned())
             .body_markdown(body_markdown)
             .build();
-        Some(crate::workitems::insert_attention_item_row(tx, &input)?.id)
-    } else {
-        None
-    };
+        crate::workitems::insert_attention_item_row(tx, &input)?;
+    }
     Ok(RecordedDeferredScope {
-        attention_id,
         audit_line: render_audit_line(
             epoch,
             &DeferredScopeItem {

@@ -1110,6 +1110,7 @@ pub(super) fn apply_item_answer_in_tx(
                 pending,
                 tx,
                 crate::finding_confirmation::PerItemScopeAnswerInput::builder()
+                    .db(db)
                     .task(task)
                     .question(&question.question)
                     .proposal_id(proposal_id)

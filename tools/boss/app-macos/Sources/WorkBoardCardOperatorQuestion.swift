@@ -129,6 +129,13 @@ struct OperatorQuestionContent: View {
                 )
             }
 
+            ForEach(question.choiceItems, id: \.id) { item in
+                if let status = item.scopeDeferral {
+                    Text(item.label).font(.caption).bold()
+                    OperatorQuestionScopeDeferralView(status: status, onOpenWorkItem: onOpenWorkItem)
+                }
+            }
+
             if question.preparing {
                 Text("Preparing a plain-language explanation and recommendation…")
                     .font(.callout)

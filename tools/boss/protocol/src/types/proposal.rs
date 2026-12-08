@@ -1730,6 +1730,9 @@ pub struct ScopeDeferralStatus {
 #[builder(on(String, into))]
 #[serde(deny_unknown_fields)]
 pub struct OperatorChoiceItem {
+    /// Engine-resolved tracking for this individual scope decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_deferral: Option<Box<ScopeDeferralStatus>>,
     pub id: String,
     pub label: String,
     /// Severity badge for a review finding (e.g. `critical`, `high`, `medium`,

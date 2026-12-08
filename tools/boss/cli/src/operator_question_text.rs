@@ -145,6 +145,12 @@ pub(crate) fn operator_question_lines(record: &OperatorQuestionRecord) -> Vec<St
         }
         lines.push("  Items:".into());
         for item in items {
+            if let Some(status) = &item.scope_deferral {
+                lines.push(format!("    Tracking for {}: {}", item.id, status.confirm_effect));
+                if let Some(effect) = &status.reject_effect {
+                    lines.push(format!("    {effect}"));
+                }
+            }
             if let Some(severity) = item.severity.as_deref().filter(|s| !s.is_empty()) {
                 lines.push(format!("    {} [{severity}] {}", item.id, item.label));
             } else {

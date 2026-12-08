@@ -154,6 +154,26 @@ final class DeferredScopeInFlightTests: XCTestCase {
                  autostart: false)
     }
 
+    func testLegacyAttentionIndexFollowsChangedChainRoots() {
+        let model = makeModel()
+        model.selectedWorkProductID = "product"
+        let first = makeTask("first")
+        let second = makeTask("second")
+        var revision = makeTask("revision", kind: "revision")
+        revision.parentTaskId = first.id
+        model.choresByProductID["product"] = [first, second]
+        model.productLevelRevisionsByProductID["product"] = [revision]
+        model.deferredScopeAttentionsByProductID["product"] = [
+            DeferredScopeAttention(item: makeDeferredScopeItem(id: "attention"), sourceWorkItemID: revision.id)
+        ]
+        XCTAssertEqual(model.deferredScopeAttentions(forWorkItemID: first.id).map(\.id), ["attention"])
+        XCTAssertNotNil(model.cachedDeferredScopeAttentions?["product"]?[first.id])
+        revision.parentTaskId = second.id
+        model.applyIncrementalTaskUpdate(revision, isChore: false)
+        XCTAssertTrue(model.deferredScopeAttentions(forWorkItemID: first.id).isEmpty)
+        XCTAssertEqual(model.deferredScopeAttentions(forWorkItemID: second.id).map(\.id), ["attention"])
+    }
+
     func testRevisionDeferredScopeIsVisibleOnParentCardAcrossLanesAndWhenConverted() {
         let model = makeModel()
         let product = WorkProduct(
