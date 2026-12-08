@@ -168,7 +168,9 @@ pub(crate) struct CostTopArgs {
     #[arg(long)]
     pub(crate) until: Option<String>,
 
-    /// How many of the highest-token-cost runs to return.
+    /// How many of the highest-token-cost (measured) runs to return.
+    /// Unmeasured runs in the window, including in-flight work, are listed
+    /// after that ranking and are not capped.
     #[arg(long, default_value_t = 20)]
     pub(crate) limit: u32,
 
@@ -587,6 +589,16 @@ fn format_unmeasured_coordinators(report: &TopCostReport) -> String {
         .collect()
 }
 
+fn format_top_row_tokens(row: &boss_protocol::CostTopRow) -> String {
+    if row.in_flight {
+        "in flight".to_owned()
+    } else if row.unmeasured {
+        "unmeasured".to_owned()
+    } else {
+        format_token_total(row.total_tokens.unwrap_or(0), row.tokens_partial)
+    }
+}
+
 fn print_top_cost_report(report: &TopCostReport, tz: &DisplayTz) {
     println!(
         "Top {} cost consumers from {} to {} ({})",
@@ -595,14 +607,11 @@ fn print_top_cost_report(report: &TopCostReport, tz: &DisplayTz) {
         format_epoch(report.until_epoch_s, tz),
         tz.label,
     );
-    if report.excluded_unmeasured_count > 0 {
+    let unmeasured_count = report.rows.iter().filter(|row| row.unmeasured).count();
+    if unmeasured_count > 0 {
         println!(
-            "  {} run(s) in this window have no recorded tokens and are excluded from ranking (not scored as zero).",
-            report.excluded_unmeasured_count,
+            "  {unmeasured_count} unmeasured run(s) listed after the ranking, newest start first (not scored as zero). --limit applies only to measured rows."
         );
-        for entry in &report.excluded_unmeasured_by_kind {
-            println!("    {} x {}: unknown tokens", entry.count, entry.kind);
-        }
     }
     if report.excluded_credit_billed_count > 0 {
         println!(
@@ -620,18 +629,18 @@ fn print_top_cost_report(report: &TopCostReport, tz: &DisplayTz) {
         return;
     }
     println!();
+    let measured_rows: Vec<&boss_protocol::CostTopRow> = report.rows.iter().filter(|row| !row.unmeasured).collect();
     let include_usd = report.rows.iter().any(|row| row.estimated_usd.is_some()) || !report.pricing_gaps.is_empty();
     if include_usd {
-        let total = report.rows.iter().map(|row| row.total_tokens).sum();
-        let unpriced = report
-            .rows
+        let total: i64 = measured_rows.iter().filter_map(|row| row.total_tokens).sum();
+        let unpriced: i64 = measured_rows
             .iter()
             .filter(|row| row.estimated_usd.is_none())
-            .map(|row| row.total_tokens)
+            .filter_map(|row| row.total_tokens)
             .sum();
         println!("  Displayed top rows — {}", format_unpriced_share(unpriced, total));
     }
-    let mut headers = vec!["WORK ITEM", "KIND", "MODEL", "TOKENS", "STARTED", "STATUS"];
+    let mut headers = vec!["WORK ITEM", "KIND", "DRIVER", "MODEL", "TOKENS", "STARTED", "STATUS"];
     if include_usd {
         headers.push("USD (EST)");
     }
@@ -646,8 +655,9 @@ fn print_top_cost_report(report: &TopCostReport, tz: &DisplayTz) {
         let mut cells = vec![
             identity,
             row.kind.clone(),
+            row.driver.clone().unwrap_or_else(|| "—".to_owned()),
             row.model.clone().unwrap_or_else(|| "—".to_owned()),
-            format_token_total(row.total_tokens, row.tokens_partial),
+            format_top_row_tokens(row),
             started,
             row.status.clone(),
         ];
@@ -2519,7 +2529,7 @@ mod coordinator_tests {
         let label = boss_protocol::coordinator_session_label("short-session");
         let report: TopCostReport = serde_json::from_value(serde_json::json!({
             "since_epoch_s":0,"until_epoch_s":3600,"limit":10,"rows":[],
-            "excluded_unmeasured_count":1,"generated_at_epoch_s":3600,
+            "generated_at_epoch_s":3600,
             "pricing_gaps":[], "truncated":false, "unmeasured_coordinator":[{
                 "execution_id":"coordinator:short-session", "label":label,
                 "status":"active", "reason":"Transcript unreadable"
@@ -2543,5 +2553,42 @@ mod coordinator_tests {
         let json = serde_json::to_value(&without_reason).unwrap();
         assert!(json["unmeasured_coordinator"][0]["reason"].is_null());
         assert!(json["unmeasured_coordinator"][0].get("total_tokens").is_none());
+    }
+
+    #[test]
+    fn in_flight_unmeasured_row_prints_tokens_as_in_flight() {
+        let row = boss_protocol::CostTopRow::builder()
+            .execution_id("e")
+            .run_id("r_live")
+            .work_item_id("task_1")
+            .kind("chore_implementation")
+            .name("live grok")
+            .status("active")
+            .driver("grok")
+            .unmeasured(true)
+            .in_flight(true)
+            .build();
+        assert_eq!(format_top_row_tokens(&row), "in flight");
+        let finished = boss_protocol::CostTopRow::builder()
+            .execution_id("e")
+            .run_id("r_failed")
+            .work_item_id("task_1")
+            .kind("chore_implementation")
+            .name("failed")
+            .status("failed")
+            .unmeasured(true)
+            .build();
+        assert_eq!(format_top_row_tokens(&finished), "unmeasured");
+        let measured = boss_protocol::CostTopRow::builder()
+            .execution_id("e")
+            .run_id("r_done")
+            .work_item_id("task_1")
+            .kind("chore_implementation")
+            .name("done")
+            .status("completed")
+            .total_tokens(12)
+            .tokens_partial(true)
+            .build();
+        assert_eq!(format_top_row_tokens(&measured), "12 (partial)");
     }
 }

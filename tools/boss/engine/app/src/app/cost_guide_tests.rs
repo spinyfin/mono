@@ -140,57 +140,52 @@ async fn the_top_report_ranks_review_guide_runs_against_their_owning_task() {
     let FrontendEvent::TopCostConsumers { report } = payload else {
         panic!("expected TopCostConsumers, got {payload:?}");
     };
-    let rows: Vec<(&str, &str, &str, &str, i64)> = report
-        .rows
-        .iter()
-        .map(|row| {
-            (
-                row.run_id.as_str(),
-                row.kind.as_str(),
-                row.work_item_id.as_str(),
-                row.name.as_str(),
-                row.total_tokens,
-            )
-        })
-        .collect();
     assert_eq!(
-        rows,
-        [
-            ("r_guide", "pr_review_guide", "task_owner", "Fix cursor flicker", 450),
-            ("r_impl", "chore_implementation", "task_owner", "Fix cursor flicker", 18),
-            ("r_answer", "answer_agent", "comment_1", "(no task)", 10),
-        ]
+        report.rows.iter().map(|row| row.run_id.as_str()).collect::<Vec<_>>(),
+        ["r_guide", "r_impl", "r_answer", "r_guide_failed"]
     );
+    let row_at = |id: &str| report.rows.iter().find(|row| row.run_id == id).unwrap();
+    let guide = row_at("r_guide");
+    assert_eq!(guide.kind, "pr_review_guide");
+    assert_eq!(guide.work_item_id, "task_owner");
+    assert_eq!(guide.name, "Fix cursor flicker");
+    assert_eq!(guide.total_tokens, Some(450));
+    assert!(!guide.unmeasured);
+    let impl_row = row_at("r_impl");
+    assert_eq!(impl_row.kind, "chore_implementation");
+    assert_eq!(impl_row.work_item_id, "task_owner");
+    assert_eq!(impl_row.name, "Fix cursor flicker");
+    assert_eq!(impl_row.total_tokens, Some(18));
+    assert!(!impl_row.unmeasured);
+    let answer = row_at("r_answer");
+    assert_eq!(answer.kind, "answer_agent");
+    assert_eq!(answer.work_item_id, "comment_1");
+    assert_eq!(answer.name, "(no task)");
+    assert_eq!(answer.total_tokens, Some(10));
+    assert!(!answer.unmeasured);
+    let failed = row_at("r_guide_failed");
+    assert_eq!(failed.kind, "pr_review_guide");
+    assert_eq!(failed.work_item_id, "task_owner");
+    assert_eq!(failed.name, "Fix cursor flicker");
+    assert!(failed.total_tokens.is_none());
+    assert!(failed.unmeasured);
     assert_eq!(
         report.rows[0].driver.as_deref(),
         Some("codex"),
         "a ranked run carries the driver it launched under"
     );
-    assert_eq!(
-        report.excluded_unmeasured_count, 1,
-        "the unmeasured guide run cannot be ranked and is counted as excluded"
-    );
-    assert_eq!(
-        report.excluded_unmeasured_by_kind,
-        [boss_protocol::UnmeasuredKindCount {
-            kind: "pr_review_guide".into(),
-            count: 1
-        }],
-        "the excluded run is still identifiable as a review guide"
-    );
-    let impl_row = report.rows.iter().find(|row| row.run_id == "r_impl").unwrap();
+    assert_eq!(failed.driver.as_deref(), Some("codex"));
     assert_eq!(impl_row.input_convention, boss_protocol::InputConvention::Net);
     assert!(
         impl_row.caveats.iter().any(|c| c.code == "subagents_excluded"),
         "a Claude ranked run must carry subagents_excluded, got {:?}",
         impl_row.caveats
     );
-    let guide_row = report.rows.iter().find(|row| row.run_id == "r_guide").unwrap();
-    assert_eq!(guide_row.input_convention, boss_protocol::InputConvention::Net);
+    assert_eq!(guide.input_convention, boss_protocol::InputConvention::Net);
     assert!(
-        guide_row.caveats.iter().all(|c| c.code != "gross_input"),
+        guide.caveats.iter().all(|c| c.code != "gross_input"),
         "a Codex ranked run is normalised, so it carries no gross_input, got {:?}",
-        guide_row.caveats
+        guide.caveats
     );
 }
 
@@ -515,8 +510,21 @@ async fn top_pricing_gaps_resolve_null_launch_tuples_outside_the_limit() {
     let FrontendEvent::TopCostConsumers { report } = payload else {
         panic!("expected TopCostConsumers, got {payload:?}");
     };
-    assert_eq!(report.rows.len(), 1);
-    assert_eq!(report.rows[0].run_id, "r_guide");
+    assert_eq!(
+        report
+            .rows
+            .iter()
+            .filter(|row| !row.unmeasured)
+            .map(|row| row.run_id.as_str())
+            .collect::<Vec<_>>(),
+        ["r_guide"]
+    );
+    assert!(
+        report
+            .rows
+            .iter()
+            .any(|row| row.run_id == "r_guide_failed" && row.unmeasured)
+    );
     assert!(!report.pricing_gaps.iter().any(|m| m == "claude-opus-5-5"));
 }
 

@@ -920,7 +920,7 @@ mod tests {
         };
         assert_eq!(top_report.rows.len(), 1);
         assert_eq!(top_report.rows[0].kind, boss_protocol::COORDINATOR_USAGE_KIND);
-        assert_eq!(top_report.rows[0].total_tokens, 2_000);
+        assert_eq!(top_report.rows[0].total_tokens, Some(2_000));
     }
 
     async fn ask_experiment(

@@ -320,12 +320,27 @@ pub struct WindowCostReport {
 /// owns the PR. A run whose execution has no task (answer agent, automation
 /// triage) carries what its execution is bound to as `work_item_id`, no
 /// `short_id`, and the name `(no task)`.
+///
+/// Unmeasured runs (no token class recorded yet, including in-flight Grok
+/// runs that report late) are included here with token fields `null`,
+/// `unmeasured = true`, and `in_flight = true` when the run has not
+/// finished. They are listed after the measured ranking, newest start first.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct CostTopRow {
     #[serde(default)]
     #[builder(default)]
     pub tokens_partial: bool,
+    /// `true` when no token class was recorded. Token fields are null and the
+    /// row is not ranked by cost.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[builder(default)]
+    pub unmeasured: bool,
+    /// `true` when the run is still live, so tokens may arrive later. Implies
+    /// [`Self::unmeasured`] for a token-billed run that has not reported yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[builder(default)]
+    pub in_flight: bool,
     pub execution_id: String,
     pub run_id: String,
     pub work_item_id: String,
@@ -337,7 +352,9 @@ pub struct CostTopRow {
     pub name: String,
     pub output_tokens: Option<i64>,
     pub status: String,
-    pub total_tokens: i64,
+    /// Sum of known token classes; `None` when the run is unmeasured.
+    #[serde(default)]
+    pub total_tokens: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort_level: Option<String>,
     /// Driver slug the run's execution launched under (or resolved to when the
@@ -387,13 +404,6 @@ pub struct CostUnmeasuredCoordinatorRow {
     pub reason: Option<String>,
 }
 
-/// How many unmeasured runs of one execution kind a `boss cost top` window
-/// excluded from its ranking.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct UnmeasuredKindCount {
-    pub kind: String,
-    pub count: u32,
-}
 /// One credit-billed run listed beside the token ranking in `boss cost top`.
 /// Kept out of [`TopCostReport::rows`] so credits are never mixed with or
 /// ranked alongside tokens.
@@ -428,16 +438,13 @@ pub struct CostCreditTopRow {
 
 /// Output shape for `boss cost top` — the highest-token-cost runs
 /// recorded in `[since_epoch_s, until_epoch_s)`, ranked descending by
-/// `total_tokens`.
+/// `total_tokens`, followed by unmeasured runs (newest start first).
+/// `--limit` caps only the measured ranking; unmeasured rows are always
+/// included so a per-driver or per-kind run count over `rows` is complete.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct TopCostReport {
     pub rows: Vec<CostTopRow>,
-    /// Runs in the window with NULL token columns — they cannot be
-    /// ranked by cost, so they are excluded from `rows` entirely
-    /// rather than sorted as if they cost zero. Counted here so the
-    /// omission is visible instead of silent.
-    pub excluded_unmeasured_count: u32,
     /// Credit-billed runs (for example Kiro) in the window left out of the
     /// token ranking (`rows`) instead of being scored as zero tokens.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
@@ -458,24 +465,20 @@ pub struct TopCostReport {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]
     pub credit_totals: Vec<ProviderCreditTotals>,
-    /// Coordinator sessions in the window whose usage is unknown (also
-    /// counted in `excluded_unmeasured_count`), so an unreadable coordinator
-    /// is shown as unknown rather than silently missing.
+    /// Coordinator sessions in the window whose usage is unknown. Each
+    /// unreadable session is also a row in `rows` (`unmeasured = true`); this
+    /// list keeps one session-level label so an unreadable coordinator is
+    /// visible as unknown rather than silently missing.
     #[serde(default)]
     #[builder(default)]
     pub unmeasured_coordinator: Vec<CostUnmeasuredCoordinatorRow>,
-    /// `excluded_unmeasured_count` broken down by execution kind, so an
-    /// unmeasured run (a review guide, say) is still identifiable by kind.
-    /// Sorted by kind; counts sum to `excluded_unmeasured_count`.
-    #[serde(default)]
-    #[builder(default)]
-    pub excluded_unmeasured_by_kind: Vec<UnmeasuredKindCount>,
     pub generated_at_epoch_s: i64,
     pub limit: u32,
     pub pricing_gaps: Vec<String>,
     pub since_epoch_s: i64,
     /// `true` when more measured runs matched the window than `limit`
-    /// allowed — `rows` is the top slice, not the full set.
+    /// allowed — the measured prefix of `rows` is the top slice. Unmeasured
+    /// rows after that prefix are never truncated by `limit`.
     pub truncated: bool,
     pub until_epoch_s: i64,
 }
@@ -1370,5 +1373,26 @@ mod work_item_cost_wire_tests {
         assert_eq!(with_driver_json["driver"], "codex");
         assert_eq!(with_driver_json["input_convention"], "gross");
         assert_eq!(with_driver_json["caveats"][0]["code"], "gross_input");
+
+        let unmeasured = CostTopRow::builder()
+            .execution_id("e")
+            .run_id("r_live")
+            .work_item_id("w")
+            .kind("chore_implementation")
+            .name("n")
+            .status("active")
+            .unmeasured(true)
+            .in_flight(true)
+            .driver("grok")
+            .build();
+        let unmeasured_json = serde_json::to_value(&unmeasured).unwrap();
+        assert_eq!(unmeasured_json["unmeasured"], true);
+        assert_eq!(unmeasured_json["in_flight"], true);
+        assert!(unmeasured_json["total_tokens"].is_null());
+        assert!(unmeasured_json["input_tokens"].is_null());
+        let round_trip: CostTopRow = serde_json::from_value(unmeasured_json).unwrap();
+        assert!(round_trip.unmeasured);
+        assert!(round_trip.in_flight);
+        assert!(round_trip.total_tokens.is_none());
     }
 }

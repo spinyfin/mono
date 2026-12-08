@@ -8,12 +8,15 @@ final class TokenUsageCostFormatterTests: XCTestCase {
 
     private func topRow(
         runId: String = "run_1",
-        total: Int64 = 1_234_567,
+        total: Int64? = 1_234_567,
         partial: Bool = false,
+        unmeasured: Bool = false,
+        inFlight: Bool = false,
         shortId: Int64? = 42,
         name: String = "Fix cursor flicker",
         workItemId: String = "task_1",
         driver: String? = "claude",
+        status: String = "completed",
         caveats: [UsageCaveat] = [],
         convention: InputConvention = .unknown,
         usd: Double? = nil,
@@ -21,24 +24,26 @@ final class TokenUsageCostFormatterTests: XCTestCase {
     ) -> CostTopRow {
         CostTopRow(
             tokensPartial: partial,
+            unmeasured: unmeasured,
+            inFlight: inFlight,
             executionId: "exec_1",
             runId: runId,
             workItemId: workItemId,
             shortId: shortId,
-            cacheCreationTokens: partial ? nil : 100,
-            cacheReadTokens: 200,
-            inputTokens: 300,
+            cacheCreationTokens: (partial || unmeasured) ? nil : 100,
+            cacheReadTokens: unmeasured ? nil : 200,
+            inputTokens: unmeasured ? nil : 300,
             kind: "chore_implementation",
             name: name,
-            outputTokens: 400,
-            status: "completed",
-            totalTokens: total,
+            outputTokens: unmeasured ? nil : 400,
+            status: status,
+            totalTokens: unmeasured ? nil : total,
             driver: driver,
             caveats: caveats,
             inputConvention: convention,
             estimatedUsd: usd,
             unsplitCacheWrite: unsplit,
-            model: "opus"
+            model: unmeasured ? nil : "opus"
         )
     }
 
@@ -101,17 +106,13 @@ final class TokenUsageCostFormatterTests: XCTestCase {
 
     private func topReport(
         rows: [CostTopRow] = [],
-        excluded: UInt32 = 0,
-        kinds: [UnmeasuredKindCount] = [],
         coordinators: [CostUnmeasuredCoordinatorRow] = [],
         truncated: Bool = false,
         gaps: [String] = []
     ) -> TopCostReport {
         TopCostReport(
             rows: rows,
-            excludedUnmeasuredCount: excluded,
             unmeasuredCoordinator: coordinators,
-            excludedUnmeasuredByKind: kinds,
             generatedAtEpochS: 1_784_000_000,
             limit: 100,
             pricingGaps: gaps,
@@ -141,9 +142,7 @@ final class TokenUsageCostFormatterTests: XCTestCase {
                 "total_tokens": 18,
                 "driver": "codex",
             ]],
-            "excluded_unmeasured_count": 3,
             "unmeasured_coordinator": [],
-            "excluded_unmeasured_by_kind": [["kind": "pr_review_guide", "count": 3]],
             "generated_at_epoch_s": 10,
             "limit": 100,
             "pricing_gaps": [],
@@ -160,19 +159,58 @@ final class TokenUsageCostFormatterTests: XCTestCase {
         XCTAssertNil(row.estimatedUsd)
         XCTAssertNil(row.model)
         XCTAssertFalse(row.unsplitCacheWrite, "omitted by the engine when false")
-        XCTAssertEqual(report.excludedUnmeasuredByKind, [UnmeasuredKindCount(kind: "pr_review_guide", count: 3)])
+        XCTAssertFalse(row.unmeasured)
+        XCTAssertFalse(row.inFlight)
+        XCTAssertEqual(row.totalTokens, 18)
         XCTAssertEqual(report.excludedCreditBilledCount, 0)
         XCTAssertTrue(report.creditRows.isEmpty)
         XCTAssertFalse(report.creditRowsTruncated)
         XCTAssertTrue(report.creditTotals.isEmpty)
     }
 
+    func testTopReportDecodesUnmeasuredInFlightRowWithNullTokens() throws {
+        let json: [String: Any] = [
+            "rows": [[
+                "execution_id": "exec_g",
+                "run_id": "run_g",
+                "work_item_id": "task_1",
+                "kind": "chore_implementation",
+                "name": "live grok",
+                "status": "active",
+                "total_tokens": NSNull(),
+                "driver": "grok",
+                "unmeasured": true,
+                "in_flight": true,
+                "caveats": [
+                    ["code": "unmeasured"],
+                    ["code": "in_flight", "detail": "tokens not reported yet"],
+                ],
+            ]],
+            "generated_at_epoch_s": 10,
+            "limit": 20,
+            "pricing_gaps": [],
+            "since_epoch_s": 1,
+            "truncated": false,
+            "until_epoch_s": 2,
+        ]
+        let report = try XCTUnwrap(TopCostReport.parse(json))
+        let row = try XCTUnwrap(report.rows.first)
+        XCTAssertTrue(row.unmeasured)
+        XCTAssertTrue(row.inFlight)
+        XCTAssertNil(row.totalTokens)
+        XCTAssertNil(row.inputTokens)
+        XCTAssertEqual(row.driver, "grok")
+        XCTAssertEqual(TokenUsageFormatter.topRunTotal(row).display, "— in flight")
+        XCTAssertEqual(
+            TokenUsageFormatter.topRunsNotes(report, estimateRequested: false).first,
+            "1 unmeasured run is listed after the ranking, newest start first (not scored as zero). Limit applies only to measured rows."
+        )
+    }
+
     func testTopReportDecodesCreditRankingSeparatelyFromTokens() throws {
         let json: [String: Any] = [
             "rows": [],
-            "excluded_unmeasured_count": 0,
             "unmeasured_coordinator": [],
-            "excluded_unmeasured_by_kind": [],
             "generated_at_epoch_s": 10,
             "limit": 100,
             "pricing_gaps": [],
@@ -278,6 +316,12 @@ final class TokenUsageCostFormatterTests: XCTestCase {
     func testRankedTotalIsAFloorOnlyWhenAClassWasNotRecorded() {
         XCTAssertEqual(TokenUsageFormatter.topRunTotal(topRow()).display, "1,234,567")
         XCTAssertEqual(TokenUsageFormatter.topRunTotal(topRow(partial: true)).display, "1,234,567 floor")
+        let inFlight = TokenUsageFormatter.topRunTotal(topRow(unmeasured: true, inFlight: true, status: "active"))
+        XCTAssertTrue(inFlight.isUnknown)
+        XCTAssertEqual(inFlight.display, "— in flight")
+        let unmeasured = TokenUsageFormatter.topRunTotal(topRow(unmeasured: true, status: "failed"))
+        XCTAssertTrue(unmeasured.isUnknown)
+        XCTAssertEqual(unmeasured.display, "— unmeasured")
     }
 
     func testMissingClassIsUnknownNotZero() {
@@ -334,18 +378,25 @@ final class TokenUsageCostFormatterTests: XCTestCase {
     }
 
     func testRankingKeepsTheEnginesOrderAndNumbersFromOne() {
-        let report = topReport(rows: [topRow(runId: "a", total: 9), topRow(runId: "b", total: 5)])
+        let report = topReport(rows: [
+            topRow(runId: "a", total: 9),
+            topRow(runId: "b", total: 5),
+            topRow(runId: "live", unmeasured: true, inFlight: true, status: "active"),
+        ])
         let rows = TopRunTableRow.rows(report)
-        XCTAssertEqual(rows.map(\.id), ["a", "b"])
-        XCTAssertEqual(rows.map(\.rank), [1, 2])
+        XCTAssertEqual(rows.map(\.id), ["a", "b", "live"])
+        XCTAssertEqual(rows.map(\.rank), [1, 2, nil])
     }
 
     // MARK: - Top runs notes
 
     func testNotesSayWhatTheRankingLeavesOutAndNeverCallItZero() {
         let report = topReport(
-            excluded: 4,
-            kinds: [UnmeasuredKindCount(kind: "pr_review_guide", count: 3), UnmeasuredKindCount(kind: "coordinator", count: 1)],
+            rows: [
+                topRow(runId: "a"),
+                topRow(runId: "u1", unmeasured: true, status: "failed"),
+                topRow(runId: "u2", unmeasured: true, inFlight: true, status: "active"),
+            ],
             coordinators: [CostUnmeasuredCoordinatorRow(
                 executionId: "coord_1",
                 label: "Coordinator session abcd1234",
@@ -356,19 +407,21 @@ final class TokenUsageCostFormatterTests: XCTestCase {
         )
         let notes = TokenUsageFormatter.topRunsNotes(report, estimateRequested: false)
         XCTAssertEqual(notes.count, 3)
-        XCTAssertTrue(notes[0].contains("4 runs"))
-        XCTAssertTrue(notes[0].contains("not counted as zero"))
-        XCTAssertTrue(notes[0].contains("3 × pr_review_guide"))
+        XCTAssertTrue(notes[0].contains("2 unmeasured runs"))
+        XCTAssertTrue(notes[0].contains("not scored as zero"))
         XCTAssertTrue(notes[1].contains("usage unknown, not ranked"))
         XCTAssertTrue(notes[1].contains("Coordinator transcript not found"))
         XCTAssertEqual(notes[2], "Showing the top 100 runs; more measured runs exist in this range.")
     }
 
     func testSingularExclusionAndPricingGapsOnlyWhenEstimating() {
-        let report = topReport(excluded: 1, gaps: ["mystery-model"])
+        let report = topReport(
+            rows: [topRow(runId: "u1", unmeasured: true)],
+            gaps: ["mystery-model"]
+        )
         let quiet = TokenUsageFormatter.topRunsNotes(report, estimateRequested: false)
         XCTAssertEqual(quiet.count, 1)
-        XCTAssertTrue(quiet[0].hasPrefix("1 run in this range has no recorded tokens"))
+        XCTAssertTrue(quiet[0].hasPrefix("1 unmeasured run is listed after the ranking"))
 
         let estimating = TokenUsageFormatter.topRunsNotes(report, estimateRequested: true)
         XCTAssertEqual(estimating.count, 2)
@@ -383,7 +436,7 @@ final class TokenUsageCostFormatterTests: XCTestCase {
         let one = topReport(rows: [topRow()])
         XCTAssertTrue(TokenUsageFormatter.topRunsHeadline(one).hasPrefix("Top 1 run by total tokens · "))
         XCTAssertTrue(TokenUsageFormatter.topRunsHeadline(one).hasSuffix(" UTC"))
-        let two = topReport(rows: [topRow(runId: "a"), topRow(runId: "b")])
+        let two = topReport(rows: [topRow(runId: "a"), topRow(runId: "b"), topRow(runId: "u", unmeasured: true)])
         XCTAssertTrue(TokenUsageFormatter.topRunsHeadline(two).hasPrefix("Top 2 runs by total tokens"))
     }
 

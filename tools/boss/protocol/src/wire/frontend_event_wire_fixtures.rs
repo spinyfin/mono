@@ -369,7 +369,6 @@ pub(super) fn window_cost_report() -> crate::WindowCostReport {
 pub(super) fn top_cost_report() -> crate::TopCostReport {
     crate::TopCostReport::builder()
         .rows(vec![])
-        .excluded_unmeasured_count(1)
         .unmeasured_coordinator(vec![
             crate::CostUnmeasuredCoordinatorRow::builder()
                 .execution_id("coord_sess_abcd1234")

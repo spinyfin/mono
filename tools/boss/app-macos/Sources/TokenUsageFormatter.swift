@@ -591,6 +591,8 @@ enum TokenUsageFormatter {
         case "model_price_proxy": return detail ?? "model price proxy"
         case "unreported_cache_write": return detail ?? "cache writes not reported"
         case "overlapping_execution": return detail.map { "overlapped \($0)" } ?? "overlapping execution"
+        case "unmeasured": return "unmeasured"
+        case "in_flight": return "in flight"
         default: return detail.map { "\(code): \($0)" } ?? code
         }
     }
@@ -635,6 +637,10 @@ enum TokenUsageFormatter {
                 return "This implementation execution overlapped another live implementation execution on the same work item (\(detail))."
             }
             return "This implementation execution overlapped another live implementation execution on the same work item."
+        case "unmeasured":
+            return "No token classes were recorded for this run; it is listed, not ranked, and is not counted as zero."
+        case "in_flight":
+            return caveat.detail ?? "This run is still in flight; tokens have not been reported yet."
         default:
             if let detail = caveat.detail, !detail.isEmpty {
                 return "\(caveat.code): \(detail)"

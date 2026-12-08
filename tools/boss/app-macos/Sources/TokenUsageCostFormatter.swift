@@ -24,8 +24,18 @@ extension TokenUsageFormatter {
 
     /// A ranked run is measured, so its total is a real number. When a class
     /// was not recorded the total counts only the known classes and is a floor.
+    /// Unmeasured and in-flight runs have no total: unknown, never zero.
     static func topRunTotal(_ row: CostTopRow) -> Figure {
-        .known(grouped(row.totalTokens), annotation: row.tokensPartial ? "floor" : nil)
+        if row.inFlight {
+            return .unknown("in flight")
+        }
+        if row.unmeasured {
+            return .unknown("unmeasured")
+        }
+        guard let total = row.totalTokens else {
+            return .unknown("unmeasured")
+        }
+        return .known(grouped(total), annotation: row.tokensPartial ? "floor" : nil)
     }
 
     /// One class of a ranked run. A class the provider did not report is
@@ -93,6 +103,8 @@ extension TokenUsageFormatter {
         case "estimate_only": return "dollarsign.circle"
         case "unsplit_cache_write": return "dollarsign.circle"
         case "overlapping_execution": return "square.on.square"
+        case "unmeasured": return "questionmark.circle"
+        case "in_flight": return "airplane"
         default: return "info.circle"
         }
     }
@@ -101,14 +113,12 @@ extension TokenUsageFormatter {
     /// says "unknown" or "not ranked"; nothing is scored as zero.
     static func topRunsNotes(_ report: TopCostReport, estimateRequested: Bool) -> [String] {
         var notes: [String] = []
-        if report.excludedUnmeasuredCount > 0 {
-            let sentence = report.excludedUnmeasuredCount == 1
-                ? "1 run in this range has no recorded tokens, so it is not ranked and is not counted as zero."
-                : "\(report.excludedUnmeasuredCount) runs in this range have no recorded tokens, so they are not ranked and are not counted as zero."
-            let kinds = report.excludedUnmeasuredByKind
-                .map { "\($0.count) × \($0.kind)" }
-                .joined(separator: ", ")
-            notes.append(kinds.isEmpty ? sentence : "\(sentence) (\(kinds))")
+        let unmeasured = report.rows.filter(\.unmeasured).count
+        if unmeasured > 0 {
+            let sentence = unmeasured == 1
+                ? "1 unmeasured run is listed after the ranking, newest start first (not scored as zero). Limit applies only to measured rows."
+                : "\(unmeasured) unmeasured runs are listed after the ranking, newest start first (not scored as zero). Limit applies only to measured rows."
+            notes.append(sentence)
         }
         for coordinator in report.unmeasuredCoordinator {
             var sentence = "\(coordinator.label) (\(coordinator.status)): usage unknown, not ranked"
@@ -153,7 +163,8 @@ extension TokenUsageFormatter {
     }
 
     static func topRunsHeadline(_ report: TopCostReport) -> String {
-        let runs = report.rows.count == 1 ? "1 run" : "\(report.rows.count) runs"
+        let measured = report.rows.filter { !$0.unmeasured }.count
+        let runs = measured == 1 ? "1 run" : "\(measured) runs"
         return "Top \(runs) by total tokens · \(rangeSentence(sinceEpochS: report.sinceEpochS, untilEpochS: report.untilEpochS))"
     }
 

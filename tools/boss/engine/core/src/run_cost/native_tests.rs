@@ -193,9 +193,9 @@ fn grok_turn_without_input_still_reports_known_output_and_cache_read() {
     assert_eq!(report.overall.total_tokens, 70);
     let top = cost_report::build_top_cost_report(0, i64::MAX, 10, &records, false, 0);
     assert_eq!(top.rows.len(), 1);
-    assert_eq!(top.rows[0].total_tokens, 70);
+    assert_eq!(top.rows[0].total_tokens, Some(70));
     assert!(top.rows[0].tokens_partial);
-    assert_eq!(top.excluded_unmeasured_count, 0);
+    assert!(!top.rows[0].unmeasured);
 }
 
 #[test]
@@ -216,9 +216,9 @@ fn grok_partial_turn_mixed_with_complete_run_keeps_known_as_partial_sums() {
     let top = cost_report::build_top_cost_report(0, i64::MAX, 10, &records, false, 0);
     assert_eq!(top.rows.len(), 2);
     assert_eq!(top.rows[0].run_id, "run_claude");
-    assert_eq!(top.rows[0].total_tokens, 155);
+    assert_eq!(top.rows[0].total_tokens, Some(155));
     assert_eq!(top.rows[1].run_id, "run_partial");
-    assert_eq!(top.rows[1].total_tokens, 70);
+    assert_eq!(top.rows[1].total_tokens, Some(70));
 }
 
 #[tokio::test]

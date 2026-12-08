@@ -3,13 +3,21 @@ import SwiftUI
 /// One ranked run with its position, so the table can show rank without the
 /// view counting.
 struct TopRunTableRow: Identifiable, Equatable {
-    let rank: Int
+    /// Position in the measured ranking; `nil` for unmeasured rows listed after it.
+    let rank: Int?
     let row: CostTopRow
 
     var id: String { row.runId }
 
     static func rows(_ report: TopCostReport) -> [TopRunTableRow] {
-        report.rows.enumerated().map { TopRunTableRow(rank: $0.offset + 1, row: $0.element) }
+        var rank = 0
+        return report.rows.map { row in
+            if row.unmeasured {
+                return TopRunTableRow(rank: nil, row: row)
+            }
+            rank += 1
+            return TopRunTableRow(rank: rank, row: row)
+        }
     }
 }
 
@@ -181,7 +189,7 @@ struct TokenUsageTopRunsView: View {
     @TableColumnBuilder<TopRunTableRow, Never>
     private var identityColumns: some TableColumnContent<TopRunTableRow, Never> {
         TableColumn("#") { item in
-            Text("\(item.rank)")
+            Text(item.rank.map(String.init) ?? "—")
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
         }
@@ -209,8 +217,10 @@ struct TokenUsageTopRunsView: View {
         }
         .width(min: 90, ideal: 110)
         TableColumn("Total") { item in
-            Text(TokenUsageFormatter.topRunTotal(item.row).display)
-                .fontWeight(.semibold)
+            let figure = TokenUsageFormatter.topRunTotal(item.row)
+            Text(figure.display)
+                .fontWeight(figure.isUnknown ? .regular : .semibold)
+                .foregroundStyle(figure.isUnknown ? .secondary : .primary)
                 .monospacedDigit()
         }
         .width(min: 80, ideal: 95)
@@ -331,7 +341,7 @@ struct TokenUsageTopRunsView: View {
         VStack(spacing: 6) {
             Text("No measured token runs in this range")
                 .font(.headline)
-            Text("Runs with no recorded tokens are not ranked; they are unknown, not zero. Credit-billed runs are listed separately and are never scored as zero tokens.")
+            Text("Unmeasured runs appear in the ranking table with unknown tokens, never as zero. Credit-billed runs are listed separately and are never scored as zero tokens.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
         }

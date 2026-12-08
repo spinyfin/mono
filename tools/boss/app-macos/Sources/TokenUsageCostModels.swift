@@ -22,6 +22,8 @@ enum UsageWireDecoder {
 /// One ranked run of `top_cost_consumers`.
 struct CostTopRow: Codable, Equatable, Hashable, Sendable, Identifiable {
     var tokensPartial: Bool
+    var unmeasured: Bool
+    var inFlight: Bool
     var executionId: String
     var runId: String
     var workItemId: String
@@ -33,7 +35,7 @@ struct CostTopRow: Codable, Equatable, Hashable, Sendable, Identifiable {
     var name: String
     var outputTokens: Int64?
     var status: String
-    var totalTokens: Int64
+    var totalTokens: Int64?
     var effortLevel: String?
     var driver: String?
     var caveats: [UsageCaveat]
@@ -48,6 +50,8 @@ struct CostTopRow: Codable, Equatable, Hashable, Sendable, Identifiable {
 
     init(
         tokensPartial: Bool = false,
+        unmeasured: Bool = false,
+        inFlight: Bool = false,
         executionId: String,
         runId: String,
         workItemId: String,
@@ -59,7 +63,7 @@ struct CostTopRow: Codable, Equatable, Hashable, Sendable, Identifiable {
         name: String,
         outputTokens: Int64? = nil,
         status: String,
-        totalTokens: Int64,
+        totalTokens: Int64? = nil,
         effortLevel: String? = nil,
         driver: String? = nil,
         caveats: [UsageCaveat] = [],
@@ -71,6 +75,8 @@ struct CostTopRow: Codable, Equatable, Hashable, Sendable, Identifiable {
         startedAtEpochS: Int64? = nil
     ) {
         self.tokensPartial = tokensPartial
+        self.unmeasured = unmeasured
+        self.inFlight = inFlight
         self.executionId = executionId
         self.runId = runId
         self.workItemId = workItemId
@@ -99,6 +105,8 @@ struct CostTopRow: Codable, Equatable, Hashable, Sendable, Identifiable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         tokensPartial = try c.decodeIfPresent(Bool.self, forKey: .tokensPartial) ?? false
+        unmeasured = try c.decodeIfPresent(Bool.self, forKey: .unmeasured) ?? false
+        inFlight = try c.decodeIfPresent(Bool.self, forKey: .inFlight) ?? false
         executionId = try c.decode(String.self, forKey: .executionId)
         runId = try c.decode(String.self, forKey: .runId)
         workItemId = try c.decode(String.self, forKey: .workItemId)
@@ -110,7 +118,7 @@ struct CostTopRow: Codable, Equatable, Hashable, Sendable, Identifiable {
         name = try c.decode(String.self, forKey: .name)
         outputTokens = try c.decodeIfPresent(Int64.self, forKey: .outputTokens)
         status = try c.decode(String.self, forKey: .status)
-        totalTokens = try c.decode(Int64.self, forKey: .totalTokens)
+        totalTokens = try c.decodeIfPresent(Int64.self, forKey: .totalTokens)
         effortLevel = try c.decodeIfPresent(String.self, forKey: .effortLevel)
         driver = try c.decodeIfPresent(String.self, forKey: .driver)
         caveats = try c.decodeIfPresent([UsageCaveat].self, forKey: .caveats) ?? []
@@ -129,11 +137,6 @@ struct CostUnmeasuredCoordinatorRow: Codable, Equatable, Hashable, Sendable {
     var label: String
     var status: String
     var reason: String?
-}
-
-struct UnmeasuredKindCount: Codable, Equatable, Hashable, Sendable {
-    var kind: String
-    var count: UInt32
 }
 
 /// One credit-billed run listed beside the token ranking. Kept out of
@@ -209,9 +212,7 @@ struct CostCreditTopRow: Codable, Equatable, Hashable, Sendable, Identifiable {
 
 struct TopCostReport: Codable, Equatable, Hashable, Sendable {
     var rows: [CostTopRow]
-    var excludedUnmeasuredCount: UInt32
     var unmeasuredCoordinator: [CostUnmeasuredCoordinatorRow]
-    var excludedUnmeasuredByKind: [UnmeasuredKindCount]
     var generatedAtEpochS: Int64
     var limit: UInt32
     var pricingGaps: [String]
@@ -225,9 +226,7 @@ struct TopCostReport: Codable, Equatable, Hashable, Sendable {
 
     init(
         rows: [CostTopRow],
-        excludedUnmeasuredCount: UInt32,
         unmeasuredCoordinator: [CostUnmeasuredCoordinatorRow],
-        excludedUnmeasuredByKind: [UnmeasuredKindCount],
         generatedAtEpochS: Int64,
         limit: UInt32,
         pricingGaps: [String],
@@ -240,9 +239,7 @@ struct TopCostReport: Codable, Equatable, Hashable, Sendable {
         creditTotals: [ProviderCreditTotals] = []
     ) {
         self.rows = rows
-        self.excludedUnmeasuredCount = excludedUnmeasuredCount
         self.unmeasuredCoordinator = unmeasuredCoordinator
-        self.excludedUnmeasuredByKind = excludedUnmeasuredByKind
         self.generatedAtEpochS = generatedAtEpochS
         self.limit = limit
         self.pricingGaps = pricingGaps
@@ -258,9 +255,7 @@ struct TopCostReport: Codable, Equatable, Hashable, Sendable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         rows = try c.decode([CostTopRow].self, forKey: .rows)
-        excludedUnmeasuredCount = try c.decode(UInt32.self, forKey: .excludedUnmeasuredCount)
         unmeasuredCoordinator = try c.decodeIfPresent([CostUnmeasuredCoordinatorRow].self, forKey: .unmeasuredCoordinator) ?? []
-        excludedUnmeasuredByKind = try c.decodeIfPresent([UnmeasuredKindCount].self, forKey: .excludedUnmeasuredByKind) ?? []
         generatedAtEpochS = try c.decode(Int64.self, forKey: .generatedAtEpochS)
         limit = try c.decode(UInt32.self, forKey: .limit)
         pricingGaps = try c.decodeIfPresent([String].self, forKey: .pricingGaps) ?? []

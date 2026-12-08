@@ -489,6 +489,103 @@ fn record_caveats(record: &CostRunRecord, usd: UsdOutcome) -> Vec<UsageCaveat> {
     )
 }
 
+/// Live `work_runs.status` / execution statuses: tokens may still arrive.
+fn run_is_in_flight(record: &CostRunRecord) -> bool {
+    matches!(
+        record.run_status.as_str(),
+        "active"
+            | "running"
+            | "queued"
+            | "claimed"
+            | "ready"
+            | "waiting_human"
+            | "waiting_dependency"
+            | "waiting_review"
+            | "waiting_merge"
+    )
+}
+
+/// Unmeasured token-billed records, newest start (falling back to created_at)
+/// first, then `run_id`. Event-only coordinator slices and credit-billed runs
+/// are omitted.
+fn unmeasured_indices(records: &[CostRunRecord]) -> Vec<usize> {
+    let mut idxs: Vec<usize> = records
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| {
+            !is_event_only_coordinator_record(record) && !is_credit_billed(record) && !run_tokens(record).is_measured()
+        })
+        .map(|(i, _)| i)
+        .collect();
+    idxs.sort_by(|&a, &b| {
+        let time = |record: &CostRunRecord| record.started_at_epoch_s.unwrap_or(record.created_at_epoch_s);
+        time(&records[b])
+            .cmp(&time(&records[a]))
+            .then_with(|| records[a].run_id.cmp(&records[b].run_id))
+    });
+    idxs
+}
+
+fn cost_top_row(record: &CostRunRecord, want_usd: bool) -> CostTopRow {
+    let tokens = run_tokens(record);
+    let measured = tokens.is_measured();
+    let unmeasured = !measured;
+    let in_flight = unmeasured && run_is_in_flight(record);
+    let total_tokens = measured.then_some(tokens.known_total());
+    let usd = record_usd(record, want_usd);
+    let (estimated_usd, unsplit_cache_write) = usd_row_fields(usd);
+    let mut caveats = record_caveats(record, usd);
+    if unmeasured {
+        caveats.insert(
+            0,
+            UsageCaveat {
+                code: "unmeasured".to_owned(),
+                detail: None,
+            },
+        );
+        if in_flight {
+            caveats.insert(
+                1,
+                UsageCaveat {
+                    code: "in_flight".to_owned(),
+                    detail: Some("tokens not reported yet".to_owned()),
+                },
+            );
+        }
+    }
+    CostTopRow::builder()
+        .execution_id(record.execution_id.clone())
+        .run_id(record.run_id.clone())
+        .work_item_id(record.work_item_id.clone())
+        .maybe_short_id(record.work_item_short_id)
+        .maybe_cache_creation_tokens(record.cache_creation_tokens)
+        .maybe_cache_read_tokens(tokens.cache_read)
+        .maybe_input_tokens(tokens.input)
+        .kind(record.execution_kind.clone())
+        .name(record.work_item_name.as_deref().unwrap_or(NO_TASK_NAME))
+        .maybe_output_tokens(record.output_tokens)
+        .status(record.run_status.clone())
+        .maybe_total_tokens(total_tokens)
+        .tokens_partial(
+            measured
+                && [tokens.input, tokens.output, tokens.cache_creation, tokens.cache_read]
+                    .iter()
+                    .any(Option::is_none),
+        )
+        .unmeasured(unmeasured)
+        .in_flight(in_flight)
+        .maybe_effort_level(record.effort_level.clone())
+        .maybe_driver(record.driver.clone())
+        .caveats(caveats)
+        .input_convention(input_convention(record_driver_slug(record)))
+        .maybe_estimated_usd(estimated_usd)
+        .unsplit_cache_write(unsplit_cache_write)
+        .maybe_model(record.model.clone())
+        .maybe_reasoning(record.reasoning.clone())
+        .maybe_started_at_epoch_s(record.started_at_epoch_s)
+        .build()
+}
+
 /// Indices of measured token records that occupy the top `limit` ranking rows,
 /// in ranking order, used by [`build_top_cost_report`]. Credit-billed runs are
 /// ranked separately in [`top_credit_indices`].
@@ -720,11 +817,12 @@ pub fn build_window_cost_report(
 }
 
 /// Build the `boss cost top` report: the `limit` highest-`total_tokens`
-/// runs in `records`, descending. A record with no recorded token
-/// category cannot be ranked and is excluded from `rows` — counted in
-/// `excluded_unmeasured_count` instead of being sorted in as a zero.
-/// Known tokens on a partially measured run still rank; missing
-/// categories make `tokens_partial` true and keep USD absent.
+/// runs in `records`, descending, then every unmeasured token-billed run
+/// (newest start first). Unmeasured rows carry null token fields plus
+/// `unmeasured` / `in_flight` so a per-driver run count over `rows` includes
+/// in-flight work. Known tokens on a partially measured run still rank;
+/// missing categories make `tokens_partial` true and keep USD absent.
+/// `--limit` truncates only the measured ranking.
 pub fn build_top_cost_report(
     since_epoch_s: i64,
     until_epoch_s: i64,
@@ -734,11 +832,9 @@ pub fn build_top_cost_report(
     generated_at_epoch_s: i64,
 ) -> TopCostReport {
     let mut gaps: BTreeSet<String> = BTreeSet::new();
-    let mut excluded_unmeasured_count = 0u32;
     let mut excluded_credit_billed_count = 0u32;
     let mut credit_fold = CreditFold::default();
     let mut unmeasured_coordinator: BTreeMap<&str, CostUnmeasuredCoordinatorRow> = BTreeMap::new();
-    let mut excluded_by_kind: BTreeMap<&str, u32> = BTreeMap::new();
     let measured_sessions: BTreeSet<&str> = records
         .iter()
         .filter(|record| !is_credit_billed(record) && run_tokens(record).is_measured())
@@ -762,7 +858,6 @@ pub fn build_top_cost_report(
             note_pricing_gap(record, record_usd(record, want_usd), &mut gaps);
             continue;
         }
-        excluded_unmeasured_count += 1;
         if boss_protocol::is_coordinator_usage_kind(&record.execution_kind)
             && !measured_sessions.contains(record.execution_id.as_str())
         {
@@ -782,7 +877,6 @@ pub fn build_top_cost_report(
                         .build()
                 });
         }
-        *excluded_by_kind.entry(record.execution_kind.as_str()).or_default() += 1;
     }
 
     let ranking = top_measured_indices(records, limit);
@@ -816,64 +910,19 @@ pub fn build_top_cost_report(
                 .build()
         })
         .collect();
-    let mut rows: Vec<CostTopRow> = Vec::with_capacity(ranking.len());
-    for &index in &ranking {
-        let record = &records[index];
-        let tokens = run_tokens(record);
-        let total_tokens = tokens.known_total();
-
-        let usd = record_usd(record, want_usd);
-        let (estimated_usd, unsplit_cache_write) = usd_row_fields(usd);
-
-        rows.push(
-            CostTopRow::builder()
-                .execution_id(record.execution_id.clone())
-                .run_id(record.run_id.clone())
-                .work_item_id(record.work_item_id.clone())
-                .maybe_short_id(record.work_item_short_id)
-                .maybe_cache_creation_tokens(record.cache_creation_tokens)
-                .maybe_cache_read_tokens(tokens.cache_read)
-                .maybe_input_tokens(tokens.input)
-                .kind(record.execution_kind.clone())
-                .name(record.work_item_name.as_deref().unwrap_or(NO_TASK_NAME))
-                .maybe_output_tokens(record.output_tokens)
-                .status(record.run_status.clone())
-                .total_tokens(total_tokens)
-                .tokens_partial(
-                    [tokens.input, tokens.output, tokens.cache_creation, tokens.cache_read]
-                        .iter()
-                        .any(Option::is_none),
-                )
-                .maybe_effort_level(record.effort_level.clone())
-                .maybe_driver(record.driver.clone())
-                .caveats(record_caveats(record, usd))
-                .input_convention(input_convention(record_driver_slug(record)))
-                .maybe_estimated_usd(estimated_usd)
-                .unsplit_cache_write(unsplit_cache_write)
-                .maybe_model(record.model.clone())
-                .maybe_reasoning(record.reasoning.clone())
-                .maybe_started_at_epoch_s(record.started_at_epoch_s)
-                .build(),
-        );
+    let unmeasured = unmeasured_indices(records);
+    let mut rows: Vec<CostTopRow> = Vec::with_capacity(ranking.len() + unmeasured.len());
+    for &index in ranking.iter().chain(unmeasured.iter()) {
+        rows.push(cost_top_row(&records[index], want_usd));
     }
 
     TopCostReport::builder()
         .rows(rows)
-        .excluded_unmeasured_count(excluded_unmeasured_count)
         .excluded_credit_billed_count(excluded_credit_billed_count)
         .credit_rows(credit_rows)
         .credit_rows_truncated(credit_rows_truncated)
         .credit_totals(credit_fold.finish())
         .unmeasured_coordinator(unmeasured_coordinator.into_values().collect())
-        .excluded_unmeasured_by_kind(
-            excluded_by_kind
-                .into_iter()
-                .map(|(kind, count)| boss_protocol::UnmeasuredKindCount {
-                    kind: kind.to_owned(),
-                    count,
-                })
-                .collect(),
-        )
         .generated_at_epoch_s(generated_at_epoch_s)
         .limit(limit)
         .pricing_gaps(gaps.into_iter().collect())
@@ -1009,15 +1058,17 @@ mod tests {
             record("run_unmeasured", "exec_1"),
         ];
         let report = build_top_cost_report(0, i64::MAX, 10, &records, false, 0);
-        assert_eq!(report.rows.len(), 2);
+        assert_eq!(report.rows.len(), 3);
         assert_eq!(report.rows[0].run_id, "run_partial");
-        assert_eq!(report.rows[0].total_tokens, 70);
+        assert_eq!(report.rows[0].total_tokens, Some(70));
         assert!(report.rows[0].tokens_partial);
         assert_eq!(report.rows[0].input_tokens, None);
         assert_eq!(report.rows[0].output_tokens, Some(50));
         assert_eq!(report.rows[1].run_id, "run_full");
         assert!(!report.rows[1].tokens_partial);
-        assert_eq!(report.excluded_unmeasured_count, 1);
+        assert_eq!(report.rows[2].run_id, "run_unmeasured");
+        assert!(report.rows[2].unmeasured);
+        assert!(report.rows[2].total_tokens.is_none());
     }
 
     #[test]
@@ -1088,14 +1139,74 @@ mod tests {
     }
 
     #[test]
-    fn top_report_excludes_unmeasured_runs_from_ranking() {
+    fn top_report_lists_unmeasured_runs_after_the_ranking() {
         let records = vec![
             measured(record("run_1", "exec_1"), 10, 0, 0, 0),
             record("run_2", "exec_1"),
         ];
         let report = build_top_cost_report(0, i64::MAX, 10, &records, false, 0);
-        assert_eq!(report.rows.len(), 1);
-        assert_eq!(report.excluded_unmeasured_count, 1);
+        assert_eq!(report.rows.len(), 2);
+        assert_eq!(report.rows[0].run_id, "run_1");
+        assert_eq!(report.rows[1].run_id, "run_2");
+        assert!(report.rows[1].unmeasured);
+        assert!(!report.rows[1].in_flight);
+        assert!(report.rows[1].total_tokens.is_none());
+        assert!(report.rows[1].input_tokens.is_none());
+        assert!(
+            report.rows[1].caveats.iter().any(|c| c.code == "unmeasured"),
+            "got {:?}",
+            report.rows[1].caveats
+        );
+    }
+
+    #[test]
+    fn top_report_keeps_in_flight_unmeasured_runs_when_limit_truncates_measured() {
+        let mut live = record("run_grok", "exec_grok");
+        live.driver = Some(DRIVER_SLUG_GROK.to_owned());
+        live.run_status = "active".to_owned();
+        live.started_at_epoch_s = Some(200);
+        live.model = Some("grok-4.6-build".to_owned());
+        let mut older_failed = record("run_old", "exec_old");
+        older_failed.driver = Some("codex".to_owned());
+        older_failed.run_status = "failed".to_owned();
+        older_failed.started_at_epoch_s = Some(50);
+        let mut measured_a = measured(record("run_codex_a", "exec_a"), 100, 0, 0, 0);
+        measured_a.driver = Some("codex".to_owned());
+        measured_a.started_at_epoch_s = Some(80);
+        let mut measured_b = measured(record("run_codex_b", "exec_b"), 10, 0, 0, 0);
+        measured_b.driver = Some("codex".to_owned());
+        measured_b.started_at_epoch_s = Some(90);
+
+        let report = build_top_cost_report(0, i64::MAX, 1, &[measured_a, measured_b, live, older_failed], false, 0);
+        assert_eq!(
+            report.rows.iter().map(|row| row.run_id.as_str()).collect::<Vec<_>>(),
+            ["run_codex_a", "run_grok", "run_old"]
+        );
+        assert!(report.truncated);
+        let grok = report.rows.iter().find(|r| r.run_id == "run_grok").unwrap();
+        assert_eq!(grok.driver.as_deref(), Some(DRIVER_SLUG_GROK));
+        assert_eq!(grok.kind, "chore_implementation");
+        assert_eq!(grok.status, "active");
+        assert_eq!(grok.model.as_deref(), Some("grok-4.6-build"));
+        assert!(grok.unmeasured);
+        assert!(grok.in_flight);
+        assert!(grok.total_tokens.is_none());
+        assert!(grok.caveats.iter().any(|c| c.code == "in_flight"));
+        let old = report.rows.iter().find(|r| r.run_id == "run_old").unwrap();
+        assert!(old.unmeasured);
+        assert!(!old.in_flight);
+        let driver_counts = |kind: &str| {
+            let mut counts = std::collections::BTreeMap::<&str, u32>::new();
+            for row in &report.rows {
+                if row.kind == kind {
+                    *counts.entry(row.driver.as_deref().unwrap_or("unknown")).or_default() += 1;
+                }
+            }
+            counts
+        };
+        let chores = driver_counts("chore_implementation");
+        assert_eq!(chores.get("codex"), Some(&2));
+        assert_eq!(chores.get(DRIVER_SLUG_GROK), Some(&1));
     }
 
     #[test]
@@ -1314,10 +1425,12 @@ mod tests {
         }
 
         let top = build_top_cost_report(0, i64::MAX, 10, &[worker, coord_measured, coord_unknown], false, 0);
-        assert_eq!(top.rows.len(), 2);
+        assert_eq!(top.rows.len(), 3);
         assert_eq!(top.rows[0].kind, boss_protocol::COORDINATOR_USAGE_KIND);
-        assert_eq!(top.rows[0].total_tokens, 2_000);
-        assert_eq!(top.excluded_unmeasured_count, 1);
+        assert_eq!(top.rows[0].total_tokens, Some(2_000));
+        let unknown_row = top.rows.iter().find(|r| r.run_id == "coord_run_2").unwrap();
+        assert!(unknown_row.unmeasured);
+        assert_eq!(unknown_row.kind, boss_protocol::COORDINATOR_USAGE_KIND);
         assert_eq!(top.unmeasured_coordinator.len(), 1);
         assert_eq!(top.unmeasured_coordinator[0].execution_id, "coord_sess_b");
         assert_eq!(top.unmeasured_coordinator[0].label, "Coordinator session b");
@@ -1328,7 +1441,8 @@ mod tests {
 
         // A window holding only an unreadable coordinator still names it.
         let only_unknown = build_top_cost_report(0, i64::MAX, 10, &[coord_unknown_again()], false, 0);
-        assert!(only_unknown.rows.is_empty());
+        assert_eq!(only_unknown.rows.len(), 1);
+        assert!(only_unknown.rows[0].unmeasured);
         assert_eq!(only_unknown.unmeasured_coordinator.len(), 1);
     }
 
@@ -1365,9 +1479,9 @@ mod tests {
         assert_eq!(coord_bucket.measurement.total_tokens, 2_000);
 
         let top = build_top_cost_report(0, i64::MAX, 10, &[worker, coord_measured, event_only], false, 0);
-        assert_eq!(top.excluded_unmeasured_count, 0);
         assert!(top.unmeasured_coordinator.is_empty());
         assert_eq!(top.rows.len(), 2);
+        assert!(top.rows.iter().all(|row| !row.unmeasured));
     }
 
     #[test]
@@ -1388,9 +1502,9 @@ mod tests {
         assert_eq!(window.overall.runs_total, 2);
         assert_eq!(window.overall.runs_unmeasured, 2);
         let top = build_top_cost_report(0, i64::MAX, 10, &records, false, 0);
-        assert_eq!(top.excluded_unmeasured_count, 2);
         assert_eq!(top.unmeasured_coordinator.len(), 2);
-        assert!(top.rows.is_empty());
+        assert_eq!(top.rows.len(), 2);
+        assert!(top.rows.iter().all(|row| row.unmeasured));
     }
 
     fn caveat_codes(row: &CostTopRow) -> Vec<&str> {
@@ -1597,7 +1711,7 @@ mod tests {
         let top = build_top_cost_report(0, i64::MAX, 10, &[codex, claude], false, 0);
         assert_eq!(top.rows[0].run_id, "run_claude", "ranked by the normalised total");
         let row = top.rows.iter().find(|r| r.run_id == "run_codex").unwrap();
-        assert_eq!((row.total_tokens, row.input_tokens), (105_000, Some(20_000)));
+        assert_eq!((row.total_tokens, row.input_tokens), (Some(105_000), Some(20_000)));
     }
 
     #[test]
@@ -1615,9 +1729,14 @@ mod tests {
         );
         let top = build_top_cost_report(0, i64::MAX, 2, &records, false, 0);
         assert_eq!(
-            top.rows.iter().map(|row| row.run_id.as_str()).collect::<Vec<_>>(),
+            top.rows
+                .iter()
+                .filter(|row| !row.unmeasured)
+                .map(|row| row.run_id.as_str())
+                .collect::<Vec<_>>(),
             idxs.iter().map(|&i| records[i].run_id.as_str()).collect::<Vec<_>>()
         );
+        assert_eq!(top.rows.last().map(|row| row.run_id.as_str()), Some("run_unmeasured"));
         assert!(top.truncated);
     }
 
@@ -1638,8 +1757,9 @@ mod tests {
         event_only.inbound_turns = Some(1);
 
         let top = build_top_cost_report(0, i64::MAX, 10, &[unusable.clone(), event_only.clone()], false, 0);
-        assert!(top.rows.is_empty(), "unmeasured and event-only slices are not ranked");
-        assert_eq!(top.excluded_unmeasured_count, 1);
+        assert_eq!(top.rows.len(), 1, "event-only slices stay out of ranking and rows");
+        assert!(top.rows[0].unmeasured);
+        assert_eq!(top.rows[0].run_id, "run_bg_unusable");
         assert_eq!(top.unmeasured_coordinator.len(), 1);
         assert!(
             top.unmeasured_coordinator[0]
@@ -1728,7 +1848,6 @@ mod tests {
         let top = build_top_cost_report(0, i64::MAX, 10, &records, true, 0);
         assert_eq!(top.rows.len(), 1);
         assert_eq!(top.rows[0].run_id, "run_claude");
-        assert_eq!(top.excluded_unmeasured_count, 0);
         assert_eq!(top.excluded_credit_billed_count, 2);
         assert_eq!(top.credit_rows.len(), 2);
         assert_eq!(top.credit_rows[0].run_id, "run_kiro_full");
