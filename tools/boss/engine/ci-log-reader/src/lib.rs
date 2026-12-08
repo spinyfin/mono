@@ -608,19 +608,9 @@ pub fn parse_buildkite_build_id(url: &str) -> Option<String> {
 /// the pipeline slug is the path segment immediately after the org.
 /// Returns `None` when the URL doesn't match the canonical shape.
 pub fn parse_buildkite_pipeline_slug(url: &str) -> Option<String> {
-    let path = url
-        .strip_prefix("https://buildkite.com/")
-        .or_else(|| url.strip_prefix("http://buildkite.com/"))?;
-    let mut parts = path.splitn(4, '/');
-    let _org = parts.next()?;
-    let pipeline = parts.next()?;
-    // Confirm we are looking at a builds URL to avoid matching unrelated paths.
-    let next = parts.next()?;
-    if next.starts_with("builds") && !pipeline.is_empty() {
-        Some(pipeline.to_owned())
-    } else {
-        None
-    }
+    boss_github::buildkite_url::pipeline(url)?
+        .split_once('/')
+        .map(|(_, slug)| slug.to_owned())
 }
 
 /// Extract the Buildkite job UUID from a `targetUrl`. Job UUIDs ride
@@ -1013,6 +1003,8 @@ pub struct BuildkiteJob {
     pub name: Option<String>,
     /// Stable step key (`checks`), when the pipeline declares one.
     pub step_key: Option<String>,
+    /// Provider-reported script, used to distinguish real steps from placeholders.
+    pub command: Option<String>,
     /// Buildkite agent name (host) that ran this job, when assigned.
     pub agent_name: Option<String>,
     pub started_at: Option<String>,
@@ -1040,8 +1032,10 @@ pub struct JobRetry {
 }
 
 /// A Buildkite build as `bk api /pipelines/<slug>/builds/<n>` returns it.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, bon::Builder)]
+#[builder(on(String, into))]
 pub struct BuildkiteBuild {
+    pub commit: String,
     pub number: u64,
     pub branch: String,
     pub state: String,
@@ -1090,6 +1084,7 @@ pub fn parse_buildkite_build(output: &str, url: &str) -> Result<BuildkiteBuild> 
 
 fn script_jobs(parsed: ValidatedBuildkiteBuild) -> BuildkiteBuild {
     BuildkiteBuild {
+        commit: parsed.commit.clone(),
         number: parsed.number,
         branch: parsed.branch,
         state: parsed.state,
@@ -1104,6 +1099,7 @@ fn script_jobs(parsed: ValidatedBuildkiteBuild) -> BuildkiteBuild {
 
 fn script_jobs_ref(parsed: &ValidatedBuildkiteBuild) -> BuildkiteBuild {
     BuildkiteBuild {
+        commit: parsed.commit.clone(),
         number: parsed.number,
         branch: parsed.branch.clone(),
         state: parsed.state.clone(),
@@ -1137,6 +1133,7 @@ fn parse_validated_buildkite_build(output: &str, url: &str) -> Result<ValidatedB
                     id: job["id"].as_str()?.to_owned(),
                     name: job["name"].as_str().map(str::to_owned),
                     step_key: job["step_key"].as_str().map(str::to_owned),
+                    command: job["command"].as_str().map(str::to_owned),
                     agent_name: job["agent"]["name"].as_str().map(str::to_owned),
                     started_at: job["started_at"].as_str().map(str::to_owned),
                     finished_at: job["finished_at"].as_str().map(str::to_owned),
@@ -1178,6 +1175,7 @@ fn parse_validated_buildkite_build(output: &str, url: &str) -> Result<ValidatedB
         })
         .collect();
     Ok(ValidatedBuildkiteBuild {
+        commit: build["commit"].as_str().unwrap_or_default().to_owned(),
         number: build["number"].as_u64().unwrap_or(0),
         branch: build["branch"].as_str().unwrap_or_default().to_owned(),
         state: build["state"].as_str().unwrap_or_default().to_owned(),
@@ -1190,6 +1188,7 @@ fn parse_validated_buildkite_build(output: &str, url: &str) -> Result<ValidatedB
 #[derive(Debug, bon::Builder)]
 #[builder(on(String, into))]
 struct ValidatedBuildkiteBuild {
+    commit: String,
     number: u64,
     branch: String,
     state: String,

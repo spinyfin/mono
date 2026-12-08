@@ -137,8 +137,11 @@ async fn timed_out_builds_are_cached_without_discarding_resolved_siblings() {
 fn head_ci_requires_the_captured_step_and_every_current_shard() {
     let url = "https://buildkite.com/acme/mono/builds/2";
     let build = |jobs: serde_json::Value| {
-        boss_ci_log_reader::parse_buildkite_build(&serde_json::json!({"web_url": url, "jobs": jobs}).to_string(), url)
-            .unwrap()
+        boss_ci_log_reader::parse_buildkite_build(
+            &serde_json::json!({"web_url": url, "commit": "verified-head", "jobs": jobs}).to_string(),
+            url,
+        )
+        .unwrap()
     };
     let job = |id: &str, key: &str, state: &str, exit: i64, retried: bool| {
         serde_json::json!({"type":"script", "id":id, "step_key":key,
@@ -146,22 +149,71 @@ fn head_ci_requires_the_captured_step_and_every_current_shard() {
     };
     let key = "mono/bazel-build-test";
     let passed = job("passed", "bazel-build-test", "passed", 0, false);
-    assert!(super::verify_passed_step(&build(serde_json::json!([passed])), url, key).is_ok());
+    assert!(super::verify_passed_step(&build(serde_json::json!([passed])), url, key, "verified-head").is_ok());
     for state in ["failed", "running", "skipped", "canceled"] {
         let shard = job("other-shard", "bazel-build-test", state, 1, false);
-        assert!(super::verify_passed_step(&build(serde_json::json!([passed, shard])), url, key).is_err());
+        assert!(
+            super::verify_passed_step(&build(serde_json::json!([passed, shard])), url, key, "verified-head").is_err()
+        );
     }
     let old = job("old", "bazel-build-test", "failed", 1, true);
-    assert!(super::verify_passed_step(&build(serde_json::json!([old, passed])), url, key).is_ok());
-    let replacement = job("replacement", "mac-app-build-branch", "passed", 0, false);
-    assert!(super::verify_passed_step(&build(serde_json::json!([replacement])), url, "mono/mac-app-build").is_err());
+    assert!(super::verify_passed_step(&build(serde_json::json!([old, passed])), url, key, "verified-head").is_ok());
+    let mut replacement = job("replacement", "mac-app-build-branch", "passed", 0, false);
+    assert!(
+        super::verify_passed_step(
+            &build(serde_json::json!([replacement])),
+            url,
+            "mono/mac-app-build",
+            "verified-head"
+        )
+        .is_err()
+    );
+    replacement["command"] = "echo 'mac-app-build skipped: no macOS app/installer targets affected.'".into();
+    assert!(
+        super::verify_passed_step(
+            &build(serde_json::json!([replacement])),
+            url,
+            "mono/mac-app-build",
+            "verified-head"
+        )
+        .is_err()
+    );
+    replacement["command"] = ".buildkite/steps/mac-app-build.sh".into();
+    assert!(
+        super::verify_passed_step(
+            &build(serde_json::json!([replacement])),
+            url,
+            "mono/mac-app-build-branch",
+            "verified-head"
+        )
+        .is_ok()
+    );
+    assert!(
+        super::verify_passed_step(
+            &build(serde_json::json!([replacement])),
+            url,
+            "mono/mac-app-build",
+            "verified-head"
+        )
+        .is_ok()
+    );
+    assert!(super::verify_passed_step(&build(serde_json::json!([passed])), url, key, "older-head").is_err());
     assert!(
         super::verify_passed_step(
             &build(serde_json::json!([passed, replacement])),
             &format!("{url}#replacement"),
-            key
+            key,
+            "verified-head"
         )
         .is_err()
     );
-    assert!(super::verify_passed_step(&build(serde_json::json!([passed])), url, "other/bazel-build-test").is_err());
+    assert!(
+        super::verify_passed_step(
+            &build(serde_json::json!([passed])),
+            url,
+            "other/bazel-build-test",
+            "verified-head"
+        )
+        .is_err()
+    );
 }

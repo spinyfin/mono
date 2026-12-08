@@ -14,6 +14,7 @@ struct Github {
     checks: Vec<Value>,
     unavailable: bool,
     job_passed: bool,
+    build_commit: String,
 }
 
 impl Default for Github {
@@ -27,13 +28,18 @@ impl Default for Github {
             checks: vec![],
             unavailable: false,
             job_passed: true,
+            build_commit: "b".repeat(40),
         }
     }
 }
 
 #[async_trait::async_trait]
 impl QueueCiJobVerifier for Github {
-    async fn verify_job(&self, url: &str, job_key: &str) -> Result<()> {
+    async fn verify_job(&self, url: &str, job_key: &str, verified_head_sha: &str) -> Result<()> {
+        ensure!(
+            self.build_commit == verified_head_sha,
+            "Buildkite build commit differs from verified head"
+        );
         assert_eq!(url, "https://buildkite.com/acme/mono/builds/2");
         assert_eq!(job_key, "mono/bazel-build-test");
         ensure!(self.job_passed, "captured step did not pass");
@@ -155,7 +161,7 @@ fn submit(
         None,
         &|_| false,
         ProposalApplyFlags::default(),
-        proof,
+        Ok(proof),
     )
     .unwrap()
     .unwrap()
@@ -198,6 +204,7 @@ async fn missing_stale_wrong_job_or_nonpassing_provider_results_cannot_mint_proo
         "wrong-org",
         "old-main",
         "old-head",
+        "old-build",
         "diverged",
         "unavailable",
         "provider-job-failed",
@@ -210,6 +217,7 @@ async fn missing_stale_wrong_job_or_nonpassing_provider_results_cannot_mint_proo
             "wrong-job" => github.statuses[0]["context"] = "buildkite/mono/checks".into(),
             "wrong-org" => github.statuses[0]["target_url"] = "https://buildkite.com/other/mono/builds/2".into(),
             "old-main" => github.main = "f".repeat(40),
+            "old-build" => github.build_commit = "e".repeat(40),
             "old-head" => github.head = "f".repeat(40),
             "diverged" => github.ancestry = "diverged",
             "unavailable" => github.unavailable = true,
@@ -307,4 +315,62 @@ async fn check_runs_require_success_from_buildkite_and_every_captured_job() {
     );
     let other = json!({"job_key":"mono/mac-app", "target_url":"https://buildkite.com/acme/mono/builds/1"});
     assert!(passing_job_urls(&other, &Github::default().statuses, &[]).is_err());
+}
+
+#[test]
+fn native_and_branch_mac_jobs_use_the_published_native_context() {
+    let statuses = vec![json!({"context":"buildkite/mono/mac-app-build", "state":"success",
+        "target_url":"https://buildkite.com/acme/mono/builds/2"})];
+    for key in ["mono/mac-app-build", "mono/mac-app-build-branch"] {
+        let captured = json!({"job_key":key, "target_url":"https://buildkite.com/acme/mono/builds/1"});
+        assert_eq!(
+            passing_job_urls(&captured, &statuses, &[]).unwrap(),
+            vec!["https://buildkite.com/acme/mono/builds/2"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_ci_probe_preserves_local_diagnostic_and_records_rejection() {
+    let (_dir, db) = crate::test_support::open_db();
+    let (execution, revision, payload) = fixture(&db);
+    let encoded = serde_json::to_string(&payload).unwrap();
+    let github = Github {
+        unavailable: true,
+        ..Default::default()
+    };
+    let error = match db
+        .prepare_queue_ci_success(&execution, &encoded, &github, &github)
+        .await
+    {
+        Err(error) => format!("{error:#}"),
+        Ok(_) => panic!("provider outage must fail the CI probe"),
+    };
+    let outcome = db
+        .submit_worker_proposal_with_verified_ci(
+            SubmitWorkerProposalInput {
+                execution_id: &execution,
+                work_item_id: &revision,
+                kind: ProposalKind::RunDone,
+                payload_json: &encoded,
+                idempotency_key: "probe-failed",
+            },
+            None,
+            &|_| false,
+            ProposalApplyFlags::default(),
+            Err(error.as_str()),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.proposal.state, ProposalState::Rejected);
+    let stored = db
+        .find_worker_proposal_by_idempotency_key(&execution, "probe-failed")
+        .unwrap()
+        .unwrap();
+    let reason = stored.decision_reason.unwrap();
+    assert!(reason.contains("Missing or mismatched declared command"), "{reason}");
+    assert!(
+        reason.contains("Queue CI could not be verified") && reason.contains("provider unavailable"),
+        "{reason}"
+    );
 }

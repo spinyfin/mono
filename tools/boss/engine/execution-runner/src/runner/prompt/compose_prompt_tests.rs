@@ -1770,6 +1770,10 @@ fn merge_queue_brief_names_failure_source_and_requires_rebased_bazel_evidence() 
     let prompt = compose_ci_remediation_fragment(&attempt, Some(true), false, false);
     for required in [
         "Failure source: the failing merge-queue build",
+        "Checks from the old PR head do not verify a repair",
+        "Shared preparation for both verification routes",
+        "contracts containing forbidden `//...` sweeps must use head CI",
+        "For the local-only route, include every failing check",
         "builds/20619",
         "queue-commit",
         "historical-base",

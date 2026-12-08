@@ -11,6 +11,7 @@
 //! the one-time developer setup instructions.
 
 pub mod availability;
+pub mod buildkite_url;
 pub mod check_runs;
 pub mod compare;
 pub mod contents;

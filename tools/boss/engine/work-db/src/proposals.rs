@@ -412,7 +412,7 @@ impl WorkDb {
         pid_is_alive: &dyn Fn(Option<i64>) -> bool,
         flags: ProposalApplyFlags,
     ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
-        self.submit_worker_proposal_with_verified_ci(input, guide, pid_is_alive, flags, None)
+        self.submit_worker_proposal_with_verified_ci(input, guide, pid_is_alive, flags, Ok(None))
     }
 
     /// Submit with an engine-observed CI result, obtained before opening a transaction.
@@ -422,8 +422,12 @@ impl WorkDb {
         guide: Option<&Result<super::review_guide_submission::PreparedGuide>>,
         pid_is_alive: &dyn Fn(Option<i64>) -> bool,
         flags: ProposalApplyFlags,
-        verified_ci: Option<&super::queue_ci_success::VerifiedQueueCi>,
+        ci_probe: std::result::Result<Option<&super::queue_ci_success::VerifiedQueueCi>, &str>,
     ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
+        let (verified_ci, ci_probe_error) = match ci_probe {
+            Ok(proof) => (proof, None),
+            Err(error) => (None, Some(error)),
+        };
         let question_worker = if input.kind == ProposalKind::RunDone {
             let payload: boss_protocol::RunDoneProposalPayload = serde_json::from_str(input.payload_json)?;
             if payload.question.is_some() {
@@ -586,7 +590,10 @@ impl WorkDb {
                     ProposalState::Rejected,
                     None,
                     Some(ProposalDecider::Policy),
-                    Some(reason),
+                    Some(match ci_probe_error {
+                        Some(error) => format!("{reason}\nQueue CI could not be verified: {error}"),
+                        None => reason,
+                    }),
                     Some(now.clone()),
                     None,
                     None,

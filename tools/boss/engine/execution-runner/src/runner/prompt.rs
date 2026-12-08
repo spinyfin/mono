@@ -1969,7 +1969,7 @@ fn compose_queue_ci_fragment(
     detailed: Option<&ci_fix_detailed::RenderedDetailedFailure>,
 ) -> String {
     let mut out = format!(
-        "\n## Merge-queue CI verification\n\nFailure source: the failing merge-queue build, its jobs and logs below. The PR head's checks are not evidence.\n\nPR: {}\nBranch: `{}`\nAttempt: `{}`\nQueue commit: `{}`\n\n### Failing required checks\n\n",
+        "\n## Merge-queue CI verification\n\nFailure source: the failing merge-queue build, its jobs and logs below. Checks from the old PR head do not verify a repair; fresh CI on the rebased head can qualify through the route below.\n\nPR: {}\nBranch: `{}`\nAttempt: `{}`\nQueue commit: `{}`\n\n### Failing required checks\n\n",
         attempt.pr_url,
         attempt.head_branch,
         attempt.id,
@@ -1993,17 +1993,17 @@ fn compose_queue_ci_fragment(
     }
     let (step3, evidence_command, evidence_output) = match bazel_workspace {
         Some(true) => (
-            "3. On that main-rebased tree, use `bazel test` for EVERY failed test target, and `bazel build` for every failed build target. A fast whole-job failure requires the job's FULL build/test invocation and target set from its script, not one isolated test. A job that does not use Bazel (e.g. an `npm ci && npm run build && npm run test` frontend job) is verified by running that job's own npm/pnpm/yarn invocation in full. Include all shards; do not use test filters, suppress tests, or bypass caches. Fix failures and repeat the affected verification. Record each command, output and real exit code. A passing rerun on the old PR branch does not count.",
+            "On that main-rebased tree, use `bazel test` for EVERY failed test target, and `bazel build` for every failed build target. A fast whole-job failure requires the job's FULL build/test invocation and target set from its script, not one isolated test. A job that does not use Bazel (e.g. an `npm ci && npm run build && npm run test` frontend job) is verified by running that job's own npm/pnpm/yarn invocation in full. Include all shards; do not use test filters, suppress tests, or bypass caches. Fix failures and repeat the affected verification. Record each command, output and real exit code. A passing rerun on the old PR branch does not count.",
             "bazel test //path:each_failed_target",
             "<Bazel result summary>",
         ),
         Some(false) => (
-            "3. On that main-rebased tree, re-run each failing job's own documented invocation in full — the captured verification contract (`BOSS_CI_VERIFICATION.json`) when present, otherwise the job's own npm/pnpm/yarn invocation (for example `npm ci && npm run build && npm test`) or `checkleft run` for a lint job. The engine accepts only those commands as evidence; cargo, go, make, and other undocumented invocations are rejected. If a job has no declaration and is not an npm/pnpm/yarn or lint job, use the evidence-unavailable escalation below naming the rejected command. A fast whole-job failure requires that full invocation and its documented target set, not one isolated test. Include all shards; do not use test filters, suppress tests, or bypass caches. Fix failures and repeat the affected verification. Record each command, output and real exit code. A passing rerun on the old PR branch does not count.",
+            "On that main-rebased tree, re-run each failing job's own documented invocation in full — the captured verification contract (`BOSS_CI_VERIFICATION.json`) when present, otherwise the job's own npm/pnpm/yarn invocation (for example `npm ci && npm run build && npm test`) or `checkleft run` for a lint job. The engine accepts only those commands as evidence; cargo, go, make, and other undocumented invocations are rejected. If a job has no declaration and is not an npm/pnpm/yarn or lint job, use the evidence-unavailable escalation below naming the rejected command. A fast whole-job failure requires that full invocation and its documented target set, not one isolated test. Include all shards; do not use test filters, suppress tests, or bypass caches. Fix failures and repeat the affected verification. Record each command, output and real exit code. A passing rerun on the old PR branch does not count.",
             "<the failing job's documented invocation, copied in full>",
             "<command result summary with the real exit code>",
         ),
         None => (
-            "3. On that main-rebased tree, identify the build system on this execution host (`MODULE.bazel`, `WORKSPACE`, `WORKSPACE.bazel` at the workspace root). If Bazel markers are present, use `bazel test` for EVERY failed test target and `bazel build` for every failed build target (a fast whole-job failure requires the job's FULL build/test invocation). If they are not, re-run each failing job's captured verification contract (`BOSS_CI_VERIFICATION.json`) in full; for jobs without a declaration the engine accepts only the job's own npm/pnpm/yarn invocation or `checkleft run` for a lint job. If nothing discoverable matches those, use the evidence-unavailable escalation below. Include all shards; do not use test filters, suppress tests, or bypass caches. Fix failures and repeat the affected verification. Record each command, output and real exit code. A passing rerun on the old PR branch does not count.",
+            "On that main-rebased tree, identify the build system on this execution host (`MODULE.bazel`, `WORKSPACE`, `WORKSPACE.bazel` at the workspace root). If Bazel markers are present, use `bazel test` for EVERY failed test target and `bazel build` for every failed build target (a fast whole-job failure requires the job's FULL build/test invocation). If they are not, re-run each failing job's captured verification contract (`BOSS_CI_VERIFICATION.json`) in full; for jobs without a declaration the engine accepts only the job's own npm/pnpm/yarn invocation or `checkleft run` for a lint job. If nothing discoverable matches those, use the evidence-unavailable escalation below. Include all shards; do not use test filters, suppress tests, or bypass caches. Fix failures and repeat the affected verification. Record each command, output and real exit code. A passing rerun on the old PR branch does not count.",
             "<the command the engine accepts for this job>",
             "<command result summary with the real exit code>",
         ),
@@ -2012,25 +2012,25 @@ fn compose_queue_ci_fragment(
         && detailed.is_some_and(|d| d.has_bazel_targets)
         && !ci_fix_detailed::has_declared_contract(&attempt.failed_checks);
     let step3 = if narrow_bazel_targets {
-        "3. On that main-rebased tree, reproduce only the failing targets named in Detailed failure, using the narrowest set. Use `bazel test` for failed test targets and `bazel build` (with Clippy when applicable) for failed build targets. Do not run full Bazel or Clippy sweeps. For any failing non-Bazel or lint job without a Bazel target (or any job with a declared `BOSS_CI_VERIFICATION.json` contract), still run that job's own invocation (its declared contract command, npm/pnpm/yarn invocation, or `checkleft run` for lint). Include all shards of the named targets and preserve caches. Record each command, output and real exit code. A passing rerun on the old PR branch does not count."
+        "On that main-rebased tree, reproduce only the failing targets named in Detailed failure, using the narrowest set. Use `bazel test` for failed test targets and `bazel build` (with Clippy when applicable) for failed build targets. Do not run full Bazel or Clippy sweeps. For any failing non-Bazel or lint job without a Bazel target, still run that job's own invocation (its declared contract command, npm/pnpm/yarn invocation, or `checkleft run` for lint). Include all shards of the named targets and preserve caches. Record each command, output and real exit code. A passing rerun on the old PR branch does not count."
     } else {
         step3
     };
     out.push_str(crate::work::queue_ci_evidence::EVIDENCE_UNAVAILABLE);
     out.push_str(&format!(
         r#"
-For delivery, choose either exact local verification below or engine-verified head CI. For the CI route, rebase and push the fix onto current origin/main and wait for every captured failed Buildkite job to pass on that exact head. The engine fetches GitHub results and Buildkite step outcomes itself, checks stable job identities and the pushed head's ancestry against current main, and rejects missing, pending, skipped or failed results. Worker-written claims of green CI do not count. If main advances, rebase, push and wait again.
-
-When a captured BOSS_CI_VERIFICATION.json command is a `//...` sweep, use targeted Bazel builds/tests of all failing targets plus touched packages locally, alongside that passing CI job, instead of a forbidden local sweep. Record those targeted runs in the evidence file; exact contract command matching is required only for the local-only route. The CI route may use an empty `runs` array because the same job verifies its complete invocation. Keep queue_sha and queue_base_sha from the original failure. This CI route is for `propose done --outcome delivered`; classification and blocked-outcome handling are unchanged.
-
-For the local-only route before any verdict (including flaky, infra, unfixable or cannot complete):
+Shared preparation for both verification routes:
 
 1. Read the failing queue build's jobs and logs. Record its queue commit and queue base commit. Fetch the queue commit's parents with `gh api repos/<owner>/<repo>/commits/<queue-sha> --jq '.parents[].sha'` and use the build's checkout/merge metadata to identify the base (a batch can contain sibling PRs). This is the historical queue base, distinct from today's main. Fetch statuses at that queue SHA if the build was not captured: `gh api repos/<owner>/<repo>/commits/<queue-sha>/status`; also inspect `/check-runs`.
 2. Run `"$CUBE_BIN" workspace local-rebase --pr <bound-pr-number>` to fetch the actual GitHub remote and rebase onto the PR's actual base branch. Resolve conflicts by integrating both sides. Record the full destination SHA and the final tested head SHA. Preserve published PR bookmarks after rebasing. Do this even if the base is already an ancestor: verify and record that fact.
-{step3}
-4. Run `checkleft run`. Push substantive changes or a changed rebase through `"$CUBE_BIN" pr update` to the existing PR. If the verified head is unchanged, do not make an empty or cosmetic commit: hand that same head to the engine as described below.
+3. Run `bin/checkleft run`. Push substantive changes or a changed rebase through `"$CUBE_BIN" pr update` to the existing PR. If the verified head is unchanged, do not make an empty or cosmetic commit: hand that same head to the engine as described below.
 
-Write a JSON evidence file, for example `/tmp/queue-ci-evidence.json`:
+Choose a verification route after the shared preparation:
+
+- Engine-verified head CI (delivered outcome only): rebase and push onto current origin/main and wait for every captured failed Buildkite job to pass on that exact head. The engine checks provider-reported build commits, real step identities and current main ancestry. Worker-written claims of green CI do not count. If main advances, rebase, push and wait again. When a contract contains a `//...` Bazel or Clippy sweep, use this route: run targeted Bazel builds/tests of all failing targets plus touched packages locally, alongside that passing CI job, instead of a forbidden local sweep. The CI route may use an empty `runs` array because CI verifies the complete invocation.
+- Local-only (also required for classification and blocked outcomes): use this route only when its complete required commands are permitted locally; contracts containing forbidden `//...` sweeps must use head CI for delivery instead. {step3}
+
+For both routes, keep queue_sha and queue_base_sha from the original failure and write a JSON evidence file, for example `/tmp/queue-ci-evidence.json`:
 ```json
 {{
   "main_sha": "<full current origin/main SHA used for rebase>",
@@ -2047,7 +2047,7 @@ Write a JSON evidence file, for example `/tmp/queue-ci-evidence.json`:
   }}]
 }}
 ```
-For a failing lint job (the captured check name's last `/` segment is the Buildkite job label), record `checkleft run` and its output as that job's verification command. Include every failing check name and job URL and every required build/test invocation. Only successful verification of this tree permits a terminal declaration. The engine rejects missing, incomplete, wrong-queue or failing evidence every time; repeating the declaration does not waive the gate. Do not classify from old PR-head checks, hand resubmission back to someone else, or use branch-CI noop/retrigger shortcuts for this queue failure. Delivery may use the engine-verified head CI route above. `engine ci classify` requires `--queue-ci-evidence-file` for every class except `tractable`; `tractable` is metadata and can be recorded before verification.
+For a failing lint job (the captured check name's last `/` segment is the Buildkite job label), record `checkleft run` and its output as that job's verification command. For the local-only route, include every failing check name and job URL and every required build/test invocation; exact contract matching applies only to that route. Only successful verification of this tree permits a terminal declaration. The engine rejects missing, incomplete, wrong-queue or failing evidence every time; repeating the declaration does not waive the gate. Do not classify from old PR-head checks, hand resubmission back to someone else, or use branch-CI noop/retrigger shortcuts for this queue failure. Delivery may use the engine-verified head CI route above. `engine ci classify` requires `--queue-ci-evidence-file` for every class except `tractable`; `tractable` is metadata and can be recorded before verification.
 
 If verification passed but a genuine external blocker prevents recovery, both `"$BOSS_BIN" engine ci mark-failed --attempt-id <attempt> --reason <reason> --queue-ci-evidence-file /tmp/queue-ci-evidence.json` and `"$BOSS_BIN" propose done --outcome blocked --summary <reason> --queue-ci-evidence-file /tmp/queue-ci-evidence.json` require that evidence. State the main SHA, targets and results in the summary too. An unsatisfied gate must stay loud; do not claim completion.
 "#

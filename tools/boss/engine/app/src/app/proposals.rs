@@ -717,7 +717,7 @@ pub(super) async fn submit_for_caller(
         None
     };
 
-    let verified_ci = if kind == ProposalKind::RunDone
+    let ci_probe = if kind == ProposalKind::RunDone
         && !matches!(
             work_db.find_worker_proposal_by_idempotency_key(&caller.execution_id, idempotency_key),
             Ok(Some(_))
@@ -730,14 +730,12 @@ pub(super) async fn submit_for_caller(
                 &boss_engine_merge_poller::queue_ci_contract::ProviderFetcher,
             )
             .await
-            .map_err(|err| {
-                ProposalSubmissionError::validation(vec![ProposalFieldError::new(
-                    "queue_ci_evidence",
-                    format!("Queue CI could not be verified: {err:#}"),
-                )])
-            })?
     } else {
-        None
+        Ok(None)
+    };
+    let (verified_ci, ci_probe_error) = match ci_probe {
+        Ok(proof) => (proof, None),
+        Err(error) => (None, Some(format!("{error:#}"))),
     };
 
     let submission = SubmitWorkerProposalInput {
@@ -770,6 +768,7 @@ pub(super) async fn submit_for_caller(
                 background_coordinator: background_coordinator_enabled,
             },
             verified_ci.as_ref(),
+            ci_probe_error.as_deref(),
         )
     };
 

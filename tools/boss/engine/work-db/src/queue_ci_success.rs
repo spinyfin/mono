@@ -11,7 +11,7 @@ use crate::{CiRemediation, WorkDb, queue_ci_evidence};
 /// Resolve the GitHub result URL back to the provider's stable job identity.
 #[async_trait::async_trait]
 pub trait QueueCiJobVerifier: Send + Sync {
-    async fn verify_job(&self, url: &str, job_key: &str) -> Result<()>;
+    async fn verify_job(&self, url: &str, job_key: &str, verified_head_sha: &str) -> Result<()>;
 }
 
 pub struct VerifiedQueueCi {
@@ -91,9 +91,10 @@ async fn verify(
     verify_refs(&pr, &main, evidence)?;
     let comparison = get(
         github,
-        &format!(
-            "{prefix}/compare/{}...{}",
-            evidence.main_sha, evidence.verified_head_sha
+        &boss_github::compare::gh_compare_endpoint(
+            &format!("{owner}/{repo}"),
+            &evidence.main_sha,
+            &evidence.verified_head_sha,
         ),
     )
     .await?;
@@ -111,8 +112,12 @@ async fn verify(
     );
     for check in captured {
         for url in passing_job_urls(&check, &statuses, &checks)? {
-            jobs.verify_job(url, check["job_key"].as_str().context("missing job key")?)
-                .await?;
+            jobs.verify_job(
+                url,
+                check["job_key"].as_str().context("missing job key")?,
+                &evidence.verified_head_sha,
+            )
+            .await?;
         }
     }
     // A push or main advancement during the lookup invalidates the observation.
@@ -155,29 +160,25 @@ fn verify_refs(pr: &Value, main: &Value, evidence: &QueueCiEvidence) -> Result<(
     Ok(())
 }
 
-fn buildkite_pipeline(url: &str) -> Option<&str> {
-    let path = url.strip_prefix("https://buildkite.com/")?;
-    let (pipeline, build) = path.split_once("/builds/")?;
-    let (org, slug) = pipeline.split_once('/')?;
-    (!org.is_empty() && !slug.is_empty() && !slug.contains('/') && !build.is_empty()).then_some(pipeline)
-}
-
 fn passing_job_urls<'a>(captured: &Value, statuses: &'a [Value], checks: &'a [Value]) -> Result<Vec<&'a str>> {
-    // Declared Buildkite keys are stable across queue and branch builds. A
+    // Map queue steps to the status context published by their head equivalent. A
     // display label or a worker-supplied URL alone cannot identify the job.
     let key = captured["job_key"]
         .as_str()
         .context("CI proof requires a captured stable Buildkite job key")?;
     let source = captured["target_url"]
         .as_str()
-        .and_then(buildkite_pipeline)
+        .and_then(boss_github::buildkite_url::pipeline)
         .context("missing captured Buildkite pipeline")?;
     let (pipeline, _) = key.split_once('/').context("invalid captured job key")?;
     ensure!(
         source.rsplit('/').next() == Some(pipeline),
         "captured job key and pipeline differ"
     );
-    let name = format!("buildkite/{key}");
+    let name = format!(
+        "buildkite/{}",
+        boss_engine_storage_values::ci_contract::head_status_key(key)
+    );
     let matching_statuses: Vec<_> = statuses.iter().filter(|status| status["context"] == name).collect();
     let matching_checks: Vec<_> = checks.iter().filter(|check| check["name"] == name).collect();
     ensure!(
@@ -186,12 +187,19 @@ fn passing_job_urls<'a>(captured: &Value, statuses: &'a [Value], checks: &'a [Va
     );
     ensure!(
         matching_statuses.iter().all(|status| {
-            status["state"] == "success" && status["target_url"].as_str().and_then(buildkite_pipeline) == Some(source)
+            status["state"] == "success"
+                && status["target_url"]
+                    .as_str()
+                    .and_then(boss_github::buildkite_url::pipeline)
+                    == Some(source)
         }) && matching_checks.iter().all(|check| {
             check["status"] == "completed"
                 && check["conclusion"] == "success"
                 && check["app"]["slug"] == "buildkite"
-                && check["details_url"].as_str().and_then(buildkite_pipeline) == Some(source)
+                && check["details_url"]
+                    .as_str()
+                    .and_then(boss_github::buildkite_url::pipeline)
+                    == Some(source)
         }),
         "The same CI job {name} has not passed on the rebased head"
     );
