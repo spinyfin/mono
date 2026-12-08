@@ -12,6 +12,7 @@ mod helpers;
 mod queue_eviction;
 mod rearm;
 mod resolution;
+mod restart;
 mod retire;
 mod revision;
 mod stale_attempt;

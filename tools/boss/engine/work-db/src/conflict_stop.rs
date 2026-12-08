@@ -834,7 +834,9 @@ pub(crate) fn surface_conflict_stop(conn: &rusqlite::Transaction<'_>, attempt_id
     let Some(attempt) = query_conflict_resolution(conn, attempt_id)? else {
         return Ok(());
     };
-    if !matches!(attempt.status.as_str(), "failed" | "abandoned") {
+    if !matches!(attempt.status.as_str(), "failed" | "abandoned")
+        || (attempt.status == "abandoned" && attempt.failure_reason.as_deref() == Some(CONFLICT_RESTART_ORPHAN_REASON))
+    {
         return Ok(());
     }
     let reason = attempt
@@ -882,6 +884,7 @@ fn conflict_stop_missing(conn: &rusqlite::Connection, attempt_id: &str) -> Resul
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM conflict_resolutions cr JOIN tasks t ON t.id = cr.work_item_id
          WHERE cr.id = ?1 AND cr.status IN ('failed', 'abandoned')
+           AND NOT (cr.status = 'abandoned' AND cr.failure_reason IS ?5)
            AND t.pr_url = cr.pr_url AND t.deleted_at IS NULL
            AND t.status IN ('in_review', 'blocked')
            AND (((t.status = 'in_review' OR t.blocked_reason = 'merge_conflict')
@@ -909,6 +912,7 @@ fn conflict_stop_missing(conn: &rusqlite::Connection, attempt_id: &str) -> Resul
             CONFLICT_REMEDIATION_STOPPED_ATTENTION_KIND,
             LOCKFILE_REGENERATION_FAILED_ATTENTION_KIND,
             CONFLICT_WORKSPACE_FAILURE,
+            CONFLICT_RESTART_ORPHAN_REASON,
         ],
         |row| row.get(0),
     )?)

@@ -208,7 +208,8 @@ impl WorkDb {
         // resolve. So is a queue-eviction attempt whose revision could not be
         // created for a transient reason (`revision_create_transient`): no fix was attempted, and
         // counting infrastructure retries would exhaust the budget before
-        // the first real attempt.
+        // the first real attempt. Restart-orphaned inline attempts likewise
+        // did not finish a resolution and must not spend the retry budget.
         let reset_watermark =
             crate::conflict_resume::human_conflict_churn_reset_watermark_on(&tx, &input.work_item_id)?;
         let (reset_created_at, reset_rowid) = reset_watermark.map_or((0, 0), |w| (w.created_at, w.rowid));
@@ -224,6 +225,7 @@ impl WorkDb {
                     AND event_source NOT IN ('speculative_predicted', ?3)
                     AND status != 'deferred'
                     AND deferral_end_reason IS NULL
+                    AND NOT (status = 'abandoned' AND failure_reason IS ?8)
                     AND NOT (event_source = ?4
                              AND status = 'abandoned'
                              AND failure_reason LIKE ?5 || '%')",
@@ -235,6 +237,7 @@ impl WorkDb {
                     crate::REVISION_CREATE_TRANSIENT_REASON,
                     reset_created_at,
                     reset_rowid,
+                    CONFLICT_RESTART_ORPHAN_REASON,
                 ],
                 |row| row.get(0),
             )?;
@@ -1664,7 +1667,9 @@ impl WorkDb {
     /// revision died in a restart on the next detection pass. Terminal
     /// attempts (churn-exhausted, human-owned) are also left alone — a
     /// `blocked_attempt_id` pointing at a terminal row is a legitimate
-    /// resting state, not a wedge.
+    /// resting state, not a wedge. The exception is an already abandoned
+    /// restart orphan: older engines surfaced it as a stop, so recover that
+    /// durable attempt too and close its obsolete attention.
     ///
     /// Safe to run only at startup, before the poller/watch loops spawn:
     /// the mechanical rungs never overlap it, so any matching row is
@@ -1695,10 +1700,12 @@ impl WorkDb {
                    AND t.deleted_at IS NULL
                    AND (
                          cr.id IS NULL
-                      OR (cr.status IN ('pending', 'running') AND cr.revision_task_id IS NULL)
+                      OR (cr.revision_task_id IS NULL
+                          AND (cr.status IN ('pending', 'running')
+                            OR (cr.status = 'abandoned' AND cr.failure_reason = ?1)))
                    )",
             )?;
-            stmt.query_map([], |row| {
+            stmt.query_map([CONFLICT_RESTART_ORPHAN_REASON], |row| {
                 Ok((
                     row.get::<_, String>(0)?,         // work_item_id
                     row.get::<_, String>(1)?,         // product_id
@@ -1755,14 +1762,14 @@ impl WorkDb {
                 tx.execute(
                     "UPDATE conflict_resolutions
                         SET status                    = 'abandoned',
-                            failure_reason            = 'engine_restart_orphaned_ladder_attempt',
+                            failure_reason            = ?3,
                             base_sha_at_trigger       = NULL,
                             resolved_by_rung          = NULL,
                             mechanical_rung_in_flight = NULL,
                             finished_at               = COALESCE(finished_at, ?2)
                       WHERE id = ?1
                         AND status IN ('pending', 'running')",
-                    params![attempt_id, now],
+                    params![attempt_id, now, CONFLICT_RESTART_ORPHAN_REASON],
                 )?;
             }
             // Flip the parent back to in_review + clear the attempt pointer.
@@ -1776,6 +1783,7 @@ impl WorkDb {
                     SET status             = 'in_review',
                         blocked_reason     = NULL,
                         blocked_attempt_id = NULL,
+                        blocked_detail     = NULL,
                         last_status_actor  = 'engine',
                         updated_at         = ?2
                   WHERE id = ?1
@@ -1787,6 +1795,11 @@ impl WorkDb {
             if flipped == 0 {
                 continue;
             }
+            dispatch_helpers::resolve_attention_kind_in_tx(
+                &tx,
+                &work_item_id,
+                CONFLICT_REMEDIATION_STOPPED_ATTENTION_KIND,
+            )?;
             // Clear the side-table merge_conflict signal so the polymorphic
             // clear dispatch doesn't re-fire (mirrors
             // `clear_chore_blocked_merge_conflict`).

@@ -437,6 +437,7 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
                     failure_reason.as_deref(),
                     Some(
                         crate::merge_conflict_merging::SUPERSEDED_STALE_HEAD
+                            | crate::CONFLICT_RESTART_ORPHAN_REASON
                             | "superseded_by_newer_attempt"
                             | "retry_abandoned_still_conflicting"
                     )
