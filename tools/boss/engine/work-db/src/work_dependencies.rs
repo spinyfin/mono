@@ -495,7 +495,7 @@ pub(crate) fn satisfied_same_chain_revision_edge(
     if cycle::any_member(conn, &[dependent_id, prerequisite_id])? {
         return Ok(false);
     }
-    if crate::revision_sequencing::conflict_writer_gate(conn, dependent_id, prerequisite_id)? == Some(true) {
+    if crate::revision_sequencing::progression_rebase_writer_gate(conn, dependent_id, prerequisite_id)? == Some(true) {
         return Ok(false);
     }
     Ok(!crate::is_live_chain_writer(conn, prerequisite_id)?)
