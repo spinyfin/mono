@@ -918,10 +918,6 @@ class AssemblySelectionTest(unittest.TestCase):
             with self.subTest(branch=branch):
                 self.assert_selection(False, BUILDKITE_GITHUB_EVENT='merge_group',
                                       BUILDKITE_BRANCH=branch, BUILDKITE_PULL_REQUEST='false')
-        commands = self.commands(BUILDKITE_GITHUB_EVENT='merge_group',
-                                 BUILDKITE_BRANCH='gh-readonly-queue/main/pr-4407')
-        for command in commands:
-            print('merge-group dry run: bazel ' + ' '.join(command), flush=True)
 
     def test_release_skips_debug_bundle(self):
         for source in ['schedule', 'ui', 'api']:
