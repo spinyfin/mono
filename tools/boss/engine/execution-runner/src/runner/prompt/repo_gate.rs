@@ -32,6 +32,20 @@ fn detected_manifests(workspace_path: &Path) -> Vec<&'static str> {
         .collect()
 }
 
+fn missing_command_blocked_action(
+    worker_signal_seam_enabled: bool,
+    run_done_seam_enabled: bool,
+    named: &str,
+) -> String {
+    if run_done_seam_enabled {
+        format!("call `\"$BOSS_BIN\" propose done --outcome blocked --summary \"<blocker>\"` naming {named}")
+    } else if worker_signal_seam_enabled {
+        format!("call `\"$BOSS_BIN\" propose blocked --reason \"...\"` naming {named} and stop")
+    } else {
+        format!("emit a `[blocked] reason=\"...\"` marker naming {named} and stop")
+    }
+}
+
 /// The pre-push gate for a confirmed non-Bazel repository. `conflict_resolution`
 /// selects the merge-correctness variant, which still requires the repo's
 /// documented compile, type-check AND test commands with exit codes

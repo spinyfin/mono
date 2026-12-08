@@ -1,0 +1,108 @@
+//! When `run_done_proposals_seam` is on, revision prompts must end a
+//! run-ending block through `propose done --outcome blocked` rather than
+//! teaching `propose blocked` then stop.
+
+use super::{
+    ExecutionPromptParams, bazel_workspace, compose_execution_prompt, revision_execution,
+    revision_task_with_created_via, sample_ci_attempt, sample_conflict_attempt,
+};
+
+#[test]
+fn queue_ci_revision_prompt_does_not_teach_live_signal_then_stop_when_run_done_seam_is_on() {
+    let ws = bazel_workspace();
+    let work_item = revision_task_with_created_via(None, "ci-fix:crm_frag_01");
+    let mut attempt = sample_ci_attempt();
+    attempt.failure_kind = Some("merge_queue_rebounce".into());
+    attempt.before_commit_sha = Some("queue-commit".into());
+    let prompt = compose_execution_prompt(
+        ExecutionPromptParams::builder()
+            .review_signal_checks(|_| &[])
+            .execution(&revision_execution("https://github.com/org/repo/pull/77"))
+            .work_item(&work_item)
+            .workspace_path(ws.path())
+            .ci_attempt(&attempt)
+            .pr_template_set(&crate::pr_template::PrTemplateSet::default())
+            .worker_signal_proposals_seam_enabled(true)
+            .run_done_proposals_seam_enabled(true)
+            .build(),
+    );
+    assert!(
+        prompt.contains("## Merge-queue CI verification"),
+        "queue-CI revision must carry the merge-queue fragment:\n{prompt}",
+    );
+    assert!(
+        prompt.contains("propose done --outcome blocked") && prompt.contains("--blocked-command-evidence-file"),
+        "queue-CI revision, run_done seam on: unresolvable failures must end via propose done:\n{prompt}",
+    );
+    assert!(
+        !prompt.contains(
+            "propose blocked --reason \"...\"` naming the failing/timed-out command and its output, and stop"
+        ),
+        "queue-CI revision must not teach propose blocked then stop next to the terminal path:\n{prompt}",
+    );
+    assert!(
+        !prompt.contains("propose blocked --reason \"...\"` naming the failure and stop"),
+        "queue-CI revision must not teach the conflict-gate live-signal-then-stop sentence:\n{prompt}",
+    );
+}
+
+#[test]
+fn conflict_revision_gate_points_at_propose_done_when_run_done_seam_is_on() {
+    let ws = bazel_workspace();
+    let work_item = revision_task_with_created_via(None, "merge-conflict:crz_frag_01");
+    let attempt = sample_conflict_attempt();
+    let prompt = compose_execution_prompt(
+        ExecutionPromptParams::builder()
+            .review_signal_checks(|_| &[])
+            .execution(&revision_execution("https://github.com/org/repo/pull/77"))
+            .work_item(&work_item)
+            .workspace_path(ws.path())
+            .conflict_attempt(&attempt)
+            .pr_template_set(&crate::pr_template::PrTemplateSet::default())
+            .worker_signal_proposals_seam_enabled(true)
+            .run_done_proposals_seam_enabled(true)
+            .build(),
+    );
+    assert!(
+        prompt.contains("propose done --outcome blocked --summary \"<blocker>\"")
+            && prompt.contains("--blocked-command-evidence-file"),
+        "run_done seam on: conflict-resolution gate must end a failed build via propose done:\n{prompt}",
+    );
+    assert!(
+        !prompt.contains(
+            "Do NOT idle waiting on a wedged build; call `\"$BOSS_BIN\" propose blocked --reason \"...\"` naming the failure and stop."
+        ),
+        "run_done seam on: conflict-resolution gate must not teach live-signal-then-stop:\n{prompt}",
+    );
+}
+
+#[test]
+fn revision_directive_steers_blocked_progress_to_propose_done_when_run_done_seam_is_on() {
+    let work_item = revision_task_with_created_via(None, "operator");
+    let prompt = compose_execution_prompt(
+        ExecutionPromptParams::builder()
+            .review_signal_checks(|_| &[])
+            .execution(&revision_execution("https://github.com/org/repo/pull/77"))
+            .work_item(&work_item)
+            .workspace_path(std::path::Path::new("/tmp/workspace"))
+            .pr_template_set(&crate::pr_template::PrTemplateSet::default())
+            .worker_signal_proposals_seam_enabled(true)
+            .run_done_proposals_seam_enabled(true)
+            .build(),
+    );
+    assert!(
+        prompt.contains("\"$BOSS_BIN\" propose done --outcome blocked --summary \"<blocker>\"")
+            && prompt.contains("--blocked-command-evidence-file"),
+        "revision prompt, both seams on: must steer a run-ending block to propose done:\n{prompt}",
+    );
+    assert!(
+        prompt.contains("propose blocked") && prompt.contains("only flags a concern while continuing"),
+        "revision prompt, both seams on: propose blocked remains the live-run flag:\n{prompt}",
+    );
+    assert!(
+        !prompt.contains(
+            "propose blocked --reason \"...\"` naming the failing/timed-out command and its output, and stop"
+        ) && !prompt.contains("propose blocked --reason \"...\"` naming the failure and stop"),
+        "revision prompt, both seams on: must not teach live-signal-then-stop:\n{prompt}",
+    );
+}

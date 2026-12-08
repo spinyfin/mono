@@ -355,7 +355,7 @@ fn run_done_directive(params: &RunDoneParams<'_>) -> String {
      To flag a concern while continuing, {blocked_while_continuing} the blocker and pauses the \
      nudge loop; it does NOT end the run. {terminal_done_sentence}\n\n\
      If a failed infrastructure command prevents required verification, write its exact `command`, \
-     nonzero `exit_code`, and full error `output` to JSON and pass \
+     nonzero `exit_code`, and error `output` (the tail of a long log) to JSON and pass \
      `--blocked-command-evidence-file <path>` to the blocked declaration. Merge-queue verification \
      and review-confirmation gates accept this terminal blocker without claiming recovery or \
      approving findings. Blocked decision requests, including splits and prerequisites, do not \
@@ -489,7 +489,7 @@ fn run_done_directive_slim(params: &RunDoneParams<'_>) -> String {
          To flag a concern while continuing, {blocked_while_continuing} the blocker and pauses the \
          nudge loop; it does NOT end the run. {terminal_done_sentence}\n\n\
      If a failed infrastructure command prevents required verification, write its exact `command`, \
-     nonzero `exit_code`, and full error `output` to JSON and pass \
+     nonzero `exit_code`, and error `output` (the tail of a long log) to JSON and pass \
      `--blocked-command-evidence-file <path>` to the blocked declaration. Merge-queue verification \
      and review-confirmation gates accept this terminal blocker without claiming recovery or \
      approving findings. Blocked decision requests, including splits and prerequisites, do not \
