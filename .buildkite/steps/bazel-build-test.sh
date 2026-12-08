@@ -42,6 +42,13 @@ fi
 
 echo "[bazel-build] ok"
 
+# PRs already ran the suite; merge groups validate combined compilation and
+# Clippy, including test code, without executing the tests a second time.
+if [[ "${BUILDKITE_GITHUB_EVENT:-}" == "merge_group" ]]; then
+  echo "[bazel-test] merge group: build and Clippy passed; skipping test execution"
+  exit 0
+fi
+
 echo "--- [bazel-test] testing"
 
 # Use a fresh directory so an agent checkout cannot report a previous job's BEP.

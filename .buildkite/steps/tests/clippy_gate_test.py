@@ -1,4 +1,5 @@
 """Exercise both CI build gates with Bazel and agent setup stubbed."""
+import itertools
 import os
 from pathlib import Path
 import shutil
@@ -59,6 +60,87 @@ echo 'not-a-label progress line'
 
 
 class ClippyGateTest(unittest.TestCase):
+    def test_merge_group_builds_without_running_tests(self):
+        workspace = Path(os.environ['TEST_SRCDIR']) / os.environ['TEST_WORKSPACE']
+        steps = workspace / '.buildkite/steps'
+        modes = (
+            ('merge_group', 'gh-readonly-queue/main/pr-4408', 'false', 'webhook'),
+            ('pull_request', 'feature', '4408', 'webhook'),
+            ('push', 'main', 'false', 'webhook'),
+            ('', 'feature', 'false', 'ui'),
+            ('', 'main', 'false', 'api'),
+            ('', 'main', 'false', 'schedule'),
+            # A branch name alone must not skip tests on manual/legacy builds.
+            ('', 'gh-readonly-queue/main/pr-4408', 'false', 'api'),
+        )
+        for name, mode, failure in itertools.product(
+                ('bazel-build-test.sh', 'mac-app-build.sh'), modes,
+                ('none', 'build', 'manual', 'test')):
+            event, branch, pr, source = mode
+            with self.subTest(step=name, event=event, branch=branch, failure=failure):
+                with tempfile.TemporaryDirectory() as temp:
+                    root = Path(temp)
+                    for filename in (name, 'clippy-manual-targets.sh', 'boss-release-mode.sh'):
+                        shutil.copyfile(steps / filename, root / filename)
+                    (root / 'ci-env.sh').write_text('''bazel_verify_only() {
+  printf '%s\\n' "$*" >> "$CALLS"
+  local phase="$1"
+  if [[ "$*" == *--output_groups=clippy_checks* ]]; then phase=manual; fi
+  [[ "$phase" != "$FAILURE" ]]
+}
+''')
+                    query = root / 'query'
+                    query.write_text('#!/bin/bash\necho //fixture:manual_rust_test\n')
+                    query.chmod(0o755)
+                    stub = root / 'tools/boss/app-macos/scripts/stub-ghosttykit-xcframework.sh'
+                    stub.parent.mkdir(parents=True)
+                    stub.write_text('#!/bin/bash\nexit 0\n')
+                    stub.chmod(0o755)
+                    for report in ('report-flaky-tests.py', 'upload-failed-test-logs.py'):
+                        (root / report).write_text(
+                            'import os\nfrom pathlib import Path\n'
+                            'Path(os.environ["REPORT"]).touch()\n')
+                    calls = root / 'calls'
+                    report = root / 'report'
+                    env = {key: value for key, value in os.environ.items()
+                           if not key.startswith('BUILDKITE_')}
+                    env.update(BUILDKITE_BRANCH=branch, BUILDKITE_PULL_REQUEST=pr,
+                               BUILDKITE_SOURCE=source, CALLS=str(calls), REPORT=str(report),
+                               FAILURE=failure, CI_REAL_BAZEL=str(query))
+                    if event:
+                        env['BUILDKITE_GITHUB_EVENT'] = event
+                    result = subprocess.run(['bash', str(root / name)], cwd=root,
+                                            env=env, capture_output=True, text=True)
+                    queue = event == 'merge_group'
+                    rust = name == 'bazel-build-test.sh'
+                    failed = (failure == 'build' or (failure == 'manual' and rust)
+                              or (failure == 'test' and not queue))
+                    self.assertEqual(result.returncode != 0, failed,
+                                     result.stdout + result.stderr)
+                    commands = [line.split() for line in calls.read_text().splitlines()]
+                    expected = ['build']
+                    if failure != 'build':
+                        if rust:
+                            expected.append('build')  # Manual-target Clippy.
+                        if not queue and not (rust and failure == 'manual'):
+                            expected += ['test'] if rust or failure == 'test' else ['test', 'test']
+                    self.assertEqual([cmd[0] for cmd in commands], expected)
+                    build = commands[0]
+                    self.assertNotIn('--build_tests_only', build)
+                    targets = [arg for arg in build if arg.startswith(('//', '-//'))]
+                    if rust:
+                        self.assertEqual(targets, ['//...', '-//tools/boss/app-macos/...',
+                                                   '-//tools/boss/installer/...'])
+                        self.assertIn('--output_groups=+clippy_checks', build)
+                        if len(commands) > 1:
+                            self.assertIn('--output_groups=clippy_checks', commands[1])
+                    elif queue:
+                        self.assertEqual(targets, ['//tools/boss/app-macos/...',
+                                                   '//tools/boss/installer/...'])
+                    self.assertEqual(report.exists(), rust and 'test' in expected)
+                    if queue and not failed:
+                        self.assertIn('skipping test execution', result.stdout)
+
     def test_build_and_test_targets_and_failure_propagation(self):
         workspace = Path(os.environ['TEST_SRCDIR']) / os.environ['TEST_WORKSPACE']
         steps = workspace / '.buildkite/steps'
