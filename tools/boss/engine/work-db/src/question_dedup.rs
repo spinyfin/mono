@@ -1014,6 +1014,29 @@ pub(super) fn apply_item_answer_in_tx(
             )?;
             archive_reason = Some("review scope-gate decision recorded".to_owned());
         }
+        (OperatorAnswer::PerItemChoice { choices }, OperatorAnswerType::PerItemChoice { .. })
+            if crate::finding_confirmation::is_per_item_scope_decision(&question.question.answer_type) =>
+        {
+            let outcome = crate::finding_confirmation::apply_per_item_answer_in_tx(
+                pending,
+                tx,
+                crate::finding_confirmation::PerItemScopeAnswerInput::builder()
+                    .task(task)
+                    .question(&question.question)
+                    .proposal_id(proposal_id)
+                    .selected(choices)
+                    .timestamp(&timestamp)
+                    .options(
+                        RestartOptions::new(ctx.now, suppress_start)
+                            .with_background_admission(ctx.background_admission),
+                    )
+                    .attribution(attribution)
+                    .build(),
+            )?;
+            effect.minted_execution = outcome.minted_execution;
+            effect.dispatch_work_item_id = outcome.dispatch_work_item_id;
+            effect.touched_work_item_ids.extend(outcome.touched_work_item_ids);
+        }
         (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. })
             if ctx.disposition == Some(ChoiceDisposition::Park) =>
         {

@@ -677,11 +677,13 @@ fn scope_answer_type(
     let items = ids
         .iter()
         .zip(findings)
-        .map(|(id, finding)| OperatorChoiceItem {
-            id: id.clone(),
-            label: finding.title.trim().to_owned(),
-            file: non_empty(&finding.file),
-            detail: non_empty(&finding.detail),
+        .map(|(id, finding)| {
+            OperatorChoiceItem::builder()
+                .id(id.clone())
+                .label(finding.title.trim().to_owned())
+                .maybe_file(non_empty(&finding.file))
+                .maybe_detail(non_empty(&finding.detail))
+                .build()
         })
         .collect();
     OperatorAnswerType::PerItemChoice {
@@ -691,6 +693,7 @@ fn scope_answer_type(
             CHOICE_OUT_OF_SCOPE.to_owned(),
             CHOICE_FOLLOW_UP.to_owned(),
         ],
+        bulk_labels: Vec::new(),
         subject: Some(subject),
     }
 }
@@ -1702,6 +1705,7 @@ mod tests {
             items,
             choices,
             subject: carried,
+            ..
         } = scope_answer_type(&findings, &ids, subject.clone())
         else {
             panic!("scope decisions are per-item choices");

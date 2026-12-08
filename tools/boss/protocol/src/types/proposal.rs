@@ -1389,6 +1389,13 @@ pub enum OperatorAnswerType {
     PerItemChoice {
         items: Vec<OperatorChoiceItem>,
         choices: Vec<String>,
+        /// Optional one-click bulk labels aligned 1:1 with `choices` (for
+        /// example `"Accept all"` / `"Fix all"`). When present, clients render
+        /// one-click bulk convenience actions for multi-item cards and CLI
+        /// single-choice answers matching either a bulk label or an offered
+        /// choice fold onto every item.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bulk_labels: Vec<String>,
         /// The PR and work item the items belong to, when the engine raised
         /// the decision on their behalf.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1397,11 +1404,19 @@ pub enum OperatorAnswerType {
 }
 
 /// One selectable item on a [`OperatorAnswerType::PerItemChoice`] card.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 #[serde(deny_unknown_fields)]
 pub struct OperatorChoiceItem {
     pub id: String,
     pub label: String,
+    /// Severity badge for a review finding (e.g. `critical`, `high`, `medium`,
+    /// `low`). When set, clients render the finding's `id`, severity, and title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
+    /// Concise one-line summary of the finding, shown inline under the title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
     /// File the item concerns, when it concerns one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
@@ -1409,17 +1424,31 @@ pub struct OperatorChoiceItem {
     /// suggested fix), shown expandable under the label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Worker's checkable evidence for its proposed disposition, collapsed by
+    /// default and expandable on the card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
+    /// Per-item recommendation text grounded in engine evidence, or an explicit
+    /// statement that there is no recommendation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommendation: Option<String>,
+    /// Exact choice string from `choices` when the engine has a directional
+    /// recommendation for this item; `None` when there is no recommendation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_choice: Option<String>,
+    /// Link to the PR's review comment or review report for this finding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+    /// Display text for `source_url` (for example `"Review comment"` or
+    /// `"PR #4315"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
 }
 
 impl OperatorChoiceItem {
     /// An item with only an id and a label.
     pub fn plain(id: impl Into<String>, label: impl Into<String>) -> Self {
-        Self {
-            id: id.into(),
-            label: label.into(),
-            file: None,
-            detail: None,
-        }
+        Self::builder().id(id).label(label).build()
     }
 }
 
@@ -1633,11 +1662,26 @@ impl OperatorAnswerType {
                     return Err("multiple-choice `choices` must match `options` labels in order".into());
                 }
             }
-            Self::PerItemChoice { items, choices, .. } => {
+            Self::PerItemChoice {
+                items,
+                choices,
+                bulk_labels,
+                ..
+            } => {
                 if items.is_empty() {
                     return Err("a per-item choice question needs at least one item".into());
                 }
                 Self::validate_choices(choices)?;
+                if !bulk_labels.is_empty() {
+                    if bulk_labels.len() != choices.len() {
+                        return Err(format!(
+                            "per-item bulk labels ({}) must match the number of choices ({})",
+                            bulk_labels.len(),
+                            choices.len()
+                        ));
+                    }
+                    Self::validate_choices(bulk_labels)?;
+                }
                 for (index, item) in items.iter().enumerate() {
                     if item.id.trim().is_empty() {
                         return Err(format!("item {} has an empty id", index + 1));
@@ -1650,6 +1694,14 @@ impl OperatorAnswerType {
                     }
                     if items[..index].iter().any(|prev| prev.id == item.id) {
                         return Err(format!("item id `{}` is listed more than once", item.id));
+                    }
+                    if let Some(recommended) = &item.recommended_choice
+                        && !choices.contains(recommended)
+                    {
+                        return Err(format!(
+                            "item `{}` recommended_choice `{recommended}` is not one of the offered choices",
+                            item.id
+                        ));
                     }
                 }
             }
@@ -2066,13 +2118,22 @@ mod tests {
         let question = OperatorQuestion {
             text: "Pick".into(),
             answer_type: OperatorAnswerType::PerItemChoice {
-                items: vec![OperatorChoiceItem {
-                    id: "C1".into(),
-                    label: "Title".into(),
-                    file: Some("a.rs".into()),
-                    detail: Some("Why it matters.".into()),
-                }],
+                items: vec![
+                    OperatorChoiceItem::builder()
+                        .id("C1")
+                        .label("Title")
+                        .severity("high")
+                        .summary("One-line finding summary.")
+                        .file("a.rs")
+                        .detail("Why it matters.")
+                        .evidence("Checked a.rs:42.")
+                        .recommendation("No recommendation.")
+                        .source_url("https://github.com/o/r/pull/7#discussion_r1")
+                        .source_label("Review comment")
+                        .build(),
+                ],
                 choices: vec!["In".into(), "Out".into()],
+                bulk_labels: vec!["In all".into(), "Out all".into()],
                 subject: Some(OperatorQuestionSubject {
                     pr_number: Some(7),
                     pr_url: Some("https://github.com/o/r/pull/7".into()),
@@ -2085,6 +2146,9 @@ mod tests {
         let json = serde_json::to_value(&question).unwrap();
         assert_eq!(json["answer_type"]["subject"]["pr_number"], 7);
         assert_eq!(json["answer_type"]["items"][0]["detail"], "Why it matters.");
+        assert_eq!(json["answer_type"]["items"][0]["severity"], "high");
+        assert_eq!(json["answer_type"]["items"][0]["evidence"], "Checked a.rs:42.");
+        assert_eq!(json["answer_type"]["bulk_labels"][0], "In all");
         assert_eq!(serde_json::from_value::<OperatorQuestion>(json).unwrap(), question);
     }
 

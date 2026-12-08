@@ -365,6 +365,7 @@ fn mixed_verdict_files_ordinary_revision_and_one_scope_decision() {
             items,
             choices,
             subject,
+            ..
         } => {
             assert_eq!(
                 subject,

@@ -2,7 +2,10 @@ use super::tests::{dispose, medium_findings, run_done, triggered};
 use super::*;
 use crate::finding_dispositions::tests::fixture_for_review;
 use boss_pr_review::ReviewFindingResolution;
-use boss_protocol::OperatorAnswer;
+use boss_protocol::{
+    FindingDispositionProposalPayload, OperatorAnswer, OperatorAnswerType, OperatorChoiceOption, OperatorQuestion,
+    ProposalKind,
+};
 
 fn resume_execution(db: &WorkDb, task: &str) -> String {
     let id = next_id("exec");
@@ -114,16 +117,27 @@ fn answered_scope_and_mixed_findings_survive_redispatch_and_repeated_proposals()
         }
         let conn = db.connect().unwrap();
         let (owed, titles) = owed_rejections(&conn, &task).unwrap();
-        let question = build_decision_question(&owed, &titles);
+        let subject = resolve_question_subject(&conn, &task).unwrap();
+        let question = build_decision_question(&owed, &titles, subject);
         drop(conn);
         run_done(&db, &task, &execution, RunDoneOutcome::Blocked, Some(question.clone())).unwrap();
         db.record_worker_awaiting_operator_answer(&execution, "needs owner", &question)
             .unwrap();
         let question_id = db.list_operator_questions(&task).unwrap()[0].question.id.clone();
+        let accept_label = if count == 1 { SCOPE_ACCEPT } else { MIXED_ACCEPT };
         db.answer_operator_question(
             &question_id,
-            OperatorAnswer::MultipleChoice {
-                value: if count == 1 { CONFIRM_SCOPE } else { CONFIRM_MIXED }.into(),
+            OperatorAnswer::PerItemChoice {
+                choices: review
+                    .findings
+                    .iter()
+                    .map(|finding| {
+                        (
+                            finding.id.clone().expect("fixture findings have ids"),
+                            accept_label.to_owned(),
+                        )
+                    })
+                    .collect(),
             },
         )
         .unwrap();
@@ -221,7 +235,8 @@ fn pending_scope_does_not_trigger_a_below_majority_rejection_in_either_order() {
         assert_eq!(flags, vec![("f_1".into(), true), ("f_2".into(), false)]);
         let conn = db.connect().unwrap();
         let (owed, titles) = owed_rejections(&conn, &task).unwrap();
-        let question = build_decision_question(&owed, &titles);
+        let subject = resolve_question_subject(&conn, &task).unwrap();
+        let question = build_decision_question(&owed, &titles, subject);
         drop(conn);
         run_done(&db, &task, &execution, RunDoneOutcome::Blocked, Some(question.clone())).unwrap();
         db.record_worker_awaiting_operator_answer(&execution, "needs owner", &question)
@@ -229,8 +244,8 @@ fn pending_scope_does_not_trigger_a_below_majority_rejection_in_either_order() {
         let question = &db.list_operator_questions(&task).unwrap()[0].question;
         db.answer_operator_question(
             &question.id,
-            OperatorAnswer::MultipleChoice {
-                value: CONFIRM_SCOPE.into(),
+            OperatorAnswer::PerItemChoice {
+                choices: BTreeMap::from([("f_1".into(), SCOPE_ACCEPT.into())]),
             },
         )
         .unwrap();
@@ -247,24 +262,51 @@ fn pending_scope_does_not_trigger_a_below_majority_rejection_in_either_order() {
 fn mixed_decision_names_scope_and_rejections_and_renders_clean_details() {
     let mut review = medium_findings(2);
     review.findings[0].required_resolution = Some(ReviewFindingResolution::ScopeDisposition);
+    review.findings[0].detail = "Production calibration snapshot requires live production database metrics.".into();
     review.findings[0].resolution_rationale = Some("Cite mono#3780 and src/lib.rs:42.".into());
     review.findings[1].severity = ReviewFindingSeverity::High;
+    review.findings[1].title = "Add a test for edge case".into();
     let (db, task, execution, _) = fixture_for_review("mixed", &review);
     dispose(&db, &task, &execution, "f_1", FindingDisposition::ScopeDisposition).unwrap();
     dispose(&db, &task, &execution, "f_2", FindingDisposition::RejectedPremise).unwrap();
     let conn = db.connect().unwrap();
     let (owed, titles) = owed_rejections(&conn, &task).unwrap();
-    let question = build_decision_question(&owed, &titles);
-    assert!(question.text.contains("scope dispositions") && question.text.contains("wrongly raised"));
-    assert!(matches_choices(&question, (CONFIRM_MIXED, REJECT_MIXED)));
-    assert!(question.explanation.contains("Scope dispositions:\n- f_1 [medium] Finding 1 (scope_disposition, round 2)\n  Finding: Detail.\n  Evidence:"), "{}", question.explanation);
+    let subject = resolve_question_subject(&conn, &task).unwrap();
+    let question = build_decision_question(&owed, &titles, subject);
+    assert!(question.text.contains("leave 1 finding(s) out of this PR"));
+    assert!(question.text.contains("confirm 1 other finding(s) were wrongly raised"));
+    let OperatorAnswerType::PerItemChoice { items, choices, .. } = &question.answer_type else {
+        panic!(
+            "mixed owed findings must be a per-item card, got {:?}",
+            question.answer_type
+        );
+    };
+    assert_eq!(choices, &[MIXED_ACCEPT, SCOPE_FIX]);
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].id, "f_1");
+    assert_eq!(items[0].detail.as_deref(), Some("Proposed as deferred scope."));
     assert!(
-        question.explanation.contains(
-            "Rejected findings:\n- f_2 [high] Finding 2 (rejected_premise, round 2)\n  Finding: Detail.\n  Evidence:"
-        ),
-        "{}",
-        question.explanation
+        items[0]
+            .summary
+            .as_deref()
+            .is_some_and(|s| s.starts_with("Proposed deferral: ")),
+        "{:?}",
+        items[0].summary
     );
+    assert_eq!(items[0].recommended_choice.as_deref(), Some(MIXED_ACCEPT));
+    assert_eq!(items[1].id, "f_2");
+    assert_eq!(items[1].detail.as_deref(), Some("Rejected as rejected_premise."));
+    assert!(
+        items[1]
+            .summary
+            .as_deref()
+            .is_some_and(|s| s.starts_with("Rejected (rejected_premise): ")),
+        "{:?}",
+        items[1].summary
+    );
+    assert_eq!(items[1].recommendation.as_deref(), Some("No recommendation."));
+    assert_eq!(items[1].recommended_choice, None);
+    assert!(question.explanation.contains("records it as deferred scope"));
     assert!(!question.explanation.contains("**Finding id:**"));
     assert!(!question.explanation.contains("Review summary"));
 }
@@ -308,8 +350,41 @@ fn scope_capture_fixture_is_generated_from_the_decision() {
         "### [medium] Missing empty-input coverage\n**Finding id:** `C2`\n**File:** `src/parser.rs`\n\nAdd a test for the empty-input branch in src/parser.rs.\n\n**Review summary:** Summary must not appear.",
     );
     let titles = findings.into_iter().map(|f| (f.id.clone(), f)).collect();
-    let decision = build_decision_question(&owed, &titles);
-    assert!(decision.explanation.ends_with("- C2 [medium] Missing empty-input coverage (scope_disposition, round 1)\n  Finding: Add a test for the empty-input branch in src/parser.rs.\n  Evidence: The parser changes are handled separately in mono#4200, src/parser.rs:42."));
+    let decision = build_decision_question(
+        &owed,
+        &titles,
+        Some(OperatorQuestionSubject {
+            pr_number: Some(4200),
+            pr_url: Some("https://github.com/spinyfin/mono/pull/4200".into()),
+            work_item_id: Some("rev_1".into()),
+            work_item_name: Some("PR review revision".into()),
+        }),
+    );
+    let OperatorAnswerType::PerItemChoice {
+        items,
+        choices,
+        bulk_labels,
+        ..
+    } = &decision.answer_type
+    else {
+        panic!("expected structured per-item scope decision");
+    };
+    assert_eq!(choices, &[SCOPE_ACCEPT, SCOPE_FIX]);
+    assert_eq!(bulk_labels, &[SCOPE_BULK_ACCEPT_ALL, SCOPE_BULK_FIX_ALL]);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].id, "C2");
+    assert_eq!(items[0].severity.as_deref(), Some("medium"));
+    assert_eq!(items[0].label, "Missing empty-input coverage");
+    assert_eq!(
+        items[0].summary.as_deref(),
+        Some("Add a test for the empty-input branch in src/parser.rs.")
+    );
+    assert_eq!(
+        items[0].evidence.as_deref(),
+        Some("The parser changes are handled separately in mono#4200, src/parser.rs:42.")
+    );
+    assert_eq!(items[0].recommended_choice.as_deref(), Some(SCOPE_FIX));
+    assert!(!decision.explanation.contains("Summary must not appear"));
     if let Ok(dir) = std::env::var("TEST_UNDECLARED_OUTPUTS_DIR") {
         std::fs::write(
             std::path::Path::new(&dir).join("scope-decision.json"),
@@ -422,7 +497,7 @@ fn owner_decisions_refuse_overturned_and_different_dispositions_on_retry() {
             dispose(&db, &task, &execution, "f_1", FindingDisposition::AlreadyHandled).unwrap();
             let conn = db.connect().unwrap();
             let (owed, titles) = owed_rejections(&conn, &task).unwrap();
-            let question = build_decision_question(&owed, &titles);
+            let question = build_decision_question(&owed, &titles, None);
             drop(conn);
             run_done(&db, &task, &execution, RunDoneOutcome::Blocked, Some(question.clone())).unwrap();
             db.record_worker_awaiting_operator_answer(&execution, "needs owner", &question)
@@ -496,4 +571,192 @@ fn upgrade_does_not_bind_an_ambiguous_legacy_finding() {
         })
         .unwrap();
     assert_eq!(snapshot, None, "ambiguous content cannot identify the owner's finding");
+}
+
+#[test]
+fn mixed_scope_and_rejection_answers_independently_and_records_deferral() {
+    let mut review = medium_findings(2);
+    review.findings[0].required_resolution = Some(ReviewFindingResolution::ScopeDisposition);
+    review.findings[0].resolution_rationale = Some("Cite mono#3780 and src/lib.rs:42.".into());
+    review.findings[1].severity = ReviewFindingSeverity::High;
+    let (db, task, execution, _) = fixture_for_review("mixed-per-item", &review);
+    dispose(&db, &task, &execution, "f_1", FindingDisposition::ScopeDisposition).unwrap();
+    dispose(&db, &task, &execution, "f_2", FindingDisposition::RejectedPremise).unwrap();
+    let conn = db.connect().unwrap();
+    let (owed, titles) = owed_rejections(&conn, &task).unwrap();
+    let subject = resolve_question_subject(&conn, &task).unwrap();
+    let question = build_decision_question(&owed, &titles, subject);
+    drop(conn);
+    run_done(&db, &task, &execution, RunDoneOutcome::Blocked, Some(question.clone())).unwrap();
+    db.record_worker_awaiting_operator_answer(&execution, "needs owner", &question)
+        .unwrap();
+    let stored = &db.list_operator_questions(&task).unwrap()[0].question;
+    let OperatorAnswerType::PerItemChoice { items, .. } = &stored.answer_type else {
+        panic!("expected per-item mixed card, got {:?}", stored.answer_type);
+    };
+    assert_eq!(items.len(), 2);
+    db.answer_operator_question(
+        &stored.id,
+        OperatorAnswer::PerItemChoice {
+            choices: BTreeMap::from([("f_1".into(), MIXED_ACCEPT.into()), ("f_2".into(), SCOPE_FIX.into())]),
+        },
+    )
+    .unwrap();
+    let rows = db.list_finding_dispositions_for_work_item(&task).unwrap();
+    let scope = rows.iter().find(|r| r.finding_id == "f_1").unwrap();
+    let rejection = rows.iter().find(|r| r.finding_id == "f_2").unwrap();
+    assert_eq!(scope.owner_answer.as_deref(), Some(ANSWER_CONFIRMED));
+    assert_eq!(rejection.owner_answer.as_deref(), Some(ANSWER_OVERTURNED));
+    let task_row = query_task(&db.connect().unwrap(), &task).unwrap().unwrap();
+    assert_eq!(task_row.status, TaskStatus::Todo);
+    let (_, required_section) = task_row
+        .description
+        .split_once("### Required to fix in this PR (in scope)")
+        .expect("rejected-only continuation must list findings to fix");
+    let (only_required, accepted_section) = required_section
+        .split_once("### Accepted as deferred scope")
+        .expect("accepted-deferred section missing");
+    assert!(only_required.contains("f_2"), "{only_required}");
+    assert!(!only_required.contains("f_1"), "{only_required}");
+    assert!(accepted_section.contains("f_1"), "{accepted_section}");
+    let deferred = db
+        .list_open_deferred_scope_attentions_for_product(&task_row.product_id)
+        .unwrap();
+    assert_eq!(deferred.len(), 1, "only the accepted scope finding is deferred");
+    assert!(deferred[0].item.title.contains("f_1"));
+}
+
+#[test]
+fn duplicate_scope_rows_coalesce_to_one_item_and_one_deferral() {
+    let mut review = medium_findings(1);
+    review.findings[0].required_resolution = Some(ReviewFindingResolution::ScopeDisposition);
+    review.findings[0].resolution_rationale = Some("Cite mono#3780 and src/lib.rs:42.".into());
+    let (db, task, execution, _) = fixture_for_review("dup-scope", &review);
+    dispose(&db, &task, &execution, "f_1", FindingDisposition::ScopeDisposition).unwrap();
+    let payload = serde_json::to_string(&FindingDispositionProposalPayload {
+        finding_id: "f_1".into(),
+        disposition: FindingDisposition::ScopeDisposition,
+        evidence: "`git log` shows mono#3780 landed the hunk at src/lib.rs:42 (second proposal).".into(),
+    })
+    .unwrap();
+    db.submit_worker_proposal(SubmitWorkerProposalInput {
+        execution_id: &execution,
+        work_item_id: &task,
+        kind: ProposalKind::FindingDisposition,
+        payload_json: &payload,
+        idempotency_key: "dispose-f_1-scope_disposition-again",
+    })
+    .unwrap()
+    .unwrap();
+    let rows = db.list_finding_dispositions_for_work_item(&task).unwrap();
+    assert_eq!(rows.len(), 2, "two proposal keys must produce two rows");
+    let conn = db.connect().unwrap();
+    let (owed, titles) = owed_rejections(&conn, &task).unwrap();
+    let subject = resolve_question_subject(&conn, &task).unwrap();
+    let question = build_decision_question(&owed, &titles, subject);
+    drop(conn);
+    let OperatorAnswerType::PerItemChoice { items, .. } = &question.answer_type else {
+        panic!("expected coalesced per-item card, got {:?}", question.answer_type);
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].id, "f_1");
+    assert!(
+        items[0]
+            .evidence
+            .as_deref()
+            .is_some_and(|e| e.contains("second proposal")),
+        "latest evidence must win: {:?}",
+        items[0].evidence
+    );
+    run_done(&db, &task, &execution, RunDoneOutcome::Blocked, Some(question.clone())).unwrap();
+    db.record_worker_awaiting_operator_answer(&execution, "needs owner", &question)
+        .unwrap();
+    let stored = &db.list_operator_questions(&task).unwrap()[0];
+    db.answer_operator_question(
+        &stored.question.id,
+        OperatorAnswer::PerItemChoice {
+            choices: BTreeMap::from([("f_1".into(), SCOPE_ACCEPT.into())]),
+        },
+    )
+    .unwrap();
+    let rows = db.list_finding_dispositions_for_work_item(&task).unwrap();
+    assert!(
+        rows.iter()
+            .all(|row| row.owner_answer.as_deref() == Some(ANSWER_CONFIRMED))
+    );
+    let task_row = query_task(&db.connect().unwrap(), &task).unwrap().unwrap();
+    let deferred = db
+        .list_open_deferred_scope_attentions_for_product(&task_row.product_id)
+        .unwrap();
+    assert_eq!(deferred.len(), 1, "one finding must produce one deferral");
+}
+
+#[test]
+fn legacy_multiple_choice_scope_card_still_records_each_label() {
+    for recovered in [false, true] {
+        for choice in [LEGACY_CONFIRM_SCOPE, LEGACY_REJECT_SCOPE] {
+            let mut review = medium_findings(1);
+            review.findings[0].required_resolution = Some(ReviewFindingResolution::ScopeDisposition);
+            review.findings[0].resolution_rationale = Some("Cite mono#3780 and src/lib.rs:42.".into());
+            let (db, task, execution, _) = fixture_for_review("legacy-mc", &review);
+            dispose(&db, &task, &execution, "f_1", FindingDisposition::ScopeDisposition).unwrap();
+            let question = OperatorQuestion {
+                text: "Decide whether to leave finding f_1 (medium) out of this PR?".into(),
+                answer_type: OperatorAnswerType::multiple_choice(vec![
+                    OperatorChoiceOption::resume(LEGACY_CONFIRM_SCOPE),
+                    OperatorChoiceOption::resume(LEGACY_REJECT_SCOPE),
+                ]),
+                explanation: "Context:\nLegacy scope card.".into(),
+            };
+            let question_json = serde_json::to_string(&question).unwrap();
+            let proposal_id = if recovered {
+                RECOVERED_REVIEW_PROPOSAL
+            } else {
+                "legacy-scope-proposal"
+            };
+            let conn = db.connect().unwrap();
+            if recovered {
+                conn.execute(
+                    "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+                    [&execution],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO operator_questions (id, work_item_id, execution_id, proposal_id, question_json, status, created_at)
+                 VALUES ('legacy-q', ?1, ?2, ?3, ?4, 'open', ?5)",
+                params![task, execution, proposal_id, question_json, now_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE pr_review_finding_dispositions SET confirmation_question_id = 'legacy-q' WHERE work_item_id = ?1",
+                [&task],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer', autostart = 0 WHERE id = ?1",
+                [&task],
+            )
+            .unwrap();
+            drop(conn);
+            db.answer_operator_question("legacy-q", OperatorAnswer::MultipleChoice { value: choice.into() })
+                .unwrap();
+            let row = &db.list_finding_dispositions_for_work_item(&task).unwrap()[0];
+            assert_eq!(
+                row.owner_answer.as_deref(),
+                Some(if choice == LEGACY_CONFIRM_SCOPE {
+                    ANSWER_CONFIRMED
+                } else {
+                    ANSWER_OVERTURNED
+                })
+            );
+            let status = query_task(&db.connect().unwrap(), &task).unwrap().unwrap().status;
+            let expected = if recovered && choice == LEGACY_CONFIRM_SCOPE {
+                TaskStatus::InReview
+            } else {
+                TaskStatus::Todo
+            };
+            assert_eq!(status, expected, "recovered={recovered} choice={choice}");
+        }
+    }
 }

@@ -67,6 +67,52 @@ enum BossOperatorQuestionCapture {
         )
     }
 
+    static func scopeDispositionTwoFindingQuestion() -> OperatorQuestionPresentation {
+        let choices = ["Accept: leave out of this PR", "Fix in this PR"]
+        return OperatorQuestionPresentation(
+            questionID: "scope-disposition-two-findings",
+            text: "Decide whether to leave 2 review findings out of this PR?",
+            explanation: "The revision proposes leaving the listed review findings out of this PR. Accepting a finding records it as deferred scope with the worker's evidence; requiring a fix resumes this revision with only the rejected findings in scope.",
+            askedAt: "2026-12-06T12:00:00Z",
+            answerInFlight: false,
+            errorMessage: nil,
+            choices: choices,
+            choiceItems: [
+                OperatorChoiceItem(
+                    id: "C2",
+                    label: "Full-stack gaps (coordinator RPC routing, dispatcher/ACP turn, real-turn usage) described only in prose, no engine deferral",
+                    severity: "high",
+                    summary: "Integration tests skip coordinator RPC routing and real ACP turn execution; wire tests or record an engine deferral.",
+                    file: "tools/boss/engine/core/src/coordinator.rs",
+                    evidence: "Coordinator RPC routing harness is partial at tools/boss/engine/core/src/coordinator.rs:42; gaps were described in prose in the PR body.",
+                    recommendation: "Automatable in this PR.",
+                    recommendedChoice: choices[1],
+                    sourceURL: "https://github.com/spinyfin/mono/pull/4315",
+                    sourceLabel: "PR #4315 review"
+                ),
+                OperatorChoiceItem(
+                    id: "C3",
+                    label: "Production calibration snapshot not performed and not recorded as an engine deferral",
+                    severity: "high",
+                    summary: "Production calibration snapshot requires live production database metrics that cannot be run in this sandbox.",
+                    file: "tools/boss/docs/calibration.md",
+                    evidence: "Sandbox has no production DB access; snapshot must be run against production after merge.",
+                    recommendation: "Worker cannot do this: requires production data.",
+                    recommendedChoice: choices[0],
+                    sourceURL: "https://github.com/spinyfin/mono/pull/4315#discussion_r987654",
+                    sourceLabel: "Review comment"
+                ),
+            ],
+            bulkLabels: ["Accept all", "Fix all"],
+            subject: OperatorQuestionSubject(
+                prNumber: 4315,
+                prURL: "https://github.com/spinyfin/mono/pull/4315",
+                workItemID: "rev_4315",
+                workItemName: "PR #4315 review findings"
+            )
+        )
+    }
+
     static func confirmationExampleQuestion(after: Bool) -> OperatorQuestionPresentation {
         OperatorQuestionPresentation(
             questionID: after ? "confirm-after" : "confirm-before",
@@ -242,6 +288,8 @@ enum BossOperatorQuestionCapture {
                     WorkBoardCardOperatorQuestion(slice: .init(presentation: scopeExampleQuestion(after: true)))
                     Text("Confirmation after").font(.title2.bold()).padding(.top)
                     WorkBoardCardOperatorQuestion(slice: .init(presentation: confirmationExampleQuestion(after: true)))
+                    Text("Scope disposition (2 findings)").font(.title2.bold()).padding(.top)
+                    WorkBoardCardOperatorQuestion(slice: .init(presentation: scopeDispositionTwoFindingQuestion()))
                 }.frame(width: 460)
             }
         }

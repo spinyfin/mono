@@ -68,16 +68,7 @@ struct OperatorQuestionBody: View {
                 OperatorQuestionSubjectHeader(subject: subject, onOpenWorkItem: onOpenWorkItem)
             }
             if let explanation = FindingDecisionExplanation(question.explanation, choices: question.choices) {
-                Text(question.text)
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .multilineTextAlignment(.leading)
-                    .lineLimit(OperatorQuestionPresentation.inlineLineLimit)
-                    .truncationMode(.tail)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .help(question.text)
-                    .accessibilityIdentifier("operator-question-text")
+                cardQuestionText
                 FindingDecisionContent(explanation: explanation)
             } else if let explanation = OperatorQuestionExplanation(question.explanation, optionLabels: question.optionLabels, choices: question.choices) {
                 OperatorQuestionDecisionContent(question: question.text, explanation: explanation)
@@ -85,16 +76,7 @@ struct OperatorQuestionBody: View {
                 // Three lines inline; the whole text is in the tooltip and the
                 // "Why?" popover. Validation caps a question at 500 characters
                 // so the inline rendering is the common case.
-                Text(question.text)
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .multilineTextAlignment(.leading)
-                    .lineLimit(OperatorQuestionPresentation.inlineLineLimit)
-                    .truncationMode(.tail)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .help(question.text)
-                    .accessibilityIdentifier("operator-question-text")
+                cardQuestionText
             }
 
             if let provenance = question.provenance {
@@ -129,20 +111,49 @@ struct OperatorQuestionBody: View {
             // Every item shows all of its choices as buttons, with the chosen
             // one marked — never a drop-down, so the options are visible
             // without opening anything. A single item answers on the click;
-            // several are collected and sent together with Submit.
+            // several are collected and sent together with Submit (or one-click
+            // bulk convenience buttons when the engine supplies `bulkLabels`).
             let showsSubmit = itemAnswers.showsSubmit(question)
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(question.choiceItems, id: \.id) { item in
-                    VStack(alignment: .leading, spacing: 4) {
+                    let itemBlock = VStack(alignment: .leading, spacing: 5) {
                         OperatorQuestionItemRow(item: item, subject: question.subject, choices: question.choices)
                         OperatorQuestionItemChoiceButtons(
                             itemID: item.id,
                             choices: question.choices,
                             selection: itemAnswers.selections[item.id],
-                            recommendation: FindingDecisionExplanation(item.detail ?? "", choices: question.choices)
+                            recommendation: FindingDecisionExplanation(item.detail ?? "", choices: question.choices),
+                            recommendedChoice: item.recommendedChoice
                         ) { choice in
                             itemAnswers.select(item.id, choice: choice, question: question, onAnswer: onAnswer)
                         }
+                    }
+                    if item.severity != nil {
+                        itemBlock
+                            .padding(8)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .fill(Color.secondary.opacity(0.06))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .strokeBorder(Color.secondary.opacity(0.18), lineWidth: 1)
+                            )
+                    } else {
+                        itemBlock
+                    }
+                }
+                if showsSubmit, question.bulkLabels.count == question.choices.count {
+                    HStack(spacing: 6) {
+                        ForEach(Array(zip(question.bulkLabels, question.choices).enumerated()), id: \.offset) { index, pair in
+                            Button(pair.0) {
+                                itemAnswers.selectAll(pair.1, question: question, onAnswer: onAnswer)
+                            }
+                            .buttonStyle(.bordered)
+                            .help("Choose \"\(pair.1)\" for all \(question.choiceItems.count) items")
+                            .accessibilityIdentifier("operator-question-bulk-\(index)")
+                        }
+                        Spacer(minLength: 0)
                     }
                 }
                 HStack(spacing: 8) {
@@ -197,6 +208,22 @@ struct OperatorQuestionBody: View {
             .controlSize(.small)
             .disabled(question.answerInFlight)
         }
+    }
+
+    /// Card-level prompt. When each finding has its own question, this is
+    /// supporting context and the per-finding label is the headline.
+    private var cardQuestionText: some View {
+        let perFinding = !question.choiceItems.isEmpty
+        return Text(question.text)
+            .font(perFinding ? .caption : .callout.weight(.medium))
+            .foregroundStyle(perFinding ? .secondary : .primary)
+            .multilineTextAlignment(.leading)
+            .lineLimit(OperatorQuestionPresentation.inlineLineLimit)
+            .truncationMode(.tail)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .help(question.text)
+            .accessibilityIdentifier("operator-question-text")
     }
 
     private var dismissButton: some View {

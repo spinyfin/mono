@@ -49,25 +49,101 @@ struct OperatorQuestionSubjectHeader: View {
     }
 }
 
-/// One item of a per-item card: the plain-language summary, the file it
-/// concerns as a link to the PR head, and the reviewer's detail behind a
-/// disclosure.
+/// One item of a per-item card: either a plain scope-gate item (plain-language
+/// summary, file link, and expandable detail) or a structured finding item
+/// (finding id, severity badge, title, one-line summary, file + review link,
+/// per-finding recommendation, and worker evidence collapsed by default).
 struct OperatorQuestionItemRow: View {
     let item: OperatorChoiceItem
     let subject: OperatorQuestionSubject?
     var choices: [String] = []
     @State private var showingDetail = false
+    @State private var showingEvidence = false
 
     var body: some View {
         let explanation = item.detail.flatMap { FindingDecisionExplanation($0, choices: choices) }
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 6) {
+            if let severity = item.severity {
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    Text(item.id)
+                        .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(RoundedRectangle(cornerRadius: 4).fill(Color.secondary.opacity(0.16)))
+                        .accessibilityIdentifier("operator-question-item-id-\(item.id)")
+                    Text(severity.uppercased())
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Self.severityColor(severity))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(RoundedRectangle(cornerRadius: 4).fill(Self.severityColor(severity).opacity(0.14)))
+                        .accessibilityIdentifier("operator-question-item-severity-\(item.id)")
+                }
+            }
+            // The per-finding question is the decision this row is asking;
+            // keep it larger than the card's generic heading so it is what is read first.
             Text(item.label)
-                .font(.caption.weight(.medium))
+                .font(.headline)
                 .foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityAddTraits(.isHeader)
                 .accessibilityIdentifier("operator-question-item-label-\(item.id)")
-            if let file = item.file {
-                fileView(file)
+            if let summary = item.summary {
+                Text(summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("operator-question-item-summary-\(item.id)")
+            }
+            if item.file != nil || item.sourceURL != nil {
+                HStack(spacing: 8) {
+                    if let file = item.file {
+                        fileView(file)
+                    }
+                    if let sourceURL = item.sourceURL, let url = URL(string: sourceURL) {
+                        Link(destination: url) {
+                            Label(item.sourceLabel ?? "Review report", systemImage: "doc.text.magnifyingglass")
+                                .font(.caption)
+                                .lineLimit(1)
+                        }
+                        .help("Open the review comment or PR report for \(item.id)")
+                        .accessibilityIdentifier("operator-question-item-source-\(item.id)")
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+            if let recommendation = item.recommendation {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    if item.recommendedChoice != nil {
+                        Image(systemName: "star.fill")
+                            .font(.caption2)
+                            .foregroundStyle(Color.accentColor)
+                            .accessibilityHidden(true)
+                        Text("\(Text("Recommendation: ").bold())\(recommendation)")
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                    } else {
+                        Text(recommendation)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("operator-question-item-recommendation-\(item.id)")
+            }
+            if let evidence = item.evidence {
+                DisclosureGroup("Worker evidence", isExpanded: $showingEvidence) {
+                    Text(evidence)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityIdentifier("operator-question-item-evidence-\(item.id)")
+                }
+                .font(.caption)
+                .accessibilityIdentifier("operator-question-item-evidence-toggle-\(item.id)")
             }
             if let explanation {
                 FindingDecisionContent(explanation: explanation)
@@ -84,6 +160,15 @@ struct OperatorQuestionItemRow: View {
                 .font(.caption)
                 .accessibilityIdentifier("operator-question-item-details-\(item.id)")
             }
+        }
+    }
+
+    private static func severityColor(_ severity: String) -> Color {
+        switch severity.lowercased() {
+        case "critical": return .red
+        case "high": return .orange
+        case "medium": return .yellow
+        default: return .secondary
         }
     }
 
@@ -118,22 +203,35 @@ struct OperatorQuestionItemChoiceButtons: View {
     let choices: [String]
     let selection: String?
     var recommendation: FindingDecisionExplanation? = nil
+    var recommendedChoice: String? = nil
     let onSelect: (String) -> Void
 
     var body: some View {
+        let effectiveRecommended = recommendedChoice ?? recommendation?.choice
         VStack(alignment: .leading, spacing: 4) {
             ForEach(Array(choices.enumerated()), id: \.offset) { index, choice in
                 let selected = selection == choice
+                let isRecommended = effectiveRecommended == choice
                 Button {
                     onSelect(choice)
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                             .accessibilityHidden(true)
-                        FindingRecommendationLabel(choice: choice, recommendation: recommendation)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(choice)
+                            if isRecommended {
+                                Label("Recommended", systemImage: "star.fill")
+                                    .font(.caption2.bold())
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                        }
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
-                .buttonStyle(ChoiceButtonStyle(selected: selected, recommended: recommendation?.choice == choice))
+                .buttonStyle(ChoiceButtonStyle(selected: selected, recommended: isRecommended))
                 .help(choice)
                 .accessibilityAddTraits(selected ? .isSelected : [])
                 .accessibilityIdentifier("operator-question-item-\(itemID)-choice-\(index)")
@@ -200,5 +298,18 @@ struct OperatorItemAnswerState {
     func submit(_ question: OperatorQuestionPresentation, onAnswer: ((OperatorAnswer) -> Void)?) {
         guard canSubmit(question) else { return }
         onAnswer?(.perItemChoice(selections))
+    }
+
+    /// One-click bulk convenience action: assign `choice` to every item and submit immediately.
+    mutating func selectAll(_ choice: String, question: OperatorQuestionPresentation,
+                            onAnswer: ((OperatorAnswer) -> Void)?) {
+        guard !question.answerInFlight, !question.choiceItems.isEmpty,
+              question.choices.contains(choice) else { return }
+        var all: [String: String] = [:]
+        for item in question.choiceItems {
+            all[item.id] = choice
+        }
+        selections = all
+        onAnswer?(.perItemChoice(all))
     }
 }
