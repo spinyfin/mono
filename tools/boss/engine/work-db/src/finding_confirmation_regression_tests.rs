@@ -274,7 +274,10 @@ fn mixed_decision_names_scope_and_rejections_and_renders_clean_details() {
     let (owed, titles) = owed_rejections(&conn, &task).unwrap();
     let subject = resolve_question_subject(&conn, &task).unwrap();
     let question = build_decision_question(&owed, &titles, subject);
-    assert!(question.text.contains("Finding 1") && question.text.contains("Finding 2"));
+    assert_eq!(
+        question.text,
+        "Proceed on #42 without these changes: Finding 1; Add a test for edge case?"
+    );
     let OperatorAnswerType::PerItemChoice { items, choices, .. } = &question.answer_type else {
         panic!(
             "mixed owed findings must be a per-item card, got {:?}",

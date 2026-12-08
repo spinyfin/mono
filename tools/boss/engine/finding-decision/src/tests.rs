@@ -7,17 +7,20 @@ fn question() -> OperatorQuestion {
         text: "What should happen to this finding?".into(),
         explanation: "Choose what belongs in the PR.".into(),
         answer_type: OperatorAnswerType::PerItemChoice {
-            items: vec![OperatorChoiceItem {
-                id: "old-links".into(),
-                label: "Persisted priority edges".into(),
-                file: Some("revision_helpers.rs".into()),
-                detail: Some("Reconcile old database links on upgrade.".into()),
-            }],
+            items: vec![
+                OperatorChoiceItem::builder()
+                    .id("old-links")
+                    .label("Persisted priority edges")
+                    .file("revision_helpers.rs")
+                    .detail("Reconcile old database links on upgrade.")
+                    .build(),
+            ],
             choices: vec![
                 "In scope: add to a revision".into(),
                 "Out of scope: drop".into(),
                 "Separate work: propose a follow-up".into(),
             ],
+            bulk_labels: vec![],
             subject: None,
         },
     }
