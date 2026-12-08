@@ -607,6 +607,10 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         // worker instructions and attributed to the caller's execution.
         | R::RecordProducerSideConflict { .. } => ordered_unreplayable(WorkerAccess::Allow, ProgressionAccess::Deny),
 
+        R::CommentsApproveEdit { .. } | R::CommentsDismissEdit { .. } => {
+            ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny)
+        }
+
         // An answer is operator authorization; a worker cannot grant its own.
         // Other comment actions and planner/merge controls drive the operator's
         // workflow; the worker may reply, but cannot resolve or rewrite it.

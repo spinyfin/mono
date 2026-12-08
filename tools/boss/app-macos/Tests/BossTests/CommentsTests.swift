@@ -1052,6 +1052,43 @@ final class CommentLayerTests: XCTestCase {
         XCTAssertTrue(model.disconnectedActionNotice?.contains("Your follow-up reply was not saved") == true)
     }
 
+    @MainActor
+    func testDisconnectedApproveAndDismissAreRetainedForRetry() {
+        let model = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        XCTAssertTrue(model.commentBridge.canAcceptUserSubmission(describing: "Approve proposed edit"))
+        model.commentBridge.approveEdit(entryID: "cte_approve", instruction: "Reviewer-edited instruction")
+        XCTAssertTrue(model.commentBridge.canAcceptUserSubmission(describing: "Dismiss proposed edit"))
+        model.commentBridge.dismissEdit(entryID: "cte_dismiss")
+        let payloads = model.engine.unsentPayloadsForTesting
+        XCTAssertEqual(payloads.count, 2)
+        XCTAssertEqual(payloads[0]["type"] as? String, "comments_approve_edit")
+        XCTAssertEqual(payloads[0]["entry_id"] as? String, "cte_approve")
+        XCTAssertEqual(payloads[0]["instruction"] as? String, "Reviewer-edited instruction")
+        XCTAssertEqual(payloads[1]["type"] as? String, "comments_dismiss_edit")
+        XCTAssertEqual(payloads[1]["entry_id"] as? String, "cte_dismiss")
+        XCTAssertNil(payloads[1]["instruction"])
+    }
+
+    @MainActor
+    func testWorkInvalidationRefreshesOnlyReferencedProposalRevisions() {
+        let model = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        let layer = CommentLayer()
+        let backend = FakeCommentBackend()
+        layer.configure(source: "quote", baseURL: nil,
+                        artifact: .reviewGuide(seriesID: "series", versionID: "version"), backend: backend)
+        model.commentBridge.registerCommentLayer(layer, artifactKind: layer.artifactKind, artifactId: layer.artifactId)
+        var entry = Self.wireThreadEntry(id: "answer", entryKind: "answer")
+        entry.proposedEdit = AnswerProposedEdit(
+            proposal: ProposedEditInput(version: 1, title: "Edit", instruction: "Update the explanation", replacements: []),
+            state: "approved", revisionID: "revision", revisionStatus: "active")
+        layer.applyList([Self.wireComment(id: "question", exact: "quote", body: "Why?", threadEntries: [entry])])
+        let before = backend.listCalls.count
+        model.engine.onEvent?(.workInvalidated(topic: "work.product.product", productId: "product", itemIds: ["unrelated"]))
+        XCTAssertEqual(backend.listCalls.count, before)
+        model.engine.onEvent?(.workInvalidated(topic: "work.product.product", productId: "product", itemIds: ["revision"]))
+        XCTAssertEqual(backend.listCalls.count, before + 1)
+    }
+
     // MARK: - Engine-backed path
 
     func testConfigureRegistersAndListsWhenArtifactPresent() {
@@ -1618,6 +1655,9 @@ final class FakeCommentBackend: CommentBackend {
     func reviseDoc(artifactKind: String, artifactId: String) {
         reviseDocCalls.append((artifactKind, artifactId))
     }
+    func approveEdit(entryID: String, instruction: String?) {}
+    func dismissEdit(entryID: String) {}
+    func revealRevision(_ id: String) {}
     func postFollowup(commentId: String, body: String) {
         postFollowupCalls.append((commentId, body))
     }

@@ -1621,20 +1621,28 @@ pub(super) async fn handle_comments_post_answer(ctx: Dispatch, req: FrontendRequ
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::CommentsPostAnswer { run_id, body } = req else {
+    let FrontendRequest::CommentsPostAnswer {
+        run_id,
+        body,
+        proposed_edit,
+    } = req
+    else {
         unreachable!()
     };
     let origin = run_writes::WriteOrigin {
         session_id: &session_id,
         request_id: &request_id,
     };
-    match run_writes::answer_reply(&server_state, origin, &run_id, &body, None).await {
+    match run_writes::answer_reply(&server_state, origin, &run_id, &body, proposed_edit, None).await {
         Ok((comment, revision)) => {
             send_response_with_revision(&sink, &request_id, revision, FrontendEvent::CommentResult { comment })
         }
         Err(err) => run_writes::send_write_error(&sink, &request_id, err),
     }
 }
+
+mod proposed_edit;
+pub(super) use proposed_edit::handle_comments_proposed_edit;
 
 pub(super) async fn handle_comments_update_anchor(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
@@ -1790,6 +1798,7 @@ mod tests {
         handle_comments_post_answer(
             ctx,
             FrontendRequest::CommentsPostAnswer {
+                proposed_edit: None,
                 run_id: execution_id.clone(),
                 body: "Here's the answer.".to_owned(),
             },
@@ -1843,6 +1852,7 @@ mod tests {
         handle_comments_post_answer(
             dispatch_ctx(&server_state, &work_db, &sink),
             FrontendRequest::CommentsPostAnswer {
+                proposed_edit: None,
                 run_id: execution_id.clone(),
                 body: "First answer.".to_owned(),
             },
@@ -1855,6 +1865,7 @@ mod tests {
         handle_comments_post_answer(
             dispatch_ctx(&server_state, &work_db, &sink),
             FrontendRequest::CommentsPostAnswer {
+                proposed_edit: None,
                 run_id: execution_id,
                 body: "Second answer.".to_owned(),
             },
@@ -1917,6 +1928,7 @@ mod tests {
         handle_comments_post_answer(
             dispatch_ctx(&server_state, &work_db, &sink),
             FrontendRequest::CommentsPostAnswer {
+                proposed_edit: None,
                 run_id: other_execution.id,
                 body: "irrelevant".to_owned(),
             },
@@ -2570,6 +2582,7 @@ mod tests {
         handle_comments_post_answer(
             dispatch_ctx(&server_state, &work_db, &sink),
             FrontendRequest::CommentsPostAnswer {
+                proposed_edit: None,
                 run_id: execution_id,
                 body: "Here's the answer to the question you retracted.".to_owned(),
             },

@@ -247,7 +247,7 @@ final class EngineReconnectIntegrationTests: XCTestCase {
                 "name": "", "description": "", "patch": [:], "goal": "", "task_ids": [],
                 "enabled": false, "paused": false, "key": "invalid-fixture-setting", "slot_id": 0,
                 "skip": true, "dismiss": false, "skip_unanswered": true,
-                "artifact_kind": "design_doc", "artifact_id": "missing", "comment_id": "missing",
+                "artifact_kind": "design_doc", "artifact_id": "missing", "comment_id": "missing", "entry_id": "missing",
                 "body": "fixture", "author": "fixture", "doc_version": "fixture", "new_doc_version": "fixture",
                 "plain_text": "fixture", "plain_text_projection_version": 1,
                 "anchor": ["exact": "fixture", "prefix": "", "suffix": ""],

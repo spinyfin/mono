@@ -314,6 +314,12 @@ async fn compose_guide_answer_prompt(
          {task_instruction} You may not edit, push, \
          or mutate any state. When you have a complete answer, post it with:\n\n\
          ```\n{cmd} --body \"<your comprehensive answer>\"\n```\n\n\
+         When recommending a change to this PR, add --proposed-edit with a JSON object \
+         alongside --body: {{\"version\":1,\"title\":\"Short edit title\",\"instruction\":\"What to change, where, and why\",\"replacements\":[]}}. \
+         Prefer `--proposed-edit -` and pipe that JSON on stdin (not a file path). If you quote the JSON inline, \
+         escape each apostrophe as '\\'' so the single-quoted shell string does not end early. \
+         Optional replacements contain path, old_text, and new_text strings; include them only when confident. \
+         Keep the full prose answer in --body. The reviewer must approve the proposal; you must not edit the branch. \
          Post exactly one reply, then stop.\n",
         cmd = crate::answer_agent::THREAD_REPLY_COMMAND,
     ));
@@ -395,6 +401,11 @@ mod tests {
             prompt.contains("why does this retry forever?"),
             "prompt must carry the comment body:\n{prompt}",
         );
+        assert!(
+            prompt.contains("--proposed-edit -"),
+            "proposal JSON should support stdin"
+        );
+        assert!(prompt.contains(r"'\''"), "inline JSON needs apostrophe escaping");
         // No `AnswerAgentRun` was ever stamped `workspace_positioned = true`
         // for this execution (the coordinator's dispatch/goto path never ran
         // in this unit test), so the prompt must not claim the checkout is on

@@ -450,3 +450,28 @@ fn execution_launch_prompt_is_a_runtime_only_bulk_read() {
         (WorkerAccess::Runtime, ProgressionAccess::Deny)
     );
 }
+
+#[test]
+fn proposal_actions_are_ordered_replayable_and_denied_to_agents() {
+    for request in [
+        FrontendRequest::CommentsApproveEdit {
+            entry_id: "answer".into(),
+            instruction: Some("Edited instruction".into()),
+        },
+        FrontendRequest::CommentsDismissEdit {
+            entry_id: "answer".into(),
+        },
+    ] {
+        assert_eq!(
+            worker_progression(&request),
+            (WorkerAccess::Coordinator, ProgressionAccess::Deny)
+        );
+        assert_eq!(
+            replay_admission(&request),
+            (ReplayContract::Always, AdmissionLane::Ordered)
+        );
+        let encoded = serde_json::to_value(&request).unwrap();
+        let decoded: FrontendRequest = serde_json::from_value(encoded.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), encoded);
+    }
+}
