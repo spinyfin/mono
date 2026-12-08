@@ -303,15 +303,26 @@ struct WorkCardStatusDetail: View {
                             .foregroundStyle(status.findingSummary == nil ? .primary : .secondary)
                     }
                     if showsDetailText {
-                        Text(status.detail)
-                            .font(.caption)
-                            .foregroundStyle(status.findingSummary == nil ? .primary : .secondary)
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
+                        if status.id == .merge && status.detail.count > 600 {
+                            ScrollView {
+                                detailText
+                            }
+                            .frame(maxHeight: 320)
+                        } else {
+                            detailText
+                        }
                     }
                 }
             }
         }
+    }
+
+    private var detailText: some View {
+        Text(status.detail)
+            .font(.caption)
+            .foregroundStyle(status.findingSummary == nil ? .primary : .secondary)
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private var headerTitle: String {

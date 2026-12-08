@@ -11,6 +11,9 @@ final class WorkCardStatusTests: XCTestCase {
         card.prMergeableState = "conflicting"
         card.aiReviewState = "stale"
         card.lastReviewedSha = "dec161c"
+        card.mergeQueueState = "resolving_conflicts"
+        card.ciRequiredState = "fail"
+        card.ciRequiredDetail = #"[{"name":"Swift","conclusion":"FAILURE","target_url":"https://buildkite.com/example/builds/1"}]"#
         card.mergePopoverStatus = WorkMergePopoverStatus.parse([
             "summary": "Merge: resolving conflicts",
             "detail": "Boss is fixing the merge conflict. You do not need to do anything yet.",
@@ -23,6 +26,34 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertNil(merge.shaComparison)
         XCTAssertNil(merge.findingSummary)
         XCTAssertEqual(merge.link?.absoluteString, card.prURL)
+        XCTAssertEqual(merge.builds.first?.url.absoluteString, "https://buildkite.com/example/builds/1")
+    }
+
+    func testEngineMergeStatusKeepsQueueLinksAndFullDetail() {
+        let queueURL = "https://github.com/spinyfin/mono/queue/main"
+        let detail = String(repeating: "The repair changed how pending requests are resumed. ", count: 40)
+            + "\nReview these changes, then request the merge again."
+        for state: String? in ["queued", "auto_merge_enabled", nil] {
+            var card = task()
+            card.mergeQueueState = state
+            card.mergeIntent = WorkMergeIntent(status: "active", approvedHeadSha: "0610e17")
+            card.mergePopoverStatus = WorkMergePopoverStatus.parse([
+                "summary": "Merge: review needed", "detail": detail, "tone": "attention"
+            ])
+            card.mergeQueueDetail = "{\"source\":\"github\",\"queue_url\":\"" + queueURL + "\"}"
+            let merge = status(card, .merge)
+            XCTAssertEqual(merge.detail, detail)
+            XCTAssertEqual(merge.secondaryLink?.absoluteString, queueURL)
+            XCTAssertEqual(merge.secondaryLinkTitle, "Open merge queue")
+            for terminal in ["merged", "failed"] {
+                card.mergeQueueDetail = "{\"source\":\"trunk\",\"state\":\"" + terminal
+                    + "\",\"queue_url\":\"" + queueURL + "\"}"
+                XCTAssertNil(status(card, .merge).secondaryLink)
+            }
+            card.mergeQueueState = "merged"
+            card.mergeQueueDetail = "{\"source\":\"github\",\"queue_url\":\"" + queueURL + "\"}"
+            XCTAssertNil(status(card, .merge).secondaryLink)
+        }
     }
 
     func testCompletedCardDoesNotReassembleHistoricalMergeDiagnostics() {

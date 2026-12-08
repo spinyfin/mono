@@ -197,9 +197,11 @@ struct WorkCardStatus: Equatable, Identifiable {
         let aiReview = resolveReview(task, context: context, pr: pr)
         var merging = merge(task, context: context, pr: pr, aiReview: aiReview)
         if task.mergeQueueState != nil {
-            merging.detail = [merging.detail, checks.summary, checks.detail]
-                .filter { !$0.isEmpty }
-                .joined(separator: "\n")
+            if task.mergePopoverStatus == nil {
+                merging.detail = [merging.detail, checks.summary, checks.detail]
+                    .filter { !$0.isEmpty }
+                    .joined(separator: "\n")
+            }
             merging.builds = checks.builds
         }
         return [checks, aiReview.status, merging, worker(task, context), revision(task, context: context, pr: pr)]
@@ -565,7 +567,9 @@ struct WorkCardStatus: Equatable, Identifiable {
             var result = Self(id: .merge, tone: tone, symbol: symbol,
                               summary: status.summary, detail: status.detail, link: pr)
             let queue = MergeQueueDetail.parse(task.mergeQueueDetail)
-            if task.mergeQueueState == "queued", queue?.isTrunkTerminal != true {
+            if (task.mergeQueueState == "queued" || task.mergeQueueState == "auto_merge_enabled"
+                || task.mergeIntent?.isActive == true), task.mergeQueueState != "merged",
+               queue?.isTrunkTerminal != true, queue?.state != "merged" {
                 result.position = queue?.position
                 result.secondaryLink = queue?.parsedQueueURL
                 result.secondaryLinkTitle = "Open merge queue"
@@ -731,6 +735,7 @@ struct WorkCardStatus: Equatable, Identifiable {
         let isQueuedOrPending = (task.mergeQueueState == "queued"
             || task.mergeQueueState == "auto_merge_enabled"
             || task.mergeIntent?.isActive == true)
+            && task.mergeQueueState != "merged"
             && queue?.isTrunkTerminal != true
             && queue?.state != "merged"
         if isQueuedOrPending, let queueURL = queue?.parsedQueueURL {

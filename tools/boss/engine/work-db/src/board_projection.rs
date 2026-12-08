@@ -77,7 +77,12 @@ impl WorkDb {
                     if !retainable(&tree, model.retained_bytes) {
                         *projection = None;
                     }
-                    crate::merge_popover::attach(&mut tree.tasks, &mut tree.chores);
+                    let runtimes = tree
+                        .task_runtimes
+                        .iter()
+                        .map(|r| (r.work_item_id.as_str(), r))
+                        .collect();
+                    crate::merge_popover::attach(&mut tree.tasks, &mut tree.chores, &runtimes);
                     return Ok((tree, Refresh::Incremental(count)));
                 }
                 Err(reason) => reason,

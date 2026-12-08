@@ -1689,11 +1689,18 @@ fn attach_task_projections_with_merge_presentation(
     trace.set_items(tasks.len() + chores.len());
     tasks = attach_revision_projections(tasks, &chores);
     attach_in_progress_revision_flag(&mut tasks, &mut chores);
-    let open_rev_ids: Vec<String> = tasks
+    let mut open_rev_ids: Vec<String> = tasks
         .iter()
         .filter(|t| t.kind == TaskKind::Revision && t.status.can_still_change_pr() && t.status != TaskStatus::Blocked)
         .map(|t| t.id.clone())
         .collect();
+    // The parent review can itself be held by dispatch; single-item reads
+    // need the same hold label as board snapshots.
+    for card in tasks.iter().chain(chores.iter()) {
+        if card.pr_url.is_some() && !card.status.is_terminal() && !open_rev_ids.contains(&card.id) {
+            open_rev_ids.push(card.id.clone());
+        }
+    }
     let mut rev_runtimes = Vec::with_capacity(open_rev_ids.len());
     if !open_rev_ids.is_empty() {
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
@@ -1759,7 +1766,7 @@ fn attach_task_projections_with_merge_presentation(
     }
     // Reads `ai_review_state`, so it must follow attach_ai_review_state.
     attach_review_section(&mut tasks, &mut chores);
-    crate::merge_popover::attach(&mut tasks, &mut chores);
+    crate::merge_popover::attach(&mut tasks, &mut chores, &rev_runtime_index);
     if let Err(err) = attach_pr_updated_at(conn, &mut tasks, &mut chores) {
         tracing::warn!(?err, task_id = %task.id, "attach_task_derived_projections: pr_updated_at failed; ignoring");
     }

@@ -238,7 +238,7 @@ pub(super) fn attach_board_derivations(
     // under. Reads ready_for_review, has_in_progress_revision and
     // ai_review_state, so it must run after all three attaches above.
     attach_review_section(&mut tasks, chores);
-    crate::merge_popover::attach(&mut tasks, chores);
+    crate::merge_popover::attach(&mut tasks, chores, runtimes);
     if let Err(err) = attach_pr_updated_at(conn, &mut tasks, chores) {
         tracing::warn!(?err, "{caller}: failed to attach pr_updated_at; ignoring");
     }
