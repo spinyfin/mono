@@ -5,7 +5,6 @@ filegroup(
     srcs = glob([
         "nativelink/release/*.py",
         "nativelink/release/*.json",
-        "nativelink/release/*.md",
     ]) + [
         "nativelink/action-env.sh",
         "nativelink/com.brianduff.nativelink.plist",

@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -92,12 +93,36 @@ class MachOUuidTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("is distinct", result.stdout)
 
-    def test_unsigned_non_macho_does_not_collide(self):
+    def test_unsigned_non_macho_is_rejected(self):
         signed = self.root / "signed"
         unsigned = self.root / "unsigned-text"
         write_macho64(signed, b"\x44" * 16)
         unsigned.write_text("adhoc-placeholder")
-        macho_uuid.require_distinct(signed, [unsigned])
+        with self.assertRaisesRegex(RuntimeError, "has no LC_UUID"):
+            macho_uuid.require_distinct(signed, [unsigned])
+
+    def test_unsigned_missing_file_is_rejected(self):
+        signed = self.root / "signed"
+        write_macho64(signed, b"\x55" * 16)
+        missing = self.root / "no-such-binary"
+        with self.assertRaisesRegex(RuntimeError, "has no LC_UUID"):
+            macho_uuid.require_distinct(signed, [missing])
+
+    def test_unsigned_truncated_macho_is_rejected(self):
+        signed = self.root / "signed"
+        unsigned = self.root / "truncated"
+        write_macho64(signed, b"\x66" * 16)
+        unsigned.write_bytes(struct.pack("<I", MH_MAGIC_64))
+        with self.assertRaisesRegex(RuntimeError, "has no LC_UUID"):
+            macho_uuid.require_distinct(signed, [unsigned])
+
+    def test_unsigned_macho_without_uuid_is_rejected(self):
+        signed = self.root / "signed"
+        unsigned = self.root / "no-uuid"
+        write_macho64(signed, b"\x77" * 16)
+        write_macho64(unsigned, None)
+        with self.assertRaisesRegex(RuntimeError, "has no LC_UUID"):
+            macho_uuid.require_distinct(signed, [unsigned])
 
     def test_build_worker_stamps_signed_variant_and_checks_uuid(self):
         script = (SOURCE / "build-worker.sh").read_text()
@@ -109,6 +134,39 @@ class MachOUuidTests(unittest.TestCase):
         self.assertIn("--unsigned", script)
         self.assertIn("nativelink.unsigned", script)
         self.assertNotRegex(script, r"sign-tool .*nativelink\.unsigned")
+        self.assertIn("#[used]", script)
+        self.assertIn('#[unsafe(link_section = "__DATA,__nlsign")]', script)
+        self.assertNotIn("#[no_mangle]", script)
+        self.assertNotIn('#[link_section = "__DATA,__nlsign"]', script)
+        self.assertIn("nativelink.rs.pre-stamp", script)
+        self.assertIn("leftover Developer ID stamp", script)
+        self.assertNotIn('git -C "$src" checkout -- src/bin/nativelink.rs', script)
+
+    def test_developer_id_stamp_compiles_with_edition_2024(self):
+        script = (SOURCE / "build-worker.sh").read_text()
+        marker = 'cat >> "$rs" << EOF\n'
+        start = script.index(marker) + len(marker)
+        end = script.index("\nEOF\n", start)
+        rust_src = (
+            script[start:end]
+            .replace("${MACOS_SIGNING_IDENTIFIER}", "com.brianduff.nativelink")
+            .replace("${team}", "ABCDE12345")
+            .replace("\\\\n", "\\n")
+        )
+        self.assertIn("#[used]", rust_src)
+        self.assertIn('#[unsafe(link_section = "__DATA,__nlsign")]', rust_src)
+        rustc = self._host_tool("rustc") or shutil.which("rustc")
+        if rustc is None:
+            self.skipTest("rustc is not available")
+        snippet = self.root / "stamp.rs"
+        snippet.write_text(rust_src)
+        obj = self.root / "stamp.o"
+        result = subprocess.run(
+            [rustc, "--edition", "2024", "--crate-type", "lib", "--emit=obj",
+             "-o", str(obj), str(snippet)],
+            capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertTrue(obj.is_file())
 
     def test_release_readme_documents_uuid_uniqueness(self):
         text = (SOURCE / "release/README.md").read_text()

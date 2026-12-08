@@ -127,14 +127,7 @@ def require_distinct(signed, unsigned_paths):
     signed_set = set(signed_uuids)
     collisions = []
     for unsigned in unsigned_paths:
-        try:
-            found = read_uuids(unsigned)
-        except ValueError:
-            # A non-Mach-O unsigned baseline still must not be compared; it
-            # cannot share an LC_UUID. The signed artifact already has one.
-            continue
-        if not found:
-            continue
+        found = require_uuid(unsigned)
         overlap = signed_set.intersection(found)
         if overlap:
             collisions.append((unsigned, sorted(overlap)))
