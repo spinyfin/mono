@@ -33,13 +33,16 @@ const PROVIDER_CALL_TIMEOUT: Duration = Duration::from_secs(20);
 /// Per-PR/job async mutexes so two retries of the same job serialize around
 /// reserve-then-retry without blocking retries of a different job behind a
 /// slow provider call. The map lock is never held across an `.await`.
+type BgCiRetryLock = Arc<Mutex<()>>;
+type BgCiRetryLockMap = HashMap<(String, String), BgCiRetryLock>;
+
 #[derive(Default)]
 pub(super) struct BgCiRetryLocks {
-    inner: StdMutex<HashMap<(String, String), Arc<Mutex<()>>>>,
+    inner: StdMutex<BgCiRetryLockMap>,
 }
 
 impl BgCiRetryLocks {
-    fn lock_for(&self, pr_url: &str, job_key: &str) -> Arc<Mutex<()>> {
+    fn lock_for(&self, pr_url: &str, job_key: &str) -> BgCiRetryLock {
         let canonical_pr = pr_url::canonical_pr_url(pr_url).unwrap_or_else(|| pr_url.to_ascii_lowercase());
         let key = (canonical_pr, job_key.trim().to_ascii_lowercase());
         let mut map = self.inner.lock().expect("bg_ci_retry_locks map poisoned");
