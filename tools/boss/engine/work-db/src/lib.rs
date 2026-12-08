@@ -130,6 +130,8 @@ pub const CHURN_GUARD_WINDOW_SECS: i64 = 60 * 60;
 pub const CHURN_GUARD_THRESHOLD: i64 = 3;
 /// `failure_reason` stamped on the pre-abandoned row.
 pub const CHURN_GUARD_REASON: &str = "churn_threshold_exceeded";
+/// An inline ladder attempt interrupted by process restart, not a failed resolution.
+pub const CONFLICT_RESTART_ORPHAN_REASON: &str = "engine_restart_orphaned_ladder_attempt";
 /// `conflict_resolutions.event_source` stamped on mechanical-rebase rows
 /// created by a Merge click on a CI-blocked card whose branch is behind base.
 /// Excluded from conflict churn-guard budgets, conflict-ladder outcome

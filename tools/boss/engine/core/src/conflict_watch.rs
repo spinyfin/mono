@@ -1026,6 +1026,13 @@ pub async fn on_conflict_detected_with(
                                 // not an attempt either: the conflict it recorded
                                 // has never been tried, so it gets a fresh one.
                             }
+                            "abandoned"
+                                if latest.as_ref().and_then(|c| c.failure_reason.as_deref())
+                                    == Some(crate::work::CONFLICT_RESTART_ORPHAN_REASON) =>
+                            {
+                                // Startup already freed this key. Preserve the durable
+                                // reason so repeated restarts never spend the churn budget.
+                            }
                             other => {
                                 // `churn_threshold_exceeded` is the human-attention
                                 // terminal — do not retry. Any other abandoned/
