@@ -338,8 +338,8 @@ fn pr_review_executions_record_the_pool_driver_over_a_row_pin() {
     assert_eq!(decision.driver.as_deref(), Some(DRIVER_SLUG_CODEX));
 }
 
-/// Conflict resolution and CI remediation ARE still allocated (unlike a
-/// review, they are not pool-pinned) but the capability gate restricts them
+/// Conflict resolution and CI remediation use a capability pin (unlike a
+/// review, they are not pool-pinned) because the capability gate restricts them
 /// to `claude`: `KindRequirements::for_kind` marks `CommandOutcomeObservation`
 /// required-strict for these two execution kinds, and neither codex, grok,
 /// agy, nor agy-3p declares it. Even a split that routes everything else
@@ -366,8 +366,8 @@ fn conflict_resolution_and_ci_remediation_stay_on_claude_regardless_of_the_split
             .unwrap();
         let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
         assert_eq!(
-            decision.reason, REASON_ALLOCATION,
-            "{kind} is not pool-pinned, so it must still go through allocation",
+            decision.reason, REASON_CAPABILITY,
+            "{kind} must record the capability constraint independently of shares",
         );
         assert_eq!(
             decision.driver.as_deref(),
@@ -397,7 +397,7 @@ fn conflict_resolution_and_ci_remediation_stay_on_claude_when_agy_3p_is_funded()
             )
             .unwrap();
         let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
-        assert_eq!(decision.reason, REASON_ALLOCATION);
+        assert_eq!(decision.reason, REASON_CAPABILITY);
         assert_eq!(decision.driver.as_deref(), Some(DRIVER_SLUG_CLAUDE));
     }
 }
@@ -431,7 +431,7 @@ fn conflict_resolution_and_ci_remediation_yield_an_agy_3p_task_pin_to_claude() {
             )
             .unwrap();
         let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
-        assert_eq!(decision.reason, REASON_ALLOCATION);
+        assert_eq!(decision.reason, REASON_CAPABILITY);
         assert_eq!(decision.driver.as_deref(), Some(DRIVER_SLUG_CLAUDE));
         assert_eq!(
             db.get_execution_driver_slug(&execution.id).unwrap().as_deref(),
@@ -474,7 +474,7 @@ fn conflict_resolution_and_ci_remediation_yield_a_codex_task_pin_to_claude() {
             .unwrap();
         let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
         assert_eq!(
-            decision.reason, REASON_ALLOCATION,
+            decision.reason, REASON_CAPABILITY,
             "{kind}: codex pin must yield to allocation among eligible drivers, not record explicit",
         );
         assert_eq!(
@@ -521,7 +521,7 @@ fn conflict_resolution_and_ci_remediation_yield_a_codex_product_pin_to_claude() 
             .unwrap();
         let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
         assert_eq!(
-            decision.reason, REASON_ALLOCATION,
+            decision.reason, REASON_CAPABILITY,
             "{kind}: product codex pin must yield to allocation, not record explicit",
         );
         assert_eq!(
@@ -881,14 +881,9 @@ fn zero_agy_share_receives_no_allocated_rows() {
     }
 }
 
-/// A leftover `agy` share next to a funded registered driver must not
-/// convert EveryEligibleDriverAtZero (claude = 0 on ConflictResolution /
-/// CiRemediation, whose eligible set is `{claude}` because agy does not
-/// declare CommandOutcomeObservation) or NoEligibleDriver into
-/// engine-default routing. `0/0/90/10` must fail the insert the same way
-/// `0/0/100/0` already does.
+/// The only capable driver must remain dispatchable even at zero share.
 #[test]
-fn conflict_resolution_and_ci_remediation_fail_loudly_when_claude_is_at_zero_even_if_agy_holds_a_share() {
+fn conflict_resolution_and_ci_remediation_use_capability_pin_when_claude_is_at_zero() {
     for split in [
         DriverTrafficSplit::new(0, 0, 90, 10),
         DriverTrafficSplit::new(0, 0, 100, 0),
@@ -900,8 +895,6 @@ fn conflict_resolution_and_ci_remediation_fail_loudly_when_claude_is_at_zero_eve
         let product = create_test_product(&db);
         for kind in [ExecutionKind::ConflictResolution, ExecutionKind::CiRemediation] {
             let chore = create_test_chore(&db, &product.id, format!("{kind} under {split:?}"));
-            // Insert keeps the row so one unplaceable item cannot block its
-            // product; the refusal is recorded and dispatch claim refuses it.
             let execution = db
                 .create_execution(
                     CreateExecutionInput::builder()
@@ -912,18 +905,18 @@ fn conflict_resolution_and_ci_remediation_fail_loudly_when_claude_is_at_zero_eve
                 )
                 .unwrap();
             let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
-            assert_eq!(decision.reason, REASON_ALLOCATION_FAILED);
-            assert_eq!(decision.driver, None);
-            let err = db.claim_execution_for_dispatch(&execution.id).unwrap_err();
-            assert!(err.downcast_ref::<DriverAllocationRefused>().is_some(), "{err}");
-            let text = err.to_string();
-            assert!(
-                text.contains("cannot allocate a driver"),
-                "{kind} under {split:?} must fail the insert, got: {text}",
+            assert_eq!(decision.reason, REASON_CAPABILITY);
+            assert_eq!(decision.driver.as_deref(), Some(DRIVER_SLUG_CLAUDE));
+            assert_eq!(decision.split_at_decision, None, "capability pins do not use shares");
+            assert_eq!(db.get_execution_driver_slug(&execution.id).unwrap(), decision.driver);
+            assert_eq!(
+                db.claim_execution_for_dispatch(&execution.id).unwrap(),
+                DispatchClaimOutcome::Won,
+                "{kind} under {split:?} must remain dispatchable",
             );
-            assert!(
-                text.contains("0 share"),
-                "{kind} under {split:?} must be EveryEligibleDriverAtZero, got: {text}",
+            assert_eq!(
+                db.refresh_execution_driver_decision(&execution.id).unwrap(),
+                Some(decision)
             );
         }
     }

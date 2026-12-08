@@ -10,6 +10,8 @@ async fn launch_rechecks_shares_changed_after_claim_for_implementations_revision
         ExecutionKind::TaskImplementation,
         ExecutionKind::ChoreImplementation,
         ExecutionKind::RevisionImplementation,
+        ExecutionKind::ConflictResolution,
+        ExecutionKind::CiRemediation,
         ExecutionKind::PrReview,
     ] {
         for old_split in [
@@ -73,6 +75,15 @@ async fn launch_rechecks_shares_changed_after_claim_for_implementations_revision
                 assert_eq!(composed.spawn_config.driver, "claude");
                 assert_eq!(composed.spawn_config.driver_source.as_str(), "pool_policy");
             } else {
+                let expected = if matches!(kind, ExecutionKind::ConflictResolution | ExecutionKind::CiRemediation) {
+                    assert_eq!(
+                        db.get_execution_driver_decision(&execution.id).unwrap().unwrap().reason,
+                        REASON_CAPABILITY,
+                    );
+                    "claude"
+                } else {
+                    expected
+                };
                 assert_eq!(composed.spawn_config.driver, expected);
                 assert_eq!(composed.spawn_config.driver_source.as_str(), "traffic_allocation");
                 assert_eq!(

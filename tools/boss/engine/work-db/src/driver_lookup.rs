@@ -110,11 +110,16 @@ fn resolve_task_bound_driver(
             return Ok(pinned.to_owned());
         }
     }
-    // Only an `allocation` decision routes. An `explicit` one is an audit
+    // Allocation and capability decisions route. An `explicit` one is an audit
     // record of a pin that the branch above reads live, so honouring it here
     // would resurrect a pin the operator removed.
     if let Some(allocated) = allocation
-        .filter(|d| matches!(d.reason, REASON_ALLOCATION | REASON_LEGACY_PERCENTAGE))
+        .filter(|d| {
+            matches!(
+                d.reason,
+                REASON_ALLOCATION | REASON_CAPABILITY | REASON_LEGACY_PERCENTAGE
+            )
+        })
         .and_then(|d| d.driver.clone())
     {
         // Compatibility for workers launched before allocation revalidation:

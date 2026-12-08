@@ -25,7 +25,9 @@ use boss_gh_telemetry::{callers, scope as gh_scope};
 
 use crate::effort::{PoolModelTier, SpawnConfig, SpawnResolutionInput, resolve_spawn_config_in};
 use crate::structured_output::StructuredOutputKind;
-use crate::work::{REASON_ALLOCATION, REASON_LEGACY_PERCENTAGE, WorkDb, WorkExecution, WorkItem, pin_is_honourable};
+use crate::work::{
+    REASON_ALLOCATION, REASON_CAPABILITY, REASON_LEGACY_PERCENTAGE, WorkDb, WorkExecution, WorkItem, pin_is_honourable,
+};
 use boss_execution_contracts::{PoolDispatchPolicy, REVIEW_GUIDE_DRIVER, pool_dispatch_policy_for_worker_id};
 use boss_protocol::{
     EffortLevel, ExecutionKind, ProposalKind, ProposalState, ReasoningMode, ReviewBatchMember, ReviewBatchMemberRole,
@@ -1092,7 +1094,12 @@ pub async fn compose_worker_spawn(
     let allocated_driver = if is_task_or_chore {
         work_db
             .refresh_execution_driver_decision(&execution.id)?
-            .filter(|decision| matches!(decision.reason, REASON_ALLOCATION | REASON_LEGACY_PERCENTAGE))
+            .filter(|decision| {
+                matches!(
+                    decision.reason,
+                    REASON_ALLOCATION | REASON_CAPABILITY | REASON_LEGACY_PERCENTAGE
+                )
+            })
             .and_then(|decision| decision.driver)
     } else {
         None
