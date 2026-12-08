@@ -703,10 +703,10 @@ struct ServerState {
     /// Provider log reader / per-job retry factory for `ReadCiJobLog` and `RetryCiJob`.
     #[builder(default = ci_jobs::default_ci_log_reader_factory())]
     ci_log_reader: ci_jobs::DynamicCiLogReaderFactory,
-    /// Serializes background coordinator CI job retries so rate-limit checks and
-    /// Buildkite retry calls cannot race.
-    #[builder(default = Arc::new(Mutex::new(())))]
-    bg_ci_retry_lock: Arc<Mutex<()>>,
+    /// Per-PR/job locks for background coordinator CI retries. Serializes
+    /// reserve-then-retry of the same job without blocking other jobs.
+    #[builder(default)]
+    bg_ci_retry_locks: ci_jobs::BgCiRetryLocks,
     /// Engine-wide bound on `boss pr status --refresh` live probes — see
     /// [`pr_status::PrStatusRefreshBudget`]. Defaults to an empty (fresh)
     /// window via `#[builder(default)]`; not threaded through the

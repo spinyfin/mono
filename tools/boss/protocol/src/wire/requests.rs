@@ -1996,8 +1996,14 @@ pub enum FrontendRequest {
         interrupt: bool,
     },
 
-    /// Boss-tier RPC: read the current delivery state of one probe, by `probe_id` from [`FrontendRequest::ProbeRun`].
-    /// Answers [`FrontendEvent::ProbeStatusResult`], or [`FrontendEvent::WorkError`] when unknown.
+    /// Boss-tier RPC: read the current delivery state of one probe, by the
+    /// `probe_id` a prior [`FrontendRequest::ProbeRun`] returned.
+    ///
+    /// Answers [`FrontendEvent::ProbeStatusResult`], or [`FrontendEvent::WorkError`]
+    /// when the id is unknown to this engine process (probe ids are minted per
+    /// process and are not persisted). This is the queryable half of honest probe
+    /// reporting: acceptance says where the engine intends to deliver, this says
+    /// how far it actually got.
     ProbeStatus {
         probe_id: String,
     },
@@ -2007,15 +2013,21 @@ pub enum FrontendRequest {
         query: crate::ExecutionQuery,
     },
 
-    /// Read a bounded excerpt of a failing CI job log and metadata for a PR (`bossctl ci log`).
+    /// `bossctl ci log`. Replies with [`crate::CiJobLogExcerpt`].
     ReadCiJobLog {
         pr: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         job: Option<String>,
     },
 
-    /// Boss-only RPC: mark the execution backing `run_id` as `orphaned` and preserve its cube workspace lease.
-    /// Returns `WorkError` if the run id is unknown or already terminal.
+    /// Boss-only RPC: mark the execution backing `run_id` as the
+    /// terminal `orphaned` status and preserve its cube workspace
+    /// lease so a fresh execution can resume against the same branch.
+    /// Used by `bossctl agents reap` for orphans that the engine
+    /// startup heuristics missed — e.g. when the cube lease is still
+    /// within its TTL because the previous app crash was recent.
+    /// Returns `WorkError` if the run id is unknown or already
+    /// terminal.
     ReapRun {
         run_id: String,
     },
@@ -2283,21 +2295,37 @@ pub enum FrontendRequest {
         slot_id: u8,
     },
 
-    /// Retry a failing CI job on a PR (`bossctl ci retry`). Background coordinator calls are confined to
-    /// infrastructure-classified failures, rate-limited per PR/job, and audited in the gatekeeper digest.
+    /// `bossctl ci retry`. Replies with [`crate::CiJobRetryReceipt`].
     RetryCiJob {
         pr: String,
         job: String,
         reason: String,
     },
 
-    /// User-facing reset for an `in_review` PR blocked by the CI auto-fix flow (`tasks.ci_attempts_used` -> 0).
+    /// User-facing reset for an `in_review` PR that has been blocked
+    /// by the CI auto-fix flow. Accepts either a work-item id or a
+    /// `ci_remediations` attempt id (the engine resolves an attempt id
+    /// to its parent's `work_item_id`). Resets `tasks.ci_attempts_used`
+    /// to 0 and, when the parent is `blocked: ci_failure_exhausted`,
+    /// flips it back to `in_review` so the next merge-poller sweep
+    /// re-fires the auto-fix path.
     RetryCiRemediation {
-        /// Either a `ci_remediations` attempt id (`cir_…`) or a work-item id.
+        /// Either a `ci_remediations` attempt id (`cir_…`) or a
+        /// work-item id. The engine handles both shapes.
         selector: String,
     },
 
-    /// Reset a terminal-failure (`failed`/`abandoned`) or `deferred` conflict-resolution attempt so it runs again.
+    /// Reset a terminal-failure attempt back to `pending` so the
+    /// dispatcher re-spawns a worker. Valid for rows whose status
+    /// is `failed` or `abandoned`; calling on a non-terminal row
+    /// (`pending` / `running`) is rejected. The parent work item is
+    /// re-flipped to `blocked: merge_conflict` and the new
+    /// `blocked_attempt_id` points at the reset row.
+    ///
+    /// Also valid for a `deferred` row, where it means "resolve this
+    /// conflict now": the deferral ends as `human_request`, the parent
+    /// stays in review, and the conflict watcher starts the resolution on
+    /// its next pass. The reply carries the ended deferral row.
     RetryConflictResolution {
         attempt_id: String,
     },
@@ -2914,8 +2942,7 @@ pub enum FrontendRequest {
         topics: Vec<String>,
     },
 
-    /// Apply an `AutomationPatch` to an automation. `None` fields are
-    /// left unchanged. Replies with [`FrontendEvent::AutomationUpdated`].
+    /// Apply an `AutomationPatch` to an automation. `None` fields are left unchanged. Replies with [`FrontendEvent::AutomationUpdated`].
     UpdateAutomation {
         id: String,
         patch: AutomationPatch,
@@ -2934,8 +2961,7 @@ pub enum FrontendRequest {
         targets: Vec<String>,
     },
 
-    /// Apply an `IdeaPatch` to an idea. `None` fields are left unchanged.
-    /// Replies with [`FrontendEvent::IdeaUpdated`].
+    /// Apply an `IdeaPatch` to an idea. `None` fields are left unchanged. Replies with [`FrontendEvent::IdeaUpdated`].
     UpdateIdea {
         id: String,
         patch: IdeaPatch,
@@ -2959,21 +2985,10 @@ pub enum FrontendRequest {
         authorization: bool,
     },
 
-    /// Snapshot every engine worker pool's (main, automation, review)
-    /// own claimed-slot bookkeeping — capacity, idle count, and each
-    /// held slot's `worker_id → execution_id` mapping — cross-referenced
-    /// against `LiveWorkerStateRegistry` so a claim with no backing live
-    /// worker is flagged. Read-only. This is the diagnostic surface for
-    /// "pool reports N/M busy but `bossctl agents list` shows fewer live
-    /// workers": before this existed, diagnosing a leaked claim required
-    /// manually diffing `agents list` against `pool_capacity` from
-    /// `dispatch.jsonl` rejections.
+    /// Read-only worker-pool claim snapshot. See [`FrontendEvent::WorkerPoolSummaryResult`].
     WorkerPoolSummary,
 
-    /// Snapshot the cube workspace pool. Proxies to
-    /// `cube --json workspace list`; the engine adds no editorial — the
-    /// returned vector mirrors cube's view, optionally annotated with
-    /// the engine's own knowledge of which leases back which executions.
+    /// Read-only cube workspace-pool snapshot. See [`FrontendEvent::WorkspacePoolSummaryResult`].
     WorkspacePoolSummary,
     WriteGatekeeperNotes {
         event_id: String,

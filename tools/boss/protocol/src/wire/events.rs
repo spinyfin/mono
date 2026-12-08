@@ -670,8 +670,15 @@ pub enum FrontendEvent {
     /// matching state) with the execution id currently leasing it.
     #[worker(passthrough)]
     WorkspacePoolSummaryResult { workspaces: Vec<WorkspacePoolEntry> },
-    /// Snapshot of every engine worker pool's own claim bookkeeping,
-    /// as requested by [`FrontendRequest::WorkerPoolSummary`].
+    /// Snapshot of every engine worker pool's (main, automation, review)
+    /// own claimed-slot bookkeeping — capacity, idle count, and each
+    /// held slot's `worker_id → execution_id` mapping — cross-referenced
+    /// against `LiveWorkerStateRegistry` so a claim with no backing live
+    /// worker is flagged. Read-only. This is the diagnostic surface for
+    /// "pool reports N/M busy but `bossctl agents list` shows fewer live
+    /// workers": before this existed, diagnosing a leaked claim required
+    /// manually diffing `agents list` against `pool_capacity` from
+    /// `dispatch.jsonl` rejections.
     #[worker(passthrough)]
     WorkerPoolSummaryResult { pools: Vec<WorkerPoolEntry> },
     /// Engine confirms a dependency edge has been added. Returns the

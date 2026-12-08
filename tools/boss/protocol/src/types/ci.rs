@@ -647,7 +647,9 @@ pub struct CiJobFailureClassification {
     pub signal_label: Option<String>,
 }
 
-/// Bounded failing-job log excerpt plus metadata returned by `ReadCiJobLog`.
+/// Bounded failing-job log excerpt plus metadata returned by `ReadCiJobLog`
+/// (`bossctl ci log`). Includes job identity, host, classification, parsed
+/// failing targets, and a tail of the cleaned provider log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct CiJobLogExcerpt {
@@ -677,7 +679,10 @@ pub struct CiJobLogExcerpt {
     pub os: Option<String>,
 }
 
-/// Receipt returned by `RetryCiJob` after triggering a provider job retry.
+/// Receipt returned by `RetryCiJob` (`bossctl ci retry`) after triggering a
+/// provider job retry. Background coordinator calls are confined to
+/// infrastructure-classified failures, rate-limited per PR/job, and audited
+/// in the gatekeeper digest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct CiJobRetryReceipt {
