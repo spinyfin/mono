@@ -1547,9 +1547,10 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("pending", json.loads(instance.state_path.read_text()))
 
     def test_recover_pending_preserves_loaded_service_on_scheduler_errors(self):
-        instance = self.transaction()
-        del instance._service_active
         for mac in (True, False):
+            instance = self.transaction() if mac else self.linux_transaction()
+            if mac:
+                del instance._service_active
             for error in (OSError("tunnel unavailable"), RuntimeError("slot drift")):
                 with self.subTest(mac=mac, error=error):
                     instance.mac = mac
@@ -1568,9 +1569,10 @@ class ReleaseTests(unittest.TestCase):
                     instance.scheduler.worker.assert_not_called()
 
     def test_recover_pending_starts_unloaded_verified_baseline(self):
-        instance = self.transaction()
-        del instance._service_active
         for mac in (True, False):
+            instance = self.transaction() if mac else self.linux_transaction()
+            if mac:
+                del instance._service_active
             with self.subTest(mac=mac):
                 instance.start.reset_mock()
                 instance.scheduler.healthy.reset_mock()
