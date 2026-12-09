@@ -101,11 +101,26 @@ impl DriverAvailability {
             exclusions: self.exclusions.clone(),
             all_unavailable: self.all_unavailable,
             design_investigation_drivers: Some(
-                boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER
-                    .into_iter()
-                    .filter(|slug| super::driver_allocation::driver_has_design_investigation_model(slug))
-                    .map(str::to_owned)
-                    .collect(),
+                super::driver_allocation::eligible_drivers_for(
+                    &TaskKind::Design,
+                    &ExecutionKind::ProjectDesign,
+                    None,
+                    true,
+                )
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            ),
+            investigation_reasoning_drivers: Some(
+                super::driver_allocation::eligible_drivers_for(
+                    &TaskKind::Chore,
+                    &ExecutionKind::ChoreImplementation,
+                    None,
+                    true,
+                )
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
             ),
         }
     }

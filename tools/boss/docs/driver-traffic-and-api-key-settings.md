@@ -9,7 +9,8 @@ The six shares (Codex / Claude / Grok / Antigravity / Antigravity (Claude) / Kir
 control what percentage of new work is sent to each driver. They always sum
 to 100%. **0% is off** for allocated work: that driver receives none. Any share
 above 0 is eligible in proportion to its share. Work-kind and model
-restrictions can narrow the eligible set further. The split survives
+restrictions can narrow the eligible set further. A row with a model
+override only goes to the driver that owns that model. The split survives
 restarts and applies to new and queued allocations; explicit pins remain
 available for a registered driver at 0%. A kind whose capability gate permits
 only one driver also uses that driver at 0%, provided it can launch and meets

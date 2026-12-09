@@ -31,6 +31,8 @@ fn driver_traffic_split_result_pins_nested_share_field_names() {
     assert!(v.get("effective").is_none(), "{v}");
     assert!(v.get("exclusions").is_none(), "{v}");
     assert!(v.get("all_unavailable").is_none(), "{v}");
+    assert!(v.get("design_investigation_drivers").is_none(), "{v}");
+    assert!(v.get("investigation_reasoning_drivers").is_none(), "{v}");
 }
 
 #[test]
@@ -58,6 +60,7 @@ fn driver_traffic_split_result_round_trips_effective_routing() {
             exclusions: vec!["agy excluded: quota exhausted until 2026-01-01T00:00:00Z".into()],
             all_unavailable: false,
             design_investigation_drivers: Some(vec!["codex".into(), "claude".into(), "agy".into()]),
+            investigation_reasoning_drivers: Some(vec!["codex".into(), "claude".into(), "agy".into(), "kiro".into()]),
         },
     };
     let v = serde_json::to_value(&event).unwrap();
@@ -65,6 +68,10 @@ fn driver_traffic_split_result_round_trips_effective_routing() {
     assert_eq!(
         v["design_investigation_drivers"],
         serde_json::json!(["codex", "claude", "agy"])
+    );
+    assert_eq!(
+        v["investigation_reasoning_drivers"],
+        serde_json::json!(["codex", "claude", "agy", "kiro"])
     );
     assert_eq!(
         v["exclusions"][0],
@@ -80,6 +87,14 @@ fn driver_traffic_split_result_round_trips_effective_routing() {
                 vec!["agy excluded: quota exhausted until 2026-01-01T00:00:00Z"]
             );
             assert!(!routing.all_unavailable);
+            assert_eq!(
+                routing.design_investigation_drivers,
+                Some(vec!["codex".into(), "claude".into(), "agy".into()])
+            );
+            assert_eq!(
+                routing.investigation_reasoning_drivers,
+                Some(vec!["codex".into(), "claude".into(), "agy".into(), "kiro".into()])
+            );
         }
         other => panic!("{other:?}"),
     }

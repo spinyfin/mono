@@ -338,13 +338,27 @@ final class DriverTrafficSplitTests: XCTestCase {
     }
 
     func testCapabilityHelpFollowsEngineDataAndHandlesOlderPayloads() {
-        let routing = DriverEffectiveRouting.decode(from: [
-            "design_investigation_drivers": ["codex", "claude", "agy"]
+        let splitCapabilities = DriverEffectiveRouting.decode(from: [
+            "design_investigation_drivers": ["codex", "claude", "agy"],
+            "investigation_reasoning_drivers": ["codex", "claude", "agy", "kiro"],
         ])
-        XCTAssertTrue(routing.capabilityHelp.contains("Codex, Claude, and Antigravity"))
-        XCTAssertTrue(routing.capabilityHelp.contains("Grok and \(DriverRoutingLabels.agy3p) cannot"))
+        XCTAssertEqual(
+            splitCapabilities.capabilityHelp,
+            "Design rows can only go to Codex, Claude, and Antigravity; rows with Investigation reasoning can also go to Kiro. Grok and \(DriverRoutingLabels.agy3p) cannot receive either through this split."
+        )
+
+        let sameWithoutKiro = DriverEffectiveRouting.decode(from: [
+            "design_investigation_drivers": ["codex", "claude", "agy"],
+        ])
+        XCTAssertTrue(sameWithoutKiro.capabilityHelp.contains("Codex, Claude, and Antigravity"))
+        XCTAssertTrue(
+            sameWithoutKiro.capabilityHelp.contains("Grok, \(DriverRoutingLabels.agy3p), and Kiro cannot"),
+            "Kiro must appear in the excluded list when absent from engine data: \(sameWithoutKiro.capabilityHelp)"
+        )
+
         let expanded = DriverEffectiveRouting.decode(from: [
-            "design_investigation_drivers": ["codex", "claude", "agy", "grok", "agy-3p"]
+            "design_investigation_drivers": ["codex", "claude", "grok", "agy", "agy-3p", "kiro"],
+            "investigation_reasoning_drivers": ["codex", "claude", "grok", "agy", "agy-3p", "kiro"],
         ])
         XCTAssertFalse(expanded.capabilityHelp.contains("cannot receive"))
         XCTAssertTrue(DriverEffectiveRouting.decode(from: [:]).capabilityHelp.contains("require a driver"))

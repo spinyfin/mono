@@ -2364,3 +2364,73 @@ fn driver_availability_uses_binding_inherited_deadline_when_agy_outlasts_agy_3p(
 
 #[path = "review_quota_hold_tests.rs"]
 mod review_quota_hold_tests;
+
+#[test]
+fn routing_driver_lists_match_allocation_for_design_and_investigation_rows() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let design = create_test_chore(&db, &product.id, "design routing check");
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET kind='design' WHERE id=?1", [&design.id])
+        .unwrap();
+    let investigation_chore = create_test_chore(&db, &product.id, "investigation chore routing check");
+    db.update_work_item(
+        &investigation_chore.id,
+        WorkItemPatch {
+            reasoning: Some("investigation".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let routing = db.driver_availability().unwrap().routing();
+    let reported_design = routing
+        .design_investigation_drivers
+        .as_deref()
+        .expect("routing() must populate design_investigation_drivers");
+    let reported_investigation = routing
+        .investigation_reasoning_drivers
+        .as_deref()
+        .expect("routing() must populate investigation_reasoning_drivers");
+
+    assert_eq!(reported_design, ["codex", "claude", "agy"]);
+    assert_eq!(reported_investigation, ["codex", "claude", "agy", "kiro"]);
+
+    let split_for_single_driver = |driver: &str| match driver {
+        boss_protocol::DRIVER_SLUG_CODEX => boss_protocol::DriverTrafficSplit::new(0, 0, 100, 0),
+        boss_protocol::DRIVER_SLUG_CLAUDE => boss_protocol::DriverTrafficSplit::new(0, 100, 0, 0),
+        boss_protocol::DRIVER_SLUG_GROK => boss_protocol::DriverTrafficSplit::new(100, 0, 0, 0),
+        boss_protocol::DRIVER_SLUG_AGY => boss_protocol::DriverTrafficSplit::new(0, 0, 0, 100),
+        boss_protocol::DRIVER_SLUG_AGY_3P => boss_protocol::DriverTrafficSplit::with_agy_3p(0, 0, 0, 0, 100),
+        boss_protocol::DRIVER_SLUG_KIRO => boss_protocol::DriverTrafficSplit {
+            kiro: 100,
+            ..boss_protocol::DriverTrafficSplit::new(0, 0, 0, 0)
+        },
+        other => panic!("unexpected driver slug {other}"),
+    };
+
+    let mut allocated_design = Vec::new();
+    let mut allocated_investigation = Vec::new();
+    for driver in boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
+        db.set_driver_traffic_split(split_for_single_driver(driver)).unwrap();
+        let conn = db.connect().unwrap();
+        if let Ok(decision) =
+            super::driver_allocation::decide_execution_driver(&conn, &design.id, ExecutionKind::ProjectDesign)
+        {
+            assert_eq!(decision.driver.as_deref(), Some(driver));
+            allocated_design.push(driver.to_owned());
+        }
+        if let Ok(decision) = super::driver_allocation::decide_execution_driver(
+            &conn,
+            &investigation_chore.id,
+            ExecutionKind::ChoreImplementation,
+        ) {
+            assert_eq!(decision.driver.as_deref(), Some(driver));
+            allocated_investigation.push(driver.to_owned());
+        }
+    }
+
+    assert_eq!(reported_design, allocated_design.as_slice());
+    assert_eq!(reported_investigation, allocated_investigation.as_slice());
+}

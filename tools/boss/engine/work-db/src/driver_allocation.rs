@@ -303,7 +303,7 @@ impl ProbeDriverRouting {
 /// `ConflictResolution` / `CiRemediation`, which is exactly why allocation
 /// must decline those two kinds rather than treating every `tasks`-bound
 /// execution kind as equally eligible.
-fn eligible_drivers_for(
+pub(crate) fn eligible_drivers_for(
     kind: &TaskKind,
     execution_kind: &ExecutionKind,
     model_override: Option<&str>,

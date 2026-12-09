@@ -155,19 +155,46 @@ struct DriverEffectiveRouting: Equatable, Sendable {
     var exclusions: [String]
     var allUnavailable: Bool
     var designInvestigationDrivers: [String]? = nil
+    var investigationReasoningDrivers: [String]? = nil
 
     static let empty = DriverEffectiveRouting(effective: nil, exclusions: [], allUnavailable: false)
 
     var capabilityHelp: String {
-        guard let drivers = designInvestigationDrivers else {
+        guard let designDrivers = designInvestigationDrivers else {
             return "Design rows and rows with Investigation reasoning require a driver with a design/investigation model."
         }
-        let names = drivers.map { DriverSlug(rawValue: $0)?.displayName ?? $0 }
-        let excluded = DriverSlug.allCases.filter { !drivers.contains($0.rawValue) && $0 != .kiro }
+        let investigationDrivers = investigationReasoningDrivers ?? designDrivers
+        let displayName: (String) -> String = { DriverSlug(rawValue: $0)?.displayName ?? $0 }
+        let designNames = designDrivers.map(displayName)
+        if designDrivers == investigationDrivers {
+            let excluded = DriverSlug.allCases
+                .filter { !designDrivers.contains($0.rawValue) }
+                .map(\.displayName)
+            let eligible = designNames.isEmpty
+                ? "No registered driver currently supports design rows or rows with Investigation reasoning."
+                : "Design rows and rows with Investigation reasoning can only go to \(designNames.formatted(.list(type: .and)))."
+            return eligible + (excluded.isEmpty ? "" : " \(excluded.formatted(.list(type: .and))) cannot receive them through this split.")
+        }
+        let eligible: String
+        if !designDrivers.isEmpty && designDrivers.allSatisfy(investigationDrivers.contains) {
+            let extraNames = investigationDrivers
+                .filter { !designDrivers.contains($0) }
+                .map(displayName)
+            eligible = "Design rows can only go to \(designNames.formatted(.list(type: .and))); rows with Investigation reasoning can also go to \(extraNames.formatted(.list(type: .and)))."
+        } else {
+            let invNames = investigationDrivers.map(displayName)
+            let designPart = designNames.isEmpty
+                ? "No registered driver currently supports design rows"
+                : "Design rows can only go to \(designNames.formatted(.list(type: .and)))"
+            let invPart = invNames.isEmpty
+                ? "no registered driver currently supports rows with Investigation reasoning"
+                : "rows with Investigation reasoning can only go to \(invNames.formatted(.list(type: .and)))"
+            eligible = "\(designPart); \(invPart)."
+        }
+        let excluded = DriverSlug.allCases
+            .filter { !designDrivers.contains($0.rawValue) && !investigationDrivers.contains($0.rawValue) }
             .map(\.displayName)
-        let eligible = names.isEmpty ? "No registered driver currently supports design rows or rows with Investigation reasoning."
-            : "Design rows and rows with Investigation reasoning can only go to \(names.formatted(.list(type: .and)))."
-        return eligible + (excluded.isEmpty ? "" : " \(excluded.formatted(.list(type: .and))) cannot receive them through this split.")
+        return eligible + (excluded.isEmpty ? "" : " \(excluded.formatted(.list(type: .and))) cannot receive either through this split.")
     }
 
     static func decode(from payload: [String: Any]) -> DriverEffectiveRouting {
@@ -178,7 +205,8 @@ struct DriverEffectiveRouting: Equatable, Sendable {
             effective: effective,
             exclusions: exclusions,
             allUnavailable: allUnavailable,
-            designInvestigationDrivers: payload["design_investigation_drivers"] as? [String]
+            designInvestigationDrivers: payload["design_investigation_drivers"] as? [String],
+            investigationReasoningDrivers: payload["investigation_reasoning_drivers"] as? [String]
         )
     }
 }
