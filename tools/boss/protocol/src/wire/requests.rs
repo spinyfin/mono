@@ -2838,68 +2838,49 @@ pub enum FrontendRequest {
         product_id: String,
     },
 
-    /// Tail the most recent transcript chunk for `run_id`. `run_id`
-    /// may be either an `exec_*` (execution) or `run_*` (work_runs)
-    /// id — `bossctl agents transcript` passes the execution id (the
-    /// alias the live registry uses); programmatic callers may pass
-    /// the work_runs id.
+    /// Tail the most recent transcript chunk for `run_id` (`exec_*` or `run_*` id; `bossctl agents transcript`
+    /// passes the execution id, programmatic callers may pass the `work_runs` id). Resolves the transcript path via
+    /// the dispatcher's in-memory cache, falling back to either DB namespace, and returns trailing `lines` raw JSONL.
     ///
-    /// The engine resolves the transcript path via the dispatcher's
-    /// in-memory cache, falling back to either DB namespace, and
-    /// returns the trailing `lines` lines (raw JSONL — the caller
-    /// decides how to render).
-    ///
-    /// Error shapes (all `WorkError`, distinguishable by message
-    /// prefix so callers can branch):
-    /// - `transcript not yet available for run <id>: …` — the run is
-    ///   known and live, but no hook has carried a `transcript_path`
-    ///   yet. Transient; retry in a few seconds. (Use this prefix to
-    ///   distinguish a still-buffering live worker from a genuinely
-    ///   unknown id — pre-fix the engine reported both as `unknown
-    ///   run`, which masked the live-vs-stale distinction.)
-    /// - `run <id> has no transcript path recorded` — the run/execution
-    ///   is known but terminal and never persisted a transcript path.
-    /// - `unknown run: <id>` — no live entry, no DB row matches.
+    /// Error shapes (all `WorkError`, distinguishable by message prefix so callers can branch):
+    /// - `transcript not yet available for run <id>: …` — known and live, but no hook has carried a `transcript_path`
+    ///   yet; transient, retry in a few seconds (distinguishes a buffering live worker from an unknown id).
+    /// - `run <id> has no transcript path recorded` — known and terminal, never persisted a transcript path.
+    /// - `unknown run: <id>` — no live entry and no DB row matches.
     TailRunTranscript {
         run_id: String,
         lines: usize,
     },
 
-    /// Re-fire the automated review pipeline for a PR on demand —
-    /// `bossctl review start --pr <n>`. Enqueues a fresh `pr_review`
-    /// execution against the work item bound to `pr_number`, the same
-    /// dispatch path the engine's dead-review auto-recovery sweep uses
-    /// (see `pr_review_recovery`). Useful for post-hoc review after an
-    /// incident (a prior reviewer died without producing findings) or a
-    /// deliberate re-review after significant new commits.
-    ///
-    /// `repo` disambiguates when the same PR number exists in more than
-    /// one repo (mirrors `FindWorkItemsByPr`'s ambiguity handling).
-    ///
-    /// Replies with [`FrontendEvent::PrReviewTriggered`] on success, or
-    /// `WorkError` when: no work item is bound to the PR (or the match
-    /// is ambiguous and `repo` doesn't narrow it to one), the item has
-    /// no open PR, the item is terminal, or a live execution already
-    /// claims the item.
+    /// Background coordinator only: accept (optionally with edits), reject with a recorded reason, or forward as a
+    /// human card one pending member (`atn_…` or `prp_…`) of an evaluating `followup_proposals` gatekeeper event.
+    /// Replies with [`FrontendEvent::GatekeeperEvent`].
+    TriageFollowupProposal {
+        event_id: String,
+        member_id: String,
+        action: crate::GatekeeperFollowupAction,
+    },
+
+    /// Re-fire the automated review pipeline for a PR on demand (`bossctl review start --pr <n>`). Enqueues a fresh
+    /// `pr_review` execution against the work item bound to `pr_number` (the same path `pr_review_recovery` uses),
+    /// useful for post-hoc review after a dead reviewer or deliberate re-review after new commits. `repo`
+    /// disambiguates when the same PR number exists in multiple repos (mirrors `FindWorkItemsByPr`). Replies with
+    /// [`FrontendEvent::PrReviewTriggered`], or `WorkError` if unbound/ambiguous, no open PR, terminal, or live.
     TriggerPrReview {
         pr_number: i64,
         #[serde(default)]
         repo: Option<String>,
     },
 
-    /// Store the Trunk org API token, provisioned by `boss engine trunk
-    /// set-token` (read from stdin/prompt on the CLI side — never argv).
-    /// Persisted to the OS keychain; never logged, never written to the
-    /// DB or repo. Replies with [`FrontendEvent::TrunkStatus`] reflecting
-    /// the newly stored token.
+    /// Store the Trunk org API token provisioned by `boss engine trunk set-token` (read from stdin/prompt, never
+    /// argv). Persisted to the OS keychain; never logged or written to the DB/repo. Replies with
+    /// [`FrontendEvent::TrunkStatus`].
     TrunkSetToken {
         token: String,
     },
 
-    /// Report whether a Trunk org API token is configured (env override or
-    /// keychain). Once a `trunk_queue`-mechanism product exists, the reply
-    /// will also carry a live `getQueue` smoke-check result in
-    /// `queue_check`; until then that field is always unset. Replies with
+    /// Report whether a Trunk org API token is configured (env override or keychain). Once a `trunk_queue`-mechanism
+    /// product exists, also carries a live `getQueue` smoke-check result in `queue_check`. Replies with
     /// [`FrontendEvent::TrunkStatus`].
     TrunkStatus,
 

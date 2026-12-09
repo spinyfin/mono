@@ -753,6 +753,9 @@ pub(super) async fn submit_for_caller(
     let pr_created_proposals_seam_enabled = server_state.feature_flags.is_enabled("worker_proposals")
         && server_state.feature_flags.is_enabled("pr_created_proposals_seam");
     let background_coordinator_enabled = server_state.feature_flags.is_enabled("background_coordinator");
+    let bg_coordinator_followup_triage_enabled = server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::BG_COORDINATOR_FOLLOWUP_TRIAGE_FLAG);
     // A progression verb mutates the taxonomy, so it never takes the generic
     // auto-apply route: it is scope-checked and applied in its own transaction,
     // and only a live progression run may submit one (a worker's identical
@@ -766,6 +769,7 @@ pub(super) async fn submit_for_caller(
             boss_work_db::ProposalApplyFlags {
                 pr_created_proposals_seam: pr_created_proposals_seam_enabled,
                 background_coordinator: background_coordinator_enabled,
+                bg_coordinator_followup_triage: bg_coordinator_followup_triage_enabled,
             },
             verified_ci.as_ref(),
             ci_probe_error.as_deref(),
@@ -880,6 +884,9 @@ pub(super) async fn submit_for_caller(
                         FrontendEvent::AttentionCreated { attention, group },
                     )
                     .await;
+                if background_coordinator_enabled && bg_coordinator_followup_triage_enabled {
+                    server_state.wake_bg_coordinator();
+                }
             }
             for (attention, group) in preserved_attentions {
                 let product_id = group.product_id.clone();

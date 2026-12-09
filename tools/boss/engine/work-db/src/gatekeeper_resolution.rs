@@ -2,9 +2,40 @@
 use super::*;
 use crate::gatekeeper_guard::{ACTOR, GatekeeperBinding, check_autostart, refuse, scoped_task};
 use boss_protocol::{
-    GatekeeperActionKind as Kind, GatekeeperDigest, GatekeeperDisposition as Disposition, GatekeeperEventDetail,
-    GatekeeperRefusal as Refusal, GatekeeperResolution, OperatorAnswerType, OperatorQuestion, OperatorQuestionStatus,
+    Attention, AttentionGroup, GatekeeperActionKind as Kind, GatekeeperDigest, GatekeeperDisposition as Disposition,
+    GatekeeperEventDetail, GatekeeperFollowupAction, GatekeeperRefusal as Refusal, GatekeeperResolution,
+    GatekeeperTriggerKind, OperatorAnswerType, OperatorQuestion, OperatorQuestionStatus,
 };
+
+/// Result of one background-coordinator follow-up triage action (`accept`,
+/// `reject`, or `forward`) so the RPC handler can publish live attention-group
+/// updates alongside the audited [`GatekeeperEventDetail`].
+#[derive(Debug, Clone)]
+pub struct FollowupTriageOutcome {
+    pub detail: GatekeeperEventDetail,
+    pub group: AttentionGroup,
+    pub members: Vec<Attention>,
+    pub created_task_id: Option<String>,
+}
+
+fn followup_event_group_id(event: &boss_protocol::GatekeeperEvent) -> Result<String> {
+    if event.trigger_kind != GatekeeperTriggerKind::FollowupProposals {
+        return Err(refuse(
+            Refusal::InvalidResolution,
+            "Follow-up proposal triage requires a followup_proposals gatekeeper event.",
+        ));
+    }
+    serde_json::from_str::<serde_json::Value>(&event.original_payload_json)
+        .ok()
+        .and_then(|v| v.get("group_id").and_then(serde_json::Value::as_str).map(str::to_owned))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            refuse(
+                Refusal::InvalidResolution,
+                "Event payload is missing its followup group_id.",
+            )
+        })
+}
 
 fn pending_question(
     conn: &Connection,
@@ -262,6 +293,268 @@ impl WorkDb {
         })
     }
 
+    /// Triage one pending follow-up proposal (`atn_…` or `prp_…`) belonging to
+    /// an evaluating `followup_proposals` gatekeeper event.
+    ///
+    /// - `Accept`: creates a parked (`autostart = false`) task/chore through
+    ///   the shared batch-accept helper (`create_followup_task_for_member_in_tx`),
+    ///   including duplicate detection, origin/proposal provenance, product/project
+    ///   placement, unfinished-source gating, and effort/reasoning classification.
+    /// - `Reject`: marks the attention member dismissed and stamps the
+    ///   `worker_proposals` row `rejected` (`decided_by = 'coordinator'`) with
+    ///   the recorded reason visible via `boss propose --list` / `followup-task --list`
+    ///   and the attention group.
+    /// - `Forward`: validates the rewritten card and raises it on a dedicated
+    ///   parked decision-card item linked to the proposal so the human makes
+    ///   the judgment call without disturbing the originating task.
+    pub fn triage_followup_proposal(
+        &self,
+        binding: &GatekeeperBinding,
+        member_id: &str,
+        action: GatekeeperFollowupAction,
+    ) -> Result<FollowupTriageOutcome> {
+        let (group, members, created_task_id) = self.gatekeeper_transaction(binding, |tx, pending, event| {
+            let group_id = followup_event_group_id(event)?;
+            let group = crate::attentions::load_attention_group_in_tx(tx, &group_id)?
+                .ok_or_else(|| refuse(Refusal::Scope, "The follow-up attention group no longer exists."))?;
+            if group.kind != "followup" || matches!(group.state.as_str(), "actioned" | "dismissed") {
+                return Err(refuse(
+                    Refusal::InvalidResolution,
+                    format!("Follow-up attention group {} is already {}.", group.id, group.state),
+                ));
+            }
+            let members = crate::attentions::load_group_members_in_tx(tx, &group.id)?;
+            let member = members
+                .iter()
+                .find(|m| m.id == member_id || m.source_proposal_id.as_deref() == Some(member_id))
+                .cloned()
+                .ok_or_else(|| {
+                    refuse(
+                        Refusal::Scope,
+                        format!("Proposal `{member_id}` is not a member of follow-up group {}.", group.id),
+                    )
+                })?;
+            if member.answer_state != "open" {
+                return Err(refuse(
+                    Refusal::InvalidResolution,
+                    format!("Follow-up proposal `{member_id}` has already been decided ({}).", member.answer_state),
+                ));
+            }
+            let origin = query_task(tx, &event.work_item_id)?
+                .filter(|t| t.deleted_at.is_none())
+                .ok_or_else(|| refuse(Refusal::Scope, "Originating work item is unavailable."))?;
+            let now = now_string();
+
+            match action {
+                GatekeeperFollowupAction::Accept { overrides, reason } => {
+                    if overrides
+                        .product_id
+                        .as_deref()
+                        .is_some_and(|pid| pid != event.product_id)
+                    {
+                        return Err(refuse(
+                            Refusal::Scope,
+                            "Follow-up acceptance must stay in the event's product.",
+                        ));
+                    }
+                    let unfinished_source = crate::attentions::resolve_unfinished_source_in_tx(
+                        tx,
+                        &origin,
+                        self.pr_state_checker.as_ref(),
+                    )?;
+                    let (created, decision_reason) = crate::attentions::create_followup_task_for_member_in_tx(
+                        tx,
+                        crate::attentions::FollowupCreationContext {
+                            origin: &origin, unfinished_source: unfinished_source.as_ref(), actor: ACTOR, provenance: Some(&event.id),
+                        },
+                        &member,
+                        &overrides,
+                        crate::attentions::FollowupAcceptMode::BackgroundCoordinator {
+                            reason: reason.as_deref(),
+                        },
+                    )
+                    .map_err(|err| refuse(Refusal::InvalidResolution, err.to_string()))?;
+                    tx.execute(
+                        "UPDATE attentions
+                         SET answer_state = 'answered', answered_at = ?2, answer_actor = ?3
+                         WHERE id = ?1",
+                        params![member.id, now, ACTOR],
+                    )?;
+                    let updated_group = crate::attentions::sync_followup_group_after_triage_in_tx(
+                        tx,
+                        &group.id,
+                        Some(&created),
+                        None,
+                        &now,
+                    )?;
+                    let updated_members = crate::attentions::load_group_members_in_tx(tx, &group.id)?;
+                    stage_task_board_change(pending, tx, &created.id)?;
+                    let summary = format!(
+                        "Accepted follow-up {:?} as {} (autostart off)",
+                        created.name,
+                        created.short_label()
+                    );
+                    let detail = serde_json::json!({
+                        "summary": summary,
+                        "group_id": group.id,
+                        "attention_id": member.id,
+                        "proposal_id": member.source_proposal_id,
+                        "created_task_id": created.id,
+                        "decision_reason": decision_reason,
+                        "overrides": overrides,
+                    });
+                    let created_id = created.id.clone();
+                    Ok((
+                        (updated_group, updated_members, Some(created_id.clone())),
+                        Kind::CreateFollowup,
+                        created_id,
+                        detail,
+                    ))
+                }
+                GatekeeperFollowupAction::Reject { reason } => {
+                    let trimmed = reason.trim();
+                    if trimmed.is_empty() || trimmed.len() > 4096 {
+                        return Err(refuse(
+                            Refusal::InvalidResolution,
+                            "Rejecting a follow-up proposal requires a non-empty reason (at most 4 KiB).",
+                        ));
+                    }
+                    tx.execute(
+                        "UPDATE attentions
+                         SET answer_state = 'dismissed', answer = ?2, answered_at = ?3, answer_actor = ?4
+                         WHERE id = ?1",
+                        params![member.id, trimmed, now, ACTOR],
+                    )?;
+                    crate::proposals::mark_followup_proposal_decided_in_tx(
+                        tx,
+                        member.source_proposal_id.as_deref(),
+                        None,
+                        trimmed,
+                        boss_protocol::ProposalDecider::Coordinator,
+                    )?;
+                    let updated_group = crate::attentions::sync_followup_group_after_triage_in_tx(
+                        tx,
+                        &group.id,
+                        None,
+                        Some(trimmed),
+                        &now,
+                    )?;
+                    let updated_members = crate::attentions::load_group_members_in_tx(tx, &group.id)?;
+                    let label = member.proposed_name.as_deref().unwrap_or(&member.id);
+                    let summary = format!("Rejected follow-up {label:?}: {trimmed}");
+                    let target_id = member.source_proposal_id.clone().unwrap_or_else(|| member.id.clone());
+                    let detail = serde_json::json!({
+                        "summary": summary,
+                        "group_id": group.id,
+                        "attention_id": member.id,
+                        "proposal_id": member.source_proposal_id,
+                        "reason": trimmed,
+                    });
+                    Ok((
+                        (updated_group, updated_members, None),
+                        Kind::RejectFollowupProposal,
+                        target_id,
+                        detail,
+                    ))
+                }
+                GatekeeperFollowupAction::Forward { question, overrides } => {
+                    if overrides
+                        .product_id
+                        .as_deref()
+                        .is_some_and(|pid| pid != event.product_id)
+                    {
+                        return Err(refuse(
+                            Refusal::Scope,
+                            "Forwarded follow-up cards must stay in the event's product.",
+                        ));
+                    }
+                    boss_protocol::validate_gatekeeper_card(&question)
+                        .map_err(|err| refuse(Refusal::InvalidResolution, err))?;
+                    if !matches!(question.answer_type, OperatorAnswerType::YesNo) {
+                        return Err(refuse(
+                            Refusal::InvalidResolution,
+                            "A forwarded follow-up card must ask a yes/no decision.",
+                        ));
+                    }
+                    let unfinished_source = crate::attentions::resolve_unfinished_source_in_tx(
+                        tx, &origin, self.pr_state_checker.as_ref(),
+                    )?;
+                    let (card_task, _) = crate::attentions::create_followup_task_for_member_in_tx(
+                        tx,
+                        crate::attentions::FollowupCreationContext {
+                            origin: &origin, unfinished_source: unfinished_source.as_ref(), actor: ACTOR, provenance: Some(&event.id),
+                        },
+                        &member,
+                        &overrides,
+                        crate::attentions::FollowupAcceptMode::BackgroundCoordinatorForwardCard,
+                    )
+                    .map_err(|err| refuse(Refusal::InvalidResolution, err.to_string()))?;
+                    let question_id = next_id("oq");
+                    tx.execute(
+                        "INSERT INTO operator_questions
+                         (id, work_item_id, execution_id, proposal_id, question_json, status, created_at, gatekeeper_event_id, complete_item_on_yes)
+                         VALUES (?1, ?2, NULL, ?3, ?4, 'open', ?5, ?6, 0)",
+                        params![
+                            question_id,
+                            card_task.id,
+                            member.source_proposal_id,
+                            serde_json::to_string(&question)?,
+                            now,
+                            event.id,
+                        ],
+                    )?;
+                    tx.execute(
+                        "UPDATE followup_materializations SET question_id = ?2 WHERE attention_id = ?1",
+                        params![member.id, question_id],
+                    )?;
+                    publish_card(tx, &card_task.id, &question.text, &now)?;
+                    let forward_marker = format!("forwarded_to_human:{question_id}");
+                    tx.execute(
+                        "UPDATE attentions
+                         SET answer_state = 'skipped', answer = ?2, answered_at = ?3, answer_actor = ?4
+                         WHERE id = ?1",
+                        params![member.id, forward_marker, now, ACTOR],
+                    )?;
+                    let updated_group = crate::attentions::sync_followup_group_after_triage_in_tx(
+                        tx,
+                        &group.id,
+                        None,
+                        Some("forwarded_to_human"),
+                        &now,
+                    )?;
+                    let updated_members = crate::attentions::load_group_members_in_tx(tx, &group.id)?;
+                    stage_task_board_change(pending, tx, &card_task.id)?;
+                    let summary = format!(
+                        "Forwarded follow-up {:?} as human decision card ({question_id})",
+                        card_task.name
+                    );
+                    let detail = serde_json::json!({
+                        "summary": summary,
+                        "group_id": group.id,
+                        "attention_id": member.id,
+                        "proposal_id": member.source_proposal_id,
+                        "question_id": question_id,
+                        "card_task_id": card_task.id,
+                        "question": question,
+                    });
+                    let card_task_id = card_task.id.clone();
+                    Ok((
+                        (updated_group, updated_members, Some(card_task_id.clone())),
+                        Kind::RaiseCard,
+                        card_task_id,
+                        detail,
+                    ))
+                }
+            }
+        })?;
+        Ok(FollowupTriageOutcome {
+            detail: self.gatekeeper_event_detail(&binding.event_id)?,
+            group,
+            members,
+            created_task_id,
+        })
+    }
+
     pub fn resolve_gatekeeper_event(
         &self,
         binding: &GatekeeperBinding,
@@ -278,7 +571,10 @@ impl WorkDb {
             let now = now_string();
             let resolution_detail = serde_json::to_value(&resolution)?;
             let autonomous = matches!(resolution, GatekeeperResolution::Answer { .. } | GatekeeperResolution::PushBack { .. } | GatekeeperResolution::ReBrief { .. });
-            if autonomous && crate::gatekeeper::consecutive_autonomous_resolutions_in_tx(tx, &event.work_item_id)? >= crate::gatekeeper::MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS {
+            if autonomous
+                && event.trigger_kind != GatekeeperTriggerKind::FollowupProposals
+                && crate::gatekeeper::consecutive_autonomous_resolutions_in_tx(tx, &event.work_item_id)? >= crate::gatekeeper::MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS
+            {
                 return Err(refuse(Refusal::InvalidResolution, "The autonomous resolution limit requires forwarding or raising a human card."));
             }
             if autonomous && event.trigger_kind.is_live_signal() {
@@ -287,7 +583,48 @@ impl WorkDb {
                     [&event.execution_id], |row| row.get(0))?;
                 if waiting { return Err(refuse(Refusal::InvalidResolution, "Deliver a worker probe before resolving a live blocker.")); }
             }
-            let (disposition, result_question, kind, target) = match resolution {
+            let (disposition, result_question, kind, target) = if event.trigger_kind == GatekeeperTriggerKind::FollowupProposals {
+                if !matches!(resolution, GatekeeperResolution::Answer { answer: None }) {
+                    return Err(refuse(
+                        Refusal::InvalidResolution,
+                        "Resolve a followup_proposals event with `--outcome answer` (without `--answer`) after triaging every pending proposal via `boss gatekeeper followup`.",
+                    ));
+                }
+                let group_id = followup_event_group_id(event)?;
+                let remaining_open: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM attentions WHERE group_id = ?1 AND answer_state = 'open'
+                     AND id IN (SELECT json_extract(value, '$.attention_id') FROM json_each(?2, '$.proposals'))",
+                    params![group_id, event.original_payload_json],
+                    |row| row.get(0),
+                )?;
+                if remaining_open > 0 {
+                    return Err(refuse(
+                        Refusal::InvalidResolution,
+                        format!(
+                            "Follow-up group {group_id} still has {remaining_open} untriaged open proposal(s); accept, reject, or forward every proposal before resolving."
+                        ),
+                    ));
+                }
+                let raised_question_id: Option<String> = tx
+                    .query_row(
+                        "SELECT json_extract(detail_json, '$.question_id')
+                         FROM gatekeeper_actions
+                         WHERE gatekeeper_event_id = ?1 AND action_kind = 'raise_card'
+                         ORDER BY CAST(created_at AS INTEGER) DESC, rowid DESC
+                         LIMIT 1",
+                        [&event.id],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                let disposition = if raised_question_id.is_some() {
+                    Disposition::RaisedCard
+                } else {
+                    Disposition::Answered
+                };
+                (disposition, raised_question_id, Kind::ResolveEvent, event.work_item_id.clone())
+            } else {
+                match resolution {
                 GatekeeperResolution::Forward { text, explanation } => {
                     let record = pending_question(tx, event)?;
                     let question = OperatorQuestion { text, explanation, answer_type: record.question.answer_type.clone() };
@@ -450,6 +787,7 @@ impl WorkDb {
                     self.gatekeeper_rebrief_in_tx(tx, pending, event, description)?;
                     (Disposition::ReBriefed, None, Kind::ResolveEvent, event.work_item_id.clone())
                 }
+            }
             };
             tx.execute("UPDATE gatekeeper_events SET state = 'resolved', disposition = ?2, decision_summary = ?3, result_question_id = ?4, resolved_at = ?5 WHERE id = ?1",
                 params![event.id, disposition.as_str(), summary, result_question, now])?;

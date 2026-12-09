@@ -35,6 +35,31 @@ pub enum GatekeeperResolution {
     },
 }
 
+/// Per-proposal triage action executed by the background coordinator during an
+/// active `followup_proposals` gatekeeper event.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GatekeeperFollowupAction {
+    /// Accept the proposal (creating a parked task/chore with `autostart = false`
+    /// through the shared batch-accept creation path, with optional edits).
+    Accept {
+        #[serde(default)]
+        overrides: super::attention::FollowupMemberOverride,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    /// Reject the proposal with a recorded reason visible via proposal listing
+    /// and the attention group.
+    Reject { reason: String },
+    /// Forward the proposal to the human as an open Kanban decision card for a
+    /// judgment call (policy/architecture change, unclear value, conflicts).
+    Forward {
+        question: Box<super::proposal::OperatorQuestion>,
+        #[serde(default)]
+        overrides: super::attention::FollowupMemberOverride,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatekeeperEventDetail {
     #[serde(serialize_with = "serialize_digest_event")]
@@ -223,6 +248,7 @@ pub enum GatekeeperTriggerKind {
     DeclaredBlocked,
     LiveBlocked,
     EffortEscalation,
+    FollowupProposals,
 }
 
 impl GatekeeperTriggerKind {
@@ -232,6 +258,7 @@ impl GatekeeperTriggerKind {
         Self::DeclaredBlocked,
         Self::LiveBlocked,
         Self::EffortEscalation,
+        Self::FollowupProposals,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -241,6 +268,7 @@ impl GatekeeperTriggerKind {
             Self::DeclaredBlocked => "declared_blocked",
             Self::LiveBlocked => "live_blocked",
             Self::EffortEscalation => "effort_escalation",
+            Self::FollowupProposals => "followup_proposals",
         }
     }
 
@@ -265,6 +293,7 @@ impl std::str::FromStr for GatekeeperTriggerKind {
             "declared_blocked" => Ok(Self::DeclaredBlocked),
             "live_blocked" => Ok(Self::LiveBlocked),
             "effort_escalation" => Ok(Self::EffortEscalation),
+            "followup_proposals" => Ok(Self::FollowupProposals),
             other => Err(format!("unknown gatekeeper trigger_kind `{other}`")),
         }
     }
@@ -430,6 +459,7 @@ pub enum GatekeeperActionKind {
     RestartWorker,
     CreatePrerequisite,
     CreateFollowup,
+    RejectFollowupProposal,
     CreateRevision,
     AddDependency,
     ForwardCard,
@@ -449,6 +479,7 @@ impl GatekeeperActionKind {
         Self::RestartWorker,
         Self::CreatePrerequisite,
         Self::CreateFollowup,
+        Self::RejectFollowupProposal,
         Self::CreateRevision,
         Self::AddDependency,
         Self::ForwardCard,
@@ -468,6 +499,7 @@ impl GatekeeperActionKind {
             Self::RestartWorker => "restart_worker",
             Self::CreatePrerequisite => "create_prerequisite",
             Self::CreateFollowup => "create_followup",
+            Self::RejectFollowupProposal => "reject_followup_proposal",
             Self::CreateRevision => "create_revision",
             Self::AddDependency => "add_dependency",
             Self::ForwardCard => "forward_card",
@@ -498,6 +530,7 @@ impl std::str::FromStr for GatekeeperActionKind {
             "restart_worker" => Ok(Self::RestartWorker),
             "create_prerequisite" => Ok(Self::CreatePrerequisite),
             "create_followup" => Ok(Self::CreateFollowup),
+            "reject_followup_proposal" => Ok(Self::RejectFollowupProposal),
             "create_revision" => Ok(Self::CreateRevision),
             "add_dependency" => Ok(Self::AddDependency),
             "forward_card" => Ok(Self::ForwardCard),

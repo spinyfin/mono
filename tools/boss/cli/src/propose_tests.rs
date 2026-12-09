@@ -481,11 +481,12 @@ fn followup_task_parses_all_fields() {
     ]);
     match args.command {
         Some(ProposeCommand::FollowupTask(a)) => {
-            assert_eq!(a.name, "n");
+            assert!(!a.list);
+            assert_eq!(a.name.as_deref(), Some("n"));
             assert_eq!(a.description_file, Some(PathBuf::from("d.md")));
             assert_eq!(a.effort, Some(EffortLevelArg::Small));
             assert_eq!(a.work_kind, Some(ProposedWorkKindArg::Chore));
-            assert_eq!(a.rationale, "r");
+            assert_eq!(a.rationale.as_deref(), Some("r"));
         }
         other => panic!("expected FollowupTask, got {other:?}"),
     }
@@ -514,6 +515,16 @@ fn followup_task_catalogue_shape_parses_and_brief_is_not_a_flag() {
         Cli::try_parse_from(["boss", "propose", "followup-task", "--name", "n", "--brief", "d"]).is_err(),
         "followup-task takes --description, not --brief"
     );
+    let list_args = parse_propose(&["followup-task", "--list", "--state", "rejected"]);
+    match list_args.command {
+        Some(ProposeCommand::FollowupTask(a)) => {
+            assert!(a.list);
+            assert_eq!(a.state, Some(ProposalStateArg::Rejected));
+            assert!(a.name.is_none());
+            assert!(a.rationale.is_none());
+        }
+        other => panic!("expected FollowupTask --list, got {other:?}"),
+    }
 }
 
 #[test]

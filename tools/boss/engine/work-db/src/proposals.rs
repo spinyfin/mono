@@ -97,6 +97,7 @@ pub struct SubmitWorkerProposalOutcome {
 pub struct ProposalApplyFlags {
     pub pr_created_proposals_seam: bool,
     pub background_coordinator: bool,
+    pub bg_coordinator_followup_triage: bool,
 }
 
 impl ProposalApplyFlags {
@@ -109,6 +110,12 @@ impl ProposalApplyFlags {
     #[must_use]
     pub fn with_background_coordinator(mut self, enabled: bool) -> Self {
         self.background_coordinator = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_bg_coordinator_followup_triage(mut self, enabled: bool) -> Self {
+        self.bg_coordinator_followup_triage = enabled;
         self
     }
 }
@@ -343,7 +350,7 @@ impl WorkDb {
             input,
             ProposalApplyFlags {
                 pr_created_proposals_seam: pr_created_proposals_seam_enabled,
-                background_coordinator: false,
+                ..ProposalApplyFlags::default()
             },
         )
     }
@@ -412,7 +419,7 @@ impl WorkDb {
             pid_is_alive,
             ProposalApplyFlags {
                 pr_created_proposals_seam: pr_created_proposals_seam_enabled,
-                background_coordinator: false,
+                ..ProposalApplyFlags::default()
             },
         )
     }
@@ -665,6 +672,12 @@ impl WorkDb {
             )?;
             if input.kind == ProposalKind::RunDone && state == ProposalState::Applied {
                 record_supersede_close_authorization(&tx, &id, input.execution_id, &payload_json)?;
+            }
+            if flags.background_coordinator
+                && flags.bg_coordinator_followup_triage
+                && let Some((_, ref group)) = staged_followup
+            {
+                let _ = crate::gatekeeper::ingress_followup_proposals_in_tx(&tx, &group.id, Some(input.execution_id))?;
             }
             commit_and_publish(tx, pending, &self.event_bus)?;
 
@@ -980,7 +993,7 @@ pub(crate) fn mark_followup_proposal_decided_in_tx(
     conn.execute(
         "UPDATE worker_proposals
          SET state = ?2, decided_by = ?3, decision_reason = ?4, applied_ref = ?5, decided_at = ?6
-         WHERE id = ?1",
+         WHERE id = ?1 AND kind = 'followup_task' AND state = 'proposed'",
         params![
             proposal_id,
             state.as_str(),

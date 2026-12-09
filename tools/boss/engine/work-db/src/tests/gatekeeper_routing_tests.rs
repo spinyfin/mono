@@ -22,7 +22,7 @@ use crate::pr_state::{FakePrStateChecker, PrOpenState};
 use crate::test_support::{create_ready_chore_execution, create_test_chore, create_test_product, open_db};
 use crate::{CreateRevisionInput, ProposalApplyFlags, SubmitWorkerProposalInput, WorkDb};
 
-fn sample_question(text: &str) -> OperatorQuestion {
+pub(super) fn sample_question(text: &str) -> OperatorQuestion {
     OperatorQuestion {
         text: text.to_owned(),
         answer_type: OperatorAnswerType::YesNo,
@@ -30,20 +30,20 @@ fn sample_question(text: &str) -> OperatorQuestion {
     }
 }
 
-fn load_task(db: &WorkDb, id: &str) -> Task {
+pub(super) fn load_task(db: &WorkDb, id: &str) -> Task {
     crate::query_ensure::query_task(&db.connect().unwrap(), id)
         .unwrap()
         .unwrap()
 }
 
-fn start_chore_execution(db: &WorkDb, chore_id: &str) -> String {
+pub(super) fn start_chore_execution(db: &WorkDb, chore_id: &str) -> String {
     let exec = create_ready_chore_execution(db, chore_id.to_owned());
     db.start_execution_run(&exec.id, "w", "s", "lease", "ws", "/tmp/ws")
         .unwrap();
     exec.id
 }
 
-fn submit_run_done_question(
+pub(super) fn submit_run_done_question(
     db: &WorkDb,
     exec_id: &str,
     chore_id: &str,
@@ -71,6 +71,7 @@ fn submit_run_done_question(
             ProposalApplyFlags {
                 pr_created_proposals_seam: false,
                 background_coordinator,
+                ..ProposalApplyFlags::default()
             },
         )
         .unwrap()
@@ -127,6 +128,7 @@ fn flag_off_preserves_direct_open_question_and_bare_blocked_parity() {
         ProposalApplyFlags {
             pr_created_proposals_seam: false,
             background_coordinator: false,
+            ..ProposalApplyFlags::default()
         },
     )
     .unwrap()
@@ -305,6 +307,7 @@ fn live_signals_enqueue_up_to_per_execution_cap_without_dropping_attention() {
         ProposalApplyFlags {
             pr_created_proposals_seam: false,
             background_coordinator: true,
+            ..ProposalApplyFlags::default()
         },
     )
     .unwrap()
@@ -330,6 +333,7 @@ fn live_signals_enqueue_up_to_per_execution_cap_without_dropping_attention() {
         ProposalApplyFlags {
             pr_created_proposals_seam: false,
             background_coordinator: true,
+            ..ProposalApplyFlags::default()
         },
     )
     .unwrap()
@@ -812,6 +816,7 @@ fn flag_on_same_as_links_before_gatekeeper_ingress() {
             ProposalApplyFlags {
                 pr_created_proposals_seam: false,
                 background_coordinator: true,
+                ..ProposalApplyFlags::default()
             },
         )
         .unwrap()
@@ -890,6 +895,7 @@ fn submit_live_blocked(db: &WorkDb, exec_id: &str, chore_id: &str, key: &str, ba
         ProposalApplyFlags {
             pr_created_proposals_seam: false,
             background_coordinator,
+            ..ProposalApplyFlags::default()
         },
     )
     .unwrap()
@@ -918,6 +924,7 @@ fn submit_followup_proposal(db: &WorkDb, exec_id: &str, chore_id: &str, key: &st
         ProposalApplyFlags {
             pr_created_proposals_seam: false,
             background_coordinator: false,
+            ..ProposalApplyFlags::default()
         },
     )
     .unwrap()
@@ -1135,6 +1142,7 @@ fn calibration_queries_exercise_boundary_and_reset_cases() {
             ProposalApplyFlags {
                 pr_created_proposals_seam: false,
                 background_coordinator: false,
+                ..ProposalApplyFlags::default()
             },
         )
         .unwrap()
@@ -2460,6 +2468,390 @@ fn requeued_event_uses_evaluation_deadline_not_queued_deadline() {
         .unwrap();
     assert_eq!(promoted.len(), 1);
     assert_eq!(promoted[0].disposition, GatekeeperDisposition::PassthroughTimeout);
+}
+
+#[test]
+fn followup_proposals_flag_off_preserves_existing_attention_group_behaviour() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, product.id.clone(), "Origin chore");
+    let exec_id = start_chore_execution(&db, &chore.id);
+
+    let payload = serde_json::json!({
+        "proposed_name": "Add retry jitter to client",
+        "proposed_description": "Add bounded exponential backoff with jitter.",
+        "proposed_effort": "small",
+        "proposed_work_kind": "chore",
+        "rationale": "Observed transient 5xx responses"
+    })
+    .to_string();
+    let outcome = db
+        .submit_worker_proposal_with_apply_flags(
+            SubmitWorkerProposalInput {
+                execution_id: &exec_id,
+                work_item_id: &chore.id,
+                kind: ProposalKind::FollowupTask,
+                payload_json: &payload,
+                idempotency_key: "fu-flag-off-1",
+            },
+            ProposalApplyFlags {
+                background_coordinator: true,
+                bg_coordinator_followup_triage: false,
+                ..ProposalApplyFlags::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(outcome.proposal.state, boss_protocol::ProposalState::Proposed);
+    let (attention, group) = outcome.staged_followup.expect("must still stage into followup group");
+    assert_eq!(group.kind, "followup");
+    assert_eq!(attention.answer_state, "open");
+    assert!(
+        db.list_gatekeeper_events_for_item(&chore.id).unwrap().is_empty(),
+        "flag off must not enqueue any gatekeeper event"
+    );
+}
+
+#[test]
+fn followup_proposals_batch_delivery_accept_dedup_reject_forward_and_audit() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let project = db
+        .create_project(boss_protocol::CreateProjectInput {
+            product_id: product.id.clone(),
+            name: "Target Project".to_owned(),
+            description: None,
+            goal: None,
+            autostart: false,
+            no_design_task: true,
+            design_reasoning_effort_xhigh: false,
+        })
+        .unwrap();
+    let origin = create_test_chore(&db, product.id.clone(), "Origin delivery chore");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'in_review', pr_url = ?2 WHERE id = ?1",
+            rusqlite::params![origin.id, "https://github.com/spinyfin/mono/pull/912"],
+        )
+        .unwrap();
+    let exec_id = start_chore_execution(&db, &origin.id);
+
+    // Seed an existing open chore to verify duplicate rejection on accept.
+    let existing_dup = create_test_chore(&db, product.id.clone(), "Already tracked chore");
+
+    let flags = ProposalApplyFlags {
+        background_coordinator: true,
+        bg_coordinator_followup_triage: true,
+        ..ProposalApplyFlags::default()
+    };
+    let submit = |key: &str, name: &str, desc: &str, kind: &str| {
+        let payload = serde_json::json!({
+            "proposed_name": name,
+            "proposed_description": desc,
+            "proposed_effort": "small",
+            "proposed_work_kind": kind,
+            "rationale": "Found during implementation"
+        })
+        .to_string();
+        db.submit_worker_proposal_with_apply_flags(
+            SubmitWorkerProposalInput {
+                execution_id: &exec_id,
+                work_item_id: &origin.id,
+                kind: ProposalKind::FollowupTask,
+                payload_json: &payload,
+                idempotency_key: key,
+            },
+            flags,
+        )
+        .unwrap()
+        .unwrap()
+    };
+
+    let p1 = submit("fu-1", "Harden parser timeout", "Cap regex backtracking.", "task");
+    let p2 = submit("fu-2", "Already tracked chore", "Duplicate of existing work.", "chore");
+    let p3 = submit(
+        "fu-3",
+        "Change retention policy",
+        "Drop old logs after 7 days.",
+        "chore",
+    );
+    let group_id = p1.staged_followup.as_ref().unwrap().1.id.clone();
+
+    let p4 = submit("fu-4", "Improve parser diagnostics", "Report input offsets.", "chore");
+
+    // All four proposals coalesce into ONE queued `followup_proposals` event.
+    let events = db.list_gatekeeper_events_for_item(&origin.id).unwrap();
+    assert_eq!(events.len(), 1);
+    let ev = &events[0];
+    assert_eq!(ev.trigger_kind, GatekeeperTriggerKind::FollowupProposals);
+    assert_eq!(ev.state, GatekeeperEventState::Queued);
+    let batch_payload: serde_json::Value = serde_json::from_str(&ev.original_payload_json).unwrap();
+    assert_eq!(batch_payload["group_id"], group_id);
+    assert_eq!(batch_payload["proposals"].as_array().unwrap().len(), 4);
+
+    // Originating task moving to `done` must NOT supersede the active followup_proposals event.
+    crate::task_status_audit::execute(
+        &db.connect().unwrap(),
+        "merge",
+        "engine",
+        "UPDATE tasks SET status = 'done' WHERE id = ?1",
+        [&origin.id],
+    )
+    .unwrap();
+    assert_eq!(
+        db.get_gatekeeper_event(&ev.id).unwrap().unwrap().state,
+        GatekeeperEventState::Queued
+    );
+
+    // Claim the event for evaluation.
+    db.mark_gatekeeper_event_evaluating(&ev.id, Some("tok-followup"))
+        .unwrap()
+        .unwrap();
+    let binding = crate::gatekeeper_guard::GatekeeperBinding {
+        event_id: ev.id.clone(),
+        spawn_token: "tok-followup".to_owned(),
+    };
+
+    // Cannot resolve while untriaged open proposals remain.
+    let err = db
+        .resolve_gatekeeper_event(
+            &binding,
+            "premature",
+            boss_protocol::GatekeeperResolution::Answer { answer: None },
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("untriaged open proposal"), "{err}");
+
+    // 1. Accept p1 with edits (name, description, target project).
+    let accepted = db
+        .triage_followup_proposal(
+            &binding,
+            &p1.proposal.id,
+            boss_protocol::GatekeeperFollowupAction::Accept {
+                overrides: boss_protocol::FollowupMemberOverride::builder()
+                    .name("Harden parser timeout bounds")
+                    .description("Cap regex backtracking and add unit tests.")
+                    .project_id(&project.id)
+                    .build(),
+                reason: Some("Verified unfixed in parser".to_owned()),
+            },
+        )
+        .unwrap();
+    let created_id = accepted.created_task_id.expect("accept must create a task");
+    let created_task = match db.get_work_item(&created_id).unwrap() {
+        boss_protocol::WorkItem::Task(t) => t,
+        other => panic!("expected project task, got {other:?}"),
+    };
+    assert!(
+        !created_task.autostart,
+        "automatically accepted follow-up must have autostart off"
+    );
+    assert_eq!(created_task.status, TaskStatus::Todo);
+    assert_eq!(created_task.name, "Harden parser timeout bounds");
+    assert_eq!(created_task.project_id.as_deref(), Some(project.id.as_str()));
+    assert_eq!(created_task.origin_task_short_id, origin.short_id);
+    assert_eq!(created_task.origin_pr_number, Some(912));
+    assert_eq!(
+        created_task.created_via,
+        format!(
+            "{}{}",
+            boss_protocol::CREATED_VIA_BG_FOLLOWUP_PROPOSAL_PREFIX,
+            p1.proposal.id
+        )
+    );
+    assert!(
+        created_task
+            .description
+            .contains("Automatically accepted from worker follow-up"),
+        "{}",
+        created_task.description
+    );
+    assert_eq!(created_task.effort_level, Some(boss_protocol::EffortLevel::Small));
+    assert!(created_task.reasoning.is_some());
+    let p1_stored = db
+        .list_worker_proposals(None, Some(&origin.id), None, None, None)
+        .unwrap();
+    let p1_row = p1_stored.iter().find(|p| p.id == p1.proposal.id).unwrap();
+    assert_eq!(p1_row.state, boss_protocol::ProposalState::Applied);
+    assert_eq!(p1_row.decided_by, Some(boss_protocol::ProposalDecider::Coordinator));
+    assert_eq!(p1_row.applied_ref.as_deref(), Some(created_id.as_str()));
+
+    db.triage_followup_proposal(
+        &binding,
+        &p4.proposal.id,
+        boss_protocol::GatekeeperFollowupAction::Accept {
+            overrides: Default::default(),
+            reason: None,
+        },
+    )
+    .unwrap();
+
+    // 2. Dedup blocks accepting p2 (same title as existing_dup); rejecting records the reason.
+    let dup_err = db
+        .triage_followup_proposal(
+            &binding,
+            &p2.proposal.id,
+            boss_protocol::GatekeeperFollowupAction::Accept {
+                overrides: Default::default(),
+                reason: None,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        dup_err.to_string().contains("duplicate follow-up proposal") && dup_err.to_string().contains(&existing_dup.id),
+        "{dup_err}"
+    );
+    let reject_reason = format!("Duplicate of existing chore {}", existing_dup.short_label());
+    db.triage_followup_proposal(
+        &binding,
+        &p2.proposal.id,
+        boss_protocol::GatekeeperFollowupAction::Reject {
+            reason: reject_reason.clone(),
+        },
+    )
+    .unwrap();
+    let p2_row = db
+        .list_worker_proposals(None, Some(&origin.id), Some(ProposalKind::FollowupTask), None, None)
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == p2.proposal.id)
+        .unwrap();
+    assert_eq!(p2_row.state, boss_protocol::ProposalState::Rejected);
+    assert_eq!(p2_row.decided_by, Some(boss_protocol::ProposalDecider::Coordinator));
+    assert_eq!(p2_row.decision_reason.as_deref(), Some(reject_reason.as_str()));
+    let members = db.list_attentions_for_group(&group_id).unwrap();
+    let m2 = members
+        .iter()
+        .find(|m| m.source_proposal_id.as_deref() == Some(p2.proposal.id.as_str()))
+        .unwrap();
+    assert_eq!(m2.answer_state, "dismissed");
+    assert_eq!(m2.answer.as_deref(), Some(reject_reason.as_str()));
+
+    // 3. Forward p3 to the human as a decision card.
+    let card_question = sample_question("Approve changing log retention to 7 days?");
+    let forwarded = db
+        .triage_followup_proposal(
+            &binding,
+            &p3.proposal.id,
+            boss_protocol::GatekeeperFollowupAction::Forward {
+                question: Box::new(card_question.clone()),
+                overrides: Default::default(),
+            },
+        )
+        .unwrap();
+    let card_task_id = forwarded.created_task_id.expect("forward must create a card task");
+    let card_task = match db.get_work_item(&card_task_id).unwrap() {
+        boss_protocol::WorkItem::Chore(t) | boss_protocol::WorkItem::Task(t) => t,
+        other => panic!("expected card chore, got {other:?}"),
+    };
+    assert_eq!(card_task.status, TaskStatus::Blocked);
+    assert_eq!(card_task.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+    assert!(!card_task.autostart);
+    assert_eq!(
+        card_task.created_via,
+        format!(
+            "{}{}",
+            boss_protocol::CREATED_VIA_BG_FOLLOWUP_CARD_PREFIX,
+            p3.proposal.id
+        )
+    );
+    assert!(card_task.operator_question.is_some());
+
+    // Resolve the batch event now that all 4 proposals are decided.
+    let detail = db
+        .resolve_gatekeeper_event(
+            &binding,
+            "Accepted 2 parked follow-ups, rejected 1 duplicate, forwarded 1 policy question",
+            boss_protocol::GatekeeperResolution::Answer { answer: None },
+        )
+        .unwrap();
+    assert_eq!(detail.event.state, GatekeeperEventState::Resolved);
+    assert_eq!(detail.event.disposition, Some(GatekeeperDisposition::RaisedCard));
+    let action_kinds: Vec<_> = detail.actions.iter().map(|a| a.action_kind).collect();
+    assert!(action_kinds.contains(&boss_protocol::GatekeeperActionKind::CreateFollowup));
+    assert!(action_kinds.contains(&boss_protocol::GatekeeperActionKind::RejectFollowupProposal));
+    assert!(action_kinds.contains(&boss_protocol::GatekeeperActionKind::RaiseCard));
+    assert!(action_kinds.contains(&boss_protocol::GatekeeperActionKind::ResolveEvent));
+
+    // Audit visibility via gatekeeper_digest.
+    let digest = db.gatekeeper_digest(Some(&product.id), 10).unwrap();
+    assert_eq!(digest.events.len(), 1);
+    assert_eq!(digest.events[0].event.id, ev.id);
+
+    // Card provenance projects `raised_by_coordinator` once event is resolved.
+    let card_after = match db.get_work_item(&card_task_id).unwrap() {
+        boss_protocol::WorkItem::Chore(t) | boss_protocol::WorkItem::Task(t) => t,
+        other => panic!("expected card chore, got {other:?}"),
+    };
+    let prov = card_after.operator_question.unwrap().provenance.unwrap();
+    assert_eq!(
+        prov.origin,
+        boss_protocol::OperatorQuestionProvenanceOrigin::RaisedByCoordinator
+    );
+
+    // Human answers Yes on the forwarded card -> task lands parked in backlog & proposal marked applied.
+    db.answer_operator_question(&card_task_id, boss_protocol::OperatorAnswer::YesNo { value: true })
+        .unwrap();
+    let card_accepted = match db.get_work_item(&card_task_id).unwrap() {
+        boss_protocol::WorkItem::Chore(t) | boss_protocol::WorkItem::Task(t) => t,
+        other => panic!("expected card chore, got {other:?}"),
+    };
+    assert_eq!(card_accepted.status, TaskStatus::Todo);
+    assert!(!card_accepted.autostart);
+    let p3_row = db
+        .list_worker_proposals(None, Some(&origin.id), Some(ProposalKind::FollowupTask), None, None)
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == p3.proposal.id)
+        .unwrap();
+    assert_eq!(p3_row.state, boss_protocol::ProposalState::Applied);
+    assert_eq!(p3_row.decided_by, Some(boss_protocol::ProposalDecider::Human));
+    assert_eq!(p3_row.applied_ref.as_deref(), Some(card_task_id.as_str()));
+
+    // Group is actioned with the accepted task recorded.
+    let final_group = db.get_attention_group(&group_id).unwrap();
+    assert_eq!(final_group.state, "actioned");
+}
+
+#[test]
+fn enqueue_pending_followup_batches_picks_up_existing_open_groups_and_does_not_requeue_passthrough() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let origin = create_test_chore(&db, product.id.clone(), "Backfill origin");
+    let exec_id = start_chore_execution(&db, &origin.id);
+
+    // Stage a proposal with triage flag OFF (no gatekeeper event yet).
+    let payload = serde_json::json!({
+        "proposed_name": "Clean up dead helper",
+        "proposed_description": "Remove unused helper function.",
+        "rationale": "Spotted while editing nearby code"
+    })
+    .to_string();
+    db.submit_worker_proposal_with_apply_flags(
+        SubmitWorkerProposalInput {
+            execution_id: &exec_id,
+            work_item_id: &origin.id,
+            kind: ProposalKind::FollowupTask,
+            payload_json: &payload,
+            idempotency_key: "fu-sweep-1",
+        },
+        ProposalApplyFlags::default(),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(db.list_gatekeeper_events_for_item(&origin.id).unwrap().is_empty());
+
+    // Once triage is enabled, the sweep picks up the pending batch once.
+    let first = db.enqueue_pending_followup_batches().unwrap();
+    assert_eq!(first.len(), 1);
+    assert!(db.enqueue_pending_followup_batches().unwrap().is_empty());
+
+    // If that event fails open (passthrough), the sweep does NOT re-enqueue in a loop.
+    db.promote_gatekeeper_event_passthrough(&first[0], GatekeeperDisposition::PassthroughTimeout)
+        .unwrap();
+    assert!(db.enqueue_pending_followup_batches().unwrap().is_empty());
 }
 
 #[path = "gatekeeper_withdrawal_tests.rs"]

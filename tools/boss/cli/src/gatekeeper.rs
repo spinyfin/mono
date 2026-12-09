@@ -1,7 +1,8 @@
 //! Inspect and resolve the engine's background question evaluations.
 use crate::{CliError, RunContext, connect_for_work, print_entity, unexpected_event};
 use boss_protocol::{
-    FrontendEvent, FrontendRequest, GatekeeperResolution, OperatorAnswer, OperatorAnswerType, OperatorQuestion,
+    FollowupMemberOverride, FrontendEvent, FrontendRequest, GatekeeperFollowupAction, GatekeeperResolution,
+    OperatorAnswer, OperatorAnswerType, OperatorQuestion,
 };
 use clap::{Args, Subcommand, ValueEnum};
 
@@ -21,6 +22,81 @@ pub(crate) enum GatekeeperCommand {
         #[command(subcommand)]
         command: NotesCommand,
     },
+    /// Triage pending worker follow-up proposals during an active
+    /// `followup_proposals` gatekeeper event.
+    Followup {
+        #[command(subcommand)]
+        command: FollowupCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum FollowupCommand {
+    /// Accept a pending follow-up proposal (optionally editing name,
+    /// description, target project, effort, or work kind). Always creates
+    /// the work item with autostart off (parked in the backlog).
+    Accept(FollowupAcceptArgs),
+    /// Reject a pending follow-up proposal with a recorded reason.
+    Reject(FollowupRejectArgs),
+    /// Forward a pending follow-up proposal to the human as an open Kanban
+    /// decision card for a judgment call.
+    Forward(FollowupForwardArgs),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct FollowupAcceptArgs {
+    event: String,
+    /// Attention member id (`atn_…`) or source proposal id (`prp_…`).
+    proposal: String,
+    #[arg(long)]
+    name: Option<String>,
+    #[arg(long, conflicts_with = "description_file")]
+    description: Option<String>,
+    #[arg(long = "description-file", conflicts_with = "description")]
+    description_file: Option<std::path::PathBuf>,
+    #[arg(long = "project-id", value_name = boss_protocol::WORK_ITEM_ID_VALUE_NAME)]
+    project_id: Option<String>,
+    #[arg(long)]
+    effort: Option<String>,
+    #[arg(long = "work-kind")]
+    work_kind: Option<String>,
+    #[arg(long)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct FollowupRejectArgs {
+    event: String,
+    /// Attention member id (`atn_…`) or source proposal id (`prp_…`).
+    proposal: String,
+    #[arg(long)]
+    reason: String,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct FollowupForwardArgs {
+    event: String,
+    /// Attention member id (`atn_…`) or source proposal id (`prp_…`).
+    proposal: String,
+    #[arg(long)]
+    question: String,
+    #[arg(long = "explanation-file")]
+    explanation_file: std::path::PathBuf,
+    /// A JSON OperatorAnswerType for the card; defaults to yes/no.
+    #[arg(long = "answer-type-file")]
+    answer_type_file: Option<std::path::PathBuf>,
+    #[arg(long)]
+    name: Option<String>,
+    #[arg(long, conflicts_with = "description_file")]
+    description: Option<String>,
+    #[arg(long = "description-file", conflicts_with = "description")]
+    description_file: Option<std::path::PathBuf>,
+    #[arg(long = "project-id", value_name = boss_protocol::WORK_ITEM_ID_VALUE_NAME)]
+    project_id: Option<String>,
+    #[arg(long)]
+    effort: Option<String>,
+    #[arg(long = "work-kind")]
+    work_kind: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -138,6 +214,79 @@ impl ResolveArgs {
     }
 }
 
+impl FollowupCommand {
+    fn request(self) -> Result<FrontendRequest, CliError> {
+        match self {
+            FollowupCommand::Accept(args) => {
+                let description = match (args.description, args.description_file) {
+                    (Some(text), None) => Some(text),
+                    (None, Some(path)) => Some(read_file(&path)?),
+                    (None, None) => None,
+                    (Some(_), Some(_)) => unreachable!("conflicts_with"),
+                };
+                Ok(FrontendRequest::TriageFollowupProposal {
+                    event_id: args.event,
+                    member_id: args.proposal,
+                    action: GatekeeperFollowupAction::Accept {
+                        overrides: FollowupMemberOverride {
+                            name: args.name,
+                            description,
+                            effort: args.effort,
+                            work_kind: args.work_kind,
+                            product_id: None,
+                            project_id: args.project_id,
+                        },
+                        reason: args.reason,
+                    },
+                })
+            }
+            FollowupCommand::Reject(args) => Ok(FrontendRequest::TriageFollowupProposal {
+                event_id: args.event,
+                member_id: args.proposal,
+                action: GatekeeperFollowupAction::Reject { reason: args.reason },
+            }),
+            FollowupCommand::Forward(args) => {
+                let description = match (args.description, args.description_file) {
+                    (Some(text), None) => Some(text),
+                    (None, Some(path)) => Some(read_file(&path)?),
+                    (None, None) => None,
+                    (Some(_), Some(_)) => unreachable!("conflicts_with"),
+                };
+                let explanation = read_file(&args.explanation_file)?;
+                let answer_type = args
+                    .answer_type_file
+                    .map(|path| {
+                        serde_json::from_str::<OperatorAnswerType>(&read_file(&path)?)
+                            .map_err(|error| CliError::usage(format!("Invalid answer type: {error}")))
+                    })
+                    .transpose()?
+                    .unwrap_or(OperatorAnswerType::YesNo);
+                let question = OperatorQuestion {
+                    text: args.question,
+                    explanation,
+                    answer_type,
+                };
+                boss_protocol::validate_gatekeeper_card(&question).map_err(CliError::usage)?;
+                Ok(FrontendRequest::TriageFollowupProposal {
+                    event_id: args.event,
+                    member_id: args.proposal,
+                    action: GatekeeperFollowupAction::Forward {
+                        question: Box::new(question),
+                        overrides: FollowupMemberOverride {
+                            name: args.name,
+                            description,
+                            effort: args.effort,
+                            work_kind: args.work_kind,
+                            product_id: None,
+                            project_id: args.project_id,
+                        },
+                    },
+                })
+            }
+        }
+    }
+}
+
 pub(crate) async fn run(command: GatekeeperCommand, ctx: &RunContext) -> Result<(), CliError> {
     let notes_only = matches!(
         command,
@@ -172,6 +321,7 @@ pub(crate) async fn run(command: GatekeeperCommand, ctx: &RunContext) -> Result<
             spawn_token,
             body: read_file(&file)?,
         },
+        GatekeeperCommand::Followup { command } => command.request()?,
     };
     let mut client = connect_for_work(ctx).await?;
     let value = match client.send_request(&request).await.map_err(CliError::internal)? {
@@ -385,5 +535,102 @@ mod tests {
                 .to_string()
                 .contains("bindings are immutable")
         );
+    }
+
+    #[test]
+    fn followup_triage_verbs_parse_accept_reject_and_forward() {
+        let desc_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(desc_file.path(), "Tightened follow-up description").unwrap();
+        let GatekeeperCommand::Followup { command } = parse(&[
+            "boss",
+            "gatekeeper",
+            "followup",
+            "accept",
+            "gk_batch",
+            "prp_1",
+            "--name",
+            "Edited title",
+            "--description-file",
+            desc_file.path().to_str().unwrap(),
+            "--project-id",
+            "proj_target",
+            "--effort",
+            "small",
+            "--reason",
+            "Verified against current source",
+        ]) else {
+            panic!("expected followup accept");
+        };
+        match command.request().unwrap() {
+            FrontendRequest::TriageFollowupProposal {
+                event_id,
+                member_id,
+                action: GatekeeperFollowupAction::Accept { overrides, reason },
+            } => {
+                assert_eq!(event_id, "gk_batch");
+                assert_eq!(member_id, "prp_1");
+                assert_eq!(overrides.name.as_deref(), Some("Edited title"));
+                assert_eq!(
+                    overrides.description.as_deref(),
+                    Some("Tightened follow-up description")
+                );
+                assert_eq!(overrides.project_id.as_deref(), Some("proj_target"));
+                assert_eq!(overrides.effort.as_deref(), Some("small"));
+                assert_eq!(reason.as_deref(), Some("Verified against current source"));
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+
+        let GatekeeperCommand::Followup { command } = parse(&[
+            "boss",
+            "gatekeeper",
+            "followup",
+            "reject",
+            "gk_batch",
+            "atn_2",
+            "--reason",
+            "Already fixed on main",
+        ]) else {
+            panic!("expected followup reject");
+        };
+        assert!(matches!(
+            command.request().unwrap(),
+            FrontendRequest::TriageFollowupProposal {
+                event_id,
+                member_id,
+                action: GatekeeperFollowupAction::Reject { reason },
+            } if event_id == "gk_batch" && member_id == "atn_2" && reason == "Already fixed on main"
+        ));
+
+        let expl_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            expl_file.path(),
+            "Context:\nProposal changes our retention policy.\nYes:\nKeep the follow-up in the backlog.\nNo:\nDecline and archive the proposal.\nRecommendation:\nI recommend No until policy review finishes.\n",
+        )
+        .unwrap();
+        let GatekeeperCommand::Followup { command } = parse(&[
+            "boss",
+            "gatekeeper",
+            "followup",
+            "forward",
+            "gk_batch",
+            "prp_3",
+            "--question",
+            "Approve changing the retention policy follow-up?",
+            "--explanation-file",
+            expl_file.path().to_str().unwrap(),
+        ]) else {
+            panic!("expected followup forward");
+        };
+        assert!(matches!(
+            command.request().unwrap(),
+            FrontendRequest::TriageFollowupProposal {
+                event_id,
+                member_id,
+                action: GatekeeperFollowupAction::Forward { question, .. },
+            } if event_id == "gk_batch"
+                && member_id == "prp_3"
+                && question.text == "Approve changing the retention policy follow-up?"
+        ));
     }
 }

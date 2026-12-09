@@ -29,6 +29,13 @@ fn gatekeeper_requests_are_coordinator_only_and_writes_are_not_replayed() {
                 description: "updated".into(),
             },
         },
+        FrontendRequest::TriageFollowupProposal {
+            event_id: "gk_one".into(),
+            member_id: "atn_one".into(),
+            action: crate::GatekeeperFollowupAction::Reject {
+                reason: "already done".into(),
+            },
+        },
     ];
     for request in reads.iter().chain(writes.iter()) {
         assert_eq!(

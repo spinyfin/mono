@@ -839,6 +839,16 @@ pub(super) fn apply_item_answer_in_tx(
         question,
         proposal_id,
     } = target;
+    let forwarded_followup_card: bool = ctx.is_canonical
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM followup_materializations m
+         JOIN attentions a ON a.id = m.attention_id
+         LEFT JOIN worker_proposals p ON p.id = a.source_proposal_id
+         WHERE m.task_id = ?1 AND m.question_id = ?2
+           AND (a.source_proposal_id IS NULL OR p.kind = 'followup_task'))",
+            params![task.id, question.question.id],
+            |row| row.get(0),
+        )?;
     let mut effect = ItemAnswerEffect::default();
     let mut archive_reason = None;
     let ladder_question = ctx.is_canonical && crate::progression_ladder::is_ladder_question(tx, &question.question.id)?;
@@ -954,6 +964,49 @@ pub(super) fn apply_item_answer_in_tx(
             )?;
             effect.prerequisite_work_item_id = Some(linked.id);
         }
+        (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::YesNo) if forwarded_followup_card => {
+            // Forwarded follow-up proposal accepted by human: keep it parked in
+            // the backlog (`autostart = 0`, `status = 'todo'`) so the human
+            // controls when it starts, and mark the originating proposal applied.
+            let block = authorization_block(&question.question, &timestamp);
+            let description = format!("{}{block}", task.description);
+            crate::description_guard::validate_description_update(&task.description, &description, false)?;
+            let basis = attribution.basis("operator_question_followup_card_accept");
+            crate::task_status_audit::execute(
+                tx,
+                &basis,
+                attribution.actor,
+                "UPDATE tasks
+                 SET description = ?2, status = 'todo', blocked_reason = NULL,
+                     blocked_detail = NULL, autostart = 0, last_status_actor = ?4,
+                     updated_at = ?3
+                 WHERE id = ?1 AND deleted_at IS NULL",
+                params![task.id, description, ctx.now, attribution.actor],
+            )?;
+            if !proposal_id.is_empty() {
+                crate::proposals::mark_followup_proposal_decided_in_tx(
+                    tx,
+                    Some(proposal_id),
+                    Some(&task.id),
+                    "human accepted forwarded follow-up proposal",
+                    boss_protocol::ProposalDecider::Human,
+                )?;
+            }
+            stage_task_board_change(pending, tx, &task.id)?;
+            effect.touched_work_item_ids.push(task.id.clone());
+        }
+        (OperatorAnswer::YesNo { value: false }, OperatorAnswerType::YesNo) if forwarded_followup_card => {
+            if !proposal_id.is_empty() {
+                crate::proposals::mark_followup_proposal_decided_in_tx(
+                    tx,
+                    Some(proposal_id),
+                    None,
+                    "human declined forwarded follow-up proposal",
+                    boss_protocol::ProposalDecider::Human,
+                )?;
+            }
+            archive_reason = Some("human declined forwarded follow-up proposal".to_owned());
+        }
         (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::YesNo)
             if question.complete_item_on_yes && ctx.is_canonical =>
         {
@@ -994,6 +1047,15 @@ pub(super) fn apply_item_answer_in_tx(
         (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. })
             if ctx.disposition == Some(ChoiceDisposition::Archive) =>
         {
+            if forwarded_followup_card && !proposal_id.is_empty() {
+                crate::proposals::mark_followup_proposal_decided_in_tx(
+                    tx,
+                    Some(proposal_id),
+                    None,
+                    &format!("human declined forwarded follow-up proposal ({value})"),
+                    boss_protocol::ProposalDecider::Human,
+                )?;
+            }
             archive_reason = Some(value.clone());
         }
         (OperatorAnswer::PerItemChoice { choices }, OperatorAnswerType::PerItemChoice { .. })

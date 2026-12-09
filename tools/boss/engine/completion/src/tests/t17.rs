@@ -656,6 +656,7 @@ async fn background_coordinator_routes_bare_declared_blocked_and_stop_signals_in
         crate::work::ProposalApplyFlags {
             pr_created_proposals_seam: false,
             background_coordinator: true,
+            ..Default::default()
         },
     )
     .unwrap()
@@ -684,6 +685,7 @@ async fn background_coordinator_routes_bare_declared_blocked_and_stop_signals_in
             crate::work::ProposalApplyFlags {
                 pr_created_proposals_seam: false,
                 background_coordinator: true,
+                ..Default::default()
             },
         )
         .unwrap()
@@ -762,6 +764,7 @@ async fn question_completion_preserves_flag_off_cap_and_timeout_paths() {
                 crate::work::ProposalApplyFlags {
                     pr_created_proposals_seam: false,
                     background_coordinator: enabled,
+                    ..Default::default()
                 },
             )
             .unwrap()

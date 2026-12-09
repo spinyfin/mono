@@ -17,6 +17,7 @@ pub(super) fn is_event_mutation(request: &FrontendRequest) -> bool {
     matches!(
         request,
         FrontendRequest::ResolveGatekeeperEvent { .. }
+            | FrontendRequest::TriageFollowupProposal { .. }
             | FrontendRequest::WriteGatekeeperNotes { .. }
             | FrontendRequest::UpdateWorkItem { .. }
             | FrontendRequest::CreateChore { .. }
@@ -138,6 +139,7 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
     };
     let requested_event = match &request {
         FrontendRequest::ResolveGatekeeperEvent { event_id, .. }
+        | FrontendRequest::TriageFollowupProposal { event_id, .. }
         | FrontendRequest::WriteGatekeeperNotes { event_id, .. } => Some(event_id),
         _ => None,
     };
@@ -182,6 +184,45 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
             .work_db
             .resolve_gatekeeper_event(&binding, &decision_summary, resolution)
             .map(|detail| FrontendEvent::GatekeeperEvent { detail }),
+        FrontendRequest::TriageFollowupProposal { member_id, action, .. } => {
+            if !ctx
+                .server_state
+                .feature_flags
+                .is_enabled(boss_feature_flags::BG_COORDINATOR_FOLLOWUP_TRIAGE_FLAG)
+            {
+                send_response(
+                    &ctx.sink,
+                    &ctx.request_id,
+                    rejection(
+                        Some(binding.event_id),
+                        GatekeeperRefusal::HumanOnly,
+                        "Background coordinator follow-up triage is disabled (`bg_coordinator_followup_triage` is off).",
+                    ),
+                );
+                return;
+            }
+            match ctx.work_db.triage_followup_proposal(&binding, &member_id, action) {
+                Ok(outcome) => {
+                    let group_event = if outcome.group.state == "actioned" {
+                        FrontendEvent::AttentionGroupActioned {
+                            group: outcome.group.clone(),
+                            members: outcome.members.clone(),
+                        }
+                    } else {
+                        FrontendEvent::AttentionGroupUpdated {
+                            group: outcome.group.clone(),
+                            members: outcome.members.clone(),
+                        }
+                    };
+                    ctx.server_state
+                        .publisher
+                        .publish_frontend_event_on_product(&outcome.group.product_id, group_event)
+                        .await;
+                    Ok(FrontendEvent::GatekeeperEvent { detail: outcome.detail })
+                }
+                Err(error) => Err(error),
+            }
+        }
         FrontendRequest::WriteGatekeeperNotes { spawn_token, body, .. } => {
             let result = ctx
                 .work_db

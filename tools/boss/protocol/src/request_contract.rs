@@ -300,7 +300,9 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         R::GetGatekeeperDigest { .. } | R::GetGatekeeperEvent { .. } => {
             bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny)
         }
-        R::ResolveGatekeeperEvent { .. } | R::WriteGatekeeperNotes { .. } => {
+        R::ResolveGatekeeperEvent { .. }
+        | R::TriageFollowupProposal { .. }
+        | R::WriteGatekeeperNotes { .. } => {
             ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny)
         }
         R::RecheckWorkerLiveness { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),

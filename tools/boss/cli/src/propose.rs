@@ -473,9 +473,18 @@ pub(crate) struct AttentionProposalArgs {
 
 #[derive(Debug, Clone, Args)]
 pub(crate) struct FollowupTaskArgs {
-    /// Proposed task/chore name.
+    /// List follow-up proposals filed against your own work item (alias for
+    /// `boss propose --list --kind followup-task`).
     #[arg(long)]
-    name: String,
+    list: bool,
+
+    /// With `--list`, restrict the listing to one disposition (state).
+    #[arg(long, requires = "list", value_enum)]
+    state: Option<ProposalStateArg>,
+
+    /// Proposed task/chore name.
+    #[arg(long, required_unless_present = "list")]
+    name: Option<String>,
 
     /// Proposed task/chore description, inline. Exactly one of
     /// `--description` / `--description-file` is required; prefer
@@ -498,8 +507,8 @@ pub(crate) struct FollowupTaskArgs {
     work_kind: Option<ProposedWorkKindArg>,
 
     /// Why you're suggesting this follow-up.
-    #[arg(long)]
-    rationale: String,
+    #[arg(long, required_unless_present = "list")]
+    rationale: Option<String>,
 
     #[command(flatten)]
     common: IdempotencyArgs,
@@ -940,6 +949,14 @@ pub(crate) async fn run_propose_command(args: ProposeArgs, ctx: &RunContext) -> 
             )
             .await
         }
+        (false, Some(ProposeCommand::FollowupTask(args))) if args.list => {
+            run_propose_list(
+                ctx,
+                Some(ProposalKind::FollowupTask),
+                args.state.map(ProposalState::from),
+            )
+            .await
+        }
         (false, Some(command)) => run_propose_submit(ctx, command).await,
         (false, None) => Err(CliError::usage(
             "specify a proposal kind (e.g. `boss propose blocked --reason ...`) or pass --list",
@@ -1068,13 +1085,19 @@ fn payload_for(command: ProposeCommand) -> Result<(ProposalKind, serde_json::Val
             )
         }
         ProposeCommand::FollowupTask(args) => {
+            let name = args
+                .name
+                .ok_or_else(|| CliError::usage("--name is required unless --list is passed"))?;
+            let rationale = args
+                .rationale
+                .ok_or_else(|| CliError::usage("--rationale is required unless --list is passed"))?;
             let proposed_description = resolve_text_or_file("description", args.description, args.description_file)?;
             (
                 ProposalKind::FollowupTask,
                 serde_json::to_value(FollowupTaskProposalPayload {
-                    proposed_name: args.name,
+                    proposed_name: name,
                     proposed_description,
-                    rationale: args.rationale,
+                    rationale,
                     proposed_effort: args.effort.map(EffortLevel::from),
                     proposed_work_kind: args.work_kind.map(|k| k.as_str().to_owned()),
                 })
