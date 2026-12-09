@@ -211,7 +211,7 @@ enum InterruptedStop {
     /// arrived. This is the order the incident ran in, and the one in which
     /// that `Stop` can be mistaken for the end of the probe's own turn.
     AfterProbeWrite,
-    /// No interrupt Stop; submission arrives after the six-second write verification.
+    /// No interrupt Stop; submission arrives after the handler responds.
     NoBoundaryLatePrompt,
 }
 
@@ -227,6 +227,7 @@ fn drive_interrupt_and_prompt_through_fanout(
     expected_escapes: usize,
     expected_writes: usize,
     stop: InterruptedStop,
+    late_prompt_release: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> tokio::task::JoinHandle<()> {
     let server_state = server_state.clone();
     let runner = runner.clone();
@@ -261,7 +262,10 @@ fn drive_interrupt_and_prompt_through_fanout(
                     dispatch_worker_event_fanout(&server_state, &stop_event).await;
                 }
                 if matches!(stop, InterruptedStop::NoBoundaryLatePrompt) {
-                    tokio::time::sleep(Duration::from_secs(7)).await;
+                    late_prompt_release
+                        .expect("NoBoundaryLatePrompt requires a release signal")
+                        .await
+                        .expect("handler must release late prompt after responding");
                 }
                 let prompt = runner.text_writes()[expected_writes - 1].clone();
                 dispatch_worker_event_fanout(&server_state, &prompt_submit(&run_id, prompt)).await;
@@ -424,6 +428,12 @@ async fn task_update_edits_and_interrupting_probes_reproduce_incident_without_fa
         } else {
             InterruptedStop::BeforeProbeWrite
         };
+        let (late_prompt_tx, late_prompt_rx) = if matches!(stop, InterruptedStop::NoBoundaryLatePrompt) {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let driver_task = drive_interrupt_and_prompt_through_fanout(
             &server_state,
             &runner,
@@ -431,6 +441,7 @@ async fn task_update_edits_and_interrupting_probes_reproduce_incident_without_fa
             escapes_before + 1,
             writes_before + 1,
             stop,
+            late_prompt_rx,
         );
 
         let sink = make_session_sink();
@@ -444,9 +455,13 @@ async fn task_update_edits_and_interrupting_probes_reproduce_incident_without_fa
             },
         )
         .await;
+        let response = sole_response(&sink).await;
+        if let Some(tx) = late_prompt_tx {
+            let _ = tx.send(());
+        }
         driver_task.await.unwrap();
 
-        let probe_id = match sole_response(&sink).await {
+        let probe_id = match response {
             FrontendEvent::ProbeDelivered { probe_id, state, .. } => {
                 let expected = if matches!(stop, InterruptedStop::NoBoundaryLatePrompt) {
                     ProbeDeliveryState::Injected
