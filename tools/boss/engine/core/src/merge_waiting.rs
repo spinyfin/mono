@@ -7,7 +7,10 @@ use boss_execution_contracts::ExecutionPublisher;
 use boss_observation_contracts::{
     OpenPrCiStatus, OpenPrMergeability, PrLifecycleProbe, PrLifecycleState, PrReviewState,
 };
-use boss_protocol::{MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_NO_DECISION};
+use boss_protocol::{
+    MERGE_INTENT_DETAIL_WAITING_CI_BUDGET_EXHAUSTED, MERGE_INTENT_NEEDS_REVIEW,
+    MERGE_INTENT_REASON_CI_FAILURE_EXHAUSTED, MERGE_INTENT_REASON_NO_DECISION,
+};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
@@ -98,13 +101,13 @@ async fn resume(
     let PrLifecycleState::Open(open) = &probe.state else {
         return Ok(ResumeOutcome::Unchanged);
     };
-    let pause = |detail: String| -> Result<ResumeOutcome> {
+    let pause_with_reason = |reason: &'static str, detail: String| -> Result<ResumeOutcome> {
         forget_streaks(&intent.id);
         let changed = db.end_merge_intent(
             &intent.id,
             &MergeIntentEnd {
                 status: MERGE_INTENT_NEEDS_REVIEW,
-                reason: MERGE_INTENT_REASON_NO_DECISION,
+                reason,
                 detail: Some(detail),
                 decided_head_sha: probe.head_ref_oid.clone(),
             },
@@ -115,14 +118,16 @@ async fn resume(
             ResumeOutcome::Unchanged
         })
     };
+    let pause =
+        |detail: String| -> Result<ResumeOutcome> { pause_with_reason(MERGE_INTENT_REASON_NO_DECISION, detail) };
     if matches!(probe.review, PrReviewState::ChangesRequested { .. }) {
         return pause("Merge paused: address the requested review changes, then merge again.".into());
     }
     if open.mergeability == OpenPrMergeability::Conflict || matches!(open.ci, OpenPrCiStatus::Failing { .. }) {
-        if let Some(reason) =
+        if let Some((reason, detail)) =
             repair_unavailable(db, candidate, probe, matches!(open.ci, OpenPrCiStatus::Failing { .. }))?
         {
-            return pause(reason);
+            return pause_with_reason(reason, detail);
         }
         forget_streaks(&intent.id);
         let held = db.hold_merge_intent_for_repair(&intent.id)?;
@@ -277,8 +282,8 @@ async fn resume(
             ) =>
         {
             let is_ci_failure = matches!(err.downcast_ref::<MergeFailure>(), Some(MergeFailure::FailedChecks));
-            if let Some(reason) = repair_unavailable(db, candidate, probe, is_ci_failure)? {
-                return pause(reason);
+            if let Some((reason, detail)) = repair_unavailable(db, candidate, probe, is_ci_failure)? {
+                return pause_with_reason(reason, detail);
             }
             forget_streaks(&intent.id);
             let held = db.hold_merge_intent_for_repair(&intent.id)?;
@@ -337,24 +342,33 @@ fn repair_unavailable(
     candidate: &PendingMergeCheck,
     probe: &PrLifecycleProbe,
     ci_failure: bool,
-) -> Result<Option<String>> {
-    let reason = if crate::ci_watch::auto_pr_maintenance_disabled(db, candidate, &probe.labels) {
-        Some("automatic PR repairs are disabled")
-    } else if ci_failure
+) -> Result<Option<(&'static str, String)>> {
+    if crate::ci_watch::auto_pr_maintenance_disabled(db, candidate, &probe.labels) {
+        return Ok(Some((
+            MERGE_INTENT_REASON_NO_DECISION,
+            "Merge paused: automatic PR repairs are disabled. Fix the PR, then merge again.".into(),
+        )));
+    }
+    if ci_failure
         && db.is_ci_failure_suppressed(
             &candidate.work_item_id,
             probe.head_ref_oid.as_deref().unwrap_or_default(),
         )?
     {
-        Some("automatic CI repairs were stopped for this commit")
-    } else if ci_failure
+        return Ok(Some((
+            MERGE_INTENT_REASON_NO_DECISION,
+            "Merge paused: automatic CI repairs were stopped for this commit. Fix the PR, then merge again.".into(),
+        )));
+    }
+    if ci_failure
         && db.get_ci_attempts_used(&candidate.work_item_id)? >= db.effective_ci_budget(&candidate.work_item_id)?
     {
-        Some("automatic CI repairs have reached their attempt limit")
-    } else {
-        None
-    };
-    Ok(reason.map(|reason| format!("Merge paused: {reason}. Fix the PR, then merge again.")))
+        return Ok(Some((
+            MERGE_INTENT_REASON_CI_FAILURE_EXHAUSTED,
+            MERGE_INTENT_DETAIL_WAITING_CI_BUDGET_EXHAUSTED.into(),
+        )));
+    }
+    Ok(None)
 }
 
 /// Start resolving a conflict on the PR a waiting request is for, converting

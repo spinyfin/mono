@@ -24,7 +24,10 @@ impl FixtureDir {
     }
     pub(crate) fn script(&self, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
-        let path = self.0.join("probe");
+        static NEXT_SCRIPT: AtomicU64 = AtomicU64::new(0);
+        let path = self
+            .0
+            .join(format!("probe-{}", NEXT_SCRIPT.fetch_add(1, Ordering::Relaxed)));
         // A separate shell writes the file so this process never holds a write
         // fd on it. Otherwise a child forked by a parallel test inherits that fd
         // until it execs, and Linux fails our exec of the script with ETXTBSY.
@@ -63,8 +66,8 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns"
         "Claude fixture: requests={}, elapsed={:?}",
         report.requests, report.elapsed
     );
-    dir.script("echo secret >&2; exit 1");
-    let report = ClaudeQuotaProbe::with_program(&program)
+    let failing = dir.script("echo secret >&2; exit 1");
+    let report = ClaudeQuotaProbe::with_program(&failing)
         .probe_admission("test-model")
         .await;
     assert_eq!(report.outcome, AdmissionOutcome::Failed(AdmissionFailure::Unknown));

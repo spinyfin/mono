@@ -50,6 +50,241 @@ pub(crate) fn pause_for_review(conn: &Connection, id: &str, detail: &str) -> Res
     Ok(())
 }
 
+fn current_task_pr_head_sha(conn: &Connection, work_item_id: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT NULLIF(TRIM(pr_head_sha), '') FROM tasks WHERE id = ?1",
+            [work_item_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+/// Provenance of a CI-fix budget exhaustion pause so branch-CI exhaustion and
+/// merge-queue exhaustion record distinct merge-intent reasons atomically with
+/// the task's `blocked: ci_failure_exhausted` transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CiBudgetExhaustionSource {
+    BranchCi,
+    MergeQueue,
+}
+
+/// Resolve the head that owns a queue failure, including legacy task schemas.
+pub(crate) fn queue_failure_head(
+    conn: &Connection,
+    work_item_id: &str,
+    intent: &MergeIntent,
+) -> Result<Option<String>> {
+    let task_head = if crate::schema_init::table_has_column(conn, "tasks", "github_dequeue_head_sha")? {
+        conn.query_row(
+            "SELECT COALESCE(NULLIF(TRIM(github_dequeue_head_sha), ''), NULLIF(TRIM(pr_head_sha), ''))
+                 FROM tasks WHERE id = ?1",
+            [work_item_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten()
+    } else {
+        current_task_pr_head_sha(conn, work_item_id)?
+    };
+    Ok(task_head
+        .or_else(|| intent.decided_head_sha.clone())
+        .or_else(|| intent.approved_head_sha.clone()))
+}
+
+/// Pause the merge request on `id` because PR or merge-queue checks failed
+/// with the CI-fix budget exhausted, stamping the failing head SHA so the
+/// block is tied to that head. When a prior head on the same unresolved
+/// failure episode already ended the request for CI-budget exhaustion, refresh
+/// its reason, detail, and `decided_head_sha` to match `source` and the newly
+/// failing head.
+pub(crate) fn pause_for_ci_budget_exhausted(
+    conn: &Connection,
+    id: &str,
+    source: CiBudgetExhaustionSource,
+) -> Result<()> {
+    let (reason, default_detail, task_head) = match source {
+        CiBudgetExhaustionSource::BranchCi => (
+            boss_protocol::MERGE_INTENT_REASON_CI_FAILURE_EXHAUSTED,
+            boss_protocol::MERGE_INTENT_DETAIL_CI_BUDGET_EXHAUSTED,
+            current_task_pr_head_sha(conn, id)?,
+        ),
+        CiBudgetExhaustionSource::MergeQueue => (
+            boss_protocol::MERGE_INTENT_REASON_QUEUE_CI_BUDGET_EXHAUSTED,
+            boss_protocol::MERGE_INTENT_DETAIL_QUEUE_CI_BUDGET_EXHAUSTED,
+            None,
+        ),
+    };
+    if let Some(active) = crate::merge_intent::query_intent(conn, "work_item_id = ?1 AND status = 'active'", [id])? {
+        let decided_head_sha = match source {
+            CiBudgetExhaustionSource::BranchCi => task_head,
+            CiBudgetExhaustionSource::MergeQueue => queue_failure_head(conn, id, &active)?,
+        };
+        crate::merge_intent::end_by_id(
+            conn,
+            &active.id,
+            &MergeIntentEnd {
+                status: boss_protocol::MERGE_INTENT_NEEDS_REVIEW,
+                reason,
+                detail: Some(default_detail.to_owned()),
+                decided_head_sha,
+            },
+        )?;
+        return Ok(());
+    }
+    if let Some(ended) =
+        crate::merge_intent::query_intent(conn, "work_item_id = ?1 AND on_card = 1 AND status != 'active'", [id])?
+        && ended.is_ci_budget_exhausted()
+    {
+        let detail = match source {
+            CiBudgetExhaustionSource::BranchCi if ended.is_branch_ci_budget_exhausted() => {
+                ended.detail.as_deref().unwrap_or(default_detail)
+            }
+            _ => default_detail,
+        };
+        let decided_head_sha = match source {
+            CiBudgetExhaustionSource::BranchCi => task_head,
+            CiBudgetExhaustionSource::MergeQueue => queue_failure_head(conn, id, &ended)?,
+        };
+        conn.execute(
+            "UPDATE merge_intents
+             SET reason = ?2,
+                 detail = ?3,
+                 decided_head_sha = COALESCE(?4, decided_head_sha)
+             WHERE id = ?1 AND on_card = 1",
+            params![ended.id, reason, detail, decided_head_sha],
+        )?;
+    }
+    Ok(())
+}
+
+/// Clear an `on_card` CI-budget-exhausted ended merge request when PR-branch
+/// checks are clean. Branch-CI exhaustion always clears; merge-queue CI-budget
+/// declines stay on the card while the PR remains on the dequeued head, and
+/// clear once the PR head has moved past `decided_head_sha`.
+pub(crate) fn clear_ci_budget_exhausted_on_clean_pr_head(conn: &Connection, work_item_id: &str) -> Result<bool> {
+    let current_head = current_task_pr_head_sha(conn, work_item_id)?;
+    reconcile_ci_budget_on_pr_poll(conn, work_item_id, current_head.as_deref(), "success")
+}
+
+/// Remove a CI-budget-exhausted ended merge request from the card once CI has
+/// passed or the CI-fix budget has been refreshed.
+///
+/// Clearing on a budget raise, reset, retry, or successful remediation is
+/// intentional even while the same head still fails: the "budget is spent"
+/// sentence is no longer true. The next fail poll re-stamps a pause if the
+/// extra attempts are used up. A later green poll, or the read projection,
+/// is not required to take the sentence off first.
+pub(crate) fn clear_ci_budget_exhausted_on_card(conn: &Connection, work_item_id: &str) -> Result<bool> {
+    let Some(ended) = crate::merge_intent::query_intent(
+        conn,
+        "work_item_id = ?1 AND on_card = 1 AND status != 'active'",
+        [work_item_id],
+    )?
+    else {
+        return Ok(false);
+    };
+    if !ended.is_ci_budget_exhausted() {
+        return Ok(false);
+    }
+    Ok(conn.execute(
+        "UPDATE merge_intents SET on_card = 0 WHERE id = ?1 AND on_card = 1",
+        [&ended.id],
+    )? > 0)
+}
+
+/// Re-evaluate an `on_card` CI-budget-exhausted merge request when a PR poll
+/// observes `pr_head_sha` and `ci_required_state`:
+/// - `success`: clear `on_card` (for merge-queue declines, once the PR head has
+///   moved past the dequeued head).
+/// - `fail`: clear `on_card` if the budget was raised above `ci_attempts_used`;
+///   otherwise advance `decided_head_sha` to `pr_head_sha` so the block tracks
+///   the currently failing head.
+pub(crate) fn reconcile_ci_budget_on_pr_poll(
+    conn: &Connection,
+    work_item_id: &str,
+    pr_head_sha: Option<&str>,
+    ci_required_state: &str,
+) -> Result<bool> {
+    let Some(ended) = crate::merge_intent::query_intent(
+        conn,
+        "work_item_id = ?1 AND on_card = 1 AND status != 'active'",
+        [work_item_id],
+    )?
+    else {
+        return Ok(false);
+    };
+    if !ended.is_ci_budget_exhausted() {
+        return Ok(false);
+    }
+    let head = pr_head_sha.map(str::trim).filter(|s| !s.is_empty());
+    let decided = ended
+        .decided_head_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match ci_required_state {
+        "success" => {
+            // Queue-budget declines stay on the card while the PR is still
+            // on the dequeued head, even when branch CI is green. Branch-CI
+            // exhaustion always clears on green: the task's
+            // `blocked: ci_failure_exhausted` scalar is shared with ordinary
+            // PR-branch exhaustion and is not queue provenance.
+            let should_clear = if ended.is_queue_ci_budget_exhausted() {
+                head.is_some() && decided != head
+            } else {
+                true
+            };
+            if should_clear {
+                return Ok(conn.execute(
+                    "UPDATE merge_intents SET on_card = 0 WHERE id = ?1 AND on_card = 1",
+                    [&ended.id],
+                )? > 0);
+            }
+            Ok(false)
+        }
+        "fail" => {
+            let used = crate::blocking::ci_attempts_used_in(conn, work_item_id)?;
+            let budget = crate::blocking::effective_ci_budget_in(conn, work_item_id)?;
+            let budget_refreshed = used > 0 && used < budget;
+            if budget_refreshed {
+                return Ok(conn.execute(
+                    "UPDATE merge_intents SET on_card = 0 WHERE id = ?1 AND on_card = 1",
+                    [&ended.id],
+                )? > 0);
+            }
+            if let Some(head) = head
+                && (decided != Some(head) || !ended.is_branch_ci_budget_exhausted())
+            {
+                let detail = if ended.is_branch_ci_budget_exhausted() {
+                    ended
+                        .detail
+                        .as_deref()
+                        .unwrap_or(boss_protocol::MERGE_INTENT_DETAIL_CI_BUDGET_EXHAUSTED)
+                } else {
+                    boss_protocol::MERGE_INTENT_DETAIL_CI_BUDGET_EXHAUSTED
+                };
+                return Ok(conn.execute(
+                    "UPDATE merge_intents
+                     SET decided_head_sha = ?2,
+                         reason = ?3,
+                         detail = ?4
+                     WHERE id = ?1 AND on_card = 1",
+                    params![
+                        ended.id,
+                        head,
+                        boss_protocol::MERGE_INTENT_REASON_CI_FAILURE_EXHAUSTED,
+                        detail,
+                    ],
+                )? > 0);
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Claim one assessment per head and backoff window, including across restarts.

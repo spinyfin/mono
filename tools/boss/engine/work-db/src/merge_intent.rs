@@ -32,7 +32,9 @@
 //! A failed-checks dequeue that will not mint a CI fix (maintenance off,
 //! budget spent or zero, a human suppression, or an existing attempt for
 //! the same merge-queue episode) ends the intent immediately rather than
-//! leave it standing for a fix that never starts.
+//! leave it standing for a fix that never starts. Budget-spent queue
+//! declines use `queue_ci_budget_exhausted`; the other declines use
+//! `no_decision`.
 //!
 //! When the item is mergeable again the engine either requests the merge
 //! again under the same request ([`WorkDb::record_merge_intent_rearm`]) or
@@ -360,7 +362,11 @@ fn parse(index: usize, json: &str) -> rusqlite::Result<MergeIntent> {
         .map_err(|err| rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(err)))
 }
 
-fn query_intent(conn: &Connection, filter: &str, params: impl rusqlite::Params) -> Result<Option<MergeIntent>> {
+pub(crate) fn query_intent(
+    conn: &Connection,
+    filter: &str,
+    params: impl rusqlite::Params,
+) -> Result<Option<MergeIntent>> {
     conn.query_row(
         &format!("SELECT {INTENT_JSON} FROM merge_intents WHERE {filter}"),
         params,
@@ -510,9 +516,7 @@ impl MergeIntentCiFixDecline {
             Self::MaintenanceDisabled => {
                 "Review before merging again: automatic PR maintenance is off, so the merge that failed checks will not be retried."
             }
-            Self::BudgetExhausted => {
-                "Review before merging again: the CI-fix budget is spent, so the merge that failed checks will not be retried automatically."
-            }
+            Self::BudgetExhausted => boss_protocol::MERGE_INTENT_DETAIL_QUEUE_CI_BUDGET_EXHAUSTED,
             Self::EpisodeAlreadyHandled => {
                 "Review before merging again: this PR head already had a CI fix after a merge-queue failure. Merge again to retry."
             }
@@ -523,9 +527,13 @@ impl MergeIntentCiFixDecline {
     }
 
     fn end(self, decided_head_sha: Option<String>) -> MergeIntentEnd {
+        let reason = match self {
+            Self::BudgetExhausted => boss_protocol::MERGE_INTENT_REASON_QUEUE_CI_BUDGET_EXHAUSTED,
+            _ => MERGE_INTENT_REASON_NO_DECISION,
+        };
         MergeIntentEnd {
             status: MERGE_INTENT_NEEDS_REVIEW,
-            reason: MERGE_INTENT_REASON_NO_DECISION,
+            reason,
             detail: Some(self.detail().to_owned()),
             decided_head_sha,
         }
@@ -647,7 +655,7 @@ fn end_owed_ci_fix(conn: &Connection, work_item_id: &str, pr_url: &str, why: Mer
     if !stamped || own_fix_minted {
         return Ok(false);
     }
-    let head = intent.approved_head_sha.clone();
+    let head = crate::merge_intent_continuation::queue_failure_head(conn, work_item_id, &intent)?;
     end_by_id(conn, &intent.id, &why.end(head))
 }
 
@@ -1596,7 +1604,17 @@ mod tests {
         );
         let ended = f.stored(&intent.id);
         assert_eq!(ended.status, MERGE_INTENT_NEEDS_REVIEW);
-        assert!(ended.detail.unwrap().contains("CI-fix budget is spent"));
+        assert_eq!(
+            ended.reason.as_deref(),
+            Some(boss_protocol::MERGE_INTENT_REASON_QUEUE_CI_BUDGET_EXHAUSTED)
+        );
+        assert!(ended.is_queue_ci_budget_exhausted());
+        assert!(
+            ended
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("CI-fix budget is spent"))
+        );
         assert!(f.db.active_merge_intent(&f.task, PR).unwrap().is_none());
     }
 

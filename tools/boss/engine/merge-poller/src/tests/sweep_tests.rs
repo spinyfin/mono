@@ -2563,3 +2563,231 @@ async fn merged_sweep_after_green_observation_keeps_ci_repair_outcome_through_ca
     assert_eq!(row.countable, 1);
     assert_eq!(row.next_ci_green, 1);
 }
+
+#[tokio::test]
+async fn ci_budget_exhausted_merge_block_stays_when_later_head_fails_and_clears_when_later_head_passes() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/foo/bar/pull/4299";
+    let (_product, chore) = make_chore_in_review(&db, "C-budget-head-green", pr);
+
+    db.record_merge_intent(&chore, pr, Some("head-1")).unwrap();
+    for _ in 0..3 {
+        db.increment_ci_attempts_used(&chore).unwrap();
+    }
+
+    let probe = StubProbe::new();
+    let publisher = Arc::new(RecordingPublisher::default());
+
+    // 1. head-1 fails checks with budget spent -> merge_blocking_state is merge_blocked.
+    probe
+        .states
+        .lock()
+        .unwrap()
+        .insert(pr.to_owned(), Ok(probe_ci_failing(pr, "head-1")));
+    run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, None, None).await;
+    let WorkItem::Chore(after_head1) = db.get_work_item(&chore).unwrap() else {
+        panic!("expected chore");
+    };
+    assert_eq!(
+        after_head1.merge_blocking_state.as_ref().map(|s| s.kind.as_str()),
+        Some(boss_protocol::MERGE_BLOCKING_KIND_MERGE_BLOCKED)
+    );
+    assert_eq!(
+        after_head1
+            .merge_blocking_state
+            .as_ref()
+            .map(|s| s.status_line.as_str()),
+        Some(boss_protocol::MERGE_INTENT_DETAIL_CI_BUDGET_EXHAUSTED)
+    );
+
+    // 2. Human-filed revision pushes head-2; while checks are in_progress, old head-1 block clears.
+    probe
+        .states
+        .lock()
+        .unwrap()
+        .insert(pr.to_owned(), Ok(probe_ci_in_flight(pr, "head-2")));
+    run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, None, None).await;
+    let WorkItem::Chore(head2_inflight) = db.get_work_item(&chore).unwrap() else {
+        panic!("expected chore");
+    };
+    assert_eq!(head2_inflight.status, TaskStatus::InReview);
+    assert_eq!(head2_inflight.merge_blocking_state, None);
+    assert_eq!(head2_inflight.merge_intent, None);
+
+    // 3. head-2 fails required checks -> budget is still spent, so the block stays on head-2.
+    probe
+        .states
+        .lock()
+        .unwrap()
+        .insert(pr.to_owned(), Ok(probe_ci_failing(pr, "head-2")));
+    run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, None, None).await;
+    let WorkItem::Chore(head2_failed) = db.get_work_item(&chore).unwrap() else {
+        panic!("expected chore");
+    };
+    assert_eq!(
+        head2_failed.merge_blocking_state.as_ref().map(|s| s.kind.as_str()),
+        Some(boss_protocol::MERGE_BLOCKING_KIND_MERGE_BLOCKED)
+    );
+    assert_eq!(
+        head2_failed
+            .merge_intent
+            .as_ref()
+            .and_then(|i| i.decided_head_sha.as_deref()),
+        Some("head-2")
+    );
+
+    // 4. Another revision pushes head-3; checks run (in_progress) and then pass (Clean).
+    probe
+        .states
+        .lock()
+        .unwrap()
+        .insert(pr.to_owned(), Ok(probe_ci_in_flight(pr, "head-3")));
+    run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, None, None).await;
+    probe
+        .states
+        .lock()
+        .unwrap()
+        .insert(pr.to_owned(), Ok(probe_ci_clean(pr, "head-3")));
+    run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, None, None).await;
+
+    let WorkItem::Chore(head3_clean) = db.get_work_item(&chore).unwrap() else {
+        panic!("expected chore");
+    };
+    assert_eq!(head3_clean.status, TaskStatus::InReview);
+    assert_eq!(head3_clean.ci_required_state.as_deref(), Some("success"));
+    assert_eq!(
+        head3_clean.merge_blocking_state, None,
+        "stale CI-fix-budget-spent merge block must clear once head-3 required checks pass"
+    );
+    assert_eq!(head3_clean.merge_intent, None);
+}
+
+#[tokio::test]
+async fn queue_budget_exhaustion_preserves_queue_provenance_across_same_head_clean_poll_and_retirement() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/foo/bar/pull/4351";
+    let (product, chore) = make_chore_in_review(&db, "C-queue-budget-clean-poll", pr);
+
+    db.record_merge_intent(&chore, pr, Some("head-q")).unwrap();
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    db.note_merge_intent_left_queue_at_head(&chore, pr, "failed_checks", now, Some("head-q"))
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET pr_head_sha = 'head-q' WHERE id = ?1", [&chore])
+        .unwrap();
+    for _ in 0..3 {
+        db.increment_ci_attempts_used(&chore).unwrap();
+    }
+
+    let publisher = Arc::new(RecordingPublisher::default());
+    let candidate = PendingMergeCheck {
+        work_item_id: chore.clone(),
+        product_id: product.clone(),
+        pr_url: pr.to_owned(),
+    };
+
+    // 1. Production queue-side failure path hits budget exhaustion first.
+    let handled = crate::ci_watch::on_merge_queue_rebounce_detected(
+        &db,
+        crate::queue_ci_contract::test_context(publisher.as_ref()),
+        &candidate,
+        "head-q",
+        "synthetic-q",
+        None,
+        &[],
+    )
+    .await;
+    assert!(
+        handled,
+        "queue budget exhaustion should flip the task and end the intent"
+    );
+    assert!(db.active_merge_intent(&chore, pr).unwrap().is_none());
+
+    let (stored_reason, stored_head, stored_on_card): (Option<String>, Option<String>, i64) = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT reason, decided_head_sha, on_card FROM merge_intents WHERE work_item_id = ?1 ORDER BY rowid DESC LIMIT 1",
+            [&chore],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        stored_reason.as_deref(),
+        Some(boss_protocol::MERGE_INTENT_REASON_QUEUE_CI_BUDGET_EXHAUSTED)
+    );
+    assert_eq!(stored_head.as_deref(), Some("head-q"));
+    assert_eq!(stored_on_card, 1);
+
+    // 2. Subsequent clean PR-branch poll on the SAME head runs both
+    //    `update_pr_poll_state` and `ci_watch::on_ci_resolved` (signal
+    //    retirement). Neither may clear the unresolved same-head queue pause.
+    let probe = StubProbe::new();
+    probe
+        .states
+        .lock()
+        .unwrap()
+        .insert(pr.to_owned(), Ok(probe_ci_clean(pr, "head-q")));
+    run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, None, None).await;
+
+    let on_card_after_poll: i64 = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT on_card FROM merge_intents WHERE work_item_id = ?1 ORDER BY rowid DESC LIMIT 1",
+            [&chore],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        on_card_after_poll, 1,
+        "clean same-head branch poll and retirement must keep queue_ci_budget_exhausted on the card"
+    );
+    let WorkItem::Chore(after_clean_same_head) = db.get_work_item(&chore).unwrap() else {
+        panic!("expected chore");
+    };
+    assert_eq!(
+        after_clean_same_head
+            .merge_intent
+            .as_ref()
+            .and_then(|i| i.reason.as_deref()),
+        Some(boss_protocol::MERGE_INTENT_REASON_QUEUE_CI_BUDGET_EXHAUSTED)
+    );
+    assert_eq!(
+        after_clean_same_head
+            .merge_blocking_state
+            .as_ref()
+            .map(|s| s.kind.as_str()),
+        Some(boss_protocol::MERGE_BLOCKING_KIND_MERGE_BLOCKED)
+    );
+
+    // Direct signal retirement on the same head must also preserve `on_card`.
+    db.clear_resolved_pr_signal(&chore, pr, true).unwrap();
+    let on_card_after_direct_retire: i64 = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT on_card FROM merge_intents WHERE work_item_id = ?1 ORDER BY rowid DESC LIMIT 1",
+            [&chore],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(on_card_after_direct_retire, 1);
+
+    // 3. Pushing a new head whose required checks pass clears the stale queue pause.
+    probe
+        .states
+        .lock()
+        .unwrap()
+        .insert(pr.to_owned(), Ok(probe_ci_clean(pr, "head-next")));
+    run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, None, None).await;
+
+    let WorkItem::Chore(after_new_head) = db.get_work_item(&chore).unwrap() else {
+        panic!("expected chore");
+    };
+    assert_eq!(after_new_head.merge_intent, None);
+    assert_eq!(after_new_head.merge_blocking_state, None);
+}

@@ -51,6 +51,23 @@ pub const MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE: &str = "removed_from_mer
 /// a required CI fix was declined or never started, or a head is unknown.
 /// The detail distinguishes these cases so a person can decide what to do.
 pub const MERGE_INTENT_REASON_NO_DECISION: &str = "no_decision";
+/// Automatic CI repairs exhausted their attempt budget and required checks fail.
+pub const MERGE_INTENT_REASON_CI_FAILURE_EXHAUSTED: &str = "ci_failure_exhausted";
+/// A merge-queue failed-checks departure declined to mint a CI fix because the budget is spent.
+pub const MERGE_INTENT_REASON_QUEUE_CI_BUDGET_EXHAUSTED: &str = "queue_ci_budget_exhausted";
+/// Card sentence when PR-head required checks fail with the CI-fix budget spent.
+///
+/// The exact text of each `MERGE_INTENT_DETAIL_*` constant identifies
+/// legacy rows written under `no_decision` before the structured
+/// `ci_failure_exhausted` / `queue_ci_budget_exhausted` reasons existed.
+/// Do not reword these strings: recognition of those rows is equality
+/// against this text.
+pub const MERGE_INTENT_DETAIL_CI_BUDGET_EXHAUSTED: &str = "Merge paused: the CI-fix budget is spent and required checks still fail. Review the failing checks before merging again.";
+/// Card sentence when a local waiting-for-checks request hits failing checks at the attempt limit.
+pub const MERGE_INTENT_DETAIL_WAITING_CI_BUDGET_EXHAUSTED: &str =
+    "Merge paused: automatic CI repairs have reached their attempt limit. Fix the PR, then merge again.";
+/// Card sentence when a failed-checks merge-queue dequeue declines to mint a CI fix because the budget is spent.
+pub const MERGE_INTENT_DETAIL_QUEUE_CI_BUDGET_EXHAUSTED: &str = "Review before merging again: the CI-fix budget is spent, so the merge that failed checks will not be retried automatically.";
 /// The PR head moved with no automatic fix to account for it.
 pub const MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION: &str = "changed_outside_remediation";
 /// The attempt ended, the PR is as approved, and nothing is being fixed.
@@ -117,6 +134,34 @@ impl MergeIntent {
     pub fn is_active(&self) -> bool {
         self.status == MERGE_INTENT_ACTIVE
     }
+
+    /// Ended because PR-head required checks failed with the CI-fix budget spent
+    /// (including legacy rows recorded under `no_decision` before
+    /// [`MERGE_INTENT_REASON_CI_FAILURE_EXHAUSTED`]).
+    pub fn is_branch_ci_budget_exhausted(&self) -> bool {
+        !self.is_active()
+            && (self.reason.as_deref() == Some(MERGE_INTENT_REASON_CI_FAILURE_EXHAUSTED)
+                || (self.reason.as_deref() == Some(MERGE_INTENT_REASON_NO_DECISION)
+                    && matches!(
+                        self.detail.as_deref(),
+                        Some(MERGE_INTENT_DETAIL_CI_BUDGET_EXHAUSTED | MERGE_INTENT_DETAIL_WAITING_CI_BUDGET_EXHAUSTED)
+                    )))
+    }
+
+    /// Ended because a merge-queue failed-checks departure declined to mint a CI fix
+    /// after the CI-fix budget was spent (including legacy rows recorded under
+    /// `no_decision` before [`MERGE_INTENT_REASON_QUEUE_CI_BUDGET_EXHAUSTED`]).
+    pub fn is_queue_ci_budget_exhausted(&self) -> bool {
+        !self.is_active()
+            && (self.reason.as_deref() == Some(MERGE_INTENT_REASON_QUEUE_CI_BUDGET_EXHAUSTED)
+                || (self.reason.as_deref() == Some(MERGE_INTENT_REASON_NO_DECISION)
+                    && self.detail.as_deref() == Some(MERGE_INTENT_DETAIL_QUEUE_CI_BUDGET_EXHAUSTED)))
+    }
+
+    /// Ended for any CI-fix-budget-exhausted reason (PR-head or merge-queue).
+    pub fn is_ci_budget_exhausted(&self) -> bool {
+        self.is_branch_ci_budget_exhausted() || self.is_queue_ci_budget_exhausted()
+    }
 }
 
 #[cfg(test)]
@@ -181,5 +226,80 @@ mod tests {
             !current_wire.contains("stale_head_sha"),
             "unset stale_head_sha stays off the wire: {current_wire}"
         );
+    }
+
+    #[test]
+    fn ci_budget_exhausted_predicates_match_structured_and_legacy_rows() {
+        let base = |status: &str, reason: &str, detail: &str| {
+            MergeIntent::builder()
+                .id("mi_1")
+                .work_item_id("task_1")
+                .pr_url("https://github.com/o/r/pull/1")
+                .status(status)
+                .reason(reason)
+                .detail(detail)
+                .requested_at("100")
+                .build()
+        };
+
+        let structured = base(
+            MERGE_INTENT_NEEDS_REVIEW,
+            MERGE_INTENT_REASON_CI_FAILURE_EXHAUSTED,
+            MERGE_INTENT_DETAIL_CI_BUDGET_EXHAUSTED,
+        );
+        assert!(structured.is_branch_ci_budget_exhausted());
+        assert!(!structured.is_queue_ci_budget_exhausted());
+        assert!(structured.is_ci_budget_exhausted());
+
+        let legacy_branch = base(
+            MERGE_INTENT_NEEDS_REVIEW,
+            MERGE_INTENT_REASON_NO_DECISION,
+            MERGE_INTENT_DETAIL_CI_BUDGET_EXHAUSTED,
+        );
+        assert!(legacy_branch.is_branch_ci_budget_exhausted());
+        assert!(legacy_branch.is_ci_budget_exhausted());
+
+        let legacy_waiting = base(
+            MERGE_INTENT_NEEDS_REVIEW,
+            MERGE_INTENT_REASON_NO_DECISION,
+            MERGE_INTENT_DETAIL_WAITING_CI_BUDGET_EXHAUSTED,
+        );
+        assert!(legacy_waiting.is_branch_ci_budget_exhausted());
+        assert!(legacy_waiting.is_ci_budget_exhausted());
+
+        let structured_queue = base(
+            MERGE_INTENT_NEEDS_REVIEW,
+            MERGE_INTENT_REASON_QUEUE_CI_BUDGET_EXHAUSTED,
+            MERGE_INTENT_DETAIL_QUEUE_CI_BUDGET_EXHAUSTED,
+        );
+        assert!(!structured_queue.is_branch_ci_budget_exhausted());
+        assert!(structured_queue.is_queue_ci_budget_exhausted());
+        assert!(structured_queue.is_ci_budget_exhausted());
+
+        let legacy_queue = base(
+            MERGE_INTENT_NEEDS_REVIEW,
+            MERGE_INTENT_REASON_NO_DECISION,
+            MERGE_INTENT_DETAIL_QUEUE_CI_BUDGET_EXHAUSTED,
+        );
+        assert!(!legacy_queue.is_branch_ci_budget_exhausted());
+        assert!(legacy_queue.is_queue_ci_budget_exhausted());
+        assert!(legacy_queue.is_ci_budget_exhausted());
+
+        let reworded_queue_detail = base(
+            MERGE_INTENT_NEEDS_REVIEW,
+            MERGE_INTENT_REASON_QUEUE_CI_BUDGET_EXHAUSTED,
+            "the CI-fix budget is spent (reworded)",
+        );
+        assert!(
+            reworded_queue_detail.is_queue_ci_budget_exhausted(),
+            "structured reason must not depend on the card sentence"
+        );
+
+        let semantic_review = base(
+            MERGE_INTENT_NEEDS_REVIEW,
+            MERGE_INTENT_REASON_NO_DECISION,
+            "Review before merging: src/lib.rs changes public behavior.",
+        );
+        assert!(!semantic_review.is_ci_budget_exhausted());
     }
 }

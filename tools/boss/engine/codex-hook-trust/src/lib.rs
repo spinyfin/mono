@@ -1675,7 +1675,7 @@ pub mod app_server {
                 command.process_group(0);
             }
 
-            let child = match command.spawn() {
+            let child = match process_runner::retry_on_etxtbsy(|| command.spawn()) {
                 Ok(child) => child,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                     return Err(Error::NotFound {

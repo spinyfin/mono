@@ -1543,7 +1543,7 @@ async fn on_queue_side_failure_detected(
     let used = work_db.get_ci_attempts_used(&candidate.work_item_id).unwrap_or(0);
     let budget = work_db.effective_ci_budget(&candidate.work_item_id).unwrap_or(3);
     if used >= budget {
-        match work_db.mark_chore_blocked_ci_failure_exhausted(&candidate.work_item_id, &candidate.pr_url) {
+        match work_db.mark_chore_blocked_queue_ci_failure_exhausted(&candidate.work_item_id, &candidate.pr_url) {
             Ok(Some(_)) => {
                 publisher
                     .publish_work_item_changed(
