@@ -48,6 +48,27 @@ fn explicit_heads_control_coalescing_and_reason_is_separate_from_detail() {
     }
 }
 
+#[test]
+fn identical_disarm_failures_coalesce_and_a_changed_error_is_kept() {
+    let (_dir, db, task) = fixture();
+    for detail in ["permissions", "permissions", "schema rejected"] {
+        db.record_merge_observation_detail(
+            &task,
+            "disarm_failed",
+            "github_withdrawal_failed",
+            ("engine", "engine_internal", "test"),
+            Some(detail),
+            None,
+        )
+        .unwrap();
+    }
+    let history = db.list_task_field_audit(&task).unwrap();
+    let events: Vec<_> = history.iter().filter(|row| row.property == "merge_intent").collect();
+    assert_eq!(events.len(), 2, "identical disarm failures coalesce");
+    assert_eq!(events[0].detail.as_deref(), Some("permissions"));
+    assert_eq!(events[1].detail.as_deref(), Some("schema rejected"));
+}
+
 fn fixture() -> (tempfile::TempDir, WorkDb, String) {
     let (dir, db) = crate::test_support::open_db();
     let product = crate::test_support::create_test_product_named(&db, "Merge audit");

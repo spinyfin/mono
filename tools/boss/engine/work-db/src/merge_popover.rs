@@ -45,7 +45,7 @@ pub(crate) fn resolve(task: &Task, review_hold: Option<&TaskRuntime>) -> MergePo
     if queue_detail.as_ref().and_then(|d| d["disarm_error"].as_str()).is_some() {
         return status(
             "Merge: could not pause merging",
-            "Boss could not turn off automatic merging. Open the pull request to check whether it is still set to merge automatically.",
+            "Boss could not withdraw the merge from GitHub. Open the pull request to check whether it is still queued or set to merge automatically.",
             "attention",
         );
     }

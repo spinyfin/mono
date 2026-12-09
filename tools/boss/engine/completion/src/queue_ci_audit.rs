@@ -415,6 +415,7 @@ mod tests {
 
     fn snapshot(state: &str, head: &str, entry: Option<(&str, &str)>) -> PrMergeQueueSnapshot {
         PrMergeQueueSnapshot {
+            node_id: "PR_1".into(),
             pr_state: state.into(),
             head_oid: head.into(),
             entry_id: entry.map(|(id, _)| id.into()),
@@ -423,6 +424,7 @@ mod tests {
                 position: Some(1),
                 enqueued_at: Some(at.into()),
             }),
+            auto_merge: false,
         }
     }
 
