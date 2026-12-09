@@ -12,7 +12,7 @@
 #   - Hub /status probe failure: guard with uptime > 120s and `for: 1m` so a
 #     normal hub restart (10-20s) never pages.
 #   - Connected workers below normal: p50/p95/p99 = 10 (NL_HEALTH_EXPECTED_WORKERS
-#     = 10). Worker reconnect backoff caps at 30s; uptime > 180s and `for: 5m`
+#     = 13). Worker reconnect backoff caps at 30s; uptime > 180s and `for: 5m`
 #     keep normal hub restarts and worker reconnects silent while catching a
 #     dropped/evicted worker.
 #   - Hub restart loop: a planned restart is one change of
@@ -222,7 +222,7 @@ groups:
           summary: Fewer NativeLink workers connected than expected for >5m
           description: >-
             Connected worker count has been below NL_HEALTH_EXPECTED_WORKERS
-            (10) for 5m while the hub has been up >3m (normal hub restarts and
+            (13) for 5m while the hub has been up >3m (normal hub restarts and
             worker reconnects settle within ~30s). Check which worker dropped
             in NativeLink Workers or via the hub admin API.
         labels:
