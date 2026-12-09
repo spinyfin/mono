@@ -1,6 +1,8 @@
 //! Read-only execution corrections from the durable ledger, in the report's
 //! database snapshot. A suspension quantity never becomes a fabricated edge.
 
+use std::collections::BTreeMap;
+
 use boss_host_suspension::{OverlapCoverage, bounded_suspension_overlap};
 use boss_protocol::{DurationCorrection, ExecutionDurationTiming, TimingQuality};
 
@@ -8,6 +10,105 @@ use super::*;
 
 const RESOLUTION_MS: u64 = 1_000;
 
+pub(crate) struct ExecutionTimingWindow<'a> {
+    pub host_id: &'a str,
+    pub start_wall_unix_ms: i64,
+    pub end_wall_unix_ms: i64,
+}
+
+struct IndexedWindows<T> {
+    items: Vec<T>,
+    starts: Vec<i64>,
+    ends: Vec<i64>,
+    prefix_max_end: Vec<i64>,
+}
+
+impl<T> IndexedWindows<T> {
+    fn new(items: Vec<T>, bounds: impl Fn(&T) -> (i64, i64)) -> Self {
+        let mut starts = Vec::with_capacity(items.len());
+        let mut ends = Vec::with_capacity(items.len());
+        let mut prefix_max_end = Vec::with_capacity(items.len());
+        let mut max_end = i64::MIN;
+        for item in &items {
+            let (a, b) = bounds(item);
+            let lo = a.min(b);
+            let hi = a.max(b);
+            starts.push(lo);
+            ends.push(hi);
+            max_end = max_end.max(hi);
+            prefix_max_end.push(max_end);
+        }
+        Self {
+            items,
+            starts,
+            ends,
+            prefix_max_end,
+        }
+    }
+
+    fn overlapping(&self, start: i64, end: i64, cap: usize) -> Vec<&T> {
+        let upper = self.starts.partition_point(|&lo| lo <= end);
+        let lower = self.prefix_max_end[..upper].partition_point(|&hi| hi < start);
+        (lower..upper)
+            .filter(|&i| self.ends[i] >= start)
+            .take(cap)
+            .map(|i| &self.items[i])
+            .collect()
+    }
+}
+
+pub(crate) fn project_execution_timings(
+    conn: &Connection,
+    windows: &[ExecutionTimingWindow<'_>],
+    since: Option<i64>,
+) -> Result<Vec<ExecutionDurationTiming>> {
+    if windows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut by_host: BTreeMap<&str, (i64, i64, Vec<usize>)> = BTreeMap::new();
+    for (idx, window) in windows.iter().enumerate() {
+        by_host
+            .entry(window.host_id)
+            .and_modify(|(min_start, max_end, indices)| {
+                *min_start = (*min_start).min(window.start_wall_unix_ms);
+                *max_end = (*max_end).max(window.end_wall_unix_ms);
+                indices.push(idx);
+            })
+            .or_insert_with(|| (window.start_wall_unix_ms, window.end_wall_unix_ms, vec![idx]));
+    }
+    let cap = HOST_TIMING_WINDOW_QUERY_MAX as usize;
+    let mut results: Vec<Option<ExecutionDurationTiming>> = vec![None; windows.len()];
+    for (host, (min_start, max_end, indices)) in by_host {
+        let limit = (indices.len() == 1).then_some(HOST_TIMING_WINDOW_QUERY_MAX);
+        let brackets = IndexedWindows::new(
+            query_host_suspension_brackets(conn, host, min_start, max_end, limit)?,
+            |b| (b.start_wall_unix_ms, b.end_wall_unix_ms),
+        );
+        let availability = IndexedWindows::new(
+            query_engine_availability_intervals(conn, host, min_start, max_end, limit)?,
+            |a| (a.lower_bound_wall_unix_ms, a.upper_bound_wall_unix_ms),
+        );
+        for idx in indices {
+            let window = &windows[idx];
+            let exec_brackets = brackets.overlapping(window.start_wall_unix_ms, window.end_wall_unix_ms, cap);
+            let exec_availability = availability.overlapping(window.start_wall_unix_ms, window.end_wall_unix_ms, cap);
+            results[idx] = Some(project(
+                host,
+                window.start_wall_unix_ms,
+                window.end_wall_unix_ms,
+                since,
+                &exec_brackets,
+                &exec_availability,
+            ));
+        }
+    }
+    Ok(results
+        .into_iter()
+        .map(|result| result.expect("every execution timing window projected"))
+        .collect())
+}
+
+#[cfg(test)]
 pub(crate) fn project_execution_timing(
     conn: &Connection,
     host: &str,
@@ -15,26 +116,16 @@ pub(crate) fn project_execution_timing(
     end: i64,
     since: Option<i64>,
 ) -> Result<ExecutionDurationTiming> {
-    let brackets = conn
-        .prepare_cached(&format!(
-            "SELECT {BRACKET_COLUMNS} FROM host_suspension_brackets
-         WHERE host_id = ?1 AND window_end_wall_unix_ms >= ?2 AND window_start_wall_unix_ms <= ?3
-         ORDER BY window_start_wall_unix_ms, window_end_wall_unix_ms, id LIMIT ?4"
-        ))?
-        .query_map(params![host, start, end, HOST_TIMING_WINDOW_QUERY_MAX], map_bracket)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let availability = conn
-        .prepare_cached(&format!(
-            "SELECT {AVAILABILITY_COLUMNS} FROM engine_availability_intervals
-         WHERE host_id = ?1 AND window_end_wall_unix_ms >= ?2 AND window_start_wall_unix_ms <= ?3
-         ORDER BY window_start_wall_unix_ms, id LIMIT ?4"
-        ))?
-        .query_map(
-            params![host, start, end, HOST_TIMING_WINDOW_QUERY_MAX],
-            map_availability,
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(project(host, start, end, since, &brackets, &availability))
+    let mut projected = project_execution_timings(
+        conn,
+        &[ExecutionTimingWindow {
+            host_id: host,
+            start_wall_unix_ms: start,
+            end_wall_unix_ms: end,
+        }],
+        since,
+    )?;
+    Ok(projected.pop().expect("single window projected"))
 }
 
 fn touches(start: i64, end: i64, lo: i64, hi: i64) -> bool {
@@ -50,8 +141,8 @@ fn project(
     start: i64,
     end: i64,
     since: Option<i64>,
-    stored: &[StoredHostTimingBracket],
-    availability: &[EngineAvailabilityInterval],
+    stored: &[&StoredHostTimingBracket],
+    availability: &[&EngineAvailabilityInterval],
 ) -> ExecutionDurationTiming {
     let span = end.saturating_sub(start) as u64;
     let measured: Vec<_> = stored.iter().filter_map(|b| b.measured.clone()).collect();
@@ -118,8 +209,8 @@ fn project(
     );
     // |sleep ∪ down| = |down| + |sleep outside down|. Subtracting
     // two independently summed overlaps would count sleep during restart twice.
-    let (union_min, _) = union_suspension_bounds(host, start, end, &measured, &confirmed);
-    let (_, union_max) = union_suspension_bounds(host, start, end, &measured, &possible);
+    let confirmed_union = union_suspension_bounds(host, start, end, &measured, &confirmed);
+    let possible_union = union_suspension_bounds(host, start, end, &measured, &possible);
     let down_quality = if availability.len() >= HOST_TIMING_WINDOW_QUERY_MAX as usize {
         TimingQuality::QueryLimit
     } else if reversed {
@@ -137,7 +228,13 @@ fn project(
     };
     let down_bounds_valid =
         bounds_valid && !matches!(down_quality, TimingQuality::Discontinuity | TimingQuality::QueryLimit);
-    let wall_excl_sleep_and_engine_down = correction(down_quality, span, union_min, union_max, down_bounds_valid);
+    let wall_excl_sleep_and_engine_down = correction(
+        down_quality,
+        span,
+        confirmed_union.lower,
+        possible_union.upper,
+        down_bounds_valid,
+    );
     ExecutionDurationTiming::builder()
         .host_id(host)
         .maybe_coverage_start_epoch_s(since)
@@ -147,9 +244,11 @@ fn project(
         .wall_excl_sleep(wall_excl_sleep)
         .wall_excl_sleep_and_engine_down(wall_excl_sleep_and_engine_down)
         .maybe_engine_unavailable_min_ms(down_bounds_valid.then(|| window_length(&confirmed)))
-        .maybe_engine_unavailable_max_ms(
-            down_bounds_valid.then(|| window_length(&possible).saturating_add(sleep.uncovered_ms).min(span)),
-        )
+        .maybe_engine_unavailable_max_ms(down_bounds_valid.then(|| {
+            window_length(&possible)
+                .saturating_add(possible_union.uncovered_outside_down)
+                .min(span)
+        }))
         .build()
 }
 
@@ -193,15 +292,22 @@ fn window_length(windows: &[(i64, i64)]) -> u64 {
     windows.iter().map(|(a, b)| (b - a) as u64).sum()
 }
 
+struct UnionBounds {
+    lower: u64,
+    upper: u64,
+    uncovered_outside_down: u64,
+}
+
 fn union_suspension_bounds(
     host: &str,
     start: i64,
     end: i64,
     brackets: &[SampleBracket],
     down: &[(i64, i64)],
-) -> (u64, u64) {
+) -> UnionBounds {
     let mut lower = window_length(down);
     let mut upper = lower;
+    let mut uncovered_outside_down = 0u64;
     let mut cursor = start;
     for &(a, b) in down.iter().chain(std::iter::once(&(end, end))) {
         if cursor < a {
@@ -210,11 +316,16 @@ fn union_suspension_bounds(
             upper = upper
                 .saturating_add(overlap.suspended_max_ms)
                 .saturating_add(overlap.uncovered_ms);
+            uncovered_outside_down = uncovered_outside_down.saturating_add(overlap.uncovered_ms);
         }
         cursor = b;
     }
     let span = (end - start) as u64;
-    (lower.min(span), upper.min(span))
+    UnionBounds {
+        lower: lower.min(span),
+        upper: upper.min(span),
+        uncovered_outside_down: uncovered_outside_down.min(span),
+    }
 }
 
 #[cfg(test)]

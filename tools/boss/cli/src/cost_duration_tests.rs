@@ -56,7 +56,7 @@ fn report() -> ExecutionDurationReport {
 
 #[test]
 fn duration_block_names_the_sample_unit_window_and_raw_wall_label() {
-    let text = format_duration_report(&report());
+    let text = format_duration_report(&report(), UsageDepth::Execution);
     assert!(text.contains("one execution per sample"));
     assert!(text.contains("window: first start"));
     assert!(text.contains("includes host sleep"));
@@ -75,7 +75,7 @@ fn unavailable_duration_prints_the_reason_and_not_zero_samples() {
     let mut report = report();
     report.unavailable_reason = Some("Duration is not reported for a model filter.".into());
     report.wall = stat(DurationMetric::RawWall, None, 0, 0);
-    let text = format_duration_report(&report);
+    let text = format_duration_report(&report, UsageDepth::Execution);
     assert!(text.contains("Unavailable: Duration is not reported for a model filter."));
     assert!(!text.contains("Raw wall:"));
     assert!(!text.contains("median 1m"));
@@ -91,7 +91,7 @@ fn empty_measured_set_prints_no_measured_samples_not_zero() {
         .window_basis(DurationWindowBasis::ExecutionFirstStart)
         .censored_age(stat(DurationMetric::CensoredAge, None, 0, 0))
         .build();
-    let text = format_duration_report(&empty);
+    let text = format_duration_report(&empty, UsageDepth::Execution);
     assert!(text.contains("Raw wall: no measured samples"));
     assert!(text.contains("Complete active: no measured samples"));
     assert!(text.contains("0 measured / 0 eligible"));
@@ -172,7 +172,7 @@ fn per_group_lines_render_coverage_and_distinguish_resolved_from_unknown_drivers
         ])
         .build();
 
-    let text = format_duration_report(&report);
+    let text = format_duration_report(&report, UsageDepth::Execution);
     assert!(text.contains("By outcome:"));
     assert!(text.contains("completed:delivered (Completed: delivered): 10 exec(s)"));
     assert!(text.contains("failed:pre_start (Failed: pre-start): 2 exec(s)"));
@@ -209,7 +209,7 @@ fn censored_age_line_renders_when_all_running_executions_have_invalid_age() {
                 .build(),
         )
         .build();
-    let text = format_duration_report(&report);
+    let text = format_duration_report(&report, UsageDepth::Execution);
     assert!(text.contains("Censored age (still running): no measured samples (0 measured / 2 running, 2 invalid)"));
 }
 
@@ -249,7 +249,10 @@ fn wire_token_usage_rows_event_round_trips_duration_into_cli_formatter() {
     let FrontendEvent::TokenUsageRows { report: decoded } = decoded else {
         panic!("expected TokenUsageRows");
     };
-    let text = format_duration_report(decoded.duration.as_ref().expect("duration decoded"));
+    let text = format_duration_report(
+        decoded.duration.as_ref().expect("duration decoded"),
+        UsageDepth::Execution,
+    );
     assert!(text.contains("Raw wall: median 1m"));
     assert!(text.contains("Caveat driver_inferred: 1 execution(s)"));
 }
@@ -290,7 +293,7 @@ fn corrected_rows_render_measured_zero_and_uncertainty_without_inventing_crash_t
     let wire = serde_json::to_string(&report).unwrap();
     let decoded: ExecutionDurationReport = serde_json::from_str(&wire).unwrap();
     assert_eq!(decoded, report);
-    let text = format_duration_report(&decoded);
+    let text = format_duration_report(&decoded, UsageDepth::Execution);
     assert_eq!(text.matches("Wall, excluding host sleep: median 0s").count(), 2);
     assert!(text.contains("Wall, excluding sleep and engine downtime (diagnostic): no measured samples"));
     assert!(text.contains("Host-timing coverage starts at epoch 1000"));
@@ -327,4 +330,56 @@ fn corrected_statistics_remain_decodable_by_clients_with_the_reserved_legacy_fie
     let legacy: LegacyReport = serde_json::from_value(wire).unwrap();
     assert!(matches!(legacy.wall.metric, LegacyMetric::RawWall));
     assert!(legacy.wall_excl_sleep.is_none());
+}
+
+#[test]
+fn correction_diagnostics_respect_depth_and_bound_execution_depth_output() {
+    use boss_protocol::{DurationCorrection, ExecutionDurationTiming, ExecutionDurationTimingRow, TimingQuality};
+
+    let mut report = report();
+    let total = MAX_DURATION_TIMING_DIAGNOSTICS + 3;
+    report.timing = (0..total)
+        .map(|i| ExecutionDurationTimingRow {
+            execution_id: format!("exec-{i:02}"),
+            execution_wall_ms: 60_000,
+            timing: ExecutionDurationTiming::builder()
+                .host_id("local")
+                .coverage_start_epoch_s(1000)
+                .covered_ms(60_000)
+                .uncovered_ms(0)
+                .resolution_ms(1000)
+                .wall_excl_sleep(DurationCorrection {
+                    quality: TimingQuality::Measured,
+                    point_ms: Some(60_000),
+                    lower_bound_ms: Some(60_000),
+                    upper_bound_ms: Some(60_000),
+                })
+                .wall_excl_sleep_and_engine_down(DurationCorrection {
+                    quality: TimingQuality::Measured,
+                    point_ms: Some(60_000),
+                    lower_bound_ms: Some(60_000),
+                    upper_bound_ms: Some(60_000),
+                })
+                .engine_unavailable_min_ms(0)
+                .engine_unavailable_max_ms(0)
+                .build(),
+        })
+        .collect();
+
+    let task_text = format_duration_report(&report, UsageDepth::Task);
+    assert!(!task_text.contains("Correction diagnostics"));
+    assert!(!task_text.contains("exec-00"));
+
+    let exec_text = format_duration_report(&report, UsageDepth::Execution);
+    assert!(exec_text.contains("Correction diagnostics"));
+    assert!(exec_text.contains("exec-00 / host local"));
+    assert!(exec_text.contains(&format!("exec-{:02} / host local", MAX_DURATION_TIMING_DIAGNOSTICS - 1)));
+    assert!(!exec_text.contains(&format!("exec-{MAX_DURATION_TIMING_DIAGNOSTICS:02} / host local")));
+    assert!(exec_text.contains(&format!(
+        "3 more execution(s) omitted (pass --depth run or --json for all {total})"
+    )));
+
+    let run_text = format_duration_report(&report, UsageDepth::Run);
+    assert!(run_text.contains(&format!("exec-{:02} / host local", total - 1)));
+    assert!(!run_text.contains("omitted"));
 }

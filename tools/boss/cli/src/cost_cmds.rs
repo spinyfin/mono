@@ -818,7 +818,7 @@ fn print_usage_rows_report(report: &boss_protocol::TokenUsageRowsReport, depth: 
     println!("  Tools: {}", format_tool_call_stats(&report.overall_tool_calls));
     print_usage_coverage(&report.coverage);
     if let Some(duration) = &report.duration {
-        print!("{}", format_duration_report(duration));
+        print!("{}", format_duration_report(duration, depth));
     }
     print_observed_experiments(&report.observed_experiments);
     print_pricing_gaps(&report.pricing_gaps);
@@ -863,7 +863,9 @@ fn print_observed_experiments(observed: &[boss_protocol::UsageObservedExperiment
     }
 }
 
-pub(crate) fn format_duration_report(report: &boss_protocol::ExecutionDurationReport) -> String {
+pub(crate) const MAX_DURATION_TIMING_DIAGNOSTICS: usize = 10;
+
+pub(crate) fn format_duration_report(report: &boss_protocol::ExecutionDurationReport, depth: UsageDepth) -> String {
     let mut out = String::new();
     out.push('\n');
     out.push_str(
@@ -960,15 +962,26 @@ pub(crate) fn format_duration_report(report: &boss_protocol::ExecutionDurationRe
             }
         }
     }
-    if !report.timing.is_empty() {
+    if !report.timing.is_empty() && depth != UsageDepth::Task {
         out.push_str("  Correction diagnostics (bounds in ms; second-granularity execution timestamps):\n");
-        for row in &report.timing {
+        let limit = match depth {
+            UsageDepth::Task => 0,
+            UsageDepth::Execution => MAX_DURATION_TIMING_DIAGNOSTICS,
+            UsageDepth::Run => report.timing.len(),
+        };
+        for row in report.timing.iter().take(limit) {
             let t = &row.timing;
             out.push_str(&format!(
                 "    {} / host {}: raw {} ms; covered {} ms, uncovered {} ms; resolution {} ms\n      sleep-excluded: {}\n      sleep-and-engine-down-excluded: {}\n      engine unavailable: {} ms (before overlap union; diagnostic, not worker inactivity)\n",
                 row.execution_id, t.host_id, row.execution_wall_ms, t.covered_ms, t.uncovered_ms, t.resolution_ms,
                 format_correction(&t.wall_excl_sleep), format_correction(&t.wall_excl_sleep_and_engine_down),
                 format_timing_bounds(t.engine_unavailable_min_ms, t.engine_unavailable_max_ms),
+            ));
+        }
+        if let Some(omitted) = report.timing.len().checked_sub(limit).filter(|&n| n > 0) {
+            out.push_str(&format!(
+                "    … {omitted} more execution(s) omitted (pass --depth run or --json for all {})\n",
+                report.timing.len(),
             ));
         }
     }

@@ -306,3 +306,108 @@ fn reboot_recovery_keeps_wall_duration_but_cannot_correct_across_boots() {
     assert_eq!(result.wall_excl_sleep.quality, TimingQuality::Discontinuity);
     assert_eq!(result.wall_excl_sleep_and_engine_down.point_ms, None);
 }
+
+#[test]
+fn engine_unavailable_max_does_not_double_count_uncovered_gaps_inside_downtime() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let s0 = sample(0, 0);
+    let session = open(&db, s0.clone());
+    // Cover [0, 20_000] awake, leave [20_000, 70_000] uncovered by brackets,
+    // and cover [70_000, 100_000] awake.
+    let s20 = sample(20_000, 20_000);
+    persist(&db, &session.session.id, &session.startup_sample_id, &s0, &s20);
+    let s70 = sample(70_000, 70_000);
+    let id70 = db
+        .persist_host_timing_step(
+            PersistHostTimingStep::builder()
+                .session_id(&session.session.id)
+                .sample(s70.clone())
+                .trigger(HostClockSampleTrigger::Periodic)
+                .build(),
+        )
+        .unwrap()
+        .sample_id;
+    persist(&db, &session.session.id, &id70, &s70, &sample(100_000, 100_000));
+
+    // Possible downtime covers [20_000, 60_000] (40_000 ms), which lies inside
+    // the 50_000 ms uncovered bracket gap. Only the 10_000 ms uncovered gap
+    // outside possible downtime ([60_000, 70_000]) may be added to the upper bound.
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO engine_availability_intervals
+            (id,host_id,kind,lower_bound_wall_unix_ms,upper_bound_wall_unix_ms,confirmed)
+            VALUES ('uncertain-gap','local','uncertain_exit',?1,?2,0)",
+            params![BASE + 20_000, BASE + 60_000],
+        )
+        .unwrap();
+
+    let result = read(&db, "local", 0, 100_000, Some(BASE / 1000));
+    assert_eq!(result.uncovered_ms, 50_000);
+    assert_eq!(result.engine_unavailable_min_ms, Some(0));
+    assert_eq!(result.engine_unavailable_max_ms, Some(50_000));
+}
+
+#[test]
+fn batched_projection_matches_single_projection_and_includes_wide_discontinuity_brackets() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let s0 = sample(0, 0);
+    let session = open(&db, s0.clone());
+    let s50 = sample(50_000, 30_000);
+    let id50 = persist(&db, &session.session.id, &session.startup_sample_id, &s0, &s50);
+    let s100 = sample(100_000, 80_000);
+    persist(&db, &session.session.id, &id50, &s50, &s100);
+
+    // Insert a wide discontinuity bracket starting well before the first
+    // execution [50_000, 100_000] and overlapping only into [50_000, 60_000],
+    // leaving [70_000, 100_000] unaffected.
+    let disc_json = serde_json::to_string(&BracketDiscontinuity::BootChanged {
+        prev_boot_id: "boot-0".into(),
+        curr_boot_id: "boot".into(),
+    })
+    .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO host_suspension_brackets
+            (id,session_id,host_id,start_wall_unix_ms,end_wall_unix_ms,outcome,units,epoch_discontinuity,discontinuity_kind)
+            VALUES ('wide-disc',?1,'local',?2,?3,'discontinuity','ns',0,?4)",
+            params![session.session.id, BASE - 500_000, BASE + 60_000, disc_json],
+        )
+        .unwrap();
+
+    let conn = db.connect().unwrap();
+    let windows = [
+        ExecutionTimingWindow {
+            host_id: "local",
+            start_wall_unix_ms: BASE + 50_000,
+            end_wall_unix_ms: BASE + 100_000,
+        },
+        ExecutionTimingWindow {
+            host_id: "local",
+            start_wall_unix_ms: BASE + 70_000,
+            end_wall_unix_ms: BASE + 100_000,
+        },
+        ExecutionTimingWindow {
+            host_id: "remote",
+            start_wall_unix_ms: BASE,
+            end_wall_unix_ms: BASE + 50_000,
+        },
+    ];
+    let batched = project_execution_timings(&conn, &windows, Some(BASE / 1000)).unwrap();
+    assert_eq!(batched.len(), 3);
+    for (window, got) in windows.iter().zip(&batched) {
+        let single = project_execution_timing(
+            &conn,
+            window.host_id,
+            window.start_wall_unix_ms,
+            window.end_wall_unix_ms,
+            Some(BASE / 1000),
+        )
+        .unwrap();
+        assert_eq!(got, &single);
+    }
+    assert_eq!(batched[0].wall_excl_sleep.quality, TimingQuality::Discontinuity);
+    assert_eq!(batched[1].wall_excl_sleep.quality, TimingQuality::Measured);
+    assert_eq!(batched[2].wall_excl_sleep.quality, TimingQuality::Missing);
+}
