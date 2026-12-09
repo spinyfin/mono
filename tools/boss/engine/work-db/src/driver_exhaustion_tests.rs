@@ -2374,6 +2374,7 @@ fn driver_auth_failure_persists_preserves_failed_since_and_never_auto_expires() 
         claude: 50,
         codex: 50,
         grok: 0,
+        kiro: 0,
         agy: 0,
         agy_3p: 0,
     })
@@ -2422,6 +2423,7 @@ fn driver_auth_failure_persists_preserves_failed_since_and_never_auto_expires() 
             claude: 0,
             codex: 100,
             grok: 0,
+            kiro: 0,
             agy: 0,
             agy_3p: 0,
         })
@@ -2473,6 +2475,7 @@ fn driver_auth_failure_clears_only_after_passing_credential_check() {
         claude: 50,
         codex: 50,
         grok: 0,
+        kiro: 0,
         agy: 0,
         agy_3p: 0,
     })
@@ -2534,6 +2537,7 @@ fn driver_auth_failure_clears_only_after_passing_credential_check() {
             claude: 50,
             codex: 50,
             grok: 0,
+            kiro: 0,
             agy: 0,
             agy_3p: 0,
         })
@@ -2756,11 +2760,18 @@ fn review_batch_auth_wait_reason_overrides_stale_quota_and_preserves_other_refus
         );
         assert!(!reason.contains("claude: 429"), "{reason}");
         assert!(!reason.contains("unavailable until"), "{reason}");
+        // Review-batch park text always includes a recheck timestamp; that is
+        // not an auth-hold expiry. Auth-only drivers still must not look like
+        // quota exhaustion.
+        assert!(reason.contains("quota reset or retry at "), "{reason}");
         if mixed {
             assert!(reason.contains("codex: 429: quota exhausted"), "{reason}");
         } else {
-            assert!(!reason.contains("reset"), "{reason}");
-            assert!(!reason.contains("until"), "{reason}");
+            assert!(
+                reason.contains("codex: authentication failed, sign in required: Signed out"),
+                "{reason}"
+            );
+            assert!(!reason.contains("codex: 429"), "{reason}");
         }
         let members = db.review_batch_members(&batch.id).unwrap();
         let claude = members

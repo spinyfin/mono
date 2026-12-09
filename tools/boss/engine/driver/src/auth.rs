@@ -431,6 +431,19 @@ pub(crate) fn check_kiro_auth(program: &Path, auth_source: Option<&Path>) -> Dri
     }
 }
 
+pub(crate) fn claude_sign_in_instructions() -> crate::DriverSignInInstructions {
+    crate::DriverSignInInstructions {
+        command: "claude".to_owned(),
+        where_to_run: "an interactive terminal on this Mac".to_owned(),
+        steps: vec![
+            "Run `claude` in an interactive terminal on this Mac (with `ANTHROPIC_API_KEY` unset).".to_owned(),
+            "Complete the sign-in flow when prompted (or run `/login` inside Claude Code).".to_owned(),
+            "Confirm sign-in succeeds, then exit Claude Code.".to_owned(),
+        ],
+        supports_interactive_terminal_launch: true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

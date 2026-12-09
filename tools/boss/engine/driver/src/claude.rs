@@ -915,16 +915,7 @@ impl AgentDriver for ClaudeDriver {
     }
 
     fn sign_in_instructions(&self) -> crate::DriverSignInInstructions {
-        crate::DriverSignInInstructions {
-            command: "claude".to_owned(),
-            where_to_run: "an interactive terminal on this Mac".to_owned(),
-            steps: vec![
-                "Run `claude` in an interactive terminal on this Mac (with `ANTHROPIC_API_KEY` unset).".to_owned(),
-                "Complete the sign-in flow when prompted (or run `/login` inside Claude Code).".to_owned(),
-                "Confirm sign-in succeeds, then exit Claude Code.".to_owned(),
-            ],
-            supports_interactive_terminal_launch: true,
-        }
+        crate::auth::claude_sign_in_instructions()
     }
 
     fn classify_auth_failure(&self, raw_output: &str) -> Option<crate::DriverAuthFailure> {
