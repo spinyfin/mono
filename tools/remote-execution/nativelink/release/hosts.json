@@ -133,6 +133,17 @@
       "data": "/home/bduff/nativelink/worker-v1.8"
     },
     {
+      "name": "ethicsgradient",
+      "platform": "linux-x86_64",
+      "user": "bduff",
+      "home": "/home/bduff",
+      "hub_host": "rbe.local",
+      "remote_cache_compression": true,
+      "slots": 20,
+      "store_cap": 150000000000,
+      "data": "/mnt/ssd/nativelink-linux-worker/v1.8"
+    },
+    {
       "name": "headcrash",
       "platform": "linux-x86_64",
       "user": "bduff",

@@ -167,9 +167,9 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
         (release / "manifest.json").write_text(json.dumps(manifest))
         return release
 
-    def test_all_twelve_hosts_preserve_capacity_and_paths(self):
-        self.assertEqual(len(self.fleet["hosts"]), 12)
-        self.assertEqual(sum(h["slots"] for h in self.fleet["hosts"]), 163)
+    def test_all_thirteen_hosts_preserve_capacity_and_paths(self):
+        self.assertEqual(len(self.fleet["hosts"]), 13)
+        self.assertEqual(sum(h["slots"] for h in self.fleet["hosts"]), 183)
         for host in self.fleet["hosts"]:
             files = config.render(host, SOURCE)
             cfg = files.get("worker.json5", files.get("worker-macos.json5"))
@@ -220,8 +220,8 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
     def test_linux_hosts_render_declared_slots_independently_of_template(self):
         linux = [h for h in self.fleet["hosts"] if h["platform"].startswith("linux")]
         self.assertEqual({h["name"] for h in linux},
-                         {"empiricist", "zoologist", "diziet", "headcrash"})
-        expected_slots = {"empiricist": 20, "zoologist": 3, "diziet": 2, "headcrash": 16}
+                         {"empiricist", "zoologist", "diziet", "ethicsgradient", "headcrash"})
+        expected_slots = {"empiricist": 20, "zoologist": 3, "diziet": 2, "ethicsgradient": 20, "headcrash": 16}
         template = (SOURCE / "headcrash-worker/worker.json5").read_text()
         template_slots = re.search(r"max_inflight_tasks:\s*(\d+)", template)
         self.assertIsNotNone(template_slots)

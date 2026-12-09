@@ -58,6 +58,12 @@ scrape_configs:
         labels: { instance: diziet, platform: linux, worker_id: diziet, pool: linux }
       - targets: ["100.126.104.100:9100"]
         labels: { instance: zoologist, platform: linux, worker_id: zoologist, pool: linux }
+      - targets: ["100.113.133.55:9100"]
+        labels:
+          instance: ethicsgradient
+          platform: linux
+          worker_id: ethicsgradient
+          pool: linux
       - targets: ["100.96.159.44:9100"]
         labels: { instance: anaplian, platform: macos, worker_id: anaplian, pool: macos }
       - targets: ["100.116.216.85:9100"]
