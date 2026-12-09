@@ -339,21 +339,6 @@ pub(crate) fn canonicalize_confirmation_answer(view: &OperatorQuestionView, answ
     }
 }
 
-/// POSIX single-quoting, same algorithm as `boss_shell_quote::shell_quote`.
-fn shell_quote(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('\'');
-    for ch in value.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
-}
-
 fn has_scope(owed: &[OwedRejection]) -> bool {
     owed.iter().any(|r| r.disposition == boss_protocol::SCOPE_DISPOSITION)
 }
@@ -1028,9 +1013,9 @@ pub(crate) fn refuse_unconfirmed_finish(
          --question {} \
          --answer-type multiple-choice --choices {} {} \
          --dispositions resume resume --explanation-file <that file>",
-        shell_quote(&question_text),
-        shell_quote(confirm),
-        shell_quote(reject)
+        boss_shell_quote::shell_quote(&question_text),
+        boss_shell_quote::shell_quote(confirm),
+        boss_shell_quote::shell_quote(reject)
     )))
 }
 

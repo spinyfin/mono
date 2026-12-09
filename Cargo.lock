@@ -2336,6 +2336,7 @@ dependencies = [
  "boss-protocol",
  "boss-protocol-spoke",
  "boss-review-guide",
+ "boss-shell-quote",
  "boss-task-scope",
  "boss-usage-report",
  "boss-work-navigator",

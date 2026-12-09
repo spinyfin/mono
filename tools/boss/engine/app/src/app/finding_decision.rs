@@ -5,18 +5,27 @@ pub(super) fn spawn(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut discover = true;
         loop {
             interval.tick().await;
-            if let Err(err) = prepare(&state).await {
+            // Scan for pre-upgrade questions once; later passes only read queued rows.
+            if let Err(err) = prepare(&state, discover).await {
                 tracing::warn!(%err, "finding decision preparation failed; retrying next pass");
+            } else {
+                discover = false;
             }
         }
     })
 }
 
-pub(super) async fn prepare(state: &ServerState) -> anyhow::Result<()> {
+pub(super) async fn prepare(state: &ServerState, discover: bool) -> anyhow::Result<()> {
     let deadline = std::time::Duration::from_secs(boss_work_db::finding_decision::EXPLAIN_DEADLINE_SECS as u64);
-    for mut pending in state.work_db.prepare_finding_decisions()? {
+    let queue = if discover {
+        state.work_db.prepare_finding_decisions()?
+    } else {
+        state.work_db.prepare_queued_finding_decisions()?
+    };
+    for mut pending in queue {
         let result = tokio::time::timeout(deadline, explain(state, &mut pending)).await;
         let question = match result {
             Ok(Ok(question)) => question,

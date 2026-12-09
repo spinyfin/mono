@@ -57,6 +57,7 @@ rust_library(
         "//tools/boss/github",
         "//tools/boss/protocol",
         "//tools/boss/protocol-spoke",
+        "//tools/boss/shell-quote",
     ] + all_crate_deps(normal = True),
 )
 
@@ -115,6 +116,7 @@ rust_library(
         "//tools/boss/github",
         "//tools/boss/protocol",
         "//tools/boss/protocol-spoke",
+        "//tools/boss/shell-quote",
     ] + all_crate_deps(
         normal = True,
         normal_dev = True,
@@ -185,6 +187,7 @@ rust_test(
         "//tools/boss/github",
         "//tools/boss/protocol",
         "//tools/boss/protocol-spoke",
+        "//tools/boss/shell-quote",
     ] + all_crate_deps(
         normal = True,
         normal_dev = True,

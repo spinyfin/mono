@@ -38,6 +38,7 @@ boss-protocol-spoke = { path = "../../protocol-spoke" }
 prost = { workspace = true }
 boss-protocol = { path = "../../protocol" }
 boss-review-guide = { path = "../review-guide" }
+boss-shell-quote = { path = "../../shell-quote" }
 boss-task-scope = { path = "../task-scope" }
 boss-usage-report = { path = "../usage-report" }
 boss-work-navigator = { path = "../work-navigator" }
