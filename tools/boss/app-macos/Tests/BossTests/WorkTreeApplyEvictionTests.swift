@@ -52,9 +52,13 @@ final class WorkTreeApplyEvictionTests: XCTestCase {
         )
     }
 
-    func testBurstOfInvalidationTriggersCollapsesToOneScheduledRefetch() async {
+    func testBurstOfInvalidationTriggersCollapsesToOneScheduledRefetch() async throws {
         let model = makeModel()
 
+        var refetchCount = 0
+        model.engine.outboundRecorder = { message in
+            if message["type"] as? String == "get_work_tree" { refetchCount += 1 }
+        }
         model.scheduleWorkTreeRefetch(productID: "prod_test", flow: .invalidationRefetch)
         let firstTask = model.pendingWorkTreeRefetchTasks["prod_test"]
         XCTAssertNotNil(firstTask)
@@ -64,14 +68,16 @@ final class WorkTreeApplyEvictionTests: XCTestCase {
         // cancel-and-replace rather than queue additional fetches.
         model.scheduleWorkTreeRefetch(productID: "prod_test", flow: .invalidationRefetch)
         model.scheduleWorkTreeRefetch(productID: "prod_test", flow: .invalidationRefetch)
-        let lastTask = model.pendingWorkTreeRefetchTasks["prod_test"]
+        let lastTask = try XCTUnwrap(model.pendingWorkTreeRefetchTasks["prod_test"])
 
         XCTAssertEqual(firstTask?.isCancelled, true, "an earlier trigger's task must be cancelled by a later one")
-        XCTAssertEqual(lastTask?.isCancelled, false)
+        XCTAssertFalse(lastTask.isCancelled)
 
-        // After the debounce window elapses, exactly one pending refetch
-        // fires and clears itself.
-        try? await Task.sleep(nanoseconds: 250_000_000)
+        // Await the work itself: elapsed time does not guarantee the main
+        // actor has resumed the debounce task under load.
+        await firstTask?.value
+        await lastTask.value
+        XCTAssertEqual(refetchCount, 1)
         XCTAssertNil(
             model.pendingWorkTreeRefetchTasks["prod_test"],
             "the coalesced refetch must fire once and remove itself from the pending map"

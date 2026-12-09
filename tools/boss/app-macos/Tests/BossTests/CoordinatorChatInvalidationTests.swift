@@ -51,7 +51,6 @@ final class CoordinatorChatInvalidationTests: XCTestCase {
     private func scrollToEdge(_ scroll: NSScrollView, in host: NSView,
                               probe: CoordinatorChatRenderProbe, top: Bool) throws {
         let isFollowing = try XCTUnwrap(probe.isFollowing)
-        let scrollToEdge = try XCTUnwrap(probe.scrollToEdge)
         let phasesBefore = probe.nonIdleScrollPhases
         // Large gestures can change lazy content size on every callback,
         // which correctly does not count as a change of follow intent.
@@ -64,7 +63,11 @@ final class CoordinatorChatInvalidationTests: XCTestCase {
         XCTAssertGreaterThan(probe.nonIdleScrollPhases, phasesBefore, "wheel gesture never left idle")
         if top { XCTAssertFalse(isFollowing(), "scroll setup must release follow latest") }
         for _ in 0..<10 {
-            scrollToEdge(top ? .top : .bottom)
+            // Keep using real gestures while lazy rows are measured. Repeating
+            // the same programmatic SwiftUI edge request can be a no-op after
+            // the content height changes, leaving the handoff offscreen.
+            let distance = Int32(ceil(scroll.documentView?.frame.height ?? 0))
+            try CoordinatorChatPerformanceFixture.scroll(scroll, delta: top ? distance : -distance)
             settleScroll(host, probe: probe)
             // Revealing rows can change lazy layout, so remeasure after idle.
             let atEdge = top ? scroll.documentVisibleRect.minY < 20
@@ -105,6 +108,7 @@ final class CoordinatorChatInvalidationTests: XCTestCase {
                 previousHeight = height
             }
         }
+        XCTAssertEqual(stableTurns, 3, "scroll geometry never settled before typing")
         host.layoutSubtreeIfNeeded()
     }
 
