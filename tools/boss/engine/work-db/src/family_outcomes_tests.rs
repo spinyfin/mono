@@ -1326,3 +1326,29 @@ fn experiment_event_records_resolves_missing_launch_drivers_and_bounds_window() 
     assert_eq!(windowed[0].experiment_matches, Some(vec!["alpha".to_owned()]));
     assert_eq!(windowed[0].investigation_routing, Some(true));
 }
+
+#[test]
+fn experiment_comparison_records_matches_separate_reads() {
+    let (_dir, db) = open_db();
+    let conn = db.connect().unwrap();
+    conn.execute_batch(include_str!(env!("BOSS_USAGE_SEED_SQL"))).unwrap();
+    drop(conn);
+
+    for (since, until) in [
+        (None, None),
+        (Some(1700000000), None),
+        (Some(1700000000), Some(1800000000)),
+    ] {
+        let separate_families = db
+            .family_outcome_records(Some("claude_lean_environment_v2"), since, until)
+            .unwrap();
+        let separate_events = db
+            .experiment_event_records("claude_lean_environment_v2", since, until)
+            .unwrap();
+        let (shared_families, shared_events) = db
+            .experiment_comparison_records("claude_lean_environment_v2", since, until)
+            .unwrap();
+        assert_eq!(format!("{shared_families:?}"), format!("{separate_families:?}"));
+        assert_eq!(format!("{shared_events:?}"), format!("{separate_events:?}"));
+    }
+}

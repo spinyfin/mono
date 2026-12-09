@@ -116,11 +116,9 @@ fn comparison_at_scale() {
     drop(conn);
     for (label, since) in [("7d", Some(NOW - 7 * 86400)), ("all-time", None)] {
         let start = Instant::now();
-        let families = db.family_outcome_records(Some(EXPERIMENT), since, None).unwrap();
-        let family_elapsed = start.elapsed();
-        let events = db.experiment_event_records(EXPERIMENT, since, None).unwrap();
+        let (families, events) = db.experiment_comparison_records(EXPERIMENT, since, None).unwrap();
         eprintln!(
-            "COMPARISON {label}: families={family_elapsed:?}, total={:?}, {} families, {} events",
+            "COMPARISON {label}: total={:?}, {} families, {} events",
             start.elapsed(),
             families.len(),
             events.len()
@@ -142,15 +140,12 @@ fn comparison_at_scale() {
             expected * 8
         );
         // On this fixture the former cross-table fallback query alone took ~94 s
-        // (measured once, 7d and all-time reads both pay it), and the fixed code
-        // reads in ~0.2 s (7d) / ~1.7 s (all-time) on an unloaded machine. The bounds
-        // sit between the two with headroom for loaded CI, so reintroducing the
-        // task scan fails here as well as in the plan assertions above.
-        let budget = if since.is_some() {
-            Duration::from_secs(3)
-        } else {
-            Duration::from_secs(8)
-        };
+        // (measured once, 7d and all-time reads both pay it). With the temp-table
+        // family roots and shared all-time run read, `experiment_comparison_records`
+        // reads in ~0.07 s (7d) / ~0.60 s (all-time) in fastbuild on an unloaded
+        // machine. The 3 s budget keeps headroom for loaded CI while catching
+        // regressions well below the old plan.
+        let budget = Duration::from_secs(3);
         assert!(start.elapsed() < budget, "{label} comparison exceeded the scale budget");
     }
 }

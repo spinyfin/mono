@@ -438,16 +438,15 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
             (Some(_), Some(_)) => {}
         }
     }
-    let records = match work_db.family_outcome_records(experiment.as_deref(), since_epoch_s, until_epoch_s) {
-        Ok(records) => records,
-        Err(err) => return send_work_error(&sink, &request_id, &err),
-    };
-    let event_records = match experiment.as_deref() {
-        Some(key) => match work_db.experiment_event_records(key, since_epoch_s, until_epoch_s) {
-            Ok(records) => records,
+    let (records, event_records) = match experiment.as_deref() {
+        Some(key) => match work_db.experiment_comparison_records(key, since_epoch_s, until_epoch_s) {
+            Ok(pair) => pair,
             Err(err) => return send_work_error(&sink, &request_id, &err),
         },
-        None => Vec::new(),
+        None => match work_db.family_outcome_records(None, since_epoch_s, until_epoch_s) {
+            Ok(records) => (records, Vec::new()),
+            Err(err) => return send_work_error(&sink, &request_id, &err),
+        },
     };
     let applicable_drivers = spec.and_then(|s| s.focus.applicable_drivers.drivers());
     let run_predicate = spec.and_then(|s| s.focus.run_predicate);
