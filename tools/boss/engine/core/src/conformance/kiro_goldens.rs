@@ -2,11 +2,13 @@
 //! profile, native-dialect acceptance fixtures, and zero default allocation.
 //!
 //! Live `kiro-cli --version` is a soft skip when the binary is absent or
-//! reports a version other than [`crate::driver::kiro::ADMITTED_KIRO_CLI_VERSION`].
-//! Set `BOSS_REQUIRE_KIRO_CLI=1` to require an exact 3.8.1 match. The host
-//! binary is not hermetically supplied under Bazel, so a mismatched installed
-//! CLI must not fail every `engine_lib_test` shard; the exact-version contract
-//! is pinned by the constants and [`verify_admitted_cli_version`] instead.
+//! reports an incompatible version (outside the same major version at or above
+//! [`crate::driver::kiro::ADMITTED_KIRO_CLI_VERSION`]). Set
+//! `BOSS_REQUIRE_KIRO_CLI=1` to require a compatible 3.x binary at or above
+//! `3.8.1`. The host binary is not hermetically supplied under Bazel, so an
+//! absent or incompatible installed CLI must not fail every `engine_lib_test`
+//! shard; the floor contract is pinned by the constants and
+//! [`verify_admitted_cli_version`] instead.
 
 use std::path::Path;
 use std::process::Command;
@@ -100,21 +102,25 @@ fn golden_pane_command(resume: Option<&str>) -> String {
 }
 
 #[test]
-fn admitted_kiro_cli_and_kas_versions_are_exact() {
+fn admitted_kiro_cli_and_kas_versions_enforce_major_floor() {
     assert_eq!(ADMITTED_KIRO_CLI_VERSION, "3.8.1");
     assert_eq!(ADMITTED_KAS_VERSION, "0.66.145");
     assert_eq!(
         parse_kiro_cli_version("kiro-cli 3.8.1\n").unwrap(),
         ADMITTED_KIRO_CLI_VERSION
     );
-    verify_admitted_cli_version(ADMITTED_KIRO_CLI_VERSION).unwrap();
-    let err = verify_admitted_cli_version("3.8.2").unwrap_err();
-    assert_eq!(err.kind, KiroPreflightFailureKind::UnsupportedVersion);
-    assert!(
-        err.message.contains("3.8.2") && err.message.contains("3.8.1"),
-        "unsupported-version message must name observed and admitted CLI: {}",
-        err.message
-    );
+    for admitted in [ADMITTED_KIRO_CLI_VERSION, "3.8.2", "3.9.0"] {
+        verify_admitted_cli_version(admitted).unwrap();
+    }
+    for refused in ["3.8.0", "2.9.9", "4.0.0", "not-a-version", "3.8", "3.8.x"] {
+        let err = verify_admitted_cli_version(refused).unwrap_err();
+        assert_eq!(err.kind, KiroPreflightFailureKind::UnsupportedVersion);
+        assert!(
+            err.message.contains(refused) && err.message.contains(ADMITTED_KIRO_CLI_VERSION),
+            "unsupported-version message must name observed and floor CLI: {}",
+            err.message
+        );
+    }
 }
 
 #[test]
@@ -126,7 +132,7 @@ fn live_kiro_cli_matches_admitted_version_when_required() {
         }
         eprintln!(
             "kiro-cli not on PATH; skipping live version check \
-             (set BOSS_REQUIRE_KIRO_CLI=1 to require kiro-cli 3.8.1)"
+             (set BOSS_REQUIRE_KIRO_CLI=1 to require kiro-cli >= {ADMITTED_KIRO_CLI_VERSION} on same major)"
         );
         return;
     };
@@ -164,17 +170,17 @@ fn live_kiro_cli_matches_admitted_version_when_required() {
         .unwrap_or_else(|err| {
             panic!("could not parse kiro-cli --version from stdout={stdout:?} stderr={stderr:?}: {err}")
         });
-    if version == ADMITTED_KIRO_CLI_VERSION {
+    if verify_admitted_cli_version(&version).is_ok() {
         return;
     }
     if require {
         panic!(
-            "installed kiro-cli is {version}, but only {ADMITTED_KIRO_CLI_VERSION} / KAS {ADMITTED_KAS_VERSION} \
-             is admitted. Re-qualify the new pair before setting BOSS_REQUIRE_KIRO_CLI=1."
+            "installed kiro-cli is {version}, which is incompatible with floor {ADMITTED_KIRO_CLI_VERSION} \
+             (same major) / KAS {ADMITTED_KAS_VERSION}. Re-qualify before setting BOSS_REQUIRE_KIRO_CLI=1."
         );
     }
     eprintln!(
-        "installed kiro-cli is {version} (admitted {ADMITTED_KIRO_CLI_VERSION}); \
+        "installed kiro-cli is {version} (floor {ADMITTED_KIRO_CLI_VERSION}, same major); \
          live pin skipped. Set BOSS_REQUIRE_KIRO_CLI=1 to fail closed."
     );
 }

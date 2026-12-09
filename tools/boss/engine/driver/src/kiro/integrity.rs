@@ -13,8 +13,8 @@
 //!    `.kiro/.gitignore` (`*\n`), and refusing any legacy secret store copied into
 //!    `KIRO_HOME`.
 //! 3. `KIRO_DUMP_CONFIGURATION` merged-view verification (`<dump_dir>/<session>/*.json`)
-//!    plus `kiro.log` (`KiroCLI/3.8.1 KAS/0.66.145`, `KIRO_HOME` persistence,
-//!    no `agent.userConfigDir.ignored`) and launcher auto-update suppression log.
+//!    plus `kiro.log` (same-major CLI/KAS versions at or above their qualified floors,
+//!    `KIRO_HOME` persistence, no `agent.userConfigDir.ignored`) and launcher auto-update suppression log.
 //! 4. In-session `/effort <level>` when `expected_effort` is present, and
 //!    `<KIRO_HOME>/sessions/<ws>/<session>/session.json` (`_meta.kiro.modeId ==
 //!    "boss-worker"`, `modelId`, `effortLevel`, `rootPaths`). Amazon Ergo
@@ -33,7 +33,9 @@ use boss_engine_codex_hook_trust::sha256_hex_prefixed;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::environment::{KiroBinaryIdentity, verify_kas_version_in_log};
+use super::environment::{
+    ADMITTED_KAS_VERSION, ADMITTED_KIRO_CLI_VERSION, KiroBinaryIdentity, verify_kas_version_in_log,
+};
 use super::home::{BOSS_WORKER_RULES_FILENAME, KiroRuntimeState, check_private_entry, check_private_tree};
 use super::profile::{
     AGENT_PROFILE_NAME, KiroWorkerPosture, command_can_allow_early, parse_and_validate_agent_profile_with_permission,
@@ -97,6 +99,8 @@ pub struct KiroIntegrityManifest {
     pub resume_session_id: Option<String>,
     pub baseline_turn_starts: usize,
     pub binary_identity: KiroBinaryIdentity,
+    pub cli_version_floor: String,
+    pub kas_version_floor: String,
     pub digests: BTreeMap<String, PathDigestEntry>,
     pub rules_file: PathBuf,
     pub rules_sha256: Option<String>,
@@ -388,6 +392,8 @@ pub fn write_integrity_artifacts(input: &KiroIntegrityArtifactsInput<'_>) -> any
     };
 
     let manifest = KiroIntegrityManifest::builder()
+        .cli_version_floor(ADMITTED_KIRO_CLI_VERSION)
+        .kas_version_floor(ADMITTED_KAS_VERSION)
         .run_id(input.run_id)
         .posture(KiroWorkerPosture::for_kind(input.worker_kind))
         .workspace_path(workspace_abs)
@@ -1099,8 +1105,8 @@ pub fn verify_session_json(manifest: &KiroIntegrityManifest) -> anyhow::Result<O
     }))
 }
 
-/// Verify `kiro.log` (`KiroCLI/3.8.1 KAS/0.66.145`, persistence under `KIRO_HOME`,
-/// no `agent.userConfigDir.ignored`) and launcher auto-update suppression log.
+/// Verify `kiro.log` (same-major CLI/KAS versions at or above their qualified floors,
+/// persistence under `KIRO_HOME`, no `agent.userConfigDir.ignored`) and launcher auto-update suppression log.
 pub fn verify_kas_and_launcher_logs(manifest: &KiroIntegrityManifest) -> anyhow::Result<bool> {
     let logs_root = manifest.kiro_home.join("logs");
     if !logs_root.is_dir() {
@@ -1539,7 +1545,7 @@ pub fn verify_runtime_state(state: &crate::DriverRuntimeState) -> anyhow::Result
 /// and invoked by `initial_prompt.py` for `--phase pre-handshake` and `--phase post-handshake`.
 /// Exit 0 = verified; exit 75 (`EX_TEMPFAIL`) = still initializing; exit 1 = fatal mismatch.
 pub const KIRO_INTEGRITY_CHECK_PY: &str = r#"#!/usr/bin/env python3
-"""Standalone pre-brief configuration-integrity verifier for Kiro 3.8.1 / KAS 0.66.145."""
+"""Standalone pre-brief configuration-integrity verifier for same-major Kiro/KAS versions at or above the qualified floors."""
 
 import argparse
 import fcntl
@@ -1547,10 +1553,22 @@ import time
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import sys
 
 EX_TEMPFAIL = 75
+
+
+def compatible_version(observed, floor):
+    def triplet(value):
+        if not isinstance(value, str) or re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", value) is None:
+            return None
+        parts = tuple(int(part) for part in value.split("."))
+        return parts if all(part <= 18446744073709551615 for part in parts) else None
+
+    version, minimum = triplet(observed), triplet(floor)
+    return version is not None and minimum is not None and version[0] == minimum[0] and version >= minimum
 
 ALL_CAPABILITIES = (
     "all", "builtin", "filesystem", "fs_read", "fs_write", "shell",
@@ -1921,7 +1939,9 @@ def verify_session_and_logs(manifest: dict) -> tuple[str, str]:
             tokens = record.get("customUserAgent", "").split()
             cli_tokens = [token for token in tokens if token.startswith("KiroCLI/")]
             kas_tokens = [token for token in tokens if token.startswith("KAS/")]
-            if cli_tokens != ["KiroCLI/3.8.1"] or kas_tokens != ["KAS/0.66.145"]:
+            if (len(cli_tokens) != 1 or len(kas_tokens) != 1
+                    or not compatible_version(cli_tokens[0][len("KiroCLI/"):], manifest.get("cli_version_floor"))
+                    or not compatible_version(kas_tokens[0][len("KAS/"):], manifest.get("kas_version_floor"))):
                 raise IntegrityError(f"unsupported Kiro/KAS version in kiro.log: {line.strip()}")
             saw_ua = True
     if not saw_ua:
