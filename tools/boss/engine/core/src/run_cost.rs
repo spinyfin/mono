@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::Duration;
 
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -1075,24 +1076,31 @@ pub(crate) async fn enumerate_subagent_transcripts(transcript_path: &Path) -> Re
     Ok(paths)
 }
 
-static PROCESS_CAPTURE: OnceLock<RunCostCapture> = OnceLock::new();
-static PROCESS_TAILS: OnceLock<StdMutex<HashMap<String, Arc<Mutex<RunCostTail>>>>> = OnceLock::new();
+static PROCESS_CAPTURE: OnceLock<Arc<RunCostCapture>> = OnceLock::new();
 
-fn process_cost_tails() -> &'static StdMutex<HashMap<String, Arc<Mutex<RunCostTail>>>> {
-    PROCESS_TAILS.get_or_init(Default::default)
-}
+/// Grok's `Stop` / `StopFailure` / `StopCancelled` hooks run before
+/// `turn_completed` is flushed to `updates.jsonl`. One follow-up poll after
+/// this delay still records that row on a parked run.
+pub const GROK_POST_HOOK_RECAPTURE_DELAY: Duration = Duration::from_millis(750);
 
 /// Process-lifetime capture used by engine sweeps that have no `ServerState`.
+/// Production `ServerState` holds the same `Arc` so live-hook capture and
+/// teardown/sweep capture serialize on the same per-execution lock. Tests
+/// that construct [`RunCostCapture::new`] get an isolated tail map.
 pub fn process_run_cost_capture() -> &'static RunCostCapture {
-    PROCESS_CAPTURE.get_or_init(RunCostCapture::new)
+    PROCESS_CAPTURE.get_or_init(|| Arc::new(RunCostCapture::new())).as_ref()
 }
 
-/// Handle onto the process-wide incremental tails keyed by execution id.
-///
-/// Every handle shares that map, so live-hook capture and teardown/sweep
-/// capture serialize on the same per-execution lock.
+/// Shared process-lifetime handle cloned into production `ServerState`.
+pub fn shared_run_cost_capture() -> Arc<RunCostCapture> {
+    Arc::clone(PROCESS_CAPTURE.get_or_init(|| Arc::new(RunCostCapture::new())))
+}
+
+/// Incremental tails keyed by execution id, held on this instance.
 #[derive(Default)]
 pub struct RunCostCapture {
+    tails: StdMutex<HashMap<String, Arc<Mutex<RunCostTail>>>>,
+    delayed: StdMutex<HashMap<String, Vec<tokio::task::JoinHandle<()>>>>,
     #[cfg(any(test, feature = "test-support"))]
     persist_blocked: AtomicBool,
     #[cfg(any(test, feature = "test-support"))]
@@ -1158,6 +1166,47 @@ impl RunCostCapture {
         containment_root: Option<&Path>,
         subagent_source: SubagentSource,
     ) -> Result<bool, CaptureError> {
+        self.capture_and_persist_from_inner(
+            work_db,
+            execution_id,
+            transcript_path,
+            containment_root,
+            subagent_source,
+            true,
+        )
+        .await
+    }
+
+    /// Like [`Self::capture_and_persist`], but a no-op when this execution has
+    /// no in-memory tail (forgotten after teardown). Delayed Grok recapture
+    /// uses this so a finished run cannot resurrect a leaked tail.
+    pub async fn recapture_if_present(
+        &self,
+        work_db: &crate::work::WorkDb,
+        execution_id: &str,
+        transcript_path: &Path,
+        containment_root: Option<&Path>,
+    ) -> Result<bool, CaptureError> {
+        self.capture_and_persist_from_inner(
+            work_db,
+            execution_id,
+            transcript_path,
+            containment_root,
+            SubagentSource::Local,
+            false,
+        )
+        .await
+    }
+
+    async fn capture_and_persist_from_inner(
+        &self,
+        work_db: &crate::work::WorkDb,
+        execution_id: &str,
+        transcript_path: &Path,
+        containment_root: Option<&Path>,
+        subagent_source: SubagentSource,
+        insert_missing: bool,
+    ) -> Result<bool, CaptureError> {
         #[cfg(any(test, feature = "test-support"))]
         if self.persist_blocked.load(Ordering::SeqCst) {
             return Err(CaptureError::Transient("run-cost persist blocked for test".to_owned()));
@@ -1174,11 +1223,18 @@ impl RunCostCapture {
         };
         let limit = custody_limit.unwrap_or(u64::MAX);
         let state = {
-            let mut guard = process_cost_tails().lock().expect("run cost capture mutex poisoned");
-            guard
-                .entry(execution_id.to_owned())
-                .or_insert_with(|| Arc::new(Mutex::new(RunCostTail::default())))
-                .clone()
+            let mut guard = self.tails.lock().expect("run cost capture mutex poisoned");
+            if insert_missing {
+                guard
+                    .entry(execution_id.to_owned())
+                    .or_insert_with(|| Arc::new(Mutex::new(RunCostTail::default())))
+                    .clone()
+            } else {
+                match guard.get(execution_id) {
+                    Some(state) => state.clone(),
+                    None => return Ok(false),
+                }
+            }
         };
         let mut state = state.lock().await;
         let capture_provider_usage = *state.capture_provider_usage.get_or_insert_with(|| {
@@ -1238,17 +1294,52 @@ impl RunCostCapture {
     }
 
     pub fn forget(&self, execution_id: &str) {
-        process_cost_tails()
+        if let Some(handles) = self
+            .delayed
+            .lock()
+            .expect("run cost capture mutex poisoned")
+            .remove(execution_id)
+        {
+            for handle in handles {
+                handle.abort();
+            }
+        }
+        self.tails
             .lock()
             .expect("run cost capture mutex poisoned")
             .remove(execution_id);
+    }
+
+    /// Track a delayed Grok recapture so [`Self::forget`] can abort it.
+    pub fn track_delayed_recapture(&self, execution_id: &str, handle: tokio::task::JoinHandle<()>) {
+        self.delayed
+            .lock()
+            .expect("run cost capture mutex poisoned")
+            .entry(execution_id.to_owned())
+            .or_default()
+            .push(handle);
+    }
+
+    /// Await delayed recapture tasks for one execution (tests).
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn drain_delayed_recapture(&self, execution_id: &str) {
+        let handles = self
+            .delayed
+            .lock()
+            .expect("run cost capture mutex poisoned")
+            .remove(execution_id)
+            .unwrap_or_default();
+        for handle in handles {
+            let _ = handle.await;
+        }
     }
 
     /// Settlement state of the parent transcript's latest turn.
     /// Teardown uses this after capture to decide whether to drain a pending
     /// Claude native `turn_duration` row or interrupt a live open turn.
     pub async fn turn_settlement(&self, execution_id: &str) -> TurnSettlement {
-        let state = process_cost_tails()
+        let state = self
+            .tails
             .lock()
             .expect("run cost capture mutex poisoned")
             .get(execution_id)

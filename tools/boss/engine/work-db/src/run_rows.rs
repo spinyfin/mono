@@ -341,10 +341,14 @@ impl WorkDb {
     /// rebuilt after transcript replacement assigns every field verbatim,
     /// including NULL, so values removed from the new generation cannot
     /// survive. The one exception is `model`: it is cleared when the snapshot
-    /// is `model_mixed`, and otherwise stores only a transcript-observed name
-    /// (`NULL` when none was observed, including when the snapshot carried
-    /// Claude Code's `<synthetic>` placeholder). Reports fall back to the
-    /// execution's launch model at read time. Cache-write TTL splits
+    /// is `model_mixed` so mixed-model runs are never priced at one rate.
+    /// Otherwise a full replacement stores the transcript-observed name, or
+    /// the execution's launch model when none was observed (including when
+    /// the snapshot carried Claude Code's `<synthetic>` placeholder). That
+    /// write-time fallback keeps grouping and pricing in agreement: `NULL`
+    /// means mixed, not "no model seen". Incremental snapshots still
+    /// coalesce an observed name onto the stored value and never revive a
+    /// mixed `NULL` from the launch tuple. Cache-write TTL splits
     /// additionally carry an observed/known signal because NULL also means
     /// "usage observed but the provider omitted its TTL breakdown". The
     /// context-shape columns (first-call context and cache write, peak
@@ -400,7 +404,10 @@ impl WorkDb {
                  END,
                  model = CASE
                      WHEN ?14 = 1 THEN NULL
-                     WHEN ?12 = 1 THEN NULLIF(?2, '<synthetic>')
+                     WHEN ?12 = 1 THEN COALESCE(
+                         NULLIF(?2, '<synthetic>'),
+                         (SELECT model FROM work_executions WHERE id = ?15)
+                     )
                      ELSE COALESCE(NULLIF(?2, '<synthetic>'), NULLIF(model, '<synthetic>'))
                  END,
                  output_tokens = CASE WHEN ?12 = 1 THEN ?3 ELSE COALESCE(?3, output_tokens) END,

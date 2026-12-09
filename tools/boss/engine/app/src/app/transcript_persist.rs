@@ -24,6 +24,20 @@ fn grok_failed_or_cancelled_notification(event: &WorkerEvent) -> bool {
     )
 }
 
+/// Production shares one process-wide capture so sweeps and hook ingress
+/// see the same tails. Tests construct a fresh instance so a simulated
+/// engine restart does not inherit in-memory tails.
+pub(super) fn run_cost_capture_for_app() -> Arc<boss_engine_runtime::run_cost::RunCostCapture> {
+    #[cfg(test)]
+    {
+        Arc::new(boss_engine_runtime::run_cost::RunCostCapture::new())
+    }
+    #[cfg(not(test))]
+    {
+        boss_engine_runtime::run_cost::shared_run_cost_capture()
+    }
+}
+
 /// Persist the transcript path the hook taught us and fold the transcript
 /// into the run's cumulative cost snapshot.
 ///
@@ -187,13 +201,14 @@ pub(super) async fn persist_transcript_and_capture_cost(
                 let exec_id = run_id.to_owned();
                 let path_buf = std::path::PathBuf::from(path);
                 let root_buf = containment_root.map(std::path::Path::to_owned);
-                tokio::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+                let handle = tokio::spawn(async move {
+                    tokio::time::sleep(boss_engine_runtime::run_cost::GROK_POST_HOOK_RECAPTURE_DELAY).await;
                     let _ = state
                         .run_cost_capture
-                        .capture_and_persist(&state.work_db, &exec_id, &path_buf, root_buf.as_deref())
+                        .recapture_if_present(&state.work_db, &exec_id, &path_buf, root_buf.as_deref())
                         .await;
                 });
+                server_state.run_cost_capture.track_delayed_recapture(run_id, handle);
             }
         }
     }

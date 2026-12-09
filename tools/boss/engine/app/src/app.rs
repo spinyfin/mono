@@ -2137,7 +2137,7 @@ impl ServerState {
                 .transcript_path_cache(Arc::new(
                     boss_engine_runtime::live_status_loop::TranscriptPathCache::new(),
                 ))
-                .run_cost_capture(Arc::new(boss_engine_runtime::run_cost::RunCostCapture::new()))
+                .run_cost_capture(transcript_persist::run_cost_capture_for_app())
                 .read_admission(read_admission_override.unwrap_or_default())
                 .maybe_live_read_admission(live_read_admission_override)
                 .maybe_guidance_fetches(guidance_fetches_override)

@@ -420,16 +420,22 @@ async fn model_less_agy_snapshots_keep_the_launch_model_until_observed_or_mixed(
         )
     };
 
-    // Model-less response: the stored row stays observed-only (NULL); reports
-    // fall back to the execution's launch model at read time.
+    // Model-less full replacement stores the launch model so pricing and
+    // grouping agree. `NULL` is reserved for mixed-model runs.
     std::fs::write(&path, step(1, None)).unwrap();
     capture
         .capture_and_persist(&db, &execution.id, &path, None)
         .await
         .unwrap();
     let (model, labels) = model_of_report(&db);
-    assert_eq!(model, None);
+    assert_eq!(model.as_deref(), Some("gemini-launch"));
     assert_eq!(labels, vec!["gemini-launch".to_owned()]);
+    let records = db.cost_records_for_window(0, i64::MAX).unwrap();
+    assert_eq!(
+        boss_usage_report::priceable_run_model(records[0].model.as_deref(), records[0].execution_model.as_deref()),
+        Some("gemini-launch"),
+        "a model-less native full-replacement run is priced at the launch model"
+    );
 
     // Live-tail: an observed step appended to the same capture replaces the
     // launch-model fallback while keeping the earlier model-less row.
@@ -464,7 +470,17 @@ async fn model_less_agy_snapshots_keep_the_launch_model_until_observed_or_mixed(
         .capture_and_persist(&db, &execution.id, &path, None)
         .await
         .unwrap();
-    assert_eq!(model_of_report(&db).0, None);
+    let (mixed_model, _) = model_of_report(&db);
+    assert_eq!(mixed_model, None);
+    let mixed_records = db.cost_records_for_window(0, i64::MAX).unwrap();
+    assert_eq!(
+        boss_usage_report::priceable_run_model(
+            mixed_records[0].model.as_deref(),
+            mixed_records[0].execution_model.as_deref()
+        ),
+        None,
+        "mixed-model runs stay unpriced"
+    );
 
     // A model-less row alongside one observed model keeps the observed model.
     std::fs::write(&path, format!("{}{}", step(1, None), step(2, Some("gemini-observed")))).unwrap();
@@ -988,20 +1004,21 @@ async fn kiro_credit_replacement_survives_transient_db_failure_for_nonempty_and_
 
 // Recorded redacted transcripts reused for completed/stopped paths:
 // `claude_2_1_336_tui.jsonl`, `claude_2_1_336_aborted.jsonl`, `codex_0_169_complete.jsonl`,
-// `codex_0_169_aborted.jsonl`, `grok_turns.jsonl`. The `*_failed.jsonl` / `*_stopped.jsonl`
-// siblings added here are synthetic (minimal dialect rows, not captured sessions) so
-// failed/cancelled shapes can be asserted without a live provider run. There is no
-// recorded `usage.json` sidecar in-tree; sidecar tests below are synthetic JSON whose
-// `turnId` matches the recorded Grok `prompt_id` in `grok_turns.jsonl`.
+// `codex_0_169_aborted.jsonl`, `grok_turns.jsonl`. The `*_synthetic_failed.jsonl` /
+// `agy_synthetic_stopped.jsonl` siblings are hand-authored dialect rows, not
+// captured sessions, so failed/cancelled shapes can be asserted without a live
+// provider run. There is no recorded `usage.json` sidecar in-tree; sidecar tests
+// below are synthetic JSON whose `turnId` matches the recorded Grok `prompt_id`
+// in `grok_turns.jsonl`.
 const CLAUDE_COMPLETED: &str = include_str!("testdata/claude_2_1_336_tui.jsonl");
 const CLAUDE_STOPPED: &str = include_str!("testdata/claude_2_1_336_aborted.jsonl");
-const CLAUDE_FAILED: &str = include_str!("testdata/claude_2_1_336_failed.jsonl");
+const CLAUDE_FAILED: &str = include_str!("testdata/claude_synthetic_failed.jsonl");
 const CODEX_COMPLETED: &str = include_str!("testdata/codex_0_169_complete.jsonl");
 const CODEX_STOPPED: &str = include_str!("testdata/codex_0_169_aborted.jsonl");
-const CODEX_FAILED: &str = include_str!("testdata/codex_0_169_failed.jsonl");
-const GROK_FAILED: &str = include_str!("testdata/grok_1_0_70_failed.jsonl");
-const AGY_FAILED: &str = include_str!("testdata/agy_1_5_23_failed.jsonl");
-const AGY_STOPPED: &str = include_str!("testdata/agy_1_5_23_stopped.jsonl");
+const CODEX_FAILED: &str = include_str!("testdata/codex_synthetic_failed.jsonl");
+const GROK_FAILED: &str = include_str!("testdata/grok_synthetic_failed.jsonl");
+const AGY_FAILED: &str = include_str!("testdata/agy_synthetic_failed.jsonl");
+const AGY_STOPPED: &str = include_str!("testdata/agy_synthetic_stopped.jsonl");
 
 #[test]
 fn completed_failed_and_stopped_fixtures_capture_usage_and_cache_nulls_for_all_drivers() {
@@ -1337,6 +1354,155 @@ async fn grok_sidecar_replaces_snapshots_and_drops_summary_once_turns_exist() {
     let skipped = tail.snapshot().unwrap();
     assert_eq!(skipped.input_tokens, Some(20_000 - 15_000));
     assert_eq!(skipped.output_tokens, Some(100));
+}
+
+fn grok_turn_usage(prompt_id: &str, input: i64, cached: i64, output: i64, calls: i64) -> String {
+    json!({"method":"_x.ai/session/update","params":{"update":{
+    "sessionUpdate":"turn_usage","prompt_id":prompt_id,
+    "usage":{
+        "inputTokens":input,"cachedReadTokens":cached,"outputTokens":output,
+        "modelCalls":calls,
+        "modelUsage":{"grok-4.5-build":{
+            "inputTokens":input,"cacheReadInputTokens":cached,"outputTokens":output
+        }}
+    }}}})
+    .to_string()
+}
+
+fn fold_once(text: &str) -> RunCostSnapshot {
+    let mut accumulator = CostAccumulator::default();
+    for line in text.lines() {
+        accumulator.ingest(
+            Path::new("/transcript.jsonl"),
+            &serde_json::from_str(line).unwrap(),
+            false,
+        );
+    }
+    accumulator.snapshot().unwrap()
+}
+
+#[test]
+fn grok_turn_usage_rows_for_one_turn_are_summed_until_turn_completed_replaces() {
+    // Ingest once: `parse` re-folds the same lines to prove replacement keys are
+    // idempotent, which would double a summing `turn_usage` row.
+    let first = grok_turn_usage("p1", 110, 10, 5, 1);
+    let second = grok_turn_usage("p1", 220, 20, 7, 1);
+    let summed = fold_once(&format!("{first}\n{second}\n"));
+    assert_eq!(summed.input_tokens, Some((110 - 10) + (220 - 20)));
+    assert_eq!(summed.cache_read_tokens, Some(10 + 20));
+    assert_eq!(summed.output_tokens, Some(5 + 7));
+    assert_eq!(summed.rounds, Some(2));
+
+    let completed = grok_turn(
+        "p1",
+        json!({
+            "inputTokens": 500, "cachedReadTokens": 100, "outputTokens": 9, "modelCalls": 2,
+            "modelUsage": {"grok-4.5-build": {
+                "inputTokens": 500, "cacheReadInputTokens": 100, "outputTokens": 9
+            }}
+        }),
+    );
+    let replaced = fold_once(&format!("{first}\n{second}\n{completed}\n"));
+    assert_eq!(replaced.input_tokens, Some(500 - 100));
+    assert_eq!(replaced.cache_read_tokens, Some(100));
+    assert_eq!(replaced.output_tokens, Some(9));
+    assert_eq!(replaced.rounds, Some(2));
+}
+
+#[tokio::test]
+async fn grok_sidecar_summary_wins_when_it_exceeds_truncated_per_turn_total() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let grok_dir = dir.path().join("session");
+    std::fs::create_dir_all(&grok_dir).unwrap();
+    let updates = grok_dir.join("updates.jsonl");
+    let usage = grok_dir.join("usage.json");
+    std::fs::write(&updates, format!("{}\n", GROK.lines().next().unwrap())).unwrap();
+    write_grok_usage(
+        &usage,
+        json!({
+            "primaryModelId": "grok-4.5-build",
+            "inputTokens": 20000,
+            "cachedReadTokens": 15000,
+            "outputTokens": 200,
+            "modelCalls": 3
+        }),
+    );
+    let mut tail = RunCostTail::default();
+    tail.poll(&updates, Some(&grok_dir), false, u64::MAX, SubagentSource::Local)
+        .await
+        .unwrap();
+    let snapshot = tail.snapshot().unwrap();
+    // Truncated updates.jsonl has one turn (13463/11136/82); the session
+    // summary is larger, so it is the run total.
+    assert_eq!(snapshot.input_tokens, Some(20_000 - 15_000));
+    assert_eq!(snapshot.cache_read_tokens, Some(15_000));
+    assert_eq!(snapshot.output_tokens, Some(200));
+    assert_eq!(snapshot.rounds, Some(3));
+}
+
+#[tokio::test]
+async fn recapture_if_present_is_noop_after_forget_and_does_not_share_tails() {
+    let (dir, db) = open_db();
+    let product = create_product(&db);
+    let task = create_test_chore(&db, &product, "recapture isolation");
+    let execution = create_ready_chore_execution(&db, &task.id);
+    db.record_execution_launch_config(&execution.id, "claude", "claude-sonnet-4-5", None)
+        .unwrap();
+    db.create_run(
+        boss_protocol::CreateRunInput::builder()
+            .execution_id(&execution.id)
+            .agent_id("worker")
+            .status("completed")
+            .build(),
+    )
+    .unwrap();
+    let path = dir.path().join("claude.jsonl");
+    let first = concat!(
+        r#"{"type":"assistant","message":{"id":"msg-1","model":"claude-sonnet-4-5","usage":{"input_tokens":10,"output_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+        "\n",
+    );
+    std::fs::write(&path, first).unwrap();
+    let capture = RunCostCapture::new();
+    capture
+        .capture_and_persist(&db, &execution.id, &path, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.cost_records_for_window(0, i64::MAX).unwrap()[0].input_tokens,
+        Some(10)
+    );
+
+    let more = format!(
+        "{first}{}\n",
+        r#"{"type":"assistant","message":{"id":"msg-2","model":"claude-sonnet-4-5","usage":{"input_tokens":20,"output_tokens":4,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#
+    );
+    std::fs::write(&path, more).unwrap();
+
+    let other = RunCostCapture::new();
+    assert!(
+        !other
+            .recapture_if_present(&db, &execution.id, &path, None)
+            .await
+            .unwrap(),
+        "a fresh instance must not inherit another capture's tail"
+    );
+    assert_eq!(
+        db.cost_records_for_window(0, i64::MAX).unwrap()[0].input_tokens,
+        Some(10)
+    );
+
+    capture.forget(&execution.id);
+    assert!(
+        !capture
+            .recapture_if_present(&db, &execution.id, &path, None)
+            .await
+            .unwrap(),
+        "forgotten executions must not resurrect a tail"
+    );
+    assert_eq!(
+        db.cost_records_for_window(0, i64::MAX).unwrap()[0].input_tokens,
+        Some(10)
+    );
 }
 
 #[test]

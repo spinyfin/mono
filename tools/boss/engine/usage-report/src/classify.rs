@@ -646,8 +646,10 @@ pub fn effective_run_model<'a>(run_model: Option<&'a str>, execution_model: Opti
 }
 
 /// Model used for rate-table pricing: replaces `<synthetic>` with the
-/// execution's launch model when known, while keeping `None` (`model_mixed` or
-/// unrecorded) unpriced so mixed-model runs are never priced at one model's rate.
+/// execution's launch model when known, while keeping `None` unpriced.
+/// Persist stores the launch model on a non-mixed full replacement that
+/// observed no model, so `None` here means `model_mixed` (never price a
+/// mixed run at one model's rate) rather than "no model seen".
 pub fn priceable_run_model<'a>(run_model: Option<&'a str>, execution_model: Option<&'a str>) -> Option<&'a str> {
     match run_model.filter(|m| !m.is_empty()) {
         Some(m) if m == SYNTHETIC_MODEL => execution_model
