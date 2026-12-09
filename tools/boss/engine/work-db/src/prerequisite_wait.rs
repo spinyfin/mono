@@ -283,6 +283,8 @@ mod tests {
     fn declared_wait_resumes_only_after_all_prerequisites_settle() {
         let (_dir, db, task, first, execution) = fixture();
         let second = create_test_chore(&db, &task.product_id, "Land second dependency");
+        create_ready_chore_execution(&db, &first.id);
+        create_ready_chore_execution(&db, &second.id);
         insert_edge(&db, &task, &first);
         insert_edge(&db, &task, &second);
         run(&db, &task, &execution);
@@ -303,12 +305,9 @@ mod tests {
         assert_eq!(pending.preferred_workspace_id.as_deref(), Some("preserved-checkout"));
         assert!(pending.allow_dirty);
         let runtime = db.get_task_runtime(&task.id).unwrap();
-        assert!(
-            runtime
-                .queued_display
-                .unwrap()
-                .text
-                .starts_with("Waiting on prerequisites — ")
+        assert_eq!(
+            runtime.queued_display.unwrap().text,
+            "Waiting on 'Land methods': queued (Boss); also 'Land second dependency': queued (Boss)"
         );
         assert!(db.record_prerequisite_wait(&execution.id).unwrap().is_none());
         assert_eq!(db.list_executions(Some(&task.id)).unwrap().len(), 2);

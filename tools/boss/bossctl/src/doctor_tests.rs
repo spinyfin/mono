@@ -1197,6 +1197,7 @@ fn diagnose_wait_line_reports_the_engines_reason() {
 
     // A wait behind another item names it.
     let prerequisite = chore("prerequisite");
+    execution(&prerequisite.id, ExecutionStatus::Ready);
     let gated = chore("gated");
     db.connect()
         .unwrap()
