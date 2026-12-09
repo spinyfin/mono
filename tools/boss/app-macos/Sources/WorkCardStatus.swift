@@ -647,8 +647,12 @@ struct WorkCardStatus: Equatable, Identifiable {
             case "progress": .progress
             default: .neutral
             }
+            let detail = [status.detail, task.fileCountAllowance?.summary]
+                .compactMap { $0 }
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n")
             let sanitizedDetail = sanitizeUnshownChangesCopy(
-                status.detail,
+                detail,
                 hasShownChanges: status.repairReview?.items.isEmpty == false
             )
             var result = Self(id: .merge, tone: tone, symbol: symbol,

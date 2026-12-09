@@ -2642,4 +2642,25 @@ final class WorkCardStatusTests: XCTestCase {
             WorkNavigatorReview.gateExplanation(item).contains("33 / 30 files: within small-overage allowance")
         )
     }
+
+    func testEngineMergeStatusIncludesFileCountAllowance() {
+        var card = task()
+        card.mergePopoverStatus = WorkMergePopoverStatus.parse([
+            "summary": "Merge: no conflicts",
+            "detail": "Ready for review.",
+            "tone": "good",
+        ])
+        card.fileCountAllowance = WorkFileCountAllowance(
+            files: 33,
+            limit: 30,
+            executionId: "exec_abc",
+            recordedAt: "2026-12-06T17:30:00Z",
+            summary: "33 / 30 files: within small-overage allowance"
+        )
+        let merge = status(card, .merge)
+        XCTAssertEqual(
+            merge.detail,
+            "Ready for review.\n33 / 30 files: within small-overage allowance"
+        )
+    }
 }

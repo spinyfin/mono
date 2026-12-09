@@ -99,18 +99,22 @@ pub fn record_in_tx(
     Ok(())
 }
 
-fn build_allowance(files: u32, limit: u32, execution_id: String, recorded_at: String) -> FileCountAllowance {
-    let summary = FileCountBypassSpec::new(files, limit).small_overage_summary();
-    FileCountAllowance {
+fn build_allowance(files: u32, limit: u32, execution_id: String, recorded_at: String) -> Option<FileCountAllowance> {
+    let spec = FileCountBypassSpec::new(files, limit);
+    if !spec.is_within_small_overage() {
+        return None;
+    }
+    Some(FileCountAllowance {
         files,
         limit,
         execution_id,
         recorded_at,
-        summary,
-    }
+        summary: spec.small_overage_summary(),
+    })
 }
 
-/// Return the latest recorded file-count allowance for `work_item_id`, if any.
+/// Return the latest recorded file-count allowance for `work_item_id`, if the
+/// latest row is within the small-overage band.
 pub fn latest_for_work_item(conn: &Connection, work_item_id: &str) -> Result<Option<FileCountAllowance>> {
     if !table_exists(conn, "work_item_file_count_allowances")? {
         return Ok(None);
@@ -133,7 +137,8 @@ pub fn latest_for_work_item(conn: &Connection, work_item_id: &str) -> Result<Opt
             },
         )
         .optional()?;
-    Ok(row.map(|(files, limit, execution_id, recorded_at)| build_allowance(files, limit, execution_id, recorded_at)))
+    Ok(row
+        .and_then(|(files, limit, execution_id, recorded_at)| build_allowance(files, limit, execution_id, recorded_at)))
 }
 
 /// Batched projection: attach each task/chore's latest `file_count_allowance`.
@@ -183,7 +188,9 @@ fn load_latest_batch(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, 
     let mut map = HashMap::new();
     for row in rows {
         let (work_item_id, files, limit, execution_id, recorded_at) = row?;
-        map.insert(work_item_id, build_allowance(files, limit, execution_id, recorded_at));
+        if let Some(allowance) = build_allowance(files, limit, execution_id, recorded_at) {
+            map.insert(work_item_id, allowance);
+        }
     }
     Ok(map)
 }
@@ -322,5 +329,36 @@ mod tests {
             tree_rev.file_count_allowance.as_ref().map(|a| a.summary.as_str()),
             Some("33 / 30 files: within small-overage allowance")
         );
+    }
+
+    #[test]
+    fn latest_row_outside_small_overage_band_clears_allowance() {
+        let (db, product_id, root) = open_memory_db();
+        {
+            let conn = db.connect().unwrap();
+            record_in_tx(&conn, &root.id, 33, 30, "exec_over", "2026-12-06T17:30:00Z").unwrap();
+            assert!(latest_for_work_item(&conn, &root.id).unwrap().is_some());
+
+            // A subsequent in-limit count supersedes the prior overage.
+            record_in_tx(&conn, &root.id, 29, 30, "exec_in_limit", "2026-12-06T17:35:00Z").unwrap();
+            assert_eq!(latest_for_work_item(&conn, &root.id).unwrap(), None);
+        }
+
+        let single_root = unwrap_task(db.get_work_item(&root.id).unwrap());
+        assert_eq!(single_root.file_count_allowance, None);
+
+        let tree = db.get_work_tree(&product_id).unwrap();
+        let tree_root = tree.chores.iter().find(|t| t.id == root.id).unwrap();
+        assert_eq!(tree_root.file_count_allowance, None);
+
+        // Counts above the small-overage band also do not surface as an allowance.
+        {
+            let conn = db.connect().unwrap();
+            record_in_tx(&conn, &root.id, 34, 30, "exec_above", "2026-12-06T17:40:00Z").unwrap();
+            assert_eq!(latest_for_work_item(&conn, &root.id).unwrap(), None);
+        }
+        let tree_after_above = db.get_work_tree(&product_id).unwrap();
+        let tree_root_above = tree_after_above.chores.iter().find(|t| t.id == root.id).unwrap();
+        assert_eq!(tree_root_above.file_count_allowance, None);
     }
 }
