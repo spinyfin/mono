@@ -5,7 +5,7 @@ import Textual
 
 /// Renders one completed or in-place-updated `CoordinatorChatItem`.
 ///
-/// Conforms to `Equatable` so `.equatable()` inside the `LazyVStack` skips
+/// Conforms to `Equatable` so `.equatable()` inside the transcript stack skips
 /// body evaluation and markdown reparsing for completed rows while a later
 /// coordinator reply streams.
 struct CoordinatorChatItemRow: View, @MainActor Equatable {

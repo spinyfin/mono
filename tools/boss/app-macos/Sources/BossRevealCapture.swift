@@ -183,6 +183,10 @@ enum BossRevealCapture {
             BossMarkdownListCapture.start(path: path)
             return
         }
+        if state == "coordinator-large-message" {
+            BossCoordinatorLargeMessageCapture.start(path: path)
+            return
+        }
         if state == "coordinator-chat-performance" {
             BossCoordinatorChatPerformanceCapture.start(path: path)
             return

@@ -24,17 +24,52 @@ enum CoordinatorChatPerformanceFixture {
             + (1...10).map { "| Project \($0) | Team | Active | Tests pass | Review | Full content |\n" }.joined()
     }
 
-    static func model() -> CoordinatorChatModel {
+    /// `historyItems` adds that many mixed rows (messages, tool calls,
+    /// thoughts, turn ends) between the table and the final replies, to measure
+    /// the cost of a long session.
+    static func model(historyItems: Int = 0) -> CoordinatorChatModel {
         let model = CoordinatorChatModel(publishInterval: .zero)
-        let texts = [brief, table] + (1...50).map { "Reply \($0)\n\nThe project is progressing. **Evidence** and next steps remain visible in the full conversation." }
-        let items = texts.enumerated().map { index, text in
+        let replies = (1...50).map { "Reply \($0)\n\nThe project is progressing. **Evidence** and next steps remain visible in the full conversation." }
+        let kinds = [message(.engine, brief), message(.coordinator, table)]
+            + (0..<historyItems).map { historyKind($0) }
+            + replies.map { message(.coordinator, $0) }
+        let items = kinds.enumerated().map { index, kind in
             CoordinatorChatItem(id: "history-\(index)", seq: UInt64(index + 1), updatedSeq: UInt64(index + 1), tsMs: 0,
-                kind: .message(CoordinatorChatMessageItem(role: index == 0 ? .engine : .coordinator,
-                    text: text, clientMessageId: nil, messageId: nil, sender: nil)))
+                kind: kind)
         }
         model.appSessionRegistered()
         model.loadFixture(items: items)
         return model
+    }
+
+    private static func message(_ role: CoordinatorChatMessageRole, _ text: String) -> CoordinatorChatItemKind {
+        .message(CoordinatorChatMessageItem(role: role, text: text,
+            clientMessageId: nil, messageId: nil, sender: nil))
+    }
+
+    private static func historyKind(_ index: Int) -> CoordinatorChatItemKind {
+        if index % 25 == 24 {
+            return .agent(CoordinatorChatAgentItem(sessionId: "agent-\(index)", name: "Check project \(index)",
+                status: .completed, parentSessionId: nil, endedTsMs: 0, latestActivity: "Reported the result"))
+        }
+        switch index % 5 {
+        case 0:
+            return message(.operator, "Please check the state of project \(index) and report what is left.")
+        case 1:
+            return .toolCall(CoordinatorChatToolCallItem(toolCallId: "tool-\(index)", blockedByAutoMode: false,
+                status: .completed, title: "bazel test //example:tests", toolKind: .execute,
+                input: "bazel test //example:tests", nonExecutionKind: nil,
+                output: String(repeating: "//example:tests PASSED\n", count: 20),
+                parentToolCallId: nil, toolName: "Bash"))
+        case 2:
+            return message(.coordinator, "## Project \(index)\n\n- The **tests** pass on the current head.\n- Review is the next step.\n"
+                + "- No questions are waiting on the owner.\n\n```sh\nbazel test //example:tests\n```\n")
+        case 3:
+            return .thought(CoordinatorChatThoughtItem(text: "Compare the project state with the recorded decisions."))
+        default:
+            return .turnBoundary(CoordinatorChatTurnBoundaryItem(agentInitiated: false, error: nil,
+                origin: .human, stopReason: "end_turn"))
+        }
     }
 
     static func textView(in view: NSView) -> CoordinatorChatComposerNSTextView? {
@@ -68,22 +103,33 @@ enum BossCoordinatorChatPerformanceCapture {
 
     static func start(path: String) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
-        let model = CoordinatorChatPerformanceFixture.model()
+        let historyPrefix = "--capture-history-items="
+        let historyItems = CommandLine.arguments
+            .first { $0.hasPrefix(historyPrefix) }
+            .flatMap { Int($0.dropFirst(historyPrefix.count)) } ?? 0
+        let model = CoordinatorChatPerformanceFixture.model(historyItems: historyItems)
         let probe = CoordinatorChatRenderProbe()
+        let openStart = ProcessInfo.processInfo.systemUptime
         let host = NSHostingView(rootView: CoordinatorChatPanel(model: model)
             .environment(\.coordinatorChatRenderProbe, probe).frame(width: 480, height: 720))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 720),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        let firstLayoutMs = (ProcessInfo.processInfo.systemUptime - openStart) * 1000
         Task { @MainActor in
             do {
-                try await Task.sleep(for: .seconds(1))
-                host.layoutSubtreeIfNeeded()
+                let openMs = try await settledMilliseconds(host, since: openStart)
+                let rssAfterOpen = residentBytes()
                 guard let scroll = CoordinatorChatFollowFixture.findScroll(in: host),
                       let editor = CoordinatorChatPerformanceFixture.textView(in: host) else {
                     throw NSError(domain: "CoordinatorChatPerformanceCapture", code: 2)
                 }
+                let documentHeight = scroll.documentView?.frame.height ?? 0
+                let streamingLatencies = try await streamReply(into: model, host: host)
+                try await Task.sleep(for: .seconds(1))
                 let scrolling = try sample(path: path + ".scroll.sample.txt")
+                let scrollStart = ProcessInfo.processInfo.systemUptime
                 // Reach and traverse the oversized first card, including its
                 // headings, long lists, and code, before returning to the tail.
                 for _ in 0..<100 {
@@ -91,10 +137,29 @@ enum BossCoordinatorChatPerformanceCapture {
                     host.layoutSubtreeIfNeeded()
                     try await Task.sleep(for: .milliseconds(100))
                 }
+                let scrollLoopSeconds = ProcessInfo.processInfo.systemUptime - scrollStart
                 try await finish(scrolling)
+                // A long history is taller than the wheel sequence covers.
+                // Finish at the oversized oldest card before the screenshot.
+                if historyItems > 0 {
+                    // Heights of unrealized rows are estimates, so one jump can
+                    // stop short of the top once they are measured.
+                    for _ in 0..<100 {
+                        try CoordinatorChatPerformanceFixture.scroll(scroll, delta: 10_000_000)
+                        try await Task.sleep(for: .milliseconds(200))
+                        host.layoutSubtreeIfNeeded()
+                        if scroll.documentVisibleRect.minY <= 0 { break }
+                    }
+                    try await Task.sleep(for: .seconds(2))
+                    host.layoutSubtreeIfNeeded()
+                }
+                let offsetAtCapture = scroll.documentVisibleRect.minY
                 try BossWindowCapture.captureWindow(window, to: path)
                 let typeAtHandoff = CommandLine.arguments.contains("--capture-type-at-handoff")
                 if !typeAtHandoff {
+                    if historyItems > 0 {
+                        try CoordinatorChatPerformanceFixture.scroll(scroll, delta: -10_000_000)
+                    }
                     for _ in 0..<100 {
                         try CoordinatorChatPerformanceFixture.scroll(scroll, delta: -600)
                         host.layoutSubtreeIfNeeded()
@@ -140,6 +205,14 @@ enum BossCoordinatorChatPerformanceCapture {
                     "idleMainThreadIdleSamples": idleBusy.idle,
                     "residentBytesBeforeIdle": rssBeforeIdle,
                     "residentBytesAfterIdle": rssAfterIdle,
+                    "transcriptItems": model.transcriptItems.count,
+                    "firstLayoutMilliseconds": firstLayoutMs,
+                    "openSettledMilliseconds": openMs,
+                    "residentBytesAfterOpen": rssAfterOpen,
+                    "documentHeightAfterOpen": documentHeight,
+                    "streamingLatencyMilliseconds": streamingLatencies,
+                    "scrollLoopSeconds": scrollLoopSeconds,
+                    "scrollOffsetAtCapture": offsetAtCapture,
                 ]
                 if let scrollBusy = mainThreadSample(fromFile: path + ".scroll.sample.txt") {
                     result["scrollMainThreadBusyPercent"] = scrollBusy.busyPercent
@@ -159,6 +232,52 @@ enum BossCoordinatorChatPerformanceCapture {
                 exit(1)
             }
         }
+    }
+
+    /// Time from `start` until the transcript's height last changed, once it
+    /// has held for half a second.
+    private static func settledMilliseconds(_ host: NSView, since start: TimeInterval) async throws -> Double {
+        var height: CGFloat = -1
+        var changedAt = start
+        repeat {
+            host.layoutSubtreeIfNeeded()
+            let next = CoordinatorChatFollowFixture.findScroll(in: host)?.documentView?.frame.height ?? 0
+            let now = ProcessInfo.processInfo.systemUptime
+            if next != height {
+                height = next
+                changedAt = now
+            } else if now - changedAt >= 0.5 {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        } while ProcessInfo.processInfo.systemUptime - start < 120
+        return (changedAt - start) * 1000
+    }
+
+    /// Streams a 40-delta reply at the tail and completes it, returning the
+    /// time each publish took to get through layout.
+    private static func streamReply(into model: CoordinatorChatModel, host: NSView) async throws -> [Double] {
+        let itemId = "streamed-reply"
+        let chunk = "The **current** evidence still supports the next step for this project.\n\n"
+        var text = ""
+        var latencies: [Double] = []
+        for index in 0..<40 {
+            let start = ProcessInfo.processInfo.systemUptime
+            model.apply(CoordinatorChatTopicEvent(generation: "fixture-gen-1", update: .delta(
+                CoordinatorChatMessageDelta(itemId: itemId, seq: UInt64(10_000 + index),
+                    offset: text.utf8.count, text: chunk))))
+            text += chunk
+            host.layoutSubtreeIfNeeded()
+            await Task.yield()
+            host.layoutSubtreeIfNeeded()
+            latencies.append((ProcessInfo.processInfo.systemUptime - start) * 1000)
+            try await Task.sleep(for: .milliseconds(125))
+        }
+        model.apply(CoordinatorChatTopicEvent(generation: "fixture-gen-1", update: .item(
+            CoordinatorChatItem(id: itemId, seq: 10_000, updatedSeq: 10_040, tsMs: 0,
+                kind: .message(CoordinatorChatMessageItem(role: .coordinator, text: text,
+                    clientMessageId: nil, messageId: nil, sender: nil))))))
+        return latencies
     }
 
     private static func sample(path: String, seconds: Int = 10) throws -> Process {

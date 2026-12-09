@@ -4,7 +4,7 @@ import SwiftUI
 /// `ContentView.workBossPanel` when the chat backend is live or has failed to
 /// start.
 ///
-/// Renders completed conversation items lazily with tail-follow and "Jump to
+/// Renders completed conversation items with tail-follow and "Jump to
 /// latest", keeps the streaming tail split from already-settled blocks, routes
 /// work-item links (`T<n>` / `P<n>`) through `RevealWorkItem`, and shows an
 /// inline failure card with "Switch to terminal coordinator" whenever the chat
@@ -70,22 +70,20 @@ struct CoordinatorChatPanel: View {
         let isFollowing = follow.isFollowing
         return ZStack(alignment: .bottomTrailing) {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    ForEach(model.transcriptItems) { item in
-                        CoordinatorChatItemRow(
-                            item: item,
-                            agentItems: model.agentDescendants(of: item),
-                            peerAgent: model.peerAgent(for: item),
-                            coordinatorIsWaiting: item.agent.map { waitingAgentIds.contains($0.sessionId) } ?? false,
-                            generation: model.generation,
-                            permissionAnswer: permissionAnswer(for: item),
-                            canAnswerPermission: canAnswerPermission(for: item),
-                            onAnswerPermission: { requestId, optionId in
-                                model.answerPermission(requestId: requestId, optionId: optionId)
+                // Oversized messages must keep their measured height; the
+                // rows between them are virtualized. See the segment type.
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(CoordinatorChatTranscriptSegment.segments(of: model.transcriptItems)) { segment in
+                        switch segment {
+                        case let .mounted(item):
+                            transcriptRow(item, waitingAgentIds: waitingAgentIds)
+                        case let .lazy(items):
+                            LazyVStack(alignment: .leading, spacing: 10) {
+                                ForEach(items) { item in
+                                    transcriptRow(item, waitingAgentIds: waitingAgentIds)
+                                }
                             }
-                        )
-                        .equatable()
-                        .id(item.id)
+                        }
                     }
 
                     if let streaming = model.streamingDisplay {
@@ -145,6 +143,23 @@ struct CoordinatorChatPanel: View {
                 .accessibilityIdentifier("coordinator-chat-jump-to-latest")
             }
         }
+    }
+
+    private func transcriptRow(_ item: CoordinatorChatItem, waitingAgentIds: Set<String>) -> some View {
+        CoordinatorChatItemRow(
+            item: item,
+            agentItems: model.agentDescendants(of: item),
+            peerAgent: model.peerAgent(for: item),
+            coordinatorIsWaiting: item.agent.map { waitingAgentIds.contains($0.sessionId) } ?? false,
+            generation: model.generation,
+            permissionAnswer: permissionAnswer(for: item),
+            canAnswerPermission: canAnswerPermission(for: item),
+            onAnswerPermission: { requestId, optionId in
+                model.answerPermission(requestId: requestId, optionId: optionId)
+            }
+        )
+        .equatable()
+        .id(item.id)
     }
 
     private func permissionAnswer(for item: CoordinatorChatItem) -> CoordinatorChatPermissionAnswerState? {
