@@ -333,15 +333,14 @@ macro_rules! remaining_requests {
                 idempotency_token: Option<String>,
             },
 
-            /// Boss-tier RPC: ask the macOS app to scroll the kanban to a
-            /// specific work item's card and play a short transient highlight.
-            /// `id` accepts a canonical id (`task_…`, `proj_…`) or a
-            /// short-id form (`T<n>`). Idempotent — repeat calls re-pulse
-            /// without animation overlap. Replies with [`FrontendEvent::WorkItemRevealed`]
-            /// on success, [`FrontendEvent::WorkItemRevealAmbiguous`] when a bare
-            /// short id still matches more than one product after chat resolution,
-            /// or [`FrontendEvent::WorkError`] on failure (item not found, item
-            /// deleted, app not running, unknown id format).
+            /// Scroll the macOS kanban to a work item and highlight its card. Repeated
+            /// calls re-pulse without overlapping animations. Accepts canonical ids,
+            /// product-qualified short ids, or bare short ids. Bare ids must be unique
+            /// across products or resolved by the conversation; viewed product and
+            /// item status never break ties. Replies with [`FrontendEvent::WorkItemRevealed`],
+            /// [`FrontendEvent::WorkItemRevealAmbiguous`] for remaining cross-product ties,
+            /// or [`FrontendEvent::WorkError`] for missing/deleted items, an unavailable
+            /// app, or an unknown id format.
             RevealWorkItem {
                 id: String,
             },
@@ -442,9 +441,9 @@ macro_rules! remaining_requests {
                 authorization: String,
             },
 
-            /// Set the interactive-pool (Bridge Crew, Lower Decks, Deck 3, Deck 4)
-            /// concurrency cap that `drain_ready_queue` enforces separately from the
-            /// underlying 32-slot main worker pool (see `MAX_CONCURRENT_INTERACTIVE_WORKERS`).
+            /// Set the interactive-pool concurrency cap that `drain_ready_queue`
+            /// enforces separately from the underlying 32-slot interactive pool
+            /// (legacy slots 1–16 and 45–60; see `MAX_CONCURRENT_INTERACTIVE_WORKERS`).
             /// `limit` must be at least 1 — `0` is rejected with
             /// [`FrontendEvent::WorkError`], since it would wedge all mainline
             /// dispatch with no error surface; values above `MAX_WORKER_POOL_SIZE`
@@ -658,13 +657,20 @@ macro_rules! remaining_requests {
                 input: SetProjectDesignDocInput,
             },
 
-            /// Set one per-installation setting. The engine persists to
-            /// `settings.toml` atomically; consumer-side reads see the new
-            /// value the moment this returns. The reply
-            /// ([`FrontendEvent::SettingSet`]) confirms the persisted value.
+            /// Persist two distinct registered review-capable drivers for newly dispatched pre-merge batches. Batches
+            /// already collecting keep their persisted members. Replies with [`FrontendEvent::ReviewDriversResult`].
+            SetReviewDrivers {
+                drivers: ReviewDrivers,
+            },
+
+            /// Set one per-installation setting: `enabled` for booleans, `value` for strings. `settings.toml` is
+            /// written atomically before the [`FrontendEvent::SettingSet`] reply confirms the persisted value.
             SetSetting {
                 key: String,
-                enabled: bool,
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                enabled: Option<bool>,
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                value: Option<String>,
             },
             /// Set (or clear) a task's per-task doc pointer. Independent of
             /// `kind` — any leaf work item may carry one. Persists the three
@@ -831,68 +837,49 @@ macro_rules! remaining_requests {
                 product_id: String,
             },
 
-            /// Tail the most recent transcript chunk for `run_id`. `run_id`
-            /// may be either an `exec_*` (execution) or `run_*` (work_runs)
-            /// id — `bossctl agents transcript` passes the execution id (the
-            /// alias the live registry uses); programmatic callers may pass
-            /// the work_runs id.
+            /// Tail the most recent transcript chunk for `run_id` (`exec_*` or `run_*` id; `bossctl agents transcript`
+            /// passes the execution id, programmatic callers may pass the `work_runs` id). Resolves the transcript path via
+            /// the dispatcher's in-memory cache, falling back to either DB namespace, and returns trailing `lines` raw JSONL.
             ///
-            /// The engine resolves the transcript path via the dispatcher's
-            /// in-memory cache, falling back to either DB namespace, and
-            /// returns the trailing `lines` lines (raw JSONL — the caller
-            /// decides how to render).
-            ///
-            /// Error shapes (all `WorkError`, distinguishable by message
-            /// prefix so callers can branch):
-            /// - `transcript not yet available for run <id>: …` — the run is
-            ///   known and live, but no hook has carried a `transcript_path`
-            ///   yet. Transient; retry in a few seconds. (Use this prefix to
-            ///   distinguish a still-buffering live worker from a genuinely
-            ///   unknown id — pre-fix the engine reported both as `unknown
-            ///   run`, which masked the live-vs-stale distinction.)
-            /// - `run <id> has no transcript path recorded` — the run/execution
-            ///   is known but terminal and never persisted a transcript path.
-            /// - `unknown run: <id>` — no live entry, no DB row matches.
+            /// Error shapes (all `WorkError`, distinguishable by message prefix so callers can branch):
+            /// - `transcript not yet available for run <id>: …` — known and live, but no hook has carried a `transcript_path`
+            ///   yet; transient, retry in a few seconds (distinguishes a buffering live worker from an unknown id).
+            /// - `run <id> has no transcript path recorded` — known and terminal, never persisted a transcript path.
+            /// - `unknown run: <id>` — no live entry and no DB row matches.
             TailRunTranscript {
                 run_id: String,
                 lines: usize,
             },
 
-            /// Re-fire the automated review pipeline for a PR on demand —
-            /// `bossctl review start --pr <n>`. Enqueues a fresh `pr_review`
-            /// execution against the work item bound to `pr_number`, the same
-            /// dispatch path the engine's dead-review auto-recovery sweep uses
-            /// (see `pr_review_recovery`). Useful for post-hoc review after an
-            /// incident (a prior reviewer died without producing findings) or a
-            /// deliberate re-review after significant new commits.
-            ///
-            /// `repo` disambiguates when the same PR number exists in more than
-            /// one repo (mirrors `FindWorkItemsByPr`'s ambiguity handling).
-            ///
-            /// Replies with [`FrontendEvent::PrReviewTriggered`] on success, or
-            /// `WorkError` when: no work item is bound to the PR (or the match
-            /// is ambiguous and `repo` doesn't narrow it to one), the item has
-            /// no open PR, the item is terminal, or a live execution already
-            /// claims the item.
+            /// Background coordinator only: accept (optionally with edits), reject with a recorded reason, or forward as a
+            /// human card one pending member (`atn_…` or `prp_…`) of an evaluating `followup_proposals` gatekeeper event.
+            /// Replies with [`FrontendEvent::GatekeeperEvent`].
+            TriageFollowupProposal {
+                event_id: String,
+                member_id: String,
+                action: crate::GatekeeperFollowupAction,
+            },
+
+            /// Re-fire the automated review pipeline for a PR on demand (`bossctl review start --pr <n>`). Enqueues a fresh
+            /// `pr_review` execution against the work item bound to `pr_number` (the same path `pr_review_recovery` uses),
+            /// useful for post-hoc review after a dead reviewer or deliberate re-review after new commits. `repo`
+            /// disambiguates when the same PR number exists in multiple repos (mirrors `FindWorkItemsByPr`). Replies with
+            /// [`FrontendEvent::PrReviewTriggered`], or `WorkError` if unbound/ambiguous, no open PR, terminal, or live.
             TriggerPrReview {
                 pr_number: i64,
                 #[serde(default)]
                 repo: Option<String>,
             },
 
-            /// Store the Trunk org API token, provisioned by `boss engine trunk
-            /// set-token` (read from stdin/prompt on the CLI side — never argv).
-            /// Persisted to the OS keychain; never logged, never written to the
-            /// DB or repo. Replies with [`FrontendEvent::TrunkStatus`] reflecting
-            /// the newly stored token.
+            /// Store the Trunk org API token provisioned by `boss engine trunk set-token` (read from stdin/prompt, never
+            /// argv). Persisted to the OS keychain; never logged or written to the DB/repo. Replies with
+            /// [`FrontendEvent::TrunkStatus`].
             TrunkSetToken {
                 token: String,
             },
 
-            /// Report whether a Trunk org API token is configured (env override or
-            /// keychain). Once a `trunk_queue`-mechanism product exists, the reply
-            /// will also carry a live `getQueue` smoke-check result in
-            /// `queue_check`; until then that field is always unset. Replies with
+            /// Report whether a Trunk org API token is configured (env override or keychain). Once a `trunk_queue`-mechanism
+            /// product exists, also carries a live `getQueue` smoke-check result in `queue_check`. Replies with
             /// [`FrontendEvent::TrunkStatus`].
             TrunkStatus,
 
@@ -941,13 +928,11 @@ macro_rules! remaining_requests {
                 patch: AutomationPatch,
             },
 
-            /// Change the dispatch focus set (focus mode is on while it is non-empty).
-            /// Targets are project or product ids, short ids, or product slugs; an
-            /// unresolvable target rejects the whole request and changes nothing.
-            /// `Clear` takes no targets. Persisted so it survives an engine restart,
-            /// and kicks the scheduler so rows that just came into scope (or out of
-            /// a cleared focus) dispatch immediately. Replies with
-            /// [`FrontendEvent::DispatchFocusResult`] or [`FrontendEvent::WorkError`].
+            /// Persist the dispatch focus set and immediately reschedule eligible work.
+            /// Non-empty sets enable focus mode; `Clear` takes no targets.
+            /// Targets accept project/product ids, short ids, or product slugs; any
+            /// unresolved target rejects the entire request without changes.
+            /// Replies with [`FrontendEvent::DispatchFocusResult`] or [`FrontendEvent::WorkError`].
             UpdateDispatchFocus {
                 action: DispatchFocusAction,
                 #[serde(default)]
