@@ -146,14 +146,13 @@ pub(crate) fn map_cost_run_record(row: &Row) -> rusqlite::Result<CostRunRecord> 
     })
 }
 
-/// Reads stage provenance appended to the standard cost columns.
+/// Reads stage provenance appended immediately after `COST_RECORD_COLUMNS`
+/// (column 28 = `review_role`, column 29 = `created_via`).
 pub(crate) fn map_staged_cost_run_record(row: &Row) -> rusqlite::Result<CostRunRecord> {
     let mut run = map_cost_run_record(row)?;
-    let role: Option<String> = row.get("review_role")?;
-    let created_via: Option<String> = row.get("created_via")?;
-    run.pipeline_stage = Some(
-        boss_usage_report::pipeline_stage_of(&run.execution_kind, role.as_deref(), created_via.as_deref()).to_owned(),
-    );
+    let role = row.get_ref(28)?.as_str_or_null()?;
+    let created_via = row.get_ref(29)?.as_str_or_null()?;
+    run.pipeline_stage = Some(boss_usage_report::pipeline_stage_of(&run.execution_kind, role, created_via).to_owned());
     Ok(run)
 }
 
@@ -409,19 +408,14 @@ fn fill_resolved_drivers_with_cache<'a>(
 /// usage rows request uses. Coordinator sessions are skipped. Callers pass
 /// every record in the window before pricing or grouping by driver.
 pub(crate) fn fill_resolved_cost_drivers<'a>(db: &WorkDb, records: impl IntoIterator<Item = &'a mut CostRunRecord>) {
-    let mut records: Vec<&mut CostRunRecord> = records.into_iter().collect();
+    let mut records: Vec<&mut CostRunRecord> = records
+        .into_iter()
+        .filter(|record| record.driver.as_deref().is_none_or(str::is_empty))
+        .collect();
     if records.is_empty() {
         return;
     }
-    let mut recorded: Vec<RecordedDriver> = records
-        .iter()
-        .map(
-            |record| match record.driver.as_deref().filter(|slug| !slug.is_empty()) {
-                Some(slug) => RecordedDriver::LaunchTuple(slug.to_owned()),
-                None => RecordedDriver::Unknown,
-            },
-        )
-        .collect();
+    let mut recorded: Vec<RecordedDriver> = vec![RecordedDriver::Unknown; records.len()];
     let mut resolved = HashMap::new();
     fill_resolved_drivers_with_cache(
         db,
@@ -432,9 +426,7 @@ pub(crate) fn fill_resolved_cost_drivers<'a>(db: &WorkDb, records: impl IntoIter
         &mut resolved,
     );
     for (record, driver) in records.iter_mut().zip(recorded) {
-        if record.driver.as_deref().filter(|slug| !slug.is_empty()).is_none() {
-            record.driver = driver.slug().map(str::to_owned);
-        }
+        record.driver = driver.slug().map(str::to_owned);
     }
 }
 

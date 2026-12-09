@@ -11,18 +11,18 @@ pub(crate) fn migrate_run_experiment_matches(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Read matched keys from the qualification envelope or a legacy JSON array.
+/// Read matched keys and `investigation_routing_qualifies` from the
+/// qualification envelope or a legacy JSON array in one JSON pass.
 /// Unreadable measurements remain unknown.
-pub(crate) fn parse_experiment_matches(text: &str) -> Option<Vec<String>> {
-    let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    serde_json::from_value(value.get("matches").unwrap_or(&value).clone()).ok()
-}
-
-pub(crate) fn parse_investigation_routing_qualification(text: &str) -> Option<bool> {
-    serde_json::from_str::<serde_json::Value>(text)
-        .ok()?
-        .get("investigation_routing_qualifies")?
-        .as_bool()
+pub(crate) fn parse_run_experiment_matches(text: &str) -> (Option<Vec<String>>, Option<bool>) {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return (None, None);
+    };
+    let matches = serde_json::from_value(value.get("matches").unwrap_or(&value).clone()).ok();
+    let qualifies = value
+        .get("investigation_routing_qualifies")
+        .and_then(serde_json::Value::as_bool);
+    (matches, qualifies)
 }
 
 /// The arm values an experiment arm set may hold, in the launch record's
@@ -74,6 +74,56 @@ pub(crate) fn parse_arm_set(text: &str) -> Option<BTreeMap<String, String>> {
     map.values()
         .all(|arm| ARM_VALUES.contains(&arm.as_str()))
         .then_some(map)
+}
+
+/// Validate an arm set's canonical text and extract the arm for `experiment`
+/// without allocating a map.
+///
+/// Returns `None` when `text` is not a valid JSON object of known arms,
+/// `Some(None)` when valid without `experiment`, and `Some(Some(arm))` when
+/// `experiment` is present.
+pub(crate) fn parse_arm_for_experiment(text: &str, experiment: &str) -> Option<Option<&'static str>> {
+    use serde::de::{Deserializer, MapAccess, Visitor};
+    use std::borrow::Cow;
+    use std::fmt;
+
+    struct ArmLookupVisitor<'a> {
+        experiment: &'a str,
+    }
+
+    impl<'de> Visitor<'de> for ArmLookupVisitor<'_> {
+        type Value = Option<Option<&'static str>>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a JSON object mapping experiment keys to arm names")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            let mut found = None;
+            let mut valid = true;
+            while let Some((key, value)) = map.next_entry::<Cow<'de, str>, Cow<'de, str>>()? {
+                match ARM_VALUES.iter().find(|&&known| known == value.as_ref()) {
+                    Some(&known) => {
+                        if key.as_ref() == self.experiment {
+                            found = Some(known);
+                        }
+                    }
+                    None => {
+                        valid = false;
+                    }
+                }
+            }
+            Ok(valid.then_some(found))
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_str(text);
+    let result = de.deserialize_map(ArmLookupVisitor { experiment }).ok()??;
+    de.end().ok()?;
+    Some(result)
 }
 
 /// Apply the one change a later launch may make to a stored arm set: every key
