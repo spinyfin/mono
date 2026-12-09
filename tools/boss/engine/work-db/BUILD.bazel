@@ -1,6 +1,12 @@
 load("@mono_crates//:defs.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
+filegroup(
+    name = "experiment_comparison_seed",
+    srcs = ["calibration/experiment-comparison.sql"],
+    visibility = ["//tools/boss/engine/app:__pkg__"],
+)
+
 exports_files(["Cargo.toml"])
 
 rust_library(

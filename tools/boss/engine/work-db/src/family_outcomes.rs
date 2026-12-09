@@ -248,6 +248,22 @@ fn family_cte_of_bound_roots() -> String {
     family_cte("SELECT value FROM json_each(?1)")
 }
 
+/// Keep both correlated alternatives on the indexed execution owner column.
+/// Mixing t.id and e.work_item_id here scans tasks and probes their executions for every repair.
+fn fallback_counts_sql() -> String {
+    format!(
+        "{} SELECT roots.cycle_root_id, COUNT(DISTINCT r.id)
+             FROM roots JOIN ci_remediations r ON r.work_item_id = roots.task_id
+             WHERE EXISTS (SELECT 1 FROM work_executions e JOIN tasks t ON t.id = e.work_item_id
+                 WHERE (e.work_item_id = r.revision_task_id OR (e.work_item_id = r.work_item_id AND e.kind = 'ci_remediation'))
+                 AND json_valid(e.experiment_arms)
+                 AND json_extract(e.experiment_arms, '$.ci_fix_detailed_brief') = 'treatment')
+             AND CASE WHEN json_valid(r.failure_detail) THEN COALESCE(json_extract(r.failure_detail, '$.ok'), 0) ELSE 0 END != 1
+             GROUP BY roots.cycle_root_id",
+        family_cte_of_bound_roots()
+    )
+}
+
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
 struct LedgerFamily {
@@ -349,17 +365,7 @@ impl WorkDb {
         let mut repair_totals = crate::ci_repair_outcomes::read_totals_for_roots(&tx, &roots)?;
         let ids = query_ensure::id_array(&roots);
         let mut fallbacks: HashMap<String, u64> = tx
-            .prepare(&format!(
-                "{} SELECT roots.cycle_root_id, COUNT(DISTINCT r.id)
-             FROM roots JOIN ci_remediations r ON r.work_item_id = roots.task_id
-             WHERE EXISTS (SELECT 1 FROM work_executions e JOIN tasks t ON t.id = e.work_item_id
-                 WHERE (t.id = r.revision_task_id OR (e.work_item_id = r.work_item_id AND e.kind = 'ci_remediation'))
-                 AND json_valid(e.experiment_arms)
-                 AND json_extract(e.experiment_arms, '$.ci_fix_detailed_brief') = 'treatment')
-             AND CASE WHEN json_valid(r.failure_detail) THEN COALESCE(json_extract(r.failure_detail, '$.ok'), 0) ELSE 0 END != 1
-             GROUP BY roots.cycle_root_id",
-                family_cte_of_bound_roots()
-            ))?
+            .prepare(&fallback_counts_sql())?
             .query_map([ids], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         for family in &mut records {
@@ -994,3 +1000,7 @@ fn read_ci_fix_run_metrics(conn: &Connection, ids: &str, ci_fix_pattern: &str) -
 #[cfg(test)]
 #[path = "family_outcomes_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "family_outcomes_scale_tests.rs"]
+mod scale_tests;
