@@ -1,10 +1,10 @@
 # CI worker dependency audit
 
-Audit of the runbook in document order, 2026-12-09. This is a static audit of repository instructions, not an observation of live hosts. Existing step ids are retained; new prerequisites are A0, A12, A13, D9 and F9. OS-specific steps are split by `hosts=`: B1 (mac) / B6 (linux), E4 (mac) / E7 (linux), L1 (mac) / L5 (linux); Linux adds A14, C20 and C21. Deploy-key and `NATIVELINK_DEPLOY_KNOWN_HOSTS` updates are J18 (mac) / J19 (linux). C13’s package list is unchanged.
+Audit of the runbook in document order, 2026-12-09. This is a static audit of repository instructions, not an observation of live hosts. Existing step ids are retained; new prerequisites are A0, A12, A13, D9 and F9. OS-specific steps are split by `hosts=`: B1 (mac) / B6 (linux), E4 (mac) / E7 (linux), K7 (mac) / K12 (linux), L1 (mac) / L5 (linux); Linux adds A14, C20 and C21. Deploy-key and `NATIVELINK_DEPLOY_KNOWN_HOSTS` updates are J18 (mac) / J19 (linux). C13’s package list is unchanged.
 
 Each class is walked separately below. Rows include all applicable named-host remediation for that class; the Hosts column narrows those cases. Every remote setup step inherits B3 SSH and the correct login (`brianduff` on Mac, `bduff` on Linux); every `claude` step additionally requires B4 passwordless sudo. Until L4, the laptop uses the LAN `.local` name (a remote laptop uses A14's tailnet name via B6's `tailnet` route); E establishes the Tailscale address used by monitoring. After L3, maintenance reopens B3/B4 explicitly and closes with L3, or a laptop user supplies sudo interactively. The Prerequisites column lists the additional accounts, tools, storage, files, credentials and service state.
 
-Conditional steps are still ordered: F5/I7 observe the first jobs, J5’s fresh-host network prompt completes during J6, and N is recurring maintenance. New onboarding assumes the existing hub, credential stores, and a reachable copy source established in A0. It does not rebuild the hub. No service is enabled on a production agent queue until its worker, monitoring and (on Mac) signing prerequisites pass.
+Conditional steps are still ordered: F5/I7 observe the first jobs, and J5’s fresh-host network prompt completes during J6. Section N (`N1`–`N7`) is recurring maintenance reference text (not tickable per-host checklist steps), so it is omitted from the onboarding tables below. New onboarding assumes the existing hub, credential stores, and a reachable copy source established in A0. It does not rebuild the hub. No service is enabled on a production agent queue until its worker, monitoring and (on Mac) signing prerequisites pass.
 
 ## mac-studio
 
@@ -83,11 +83,6 @@ Conditional steps are still ordered: F5/I7 observe the first jobs, J5’s fresh-
 | L2   | claude         | all in class | B2/B3 working key login, B4 sudo and sshd; validate effective key-only config and second connection before removing setup sudo.                        |
 | L3   | claude         | all in class | L1/L2 completed plus all setup requiring sudo; removes grant, verifies no unattended root access remains.                                              |
 | L4   | laptop         | all in class | E joined tailnet, L1 successful reboot, B1 managed laptop SSH entry; switch to tailnet FQDN and verify key login.                                      |
-| N1   | browser        | all in class | Merged main release build, existing inventory/deploy credentials and human Buildkite approval; no local host mutation.                                 |
-| N2   | laptop         | all in class | Existing inventory and laptop repo; Linux memory cap updated via human sudo before approved slot increase; gated release applies changes.              |
-| N3   | screen-sharing | all in class | Existing I7 grant and updated versioned binary; human GUI re-grants only if required.                                                                  |
-| N4   | laptop         | all in class | New Xcode installed, M2 identity; human M4 authorization, then M3/J4 verification; reopen B4 window for agent maintenance.                             |
-| N5   | claude         | all in class | B3 SSH (L4 tailnet); mounted F disks after restart; reopen B4 window for agent maintenance, then remove it.                                            |
 | O1   | laptop         | gravitas     | gravitas SSH, human sudo after L3, D5 checkout; K4 installer repairs missing root watchdog before verification.                                        |
 | O2   | laptop         | killingtime  | killingtime SSH, human sudo after L3, D5 checkout; K4 installer repairs missing root watchdog before verification.                                     |
 
@@ -170,11 +165,6 @@ Conditional steps are still ordered: F5/I7 observe the first jobs, J5’s fresh-
 | L2   | claude         | all in class | B2/B3 working key login, B4 sudo and sshd; validate effective key-only config and second connection before removing setup sudo.                        |
 | L3   | claude         | all in class | L1/L2 completed plus all setup requiring sudo; removes grant, verifies no unattended root access remains.                                              |
 | L4   | laptop         | all in class | E joined tailnet, L1 successful reboot, B1 managed laptop SSH entry; switch to tailnet FQDN and verify key login.                                      |
-| N1   | browser        | all in class | Merged main release build, existing inventory/deploy credentials and human Buildkite approval; no local host mutation.                                 |
-| N2   | laptop         | all in class | Existing inventory and laptop repo; Linux memory cap updated via human sudo before approved slot increase; gated release applies changes.              |
-| N3   | screen-sharing | all in class | Existing I7 grant and updated versioned binary; human GUI re-grants only if required.                                                                  |
-| N4   | laptop         | all in class | New Xcode installed, M2 identity; human M4 authorization, then M3/J4 verification; reopen B4 window for agent maintenance.                             |
-| N5   | claude         | all in class | B3 SSH (L4 tailnet); mounted F disks after restart; reopen B4 window for agent maintenance, then remove it.                                            |
 
 ## m4-mini
 
@@ -255,11 +245,6 @@ Conditional steps are still ordered: F5/I7 observe the first jobs, J5’s fresh-
 | L2   | claude         | all in class | B2/B3 working key login, B4 sudo and sshd; validate effective key-only config and second connection before removing setup sudo.                        |
 | L3   | claude         | all in class | L1/L2 completed plus all setup requiring sudo; removes grant, verifies no unattended root access remains.                                              |
 | L4   | laptop         | all in class | E joined tailnet, L1 successful reboot, B1 managed laptop SSH entry; switch to tailnet FQDN and verify key login.                                      |
-| N1   | browser        | all in class | Merged main release build, existing inventory/deploy credentials and human Buildkite approval; no local host mutation.                                 |
-| N2   | laptop         | all in class | Existing inventory and laptop repo; Linux memory cap updated via human sudo before approved slot increase; gated release applies changes.              |
-| N3   | screen-sharing | all in class | Existing I7 grant and updated versioned binary; human GUI re-grants only if required.                                                                  |
-| N4   | laptop         | all in class | New Xcode installed, M2 identity; human M4 authorization, then M3/J4 verification; reopen B4 window for agent maintenance.                             |
-| N5   | claude         | all in class | B3 SSH (L4 tailnet); mounted F disks after restart; reopen B4 window for agent maintenance, then remove it.                                            |
 
 ## beelink-ser
 
@@ -321,16 +306,13 @@ Conditional steps are still ordered: F5/I7 observe the first jobs, J5’s fresh-
 | J17  | laptop  | all in class | J16 worker gate and K10 exporter; laptop repo/credentials and bootstrap record; same inventory operation as J8 for Linux, published by K11 after J19.                       |
 | J19  | claude  | all in class | J17 inventory and B3/A0 `bk` plus deploy key files; authorizes deploy key, rebuilds known_hosts from each host's /etc/ssh key, uploads secret.                              |
 | K11  | laptop  | all in class | J17 inventory draft, J19 pinned host keys, and K10 live exporter; laptop repo/Python/Bazel, then existing hub-owner SSH; publishes monitoring and sets expected count.      |
+| K12  | claude  | all in class | Merged K11 PR published to Prometheus on headcrash; confirms the host's `node` target is `up`.                                                                              |
 | I12  | laptop  | all in class | I10/I11, H7/H8, F6/F8, J16 sandbox/worker and K10; unmask only now, start system agent and laptop smoke build.                                                              |
 | I13  | claude  | all in class | I12 passing smoke and idle agent; switch test queue to production and show config/service state.                                                                            |
 | L5   | claude  | all in class | Agents/workers/monitoring already configured and idle; B4 reboot sudo, Linger and units (L5).                                                                               |
 | L2   | claude  | all in class | B2/B3 working key login, B4 sudo and sshd; validate effective key-only config and second connection before removing setup sudo.                                             |
 | L3   | claude  | all in class | L1/L2 completed plus all setup requiring sudo; removes grant, verifies no unattended root access remains.                                                                   |
 | L4   | laptop  | all in class | E joined tailnet, L5 reboot, B6 managed laptop SSH entry; drops HostName (MagicDNS) or sets the tailnet FQDN.                                                               |
-| N1   | browser | all in class | Merged main release build, existing inventory/deploy credentials and human Buildkite approval; no local host mutation.                                                      |
-| N2   | laptop  | all in class | Existing inventory and laptop repo; Linux memory cap updated via human sudo before approved slot increase; gated release applies changes.                                   |
-| N6   | at-mac  | all in class | Physical Linux power/firmware access if unreachable; A8 unattended power setting; no SSH assumed.                                                                           |
-| N7   | laptop  | headcrash    | Existing headcrash hub and human privileged access after L3; repository hub-specific procedure and idle/drained pipeline window.                                            |
 | O4   | claude  | headcrash    | headcrash SSH, D9 checkout, J10/J12 sandbox prerequisites; reopen B4 window for agent maintenance, close with L3.                                                           |
 | O5   | claude  | empiricist   | empiricist SSH, D9 checkout, J10/J12 sandbox prerequisites; reopen B4 window for agent maintenance, close with L3.                                                          |
 | O9   | laptop  | empiricist   | empiricist SSH, human sudo, D9 checkout/E IP; stop old user exporter to free port before K10 system install.                                                                |
@@ -398,15 +380,13 @@ Conditional steps are still ordered: F5/I7 observe the first jobs, J5’s fresh-
 | J17  | laptop  | all in class | J16 worker gate and K10 exporter; laptop repo/credentials and bootstrap record; same inventory operation as J8 for Linux, published by K11 after J19.                       |
 | J19  | claude  | all in class | J17 inventory and B3/A0 `bk` plus deploy key files; authorizes deploy key, rebuilds known_hosts from each host's /etc/ssh key, uploads secret.                              |
 | K11  | laptop  | all in class | J17 inventory draft, J19 pinned host keys, and K10 live exporter; laptop repo/Python/Bazel, then existing hub-owner SSH; publishes monitoring and sets expected count.      |
+| K12  | claude  | all in class | Merged K11 PR published to Prometheus on headcrash; confirms the host's `node` target is `up`.                                                                              |
 | I12  | laptop  | all in class | I10/I11, H7/H8, F6/F8, J16 sandbox/worker and K10; unmask only now, start system agent and laptop smoke build.                                                              |
 | I13  | claude  | all in class | I12 passing smoke and idle agent; switch test queue to production and show config/service state.                                                                            |
 | L5   | claude  | all in class | Agents/workers/monitoring already configured and idle; B4 reboot sudo, Linger and units (L5).                                                                               |
 | L2   | claude  | all in class | B2/B3 working key login, B4 sudo and sshd; validate effective key-only config and second connection before removing setup sudo.                                             |
 | L3   | claude  | all in class | L1/L2 completed plus all setup requiring sudo; removes grant, verifies no unattended root access remains.                                                                   |
 | L4   | laptop  | all in class | E joined tailnet, L5 reboot, B6 managed laptop SSH entry; drops HostName (MagicDNS) or sets the tailnet FQDN.                                                               |
-| N1   | browser | all in class | Merged main release build, existing inventory/deploy credentials and human Buildkite approval; no local host mutation.                                                      |
-| N2   | laptop  | all in class | Existing inventory and laptop repo; Linux memory cap updated via human sudo before approved slot increase; gated release applies changes.                                   |
-| N6   | at-mac  | all in class | Physical Linux power/firmware access if unreachable; A8 unattended power setting; no SSH assumed.                                                                           |
 | O3   | at-mac  | diziet       | Physical access to offline diziet; power restores SSH/tailnet/user services before O7 can run.                                                                              |
 | O6   | claude  | zoologist    | zoologist SSH, D9 checkout, J10/J12 sandbox prerequisites; reopen B4 window for agent maintenance, close with L3.                                                           |
 | O7   | claude  | diziet       | O3 restores diziet, D9 checkout, J10/J12 sandbox prerequisites; reopen B4 window for agent maintenance, close with L3.                                                      |
