@@ -626,11 +626,7 @@ fn question_explanation(finding_count: usize) -> String {
 
 /// Title of the PR as last recorded at the start of a run on the review
 /// target or the cycle root, if any run captured one.
-pub(crate) fn recorded_pr_title_for_ids(conn: &Connection, work_item_ids: &[&str]) -> Result<Option<String>> {
-    recorded_pr_title(conn, work_item_ids)
-}
-
-fn recorded_pr_title(conn: &Connection, work_item_ids: &[&str]) -> Result<Option<String>> {
+pub(crate) fn recorded_pr_title(conn: &Connection, work_item_ids: &[&str]) -> Result<Option<String>> {
     for id in work_item_ids {
         let title: Option<String> = conn
             .query_row(
@@ -870,17 +866,18 @@ pub(crate) fn suppressed_keys_for_cycle(
     Ok(keys)
 }
 
-/// Latest recorded scope-gate answer per finding identity for this cycle,
-/// including the originating proposal's own rows. Guide generation reads this
-/// so exclusion copy names the actual disposition instead of
-/// [`suppressed_keys_for_cycle`], which skips the current proposal for
-/// verdict-application retry semantics.
+/// A scope decision and the proposal whose findings it applies to.
 #[derive(Debug, Clone)]
 pub(crate) struct RecordedScopeAnswer {
     pub answer: String,
     pub proposal_id: String,
 }
 
+/// Latest recorded scope-gate answer per finding identity for this cycle,
+/// including the originating proposal's own rows. Guide generation reads this
+/// so exclusion copy names the actual disposition instead of
+/// [`suppressed_keys_for_cycle`], which skips the current proposal for
+/// verdict-application retry semantics.
 pub(crate) fn recorded_scope_answers_for_cycle(
     conn: &Connection,
     cycle_root_id: &str,
