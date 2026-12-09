@@ -39,11 +39,11 @@
 //!    fixture-side pins carry the contract everywhere else. Authenticated
 //!    probes (rules discovery) are the non-test `agy_rules_probe` binary,
 //!    not tests under the mandatory sandbox.
-//!    Kiro is pinned at **exactly** `kiro-cli 3.8.1` / `KAS 0.66.145`
-//!    (`ADMITTED_KIRO_CLI_VERSION` / `ADMITTED_KAS_VERSION`). Live
-//!    `kiro-cli --version` soft-skips when the binary is absent or reports
-//!    any other version; set `BOSS_REQUIRE_KIRO_CLI=1` to require an exact
-//!    3.8.1 match. The host binary is not hermetically supplied under Bazel.
+//!    Kiro is pinned to a compatibility floor of `kiro-cli >= 3.8.1` / `KAS >= 0.66.145`
+//!    on the same major version (`ADMITTED_KIRO_CLI_VERSION` / `ADMITTED_KAS_VERSION`).
+//!    Live `kiro-cli --version` soft-skips when the binary is absent or reports
+//!    an incompatible version; set `BOSS_REQUIRE_KIRO_CLI=1` to require a
+//!    compatible version. The host binary is not hermetically supplied under Bazel.
 //!    Claude Code is pinned for lean-environment flag acceptance at
 //!    `MIN_QUALIFIED_CLAUDE_LEAN_VERSION` (`2.1.332`). Live checks soft-skip
 //!    when `claude` is absent unless `BOSS_REQUIRE_CLAUDE_CLI=1` is set (also
@@ -181,7 +181,7 @@ fn agy_cli_binary() -> Option<std::path::PathBuf> {
 
 /// Resolve the Kiro CLI the live pin exercises: `BOSS_KIRO_BIN` first, else
 /// `kiro-cli` on `PATH`. `None` is the caller's soft-skip case. Fixture-side
-/// pins still defend the admitted 3.8.1 / 0.66.145 contract.
+/// pins still defend the `>= 3.8.1` / `>= 0.66.145` (same major) floor contract.
 fn kiro_cli_binary() -> Option<std::path::PathBuf> {
     if let Some(raw) = std::env::var_os(crate::driver::kiro::KIRO_BIN_ENV).filter(|v| !v.is_empty()) {
         let path = std::path::PathBuf::from(raw);

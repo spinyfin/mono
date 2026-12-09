@@ -13,6 +13,7 @@ use std::fmt;
 
 use boss_engine_utils::epoch_time::now_epoch_secs;
 
+use super::environment::{ADMITTED_KAS_VERSION, ADMITTED_KIRO_CLI_VERSION};
 use crate::WorkerErrorClass;
 use crate::provider_limit::{
     ProviderLimitKind, ProviderLimitSignal, contains_any, has_status_token, latest_error_record, signal_from_text,
@@ -93,7 +94,7 @@ impl KiroPreflightError {
         Self::new(
             KiroPreflightFailureKind::BinaryMissing,
             format!(
-                "kiro admission refused (binary_missing): {detail}; install kiro-cli 3.8.1 on this Mac or set BOSS_KIRO_BIN"
+                "kiro admission refused (binary_missing): {detail}; install kiro-cli {ADMITTED_KIRO_CLI_VERSION} or later (same major) on this Mac or set BOSS_KIRO_BIN"
             ),
         )
     }
@@ -102,7 +103,7 @@ impl KiroPreflightError {
         Self::new(
             KiroPreflightFailureKind::UnsupportedVersion,
             format!(
-                "kiro admission refused (unsupported_version): observed {observed}; only kiro-cli 3.8.1 / KAS 0.66.145 is admitted"
+                "kiro admission refused (unsupported_version): observed {observed}; requires kiro-cli >= {ADMITTED_KIRO_CLI_VERSION} (same major) / KAS >= {ADMITTED_KAS_VERSION} (same major)"
             ),
         )
     }

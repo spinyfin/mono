@@ -1,6 +1,7 @@
-//! Process environment, pinned-version preflight, and remote-host admission gate for Kiro.
+//! Process environment, compatible-version preflight, and remote-host admission gate for Kiro.
 //!
-//! Only `kiro-cli 3.8.1` with `KAS 0.66.145` on a local Mac is admitted.
+//! Admits `kiro-cli` on the same major version and at or above `3.8.1`, with
+//! `KAS` on the same major version and at or above `0.66.145`, on a local Mac.
 //! Remote hosts fail admission explicitly before any executable lookup.
 //! Never invoke `kiro-cli update`; disable background updates via both
 //! `<KIRO_HOME>/settings/cli.json` (`{"app.disableAutoupdates": true}`) and
@@ -20,13 +21,14 @@ use super::classify_error::{KiroPreflightError, classify_preflight_output};
 use crate::EnvDirective;
 use crate::scoped_home::{HostToolPaths, nonempty_env, worker_tool_path_directive};
 
-/// Single admitted Kiro CLI version.
+/// Minimum qualified Kiro CLI version (floor; same major version at or above this is admitted).
 pub const ADMITTED_KIRO_CLI_VERSION: &str = "3.8.1";
 
-/// Single admitted Kiro Agent Server (KAS) version, verified from `kiro.log`.
+/// Minimum qualified Kiro Agent Server (KAS) version (floor; same major version at or above this is admitted),
+/// verified from `kiro.log`.
 pub const ADMITTED_KAS_VERSION: &str = "0.66.145";
 
-/// Expected `customUserAgent` prefix in `kiro.log` (`userAgent.gate.decided`).
+/// Qualified floor `customUserAgent` prefix in `kiro.log` (`userAgent.gate.decided`).
 pub const ADMITTED_USER_AGENT_PREFIX: &str = "KiroCLI/3.8.1 KAS/0.66.145";
 
 /// Override path for the `kiro-cli` executable in tests and local setups.
@@ -144,9 +146,40 @@ pub fn parse_kiro_cli_version(raw: &str) -> Result<String, KiroPreflightError> {
     Ok(clean.to_owned())
 }
 
-/// Verify that `observed` equals [`ADMITTED_KIRO_CLI_VERSION`] (`3.8.1`).
+fn parse_version_triplet(version: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = version.split('.');
+    let major_str = parts.next()?;
+    let minor_str = parts.next()?;
+    let patch_str = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if [major_str, minor_str, patch_str]
+        .iter()
+        .any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some((
+        major_str.parse().ok()?,
+        minor_str.parse().ok()?,
+        patch_str.parse().ok()?,
+    ))
+}
+
+/// Return `true` when `observed` shares `floor`'s major version and is at or above `floor`.
+/// Unparseable versions always return `false`.
+pub fn is_compatible_version(observed: &str, floor: &str) -> bool {
+    match (parse_version_triplet(observed), parse_version_triplet(floor)) {
+        (Some(obs), Some(min)) => obs.0 == min.0 && obs >= min,
+        _ => false,
+    }
+}
+
+/// Verify that `observed` shares the major version of [`ADMITTED_KIRO_CLI_VERSION`] (`3.8.1`)
+/// and is at or above it.
 pub fn verify_admitted_cli_version(observed: &str) -> Result<(), KiroPreflightError> {
-    if observed != ADMITTED_KIRO_CLI_VERSION {
+    if !is_compatible_version(observed, ADMITTED_KIRO_CLI_VERSION) {
         return Err(KiroPreflightError::unsupported_version(format!("kiro-cli {observed}")));
     }
     Ok(())
@@ -155,8 +188,9 @@ pub fn verify_admitted_cli_version(observed: &str) -> Result<(), KiroPreflightEr
 /// Extract and validate `(cli_version, kas_version)` from `kiro.log` (`userAgent.gate.decided`).
 ///
 /// Returns `Ok(None)` when the log has not reached `userAgent.gate.decided` yet,
-/// `Ok(Some((cli, kas)))` when both match `3.8.1` and `0.66.145`, and
-/// `Err(KiroPreflightError)` (`UnsupportedVersion`) on any other version.
+/// `Ok(Some((cli, kas)))` when both share the major version of and are at or above
+/// [`ADMITTED_KIRO_CLI_VERSION`] (`3.8.1`) and [`ADMITTED_KAS_VERSION`] (`0.66.145`), and
+/// `Err(KiroPreflightError)` (`UnsupportedVersion`) on any other or unparseable version.
 pub fn verify_kas_version_in_log(log: &str) -> Result<Option<(String, String)>, KiroPreflightError> {
     let mut found = None;
     for line in log.lines() {
@@ -189,7 +223,9 @@ pub fn verify_kas_version_in_log(log: &str) -> Result<Option<(String, String)>, 
             .split(|c: char| c.is_whitespace() || c == '"' || c == '\\')
             .next()
             .unwrap_or("");
-        if cli_ver != ADMITTED_KIRO_CLI_VERSION || kas_ver != ADMITTED_KAS_VERSION {
+        if !is_compatible_version(cli_ver, ADMITTED_KIRO_CLI_VERSION)
+            || !is_compatible_version(kas_ver, ADMITTED_KAS_VERSION)
+        {
             return Err(KiroPreflightError::unsupported_version(format!(
                 "KiroCLI/{cli_ver} KAS/{kas_ver}"
             )));
@@ -259,7 +295,7 @@ fn validate_executable_file(path: &Path) -> Result<PathBuf, KiroPreflightError> 
     Ok(canonical)
 }
 
-/// Resolve `kiro-cli`, hash its bytes, and verify `--version` equals `3.8.1`.
+/// Resolve `kiro-cli`, hash its bytes, and verify `--version` is compatible with `3.8.1`.
 pub fn qualify_kiro_binary(probe_scratch_dir: &Path) -> anyhow::Result<KiroBinaryIdentity> {
     let executable = resolve_kiro_executable().map_err(|err| {
         if err.kind == super::classify_error::KiroPreflightFailureKind::BinaryMissing {

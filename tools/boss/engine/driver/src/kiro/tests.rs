@@ -694,27 +694,51 @@ fn preflight_classifies_missing_binary_unsupported_version_login_quota_network_a
         assert!(pre.message.contains("3.8.1"), "{pre}");
     }
 
-    // 3. Unsupported KAS version in kiro.log -> UnsupportedVersion
-    assert_eq!(
-        verify_kas_version_in_log(
-            r#"{"message":"userAgent.gate.decided {\"customUserAgent\":\"KiroCLI/3.8.1 KAS/0.66.144\"}"}"#
-        )
-        .unwrap_err()
-        .kind,
-        KiroPreflightFailureKind::UnsupportedVersion
-    );
-    assert_eq!(
-        verify_kas_version_in_log(
-            r#"{"message":"userAgent.gate.decided {\"customUserAgent\":\"KiroCLI/3.8.1 KAS/0.66.145\"}"}"#
-        )
-        .unwrap(),
-        Some(("3.8.1".into(), "0.66.145".into()))
-    );
-    assert!(verify_admitted_cli_version(&parse_kiro_cli_version("kiro-cli 3.8.1\n").unwrap()).is_ok());
-    assert_eq!(
-        verify_admitted_cli_version("3.8.2").unwrap_err().kind,
-        KiroPreflightFailureKind::UnsupportedVersion
-    );
+    // 3. Compatible and unsupported CLI / KAS versions
+    for admitted_cli in ["kiro-cli 3.8.1\n", "kiro-cli 3.8.2\n", "kiro-cli 3.9.0\n"] {
+        let parsed = parse_kiro_cli_version(admitted_cli).unwrap();
+        assert!(
+            verify_admitted_cli_version(&parsed).is_ok(),
+            "expected {parsed} to be admitted"
+        );
+    }
+    for refused_cli in ["3.8.0", "3.7.9", "2.9.9", "4.0.0", "abc", "3.8", "3.8.x", "", "+3.8.1"] {
+        assert_eq!(
+            verify_admitted_cli_version(refused_cli).unwrap_err().kind,
+            KiroPreflightFailureKind::UnsupportedVersion,
+            "expected {refused_cli:?} to be refused"
+        );
+    }
+    for (cli_ver, kas_ver) in [("3.8.1", "0.66.145"), ("3.8.2", "0.66.146"), ("3.9.0", "0.67.0")] {
+        let line = format!(
+            r#"{{"message":"userAgent.gate.decided {{\"customUserAgent\":\"KiroCLI/{cli_ver} KAS/{kas_ver}\"}}"}}"#
+        );
+        assert_eq!(
+            verify_kas_version_in_log(&line).unwrap(),
+            Some((cli_ver.into(), kas_ver.into())),
+            "expected KiroCLI/{cli_ver} KAS/{kas_ver} to be admitted"
+        );
+    }
+    for (cli_ver, kas_ver) in [
+        ("3.8.1", "0.66.144"),
+        ("3.8.1", "0.65.999"),
+        ("3.8.1", "1.0.0"),
+        ("3.8.1", "0.66.x"),
+        ("3.8.1", "0.66"),
+        ("3.8.0", "0.66.145"),
+        ("2.9.9", "0.66.145"),
+        ("4.0.0", "0.66.145"),
+        ("3.8.x", "0.66.145"),
+    ] {
+        let line = format!(
+            r#"{{"message":"userAgent.gate.decided {{\"customUserAgent\":\"KiroCLI/{cli_ver} KAS/{kas_ver}\"}}"}}"#
+        );
+        assert_eq!(
+            verify_kas_version_in_log(&line).unwrap_err().kind,
+            KiroPreflightFailureKind::UnsupportedVersion,
+            "expected KiroCLI/{cli_ver} KAS/{kas_ver} to be refused"
+        );
+    }
 
     // 4. Login missing (`whoami` signed out AND missing auth db) -> LoginMissingOrExpired with `kiro-cli login` remedy
     {
