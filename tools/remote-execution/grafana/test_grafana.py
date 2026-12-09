@@ -28,6 +28,9 @@ from validate import (
 
 
 NATIVELINK_DASHBOARDS = ("nativelink-overview.json", "nativelink-workers.json")
+COMPACT_DURATION_DASHBOARDS = ("buildkite-pipelines.json", *NATIVELINK_DASHBOARDS)
+BUILDKITE_COMPACT_SECONDS_PANELS = {4, 14, 15, 16, 19, 20, 25, 28, 29, 34, 38, 40}
+BUILDKITE_DURATION_TIMESERIES_PANELS = {19, 20, 28, 29, 34, 38}
 # Compact `s` rescales values below 1s to ms/µs, so 0.4s reads as 400 ms.
 # Time-series omit `decimals` so Grafana picks tick precision (for example
 # 1.5 min). Stat panels keep `decimals: 0`.
@@ -60,7 +63,7 @@ def _walk_field_units(value, path, visit):
 
 
 def assert_compound_duration_units(value, path):
-    """Buildkite and fseventsd duration panels keep compound units with one decimal."""
+    """fseventsd duration panels keep compound units with one decimal."""
 
     def visit(field_path, unit, field):
         if unit in {"ns", "µs", "ms", "s", "m", "h", "d"}:
@@ -71,8 +74,8 @@ def assert_compound_duration_units(value, path):
     _walk_field_units(value, path, visit)
 
 
-def assert_nativelink_compact_duration_units(value, path):
-    """NativeLink duration panels must not use Grafana compound duration units."""
+def assert_compact_duration_units(value, path):
+    """NativeLink and Buildkite duration panels must not use Grafana compound duration units."""
 
     def visit(field_path, unit, _field):
         if unit in {"dtdurations", "dtdurationms"}:
@@ -88,8 +91,8 @@ class DashboardsTest(unittest.TestCase):
     def test_duration_units_are_compound(self):
         for name in DASHBOARDS:
             with self.subTest(dashboard=name):
-                if name in NATIVELINK_DASHBOARDS:
-                    assert_nativelink_compact_duration_units(self.bundle[name], name)
+                if name in COMPACT_DURATION_DASHBOARDS:
+                    assert_compact_duration_units(self.bundle[name], name)
                 else:
                     assert_compound_duration_units(self.bundle[name], name)
         overview = self.bundle["nativelink-overview.json"]["panels"]
@@ -132,6 +135,22 @@ class DashboardsTest(unittest.TestCase):
                         self.assertEqual(0, defaults["decimals"])
                     else:
                         self.assertNotIn("decimals", defaults)
+
+    def test_buildkite_duration_panels_use_compact_seconds(self):
+        panels = self.bundle["buildkite-pipelines.json"]["panels"]
+        for panel_id in BUILDKITE_COMPACT_SECONDS_PANELS:
+            with self.subTest(panel_id=panel_id):
+                panel = next(p for p in panels if p["id"] == panel_id)
+                defaults = panel["fieldConfig"]["defaults"]
+                self.assertEqual("s", defaults["unit"])
+                self.assertEqual(1, defaults["decimals"])
+                if panel_id in BUILDKITE_DURATION_TIMESERIES_PANELS:
+                    self.assertEqual("bottom", panel["options"]["legend"]["placement"])
+        recent = next(p for p in panels if p["id"] == 9)
+        took = next(o for o in recent["fieldConfig"]["overrides"] if o["matcher"]["options"] == "Took")
+        props = {p["id"]: p["value"] for p in took["properties"]}
+        self.assertEqual("s", props["unit"])
+        self.assertEqual(1, props["decimals"])
 
     def test_sub_millisecond_histogram_durations_use_compact_seconds(self):
         # Compact `s` already labels 0.4s as 400 ms and 500µs as 500 µs, so the
@@ -181,7 +200,7 @@ class DashboardsTest(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, "requires decimals: 1"):
                     assert_compound_duration_units({"fieldConfig": decimals_only}, "test")
 
-    def test_nativelink_bans_compound_duration_units_including_nested_rows(self):
+    def test_compact_duration_dashboards_ban_compound_units_including_nested_rows(self):
         for unit in ("dtdurations", "dtdurationms"):
             for config in (
                 {"defaults": {"unit": unit, "decimals": 1}},
@@ -190,17 +209,17 @@ class DashboardsTest(unittest.TestCase):
                 with self.subTest(unit=unit, config=config):
                     panel = {"fieldConfig": config}
                     with self.assertRaisesRegex(AssertionError, "compound duration unit"):
-                        assert_nativelink_compact_duration_units({"panels": [panel]}, "nativelink-overview.json")
+                        assert_compact_duration_units({"panels": [panel]}, "nativelink-overview.json")
                     nested = {"panels": [{"type": "row", "collapsed": True, "panels": [panel]}]}
                     with self.assertRaisesRegex(AssertionError, "compound duration unit"):
-                        assert_nativelink_compact_duration_units(nested, "nativelink-workers.json")
+                        assert_compact_duration_units(nested, "nativelink-workers.json")
         for unit in ("s", "ms"):
             panel = {"fieldConfig": {"defaults": {"unit": unit}}}
-            assert_nativelink_compact_duration_units({"panels": [panel]}, "nativelink-overview.json")
+            assert_compact_duration_units({"panels": [panel]}, "buildkite-pipelines.json")
 
-    def test_compound_duration_rule_covers_non_nativelink_dashboards(self):
+    def test_compound_duration_rule_covers_fseventsd_dashboard(self):
         for name in DASHBOARDS:
-            if name in NATIVELINK_DASHBOARDS:
+            if name in COMPACT_DURATION_DASHBOARDS:
                 continue
             for panel_id in (144, 150, 153, 999):
                 for unit in ("s", "ms", "m"):

@@ -166,7 +166,7 @@
               }
             ]
           },
-          "unit": "dtdurations"
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -532,7 +532,7 @@
             "properties": [
               {
                 "id": "unit",
-                "value": "dtdurations"
+                "value": "s"
               },
               {
                 "id": "custom.width",
@@ -948,7 +948,7 @@
               }
             ]
           },
-          "unit": "dtdurations"
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -999,7 +999,7 @@
               }
             ]
           },
-          "unit": "dtdurations"
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -1058,7 +1058,7 @@
               }
             ]
           },
-          "unit": "dtdurations"
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -1361,7 +1361,7 @@
           },
           "decimals": 1,
           "min": 0,
-          "unit": "dtdurations"
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -1375,7 +1375,7 @@
         "legend": {
           "calcs": ["mean", "max"],
           "displayMode": "table",
-          "placement": "right"
+          "placement": "bottom"
         },
         "tooltip": {
           "mode": "multi",
@@ -1410,7 +1410,7 @@
           },
           "decimals": 1,
           "min": 0,
-          "unit": "dtdurations"
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -1424,7 +1424,7 @@
         "legend": {
           "calcs": ["mean", "max"],
           "displayMode": "table",
-          "placement": "right"
+          "placement": "bottom"
         },
         "tooltip": {
           "mode": "multi",
@@ -1610,7 +1610,7 @@
           "decimals": 1,
           "min": 0,
           "noValue": "none",
-          "unit": "dtdurations"
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -1743,7 +1743,7 @@
           },
           "decimals": 1,
           "min": 0,
-          "unit": "dtdurations"
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -1757,7 +1757,7 @@
         "legend": {
           "calcs": ["mean", "max"],
           "displayMode": "table",
-          "placement": "right"
+          "placement": "bottom"
         },
         "tooltip": {
           "mode": "multi",
@@ -1795,7 +1795,7 @@
           },
           "decimals": 1,
           "min": 0,
-          "unit": "dtdurations"
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -1809,7 +1809,7 @@
         "legend": {
           "calcs": ["mean", "max"],
           "displayMode": "table",
-          "placement": "right"
+          "placement": "bottom"
         },
         "tooltip": {
           "mode": "multi",
@@ -2182,7 +2182,7 @@
               }
             ]
           },
-          "unit": "dtdurations"
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -2196,7 +2196,7 @@
         "legend": {
           "calcs": ["mean", "max"],
           "displayMode": "table",
-          "placement": "right"
+          "placement": "bottom"
         },
         "tooltip": {
           "mode": "multi",
@@ -2344,7 +2344,7 @@
           },
           "decimals": 1,
           "min": 0,
-          "unit": "dtdurations"
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -2358,7 +2358,7 @@
         "legend": {
           "calcs": ["mean", "max"],
           "displayMode": "table",
-          "placement": "right"
+          "placement": "bottom"
         },
         "tooltip": {
           "mode": "multi",
@@ -2423,7 +2423,7 @@
               }
             ]
           },
-          "unit": "dtdurations"
+          "unit": "s"
         }
       },
       "gridPos": {
