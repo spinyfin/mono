@@ -455,6 +455,19 @@ assert os.read(0, 1) == b'\r'
         assert!(root.path().join(initial_prompt::UNDELIVERED_MARKER).exists(), "{mode}");
         if mode == "auth-missing" {
             assert!(stderr.contains("agy credentials missing or invalid"), "{stderr}");
+            let failure = initial_prompt::credential_failure(root.path())
+                .expect("auth-missing must record a structured credential_failure");
+            assert_eq!(failure.driver, "agy");
+            assert!(
+                failure.reason.contains("exited without confirming authentication"),
+                "{}",
+                failure.reason
+            );
+        } else {
+            assert!(
+                initial_prompt::credential_failure(root.path()).is_none(),
+                "{mode} must not record a credential_failure"
+            );
         }
         if mode == "absent" {
             assert!(

@@ -548,7 +548,7 @@ pub fn provision_kiro_home_with_kind(
     record_credential_inventory(&process_home, &kiro_home, &control_dir, "provisioned")?;
 
     if !skip_auth_probe() {
-        validate_credential_bridge(&process_home, auth_source.as_deref())?;
+        validate_credential_bridge(&process_home, auth_source.as_deref()).map_err(KiroPreflightError::into_anyhow)?;
         let probe_res = verify_authenticated_preflight(&environment);
         record_credential_inventory(&process_home, &kiro_home, &control_dir, "after-probe")?;
         probe_res?;
@@ -655,4 +655,56 @@ pub fn reclaim_kiro_run(state: &KiroRuntimeState) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Out-of-band credential recovery probe for Kiro: exercises the same binary
+/// qualification, host credential bridge check, and `kiro-cli whoami --format
+/// json` preflight as worker provisioning inside an isolated temporary home,
+/// then deletes that home before returning.
+pub fn probe_credentials() -> anyhow::Result<()> {
+    let homes_root = kiro_homes_root();
+    fs::create_dir_all(&homes_root).with_context(|| format!("creating Kiro homes root {}", homes_root.display()))?;
+    let probe_id = format!(
+        "credential-probe-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let container = kiro_run_container_for_run(&probe_id)?;
+    let process_home = container.join(PROCESS_HOME_LEAF);
+    let kiro_home = container.join(KIRO_HOME_LEAF);
+    let dump_dir = container.join(DUMP_LEAF);
+    let runtime_dir = container.join(RUNTIME_LEAF);
+    let tmp_dir = container.join(TMP_LEAF);
+    let result = (|| -> anyhow::Result<()> {
+        for dir in [
+            &process_home,
+            &kiro_home.join("settings"),
+            &dump_dir,
+            &runtime_dir,
+            &tmp_dir,
+        ] {
+            fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        crate::initial_prompt::write_private(&kiro_home.join("settings/cli.json"), CLI_SETTINGS_JSON.as_bytes())?;
+        let binary_identity = qualify_kiro_binary(&homes_root)?;
+        let environment = KiroProcessEnvironment::resolve(
+            &process_home,
+            &kiro_home,
+            &runtime_dir,
+            &dump_dir,
+            &tmp_dir,
+            binary_identity.executable_path,
+        )?;
+        let auth_source = resolve_host_kiro_auth_dir();
+        provision_credential_bridge(&process_home, auth_source.as_deref())?;
+        validate_credential_bridge(&process_home, auth_source.as_deref()).map_err(KiroPreflightError::into_anyhow)?;
+        verify_authenticated_preflight(&environment)
+    })();
+    if container.exists() && assert_kiro_home_safe_to_delete(&container).is_ok() {
+        let _ = fs::remove_dir_all(&container);
+    }
+    result
 }

@@ -1859,6 +1859,7 @@ impl ExecutionRunner for PaneSpawnRunner {
             }
             if let Err(err) = confirm
                 && (err.is::<boss_tmux::BlockingDialogOnScreen>()
+                    || err.is::<crate::driver::DriverCredentialsUnavailable>()
                     || !reap_vetoed_by_late_evidence(spawner.driver_signals(), started.slot_id, &execution.id, &err))
             {
                 tracing::warn!(
@@ -2256,15 +2257,67 @@ mod dialog_credential_tests {
         assert!(!err.is::<crate::driver::DriverCredentialsUnavailable>(), "{err:#}");
         assert!(err.is::<boss_tmux::BlockingDialogOnScreen>(), "{err:#}");
     }
+    #[test]
+    fn kiro_sign_in_dialog_is_typed_and_approval_dialog_is_not() {
+        let err = anyhow::Error::new(boss_tmux::BlockingDialogOnScreen {
+            marker: crate::driver::kiro::LOGIN_DIALOG_MARKER.into(),
+        });
+        let err = attach_dialog_credential_failure(err, &crate::driver::KiroDriver::default());
+        let failure = err
+            .downcast_ref::<crate::driver::DriverCredentialsUnavailable>()
+            .expect("kiro sign-in dialog must attach DriverCredentialsUnavailable");
+        assert_eq!(failure.driver, "kiro");
+        assert!(err.is::<boss_tmux::BlockingDialogOnScreen>(), "{err:#}");
+
+        let approval = anyhow::Error::new(boss_tmux::BlockingDialogOnScreen {
+            marker: "requires approval".into(),
+        });
+        let approval = attach_dialog_credential_failure(approval, &crate::driver::KiroDriver::default());
+        assert!(
+            !approval.is::<crate::driver::DriverCredentialsUnavailable>(),
+            "{approval:#}"
+        );
+    }
+
+    #[test]
+    fn launcher_credential_failure_attaches_typed_error_and_preserves_diagnostics() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let line = serde_json::json!({
+            "step": "failed",
+            "at_ms": 1,
+            "reason": "agy credentials missing or invalid in worker home: CLI exited without confirming authentication (exit status 1)",
+            "blocking_dialog_marker": null,
+            "credential_failure": {
+                "driver": "agy",
+                "reason": "CLI exited without confirming authentication (exit status 1)"
+            }
+        });
+        std::fs::write(
+            dir.path().join(crate::driver::initial_prompt::DELIVERY_LOG),
+            format!("{line}\n"),
+        )
+        .unwrap();
+        let err = with_launcher_diagnostics(Err(anyhow!("spawn confirmation failed")), dir.path()).unwrap_err();
+        let failure = err
+            .downcast_ref::<crate::driver::DriverCredentialsUnavailable>()
+            .expect("launcher credential_failure must attach DriverCredentialsUnavailable");
+        assert_eq!(failure.driver, "agy");
+        assert!(failure.reason.contains("exit status 1"), "{}", failure.reason);
+        assert!(format!("{err:#}").contains("launcher failure:"), "{err:#}");
+    }
 }
 
 fn with_launcher_diagnostics(result: Result<()>, home: &Path) -> Result<()> {
-    result.map_err(
-        |error| match crate::driver::initial_prompt::startup_failure_diagnostics(home) {
+    result.map_err(|error| {
+        let error = match crate::driver::initial_prompt::startup_failure_diagnostics(home) {
             Some(detail) => error.context(detail),
             None => error,
-        },
-    )
+        };
+        match crate::driver::initial_prompt::credential_failure(home) {
+            Some(credential) => error.context(credential),
+            None => error,
+        }
+    })
 }
 
 /// Keep the last `4096` characters of `text` as the failure-diagnostics

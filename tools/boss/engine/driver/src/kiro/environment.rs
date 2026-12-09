@@ -405,17 +405,18 @@ pub(crate) fn verify_authenticated_preflight(environment: &KiroProcessEnvironmen
         } else {
             stderr.into_owned()
         };
-        return Err(classify_preflight_output(&combined).into());
+        return Err(classify_preflight_output(&combined).into_anyhow());
     }
-    let parsed: serde_json::Value = serde_json::from_str(&stdout)
-        .map_err(|_| KiroPreflightError::login_missing("`kiro-cli whoami --format json` returned non-JSON output"))?;
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).map_err(|_| {
+        KiroPreflightError::login_missing("`kiro-cli whoami --format json` returned non-JSON output").into_anyhow()
+    })?;
     let has_identity = match parsed.get("account") {
         Some(serde_json::Value::Null) => false,
         Some(_) => true,
         None => parsed.as_object().is_some_and(|obj| !obj.is_empty()),
     };
     if !has_identity {
-        return Err(KiroPreflightError::login_missing("`kiro-cli whoami` reported no signed-in account").into());
+        return Err(KiroPreflightError::login_missing("`kiro-cli whoami` reported no signed-in account").into_anyhow());
     }
     Ok(())
 }

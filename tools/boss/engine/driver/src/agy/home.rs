@@ -497,12 +497,17 @@ pub fn provision_agy_home_with_kind(
     run_id: &str,
     kind: ExecutionWorkspaceKind,
 ) -> anyhow::Result<AgyRuntimeState> {
-    provision_home(workspace, prompt_text, run_id, kind, true)
+    provision_home(workspace, prompt_text, run_id, kind, true, true)
 }
 
 /// Probes sharing a homes root hold an exclusive file lock while using this
 /// container. An interrupted probe is reclaimed before provisioning.
 pub(super) const QUOTA_PROBE_RUN_ID: &str = "quota-probe";
+
+/// Credential recovery probe container, separate from `QUOTA_PROBE_RUN_ID` so a
+/// Preferences quota cycle and a credential recovery check never contend on the
+/// same home.
+pub(super) const CREDENTIAL_PROBE_RUN_ID: &str = "credential-probe";
 
 /// The quota command itself exercises authentication; avoid a redundant models request.
 pub(super) fn provision_quota_home(workspace: &Path) -> anyhow::Result<AgyRuntimeState> {
@@ -511,6 +516,21 @@ pub(super) fn provision_quota_home(workspace: &Path) -> anyhow::Result<AgyRuntim
         "unused",
         QUOTA_PROBE_RUN_ID,
         ExecutionWorkspaceKind::Cube,
+        false,
+        false,
+    )
+}
+
+/// Credential recovery runs the same credential seeding and `agy models`
+/// authentication check as worker launches, without creating a durable
+/// transcript store entry.
+pub(super) fn provision_credential_probe_home(workspace: &Path) -> anyhow::Result<AgyRuntimeState> {
+    provision_home(
+        workspace,
+        "unused",
+        CREDENTIAL_PROBE_RUN_ID,
+        ExecutionWorkspaceKind::Cube,
+        true,
         false,
     )
 }
@@ -521,6 +541,7 @@ fn provision_home(
     run_id: &str,
     kind: ExecutionWorkspaceKind,
     probe_models: bool,
+    durable_brain: bool,
 ) -> anyhow::Result<AgyRuntimeState> {
     let container = agy_run_container_for_run(run_id)?;
     crate::runtime_location::outside_workspace(&container, workspace)?;
@@ -548,7 +569,7 @@ fn provision_home(
     // Quota probes are not recorded on work_executions, so the retention
     // sweep never owns their store entries; they skip the durable link and
     // delete the whole container after the command (see reclaim_quota_probe_container).
-    if probe_models {
+    if durable_brain {
         provision_durable_brain(&process_home)?;
     }
     let hooks_dir = process_home.join(HOOKS_DIR_RELATIVE);

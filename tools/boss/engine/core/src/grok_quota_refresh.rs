@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use boss_engine_driver::grok::{GrokOauthLiveness, refresh_shared_oauth_credential_blocking, resolve_grok_auth_source};
-use boss_engine_driver_quota::{GrokCredentialRefresher, GrokRefreshOutcome, QuotaProbeSet};
+use boss_engine_driver_quota::{
+    CredentialProbeSet, DriverCredentialProbe, GrokCredentialRefresher, GrokRefreshOutcome, QuotaProbeSet,
+};
 
 /// Wall-clock budget for one CLI credential pass (lock wait plus `grok
 /// models`). `grok models` answers in one to two seconds when healthy; the
@@ -67,6 +69,45 @@ pub fn production_probes() -> QuotaProbeSet {
         auth_path.clone(),
         Arc::new(GrokCliCredentialRefresher::new(auth_path)),
     )
+}
+
+struct AgyCredentialProbe;
+
+#[async_trait]
+impl DriverCredentialProbe for AgyCredentialProbe {
+    fn driver(&self) -> &'static str {
+        boss_protocol::DRIVER_SLUG_AGY
+    }
+
+    async fn probe_credentials(&self) -> bool {
+        matches!(
+            tokio::task::spawn_blocking(boss_engine_driver::agy::quota::probe_credentials).await,
+            Ok(Ok(()))
+        )
+    }
+}
+
+struct KiroCredentialProbe;
+
+#[async_trait]
+impl DriverCredentialProbe for KiroCredentialProbe {
+    fn driver(&self) -> &'static str {
+        boss_protocol::DRIVER_SLUG_KIRO
+    }
+
+    async fn probe_credentials(&self) -> bool {
+        matches!(
+            tokio::task::spawn_blocking(boss_engine_driver::kiro::probe_credentials).await,
+            Ok(Ok(()))
+        )
+    }
+}
+
+/// Dedicated credential-recovery probes for drivers whose launch admission
+/// check is separate from the Preferences quota panel (`agy` models/provisioning
+/// check and `kiro` `whoami` check).
+pub fn production_credential_probes() -> CredentialProbeSet {
+    vec![Arc::new(AgyCredentialProbe), Arc::new(KiroCredentialProbe)]
 }
 
 #[cfg(test)]

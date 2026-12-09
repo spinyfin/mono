@@ -796,9 +796,12 @@ struct ServerState {
     /// short-lived child process (or one HTTPS request) owned by the cache —
     /// it allocates no worker slot, creates no execution row, and opens no
     /// pane, so it can never be mistaken for, or occupy, a dispatch slot.
-    #[builder(default = Arc::new(boss_engine_driver_quota::QuotaCache::new(
-        boss_engine_runtime::grok_quota_refresh::production_probes(),
-    )))]
+    #[builder(default = Arc::new(
+        boss_engine_driver_quota::QuotaCache::new(
+            boss_engine_runtime::grok_quota_refresh::production_probes(),
+        )
+        .with_credential_probes(boss_engine_runtime::grok_quota_refresh::production_credential_probes()),
+    ))]
     driver_quota: Arc<boss_engine_driver_quota::QuotaCache>,
     /// Startup result for the required tmux runtime. The process only ever
     /// uses the resolved path recorded in the ready variant.
