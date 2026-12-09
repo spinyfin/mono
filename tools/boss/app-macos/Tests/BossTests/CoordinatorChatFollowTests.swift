@@ -409,6 +409,24 @@ final class CoordinatorChatFollowTests: XCTestCase {
     }
 
     private func assertAtBottom(_ scroll: NSScrollView, file: StaticString = #filePath, line: UInt = #line) {
+        // Following is queued outside the SwiftUI update. Lazy measurement and
+        // composer resizing can schedule another catch-up after the first turn.
+        // Observe the destination rather than assuming one fixed delay is enough.
+        let deadline = Date().addingTimeInterval(2)
+        var stableTurns = 0
+        var previousHeight: CGFloat?
+        while stableTurns < 3, Date() < deadline {
+            scroll.window?.contentView?.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            let height = scroll.documentView?.frame.height ?? 0
+            let bottom = scroll.documentVisibleRect.maxY
+            if bottom >= height - 20, bottom <= height + 1, previousHeight == height {
+                stableTurns += 1
+            } else {
+                stableTurns = 0
+            }
+            previousHeight = height
+        }
         let height = scroll.documentView?.frame.height ?? 0
         XCTAssertGreaterThan(height, scroll.contentSize.height, file: file, line: line)
         XCTAssertGreaterThanOrEqual(scroll.documentVisibleRect.maxY, height - 20, file: file, line: line)
