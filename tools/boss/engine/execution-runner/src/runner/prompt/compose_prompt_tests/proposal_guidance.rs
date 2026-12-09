@@ -37,24 +37,38 @@ fn every_driver_teaches_proposals_even_with_legacy_read_flags_off() {
                             .workspace_path(std::path::Path::new("/tmp/workspace"))
                             .ci_attempt(&attempt)
                             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-                            .worker_signal_proposals_seam_enabled(seam)
-                            .deferred_scope_proposals_seam_enabled(seam)
-                            .followup_proposals_seam_enabled(seam)
-                            .run_done_proposals_seam_enabled(true)
+                            .run_done_proposals_seam_enabled(seam)
                             .slim_worker_brief(slim)
                             .build(),
                     );
                     let rendered = format!("{}\n{prompt}", driver.agent_rules_preamble(true));
+                    // With the run-done seam off a declaration does not end the
+                    // run, so no text may offer it as the blocked exit.
+                    let (exit, absent): (&str, &[&str]) = if seam {
+                        ("propose done --outcome blocked", &[])
+                    } else {
+                        (
+                            "call `\"$BOSS_BIN\" propose blocked --reason",
+                            &["propose done --outcome blocked", "releases its slot"],
+                        )
+                    };
                     for required in [
+                        exit,
                         "propose blocked --reason",
-                        "propose done --outcome blocked",
                         "If another `propose` call is refused",
                         "exit code",
                         "error output",
                     ] {
                         assert!(
                             rendered.contains(required),
-                            "{slug} {:?}: missing {required}",
+                            "{slug} {:?} seam={seam}: missing {required}",
+                            execution.kind
+                        );
+                    }
+                    for claim in absent {
+                        assert!(
+                            !rendered.contains(claim),
+                            "{slug} {:?} seam={seam}: claims {claim}",
                             execution.kind
                         );
                     }

@@ -71,11 +71,6 @@ pub struct WorkerSetupInput {
     /// Whether the terminal proposal channel can carry operator questions.
     #[builder(default)]
     pub run_done_proposals_seam_enabled: bool,
-    /// Mirrors `worker_signal_proposals_seam` (composed with `worker_proposals`).
-    /// Retained for callers carrying the legacy read-path configuration;
-    /// worker instructions always teach the proposal channel.
-    #[builder(default)]
-    pub worker_signal_proposals_seam_enabled: bool,
     /// `true` when this [`WorkerKind::Reviewer`] execution is the batch's
     /// consolidating supervisor rather than a leaf reviewer — selects
     /// [`crate::pr_review::render_supervisor_claude_md`] over
@@ -348,7 +343,8 @@ fn render_worker_rules_body(input: &WorkerSetupInput, preamble: &str, config_dir
     } else {
         "If another PR must land first, report the dependency using the blocker channel below.".into()
     };
-    let revision_blocked_sentence = worker_rules_sections::revision_blocked_sentence(boss);
+    let revision_blocked_sentence =
+        worker_rules_sections::revision_blocked_sentence(boss, input.run_done_proposals_seam_enabled);
     format!(
         "# Worker rules\n\
          \n\
@@ -475,7 +471,11 @@ fn render_slim_standard_worker_rules(input: &WorkerSetupInput, preamble: &str, c
     } else {
         String::new()
     };
-    let blocked_pointer = format!("call `{boss} propose blocked --reason \"...\"`");
+    let blocked_pointer = if input.run_done_proposals_seam_enabled {
+        format!("end the run with `{boss} propose done --outcome blocked --summary \"...\"`")
+    } else {
+        format!("call `{boss} propose blocked --reason \"...\"` and stop your turn")
+    };
     let empty_diff_section = match input.execution_kind.as_str() {
         "task_implementation" | "chore_implementation" => format!(
             "\n## Empty diff and no-changes-needed\n\
@@ -534,7 +534,8 @@ fn render_slim_standard_worker_rules(input: &WorkerSetupInput, preamble: &str, c
         } else {
             "If another PR must land first, report the dependency using the blocker channel in the prompt."
         };
-        let revision_blocked_sentence = worker_rules_sections::revision_blocked_sentence(boss);
+        let revision_blocked_sentence =
+            worker_rules_sections::revision_blocked_sentence(boss, input.run_done_proposals_seam_enabled);
         format!(
             "\n## Revisions\n\
              \n\

@@ -1124,7 +1124,7 @@ pub(crate) fn render_rubric_section(scope: &ReviewScope) -> String {
                Every confirmed duplication finding forces a revision regardless of the severity.\n\
              - **Deferred-scope hygiene** *(first-class, explicit check)* — use the Brief conformance comparison against **Task description**, or \
                **Chain-root brief** + **Revision ask**. Check (1) **Undeclared deferral**: requested scope absent from \
-               the diff without an engine-recorded deferred-scope declaration. Submit new declarations using `propose deferred-scope --summary \"...\" --reason \"...\"`; (2) **Misdeclared \
+               the diff without an engine-recorded deferred-scope declaration. Authors record deferrals with `propose deferred-scope --summary ... --reason ...`; do not file one yourself; (2) **Misdeclared \
                deferral**: PR body, summary or commit prose (\"## Deferred\", \"left for a followup\", \"out of scope \
                for this PR\", \"will address later\") without a matching recorded declaration; prose creates no tracked \
                record; (3) **Rejected declarations**: a refused `propose deferred-scope` call does not record scope. \

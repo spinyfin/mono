@@ -1654,12 +1654,13 @@ fn proposal_next_action(kind: ProposalKind, mut error: CliError) -> CliError {
     {
         message.push_str(
             "\nNext action: correct the reported arguments or verification evidence and retry. \
-                 If you cannot proceed, run `\"$BOSS_BIN\" propose blocked --reason \
-                 \"<refused command, exit code, error output, and blocker>\"`. \
-                 This records attention, not a terminal CI verdict, and does not end the run. \
-                 Finish through `\"$BOSS_BIN\" propose done --outcome blocked --summary \
-                 \"<blocker and evidence>\"` once the stated gate is satisfied; include the question flags \
-                 when a human decision is needed. Never substitute a printed marker for a proposal.",
+                 If you cannot proceed, finish with `\"$BOSS_BIN\" propose done --outcome blocked \
+                 --summary \"<refused command, exit code, error output, and blocker>\"`; include the \
+                 question flags when a human decision is needed. For a merge-queue job that no accepted \
+                 evidence command covers, start the summary with `evidence-unavailable:` and omit \
+                 --queue-ci-evidence-file. Only if that blocked declaration cannot be accepted, run \
+                 `\"$BOSS_BIN\" propose blocked --reason \"<the same detail>\"`, which records \
+                 attention and does not end the run. Never substitute a printed marker for a proposal.",
         );
     }
     error

@@ -69,7 +69,7 @@ do NOT commit, push, or open a PR — stop and explain.
 
 ## Revisions
 
-A revision never opens a new PR. Push in-scope commits to the existing parent PR with `"$CUBE_BIN" pr update`. If another PR must land first, report the dependency using the blocker channel below. `"$BOSS_BIN" propose followup-task --name "<short title>" --description "<one paragraph of scope>" --rationale "<why a separate PR>"` is only for non-blocking work that can happen later. Finish the in-scope work on the parent PR. If a guard, policy, or decision blocks progress, use `"$BOSS_BIN" propose blocked --reason "<specific question>"`; end through `"$BOSS_BIN" propose done --outcome blocked --summary "<blocker>"` with question flags when a decision is needed. Never substitute a text marker after a refused proposal.
+A revision never opens a new PR. Push in-scope commits to the existing parent PR with `"$CUBE_BIN" pr update`. If another PR must land first, report the dependency using the blocker channel below. `"$BOSS_BIN" propose followup-task --name "<short title>" --description "<one paragraph of scope>" --rationale "<why a separate PR>"` is only for non-blocking work that can happen later. Finish the in-scope work on the parent PR. If a guard, policy, or decision blocks progress, use `"$BOSS_BIN" propose blocked --reason "<specific question>"` and stop your turn (this records attention; it does not end the run). Never substitute a text marker after a refused proposal.
 
 ## Checking your own PR's state
 

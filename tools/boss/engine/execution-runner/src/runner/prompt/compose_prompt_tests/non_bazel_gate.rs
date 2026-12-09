@@ -534,7 +534,7 @@ fn non_bazel_ci_prompts_offer_evidence_unavailable_escalation() {
         assert!(prompt.contains("`checkleft run` for a lint job"));
         assert!(prompt.contains("propose blocked --reason"));
         assert!(!prompt.contains("[blocked]"));
-        assert!(prompt.contains("Do not use `propose done --outcome blocked`"));
+        assert!(prompt.contains("propose done --outcome blocked --summary \"evidence-unavailable:"));
         assert!(prompt.contains("undeclared commands") || prompt.contains("are rejected"));
     }
 }

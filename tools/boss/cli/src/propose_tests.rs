@@ -16,7 +16,7 @@ fn refused_done_keeps_exit_six_and_names_the_next_proposal() {
         assert!(message.contains("propose blocked --reason"));
         assert!(message.contains("propose done --outcome blocked --summary"));
         assert!(message.contains("exit code, error output"));
-        assert!(message.contains("once the stated gate is satisfied"));
+        assert!(message.contains("evidence-unavailable:"));
         assert!(message.contains("does not end the run"));
         assert!(!message.contains("[blocked]"));
     }

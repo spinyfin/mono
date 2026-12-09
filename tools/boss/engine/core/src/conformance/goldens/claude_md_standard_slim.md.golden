@@ -57,7 +57,7 @@ If this run has no existing PR and the diff is empty because the work is already
 "$BOSS_BIN" propose done --outcome no-changes-needed --summary "<what you verified>"
 ```
 
-End your turn after submitting; the engine verifies command evidence at that boundary and closes the task without nudging. If refused, verify again and redeclare. Prose alone is not a signal the engine can act on. Do not declare `no-changes-needed` for work that is hard or blocked — call `"$BOSS_BIN" propose blocked --reason "..."` instead. If a PR already exists and `jj diff -r @` is empty, stop and explain rather than declaring a no-op.
+End your turn after submitting; the engine verifies command evidence at that boundary and closes the task without nudging. If refused, verify again and redeclare. Prose alone is not a signal the engine can act on. Do not declare `no-changes-needed` for work that is hard or blocked — end the run with `"$BOSS_BIN" propose done --outcome blocked --summary "..."` instead. If a PR already exists and `jj diff -r @` is empty, stop and explain rather than declaring a no-op.
 
 ## Checking your own PR's state
 

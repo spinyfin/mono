@@ -1352,14 +1352,15 @@ fn conflict_revision_gate_points_at_boss_propose_blocked_with_proposal_guidance(
             .workspace_path(ws.path())
             .conflict_attempt(&attempt)
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
+            .run_done_proposals_seam_enabled(true)
             .build(),
     );
     assert!(
         prompt.contains(
-            "Do NOT idle waiting on a wedged build; call `\"$BOSS_BIN\" propose blocked --reason \"...\"` naming the failure and stop."
+            "Do NOT idle waiting on a wedged build; end the run with `\"$BOSS_BIN\" propose done --outcome blocked --summary \"...\"` naming the failure."
         ),
-        "proposal guidance: conflict-resolution gate's own sentence must direct a wedged build to boss \
-             propose blocked (not merely any occurrence of that phrase elsewhere in the prompt):\n{prompt}",
+        "seam on: conflict-resolution gate's own sentence must direct a wedged build to a \
+             blocked declaration (not merely any occurrence of that phrase elsewhere in the prompt):\n{prompt}",
     );
     assert!(
         !prompt.contains("[blocked] reason=\"...\""),
@@ -1397,7 +1398,10 @@ fn conflict_revision_gate_points_at_propose_when_seam_is_off() {
     for marker in ["[blocked]", "[effort-escalation]", "[deferred-scope]", "FOLLOWUPS:"] {
         assert!(!prompt.contains(marker), "must not teach {marker}: {prompt}");
     }
-    assert!(prompt.contains("call `\"$BOSS_BIN\" propose blocked --reason \"...\"` naming the failure and stop."));
+    assert!(
+        prompt
+            .contains("call `\"$BOSS_BIN\" propose blocked --reason \"...\"` naming the failure, then stop your turn.")
+    );
 }
 
 #[test]
@@ -1413,8 +1417,8 @@ fn no_op_directive_points_at_boss_propose_blocked_with_proposal_guidance() {
             .build(),
     );
     assert!(
-        prompt.contains("call `\"$BOSS_BIN\" propose blocked --reason \"...\"` instead"),
-        "proposal guidance: no-op directive's blocked-pointer must name $BOSS_BIN propose blocked:\n{prompt}",
+        prompt.contains("use the blocked exit given there instead"),
+        "seam on: no-op directive's blocked-pointer must point at the blocked section:\n{prompt}",
     );
     assert!(
         !prompt.contains("emit a `[blocked] reason=\"...\"` marker instead"),
@@ -1438,7 +1442,7 @@ fn no_op_directive_points_at_propose_when_seam_is_off() {
     for marker in ["[blocked]", "[effort-escalation]", "[deferred-scope]", "FOLLOWUPS:"] {
         assert!(!prompt.contains(marker), "must not teach {marker}: {prompt}");
     }
-    assert!(prompt.contains("call `\"$BOSS_BIN\" propose blocked --reason \"...\"` instead"));
+    assert!(prompt.contains("use the blocked exit given there instead"));
 }
 
 #[test]
@@ -1778,7 +1782,10 @@ fn merge_queue_brief_names_failure_source_and_requires_rebased_bazel_evidence() 
         None,
         &attempt,
         Some(true),
-        false,
+        CiPromptOptions {
+            slim_worker_brief: false,
+            run_done_seam_enabled: false,
+        },
     );
     assert!(legacy.contains("Merge-queue CI verification"));
     assert!(!legacy.contains("Respond with concise markdown"));
@@ -2162,33 +2169,45 @@ fn revision_directive_routes_blocking_pr_work_to_prerequisite_and_later_work_to_
         "revision prompt must keep followup-task as the non-blocking path:\n{prompt}",
     );
     assert!(
-        prompt.contains("propose blocked --reason \"<specific question>\""),
-        "revision prompt, seam off: must steer a blocked guard/policy/decision to a specific \
+        prompt.contains("end the run with `\"$BOSS_BIN\" propose done --outcome blocked --summary \"<blocker>\"`"),
+        "revision prompt, seam on: must steer a blocked guard/policy/decision to a specific \
              proposal rather than a prose-only exit:\n{prompt}",
     );
 }
 
 #[test]
-fn revision_directive_steers_blocked_progress_to_propose_blocked_with_proposal_guidance() {
+fn revision_directive_names_one_blocked_exit_per_run_done_seam() {
     let work_item = revision_task_with_created_via(None, "operator");
-    let prompt = compose_execution_prompt(
-        ExecutionPromptParams::builder()
-            .review_signal_checks(|_| &[])
-            .execution(&revision_execution("https://github.com/org/repo/pull/77"))
-            .work_item(&work_item)
-            .workspace_path(std::path::Path::new("/tmp/workspace"))
-            .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .build(),
-    );
+    let blocked_line = |run_done: bool| {
+        let prompt = compose_execution_prompt(
+            ExecutionPromptParams::builder()
+                .review_signal_checks(|_| &[])
+                .execution(&revision_execution("https://github.com/org/repo/pull/77"))
+                .work_item(&work_item)
+                .workspace_path(std::path::Path::new("/tmp/workspace"))
+                .pr_template_set(&crate::pr_template::PrTemplateSet::default())
+                .run_done_proposals_seam_enabled(run_done)
+                .build(),
+        );
+        prompt
+            .lines()
+            .find(|line| line.starts_with("- If a guard, policy, or decision blocks progress"))
+            .unwrap_or_else(|| panic!("revision prompt lacks the blocked constraint:\n{prompt}"))
+            .to_owned()
+    };
+    let on = blocked_line(true);
     assert!(
-        prompt.contains("\"$BOSS_BIN\" propose blocked --reason \"<specific question>\""),
-        "revision prompt, proposal guidance: must steer a blocked guard/policy/decision to propose \
-             blocked with a specific question:\n{prompt}",
+        on.contains("end the run with `\"$BOSS_BIN\" propose done --outcome blocked"),
+        "{on}"
     );
+    assert!(on.contains("do not also file `propose blocked`"), "{on}");
+    let off = blocked_line(false);
     assert!(
-        prompt.contains("instead of declaring you could not complete"),
-        "revision prompt must name the could-not-complete exit it is replacing:\n{prompt}",
+        off.contains("\"$BOSS_BIN\" propose blocked --reason \"<specific question>\""),
+        "{off}"
     );
+    assert!(off.contains("does not end the run"), "{off}");
+    assert!(!off.contains("propose done"), "{off}");
 }
 
 #[test]
