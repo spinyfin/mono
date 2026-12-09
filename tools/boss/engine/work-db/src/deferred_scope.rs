@@ -140,7 +140,7 @@ pub fn summary_and_reason(marker_line: &str) -> (Option<String>, Option<String>)
 }
 
 /// Render the `[deferred-scope]` audit line appended to a work item's
-/// description by [`record_deferred_scope_in_tx`]. `epoch` is unix seconds.
+/// description when a deferral is applied. `epoch` is unix seconds.
 /// `item.marker_line`'s own `[deferred-scope]` prefix is stripped before
 /// formatting so the resulting line carries the tag exactly once (e.g.
 /// `[deferred-scope] epoch 1700000000: summary="…" reason="…"`), matching
@@ -275,48 +275,27 @@ pub(crate) fn create_followup_in_tx(
     crate::query_task(conn, &new_task.id)?.with_context(|| format!("missing follow-up after insert: {}", new_task.id))
 }
 
-/// True when this execution already recorded `marker_line` verbatim. Other
-/// executions may declare the same scope independently.
-pub(crate) fn execution_has_followup_with_marker(
-    conn: &Connection,
-    execution_id: &str,
-    marker_line: &str,
-) -> Result<bool> {
-    let execution = crate::query_execution(conn, execution_id)?.context("execution missing")?;
-    let source_id = &execution.work_item_id;
-    let root_id = crate::chain_helpers::chain_root(conn, source_id)?;
-    let prefix = format!("{CREATED_VIA_DEFERRED_SCOPE_PREFIX}{root_id}:{source_id}:{execution_id}:%");
-    let exists: bool = conn.query_row(
-        "SELECT EXISTS(
-             SELECT 1
-             FROM tasks t
-             WHERE t.deleted_at IS NULL
-               AND t.created_via LIKE ?1
-               AND instr(t.description, ?2) > 0
-         )",
-        params![prefix, marker_line],
-        |row| row.get(0),
-    )?;
-    Ok(exists)
-}
-
-/// True when `marker_line` names a review finding that the execution's work
-/// item already has a follow-up for.
-pub(crate) fn finding_already_has_followup(conn: &Connection, execution_id: &str, marker_line: &str) -> Result<bool> {
+/// The live follow-up the execution's work item already has for the review
+/// finding `marker_line` names, if it names one.
+pub(crate) fn finding_followup_id(conn: &Connection, execution_id: &str, marker_line: &str) -> Result<Option<String>> {
     let Some(finding_id) = marker_finding_id(marker_line) else {
-        return Ok(false);
+        return Ok(None);
     };
     let execution = crate::query_execution(conn, execution_id)?.context("execution missing")?;
     let source_id = &execution.work_item_id;
     let root_id = crate::chain_helpers::chain_root(conn, source_id)?;
     let prefix = format!("{CREATED_VIA_DEFERRED_SCOPE_PREFIX}{root_id}:{source_id}:%");
-    let mut stmt = conn.prepare("SELECT description FROM tasks WHERE deleted_at IS NULL AND created_via LIKE ?1")?;
-    let descriptions = stmt
-        .query_map([prefix], |row| row.get::<_, String>(0))?
+    let mut stmt = conn.prepare(
+        "SELECT id, description FROM tasks
+         WHERE deleted_at IS NULL AND status != 'archived' AND created_via LIKE ?1",
+    )?;
+    let followups = stmt
+        .query_map([prefix], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(descriptions
-        .iter()
-        .any(|description| marker_finding_id(description).as_deref() == Some(finding_id.as_str())))
+    Ok(followups
+        .into_iter()
+        .find(|(_, description)| marker_finding_id(description).as_deref() == Some(finding_id.as_str()))
+        .map(|(id, _)| id))
 }
 
 /// Convert an open `deferred_scope` row in `work_attention_items` into an

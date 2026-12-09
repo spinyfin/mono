@@ -848,35 +848,6 @@ impl WorkDb {
         Ok(out)
     }
 
-    /// Record a Stop-boundary `[deferred-scope]` marker as an engine-owned
-    /// follow-up work item unless this execution already recorded the same
-    /// marker, or the marker names a review finding this work item already has
-    /// a follow-up for. Returns `Some(task)` only when a new follow-up work
-    /// item was created.
-    pub fn record_deferred_scope_followup(&self, execution_id: &str, marker_line: &str) -> Result<Option<Task>> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if query_execution(&tx, execution_id)?.is_none() {
-            return Ok(None);
-        }
-        if crate::deferred_scope::execution_has_followup_with_marker(&tx, execution_id, marker_line)?
-            || crate::deferred_scope::finding_already_has_followup(&tx, execution_id, marker_line)?
-        {
-            return Ok(None);
-        }
-        let mut pending = PendingEvents::new();
-        let provenance_id = format!("marker:{execution_id}");
-        let created = crate::deferred_scope::create_followup_in_tx(
-            &tx,
-            Some(&mut pending),
-            execution_id,
-            &provenance_id,
-            marker_line,
-        )?;
-        commit_and_publish(tx, pending, &self.event_bus)?;
-        Ok(Some(created))
-    }
-
     /// Every open `deferred_scope` attention item across `product_id`,
     /// paired with the id of the work item whose execution recorded it.
     /// Deferred-scope items carry only `execution_id` (never

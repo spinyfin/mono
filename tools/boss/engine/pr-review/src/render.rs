@@ -202,7 +202,13 @@ pub fn render_revision_instructions(result: &ReviewResult, origin: ReviewOrigin)
          a real disagreement is a rejection. This is the resolution the finding asked for, not a rejection:\n\
          the repo owner must confirm the scope before you finish (the refusal gives the decision command).\n\
          It is accepted only for a finding that lists that resolution;\n\
-         a finding you dispute is still a rejection.\n\
+         a finding you dispute is still a rejection. The engine files the follow-up for the deferred\n\
+         work itself, so do not file another. To describe that work in your own words, run this\n\
+         BEFORE recording the disposition, naming the finding so the two are linked:\n\
+         \n\
+         ```sh\n\
+         \"$BOSS_BIN\" propose deferred-scope --finding <id> --summary \"<what is left>\" --reason \"<why>\"\n\
+         ```\n\
          \n",
         origin.describe(),
         findings.len()

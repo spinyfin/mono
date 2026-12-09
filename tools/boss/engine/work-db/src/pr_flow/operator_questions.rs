@@ -222,48 +222,6 @@ impl WorkDb {
             .collect()
     }
 
-    pub fn execution_operator_question(&self, execution_id: &str) -> Result<Option<OperatorQuestion>> {
-        let conn = self.connect()?;
-        // Engine-owned or engine-resolved confirmation / mismatch questions live
-        // authoritatively on `operator_questions.question_json`.
-        let stored: Option<String> = conn
-            .query_row(
-                "SELECT question_json FROM operator_questions
-                 WHERE execution_id = ?1 AND status IN ('open', 'pending_gatekeeper')
-                   AND (conflict_resolution_id IS NOT NULL
-                        OR id IN (SELECT confirmation_question_id FROM pr_review_finding_dispositions
-                                  WHERE confirmation_question_id IS NOT NULL))
-                 ORDER BY created_at DESC, id DESC LIMIT 1",
-                [execution_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(json) = stored {
-            let question = serde_json::from_str(&json)?;
-            let execution = query_execution(&conn, execution_id)?.context("execution missing")?;
-            return Ok(Some(crate::finding_confirmation::resolve_scope_decision_question(
-                &conn,
-                &execution.work_item_id,
-                execution_id,
-                &question,
-            )?));
-        }
-        let payload: Option<String> = conn
-            .query_row(
-                "SELECT payload_json FROM worker_proposals
-             WHERE execution_id = ?1 AND kind = 'run_done' AND state = 'applied'
-             ORDER BY created_at DESC, id DESC LIMIT 1",
-                [execution_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        payload
-            .map(|json| serde_json::from_str::<boss_protocol::RunDoneProposalPayload>(&json).map(|p| p.question))
-            .transpose()
-            .map(Option::flatten)
-            .map_err(Into::into)
-    }
-
     /// The selector is a question id or a canonical task id (RPC resolves short ids).
     ///
     /// `minted_execution` is true only when this call minted a ready execution

@@ -1210,6 +1210,7 @@ fn disposition_question_with_recorded_deferral_links_gated_autostart_followup_an
     // Revision worker files a real `deferred_scope` proposal: immediately creates
     // an engine-owned follow-up work item (autostart on, gated on parent merging).
     let deferral_payload = serde_json::to_string(&boss_protocol::DeferredScopeProposalPayload {
+        finding: None,
         summary: "Remaining 159 geometry, data, and probability procedures".into(),
         reason: "Keep PR focused on algebra and functions".into(),
     })
@@ -1530,6 +1531,7 @@ fn rejecting_scope_disposition_archives_followup_with_reason_and_resumes_revisio
     let (db, revision_id, execution_id, _) = fixture_for_review("reject-scope-archives", &review);
 
     let deferral_payload = serde_json::to_string(&boss_protocol::DeferredScopeProposalPayload {
+        finding: None,
         summary: "Remaining geometry, data, and probability groups".into(),
         reason: "Split review".into(),
     })
@@ -3022,13 +3024,46 @@ fn scope_disposition_files_a_gated_followup_before_any_answer() {
 #[test]
 fn followup_naming_its_finding_is_linked_whatever_its_wording() {
     let (db, revision, execution, _) = fixture_for_review("marker-link", &stall_timeout_review());
-    let marker = crate::deferred_scope::finding_marker_line("remaining groups", "Split review", "C1");
-    let declared = db.record_deferred_scope_followup(&execution, &marker).unwrap().unwrap();
+    let declared = declare_scope(&db, &revision, &execution, Some("C1"), "remaining groups");
     dispose(&db, &revision, &execution, "C1", FindingDisposition::ScopeDisposition).unwrap();
 
     let filed = followups(&db, &revision);
     assert_eq!(filed.len(), 1, "the declared follow-up is not duplicated: {filed:?}");
-    assert_eq!(filed[0].id, declared.id);
+    assert_eq!(filed[0].id, declared);
+}
+
+#[test]
+fn declaring_a_finding_after_its_disposition_reuses_the_engine_followup() {
+    let (db, revision, execution, _) = fixture_for_review("declare-after", &stall_timeout_review());
+    dispose(&db, &revision, &execution, "C1", FindingDisposition::ScopeDisposition).unwrap();
+    let engine_filed = followups(&db, &revision).remove(0);
+
+    let declared = declare_scope(&db, &revision, &execution, Some("C1"), "remaining groups");
+
+    assert_eq!(declared, engine_filed.id);
+    assert_eq!(followups(&db, &revision).len(), 1);
+}
+
+/// `boss propose deferred-scope`, returning the follow-up it applied to.
+fn declare_scope(db: &WorkDb, task: &str, execution: &str, finding: Option<&str>, summary: &str) -> String {
+    let payload = serde_json::to_string(&boss_protocol::DeferredScopeProposalPayload {
+        finding: finding.map(str::to_owned),
+        summary: summary.into(),
+        reason: "Split review".into(),
+    })
+    .unwrap();
+    db.submit_worker_proposal(SubmitWorkerProposalInput {
+        execution_id: execution,
+        work_item_id: task,
+        kind: boss_protocol::ProposalKind::DeferredScope,
+        payload_json: &payload,
+        idempotency_key: summary,
+    })
+    .unwrap()
+    .expect("deferred_scope proposal must apply")
+    .proposal
+    .applied_ref
+    .expect("deferred_scope proposal produces a follow-up")
 }
 
 #[test]
@@ -3132,13 +3167,7 @@ fn legacy_labelled_card_from_a_non_revision_run_links_that_runs_followup() {
             [&execution],
         )
         .unwrap();
-    let filed = db
-        .record_deferred_scope_followup(
-            &execution,
-            "[deferred-scope] summary=\"Remaining parser groups\" reason=\"Split review\"",
-        )
-        .unwrap()
-        .unwrap();
+    let filed = declare_scope(&db, &chore.id, &execution, None, "Remaining parser groups");
     let question = OperatorQuestion {
         text: "Leave the remaining parser groups for later?".into(),
         answer_type: OperatorAnswerType::multiple_choice(vec![
@@ -3160,7 +3189,7 @@ fn legacy_labelled_card_from_a_non_revision_run_links_that_runs_followup() {
     assert_eq!(card.question.explanation, question.explanation);
     let deferral = card.question.answer_type.scope_deferral().unwrap();
     assert_eq!(deferral.records.len(), 1, "{deferral:?}");
-    assert_eq!(deferral.records[0].id, filed.id);
+    assert_eq!(deferral.records[0].id, filed);
 }
 
 #[test]

@@ -54,7 +54,6 @@ use rusqlite::{OptionalExtension, Transaction};
 
 use super::automations::query_automation;
 use super::*;
-use crate::deferred_scope::marker_line as deferred_scope_marker_line;
 use crate::event_publish::PendingEvents;
 use boss_engine_storage_values::attention_kinds::{
     EFFORT_ESCALATION_MAX_NOTICE_ATTENTION_KIND, RUN_UNDECLARED_ATTENTION_KIND, WORKER_BLOCKED_ATTENTION_KIND,
@@ -1021,25 +1020,16 @@ fn apply_wait(tx: &Transaction<'_>, execution_id: &str, payload_json: &str, prop
     Ok(ApplyOutcome::default())
 }
 
-/// `deferred_scope` proposals auto-apply two effects: a `deferred_scope`-kind
-/// attention item (in-transaction, atomic with the proposal row) carrying
-/// the verbatim `[deferred-scope] summary="…" reason="…"` marker line —
-/// what [`crate::deferred_scope::detect_deferred_scope_items`] parses from
-/// `body_markdown` — plus a durable
+/// `deferred_scope` proposals auto-apply a gated follow-up work item
+/// (in-transaction, atomic with the proposal row) plus a durable
 /// `[deferred-scope] epoch …: summary="…" reason="…"` audit line appended to
 /// the work item's description (best-effort, after commit — see the module
-/// doc). Embedding the formatted marker line (rather than free prose) lets
-/// [`crate::workitems::WorkDb::create_task_from_deferred_scope_attention`]
-/// recover the summary/reason, keeps the macOS
-/// `DeferredScopeAttentionPresentation.parseMarker` badge readable, and
-/// enables content-keyed dedup (`body_markdown.contains(&marker_line)`)
-/// against already-recorded deferred-scope items.
+/// doc). A proposal naming a review `finding` that already has a follow-up
+/// applies to that one instead of filing a second.
 ///
-/// `payload.summary`/`payload.reason` cannot contain `"` or a newline —
+/// The payload's fields cannot contain `"` or a newline —
 /// `boss_engine_proposal_validation::validate_payload` rejects those for
-/// `deferred_scope` precisely because they would corrupt this quoted,
-/// single-line marker — so building the marker line here by direct
-/// interpolation is safe.
+/// `deferred_scope` because they would corrupt the quoted, single-line marker.
 fn apply_deferred_scope(
     tx: &Transaction<'_>,
     execution_id: &str,
@@ -1048,15 +1038,24 @@ fn apply_deferred_scope(
 ) -> Result<ApplyOutcome> {
     let payload: DeferredScopeProposalPayload =
         serde_json::from_str(payload_json).context("deferred_scope proposal payload_json did not deserialize")?;
-    let marker_line = deferred_scope_marker_line(&payload.summary, &payload.reason);
+    let marker_line = match payload.finding.as_deref() {
+        Some(finding) => crate::deferred_scope::finding_marker_line(&payload.summary, &payload.reason, finding),
+        None => crate::deferred_scope::marker_line(&payload.summary, &payload.reason),
+    };
     let mut pending_events = PendingEvents::new();
-    let new_task = crate::deferred_scope::create_followup_in_tx(
-        tx,
-        Some(&mut pending_events),
-        execution_id,
-        proposal_id,
-        &marker_line,
-    )?;
+    let followup_id = match crate::deferred_scope::finding_followup_id(tx, execution_id, &marker_line)? {
+        Some(existing) => existing,
+        None => {
+            crate::deferred_scope::create_followup_in_tx(
+                tx,
+                Some(&mut pending_events),
+                execution_id,
+                proposal_id,
+                &marker_line,
+            )?
+            .id
+        }
+    };
 
     let item = crate::deferred_scope::DeferredScopeItem {
         marker_line,
@@ -1064,7 +1063,7 @@ fn apply_deferred_scope(
     };
     let epoch = boss_engine_utils::epoch_time::now_epoch_secs();
     Ok(ApplyOutcome::builder()
-        .applied_ref(new_task.id)
+        .applied_ref(followup_id)
         .post_commit_audit_line(crate::deferred_scope::render_audit_line(epoch, &item))
         .pending_events(pending_events)
         .build())

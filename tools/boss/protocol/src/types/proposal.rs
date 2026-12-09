@@ -419,10 +419,14 @@ pub struct BlockedProposalPayload {
     pub reason: String,
 }
 
-/// Payload for `ProposalKind::DeferredScope`. Auto-applies to a durable
-/// audit line on the work item plus an attention.
+/// Payload for `ProposalKind::DeferredScope`. Auto-applies to a gated
+/// follow-up work item plus a durable audit line on the originating item.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeferredScopeProposalPayload {
+    /// The review finding this deferral answers. It is what links the
+    /// follow-up to that finding's scope disposition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finding: Option<String>,
     pub reason: String,
     pub summary: String,
 }

@@ -317,7 +317,7 @@ pub(crate) fn present_choice_label(label: &str) -> &str {
 }
 
 fn present_choice_labels(answer_type: &mut OperatorAnswerType, text: &mut String, explanation: &mut String) {
-    let OperatorAnswerType::MultipleChoice { choices, options } = answer_type else {
+    let OperatorAnswerType::MultipleChoice { choices, options, .. } = answer_type else {
         return;
     };
     // Mixed labels are prefixes of the shorter scope labels. Replace the
@@ -1036,7 +1036,7 @@ pub(crate) fn refuse_unconfirmed_finish(
     let matches_required = if has_scope(&owed) {
         question.is_some_and(|q| matches_scope_confirmation(q, &owed))
     } else {
-        question.is_some_and(|q| matches_choices(&q.answer_type, (confirm, reject)))
+        question.is_some_and(|q| matches_choices(q, (confirm, reject)))
     };
     if outcome == RunDoneOutcome::Blocked && matches_required {
         return Ok(None);
@@ -1062,8 +1062,7 @@ pub(crate) fn refuse_unconfirmed_finish(
     };
     let followup_note = if has_scope(&owed) {
         "The engine has already filed the follow-up for each scope disposition; do not file another. \
-         If one was filed before the disposition, cite its task id in --evidence, or add finding=\"<finding id>\" \
-         to its [deferred-scope] marker.\n\n"
+         If you declared one before the disposition without `--finding <id>`, cite its task id in --evidence.\n\n"
     } else {
         ""
     };
