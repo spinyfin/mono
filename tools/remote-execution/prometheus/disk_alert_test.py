@@ -47,13 +47,16 @@ class DiskAlertTests(unittest.TestCase):
     def test_per_host_labels_and_system_volume_exclusion(self):
         series, samples = [], []
         for host, available in (("healthy", 80e9), ("low", 39e9)):
-            for mount in ("/System/Volumes/Data", "/Volumes/ssd", "/System/Volumes/xarts"):
+            for mount in ("/System/Volumes/Data", "/Volumes/ssd", "/Volumes/build-storage",
+                          "/System/Volumes/xarts"):
                 label = labels(instance=host, job="node", platform="macos", fstype="apfs",
                                mountpoint=mount, device="fixture", device_error="")
                 space = available if mount != "/System/Volumes/xarts" else 1e6
                 size = 245e9
                 if mount == "/Volumes/ssd":
                     size, space = 40e9, (23e9 if host == "healthy" else 5e9)
+                elif mount == "/Volumes/build-storage":
+                    size = 200e9
                 for metric, value in (("avail", space), ("size", size)):
                     series.append(dict(series=f"node_filesystem_{metric}_bytes{label}",
                                        values=str(value)))
@@ -61,6 +64,16 @@ class DiskAlertTests(unittest.TestCase):
                     # PromQL arithmetic normalizes empty-valued labels away.
                     expected_labels = label.replace('device_error="",', '')
                     samples.append(dict(labels=expected_labels, value=int(host == "low")))
+        for host, space, expected in (("quota_gib", 23e9, 0), ("quota_gib_low", 5e9, 1)):
+            mount = "/Volumes/ssd"
+            label = labels(instance=host, job="node", platform="macos", fstype="apfs",
+                           mountpoint=mount, device="fixture", device_error="")
+            size = 42949672960
+            for metric, value in (("avail", space), ("size", size)):
+                series.append(dict(series=f"node_filesystem_{metric}_bytes{label}",
+                                   values=str(value)))
+            expected_labels = label.replace('device_error="",', '')
+            samples.append(dict(labels=expected_labels, value=expected))
         self.run_promtool([query_test(rule("nl-mac-disk-headroom")["data"][0]["model"]["expr"],
                                      samples, series)])
 

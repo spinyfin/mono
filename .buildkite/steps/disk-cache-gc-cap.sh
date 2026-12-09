@@ -22,11 +22,16 @@
 #   office disks retain more build outputs.
 # - Darwin: a container-size tier of the host's APFS *container*
 #   (`diskutil info /`, "Container Total Space"), not of `df /Volumes/ssd`.
-#   On hosts where `/Volumes/ssd` shares the macOS APFS container, `df`
-#   reports that container's capacity. 80% of that is ~196 GB on a 256 GB
-#   Mac and never fires. This shared-container reasoning does not hold on
-#   every host: zakalwe's `/Volumes/ssd` is on a separate external disk.
-#   The cap calculation still uses the macOS container on every Darwin host.
+#   On hosts where `/Volumes/ssd` is a quota-limited APFS sibling volume in
+#   the same container as macOS and the output bases
+#   (`/private/var/tmp/bazel_darwin_ci_output_base`), `df` reports the 40 GB
+#   quota, not the container. 80% of the quota would be 32 GB, far above the
+#   11G cache budget; 80% of the container is ~196 GB on a 256 GB Mac and
+#   never fires. This shared-container layout does not hold on every host:
+#   zakalwe's `/Volumes/ssd` is on a separate external disk (case-insensitive
+#   APFS). On every Darwin host, size the cap from the macOS APFS container so
+#   cache, OS and output bases share one budget. See
+#   tools/remote-execution/disk-budget.md.
 #
 #   The cap is a reclamation target: Bazel evicts the disk cache down to it
 #   once the server is idle. It is not only a runaway-growth ceiling.

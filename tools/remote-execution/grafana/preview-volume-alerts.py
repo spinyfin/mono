@@ -31,6 +31,10 @@ def disk_cases(rule):
             ("healthy 40 GB quota", 23e9, 40e9, 0),
             ("quota ratio boundary", 6e9, 40e9, 0),
             ("quota exhausted", 5e9, 40e9, 1),
+            ("healthy 40 GiB quota", 23e9, 42949672960, 0),
+            ("40 GiB quota ratio boundary", 6442450944, 42949672960, 0),
+            ("40 GiB quota exhausted", 5e9, 42949672960, 1),
+            ("just above 40e9 still percent-only", 23e9, 41e9, 0),
             ("exhausted", 0, 245e9, 1),
         )
         cases = [(name, {"node_filesystem_avail_bytes": f"vector({avail})",

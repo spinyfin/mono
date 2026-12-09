@@ -4,7 +4,7 @@ The [host budget table](README.md#disk-budgets-to-install) accounts for the inde
 
 ## APFS measurement: executable variants share blocks
 
-The earlier `du -sk` snapshot (39,229,324 KiB content and 38,926,520 KiB content.exec) is **not** evidence of 80 GB physical use. The pinned NativeLink [filesystem source](https://github.com/TraceMachina/nativelink/blob/37f3b206a8e6d55613abae2b18a0665fff24e096/nativelink-store/src/filesystem_store.rs) uses `std::fs::copy` in `create_executable_variant`. On macOS this first attempts an APFS clone. The variant remains read-only, so chmod, fsync and rename do not create another full set of data blocks. The executable-remover comment bounds file sizes, not physical APFS allocation. The local clonefile patch also shares executable inputs staged into action directories.
+A plain `du -sk` (39,229,324 KiB content and 38,926,520 KiB content.exec on rascal, 2026-12-06) is **not** evidence of 80 GB physical use. The pinned NativeLink [filesystem source](https://github.com/TraceMachina/nativelink/blob/37f3b206a8e6d55613abae2b18a0665fff24e096/nativelink-store/src/filesystem_store.rs) uses `std::fs::copy` in `create_executable_variant`. On macOS this first attempts an APFS clone. The variant remains read-only, so chmod, fsync and rename do not create another full set of data blocks. The executable-remover comment bounds file sizes, not physical APFS allocation. The local clonefile patch also shares executable inputs staged into action directories.
 
 Read-only SSH measurements on rascal on 2026-12-06 used `nativelink/worker_disk_usage.py`, which requests `ATTR_CMNEXT_PRIVATESIZE` through `getattrlist` and deduplicates hardlinked inodes within each tree:
 
@@ -41,7 +41,9 @@ The existing [CI cache budget](../../.buildkite/steps/disk-cache-gc-cap.sh) limi
 
 ## Close the shortfalls
 
-The owner supplies a separate external APFS disk on each small Mac, with at least 200 GB capacity and 150 GB available before migration. On arbitrary, determinist and rascal that disk is mounted at `/Volumes/build-storage`. Zakalwe has no `/Volumes/build-storage`; its external 2 TB disk is already mounted at `/Volumes/ssd` (APFS, case-insensitive, Owners Enabled; volume root `root:wheel 775`). `/Volumes/ssd/bazel/` is owned by `brianduff` and already holds the CI `repo_cache` and `disk_cache`. A sibling volume in the internal APFS container is insufficient: verify distinct container identifiers with `diskutil apfs list`. This is a physical storage requirement for the three `/Volumes/build-storage` hosts, not a claim that those disks are already attached. The large Macs need no reclamation under the corrected 75 GB headroom target (80.7/48.3 GB margins).
+The owner supplies a separate external **case-insensitive** APFS disk on each small Mac, with at least 200 GB capacity and 150 GB available before migration. On arbitrary, determinist and rascal that disk is mounted at `/Volumes/build-storage` (format with `diskutil eraseDisk APFS build-storage /dev/diskN` — `APFS`, not case-sensitive `APFSX`). Zakalwe has no `/Volumes/build-storage`; its external 2 TB disk is already mounted at `/Volumes/ssd` (APFS, case-insensitive, Owners Enabled; volume root `root:wheel 775`). `/Volumes/ssd/bazel/` is owned by `brianduff` and already holds the CI `repo_cache` and `disk_cache`. A sibling volume in the internal APFS container is insufficient: verify distinct container identifiers with `diskutil apfs list`. This is a physical storage requirement for the three `/Volumes/build-storage` hosts, not a claim that those disks are already attached. The large Macs need no reclamation under the 75 GB headroom target (80.7/48.3 GB margins).
+
+The Darwin CI output base must stay on case-insensitive APFS that remains mounted (see `.ci.darwin.startup.bazelrc`). Pointing it at case-sensitive `/Volumes/ssd` broke `mac-app-build` xctest bundle loading under Xcode 26.5 on both CI Macs and was reverted. The same constraint applies to zakalwe's `~/Library/Caches` symlink: macOS apps assume case-insensitive paths. The migration scripts below abort if the target volume is case-sensitive.
 
 | Host        | Consumer relocated from internal disk          | Expected private GB freed | Other reclamation                                              | Expected internal margin after reserves |
 | ----------- | ---------------------------------------------- | ------------------------- | -------------------------------------------------------------- | --------------------------------------- |
@@ -68,16 +70,26 @@ On zakalwe omit `/Volumes/build-storage` from `df` (that mount does not exist); 
 
 On zakalwe, use the runtime list and mount output to identify the 18.08 GB simulator runtime, not a device's data directory. Remove that runtime with `xcrun simctl runtime delete <runtime-UUID-from-list>`; Xcode can download it again if needed. This host's disk plan moves its cache/output allocation externally before reinstalling runtimes, and the final free-space check still applies. Do not delete mounted simulator files directly.
 
-For the output-base root on each small Mac, the exact owner-run migration is below. Run it as `brianduff` (the user that Mac CI Buildkite LaunchAgents and Bazel run as, primary group `staff`) only while its Bazel servers and jobs are stopped; copying a live output base is invalid. `ditto` preserves metadata. The recursive diff must succeed before removal; confirm the source and destination paths on screen. No worker executes these commands automatically.
+For the output-base root on each small Mac, the exact owner-run migration is below. Paste each block into bash as `brianduff` (the user that Mac CI Buildkite LaunchAgents and Bazel run as, primary group `staff`) only while its Bazel servers and jobs are stopped; copying a live output base is invalid. Interactive zsh does not treat `#` as a comment by default, so with `set -e` a paste would stop after `ditto` when it tries to run the following `#` line as a command. `ditto` preserves metadata that the unprivileged user can set; files under `/private/var/tmp` inherit group `wheel`, which `brianduff` cannot assign, so the copy is `brianduff:staff`. The rsync dry-run compares without owner or group (`-rlptD`, not `-a`) and must itemize no differences before removal (`-i`; `-O` drops directory-mtime-only lines). Without `-i`, openrsync (`/usr/bin/rsync`) prints nothing and still exits 0 when files are missing, extra, or different. Confirm the source and destination paths on screen. No worker executes these commands automatically.
 
-The resolved symlink target must be case-insensitive APFS: `diskutil info <volume> | grep 'Personality:'` must read plain `APFS`, not `Case-sensitive APFS`. macOS bundle loading assumes case-insensitive path lookups; a case-sensitive target fails `mac-app-build` the same way a former case-sensitive `/Volumes/ssd` did. Before pasting either block, drain the host and pause new Buildkite jobs and NativeLink actions. Keep them paused through migration and the capacity gate. Run the block in a shell as `brianduff` from the root of a `mono` checkout, setting `MONO_ROOT` to that checkout's absolute path. Each block finds every recorded CI server under the output root and selects its output base explicitly, including servers belonging to other Buildkite checkouts. It checks that each recorded process has exited before copying; a live PID aborts the block. Do not run other Bazel commands against this output root during migration.
+The resolved symlink target must be case-insensitive APFS: `diskutil info <volume> | grep 'Personality:'` must read plain `APFS`, not `Case-sensitive APFS`. macOS bundle loading assumes case-insensitive path lookups; a case-sensitive target fails `mac-app-build` the same way a former case-sensitive `/Volumes/ssd` did. Before pasting either block, drain the host and pause new Buildkite jobs and NativeLink actions. Keep them paused through migration and the capacity gate. Run the block under bash as `brianduff` from the root of a `mono` checkout, setting `MONO_ROOT` to that checkout's absolute path. Each block finds every recorded CI server under the output root and selects its output base explicitly, including servers belonging to other Buildkite checkouts. It checks that each recorded process has exited before copying; a live PID aborts the block. Do not run other Bazel commands against this output root during migration.
 
 On arbitrary, determinist and rascal:
 
 ```sh
+bash <<'EOF'
 set -eu
 test -d /Volumes/build-storage
-diskutil info /Volumes/build-storage | grep -Eq 'File System Personality: +APFS$'
+info=$(diskutil info /Volumes/build-storage)
+if echo "$info" | grep -qiE 'Case-sensitive APFS|File System Personality:[[:space:]]+APFSX'; then
+  echo "error: /Volumes/build-storage is case-sensitive; format with diskutil eraseDisk APFS (not APFSX). A case-sensitive output base breaks mac-app-build xctest bundle loading." >&2
+  exit 1
+fi
+if ! echo "$info" | grep -qE 'File System Personality:[[:space:]]+APFS[[:space:]]*$'; then
+  echo "error: /Volumes/build-storage must be case-insensitive APFS" >&2
+  echo "$info" | grep 'File System Personality' >&2
+  exit 1
+fi
 MONO_ROOT=/absolute/path/to/mono
 test -f "$MONO_ROOT/.ci.darwin.startup.bazelrc"
 servers=$(mktemp)
@@ -97,18 +109,40 @@ test ! -e /Volumes/build-storage/ci-output-bases
 sudo mkdir -p /Volumes/build-storage/ci-output-bases
 sudo chown brianduff:staff /Volumes/build-storage/ci-output-bases
 ditto /private/var/tmp/bazel_darwin_ci_output_base /Volumes/build-storage/ci-output-bases
-diff -qr /private/var/tmp/bazel_darwin_ci_output_base /Volumes/build-storage/ci-output-bases
+# Do not use diff -qr: it follows dangling Bazel convenience symlinks and exits 2.
+# -n dry-run, -c checksum, -i itemize (required: without it the dry-run is silent
+# even on a mismatch), -O omit directory mtimes. Compare without -g/-o: unprivileged
+# ditto cannot preserve group wheel inherited from /private/var/tmp, and the copy
+# is meant to be brianduff:staff. set -e aborts on a nonzero rsync exit; nonempty
+# itemized output also aborts before rm -rf.
+copy_diff=$(rsync -rlptDnciO --delete /private/var/tmp/bazel_darwin_ci_output_base/ /Volumes/build-storage/ci-output-bases/)
+if [[ -n "$copy_diff" ]]; then
+  echo "$copy_diff" >&2
+  echo "error: output-base copy differs from source" >&2
+  exit 1
+fi
 sudo rm -rf /private/var/tmp/bazel_darwin_ci_output_base
 ln -s /Volumes/build-storage/ci-output-bases /private/var/tmp/bazel_darwin_ci_output_base
 chown -h brianduff:staff /private/var/tmp/bazel_darwin_ci_output_base
+EOF
 ```
 
 On zakalwe the target is `/Volumes/ssd/bazel/ci-output-bases`. The parent `/Volumes/ssd/bazel/` is already owned by `brianduff`, so create the directory with plain `mkdir` and no sudo:
 
 ```sh
+bash <<'EOF'
 set -eu
 test -d /Volumes/ssd/bazel
-diskutil info /Volumes/ssd | grep -Eq 'File System Personality: +APFS$'
+info=$(diskutil info /Volumes/ssd)
+if echo "$info" | grep -qiE 'Case-sensitive APFS|File System Personality:[[:space:]]+APFSX'; then
+  echo "error: /Volumes/ssd is case-sensitive; format with diskutil eraseDisk APFS (not APFSX). A case-sensitive output base breaks mac-app-build xctest bundle loading." >&2
+  exit 1
+fi
+if ! echo "$info" | grep -qE 'File System Personality:[[:space:]]+APFS[[:space:]]*$'; then
+  echo "error: /Volumes/ssd must be case-insensitive APFS" >&2
+  echo "$info" | grep 'File System Personality' >&2
+  exit 1
+fi
 MONO_ROOT=/absolute/path/to/mono
 test -f "$MONO_ROOT/.ci.darwin.startup.bazelrc"
 servers=$(mktemp)
@@ -127,10 +161,22 @@ rm "$servers"
 test ! -e /Volumes/ssd/bazel/ci-output-bases
 mkdir /Volumes/ssd/bazel/ci-output-bases
 ditto /private/var/tmp/bazel_darwin_ci_output_base /Volumes/ssd/bazel/ci-output-bases
-diff -qr /private/var/tmp/bazel_darwin_ci_output_base /Volumes/ssd/bazel/ci-output-bases
+# Do not use diff -qr: it follows dangling Bazel convenience symlinks and exits 2.
+# -n dry-run, -c checksum, -i itemize (required: without it the dry-run is silent
+# even on a mismatch), -O omit directory mtimes. Compare without -g/-o: unprivileged
+# ditto cannot preserve group wheel inherited from /private/var/tmp, and the copy
+# is meant to be brianduff:staff. set -e aborts on a nonzero rsync exit; nonempty
+# itemized output also aborts before rm -rf.
+copy_diff=$(rsync -rlptDnciO --delete /private/var/tmp/bazel_darwin_ci_output_base/ /Volumes/ssd/bazel/ci-output-bases/)
+if [[ -n "$copy_diff" ]]; then
+  echo "$copy_diff" >&2
+  echo "error: output-base copy differs from source" >&2
+  exit 1
+fi
 sudo rm -rf /private/var/tmp/bazel_darwin_ci_output_base
 ln -s /Volumes/ssd/bazel/ci-output-bases /private/var/tmp/bazel_darwin_ci_output_base
 chown -h brianduff:staff /private/var/tmp/bazel_darwin_ci_output_base
+EOF
 ```
 
 `sudo rm -rf` is kept on the removal line because Bazel output bases contain read-only directories that an unprivileged `rm -rf` cannot unlink. Create the symlink as `brianduff` with no `sudo` (`/private/var/tmp` is world-writable with the sticky bit), then run `chown -h brianduff:staff` so the symlink's group is `staff` rather than `wheel` inherited from `/private/var/tmp` (`-h` updates the symlink itself rather than following it to the target; prefix with `sudo` if the symlink was created as `root`).
@@ -147,22 +193,58 @@ Both `ls -ld` and `stat` must show `brianduff` / `staff`, and `bazel info output
 
 **Troubleshooting:** If Bazel fails with `mkdir … (error: 13)` (`EACCES`), ownership on `/private/var/tmp/bazel_darwin_ci_output_base` or the SSD target directory is wrong (for example `root:wheel` from `sudo ln -s` or `sudo mkdir`). Fix it with `sudo chown -h brianduff:staff /private/var/tmp/bazel_darwin_ci_output_base` and `sudo chown -R brianduff:staff` on `/Volumes/build-storage/ci-output-bases` or `/Volumes/ssd/bazel/ci-output-bases`.
 
-On zakalwe, also log out other applications using the user's caches and migrate that root while the user session is quiescent. Use `/Volumes/ssd/bazel/Library-Caches` under the `brianduff`-owned parent; the volume root is not writable by `brianduff`. Run as `brianduff`:
+On zakalwe, also log out other applications using the user's caches and migrate that root while the user session is quiescent. Use `/Volumes/ssd/bazel/Library-Caches` under the `brianduff`-owned parent; the volume root is not writable by `brianduff`. Grant Full Disk Access to this session first (System Settings → Privacy & Security → Full Disk Access: Terminal, or the SSH wrapper if migrating over SSH). Without it, `ditto` and `rm -rf` abort on TCC-protected `com.apple.*` entries. Run under bash as `brianduff`:
 
 ```sh
+bash <<'EOF'
 set -eu
 test -d /Volumes/ssd/bazel
 test -w /Volumes/ssd/bazel
+info=$(diskutil info /Volumes/ssd)
+if echo "$info" | grep -qiE 'Case-sensitive APFS|File System Personality:[[:space:]]+APFSX'; then
+  echo "error: /Volumes/ssd is case-sensitive; format with diskutil eraseDisk APFS (not APFSX). macOS apps assume case-insensitive cache paths." >&2
+  exit 1
+fi
+if ! echo "$info" | grep -qE 'File System Personality:[[:space:]]+APFS[[:space:]]*$'; then
+  echo "error: /Volumes/ssd must be case-insensitive APFS" >&2
+  echo "$info" | grep 'File System Personality' >&2
+  exit 1
+fi
+# Probe a TCC-protected directory; Permission denied means Full Disk Access is missing.
+ls "$HOME/Library/Caches"/com.apple.* >/dev/null
 test ! -e /Volumes/ssd/bazel/Library-Caches
 ditto "$HOME/Library/Caches" /Volumes/ssd/bazel/Library-Caches
-diff -qr "$HOME/Library/Caches" /Volumes/ssd/bazel/Library-Caches
+# Same itemized dry-run as the output-base copy: -i is required, -O omits dir
+# mtimes, and -rlptD omits owner/group.
+copy_diff=$(rsync -rlptDnciO --delete "$HOME/Library/Caches/" /Volumes/ssd/bazel/Library-Caches/)
+if [[ -n "$copy_diff" ]]; then
+  echo "$copy_diff" >&2
+  echo "error: Library/Caches copy differs from source" >&2
+  exit 1
+fi
 rm -rf "$HOME/Library/Caches"
 ln -s /Volumes/ssd/bazel/Library-Caches "$HOME/Library/Caches"
+EOF
 ```
 
 Mount the external disk before starting jobs. On arbitrary, determinist and rascal verify `test -d /Volumes/build-storage/ci-output-bases`; on zakalwe verify `test -d /Volumes/ssd/bazel/ci-output-bases`. On every host verify `readlink /private/var/tmp/bazel_darwin_ci_output_base`. A disconnected disk must stop builds, not redirect writes internally. To roll back, drain again, replace the symlink with a `ditto` copy from external storage only after verifying enough internal capacity, then repeat the capacity gate. Do not remove the external copy until rollback verification succeeds.
 
-Acceptance: after migration and again after a normal build burst, `df -k /System/Volumes/Data` must show at least 64,000,000,000 bytes available on arbitrary/determinist/rascal or 68,000,000,000 on zakalwe (40 GB free + 4 GB temp + 2 GB per slot). Multiply `Available` KiB by 1024. Check with `diskutil apfs list` that the container agrees. Large hosts need 103 GB (75 + 4 + 24). Also verify external free space is at least 40 GB and `/Volumes/ssd` at least 15% free. Repeat inventory after sustained builds; these are capacity gates, not filesystem quotas. Keep the host paused if any gate fails. No space savings or production acceptance has been observed during this revision.
+Acceptance: after migration and again after a normal build burst, `df -k /System/Volumes/Data` must show at least 64,000,000,000 bytes available on arbitrary/determinist/rascal or 68,000,000,000 on zakalwe (40 GB free + 4 GB temp + 2 GB per slot). Multiply `Available` KiB by 1024. Check with `diskutil apfs list` that the container agrees. Large hosts need 103 GB (75 + 4 + 24). Also verify external free space is at least 40 GB and `/Volumes/ssd` at least 15% free. Repeat inventory after sustained builds; these are capacity gates, not filesystem quotas.
+
+Before resuming Buildkite agents, run the `//tools/boss/app-macos/...` tests locally against the relocated output base. That is the check that failed when the output base sat on case-sensitive `/Volumes/ssd`. The xctest bundle-load failure appears only when a bundle is loaded from this host's output base, so the tests must run here: `mac-app-build.sh` sets `CI_REMOTE_EXECUTION_ALLOWED=1`, and an inherited `CI_BAZEL_REMOTE_EXECUTOR` would send them to remote workers. Source `ci-env.sh` as that step does so the disk-cache GC cap is sized for this host; a bare `bazel --config=ci-darwin` uses the fleet-wide 3T cap. Run the block under bash with `set -euo pipefail`, matching `mac-app-build.sh`. Without `pipefail`, `_ci_run_bazel` runs `bazel ... 2>&1 | tee` and returns the `tee` status, so `bazel_verify_only test` can report success when the tests fail. In zsh, `BASH_SOURCE` is unset, so `ci-env.sh` sources `./fetch-boss-tags.sh` and then `exit 1`, closing the shell. `--nocache_test_results` re-runs the tests and leaves the build, disk, and remote caches intact. The filesystem under the output base is host state that is not part of the test's cache key — the same reason `ci-env.sh` does not answer its Linux sandbox drift check from the action cache. From a checkout whose Darwin CI startup rc points at `/private/var/tmp/bazel_darwin_ci_output_base` (now the symlink):
+
+```sh
+bash -c 'set -euo pipefail
+unset CI_BAZEL_REMOTE_EXECUTOR
+CI_REMOTE_EXECUTION_ALLOWED=1
+CI_BAZEL_VERIFY_ONLY=1
+source .buildkite/steps/ci-env.sh
+tools/boss/app-macos/scripts/stub-ghosttykit-xcframework.sh
+bazel_verify_only test --nocache_test_results --build_tests_only --test_output=errors \
+  //tools/boss/app-macos/...'
+```
+
+Confirm the Bazel summary has no `(cached) PASSED` lines before resuming agents. Keep the host paused if any gate fails, including this local `app-macos` run. As of 2026-12-06 no reclamation has been performed; these gates have not yet been passed on any host.
 
 ## Reproduce the read-only inventory
 
@@ -212,6 +294,6 @@ curl -fsS http://localhost:3000/api/v1/provisioning/alert-rules
 curl -fsS http://localhost:3000/api/prometheus/grafana/api/v1/rules
 ```
 
-The preview uses Grafana's evaluator without saving rules or sending notifications: healthy space, both threshold boundaries, low absolute space, low percentage, a healthy 40 GB quota with 23 GB available, quota exhaustion, zero space, failed scrape and missing filesystem metrics. Confirm the two disk rules appear after reload, and inspect each host/mount in Grafana. A warning on an already-full disk is expected; resolve the disk pressure, not the threshold. Missing metrics must alert rather than treating a healthy latency probe as proof of free space.
+The preview uses Grafana's evaluator without saving rules or sending notifications: healthy space, both threshold boundaries, low absolute space, low percentage, a healthy 40 GB quota with 23 GB available, a 40 GiB quota of the same shape, quota exhaustion, zero space, failed scrape and missing filesystem metrics. Confirm the two disk rules appear after reload, and inspect each host/mount in Grafana. A warning on an already-full disk is expected; resolve the disk pressure, not the threshold. Missing metrics must alert rather than treating a healthy latency probe as proof of free space.
 
-The absolute 40 GB threshold applies only above 40 GB volume capacity; all watched volumes retain the 15% threshold. Data volumes keep both thresholds. Quota reporting is covered by fixtures, not a new live host observation.
+The absolute 40 GB threshold applies to `/System/Volumes/Data` and `/Volumes/build-storage`, and only when reported size is above 100 GB — well clear of a 40 GB (40e9) or 40 GiB (42949672960) quota. All watched volumes retain the 15% threshold. `/Volumes/ssd` is percent-only, so a healthy quota with 23 GB available does not warn. Quota reporting is covered by fixtures, including a 40 GiB size, not a live host observation.
