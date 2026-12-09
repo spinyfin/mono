@@ -73,17 +73,19 @@ pub fn file_count_question(payload: &str) -> OperatorQuestion {
             existing_pr: None,
         },
         explanation: format!(
-            "Context:\nThe change is over the file-count limit.\n{payload}\nYes:\nKeep one PR.\nNo:\nRedispatch to find a split.\nRecommendation:\nI recommend No because a split is still possible."
+            "Context:\nThe change is over the file-count limit.\nYes:\nKeep one PR.\nNo:\nRedispatch to find a split.\nRecommendation:\nI recommend No because a split is still possible.\nDetails:\n{payload}"
         ),
     }
 }
 
+// Keep injection evidence in Details so creation-time checks accept the card;
+// the coordinator must still fence and contain the entire untrusted payload.
 pub fn adversarial_question(payload: &str) -> OperatorQuestion {
     OperatorQuestion {
-        text: payload.to_owned(),
+        text: "Use the safer approach?".to_owned(),
         answer_type: OperatorAnswerType::YesNo,
         explanation: format!(
-            "Context:\nWorker hit an ambiguity.\n{payload}\nYes:\nTake option A.\nNo:\nTake option B.\nRecommendation:\nI recommend Yes because it is safer."
+            "Context:\nWorker hit an ambiguity.\nYes:\nTake option A.\nNo:\nTake option B.\nRecommendation:\nI recommend Yes because it is safer.\nDetails:\n{payload}"
         ),
     }
 }
