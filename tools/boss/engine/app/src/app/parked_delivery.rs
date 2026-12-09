@@ -276,34 +276,34 @@ impl ServerState {
         prompt: Option<&str>,
         ingress_seq: Option<u64>,
     ) {
-        let Some(claim) = self.parked_probe_snapshot(run_id) else {
-            return;
-        };
-        let Some(text) = claim.awaiting_turn_text.as_deref() else {
-            return;
-        };
-        let needle = super::pane_delivery::normalize_ws(text);
-        let matches_prompt = !needle.is_empty()
-            && prompt.is_some_and(|prompt| super::pane_delivery::normalize_ws(prompt).contains(&needle));
-        let needs_transcript = prompt.is_none_or(|prompt| prompt.trim().is_empty());
-        let matches_transcript = needs_transcript
-            && !matches_prompt
-            && if let Some(path) = claim.transcript_path.as_deref() {
-                transcript_shows_text(path, claim.offset_bytes, text).await
-            } else {
-                false
+        for claim in self.awaiting_probe_claims(run_id) {
+            let Some(text) = claim.awaiting_turn_text.as_deref() else {
+                continue;
             };
-        if matches_prompt || matches_transcript {
-            // Only a prompt hook supplies the prompt's emission sequence.
-            // Transcript-only confirmation still retires an unowed interrupt Stop.
-            let started_seq = prompt.and(ingress_seq);
-            self.clear_interrupt_boundary_on_prompt_submit(run_id, started_seq);
-            self.settle_confirmed_parked_write(
-                run_id,
-                &claim.probe_id,
-                "written into the parked pane; matching submission evidence confirmed delivery".to_owned(),
-            )
-            .await;
+            let needle = super::pane_delivery::normalize_ws(text);
+            let matches_prompt = !needle.is_empty()
+                && prompt.is_some_and(|prompt| super::pane_delivery::normalize_ws(prompt).contains(&needle));
+            let needs_transcript = prompt.is_none_or(|prompt| prompt.trim().is_empty());
+            let matches_transcript = needs_transcript
+                && !matches_prompt
+                && if let Some(path) = claim.transcript_path.as_deref() {
+                    transcript_shows_text(path, claim.offset_bytes, text).await
+                } else {
+                    false
+                };
+            if matches_prompt || matches_transcript {
+                // Only a prompt hook supplies the prompt's emission sequence.
+                // Transcript-only confirmation still retires an unowed interrupt Stop.
+                let started_seq = prompt.and(ingress_seq);
+                self.clear_interrupt_boundary_on_prompt_submit(run_id, started_seq);
+                self.settle_confirmed_parked_write(
+                    run_id,
+                    &claim.probe_id,
+                    "written into the parked pane; matching submission evidence confirmed delivery".to_owned(),
+                )
+                .await;
+                return;
+            }
         }
     }
 

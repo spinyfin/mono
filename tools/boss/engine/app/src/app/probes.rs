@@ -356,8 +356,80 @@ pub(super) struct ReleasedReservation {
     pub(super) deferred_completion: bool,
 }
 
+fn claim_is_terminal(records: &HashMap<String, ProbeRecord>, probe_id: &str) -> bool {
+    records.get(probe_id).is_some_and(|record| record.state.is_terminal())
+}
+
+/// Drop terminal entries from a predecessor chain so a dead nested claim
+/// cannot become the run's top slot again.
+fn strip_terminal_claim_links(
+    mut claim: Box<InFlightProbe>,
+    records: &HashMap<String, ProbeRecord>,
+) -> Option<Box<InFlightProbe>> {
+    claim.previous_reply = claim
+        .previous_reply
+        .and_then(|previous| strip_terminal_claim_links(previous, records));
+    if claim_is_terminal(records, &claim.probe_id) {
+        claim.previous_reply
+    } else {
+        Some(claim)
+    }
+}
+
+fn restore_live_predecessor(
+    claims: &mut HashMap<String, InFlightProbe>,
+    records: &HashMap<String, ProbeRecord>,
+    run_id: &str,
+    previous: Option<Box<InFlightProbe>>,
+) {
+    if let Some(claim) = previous.and_then(|claim| strip_terminal_claim_links(claim, records)) {
+        claims.insert(run_id.to_owned(), *claim);
+    }
+}
+
+fn find_awaiting_in_chain_mut<'a>(claim: &'a mut InFlightProbe, probe_id: &str) -> Option<&'a mut InFlightProbe> {
+    let mut current = Some(claim);
+    while let Some(entry) = current {
+        if entry.probe_id == probe_id && entry.awaiting_turn_start {
+            return Some(entry);
+        }
+        current = entry.previous_reply.as_deref_mut();
+    }
+    None
+}
+
+/// Unlink `probe_id` from anywhere in the run's claim chain, the way
+/// [`ServerState::finish_previous_probe_reply`] walks predecessors, and never
+/// restore a terminal entry as the top claim.
+pub(super) fn unlink_probe_from_claim_chain(
+    claims: &mut HashMap<String, InFlightProbe>,
+    records: &HashMap<String, ProbeRecord>,
+    run_id: &str,
+    probe_id: &str,
+) -> Option<InFlightProbe> {
+    let mut claim = claims.remove(run_id)?;
+    if claim.probe_id == probe_id {
+        restore_live_predecessor(claims, records, run_id, claim.previous_reply.take());
+        return Some(claim);
+    }
+    let mut link = &mut claim.previous_reply;
+    let mut taken = None;
+    while link.is_some() {
+        if link.as_ref().is_some_and(|reply| reply.probe_id == probe_id) {
+            let mut reply = link.take().expect("reply link was present");
+            *link = reply.previous_reply.take();
+            taken = Some(*reply);
+            break;
+        }
+        link = &mut link.as_mut().expect("reply link was present").previous_reply;
+    }
+    restore_live_predecessor(claims, records, run_id, Some(Box::new(claim)));
+    taken
+}
+
 fn take_matching_in_flight_claim(
     claims: &mut HashMap<String, InFlightProbe>,
+    records: &HashMap<String, ProbeRecord>,
     run_id: &str,
     probe_id: &str,
 ) -> Option<InFlightProbe> {
@@ -365,9 +437,7 @@ fn take_matching_in_flight_claim(
         return None;
     }
     let mut claim = claims.remove(run_id)?;
-    if let Some(previous) = claim.previous_reply.take() {
-        claims.insert(run_id.to_owned(), *previous);
-    }
+    restore_live_predecessor(claims, records, run_id, claim.previous_reply.take());
     Some(claim)
 }
 
@@ -619,7 +689,7 @@ impl ServerState {
         }
     }
 
-    /// Snapshot only the claim still awaiting evidence for its own text.
+    /// Snapshot only the top claim still awaiting evidence for its own text.
     pub(super) fn parked_probe_snapshot(&self, run_id: &str) -> Option<InFlightProbe> {
         self.in_flight_probes
             .lock()
@@ -627,6 +697,21 @@ impl ServerState {
             .get(run_id)
             .filter(|claim| claim.awaiting_turn_start)
             .cloned()
+    }
+
+    /// Every claim in the run's chain that still awaits submission evidence,
+    /// top first, so a nested buffered notice can match its own prompt.
+    pub(super) fn awaiting_probe_claims(&self, run_id: &str) -> Vec<InFlightProbe> {
+        let claims = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
+        let mut out = Vec::new();
+        let mut current = claims.get(run_id);
+        while let Some(claim) = current {
+            if claim.awaiting_turn_start {
+                out.push(claim.clone());
+            }
+            current = claim.previous_reply.as_deref();
+        }
+        out
     }
 
     /// Record that a turn boundary arrived while `run_id`'s claim awaited
@@ -662,40 +747,39 @@ impl ServerState {
     ) -> Option<bool> {
         let (settled_state, stop_seen) = {
             let mut claims = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
-            let claim = claims
-                .get_mut(run_id)
-                .filter(|claim| claim.probe_id == probe_id && claim.awaiting_turn_start)?;
             let mut records = self.probe_lifecycle.lock().expect("probe_lifecycle mutex poisoned");
-            let record = records.get_mut(probe_id).filter(|record| {
-                matches!(
-                    record.state,
-                    ProbeDeliveryState::Injected | ProbeDeliveryState::Consumed | ProbeDeliveryState::Buffered
-                )
-            })?;
-            claim.awaiting_turn_start = false;
-            if confirmed {
-                claim.interrupt_boundary_pending = false;
-            }
-            let stop_seen = !claim.writing_after_interrupt && std::mem::take(&mut claim.stop_seen_while_awaiting);
-            record.state = if confirmed {
-                ProbeDeliveryState::Consumed
-            } else {
-                ProbeDeliveryState::Unconfirmed
-            };
-            record.submitted = Some(true);
-            record.resumed = Some(if confirmed {
-                ProbeResumeEvidence::Confirmed
-            } else {
-                ProbeResumeEvidence::Unconfirmed
-            });
-            record.detail = Some(detail);
-            let settled_state = record.state;
-            drop(records);
-            if !confirmed {
-                let previous = claims.remove(run_id).and_then(|claim| claim.previous_reply);
-                if let Some(previous) = previous {
-                    claims.insert(run_id.to_owned(), *previous);
+            let outcome = {
+                let claim = claims
+                    .get_mut(run_id)
+                    .and_then(|claim| find_awaiting_in_chain_mut(claim, probe_id))?;
+                let record = records.get_mut(probe_id).filter(|record| {
+                    matches!(
+                        record.state,
+                        ProbeDeliveryState::Injected | ProbeDeliveryState::Consumed | ProbeDeliveryState::Buffered
+                    )
+                })?;
+                claim.awaiting_turn_start = false;
+                if confirmed {
+                    claim.interrupt_boundary_pending = false;
                 }
+                let stop_seen = !claim.writing_after_interrupt && std::mem::take(&mut claim.stop_seen_while_awaiting);
+                record.state = if confirmed {
+                    ProbeDeliveryState::Consumed
+                } else {
+                    ProbeDeliveryState::Unconfirmed
+                };
+                record.submitted = Some(true);
+                record.resumed = Some(if confirmed {
+                    ProbeResumeEvidence::Confirmed
+                } else {
+                    ProbeResumeEvidence::Unconfirmed
+                });
+                record.detail = Some(detail);
+                Some((record.state, stop_seen))
+            };
+            let (settled_state, stop_seen) = outcome?;
+            if !confirmed {
+                unlink_probe_from_claim_chain(&mut claims, &records, run_id, probe_id);
             }
             (settled_state, stop_seen)
         };
@@ -731,11 +815,15 @@ impl ServerState {
     /// Whether `run_id`'s claim on `probe_id` is a parked write still owing
     /// evidence of a turn.
     pub(super) fn probe_awaiting_turn_start(&self, run_id: &str, probe_id: &str) -> bool {
-        self.in_flight_probes
-            .lock()
-            .expect("in_flight_probes mutex poisoned")
-            .get(run_id)
-            .is_some_and(|entry| entry.probe_id == probe_id && entry.awaiting_turn_start)
+        let claims = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
+        let mut current = claims.get(run_id);
+        while let Some(entry) = current {
+            if entry.probe_id == probe_id {
+                return entry.awaiting_turn_start;
+            }
+            current = entry.previous_reply.as_deref();
+        }
+        false
     }
 
     /// The transcript snapshot taken when `probe_id` claimed `run_id`'s
@@ -1318,6 +1406,26 @@ impl ServerState {
             .contains_key(run_id)
     }
 
+    /// Start (or refresh) the active delivery budget once `probe` claims the
+    /// delivery slot, bounded by its overall acceptance lifetime. Returns a
+    /// tighter deadline to watch when the active budget expires earlier than
+    /// the watcher scheduled at acceptance (e.g. a non-interrupting probe with
+    /// a longer queue wait budget that is now actively being delivered).
+    fn refresh_reserved_probe_deadline(&self, probe: &mut PendingProbe) -> Option<tokio::time::Instant> {
+        let now = tokio::time::Instant::now();
+        let mut records = self.probe_lifecycle.lock().expect("probe_lifecycle mutex poisoned");
+        let record = records.get_mut(&probe.probe_id)?;
+        let previous_deadline = record.deadline.unwrap_or(probe.deadline);
+        let max_deadline = record
+            .max_deadline
+            .unwrap_or(now + super::probe_deadline::PROBE_MAX_DELIVERY_LIFETIME);
+        let refreshed = (now + super::probe_deadline::PROBE_DELIVERY_TIMEOUT).min(max_deadline);
+        record.deadline = Some(refreshed);
+        record.deadline_budget = Some(super::probe_deadline::PROBE_DELIVERY_TIMEOUT);
+        probe.deadline = refreshed;
+        (refreshed < previous_deadline).then_some(refreshed)
+    }
+
     /// Claim the next queued probe for `run_id` **and** the run's single
     /// in-flight slot in one atomic step, or return `None` if either is
     /// unavailable.
@@ -1339,28 +1447,8 @@ impl ServerState {
     /// Release the claim with [`Self::release_probe_reservation`] if the
     /// write cannot be completed.
     ///
-    /// Lock order is `in_flight_probes` → `pending_probes`; no other path
-    /// holds both, so there is nothing to deadlock against.
-    /// Start (or refresh) the active delivery budget once `probe` claims the
-    /// delivery slot, bounded by its overall acceptance lifetime. Returns a
-    /// tighter deadline to watch when the active budget expires earlier than
-    /// the watcher scheduled at acceptance (e.g. a non-interrupting probe with
-    /// a longer queue wait budget that is now actively being delivered).
-    fn refresh_reserved_probe_deadline(&self, probe: &mut PendingProbe) -> Option<tokio::time::Instant> {
-        let now = tokio::time::Instant::now();
-        let mut records = self.probe_lifecycle.lock().expect("probe_lifecycle mutex poisoned");
-        let record = records.get_mut(&probe.probe_id)?;
-        let previous_deadline = record.deadline.unwrap_or(probe.deadline);
-        let max_deadline = record
-            .max_deadline
-            .unwrap_or(now + super::probe_deadline::PROBE_MAX_DELIVERY_LIFETIME);
-        let refreshed = (now + super::probe_deadline::PROBE_DELIVERY_TIMEOUT).min(max_deadline);
-        record.deadline = Some(refreshed);
-        record.deadline_budget = Some(super::probe_deadline::PROBE_DELIVERY_TIMEOUT);
-        probe.deadline = refreshed;
-        (refreshed < previous_deadline).then_some(refreshed)
-    }
-
+    /// Lock order is `in_flight_probes` → `pending_probes` →
+    /// `probe_lifecycle`, including the deadline refresh while reserving.
     pub(super) fn try_reserve_probe_for_delivery(
         &self,
         run_id: &str,
@@ -1415,8 +1503,9 @@ impl ServerState {
     /// A slot held by an already-*submitted* probe (one that only awaits its
     /// reply at the next boundary) does not block this claim: the interrupt
     /// owns the delivery slot while the earlier reply snapshot is retained. A slot
-    /// held by a probe still `Queued`/`Injected`/`Buffered` does block it, which is what
-    /// keeps a write in progress from being delivered twice.
+    /// held by a probe still `Queued`/`Injected` does block it, keeping an active
+    /// write from being delivered twice. An interrupting request may also take
+    /// over a `Buffered` holder; that notice still requires receipt evidence.
     ///
     /// That displacement is reserved for a delivery somebody asked for. An
     /// engine-originated probe ([`ProbeOrigin::is_engine_originated`]) is
@@ -1576,8 +1665,10 @@ impl ServerState {
         // blocked on `in_flight_probes` cannot observe an empty slot with
         // the waiting notice still unmerged.
         let mut pending = self.pending_probes.lock().expect("pending_probes mutex poisoned");
-        let deferred_completion = take_matching_in_flight_claim(&mut in_flight, run_id, &probe.probe_id)
+        let records = self.probe_lifecycle.lock().expect("probe_lifecycle mutex poisoned");
+        let deferred_completion = take_matching_in_flight_claim(&mut in_flight, &records, run_id, &probe.probe_id)
             .is_some_and(|claim| claim.deferred_completion);
+        drop(records);
         let outcome = if !self.run_can_take_queued_probes(run_id) {
             tracing::warn!(
                 run_id,
@@ -1614,8 +1705,10 @@ impl ServerState {
     ) -> bool {
         let mut in_flight = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
         let mut pending = self.pending_probes.lock().expect("pending_probes mutex poisoned");
-        let deferred_completion = take_matching_in_flight_claim(&mut in_flight, run_id, failed_probe_id)
+        let records = self.probe_lifecycle.lock().expect("probe_lifecycle mutex poisoned");
+        let deferred_completion = take_matching_in_flight_claim(&mut in_flight, &records, run_id, failed_probe_id)
             .is_some_and(|claim| claim.deferred_completion);
+        drop(records);
         if !self.run_can_take_queued_probes(run_id) {
             return deferred_completion;
         }
@@ -2047,10 +2140,9 @@ impl ServerState {
     #[cfg(test)]
     pub(super) fn take_in_flight_probe(&self, run_id: &str) -> Option<InFlightProbe> {
         let mut claims = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
+        let records = self.probe_lifecycle.lock().expect("probe_lifecycle mutex poisoned");
         let mut claim = claims.remove(run_id)?;
-        if let Some(previous) = claim.previous_reply.take() {
-            claims.insert(run_id.to_owned(), *previous);
-        }
+        restore_live_predecessor(&mut claims, &records, run_id, claim.previous_reply.take());
         Some(claim)
     }
 
@@ -2094,7 +2186,7 @@ impl ServerState {
         if !eligible(claims.get(run_id)?, records.get(probe_id)?.state) {
             return None;
         }
-        take_matching_in_flight_claim(&mut claims, run_id, probe_id)
+        take_matching_in_flight_claim(&mut claims, &records, run_id, probe_id)
     }
 
     /// Settle displaced reply contracts only after a confirmed interrupt.
@@ -2111,9 +2203,13 @@ impl ServerState {
                 && record.state != ProbeDeliveryState::Replied
             {
                 let was_buffered = record.state == ProbeDeliveryState::Buffered;
-                record.state = ProbeDeliveryState::Orphaned;
+                record.state = if was_buffered {
+                    ProbeDeliveryState::Unconfirmed
+                } else {
+                    ProbeDeliveryState::Orphaned
+                };
                 record.detail = Some(if was_buffered {
-                    format!("buffered input displaced by interrupting probe {probe_id}")
+                    format!("buffered input may survive interrupting probe {probe_id}; receipt is unconfirmed")
                 } else {
                     format!("reply turn interrupted by probe {probe_id}")
                 });
@@ -2134,12 +2230,13 @@ impl ServerState {
         ids
     }
 
-    /// Lease an earlier snapshot for reading, retaining it so interrupt settlement can find it.
+    /// Lease an earlier snapshot only after its own prompt receipt is confirmed.
+    /// Keep an awaiting buffered notice owned until its bounded lifecycle settles it.
     pub(super) fn take_previous_probe_reply(&self, run_id: &str) -> Option<InFlightProbe> {
         let mut claims = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
         let mut previous = claims.get_mut(run_id)?.previous_reply.as_deref_mut();
         while let Some(reply) = previous {
-            if !reply.reply_reading {
+            if !reply.reply_reading && !reply.awaiting_turn_start {
                 reply.reply_reading = true;
                 return Some(reply.clone());
             }
@@ -2154,7 +2251,7 @@ impl ServerState {
         let claims = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
         let mut reply = claims.get(run_id);
         while let Some(entry) = reply {
-            if entry.probe_id == probe_id && entry.reply_reading {
+            if entry.probe_id == probe_id && entry.reply_reading && !entry.awaiting_turn_start {
                 self.set_probe_lifecycle(probe_id, ProbeDeliveryState::Replied);
                 return true;
             }
@@ -2166,14 +2263,13 @@ impl ServerState {
     /// Complete a leased read without resurrecting a reply settled by an interrupt.
     pub(super) fn finish_previous_probe_reply(&self, run_id: &str, probe_id: &str, replied: bool) {
         let mut claims = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
+        let records = self.probe_lifecycle.lock().expect("probe_lifecycle mutex poisoned");
         let Some(mut claim) = claims.remove(run_id) else {
             return;
         };
         if claim.probe_id == probe_id {
             if replied {
-                if let Some(previous) = claim.previous_reply.take() {
-                    claims.insert(run_id.to_owned(), *previous);
-                }
+                restore_live_predecessor(&mut claims, &records, run_id, claim.previous_reply.take());
                 return;
             }
             claim.reply_reading = false;
@@ -2193,7 +2289,7 @@ impl ServerState {
                 link = &mut link.as_mut().expect("reply link was present").previous_reply;
             }
         }
-        claims.insert(run_id.to_owned(), claim);
+        restore_live_predecessor(&mut claims, &records, run_id, Some(Box::new(claim)));
     }
 
     /// Record `probe_id`'s current delivery stage. Call sites drive

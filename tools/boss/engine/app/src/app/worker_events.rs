@@ -1719,6 +1719,16 @@ pub(super) async fn dispatch_post_hoc_interception_on_post_tool_use(
     }
 }
 
+/// Whether the current `(activity, driver)` posture blocks dispatching the next
+/// queued probe. A non-interrupting probe requires a write-permitting posture;
+/// an interrupting probe can still proceed against a `Working` pane by running
+/// the driver's interrupt plan first.
+fn posture_blocks_probe(server_state: &ServerState, run_id: &str, slot_id: u8, posture: PaneInputPosture) -> bool {
+    !posture.permits_write()
+        && !(server_state.next_probe_interrupts(run_id)
+            && server_state.pane_typed_input_activity(slot_id) == Some(boss_protocol::WorkerActivity::Working))
+}
+
 /// On the driver's turn boundary, pop a pending probe for the run (if
 /// any) and type the text into the worker's pane via tmux `send-keys`.
 /// The injection arrives at the pane just as the worker becomes idle, so
@@ -1753,16 +1763,6 @@ pub(super) async fn dispatch_post_hoc_interception_on_post_tool_use(
 /// was queued and could not be delivered", which are different bugs. The
 /// returned [`ProbeDispatchOutcome`] names the branch taken so tests can
 /// assert on it without scraping log output.
-/// Whether the current `(activity, driver)` posture blocks dispatching the next
-/// queued probe. A non-interrupting probe requires a write-permitting posture;
-/// an interrupting probe can still proceed against a `Working` pane by running
-/// the driver's interrupt plan first.
-fn posture_blocks_probe(server_state: &ServerState, run_id: &str, slot_id: u8, posture: PaneInputPosture) -> bool {
-    !posture.permits_write()
-        && !(server_state.next_probe_interrupts(run_id)
-            && server_state.pane_typed_input_activity(slot_id) == Some(boss_protocol::WorkerActivity::Working))
-}
-
 pub(super) async fn dispatch_probe_on_stop(
     server_state: &Arc<ServerState>,
     incoming: &boss_engine_runtime::events_socket::IncomingHookEvent,

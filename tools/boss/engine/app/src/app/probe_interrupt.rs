@@ -219,6 +219,45 @@ pub(super) fn reserved_interrupt_task(
     })
 }
 
+/// The acceptance deadline applies until the first key is handed to the transport.
+/// After that, confirmation has an independent bound and the claim stays owned.
+pub(super) struct InterruptBudget<'a> {
+    pub probe_id: &'a str,
+    pub deadline: tokio::time::Instant,
+    pub minimum_window: Duration,
+    pub started: std::sync::atomic::AtomicBool,
+    pub key_started: tokio::sync::Notify,
+}
+
+impl InterruptBudget<'_> {
+    fn confirmation_window(&self) -> Duration {
+        self.minimum_window + Duration::from_secs(5)
+    }
+
+    pub fn started(&self) -> bool {
+        self.started.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn permit_key(&self, server: &ServerState) -> bool {
+        if self.started() {
+            return true;
+        }
+        let now = tokio::time::Instant::now();
+        if self.deadline.saturating_duration_since(now) < self.minimum_window {
+            return false;
+        }
+        // Mark before handing the key to the asynchronous transport: cancellation
+        // cannot tell whether an in-flight send has already reached the pane.
+        self.started.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.extend_probe_deadline(
+            self.probe_id,
+            now + self.confirmation_window() + POST_INTERRUPT_WRITE_BUDGET,
+        );
+        self.key_started.notify_one();
+        true
+    }
+}
+
 /// Complete an interrupting delivery even when a boundary dispatcher won the claim.
 pub(super) async fn deliver_reserved_probe_interrupting(
     server_state: &ServerState,
@@ -238,27 +277,56 @@ pub(super) async fn deliver_reserved_probe_interrupting(
     }
     server_state.mark_in_flight_probe_interrupting(run_id, &probe_id);
 
-    let (interrupt, attempts) =
-        match tokio::time::timeout_at(deadline, interrupt_and_confirm(server_state, run_id, slot_id, deadline)).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(failure)) if failure.deadline_exceeded => {
-                return InterruptingDelivery {
-                    state: server_state.expire_probe_after_operation(run_id, &probe_id).await,
-                    interrupt: ProbeInterruptOutcome::DeadlineExceeded,
-                    attempts: failure.attempts,
-                    detail: server_state.probe_record(&probe_id).and_then(|record| record.detail),
-                };
+    let budget = InterruptBudget {
+        probe_id: &probe_id,
+        deadline,
+        minimum_window: server_state
+            .interrupt_plan_for_run(run_id)
+            .map_or(Duration::from_secs(30), |plan| {
+                plan.worst_case_duration() + Duration::from_secs(1)
+            }),
+        started: std::sync::atomic::AtomicBool::new(false),
+        key_started: tokio::sync::Notify::new(),
+    };
+    let confirmation = interrupt_and_confirm(server_state, run_id, slot_id, &budget);
+    tokio::pin!(confirmation);
+    let result = tokio::select! {
+        result = &mut confirmation => Some(result),
+        () = budget.key_started.notified() => {
+            tokio::time::timeout(budget.confirmation_window(), &mut confirmation).await.ok()
+        }
+        () = tokio::time::sleep_until(deadline) => {
+            if budget.started() {
+                tokio::time::timeout(budget.confirmation_window(), &mut confirmation).await.ok()
+            } else {
+                None
             }
-            Ok(Err(failure)) => return settle_interrupt_failure(server_state, run_id, probe, failure).await,
-            Err(_) => {
-                return InterruptingDelivery {
-                    state: server_state.expire_probe_after_operation(run_id, &probe_id).await,
-                    interrupt: ProbeInterruptOutcome::DeadlineExceeded,
-                    attempts: 0,
-                    detail: server_state.probe_record(&probe_id).and_then(|record| record.detail),
-                };
+        }
+    };
+    let (interrupt, attempts) = match result {
+        Some(Ok(result)) => result,
+        Some(Err(failure)) if !failure.deadline_exceeded => {
+            return settle_interrupt_failure(server_state, run_id, probe, failure).await;
+        }
+        _ => {
+            // Native cancellation closes admission before its pane capture.
+            // If the acceptance deadline wins before a key, reopen that fence.
+            if !budget.started()
+                && let Some(control) = server_state.boundary_control_for_run(run_id)
+                && let Err(error) = control.abort_interrupt()
+            {
+                server_state
+                    .fail_native_control(run_id, &format!("could not cancel unstarted interrupt: {error}"))
+                    .await;
             }
-        };
+            return InterruptingDelivery {
+                state: server_state.expire_probe_after_operation(run_id, &probe_id).await,
+                interrupt: ProbeInterruptOutcome::DeadlineExceeded,
+                attempts: u8::from(budget.started()),
+                detail: server_state.probe_record(&probe_id).and_then(|record| record.detail),
+            };
+        }
+    };
 
     if interrupt == ProbeInterruptOutcome::NotNeeded {
         server_state.clear_in_flight_probe_interrupt_boundary_pending(run_id, &probe_id);
@@ -266,6 +334,10 @@ pub(super) async fn deliver_reserved_probe_interrupting(
 
     if interrupt == ProbeInterruptOutcome::Interrupted {
         for displaced in server_state.settle_interrupted_probe_reply(run_id, &probe_id) {
+            let reason = server_state
+                .probe_record(&displaced)
+                .and_then(|record| record.detail)
+                .unwrap_or_else(|| format!("reply turn interrupted by probe {probe_id}"));
             server_state
                 .topic_broker
                 .publish(
@@ -273,7 +345,7 @@ pub(super) async fn deliver_reserved_probe_interrupting(
                     FrontendEventEnvelope::push(FrontendEvent::ProbeDeliveryEscalated {
                         run_id: run_id.to_owned(),
                         probe_id: displaced,
-                        reason: format!("reply turn interrupted by probe {probe_id}"),
+                        reason,
                     }),
                 )
                 .await;
@@ -284,7 +356,7 @@ pub(super) async fn deliver_reserved_probe_interrupting(
     // own bounded budget so a tight acceptance deadline cannot leave the worker
     // interrupted with no message, while still bounding a stuck write.
     let write_deadline = if interrupt == ProbeInterruptOutcome::Interrupted {
-        let write_deadline = deadline.max(tokio::time::Instant::now() + POST_INTERRUPT_WRITE_BUDGET);
+        let write_deadline = tokio::time::Instant::now() + POST_INTERRUPT_WRITE_BUDGET;
         server_state.extend_probe_deadline(&probe_id, write_deadline);
         write_deadline
     } else {
@@ -350,7 +422,7 @@ async fn interrupt_and_confirm(
     server_state: &ServerState,
     run_id: &str,
     slot_id: u8,
-    deadline: tokio::time::Instant,
+    budget: &InterruptBudget<'_>,
 ) -> Result<(ProbeInterruptOutcome, u8), InterruptFailure> {
     if let Some(control) = server_state.boundary_control_for_run(run_id) {
         refuse_if_write_transport_not_ready(server_state, run_id)?;
@@ -358,9 +430,11 @@ async fn interrupt_and_confirm(
             .pane_input_driver(run_id)
             .ok()
             .and_then(|d| d.interrupt_plan())
-            .map_or(Duration::ZERO, |p| p.confirm_window);
+            .map_or(budget.minimum_window, |p| {
+                p.worst_case_duration() + Duration::from_secs(1)
+            });
         let settled = control.interrupt_settled().unwrap_or(false);
-        if !settled && deadline.saturating_duration_since(tokio::time::Instant::now()) < min_window {
+        if !settled && budget.deadline.saturating_duration_since(tokio::time::Instant::now()) < min_window {
             return Err(InterruptFailure {
                 outcome: ProbeInterruptOutcome::DeadlineExceeded,
                 attempts: 0,
@@ -370,7 +444,7 @@ async fn interrupt_and_confirm(
             });
         }
         return server_state
-            .interrupt_at_native_boundary(run_id, control.as_ref())
+            .interrupt_at_native_boundary_with_budget(run_id, control.as_ref(), Some(budget))
             .await
             .map(|(_, attempts)| {
                 (
@@ -391,7 +465,7 @@ async fn interrupt_and_confirm(
                     .map_or(0, |p| p.max_attempts),
                 detail: error.to_string(),
                 worker_gone: false,
-                deadline_exceeded: false,
+                deadline_exceeded: matches!(error, super::pane_ops::InterruptPaneError::DeadlineExceeded),
             });
     }
     match server_state.pane_typed_input_activity(slot_id) {
@@ -498,24 +572,27 @@ async fn interrupt_and_confirm(
         }
 
         // Do not send Escape if there is not enough remaining budget to wait
-        // out even this attempt's confirm window: interrupting only to cancel
+        // out the full interrupt plan and transport margin: interrupting only to cancel
         // before writing leaves the worker cut short with no message.
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining < plan.confirm_window {
+        let remaining = budget.deadline.saturating_duration_since(tokio::time::Instant::now());
+        if !budget.started() && remaining < budget.minimum_window {
             return Err(InterruptFailure {
                 outcome: ProbeInterruptOutcome::DeadlineExceeded,
                 attempts,
                 detail: format!(
                     "only {:?} remained before the delivery deadline (need at least {:?} to confirm an \
                      interrupt); did not interrupt the worker's turn",
-                    remaining, plan.confirm_window,
+                    remaining, budget.minimum_window,
                 ),
                 worker_gone: false,
                 deadline_exceeded: true,
             });
         }
 
-        if let Err(err) = server_state.deliver_interrupt_gesture(run_id, Some(&plan)).await {
+        if let Err(err) = server_state
+            .deliver_interrupt_gesture_with_budget(run_id, Some(&plan), Some(budget))
+            .await
+        {
             let worker_gone = matches!(err, super::pane_ops::InterruptPaneError::UnknownRun);
             return Err(InterruptFailure {
                 outcome: if worker_gone {
@@ -526,7 +603,7 @@ async fn interrupt_and_confirm(
                 attempts,
                 detail: format!("the interrupt keystroke could not be delivered to the worker's pane: {err}"),
                 worker_gone,
-                deadline_exceeded: false,
+                deadline_exceeded: matches!(err, super::pane_ops::InterruptPaneError::DeadlineExceeded),
             });
         }
         attempts = attempt;

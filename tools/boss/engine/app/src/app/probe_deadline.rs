@@ -120,14 +120,8 @@ impl ServerState {
                     pending.remove(run_id);
                 }
             }
-            if claims.get(run_id).is_some_and(|claim| claim.probe_id == probe_id) {
-                let previous = claims.remove(run_id).and_then(|claim| {
-                    deferred_completion = claim.deferred_completion;
-                    claim.previous_reply
-                });
-                if let Some(previous) = previous {
-                    claims.insert(run_id.to_owned(), *previous);
-                }
+            if let Some(taken) = super::probes::unlink_probe_from_claim_chain(&mut claims, &records, run_id, probe_id) {
+                deferred_completion = taken.deferred_completion && !claims.contains_key(run_id);
             }
         }
         self.probe_worker_signal_resolution

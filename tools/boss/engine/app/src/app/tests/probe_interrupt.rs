@@ -1410,7 +1410,7 @@ async fn pane_text_uses_recorded_launch_stamp_over_live_policy() {
 /// `resumed=unconfirmed` until real receipt evidence arrives or the watch /
 /// deadline settles it.
 #[tokio::test(start_paused = true)]
-async fn interrupting_a_busy_worker_reports_delivered_without_a_prompt_submit_hook() {
+async fn interrupting_a_busy_worker_stays_injected_without_a_prompt_submit_hook() {
     let (server_state, _dir) = test_server_state();
     let run_id = register_working_worker_with_driver(&server_state, 19, Some("grok"));
     let runner = tmux_hosted(&server_state, &run_id, 19);
@@ -1907,6 +1907,34 @@ async fn confirmed_second_interrupt_settles_displaced_reply() {
     assert_eq!(state.in_flight_probe_id(&run), Some(second));
 }
 
+#[tokio::test(start_paused = true)]
+async fn confirmed_interrupt_surfaces_buffered_predecessor_as_unconfirmed() {
+    let (state, _dir) = test_server_state();
+    let run = register_working_worker_with_driver(&state, 3, None);
+    let runner = tmux_hosted(&state, &run, 3);
+    let first = state.queue_probe(run.clone(), "composer text".into(), false);
+    state.try_reserve_probe_for_delivery(&run, None, 0).unwrap();
+    state.set_probe_lifecycle(&first, ProbeDeliveryState::Buffered);
+    state.mark_in_flight_probe_awaiting_turn_start(&run, &first, "composer text");
+    let second = state.queue_probe_resolving_worker_signal(run.clone(), "second".into(), false, true);
+    let parker = park_once_interrupted(&state, &runner, 3);
+    let confirmer = confirm_write_when_it_lands(&state, &runner, &run);
+    let result = super::super::probe_interrupt::deliver_probe_interrupting(&state, &run, &second).await;
+    parker.await.unwrap();
+    confirmer.await.unwrap();
+    assert_eq!(result.interrupt, ProbeInterruptOutcome::Interrupted);
+    assert_eq!(result.state, ProbeDeliveryState::Consumed);
+    let record = state.probe_record(&first).unwrap();
+    assert_eq!(record.state, ProbeDeliveryState::Unconfirmed);
+    assert_eq!(
+        record.detail,
+        Some(format!(
+            "buffered input may survive interrupting probe {second}; receipt is unconfirmed"
+        ))
+    );
+    assert_eq!(state.in_flight_probe_id(&run), Some(second));
+}
+
 #[tokio::test]
 async fn interrupted_reply_read_cannot_resurrect_settled_snapshot() {
     let (state, _dir) = test_server_state();
@@ -1958,6 +1986,41 @@ impl CommandRunner for FailFirstPaste {
         }
         self.recording.run_with_stdin(program, args, cwd, stdin).await
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_native_interrupt_keeps_queued_probes() {
+    let (state, dir) = test_server_state();
+    let run = register_working_worker_with_driver(&state, 3, Some("kiro"));
+    let _fixture = KiroNativeFixture::new(&run, dir.path(), 1);
+    tmux_hosted(&state, &run, 3);
+    let pause = Arc::new(super::tmux_stub::ProbePause::default());
+    let runner = Arc::new(
+        RecordingPaneRunner::with_identity("boss-probe-interrupt", "probe-interrupt-test-token")
+            .pause_capture(pause.clone()),
+    );
+    *state.pane_delivery_tmux_override.write().unwrap() = Some(super::tmux_stub::tmux_with_runner(runner.clone()));
+    let first = state.queue_probe_resolving_worker_signal(run.clone(), "urgent".into(), false, true);
+    let mut probe = state
+        .try_reserve_specific_probe_for_delivery(&run, &first, None, 0)
+        .unwrap();
+    let queued = state.queue_probe(run.clone(), "later".into(), false);
+    let window = state.interrupt_plan_for_run(&run).unwrap().worst_case_duration() + Duration::from_secs(2);
+    probe.deadline = tokio::time::Instant::now() + window;
+    let task = {
+        let state = state.clone();
+        let run = run.clone();
+        tokio::spawn(async move {
+            super::super::probe_interrupt::deliver_reserved_probe_interrupting(&state, &run, 3, probe).await
+        })
+    };
+    pause.entered.notified().await;
+    tokio::time::advance(window - Duration::from_millis(100)).await;
+    pause.resume.notify_one();
+    let result = task.await.unwrap();
+    assert_eq!(result.state, ProbeDeliveryState::Undeliverable);
+    assert_eq!(runner.escape_presses(), 0);
+    assert_eq!(state.probe_lifecycle_state(&queued), Some(ProbeDeliveryState::Queued));
 }
 
 #[tokio::test]

@@ -2000,3 +2000,29 @@ fn runtime_auth_expiry_is_permanent_and_diagnostic_has_login_remedy() {
         assert!(diagnostic.message.contains("kiro-cli login"), "{diagnostic}");
     }
 }
+
+#[tokio::test]
+async fn aborting_an_unstarted_interrupt_reopens_admission_without_settling_the_turn() {
+    let fx = KiroTestFixture::new(None, true);
+    let driver = KiroDriver::default();
+    let run = "run-abort-interrupt";
+    driver.provision_workspace(&fx.workspace, "brief", run).await.unwrap();
+    let control_dir = control_dir_for_run(run).unwrap();
+    super::pending_input::update(&control_dir, |state| {
+        state.admitted = 1;
+        state.permitted = None;
+        Ok(())
+    })
+    .unwrap();
+    let control = driver.boundary_control(run).unwrap();
+    control.begin_interrupt().unwrap();
+    assert!(super::pending_input::inspect(&control_dir, |state| Ok(state.interrupting)).unwrap());
+    control.abort_interrupt().unwrap();
+    super::pending_input::inspect(&control_dir, |state| {
+        assert!(!state.interrupting);
+        assert!(!state.stopped);
+        assert_eq!(state.admitted, 1);
+        Ok(())
+    })
+    .unwrap();
+}

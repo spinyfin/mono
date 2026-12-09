@@ -753,9 +753,15 @@ impl Tmux {
     /// an await point; state that justified the Return can change during it.
     /// `Ok(false)` means nothing was sent because `permitted` declined.
     pub async fn send_submit_if(&self, session: &str, permitted: impl FnOnce() -> bool) -> Result<bool> {
+        self.send_key_if(session, SUBMIT_KEY, permitted).await
+    }
+
+    /// Send a named key only if permitted after the asynchronous dialog guard.
+    pub async fn send_key_if(&self, session: &str, key: &str, permitted: impl FnOnce() -> bool) -> Result<bool> {
         validate_value("session name", session)?;
+        validate_value("tmux key", key)?;
         let mut args = self.server_args();
-        args.extend(["send-keys".into(), "-t".into(), session.into(), SUBMIT_KEY.into()]);
+        args.extend(["send-keys".into(), "-t".into(), session.into(), key.into()]);
         self.check_blocking_dialog_excluding(session, "").await?;
         if !permitted() {
             return Ok(false);
