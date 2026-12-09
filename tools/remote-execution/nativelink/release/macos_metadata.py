@@ -8,6 +8,8 @@ import re
 import shlex
 import subprocess
 
+import macho_uuid
+
 
 def embed_build(build, plist):
     text = build.read_text()
@@ -37,9 +39,8 @@ def verify(binary):
             or value.get("CFBundleName") != "nativelink"
             or not value.get("NSLocalNetworkUsageDescription")):
         raise RuntimeError("Embedded worker identity or Local Network usage description is missing")
-    uuid = subprocess.run(["/usr/bin/xcrun", "dwarfdump", "--uuid", str(binary)], check=True,
-                          text=True, capture_output=True).stdout
-    if not re.search(r"UUID: (?!0{8}-0{4}-0{4}-0{4}-0{12})[0-9A-Fa-f-]{36} \(arm64\)", uuid):
+    uuids = macho_uuid.require_uuid(binary, cputype=0x0100000C)
+    if not any(value != "00000000-0000-0000-0000-000000000000" for value in uuids):
         raise RuntimeError("Worker has no nonzero arm64 LC_UUID for Local Network identity")
 
 

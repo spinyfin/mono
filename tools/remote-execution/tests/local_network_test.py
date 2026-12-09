@@ -1,10 +1,15 @@
 """LaunchAgent lifecycle tests; no live launchd or network access."""
 
 import contextlib
+import json
 import os
 from pathlib import Path
 import plistlib
+import shlex
+import shutil
+import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -142,7 +147,9 @@ class LocalNetworkTests(unittest.TestCase):
             prompt.assert_not_called()
 
     def test_named_launchd_exit_is_failure_without_waiting_for_timeout(self):
-        for exit_code, expected in [("78: EX_CONFIG", "exit=78: EX_CONFIG"), (2, "exit=2")]:
+        for exit_code, expected in [("78: EX_CONFIG", "exit=78: EX_CONFIG"),
+                                    ("78: Configuration file error", "exit=78: Configuration file error"),
+                                    (2, "exit=2")]:
             with self.subTest(exit_code=exit_code):
                 self.exit_code = exit_code
                 local_network.time.sleep.reset_mock()
@@ -161,6 +168,16 @@ class LocalNetworkTests(unittest.TestCase):
                 local_network.check(self.binary, host, grant=True)
             self.assertNotIsInstance(ctx.exception, local_network.ConnectionFailed)
             prompt.assert_not_called()
+
+    def test_descriptive_suffix_does_not_change_numeric_success_or_connection_failure(self):
+        self.exit_code = "0: Normal exit"
+        local_network.probe(self.binary, self.home, self.endpoint)
+        self.assert_cleaned()
+        self.exit_code = "1: Connection failed"
+        with self.assertRaises(local_network.ConnectionFailed):
+            local_network.probe(self.binary, self.home, self.endpoint)
+        local_network.time.sleep.assert_not_called()
+        self.assert_cleaned()
 
     def test_relative_paths_are_absolute_in_job(self):
         local_network.probe(Path("nativelink"), self.home, self.endpoint)
@@ -182,6 +199,11 @@ class LocalNetworkTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "stale identifier"):
                 local_network.check(self.binary, host, grant=True)
             probe.assert_called_once()
+
+
+def write_macho(path, raw=b"\xaa" * 16):
+    path.write_bytes(struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 1, 24, 0, 0)
+                     + struct.pack("<II", 0x1B, 24) + raw)
 
 
 class IdentityTests(unittest.TestCase):
@@ -234,10 +256,10 @@ class IdentityTests(unittest.TestCase):
             worker_dir.mkdir()
             other = worker_dir / "old" / "nativelink"
             other.parent.mkdir()
-            other.write_bytes(b"\xcf\xfa\xed\xfe")
+            write_macho(other)
             candidate = worker_dir / "candidate" / "nativelink"
             candidate.parent.mkdir()
-            candidate.write_bytes(b"\xcf\xfa\xed\xfe")
+            write_macho(candidate)
             with patch.object(local_network, "binary_identity") as identity:
                 identity.side_effect = [(local_network.IDENTIFIER, {"A"}), ("nativelink", {"A"})]
                 with self.assertRaisesRegex(RuntimeError, "LC_UUID collision.*unique"):
@@ -248,6 +270,23 @@ class IdentityTests(unittest.TestCase):
                 identity.side_effect = [(local_network.IDENTIFIER, {"A"}), ("nativelink", {"B"})]
                 local_network.verify_unique_identity(candidate, home=home, scan_roots=[home])
 
+    def test_inventory_fails_on_unreadable_worker_dir(self):
+        with tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"]) as directory:
+            home = Path(directory)
+            candidate = home / "nativelink/releases/candidate/nativelink"
+            candidate.parent.mkdir(parents=True)
+            write_macho(candidate)
+            unreadable_worker_dir = home / "nativelink/releases/unreadable"
+            unreadable_worker_dir.mkdir()
+            unreadable_worker_dir.chmod(0o000)
+            try:
+                with patch.object(local_network, "binary_identity",
+                                  return_value=(local_network.IDENTIFIER, {"A"})):
+                    with self.assertRaisesRegex(RuntimeError, "Cannot inspect.*grant not attempted"):
+                        local_network.verify_unique_identity(candidate, home=home)
+            finally:
+                unreadable_worker_dir.chmod(0o700)
+
     def test_inventory_skips_pruned_permission_denied_dir_but_fails_on_worker_dir_error(self):
         with tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"]) as directory:
             home = Path(directory)
@@ -255,7 +294,7 @@ class IdentityTests(unittest.TestCase):
             worker_dir.mkdir()
             candidate = worker_dir / "candidate" / "nativelink"
             candidate.parent.mkdir()
-            candidate.write_bytes(b"\xcf\xfa\xed\xfe")
+            write_macho(candidate)
             pruned_dir = home / "Library"
             pruned_dir.mkdir()
             pruned_dir.chmod(0o000)
@@ -281,40 +320,140 @@ class IdentityTests(unittest.TestCase):
             worker_dir.mkdir()
             candidate = worker_dir / "candidate" / "nativelink"
             candidate.parent.mkdir()
-            candidate.write_bytes(b"\xcf\xfa\xed\xfe")
+            write_macho(candidate)
             unsigned = worker_dir / "unsigned" / "nativelink"
             unsigned.parent.mkdir()
-            unsigned.write_bytes(b"\xcf\xfa\xed\xfe")
+            write_macho(unsigned, b"\xbb" * 16)
 
-            def fake_run(other_uuid):
-                def _run(cmd, **_kwargs):
-                    target = Path(cmd[-1])
-                    if cmd[0].endswith("codesign"):
-                        if target == candidate.resolve():
-                            return subprocess.CompletedProcess(
-                                cmd, 0, "", f"Identifier={local_network.IDENTIFIER}\n")
-                        return subprocess.CompletedProcess(
-                            cmd, 1, "", f"{target}: code object is not signed at all\n")
-                    if target == candidate.resolve():
-                        return subprocess.CompletedProcess(
-                            cmd, 0, "UUID: aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa (arm64)\n", "")
-                    return subprocess.CompletedProcess(
-                        cmd, 0, f"UUID: {other_uuid} (arm64)\n", "")
-                return _run
+            def fake_run(cmd, **_kwargs):
+                self.assertEqual(cmd[0], "/usr/bin/codesign")
+                if Path(cmd[-1]) == candidate.resolve():
+                    return subprocess.CompletedProcess(cmd, 0, "", f"Identifier={local_network.IDENTIFIER}\n")
+                return subprocess.CompletedProcess(cmd, 1, "", "code object is not signed at all")
 
-            with patch.object(local_network.subprocess, "run",
-                              side_effect=fake_run("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")):
+            with patch.object(local_network.subprocess, "run", side_effect=fake_run):
                 local_network.verify_unique_identity(candidate, home=home, scan_roots=[home])
-            with patch.object(local_network.subprocess, "run",
-                              side_effect=fake_run("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")):
+                write_macho(unsigned)
                 with self.assertRaisesRegex(RuntimeError, r"LC_UUID collision.*\(unsigned\)"):
                     local_network.verify_unique_identity(candidate, home=home, scan_roots=[home])
 
     def test_codesign_identifier_comes_from_stderr_and_all_architecture_uuids_are_read(self):
-        results = [subprocess.CompletedProcess([], 0, "", "Identifier=com.brianduff.nativelink\n"),
-                   subprocess.CompletedProcess([], 0, "UUID: aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa (arm64)\n"
-                                               "UUID: bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb (x86_64)\n", "")]
-        with patch.object(local_network.subprocess, "run", side_effect=results):
+        result = subprocess.CompletedProcess([], 0, "", "Identifier=com.brianduff.nativelink\n")
+        with patch.object(local_network.subprocess, "run", return_value=result) as run, \
+                patch.object(local_network.macho_uuid, "require_uuid", return_value=["A", "B"]):
             identifier, uuids = local_network.binary_identity(Path("/candidate/nativelink"))
         self.assertEqual(identifier, local_network.IDENTIFIER)
-        self.assertEqual(len(uuids), 2)
+        self.assertEqual(uuids, {"A", "B"})
+        run.assert_called_once()
+
+    def test_default_inventory_checks_worker_data_and_unrelated_cache(self):
+        with tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"]) as directory:
+            home = Path(directory).resolve()
+            candidate = home / "nativelink/releases/new/nativelink"
+            candidate.parent.mkdir(parents=True)
+            write_macho(candidate)
+            data = home / "nativelink/v1.8"
+            data.mkdir()
+            unrelated = home / ".cache/unrelated"
+            unrelated.mkdir(parents=True)
+            roots = [root for root in local_network.default_scan_roots(candidate, home)
+                     if root == home or home in root.parents]
+            scandir = os.scandir
+            with patch.object(local_network.os, "scandir", wraps=scandir) as scans, \
+                    patch.object(local_network, "binary_identity",
+                                 return_value=(local_network.IDENTIFIER, {"A"})):
+                local_network.verify_unique_identity(candidate, home=home, scan_roots=roots)
+            visited = [Path(call.args[0]) for call in scans.call_args_list]
+            for location in (home, home / "nativelink", data, unrelated):
+                self.assertEqual(visited.count(location), 1)
+            for location in (data, unrelated):
+                with self.subTest(location=location):
+                    other = location / "nativelink"
+                    write_macho(other)
+                    with patch.object(local_network, "binary_identity", side_effect=[
+                            (local_network.IDENTIFIER, {"A"}), (None, {"A"})]):
+                        with self.assertRaisesRegex(RuntimeError, "LC_UUID collision"):
+                            local_network.verify_unique_identity(candidate, home=home, scan_roots=roots)
+                    other.unlink()
+
+    def test_default_inventory_checks_recorded_snapshots_comparison_and_build_output(self):
+        with tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"]) as directory:
+            fixture = Path(directory).resolve()
+            home = fixture / "home"
+            candidate = home / "nativelink/releases/new/nativelink"
+            candidate.parent.mkdir(parents=True)
+            write_macho(candidate)
+            # Directory links leave the home tree, so these copies require the
+            # explicit file roots even though physical build trees stay scanned.
+            release_bazel_out = fixture / "ssd/bazel-out-release/bin"
+            manual_bazel_out = fixture / "ssd/bazel-out-manual/bin"
+            for out_dir in (release_bazel_out, manual_bazel_out):
+                out_dir.mkdir(parents=True)
+            release_checkout = home / ".cache/nativelink-release/darwin-arm64/recipe123"
+            release_checkout.mkdir(parents=True)
+            (release_checkout / "bazel-bin").symlink_to(release_bazel_out)
+            manual_checkout = home / "nativelink-src"
+            manual_checkout.mkdir(parents=True)
+            (manual_checkout / "bazel-bin").symlink_to(manual_bazel_out)
+            locations = [
+                fixture / "previous",
+                fixture / "owned",
+                fixture / "bootstrap",
+                home / "nativelink/network-comparison/bare",
+                release_checkout / "bazel-bin",
+                manual_checkout / "bazel-bin",
+            ]
+            for location in locations[:4]:
+                location.mkdir(parents=True)
+            state = {"previous": {"directory": str(locations[0])},
+                     "owned_snapshots": [{"directory": str(locations[1])}],
+                     "bootstrap_rollback": {"snapshot": str(locations[2])}}
+            (home / "nativelink/release-state.json").write_text(json.dumps(state))
+            scandir = os.scandir
+            def assert_no_bazel_bin_walk(root):
+                self.assertNotIn(Path(root), (release_bazel_out.resolve(), manual_bazel_out.resolve()))
+                return scandir(root)
+            for location in locations:
+                with self.subTest(location=location):
+                    other = location / "nativelink"
+                    write_macho(other)
+                    roots = [root for root in local_network.default_scan_roots(candidate, home)
+                             if fixture in root.parents]
+                    expected_root = location.parent if location == locations[3] else location
+                    if location in locations[4:]:
+                        expected_root = other.resolve()
+                    self.assertIn(expected_root, roots)
+                    with patch.object(local_network.os, "scandir", side_effect=assert_no_bazel_bin_walk), \
+                            patch.object(local_network, "binary_identity", side_effect=[
+                                (local_network.IDENTIFIER, {"A"}), (None, {"A"})]):
+                        with self.assertRaisesRegex(RuntimeError, "LC_UUID collision"):
+                            local_network.verify_unique_identity(candidate, home=home, scan_roots=roots)
+                    other.unlink()
+
+    def test_documented_comparison_staging_imports_identity_comparison(self):
+        repo = Path(os.environ["TEST_SRCDIR"]) / os.environ["TEST_WORKSPACE"]
+        doc = (repo / "tools/remote-execution/nativelink/macos-worker-signing.md").read_text()
+        copied_sources = []
+        for line in doc.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("cp ") and stripped.endswith('"$comparison/"'):
+                tokens = shlex.split(stripped)
+                copied_sources.extend(tokens[1:-1])
+        self.assertTrue(copied_sources, "expected cp commands staging into $comparison/")
+        self.assertTrue(
+            any(Path(src).name == "identity_comparison.py" for src in copied_sources),
+            f"identity_comparison.py not staged by documented cp lines: {copied_sources}",
+        )
+        with tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"]) as directory:
+            staged = Path(directory)
+            for rel in copied_sources:
+                src = repo / rel
+                self.assertTrue(src.is_file(), f"documented staged file missing: {rel}")
+                shutil.copy2(src, staged / src.name)
+            result = subprocess.run(
+                [sys.executable, "-B", "-I", "-c",
+                 "import sys; sys.path.insert(0, sys.argv[1]); import identity_comparison",
+                 str(staged)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)

@@ -50,6 +50,7 @@ sh_test(
     size = "small",
     srcs = ["tests/release_test.sh"],
     data = [
+        "nativelink/macos-worker-signing.md",
         "nativelink/verify-launchdaemon-network.py",
         "tests/local_network_scan_test.py",
         "tests/local_network_test.py",

@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import local_network
+from local_network_test import write_macho
 
 
 class LocalNetworkScanTests(unittest.TestCase):
@@ -21,7 +22,7 @@ class LocalNetworkScanTests(unittest.TestCase):
     def make_binary(self, relative):
         path = self.home / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"\xcf\xfa\xed\xfe")
+        write_macho(path)
         return path
 
     def scan(self, roots=None):

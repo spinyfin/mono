@@ -1,5 +1,6 @@
 """Check the signed worker's LAN access in an isolated user LaunchAgent."""
 
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -12,6 +13,8 @@ import subprocess
 import tempfile
 import time
 import uuid
+
+import macho_uuid
 
 
 class ConnectionFailed(RuntimeError):
@@ -68,6 +71,7 @@ PRUNED_HOME_DIRS = frozenset({
 
 
 def default_scan_roots(binary, home):
+    worker = home / "nativelink"
     roots = [
         binary.resolve().parent,
         home / "nativelink",
@@ -79,7 +83,21 @@ def default_scan_roots(binary, home):
         Path("/private/var/tmp"),
         # CI stores this output base on an external volume via a directory link.
         Path("/private/var/tmp/bazel_darwin_ci_output_base"),
+        # Release locations recorded below may sit outside the roots above.
+        worker / "releases",
+        worker / "release-snapshots",
+        worker / "network-comparison",
+        home / "nativelink-src/bazel-bin/nativelink",
     ]
+    state_path = worker / "release-state.json"
+    if state_path.exists():
+        state = json.loads(state_path.read_text())
+        records = [state.get("previous") or {}, *state.get("owned_snapshots", [])]
+        roots.extend(Path(record["directory"]) for record in records if record.get("directory"))
+        rollback = state.get("bootstrap_rollback") or {}
+        if rollback.get("snapshot"):
+            roots.append(Path(rollback["snapshot"]))
+    roots.extend((home / ".cache/nativelink-release").glob("*/*/bazel-bin/nativelink"))
     resolved = []
     seen = set()
     for root in roots:
@@ -107,12 +125,8 @@ def binary_identity(binary, *, require_signature=True):
             identifier_value = None
         else:
             identifier_value = identifier[1]
-    uuids = require(subprocess.run(["/usr/bin/xcrun", "dwarfdump", "--uuid", str(binary)],
-                                   text=True, capture_output=True))
-    values = set(re.findall(r"UUID: ([0-9A-Fa-f-]{36})", uuids))
-    if not values:
-        raise RuntimeError(f"Cannot determine LC_UUID for {binary}")
-    return identifier_value, {value.upper() for value in values}
+    values = macho_uuid.require_uuid(binary)
+    return identifier_value, set(values)
 
 
 def _is_under(path, ancestors):
@@ -165,6 +179,10 @@ def verify_unique_identity(binary, *, home=None, scan_roots=None):
         try:
             info = os.lstat(current)
             key = (info.st_dev, info.st_ino)
+            if stat.S_ISREG(info.st_mode):
+                # An explicit file root; entries below directories are filtered by name.
+                candidates.append(Path(current))
+                continue
             if key in visited_dirs or not stat.S_ISDIR(info.st_mode):
                 continue
             visited_dirs.add(key)
@@ -191,17 +209,18 @@ def verify_unique_identity(binary, *, home=None, scan_roots=None):
             if other == binary or other in seen_files or not other.is_file():
                 continue
             seen_files.add(other)
-            with other.open("rb") as source:
-                magic = source.read(4)
+            try:
+                macho_uuid.read_uuids(other)
+            except ValueError as error:
+                if str(error).startswith("not a Mach-O"):
+                    continue
+                raise
         except FileNotFoundError:
             continue
         except OSError as err:
             raise RuntimeError(
                 f"Cannot inspect {path} while scanning for nativelink binaries; "
                 f"grant not attempted: {err}") from err
-        if magic not in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe",
-                         b"\xbe\xba\xfe\xca", b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca"):
-            continue
         other_identifier, other_uuids = binary_identity(other, require_signature=False)
         if uuids & other_uuids and other_identifier != identifier:
             other_label = other_identifier or "unsigned"
@@ -262,14 +281,13 @@ def probe(binary, home, endpoint):
         require(launchctl("bootstrap", domain, str(plist)))
         for _ in range(160):
             status = require(launchctl("print", target))
-            exited = re.search(r"^\s*last exit code = (\d+)(?::\s*(\w+))?\s*$", status, re.MULTILINE)
+            exited = re.search(r"^\s*last exit code = (\d+)[^\n]*", status, re.MULTILINE)
             if exited:
                 code = int(exited[1])
-                symbol = exited[2]
                 stdout = output.read_text() if output.exists() else ""
                 stderr = errors.read_text() if errors.exists() else ""
-                if symbol or code not in (0, 1):
-                    reason = f"{code}: {symbol}" if symbol else str(code)
+                if code not in (0, 1):
+                    reason = exited[0].strip().removeprefix("last exit code = ")
                     raise RuntimeError(
                         f"Temporary LaunchAgent {target} failed to launch or run probe: "
                         f"exit={reason} {stderr.strip()} {stdout.strip()}")
