@@ -1,0 +1,20 @@
+load("@rules_python//python:py_binary.bzl", "py_binary")
+load("@rules_python//python:py_test.bzl", "py_test")
+
+py_binary(
+    name = "serve",
+    srcs = ["serve.py"],
+    data = ["ci-worker-runbook.md"],
+    imports = ["."],
+    main = "serve.py",
+)
+
+py_test(
+    name = "serve_test",
+    size = "small",
+    srcs = ["serve_test.py"],
+    data = ["ci-worker-runbook.md"],
+    imports = ["."],
+    main = "serve_test.py",
+    deps = [":serve"],
+)

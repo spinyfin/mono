@@ -51,6 +51,7 @@ use_repo(rules_rust_prost, "rules_rust_prost")
 # dependency happens to request the highest version.
 bazel_dep(name = "protobuf", version = "34.0.bcr.1")
 bazel_dep(name = "rules_proto", version = "7.1.0")
+bazel_dep(name = "rules_python", version = "1.8.0")
 bazel_dep(name = "rules_shell", version = "0.8.0")
 bazel_dep(name = "apple_support", version = "2.5.2", repo_name = "build_bazel_apple_support")
 bazel_dep(name = "rules_swift", version = "3.5.0", repo_name = "build_bazel_rules_swift")
