@@ -1360,7 +1360,7 @@ Start every new host's `bazel-any` agents on `queue=bazel-any-test`, smoke-test,
   chmod 600 $D/*.cfg; rm -f ~/.buildkite-agent-token
   ```
 
-  The command sets four macOS agents on Mac Studios and two elsewhere; the test queue always has two. Verify without printing the token:
+  The command sets four macOS agents on Mac Studios and two elsewhere; the test queue always has two. Mac agents stay at the default priority on `bazel-any` (do not add `priority=` here; Linux agents set `priority=10` so `bazel-any` jobs prefer Linux first). Verify without printing the token:
 
   ```sh
   grep -E '^(name|spawn|tags)=' /opt/homebrew/etc/buildkite-agent/*.cfg
@@ -1434,7 +1434,7 @@ Start every new host's `bazel-any` agents on `queue=bazel-any-test`, smoke-test,
 
 - [ ] Write the agent config and environment hook {#i10 who=laptop hosts=linux}
 
-  Replace `<agent-count>` with 1 or 2 from the I table, sized by RAM (a rustc can peak at 2–3 GB).
+  Replace `<agent-count>` with 1 or 2 from the I table, sized by RAM (a rustc can peak at 2–3 GB). On a host that also runs a worker, `ethicsgradient` (60 GB) runs `spawn=4` with the agent cgroup capped at `16G`/`20G`, while `headcrash` runs `spawn=2` because it also hosts the hub. `priority=10` gives Linux agents higher priority than Mac agents (which stay at the default) so Buildkite hands `bazel-any` jobs to Linux first and only spills to Macs when every Linux agent is busy.
 
   ```sh
   sudo install -d -o buildkite-agent -g buildkite-agent /etc/buildkite-agent/hooks /var/lib/buildkite-agent/builds /var/lib/buildkite-agent/plugins
@@ -1444,6 +1444,7 @@ Start every new host's `bazel-any` agents on `queue=bazel-any-test`, smoke-test,
   token="$T"
   name="<host>-%spawn"
   spawn=<agent-count>
+  priority=10
   tags="queue=bazel-any-test,os=linux,arch=amd64"
   tags-from-host=false
   build-path="/var/lib/buildkite-agent/builds"
@@ -1453,7 +1454,7 @@ Start every new host's `bazel-any` agents on `queue=bazel-any-test`, smoke-test,
   sudo tee /etc/buildkite-agent/hooks/environment >/dev/null <<'EOF'
   #!/bin/bash
   export CI_BAZEL_REMOTE_EXECUTOR="grpc://rbe.local:50051"
-  # Copy CI_LINUX_SANDBOX_STATUS_URLS from an existing Linux agent's hook (J15).
+  # Copy CI_LINUX_SANDBOX_STATUS_URLS from an existing Linux agent's hook (J15), only when the sandbox map is in use.
   EOF
   sudo chown buildkite-agent:buildkite-agent /etc/buildkite-agent/buildkite-agent.cfg /etc/buildkite-agent/hooks/environment
   sudo chmod 600 /etc/buildkite-agent/buildkite-agent.cfg; sudo chmod 755 /etc/buildkite-agent/hooks/environment
