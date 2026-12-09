@@ -33,9 +33,31 @@ final class CoordinatorChatLinksTests: XCTestCase {
     }
 
     func testSkipsInvalidFormsAndIdentifierEmbeddedTokens() {
-        let input = "Ignore T0, P0, T01, t42, p7, 2026-12-01T16:12:29Z, my_T42, T42_var, itemT42, T42x, dir/T42, and P7/sub."
+        let input = "Ignore T0, P0, T01, t42, p7, 2026-12-01T16:12:29Z, my_T42, T42_var, itemT42, T42x, and P7/sub."
         XCTAssertEqual(CoordinatorChatLinks.detectIDs(in: input), [])
         XCTAssertEqual(CoordinatorChatLinks.linkify(input), input)
+    }
+
+    func testLinkifiesProductQualifiedShortIDs() {
+        let input = "See isse/T42 and flunge/P7, not P7/sub or isse/T0."
+        XCTAssertEqual(CoordinatorChatLinks.detectIDs(in: input), ["isse/T42", "flunge/P7"])
+        let linked = CoordinatorChatLinks.linkify(input)
+        XCTAssertEqual(
+            linked,
+            "See [isse/T42](boss-work-item://reveal/isse/T42) and [flunge/P7](boss-work-item://reveal/flunge/P7), not P7/sub or isse/T0."
+        )
+        XCTAssertEqual(CoordinatorChatLinks.linkify(linked), linked)
+
+        let numericSlugs = "Check 3d-tools/T42, 3d/P7, and 42/T9."
+        XCTAssertEqual(CoordinatorChatLinks.detectIDs(in: numericSlugs), ["3d-tools/T42", "3d/P7", "42/T9"])
+        XCTAssertEqual(
+            CoordinatorChatLinks.linkify(numericSlugs),
+            "Check [3d-tools/T42](boss-work-item://reveal/3d-tools/T42), [3d/P7](boss-work-item://reveal/3d/P7), and [42/T9](boss-work-item://reveal/42/T9)."
+        )
+
+        let filePaths = "Ignore designs/T12.md, docs/P7.txt, a/b/T42, a/b-c/T42, /dir/T42, and v1.0-tools/T42."
+        XCTAssertEqual(CoordinatorChatLinks.detectIDs(in: filePaths), [])
+        XCTAssertEqual(CoordinatorChatLinks.linkify(filePaths), filePaths)
     }
 
     func testSkipsInlineCodeSpansAndFencedCodeBlocks() {
@@ -138,6 +160,21 @@ final class CoordinatorChatLinksTests: XCTestCase {
 
         let projectURL = try XCTUnwrap(CoordinatorChatLinks.url(forWorkItemID: "P7"))
         XCTAssertEqual(CoordinatorChatLinks.workItemID(from: projectURL), "P7")
+
+        let qualified = try XCTUnwrap(CoordinatorChatLinks.url(forWorkItemID: "isse/T42"))
+        XCTAssertEqual(qualified.absoluteString, "boss-work-item://reveal/isse/T42")
+        XCTAssertEqual(CoordinatorChatLinks.workItemID(from: qualified), "isse/T42")
+
+        let numericSlug = try XCTUnwrap(CoordinatorChatLinks.url(forWorkItemID: "3d/P7"))
+        XCTAssertEqual(numericSlug.absoluteString, "boss-work-item://reveal/3d/P7")
+        XCTAssertEqual(CoordinatorChatLinks.workItemID(from: numericSlug), "3d/P7")
+
+        let numericHyphenSlug = try XCTUnwrap(CoordinatorChatLinks.url(forWorkItemID: "3d-tools/T42"))
+        XCTAssertEqual(numericHyphenSlug.absoluteString, "boss-work-item://reveal/3d-tools/T42")
+        XCTAssertEqual(CoordinatorChatLinks.workItemID(from: numericHyphenSlug), "3d-tools/T42")
+
+        XCTAssertNil(CoordinatorChatLinks.url(forWorkItemID: "-tools/T42"))
+        XCTAssertNil(CoordinatorChatLinks.url(forWorkItemID: "tools-/T42"))
 
         XCTAssertNil(CoordinatorChatLinks.url(forWorkItemID: "T0"))
         XCTAssertNil(CoordinatorChatLinks.url(forWorkItemID: "t42"))

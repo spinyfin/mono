@@ -732,9 +732,10 @@ async fn complete_reveal(server_state: &Arc<ServerState>, sink: &Arc<SessionSink
     request_id
 }
 
-/// Chat reveal prefers the app's selected product when a short id is shared.
+/// Two live rows that share a short id stay ambiguous even when the app is
+/// viewing one of those products. The chooser is not a reveal fallback.
 #[tokio::test]
-async fn reveal_work_item_selected_product_wins() {
+async fn reveal_work_item_selected_product_does_not_break_a_live_tie() {
     let (server_state, _dir) = test_server_state();
     let boss_product = boss_engine_runtime::test_support::create_test_product_named(&server_state.work_db, "Boss");
     let other_product = boss_engine_runtime::test_support::create_test_product_named(&server_state.work_db, "flunge");
@@ -755,12 +756,11 @@ async fn reveal_work_item_selected_product_wins() {
     );
 
     let selector = boss_protocol::short_id_wire_form(other_task.short_id.unwrap());
-    let server_clone = server_state.clone();
-    let selector_clone = selector.clone();
-    let reveal = tokio::spawn(async move { server_clone.reveal_work_item(&selector_clone).await });
-    complete_reveal(&server_state, &sink, &other_task.id).await;
-    let revealed_id = reveal.await.expect("reveal_work_item task panicked").expect("reveal");
-    assert_eq!(revealed_id, other_task.id);
+    let err = server_state.reveal_work_item(&selector).await.unwrap_err();
+    assert!(
+        matches!(err, RevealItemError::Ambiguous { .. }),
+        "viewing one product must not silently pick its live row, got {err:?}"
+    );
 
     let qualified = format!("{}/{}", other_product.slug, other_task.short_id.unwrap());
     server_state
@@ -774,13 +774,22 @@ async fn reveal_work_item_selected_product_wins() {
         revealed_id, other_task.id,
         "must reveal the explicitly qualified row, regardless of the app's selected product"
     );
+
+    let qualified_prefixed = format!("{}/T{}", other_product.slug, other_task.short_id.unwrap());
+    let server_clone = server_state.clone();
+    let reveal = tokio::spawn(async move { server_clone.reveal_work_item(&qualified_prefixed).await });
+    complete_reveal(&server_state, &sink, &other_task.id).await;
+    let revealed_id = reveal.await.expect("reveal_work_item task panicked").expect("reveal");
+    assert_eq!(
+        revealed_id, other_task.id,
+        "slug/T<n> must identify the same row as slug/n"
+    );
 }
 
-/// Dispatch focus is a scheduling filter, not a conversation signal: when it
-/// differs from the app's selected product, reveal must follow the selected
-/// product rather than letting a persisted dispatch focus override it.
+/// Completed and live rows sharing a short id stay ambiguous regardless of
+/// the app's selected product or dispatch focus.
 #[tokio::test]
-async fn reveal_work_item_selected_product_ignores_dispatch_focus() {
+async fn reveal_work_item_mixed_status_across_products_stays_ambiguous() {
     let (server_state, _dir) = test_server_state();
     let boss = boss_engine_runtime::test_support::create_test_product_named(&server_state.work_db, "Boss");
     let isse = boss_engine_runtime::test_support::create_test_product_named(&server_state.work_db, "isse");
@@ -793,10 +802,9 @@ async fn reveal_work_item_selected_product_ignores_dispatch_focus() {
     server_state
         .register_app_session("session-app".into(), sink.clone())
         .await;
-    // App has `isse` selected while dispatch focus points at `Boss`.
     assert!(
         server_state
-            .record_selected_product("session-app", Some(isse.id.clone()))
+            .record_selected_product("session-app", Some(boss.id.clone()))
             .await
     );
     let mut focus = boss_protocol::DispatchFocus::default();
@@ -804,12 +812,18 @@ async fn reveal_work_item_selected_product_ignores_dispatch_focus() {
     server_state.execution_coordinator.restore_dispatch_focus(focus);
 
     let selector = boss_protocol::short_id_wire_form(isse_task.short_id.unwrap());
-    let server_clone = server_state.clone();
-    let selector_clone = selector.clone();
-    let reveal = tokio::spawn(async move { server_clone.reveal_work_item(&selector_clone).await });
-    complete_reveal(&server_state, &sink, &isse_task.id).await;
-    let revealed_id = reveal.await.expect("reveal_work_item task panicked").expect("reveal");
-    assert_eq!(revealed_id, isse_task.id);
+    let err = server_state.reveal_work_item(&selector).await.unwrap_err();
+    match err {
+        RevealItemError::Ambiguous { candidates, .. } => {
+            let ids: Vec<&str> = candidates.iter().map(|c| c.id.as_str()).collect();
+            assert_eq!(
+                ids,
+                vec![isse_task.id.as_str(), boss_task.id.as_str()],
+                "mixed-status tie must stay ambiguous with the live candidate ordered first"
+            );
+        }
+        other => panic!("expected Ambiguous picker, got {other:?}"),
+    }
 }
 
 /// With no selected product and two live candidates, dispatch focus must not
@@ -838,10 +852,10 @@ async fn reveal_work_item_dispatch_focus_does_not_break_unselected_tie() {
     );
 }
 
-/// With no selection, a single non-terminal candidate wins over done rows
-/// that share the same short id.
+/// With no selection, a single non-terminal candidate alongside done rows
+/// still stays ambiguous for the picker, with the live row ordered first.
 #[tokio::test]
-async fn reveal_work_item_single_non_terminal_candidate_wins() {
+async fn reveal_work_item_single_non_terminal_candidate_stays_ambiguous() {
     let (server_state, _dir) = test_server_state();
     let flunge = boss_engine_runtime::test_support::create_test_product_named(&server_state.work_db, "Flunge");
     let boss = boss_engine_runtime::test_support::create_test_product_named(&server_state.work_db, "Boss");
@@ -861,11 +875,20 @@ async fn reveal_work_item_single_non_terminal_candidate_wins() {
         .await;
 
     let selector = boss_protocol::short_id_wire_form(isse_task.short_id.unwrap());
-    let server_clone = server_state.clone();
-    let reveal = tokio::spawn(async move { server_clone.reveal_work_item(&selector).await });
-    complete_reveal(&server_state, &sink, &isse_task.id).await;
-    let revealed_id = reveal.await.expect("reveal_work_item task panicked").expect("reveal");
-    assert_eq!(revealed_id, isse_task.id);
+    let err = server_state.reveal_work_item(&selector).await.unwrap_err();
+    match err {
+        RevealItemError::Ambiguous { candidates, .. } => {
+            assert_eq!(candidates.len(), 3);
+            assert_eq!(
+                candidates[0].id, isse_task.id,
+                "live candidate should appear first in the picker"
+            );
+            let ids: Vec<&str> = candidates.iter().map(|c| c.id.as_str()).collect();
+            assert!(ids.contains(&flunge_task.id.as_str()), "{ids:?}");
+            assert!(ids.contains(&boss_task.id.as_str()), "{ids:?}");
+        }
+        other => panic!("expected Ambiguous picker, got {other:?}"),
+    }
 }
 
 /// Two live rows and no product hint stay ambiguous: picker, not a CLI error.

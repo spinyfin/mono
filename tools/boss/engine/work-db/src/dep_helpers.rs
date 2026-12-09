@@ -90,8 +90,9 @@ impl ShortIdCandidate {
 
 /// Result of resolving a bare short id with chat/UI context. CLI
 /// surfaces keep [`resolve_friendly_work_item_id`]'s hard error;
-/// user-facing surfaces use this so a person-meant click can pick
-/// a product, a single live row, or a picker rather than a flag list.
+/// user-facing surfaces use this so a person-meant click can resolve
+/// a unique or conversation-scoped item, or show a picker rather than
+/// a flag list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextualShortIdResolution {
     Resolved(String),
@@ -104,14 +105,16 @@ pub enum ContextualShortIdResolution {
     },
 }
 
-/// Prefer the product a conversation is about, then the app's selected
-/// product, then a single non-terminal candidate. Remaining ties stay
-/// ambiguous so the caller can offer a picker.
+/// Resolve a bare short id when it is globally unique or uniquely matches
+/// the product a conversation is about. Remaining ties stay ambiguous so
+/// the caller can offer a picker, with non-terminal candidates ordered
+/// ahead of terminal ones. The app's currently viewed product is not a
+/// signal: short ids are only unique within a product, and using the
+/// chooser as a fallback opens the wrong card.
 pub fn resolve_short_id_in_context(
     selector: &str,
-    candidates: Vec<ShortIdCandidate>,
+    mut candidates: Vec<ShortIdCandidate>,
     conversation_product_id: Option<&str>,
-    selected_product_id: Option<&str>,
 ) -> ContextualShortIdResolution {
     match candidates.len() {
         0 => ContextualShortIdResolution::NotFound {
@@ -122,13 +125,7 @@ pub fn resolve_short_id_in_context(
             if let Some(id) = unique_candidate_for_product(&candidates, conversation_product_id) {
                 return ContextualShortIdResolution::Resolved(id);
             }
-            if let Some(id) = unique_candidate_for_product(&candidates, selected_product_id) {
-                return ContextualShortIdResolution::Resolved(id);
-            }
-            let live: Vec<&ShortIdCandidate> = candidates.iter().filter(|c| !c.is_terminal()).collect();
-            if live.len() == 1 {
-                return ContextualShortIdResolution::Resolved(live[0].id.clone());
-            }
+            candidates.sort_by_key(ShortIdCandidate::is_terminal);
             ContextualShortIdResolution::Ambiguous {
                 selector: selector.to_owned(),
                 candidates,

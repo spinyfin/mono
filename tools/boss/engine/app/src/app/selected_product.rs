@@ -106,12 +106,14 @@ fn resolve_with_selection(
 
 impl ServerState {
     /// Chat/reveal resolution for a work-item selector. Bare short ids
-    /// prefer the app's selected product, then a single non-terminal
-    /// candidate. Remaining ties are [`RevealItemError::Ambiguous`] so the
-    /// app can show a picker. Dispatch focus is a scheduling filter, not a
-    /// conversation signal, so it is intentionally not consulted here.
-    /// Canonical and product-qualified selectors still go through
-    /// [`Self::resolve_work_item_id`].
+    /// resolve only when they are globally unique or when a conversation
+    /// names one product. Remaining ties are [`RevealItemError::Ambiguous`]
+    /// so the app can show a picker (with non-terminal candidates ordered
+    /// ahead of terminal ones). The app's currently viewed product is not a
+    /// fallback: short ids are only unique within a product. Dispatch
+    /// focus is a scheduling filter, not a conversation signal, so it is
+    /// intentionally not consulted here. Canonical and product-qualified
+    /// selectors still go through [`Self::resolve_work_item_id`].
     pub(super) async fn resolve_work_item_id_for_reveal(
         &self,
         id: &str,
@@ -140,13 +142,9 @@ impl ServerState {
             .work_db
             .list_short_id_candidates(short_id)
             .map_err(|err| RevealItemError::Resolution(err.to_string()))?;
-        let selected = match self.selected_product_state().await {
-            SelectedProductState::Selected { product_id, .. } => Some(product_id),
-            _ => None,
-        };
         // No conversation/turn product signal exists yet; leave that tier
-        // unset so resolution falls through to the app's selected product.
-        match resolve_short_id_in_context(id, candidates, None, selected.as_deref()) {
+        // unset rather than substituting the app's selected product.
+        match resolve_short_id_in_context(id, candidates, None) {
             ContextualShortIdResolution::Resolved(primary) => Ok(primary),
             ContextualShortIdResolution::NotFound { selector } => Err(RevealItemError::NotFound(selector)),
             ContextualShortIdResolution::Ambiguous { selector, candidates } => {

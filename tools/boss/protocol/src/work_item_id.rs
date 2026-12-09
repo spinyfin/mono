@@ -37,16 +37,16 @@ pub const WORK_ITEM_ID_NOT_FOUND_MARKER: &str = "no matching work item";
 /// Parsed form of a task/chore/project selector.
 ///
 /// Priority order:
-/// 1. `#42` / `42` / `T42` / `t42` / `P7` / `p7` → short id
-/// 2. `boss/42` / `boss/#42` → cross-product short id
+/// 1. `#<n>` / `<n>` / `T<n>` / `t<n>` / `P<n>` / `p<n>` → short id
+/// 2. `slug/<n>` / `slug/#<n>` / `slug/T<n>` → cross-product short id
 /// 3. `task_…` / `proj_…` / `prod_…` → primary id (typed)
 /// 4. anything else → opaque (slug / execution id / pass-through)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkItemSelector {
-    /// `42` / `#42` / `T42` / `P7` — short id; product may still be needed
+    /// `<n>` / `#<n>` / `T<n>` / `P<n>` — short id; product may still be needed
     /// when the number is not globally unique.
     ShortId(i64),
-    /// `boss/42` or `boss/#42` — short id in the named product slug.
+    /// `slug/<n>`, `slug/#<n>`, or `slug/T<n>` — short id in the named product slug.
     ProductShortId { product_slug: String, n: i64 },
     /// `task_…` / `proj_…` / `prod_…` — primary engine id.
     PrimaryId(String),
@@ -85,13 +85,11 @@ pub fn short_id_wire_form(n: i64) -> String {
 /// Parse `s` into a [`WorkItemSelector`].
 pub fn parse_work_item_selector(s: &str) -> WorkItemSelector {
     let s = s.trim();
-    // Cross-product form: "boss/42" or "boss/#42"
+    // Cross-product form: `slug/<n>`, `slug/#<n>`, or `slug/T<n>`
     if let Some(slash) = s.find('/') {
         let product_slug = &s[..slash];
-        let rest = s[slash + 1..].trim_start_matches('#');
         if !product_slug.is_empty()
-            && let Ok(n) = rest.parse::<i64>()
-            && n > 0
+            && let Some(n) = parse_product_scoped_short_id_number(&s[slash + 1..])
         {
             return WorkItemSelector::ProductShortId {
                 product_slug: product_slug.to_owned(),
@@ -139,6 +137,24 @@ pub fn parse_short_id_number(s: &str) -> Option<i64> {
     }
 }
 
+/// Number after a product slug: `<n>`, `#<n>`, `T<n>`, `t<n>`, `P<n>`, `p<n>`.
+fn parse_product_scoped_short_id_number(rest: &str) -> Option<i64> {
+    let rest = rest.trim_start_matches('#');
+    if let Ok(n) = rest.parse::<i64>() {
+        return (n > 0).then_some(n);
+    }
+    if rest.len() >= 2 {
+        let first = rest.as_bytes()[0];
+        if matches!(first, b'T' | b't' | b'P' | b'p')
+            && let Ok(n) = rest[1..].parse::<i64>()
+            && n > 0
+        {
+            return Some(n);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,6 +189,20 @@ mod tests {
                 n: 42,
             }
         );
+        assert_eq!(
+            parse_work_item_selector("isse/T42"),
+            WorkItemSelector::ProductShortId {
+                product_slug: "isse".into(),
+                n: 42,
+            }
+        );
+        assert_eq!(
+            parse_work_item_selector("isse/p7"),
+            WorkItemSelector::ProductShortId {
+                product_slug: "isse".into(),
+                n: 7,
+            }
+        );
     }
 
     #[test]
@@ -191,6 +221,7 @@ mod tests {
         assert!(is_friendly_work_item_selector("1135"));
         assert!(is_friendly_work_item_selector("#1135"));
         assert!(is_friendly_work_item_selector("boss/42"));
+        assert!(is_friendly_work_item_selector("isse/T42"));
         assert!(!is_friendly_work_item_selector("task_abc"));
         assert!(!is_friendly_work_item_selector("exec_abc"));
     }

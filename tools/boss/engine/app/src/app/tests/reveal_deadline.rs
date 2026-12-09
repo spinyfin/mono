@@ -103,7 +103,8 @@ async fn app_session_can_send_reveal_work_item_over_its_own_connection() {
         }
     }
 
-    // Report selected product so short-id resolution uses the same rule as `bossctl reveal`.
+    // Report selected product the way the app does after registration. Bare
+    // short-id reveal must not depend on this report.
     write_req(
         &mut writer,
         "sel-1",
