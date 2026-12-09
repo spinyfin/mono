@@ -172,7 +172,7 @@ fn no_marker_non_conflict_revision_reports_missing_command() {
 }
 
 #[test]
-fn worker_signal_seam_off_uses_blocked_marker_wording() {
+fn default_guidance_uses_blocked_proposal_wording() {
     let ws = tempfile::TempDir::new().unwrap();
     let prompt = compose_execution_prompt(
         ExecutionPromptParams::builder()
@@ -182,16 +182,15 @@ fn worker_signal_seam_off_uses_blocked_marker_wording() {
             .workspace_path(ws.path())
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
             .run_done_proposals_seam_enabled(true)
-            .worker_signal_proposals_seam_enabled(false)
             .build(),
     );
     assert!(
-        prompt.contains("[blocked] reason="),
-        "flag-off path must teach the marker:\n{prompt}"
+        prompt.contains("propose blocked --reason"),
+        "default path must teach the blocker proposal:\n{prompt}"
     );
     assert!(
-        !prompt.contains("propose blocked"),
-        "flag-off path must not teach propose blocked:\n{prompt}"
+        prompt.contains("propose blocked"),
+        "default path must teach propose blocked:\n{prompt}"
     );
 }
 
@@ -327,7 +326,7 @@ fn missing_local_path_without_override_is_not_treated_as_non_bazel() {
         );
         assert_unresolved_gate_neutral(&prompt);
         assert!(prompt.contains("no build command was found"));
-        assert!(prompt.contains("[blocked] reason="));
+        assert!(prompt.contains("propose blocked --reason"));
         for requirement in [
             "rdeps(//..., <changed-target>)",
             "except attr(tags, \"requires-credentials\", //...)",
@@ -534,7 +533,7 @@ fn non_bazel_ci_prompts_offer_evidence_unavailable_escalation() {
         assert!(prompt.contains("npm/pnpm/yarn invocation"));
         assert!(prompt.contains("`checkleft run` for a lint job"));
         assert!(prompt.contains("propose blocked --reason"));
-        assert!(prompt.contains("[blocked] reason="));
+        assert!(prompt.contains("propose blocked --reason"));
         assert!(prompt.contains("Do not use `propose done --outcome blocked`"));
         assert!(prompt.contains("undeclared commands") || prompt.contains("are rejected"));
     }

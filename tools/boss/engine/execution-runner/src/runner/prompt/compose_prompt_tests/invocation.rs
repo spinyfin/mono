@@ -111,7 +111,6 @@ fn rendered_prompt_uses_engine_owned_binary_invocations() {
             .work_item(&chore_without_pr())
             .workspace_path(std::path::Path::new("/tmp/workspace"))
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .worker_signal_proposals_seam_enabled(true)
             .run_done_proposals_seam_enabled(true)
             .build(),
     );
@@ -185,14 +184,9 @@ fn rendered_prompt_uses_engine_owned_binary_invocations() {
     }
 }
 
-/// `run_done_proposals_seam` and `worker_signal_proposals_seam` are independently
-/// defaulted off. Enabling only the former must still teach `propose done`,
-/// but must not teach `propose blocked` — that verb is the latter flag's job.
-/// The legacy `[blocked]` marker is Stop-boundary-only and cannot record a
-/// blocker emitted immediately before the terminal `propose done` call, so
-/// this mixed-flag path preserves the reason on `--summary` instead.
+/// Completion declarations retain their gate; blocker proposals are always taught.
 #[test]
-fn run_done_seam_on_worker_signal_seam_off_teaches_summary_not_blocked_verb() {
+fn run_done_seam_on_teaches_blocked_proposals_and_question_exception() {
     let ws = bazel_workspace();
     let prompt = compose_execution_prompt(
         ExecutionPromptParams::builder()
@@ -213,20 +207,20 @@ fn run_done_seam_on_worker_signal_seam_off_teaches_summary_not_blocked_verb() {
         "run_done seam on: must teach the propose done verb:\n{prompt}",
     );
     assert!(
-        !prompt.contains("propose blocked"),
-        "worker_signal seam off: run_done directive must not teach propose blocked:\n{prompt}",
+        prompt.contains("propose blocked"),
+        "run_done directive must teach propose blocked:\n{prompt}",
     );
     assert!(
         !prompt.contains("a `[blocked] reason=\"...\"` marker alone records"),
-        "worker_signal seam off: must not claim the marker records synchronously:\n{prompt}",
+        "must not claim the marker records synchronously:\n{prompt}",
     );
     assert!(
         !prompt.contains("Emit a `[blocked] reason=\"...\"` marker alongside it"),
-        "worker_signal seam off: must not instruct emitting the marker immediately before propose done:\n{prompt}",
+        "must not instruct emitting the marker immediately before propose done:\n{prompt}",
     );
     assert!(
-        prompt.contains("Put the blocker reason in this call's `--summary`"),
-        "worker_signal seam off: blocked outcome must preserve the reason on propose done --summary:\n{prompt}",
+        prompt.contains("A declaration that carries a question is its own blocker record: do NOT also file"),
+        "question-bearing declarations must not create a duplicate blocker:\n{prompt}",
     );
     assert!(prompt.contains(
         "--question \"Approve switching the retry to exponential backoff?\" --answer-type yes-no --explanation-file /tmp/explanation.txt"
@@ -283,15 +277,12 @@ fn run_done_seam_on_worker_signal_seam_off_teaches_summary_not_blocked_verb() {
         "file-count guidance must rule out the wrong routes for a split:\n{prompt}",
     );
     assert!(
-        prompt.contains("the marker is Stop-boundary-only"),
-        "worker_signal seam off: must describe the marker as Stop-boundary-only:\n{prompt}",
+        prompt.contains("File `\"$BOSS_BIN\" propose blocked --reason \"...\"` alongside it (before this call), unless the declaration carries a question"),
+        "must record blockers before terminal declarations except for questions:\n{prompt}",
     );
     assert!(
-        prompt.contains(
-            "a `[blocked] reason=\"...\"` marker is parsed only at the Stop boundary (when the turn \
-             ends without a terminal `propose done`) and records"
-        ),
-        "worker_signal seam off: while-continuing must teach Stop-boundary-only marker parsing:\n{prompt}",
+        prompt.contains("`\"$BOSS_BIN\" propose blocked --reason \"...\"` alone records"),
+        "while-continuing must teach synchronous blocker recording:\n{prompt}",
     );
 }
 
@@ -377,7 +368,7 @@ fn run_done_directive_gates_waiting_prerequisites_by_execution_kind() {
 }
 
 #[test]
-fn run_done_seam_on_worker_signal_seam_on_teaches_propose_blocked() {
+fn run_done_seam_on_teaches_propose_blocked() {
     let prompt = compose_execution_prompt(
         ExecutionPromptParams::builder()
             .review_signal_checks(|_| &[])
@@ -385,7 +376,6 @@ fn run_done_seam_on_worker_signal_seam_on_teaches_propose_blocked() {
             .work_item(&chore_without_pr())
             .workspace_path(std::path::Path::new("/tmp/workspace"))
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .worker_signal_proposals_seam_enabled(true)
             .run_done_proposals_seam_enabled(true)
             .build(),
     );
@@ -408,7 +398,6 @@ fn both_seams_on_forbid_companion_propose_blocked_for_typed_questions() {
             .work_item(&chore_without_pr())
             .workspace_path(std::path::Path::new("/tmp/workspace"))
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .worker_signal_proposals_seam_enabled(true)
             .run_done_proposals_seam_enabled(true)
             .build(),
     );
@@ -534,8 +523,8 @@ fn revision_prepush_gate_allows_evidenced_unattributable_push_when_run_done_seam
         "run_done seam on: the revision gate must reference the canonical exception:\n{gate}",
     );
     assert!(
-        !prompt.contains("propose blocked"),
-        "worker_signal seam off: revision run_done text must not teach propose blocked:\n{prompt}",
+        prompt.contains("propose blocked"),
+        "revision run_done text must teach propose blocked:\n{prompt}",
     );
 }
 

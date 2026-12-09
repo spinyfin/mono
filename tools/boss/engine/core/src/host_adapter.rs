@@ -1105,22 +1105,9 @@ impl HostAdapter for SshHostAdapter {
             work_item,
             workspace_path,
             cube_change_id,
-            // Editorial controls and every worker-proposal-seam prompt gate
-            // default OFF on the remote path: SshHostAdapter does not hold a
-            // FeatureFlagsStore (its `cfg` is "not yet read"; see struct
-            // docs), so every seam flag is
-            // left unset here, and the builder's `#[builder(default)]`
-            // `false` applies — regardless of the engine's own (local) read
-            // of `worker_signal_proposals_seam` /
-            // `deferred_scope_proposals_seam` / `followup_proposals_seam` /
-            // `automation_outcome_proposals_seam` — the remote worker always
-            // gets the legacy marker/artifact text, even when the engine's
-            // read path is proposals-first. That marker/artifact then
-            // always counts as a fallback hit in
-            // `worker_proposals.fallback_hit.*` — see the caveat on those
-            // counters' declaration in `completion.rs` before using them as
-            // an exit criterion. Wire feature flags into the remote path
-            // alongside the cross-host config work (PR3/PR4).
+            // Remote spawns retain the default-off editorial, automation-outcome
+            // and completion-declaration gates because this adapter has no flag store.
+            // Blocker, effort, deferred-scope and follow-up guidance is unconditional.
             //
             // `run_done_proposals_seam` is the one seam where this hardcode
             // is not merely a lost optimisation. The others degrade to "the

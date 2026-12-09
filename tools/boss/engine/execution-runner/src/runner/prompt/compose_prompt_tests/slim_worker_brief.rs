@@ -151,7 +151,6 @@ fn render_pair(
     driver_slug: &str,
     workspace: &std::path::Path,
     run_done_seam: bool,
-    worker_signal_seam: bool,
     slim: bool,
 ) -> (String, String) {
     let registry = DriverRegistry::default();
@@ -181,9 +180,6 @@ fn render_pair(
             .maybe_conflict_attempt(case.conflict.as_ref())
             .maybe_ci_attempt(case.ci.as_ref())
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .worker_signal_proposals_seam_enabled(worker_signal_seam)
-            .deferred_scope_proposals_seam_enabled(worker_signal_seam)
-            .followup_proposals_seam_enabled(worker_signal_seam)
             .run_done_proposals_seam_enabled(run_done_seam)
             .slim_worker_brief(slim)
             .build(),
@@ -204,13 +200,10 @@ fn default_and_false_slim_worker_brief_are_byte_identical_to_control() {
                 .maybe_conflict_attempt(case.conflict.as_ref())
                 .maybe_ci_attempt(case.ci.as_ref())
                 .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-                .worker_signal_proposals_seam_enabled(true)
-                .deferred_scope_proposals_seam_enabled(true)
-                .followup_proposals_seam_enabled(true)
                 .run_done_proposals_seam_enabled(true)
                 .build(),
         );
-        let (_, brief_false) = render_pair(&case, "claude", ws.path(), true, true, false);
+        let (_, brief_false) = render_pair(&case, "claude", ws.path(), true, false);
         assert_eq!(
             brief_default, brief_false,
             "[{}] explicit slim_worker_brief=false must match omitted default",
@@ -239,8 +232,8 @@ fn non_standard_worker_kinds_are_unchanged_by_slim_worker_brief() {
             ci: None,
         };
         for slug in registry.slugs() {
-            let (ctrl_rules, ctrl_brief) = render_pair(&case, slug, ws.path(), true, true, false);
-            let (slim_rules, slim_brief) = render_pair(&case, slug, ws.path(), true, true, true);
+            let (ctrl_rules, ctrl_brief) = render_pair(&case, slug, ws.path(), true, false);
+            let (slim_rules, slim_brief) = render_pair(&case, slug, ws.path(), true, true);
             assert_eq!(
                 slim_rules, ctrl_rules,
                 "non-Standard kind {kind:?} on {slug} must keep control worker rules byte-for-byte"
@@ -316,8 +309,8 @@ fn every_control_rule_appears_exactly_once_in_treated_rules_plus_brief_across_ki
         );
 
         for slug in &drivers {
-            let (ctrl_rules, ctrl_brief) = render_pair(&case, slug, ws.path(), true, true, false);
-            let (slim_rules, slim_brief) = render_pair(&case, slug, ws.path(), true, true, true);
+            let (ctrl_rules, ctrl_brief) = render_pair(&case, slug, ws.path(), true, false);
+            let (slim_rules, slim_brief) = render_pair(&case, slug, ws.path(), true, true);
             let combined = format!("{slim_rules}\n{slim_brief}");
             let ctx = format!("[{} / driver={slug}]", case.label);
 
@@ -635,14 +628,11 @@ fn rules_have_section(rules: &str, name: &str) -> bool {
         .any(|line| line.trim_start_matches(['#', '*', ' ']).starts_with(name))
 }
 
-/// Seam-off and mixed-seam branches of the treated text (the revisions marker
-/// wording, prerequisite guidance, the empty-diff blocked pointer, the bazel
-/// gate's other-timeout wording, the question companion) are exercised under
-/// all four `(run_done, worker_signal)` combinations: every pointer in the
-/// treated brief and rules must name a section the rules carry, and the
-/// seam-independent rules must still appear exactly once.
+/// With completion declarations both enabled and disabled, every pointer in
+/// the treated brief and rules names a section the rules carry, and shared
+/// rules appear exactly once.
 #[test]
-fn pointer_targets_exist_and_single_occurrence_holds_across_all_seam_combinations() {
+fn pointer_targets_exist_and_single_occurrence_holds_across_completion_seam_states() {
     let ws = bazel_workspace();
     let registry = DriverRegistry::default();
     let drivers: Vec<&str> = registry.slugs().collect();
@@ -655,13 +645,10 @@ fn pointer_targets_exist_and_single_occurrence_holds_across_all_seam_combination
                 | ExecutionKind::ConflictResolution
         );
         for slug in &drivers {
-            for (run_done_seam, worker_signal_seam) in [(false, false), (false, true), (true, false), (true, true)] {
-                let (rules, brief) = render_pair(&case, slug, ws.path(), run_done_seam, worker_signal_seam, true);
+            for run_done_seam in [false, true] {
+                let (rules, brief) = render_pair(&case, slug, ws.path(), run_done_seam, true);
                 let combined = format!("{rules}\n{brief}");
-                let ctx = format!(
-                    "[{} / driver={slug} / run_done={run_done_seam} worker_signal={worker_signal_seam}]",
-                    case.label
-                );
+                let ctx = format!("[{} / driver={slug} / run_done={run_done_seam}]", case.label);
 
                 for text in [&brief, &rules] {
                     for target in pointer_targets(text) {
@@ -728,7 +715,7 @@ fn pointer_targets_exist_and_single_occurrence_holds_across_all_seam_combination
 fn file_count_protocol_is_gated_to_multi_file_implementation_kinds_only() {
     let ws = bazel_workspace();
     for case in standard_cases() {
-        let (rules, brief) = render_pair(&case, "claude", ws.path(), true, true, true);
+        let (rules, brief) = render_pair(&case, "claude", ws.path(), true, true);
         let combined = format!("{rules}\n{brief}");
         let expects_protocol = matches!(
             case.execution.kind,
@@ -777,7 +764,7 @@ fn done_declaration_is_kind_gated_for_outcomes_question_types_and_build_gate_exc
         let kind = &case.execution.kind;
         // Templated CI remediation (with ci_attempt) returns before run_done; still test rules gating.
         let is_ci_templated = *kind == ExecutionKind::CiRemediation && case.ci.is_some();
-        let (rules, brief) = render_pair(&case, "claude", ws.path(), true, true, true);
+        let (rules, brief) = render_pair(&case, "claude", ws.path(), true, true);
 
         let has_bound_pr = matches!(
             kind,
@@ -941,7 +928,6 @@ fn slim_non_bazel_and_unresolved_gates_keep_pointers_without_bazel_leakage() {
             .workspace_path(non_bazel.path())
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
             .run_done_proposals_seam_enabled(true)
-            .worker_signal_proposals_seam_enabled(true)
             .slim_worker_brief(true)
             .build(),
     );
@@ -959,7 +945,6 @@ fn slim_non_bazel_and_unresolved_gates_keep_pointers_without_bazel_leakage() {
             .workspace_path(missing_path)
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
             .run_done_proposals_seam_enabled(true)
-            .worker_signal_proposals_seam_enabled(true)
             .slim_worker_brief(true)
             .build(),
     );
@@ -973,7 +958,7 @@ fn treated_rules_and_prompts_pass_vocabulary_and_invocation_hygiene() {
     let ws = bazel_workspace();
     for case in standard_cases() {
         for seams in [false, true] {
-            let (rules, brief) = render_pair(&case, "claude", ws.path(), seams, seams, true);
+            let (rules, brief) = render_pair(&case, "claude", ws.path(), seams, true);
             assert_no_forbidden_prose(&format!("slim rules [{} seams={seams}]", case.label), &rules);
             assert_no_forbidden_prose(&format!("slim brief [{} seams={seams}]", case.label), &brief);
             for (surface, text) in [("rules", &rules), ("brief", &brief)] {
@@ -1007,8 +992,8 @@ fn treated_rules_and_prompts_pass_vocabulary_and_invocation_hygiene() {
 fn print_slim_worker_brief_byte_comparison_by_kind() {
     let ws = bazel_workspace();
     for case in standard_cases() {
-        let (ctrl_rules, ctrl_brief) = render_pair(&case, "claude", ws.path(), true, true, false);
-        let (slim_rules, slim_brief) = render_pair(&case, "claude", ws.path(), true, true, true);
+        let (ctrl_rules, ctrl_brief) = render_pair(&case, "claude", ws.path(), true, false);
+        let (slim_rules, slim_brief) = render_pair(&case, "claude", ws.path(), true, true);
         let ctrl_total = ctrl_rules.len() + ctrl_brief.len();
         let slim_total = slim_rules.len() + slim_brief.len();
         let saved = ctrl_total.saturating_sub(slim_total);

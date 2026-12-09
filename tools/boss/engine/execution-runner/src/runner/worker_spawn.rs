@@ -93,12 +93,6 @@ pub struct WorkerSpawnOpts {
     #[builder(default)]
     pub max_embed_diff_lines: u64,
     #[builder(default)]
-    pub worker_signal_proposals_seam_enabled: bool,
-    #[builder(default)]
-    pub deferred_scope_proposals_seam_enabled: bool,
-    #[builder(default)]
-    pub followup_proposals_seam_enabled: bool,
-    #[builder(default)]
     pub automation_outcome_proposals_seam_enabled: bool,
     #[builder(default)]
     pub run_done_proposals_seam_enabled: bool,
@@ -1011,9 +1005,6 @@ pub async fn compose_worker_spawn(
         review_signal_checks,
         editorial_enabled,
         max_embed_diff_lines,
-        worker_signal_proposals_seam_enabled,
-        deferred_scope_proposals_seam_enabled,
-        followup_proposals_seam_enabled,
         automation_outcome_proposals_seam_enabled,
         run_done_proposals_seam_enabled,
         bazel_workspace,
@@ -1367,9 +1358,6 @@ pub async fn compose_worker_spawn(
                         .maybe_design_guidance(product_design_guidance.as_deref())
                         .pr_template_set(&pr_template_set)
                         .editorial_enabled(editorial_enabled)
-                        .worker_signal_proposals_seam_enabled(worker_signal_proposals_seam_enabled)
-                        .deferred_scope_proposals_seam_enabled(deferred_scope_proposals_seam_enabled)
-                        .followup_proposals_seam_enabled(followup_proposals_seam_enabled)
                         .run_done_proposals_seam_enabled(run_done_proposals_seam_enabled)
                         .maybe_bazel_workspace(bazel_workspace)
                         .remote_workspace(remote_workspace)
@@ -1407,9 +1395,6 @@ pub async fn compose_worker_spawn(
                     .maybe_design_guidance(product_design_guidance.as_deref())
                     .pr_template_set(&pr_template_set)
                     .editorial_enabled(editorial_enabled)
-                    .worker_signal_proposals_seam_enabled(worker_signal_proposals_seam_enabled)
-                    .deferred_scope_proposals_seam_enabled(deferred_scope_proposals_seam_enabled)
-                    .followup_proposals_seam_enabled(followup_proposals_seam_enabled)
                     .run_done_proposals_seam_enabled(run_done_proposals_seam_enabled)
                     .maybe_bazel_workspace(bazel_workspace)
                     .remote_workspace(remote_workspace)
@@ -1784,9 +1769,6 @@ pub async fn compose_worker_spawn(
                 .maybe_design_guidance(product_design_guidance.as_deref())
                 .pr_template_set(&pr_template_set)
                 .editorial_enabled(editorial_enabled)
-                .worker_signal_proposals_seam_enabled(worker_signal_proposals_seam_enabled)
-                .deferred_scope_proposals_seam_enabled(deferred_scope_proposals_seam_enabled)
-                .followup_proposals_seam_enabled(followup_proposals_seam_enabled)
                 .run_done_proposals_seam_enabled(run_done_proposals_seam_enabled)
                 .merge_order_preservation(&merge_order_preservation)
                 .maybe_bazel_workspace(bazel_workspace)

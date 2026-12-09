@@ -797,7 +797,7 @@ fn bazel_workspace() -> tempfile::TempDir {
 }
 
 #[test]
-fn bazel_gate_present_for_chore_on_bazel_workspace_seam_on() {
+fn bazel_gate_present_for_chore_on_bazel_workspace_with_proposal_guidance() {
     let ws = bazel_workspace();
     let prompt = compose_execution_prompt(
         ExecutionPromptParams::builder()
@@ -806,7 +806,6 @@ fn bazel_gate_present_for_chore_on_bazel_workspace_seam_on() {
             .work_item(&chore_without_pr())
             .workspace_path(ws.path())
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .worker_signal_proposals_seam_enabled(true)
             .build(),
     );
     assert!(
@@ -819,7 +818,7 @@ fn bazel_gate_present_for_chore_on_bazel_workspace_seam_on() {
     );
     assert!(
         prompt.contains("\"$BOSS_BIN\" propose blocked"),
-        "with the seam flag on, the gate must direct failures to the $BOSS_BIN propose blocked \
+        "unconditionally, the gate must direct failures to the $BOSS_BIN propose blocked \
              verb:\n{prompt}",
     );
     assert!(
@@ -884,11 +883,8 @@ fn terminal_directive_gates_the_pr_on_real_results_without_reading_as_a_backgrou
 }
 
 #[test]
-fn bazel_gate_present_for_chore_on_bazel_workspace_seam_off() {
-    // Flag off (the builder default, matching the registry default):
-    // the gate must point failures at the legacy `[blocked]` marker, not
-    // `"$BOSS_BIN" propose` — a worker on the flag-off path must never be
-    // taught a verb the engine's read path won't yet honor.
+fn bazel_gate_present_for_chore_on_bazel_workspace_by_default() {
+    // Default prompts must teach synchronous proposals.
     let ws = bazel_workspace();
     let prompt = compose_execution_prompt(
         ExecutionPromptParams::builder()
@@ -904,18 +900,17 @@ fn bazel_gate_present_for_chore_on_bazel_workspace_seam_off() {
         "bazel pre-push gate must fire for code chores on a Bazel workspace:\n{prompt}",
     );
     assert!(
-        !prompt.contains("\"$BOSS_BIN\" propose blocked") && prompt.contains("\"$BOSS_BIN\" propose effort-escalation"),
-        "with the seam flag off, the gate must teach effort proposals while keeping blocked on its marker:\n{prompt}",
+        prompt.contains("\"$BOSS_BIN\" propose blocked") && prompt.contains("\"$BOSS_BIN\" propose effort-escalation"),
+        "by default, the gate must teach effort proposals alongside blocker proposals:\n{prompt}",
     );
     assert!(
-        prompt.contains("[blocked] reason=\"...\""),
-        "with the seam flag off, the gate must direct failures to the legacy [blocked] \
-             marker:\n{prompt}",
+        prompt.contains("propose blocked --reason"),
+        "by default, the gate must direct failures to blocker proposals:\n{prompt}",
     );
 }
 
 #[test]
-fn worker_escalation_directive_teaches_boss_propose_verbs_when_seam_is_on() {
+fn worker_escalation_directive_teaches_boss_propose_verbs_with_proposal_guidance() {
     let ws = tempfile::TempDir::new().unwrap();
     let prompt = compose_execution_prompt(
         ExecutionPromptParams::builder()
@@ -924,32 +919,31 @@ fn worker_escalation_directive_teaches_boss_propose_verbs_when_seam_is_on() {
             .work_item(&chore_without_pr())
             .workspace_path(ws.path())
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .worker_signal_proposals_seam_enabled(true)
             .build(),
     );
     assert!(
         prompt.contains("\"$BOSS_BIN\" propose effort-escalation --level"),
-        "seam on: the prompt must teach the effort-escalation verb with a worked example:\n{prompt}",
+        "proposal guidance: the prompt must teach the effort-escalation verb with a worked example:\n{prompt}",
     );
     assert!(
         prompt.contains("\"$BOSS_BIN\" propose blocked --reason"),
-        "seam on: the prompt must teach the blocked verb with a worked example:\n{prompt}",
+        "proposal guidance: the prompt must teach the blocked verb with a worked example:\n{prompt}",
     );
     assert!(
         prompt.contains("Bootstrap fallback only:") && prompt.contains("[blocked] reason="),
-        "seam on: [blocked] must be documented as the bootstrap-only fallback, not a \
+        "proposal guidance: [blocked] must be documented as the bootstrap-only fallback, not a \
              normal-path channel:\n{prompt}",
     );
     assert!(
         !prompt.contains("[effort-escalation] requested_level="),
-        "seam on: new workers must no longer be taught the [effort-escalation] marker \
+        "proposal guidance: new workers must no longer be taught the [effort-escalation] marker \
              grammar at all:\n{prompt}",
     );
 }
 
 #[test]
-fn worker_escalation_directive_teaches_command_when_seam_is_off() {
-    // Effort proposals are available with the seam off; blocked retains its marker.
+fn worker_escalation_directive_teaches_command_by_default() {
+    // Both effort escalation and blockers use proposals by default.
     let ws = tempfile::TempDir::new().unwrap();
     let prompt = compose_execution_prompt(
         ExecutionPromptParams::builder()
@@ -961,16 +955,16 @@ fn worker_escalation_directive_teaches_command_when_seam_is_off() {
             .build(),
     );
     assert!(
-        !prompt.contains("\"$BOSS_BIN\" propose blocked") && prompt.contains("\"$BOSS_BIN\" propose effort-escalation"),
-        "seam off: the escalation directive must teach effort proposals while keeping blocked on its marker:\n{prompt}",
+        prompt.contains("\"$BOSS_BIN\" propose blocked") && prompt.contains("\"$BOSS_BIN\" propose effort-escalation"),
+        "default guidance: the escalation directive must teach effort proposals alongside blocker proposals:\n{prompt}",
     );
     assert!(
         !prompt.contains("[effort-escalation] requested_level="),
-        "seam off: effort escalation must use the proposal command:\n{prompt}",
+        "default guidance: effort escalation must use the proposal command:\n{prompt}",
     );
     assert!(
-        prompt.contains("[blocked] reason=\"<why>\""),
-        "seam off: the directive must teach the [blocked] marker grammar:\n{prompt}",
+        prompt.contains("Bootstrap fallback only:"),
+        "default guidance: the directive must describe the bootstrap-only marker fallback:\n{prompt}",
     );
 }
 
@@ -1356,11 +1350,10 @@ fn conflict_revision_uses_merge_correctness_gate_not_full_test_gate() {
 }
 
 #[test]
-fn conflict_revision_gate_points_at_boss_propose_blocked_when_seam_is_on() {
-    // Mirrors `bazel_gate_present_for_chore_on_bazel_workspace_seam_on`,
+fn conflict_revision_gate_points_at_boss_propose_blocked_with_proposal_guidance() {
+    // Mirrors `bazel_gate_present_for_chore_on_bazel_workspace_with_proposal_guidance`,
     // but for the conflict-resolution revision's own gate text
     // (`bazel_conflict_resolution_gate_text`) — a separate call site
-    // threading the same `worker_signal_proposals_seam_enabled` flag.
     let ws = bazel_workspace();
     let work_item = revision_task_with_created_via(None, "merge-conflict:crz_frag_01");
     let attempt = sample_conflict_attempt();
@@ -1372,19 +1365,18 @@ fn conflict_revision_gate_points_at_boss_propose_blocked_when_seam_is_on() {
             .workspace_path(ws.path())
             .conflict_attempt(&attempt)
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .worker_signal_proposals_seam_enabled(true)
             .build(),
     );
     assert!(
         prompt.contains(
             "Do NOT idle waiting on a wedged build; call `\"$BOSS_BIN\" propose blocked --reason \"...\"` naming the failure and stop."
         ),
-        "seam on: conflict-resolution gate's own sentence must direct a wedged build to boss \
+        "proposal guidance: conflict-resolution gate's own sentence must direct a wedged build to boss \
              propose blocked (not merely any occurrence of that phrase elsewhere in the prompt):\n{prompt}",
     );
     assert!(
         !prompt.contains("[blocked] reason=\"...\""),
-        "seam on: conflict-resolution gate must not also teach the legacy marker:\n{prompt}",
+        "proposal guidance: conflict-resolution gate must not also teach the legacy marker:\n{prompt}",
     );
     assert!(
         prompt.contains(
@@ -1399,7 +1391,7 @@ fn conflict_revision_gate_points_at_boss_propose_blocked_when_seam_is_on() {
 }
 
 #[test]
-fn conflict_revision_gate_points_at_legacy_marker_when_seam_is_off() {
+fn conflict_revision_gate_points_at_blocker_proposal_by_default() {
     let ws = bazel_workspace();
     let work_item = revision_task_with_created_via(None, "merge-conflict:crz_frag_01");
     let attempt = sample_conflict_attempt();
@@ -1414,23 +1406,19 @@ fn conflict_revision_gate_points_at_legacy_marker_when_seam_is_off() {
             .build(),
     );
     assert!(
-        prompt.contains(
-            "Do NOT idle waiting on a wedged build; emit a `[blocked] reason=\"...\"` marker naming the failure and stop."
-        ),
-        "seam off (builder default = registry default): conflict-resolution gate's own \
-             sentence must direct a wedged build to the legacy [blocked] marker:\n{prompt}",
+        prompt.contains("Do NOT idle waiting on a wedged build; call `\"$BOSS_BIN\" propose blocked --reason \"...\"` naming the failure and stop."),
+        "default guidance: conflict-resolution gate's own \
+             sentence must direct a wedged build to the blocker proposal:\n{prompt}",
     );
     assert!(
-        !prompt.contains("\"$BOSS_BIN\" propose blocked") && prompt.contains("\"$BOSS_BIN\" propose effort-escalation"),
-        "seam off: conflict-resolution gate must teach effort proposals while keeping blocked on its marker:\n{prompt}",
+        prompt.contains("\"$BOSS_BIN\" propose blocked") && prompt.contains("\"$BOSS_BIN\" propose effort-escalation"),
+        "default guidance: conflict-resolution gate must teach effort proposals alongside blocker proposals:\n{prompt}",
     );
 }
 
 #[test]
-fn no_op_directive_points_at_boss_propose_blocked_when_seam_is_on() {
-    // `no_op_completion_directive`'s "if you are blocked" pointer mirrors
-    // `worker_signal_proposals_seam_enabled` — a worker reading that
-    // pointer must land on whichever channel this run actually honors.
+fn no_op_directive_points_at_boss_propose_blocked_with_proposal_guidance() {
+    // The no-op directive must point at the synchronous blocker channel.
     let prompt = compose_execution_prompt(
         ExecutionPromptParams::builder()
             .review_signal_checks(|_| &[])
@@ -1438,21 +1426,20 @@ fn no_op_directive_points_at_boss_propose_blocked_when_seam_is_on() {
             .work_item(&chore_without_pr())
             .workspace_path(std::path::Path::new("/tmp/workspace"))
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .worker_signal_proposals_seam_enabled(true)
             .build(),
     );
     assert!(
         prompt.contains("call `\"$BOSS_BIN\" propose blocked --reason \"...\"` instead"),
-        "seam on: no-op directive's blocked-pointer must name $BOSS_BIN propose blocked:\n{prompt}",
+        "proposal guidance: no-op directive's blocked-pointer must name $BOSS_BIN propose blocked:\n{prompt}",
     );
     assert!(
         !prompt.contains("emit a `[blocked] reason=\"...\"` marker instead"),
-        "seam on: no-op directive must not also point at the legacy marker:\n{prompt}",
+        "proposal guidance: no-op directive must not also point at the legacy marker:\n{prompt}",
     );
 }
 
 #[test]
-fn no_op_directive_points_at_legacy_marker_when_seam_is_off() {
+fn no_op_directive_points_at_blocker_proposal_by_default() {
     let prompt = compose_execution_prompt(
         ExecutionPromptParams::builder()
             .review_signal_checks(|_| &[])
@@ -1463,13 +1450,13 @@ fn no_op_directive_points_at_legacy_marker_when_seam_is_off() {
             .build(),
     );
     assert!(
-        prompt.contains("emit a `[blocked] reason=\"...\"` marker instead"),
-        "seam off (builder default = registry default): no-op directive's blocked-pointer \
-             must name the legacy [blocked] marker:\n{prompt}",
+        prompt.contains("call `\"$BOSS_BIN\" propose blocked --reason \"...\"` instead"),
+        "default guidance: no-op directive's blocked-pointer \
+             must name the blocker proposal:\n{prompt}",
     );
     assert!(
-        !prompt.contains("call `\"$BOSS_BIN\" propose blocked --reason \"...\"` instead"),
-        "seam off: no-op directive must not point at $BOSS_BIN propose:\n{prompt}",
+        !prompt.contains("emit a `[blocked] reason=\"...\"` marker instead"),
+        "default guidance: no-op directive must not point at the legacy marker:\n{prompt}",
     );
 }
 
@@ -1985,8 +1972,8 @@ fn deferred_scope_directive_present_for_chore_implementation() {
             .build(),
     );
     assert!(
-        prompt.contains("[deferred-scope] summary=\"<what you did not deliver>\""),
-        "chore_implementation prompt must teach the [deferred-scope] marker grammar:\n{prompt}",
+        prompt.contains("propose deferred-scope --summary \"<what you did not deliver>\""),
+        "chore_implementation prompt must teach the deferred-scope proposal command:\n{prompt}",
     );
     assert!(
         prompt.contains("filed as a followup"),
@@ -1994,19 +1981,19 @@ fn deferred_scope_directive_present_for_chore_implementation() {
     );
     assert!(
         prompt.contains("only sanctioned channel for declaring deferred scope"),
-        "directive must state the marker is the only sanctioned channel — prose-only \
-             deferral declarations (e.g. a \"## Deferred\" section with no markers) must be \
+        "directive must state the proposal is the only sanctioned channel — prose-only \
+             deferral declarations (e.g. a \"## Deferred\" section with no proposals) must be \
              called out as insufficient:\n{prompt}",
     );
     assert!(
         prompt.contains("protocol violation"),
-        "directive must state that a prose deferral section with no matching markers is a \
+        "directive must state that a prose deferral section with no matching proposals is a \
              protocol violation reviewers are instructed to flag:\n{prompt}",
     );
 }
 
 #[test]
-fn deferred_scope_directive_teaches_boss_propose_verb_when_seam_is_on() {
+fn deferred_scope_directive_teaches_boss_propose_verb_with_proposal_guidance() {
     let prompt = compose_execution_prompt(
         ExecutionPromptParams::builder()
             .review_signal_checks(|_| &[])
@@ -2014,16 +2001,15 @@ fn deferred_scope_directive_teaches_boss_propose_verb_when_seam_is_on() {
             .work_item(&chore_without_pr())
             .workspace_path(std::path::Path::new("/tmp/workspace"))
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .deferred_scope_proposals_seam_enabled(true)
             .build(),
     );
     assert!(
         prompt.contains("\"$BOSS_BIN\" propose deferred-scope --summary"),
-        "seam on: the prompt must teach the deferred-scope verb with a worked example:\n{prompt}",
+        "proposal guidance: the prompt must teach the deferred-scope verb with a worked example:\n{prompt}",
     );
     assert!(
         !prompt.contains("[deferred-scope] summary="),
-        "seam on: the prompt must not also teach the legacy marker grammar:\n{prompt}",
+        "proposal guidance: the prompt must not also teach the legacy marker grammar:\n{prompt}",
     );
 }
 
@@ -2040,19 +2026,16 @@ fn deferred_scope_directive_present_for_revision_implementation() {
             .build(),
     );
     assert!(
-        prompt.contains("[deferred-scope] summary=\"<what you did not deliver>\""),
-        "revision_implementation prompt must teach the [deferred-scope] marker grammar:\n{prompt}",
+        prompt.contains("propose deferred-scope --summary \"<what you did not deliver>\""),
+        "revision_implementation prompt must teach the deferred-scope proposal command:\n{prompt}",
     );
 }
 
 #[test]
-fn deferred_scope_directive_teaches_boss_propose_verb_when_seam_is_on_for_revision_implementation() {
-    // Mirrors `deferred_scope_directive_teaches_boss_propose_verb_when_seam_is_on`
+fn deferred_scope_directive_teaches_boss_propose_verb_with_proposal_guidance_for_revision_implementation() {
+    // Mirrors `deferred_scope_directive_teaches_boss_propose_verb_with_proposal_guidance`
     // above, but through `compose_revision_directive`'s call site
-    // (runner.rs's `proposals_seam_flags` tuple) rather than the
-    // chore/task-implementation one — the two flags in that tuple are
-    // same-typed bools a future edit could transpose silently, so both
-    // call sites need their own coverage.
+    // rather than the chore/task-implementation path; both need coverage.
     let work_item = revision_task_with_created_via(None, "operator");
     let prompt = compose_execution_prompt(
         ExecutionPromptParams::builder()
@@ -2061,16 +2044,15 @@ fn deferred_scope_directive_teaches_boss_propose_verb_when_seam_is_on_for_revisi
             .work_item(&work_item)
             .workspace_path(std::path::Path::new("/tmp/workspace"))
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .deferred_scope_proposals_seam_enabled(true)
             .build(),
     );
     assert!(
         prompt.contains("\"$BOSS_BIN\" propose deferred-scope --summary"),
-        "revision prompt, seam on: must teach the deferred-scope verb with a worked example:\n{prompt}",
+        "revision prompt, proposal guidance: must teach the deferred-scope verb with a worked example:\n{prompt}",
     );
     assert!(
         !prompt.contains("[deferred-scope] summary="),
-        "revision prompt, seam on: must not also teach the legacy marker grammar:\n{prompt}",
+        "revision prompt, proposal guidance: must not also teach the legacy marker grammar:\n{prompt}",
     );
 }
 
@@ -2109,18 +2091,17 @@ fn revision_no_op_directive_teaches_no_changes_needed_declaration() {
 }
 
 #[test]
-fn escalation_protocol_directive_present_for_revision_implementation_seam_off() {
+fn escalation_protocol_directive_present_for_revision_implementation_by_default() {
     // A RevisionImplementation prompt never received
     // `worker_escalation_protocol_directive` — only TaskImplementation /
     // ChoreImplementation / ProjectDesign / InvestigationImplementation did
     // (see the `matches!` guard above `deferred_scope_directive`'s call
     // site). But `compose_revision_directive` injects a Bazel pre-push gate
-    // whose flag-on failure sentence points at `"$BOSS_BIN" propose blocked` and,
+    // whose failure sentence points at `"$BOSS_BIN" propose blocked` and,
     // for the non-conflict-resolution variant, at "see \"If you are blocked
     // or the work is bigger than estimated\" below for the exact syntax" —
     // a section that was never rendered for revisions, leaving the
-    // cross-reference dangling. Assert the section is now present on both
-    // the seam-off (this test) and seam-on (below) revision paths.
+    // cross-reference dangling. Assert the section is present for revisions.
     let work_item = revision_task_with_created_via(None, "operator");
     let prompt = compose_execution_prompt(
         ExecutionPromptParams::builder()
@@ -2137,12 +2118,12 @@ fn escalation_protocol_directive_present_for_revision_implementation_seam_off() 
              Bazel gate's cross-reference to it is not dangling:\n{prompt}",
     );
     assert!(
-        prompt.contains("[blocked] reason=\"<why>\""),
-        "revision prompt, seam off: escalation section must teach the legacy [blocked] marker:\n{prompt}",
+        prompt.contains("Bootstrap fallback only:"),
+        "revision prompt, default guidance: escalation section must describe the bootstrap-only blocker fallback:\n{prompt}",
     );
     assert!(
-        !prompt.contains("\"$BOSS_BIN\" propose blocked") && prompt.contains("\"$BOSS_BIN\" propose effort-escalation"),
-        "revision prompt, seam off: escalation section must teach effort proposals while keeping blocked on its marker:\n{prompt}",
+        prompt.contains("\"$BOSS_BIN\" propose blocked") && prompt.contains("\"$BOSS_BIN\" propose effort-escalation"),
+        "revision prompt, default guidance: escalation section must teach effort proposals alongside blocker proposals:\n{prompt}",
     );
 }
 
@@ -2218,14 +2199,14 @@ fn revision_directive_routes_blocking_pr_work_to_prerequisite_and_later_work_to_
         "revision prompt must keep followup-task as the non-blocking path:\n{prompt}",
     );
     assert!(
-        prompt.contains("[blocked] reason=\"<specific question>\""),
-        "revision prompt, seam off: must steer a blocked guard/policy/decision to a specific \
-             question marker rather than a could-not-complete exit:\n{prompt}",
+        prompt.contains("propose blocked --reason \"<specific question>\""),
+        "revision prompt, default guidance: must steer a blocked guard/policy/decision to a specific \
+             blocker proposal rather than a could-not-complete exit:\n{prompt}",
     );
 }
 
 #[test]
-fn revision_directive_steers_blocked_progress_to_propose_blocked_when_seam_is_on() {
+fn revision_directive_steers_blocked_progress_to_propose_blocked_with_proposal_guidance() {
     let work_item = revision_task_with_created_via(None, "operator");
     let prompt = compose_execution_prompt(
         ExecutionPromptParams::builder()
@@ -2234,12 +2215,11 @@ fn revision_directive_steers_blocked_progress_to_propose_blocked_when_seam_is_on
             .work_item(&work_item)
             .workspace_path(std::path::Path::new("/tmp/workspace"))
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .worker_signal_proposals_seam_enabled(true)
             .build(),
     );
     assert!(
         prompt.contains("\"$BOSS_BIN\" propose blocked --reason \"<specific question>\""),
-        "revision prompt, seam on: must steer a blocked guard/policy/decision to propose \
+        "revision prompt, proposal guidance: must steer a blocked guard/policy/decision to propose \
              blocked with a specific question:\n{prompt}",
     );
     assert!(
@@ -2267,7 +2247,7 @@ fn ordinary_revision_directive_omits_guide_instructions() {
 }
 
 #[test]
-fn escalation_protocol_directive_teaches_boss_propose_verb_when_seam_is_on_for_revision_implementation() {
+fn escalation_protocol_directive_teaches_boss_propose_verb_with_proposal_guidance_for_revision_implementation() {
     let work_item = revision_task_with_created_via(None, "operator");
     let prompt = compose_execution_prompt(
         ExecutionPromptParams::builder()
@@ -2276,21 +2256,20 @@ fn escalation_protocol_directive_teaches_boss_propose_verb_when_seam_is_on_for_r
             .work_item(&work_item)
             .workspace_path(std::path::Path::new("/tmp/workspace"))
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .worker_signal_proposals_seam_enabled(true)
             .build(),
     );
     assert!(
         prompt.contains("## If you are blocked or the work is bigger than estimated"),
-        "revision_implementation prompt, seam on: must still render the escalation-protocol \
+        "revision_implementation prompt, proposal guidance: must still render the escalation-protocol \
              section:\n{prompt}",
     );
     assert!(
         prompt.contains("\"$BOSS_BIN\" propose blocked --reason \"<why>\""),
-        "revision prompt, seam on: escalation section must teach the $BOSS_BIN propose blocked verb:\n{prompt}",
+        "revision prompt, proposal guidance: escalation section must teach the $BOSS_BIN propose blocked verb:\n{prompt}",
     );
     assert!(
         !prompt.contains("Two sanctioned markers, each on its own line in your final response"),
-        "revision prompt, seam on: must not also teach the legacy marker-only intro (the bare \
+        "revision prompt, proposal guidance: must not also teach the legacy marker-only intro (the bare \
              `[blocked] reason=\"<why>\"` bootstrap fallback IS still taught deliberately, so this \
              checks the off-branch's distinguishing intro text instead):\n{prompt}",
     );
@@ -2325,14 +2304,11 @@ fn deferred_scope_directive_absent_for_answer_agent() {
 }
 
 // -----------------------------------------------------------
-// Worker-proposal seam (worker-proposal-api-replace-fragile-worker-to-engine-seams.md): `followup_proposals_seam` teaches
-// `"$BOSS_BIN" propose followup-task` instead of the legacy structured-output
-// artifact / `FOLLOWUPS:` sentinel. Mirrors the `deferred_scope_proposals_seam`
-// tests above.
+// Follow-up proposals retain structured-output fallback guidance.
 // -----------------------------------------------------------
 
 #[test]
-fn followups_block_teaches_legacy_artifact_and_sentinel_when_seam_is_off() {
+fn followups_block_teaches_proposals_with_artifact_and_sentinel_fallback() {
     let prompt = compose_execution_prompt(
         ExecutionPromptParams::builder()
             .review_signal_checks(|_| &[])
@@ -2343,21 +2319,21 @@ fn followups_block_teaches_legacy_artifact_and_sentinel_when_seam_is_off() {
             .build(),
     );
     assert!(
-        prompt.contains("\"proposed_name\""),
-        "seam off: the prompt must teach the legacy structured-output artifact shape:\n{prompt}",
+        prompt.contains("`proposed_name` (required)"),
+        "default guidance: the prompt must describe the structured-output fallback shape:\n{prompt}",
     );
     assert!(
         prompt.contains("FOLLOWUPS:"),
-        "seam off: the prompt must keep the FOLLOWUPS: sentinel fallback:\n{prompt}",
+        "default guidance: the prompt must keep the FOLLOWUPS: sentinel fallback:\n{prompt}",
     );
     assert!(
-        !prompt.contains("\"$BOSS_BIN\" propose followup-task"),
-        "seam off: the prompt must not teach a verb the engine won't yet read proposals-first for:\n{prompt}",
+        prompt.contains("\"$BOSS_BIN\" propose followup-task"),
+        "default guidance: the prompt must teach synchronous follow-up proposals:\n{prompt}",
     );
 }
 
 #[test]
-fn followups_block_teaches_boss_propose_verb_when_seam_is_on() {
+fn followups_block_teaches_boss_propose_verb_with_proposal_guidance() {
     let prompt = compose_execution_prompt(
         ExecutionPromptParams::builder()
             .review_signal_checks(|_| &[])
@@ -2365,21 +2341,20 @@ fn followups_block_teaches_boss_propose_verb_when_seam_is_on() {
             .work_item(&chore_without_pr())
             .workspace_path(std::path::Path::new("/tmp/workspace"))
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .followup_proposals_seam_enabled(true)
             .build(),
     );
     assert!(
         prompt.contains("\"$BOSS_BIN\" propose followup-task --name"),
-        "seam on: the prompt must teach the followup-task verb with a worked example:\n{prompt}",
+        "proposal guidance: the prompt must teach the followup-task verb with a worked example:\n{prompt}",
     );
     assert!(
         prompt.contains("proposed follow-up `prp_"),
-        "seam on: the prompt must teach the \"proposed follow-up prp_…\" phrasing, never \
+        "proposal guidance: the prompt must teach the \"proposed follow-up prp_…\" phrasing, never \
          \"filed\":\n{prompt}",
     );
     assert!(
         prompt.contains("never \"filed as a followup\""),
-        "seam on: the prompt must still forbid the false \"filed as a followup\" claim:\n{prompt}",
+        "proposal guidance: the prompt must still forbid the false \"filed as a followup\" claim:\n{prompt}",
     );
 }
 

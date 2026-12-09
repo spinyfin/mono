@@ -536,7 +536,7 @@ mod tests {
     use tempfile::TempDir;
 
     /// Debug-pane order of flags with ranks 20–200; their relative order must stay fixed.
-    const BASELINE_ORDER_HEAD: [&str; 17] = [
+    const BASELINE_ORDER_HEAD: [&str; 15] = [
         "detect_pr_cold_fallback",
         "run_budget_alarm",
         "editorial_controls",
@@ -549,8 +549,6 @@ mod tests {
         "project_postmortem_sweep",
         "stacked_pr_auto_structuring",
         "worker_proposals",
-        "worker_signal_proposals_seam",
-        "deferred_scope_proposals_seam",
         "followup_proposals_seam",
         "run_done_proposals_seam",
         "codex_sandbox_enforced",
@@ -988,54 +986,6 @@ mod tests {
         assert!(on_disk.contains("false"));
         // Temp file must have been cleaned up by the rename.
         assert!(!tmp.path().join("feature-flags.toml.tmp").exists());
-    }
-
-    #[test]
-    fn worker_signal_proposals_seam_defaults_off_and_can_be_enabled() {
-        let tmp = TempDir::new().unwrap();
-        let store = make_store(&tmp);
-        store.load().unwrap();
-        assert!(
-            !store.is_enabled("worker_signal_proposals_seam"),
-            "worker_signal_proposals_seam must default disabled"
-        );
-        let snap = store.snapshot_all(None);
-        let seam = snap
-            .iter()
-            .find(|s| s.name == "worker_signal_proposals_seam")
-            .expect("worker_signal_proposals_seam must be in registry");
-        assert!(!seam.default_enabled);
-        assert_eq!(seam.category, "completion");
-
-        store.set("worker_signal_proposals_seam", true).unwrap();
-        assert!(store.is_enabled("worker_signal_proposals_seam"));
-        let store2 = make_store(&tmp);
-        store2.load().unwrap();
-        assert!(store2.is_enabled("worker_signal_proposals_seam"));
-    }
-
-    #[test]
-    fn deferred_scope_proposals_seam_defaults_off_and_can_be_enabled() {
-        let tmp = TempDir::new().unwrap();
-        let store = make_store(&tmp);
-        store.load().unwrap();
-        assert!(
-            !store.is_enabled("deferred_scope_proposals_seam"),
-            "deferred_scope_proposals_seam must default disabled"
-        );
-        let snap = store.snapshot_all(None);
-        let seam = snap
-            .iter()
-            .find(|s| s.name == "deferred_scope_proposals_seam")
-            .expect("deferred_scope_proposals_seam must be in registry");
-        assert!(!seam.default_enabled);
-        assert_eq!(seam.category, "completion");
-
-        store.set("deferred_scope_proposals_seam", true).unwrap();
-        assert!(store.is_enabled("deferred_scope_proposals_seam"));
-        let store2 = make_store(&tmp);
-        store2.load().unwrap();
-        assert!(store2.is_enabled("deferred_scope_proposals_seam"));
     }
 
     #[test]

@@ -1162,23 +1162,10 @@ impl ExecutionRunner for PaneSpawnRunner {
         // collaborator lookups (parent project, conflict / CI attempt,
         // crash-recovery branch, automation-triage preamble).
         let editorial_enabled = self.feature_flags.is_enabled("editorial_controls");
-        // `worker_proposals` is the master gate for every proposal-backed seam;
-        // each per-seam flag gates its own prompt instructions (`boss propose`
-        // verbs).
-        let worker_signal_proposals_seam_enabled = self.feature_flags.is_enabled("worker_proposals")
-            && self.feature_flags.is_enabled("worker_signal_proposals_seam");
-        let deferred_scope_proposals_seam_enabled = self.feature_flags.is_enabled("worker_proposals")
-            && self.feature_flags.is_enabled("deferred_scope_proposals_seam");
-        let followup_proposals_seam_enabled = self.feature_flags.is_enabled("worker_proposals")
-            && self.feature_flags.is_enabled("followup_proposals_seam");
-        // Mirrors `worker_signal_proposals_seam_enabled` above — see
-        // `WorkerSpawnOpts::automation_outcome_proposals_seam_enabled`'s doc:
-        // this same value also gates the triage worker's CLAUDE.md via
-        // `StartWorkerInput` below, so the preamble and CLAUDE.md never
-        // disagree about which decision-declaration mechanism is live.
+        // Automation outcomes and completion declarations retain their migration gates.
         let automation_outcome_proposals_seam_enabled = self.feature_flags.is_enabled("worker_proposals")
             && self.feature_flags.is_enabled("automation_outcome_proposals_seam");
-        // Mirrors `worker_signal_proposals_seam_enabled` above. This one is
+        // Completion is
         // the seam where the two halves moving together matters most: gating
         // the engine's completion path on a declaration the worker was never
         // taught to make would hold every run to the run-done backstop.
@@ -1206,9 +1193,6 @@ impl ExecutionRunner for PaneSpawnRunner {
                 .review_signal_checks(self.cfg.review_signal_checks)
                 .editorial_enabled(editorial_enabled)
                 .max_embed_diff_lines(self.cfg.max_review_embed_diff_lines)
-                .worker_signal_proposals_seam_enabled(worker_signal_proposals_seam_enabled)
-                .deferred_scope_proposals_seam_enabled(deferred_scope_proposals_seam_enabled)
-                .followup_proposals_seam_enabled(followup_proposals_seam_enabled)
                 .automation_outcome_proposals_seam_enabled(automation_outcome_proposals_seam_enabled)
                 .run_done_proposals_seam_enabled(run_done_proposals_seam_enabled)
                 .maybe_repo_guidance(spawner.repo_guidance())

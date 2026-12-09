@@ -378,10 +378,7 @@ fn write_no_marker_transcript(workspace: &Path, execution_id: &str) -> std::path
 // `finalize_automation_triage` read the `automation_outcome` proposal row
 // first, demoting the marker parser + `recover_skip_reason` +
 // `find_most_recent_open_task_for_automation` recovery heuristic to a
-// counted fallback. Mirrors the `deferred_scope_proposals_seam` /
-// `worker_signal_proposals_seam` tests in `t02.rs`, adapted to triage's
-// single-decision-per-execution shape (closer to those two seams than to
-// the multi-item follow-ups seam).
+// counted fallback for a single decision per execution.
 // -----------------------------------------------------------
 
 #[tokio::test]
