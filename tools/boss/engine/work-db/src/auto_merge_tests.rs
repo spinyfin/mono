@@ -103,7 +103,7 @@ impl Fixture {
         self.db.merge_intent_origin(intent_id).unwrap().unwrap()
     }
 
-    fn insert_revision(&self, created_via: &str) {
+    fn insert_revision(&self, created_via: &str) -> String {
         self.db
             .create_revision(
                 CreateRevisionInput::builder()
@@ -113,7 +113,14 @@ impl Fixture {
                     .build(),
                 &FakePrStateChecker::always(PrOpenState::Open),
             )
-            .unwrap();
+            .unwrap()
+            .id
+    }
+
+    fn intent(&self, id: &str) -> MergeIntent {
+        crate::merge_intent::query_intent_by_id(&self.db.connect().unwrap(), id)
+            .unwrap()
+            .unwrap()
     }
 
     fn active_intent(&self) -> Option<MergeIntent> {
@@ -236,27 +243,67 @@ fn human_requests_keep_ci_and_conflict_repairs() {
 #[test]
 fn automatic_requests_end_on_any_revision_and_any_head_move() {
     let f = fixture();
-    f.propose();
+    let decision = f.propose();
     let accepted = f.accept();
     assert_eq!(f.origin(&accepted.intent.id), MERGE_INTENT_ORIGIN_AUTOMATIC);
     f.insert_revision(&format!("{CREATED_VIA_CI_FIX_PREFIX}attempt-1"));
     assert!(f.active_intent().is_none());
+    let ended = f.intent(&accepted.intent.id);
+    assert_eq!(ended.status, boss_protocol::MERGE_INTENT_INVALIDATED);
+    assert_eq!(
+        ended.reason.as_deref(),
+        Some(boss_protocol::MERGE_INTENT_REASON_NON_REMEDIATION_REVISION)
+    );
+    assert_eq!(
+        ended.detail.as_deref(),
+        Some(crate::auto_merge_migration::REVISION_DETAIL)
+    );
+    assert_eq!(ended.decided_head_sha, None);
     assert_eq!(
         f.db.current_auto_merge(PR).unwrap().unwrap().status,
         AUTO_MERGE_STATUS_INVALIDATED
     );
+    let last_event = f.db.auto_merge_lifecycle(&decision.id).unwrap().pop().unwrap();
+    assert_eq!(
+        last_event.reason.as_deref(),
+        Some(boss_protocol::MERGE_INTENT_REASON_NON_REMEDIATION_REVISION)
+    );
+    assert_eq!(
+        last_event.detail.as_deref(),
+        Some(crate::auto_merge_migration::REVISION_DETAIL)
+    );
 
     let f = fixture();
-    f.propose();
-    f.accept();
+    let decision = f.propose();
+    let accepted = f.accept();
     f.db.connect()
         .unwrap()
         .execute("UPDATE tasks SET pr_head_sha = 'head-2' WHERE id = ?1", [&f.task])
         .unwrap();
     assert!(f.active_intent().is_none());
+    let ended = f.intent(&accepted.intent.id);
+    assert_eq!(ended.status, boss_protocol::MERGE_INTENT_INVALIDATED);
+    assert_eq!(
+        ended.reason.as_deref(),
+        Some(boss_protocol::MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION)
+    );
+    assert_eq!(
+        ended.detail.as_deref(),
+        Some(crate::auto_merge_migration::HEAD_MOVE_DETAIL)
+    );
+    assert_eq!(ended.decided_head_sha.as_deref(), Some("head-2"));
     assert_eq!(
         f.db.current_auto_merge(PR).unwrap().unwrap().status,
         AUTO_MERGE_STATUS_INVALIDATED
+    );
+    let last_event = f.db.auto_merge_lifecycle(&decision.id).unwrap().pop().unwrap();
+    assert_eq!(
+        last_event.reason.as_deref(),
+        Some(boss_protocol::MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION)
+    );
+    assert_eq!(
+        last_event.detail.as_deref(),
+        Some(crate::auto_merge_migration::HEAD_MOVE_DETAIL)
     );
 }
 
@@ -915,4 +962,256 @@ fn writers_invalidate_proposals_and_prevent_new_acceptance_until_finished() {
         AutoMergeAcceptError::Stale { field: "task_state" }
     );
     assert!(f.active_intent().is_none());
+}
+
+#[test]
+fn completed_in_review_and_deleted_revisions_do_not_block_acceptance() {
+    // (a) A completed ordinary revision rests in `in_review` until the root PR closes.
+    let f = fixture();
+    let rev_id = f.insert_revision("human");
+    let conn = f.db.connect().unwrap();
+    conn.execute(
+        "UPDATE work_executions SET status = 'completed', created_at = '1', finished_at = '1'
+         WHERE work_item_id = ?1",
+        [&rev_id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE tasks SET status = 'in_review', created_at = '1', updated_at = '1' WHERE id = ?1",
+        [&rev_id],
+    )
+    .unwrap();
+    drop(conn);
+    f.propose();
+    let accepted = f.accept();
+    assert!(accepted.intent.is_active());
+
+    // (b) A deleted pre-run revision keeps its `todo` status with `deleted_at` set.
+    let f = fixture();
+    let rev_id = f.insert_revision("human");
+    f.db.delete_work_item(&rev_id).unwrap();
+    f.db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET created_at = '1', updated_at = '1' WHERE id = ?1",
+            [&rev_id],
+        )
+        .unwrap();
+    f.propose();
+    let accepted = f.accept();
+    assert!(accepted.intent.is_active());
+
+    // An `in_review` revision that still has an unfinished writer execution is still rejected.
+    let f = fixture();
+    let rev_id = f.insert_revision("human");
+    let conn = f.db.connect().unwrap();
+    conn.execute(
+        "UPDATE work_executions SET status = 'completed', created_at = '1', finished_at = '1'
+         WHERE work_item_id = ?1",
+        [&rev_id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE tasks SET status = 'in_review', created_at = '1', updated_at = '1' WHERE id = ?1",
+        [&rev_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at)
+         VALUES ('rev-writer', ?1, 'ci_remediation', 'running', 'repo', '1')",
+        [&rev_id],
+    )
+    .unwrap();
+    drop(conn);
+    f.propose();
+    assert_eq!(
+        f.db.accept_auto_merge_decision(f.snapshot().0).unwrap().unwrap_err(),
+        AutoMergeAcceptError::Stale { field: "task_state" }
+    );
+}
+
+#[test]
+fn accepted_automatic_intents_preserve_cause_specific_audit_reasons() {
+    for (update, expected_status, expected_reason, expected_detail, expected_head) in [
+        (
+            "deleted_at = '1'",
+            boss_protocol::MERGE_INTENT_CLOSED,
+            boss_protocol::MERGE_INTENT_REASON_TASK_DELETED,
+            None,
+            None,
+        ),
+        (
+            "pr_url = 'https://github.com/example/repo/pull/43'",
+            boss_protocol::MERGE_INTENT_WITHDRAWN,
+            boss_protocol::MERGE_INTENT_REASON_PR_REBOUND,
+            None,
+            None,
+        ),
+        (
+            "status = 'done'",
+            boss_protocol::MERGE_INTENT_CLOSED,
+            boss_protocol::MERGE_INTENT_REASON_TASK_FINISHED,
+            None,
+            None,
+        ),
+        (
+            "parked_at = '1'",
+            boss_protocol::MERGE_INTENT_INVALIDATED,
+            boss_protocol::MERGE_INTENT_REASON_PARKED,
+            Some("Merge request ended: this item was parked. Merge again when it is ready."),
+            None,
+        ),
+        (
+            "review_required_state = 'changes_requested'",
+            boss_protocol::MERGE_INTENT_INVALIDATED,
+            boss_protocol::MERGE_INTENT_REASON_CHANGES_REQUESTED,
+            Some("Merge request ended: a reviewer requested changes. Merge again once they are addressed."),
+            None,
+        ),
+        (
+            "status = 'blocked', blocked_reason = 'ci_failure'",
+            boss_protocol::MERGE_INTENT_INVALIDATED,
+            boss_protocol::MERGE_INTENT_REASON_BLOCKED,
+            Some("Automatic merge ended: this item became blocked. It must qualify again."),
+            None,
+        ),
+        (
+            "pr_head_sha = 'head-2'",
+            boss_protocol::MERGE_INTENT_INVALIDATED,
+            boss_protocol::MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION,
+            Some(crate::auto_merge_migration::HEAD_MOVE_DETAIL),
+            Some("head-2"),
+        ),
+    ] {
+        let f = fixture();
+        let decision = f.propose();
+        let accepted = f.accept();
+        f.db.connect()
+            .unwrap()
+            .execute(&format!("UPDATE tasks SET {update} WHERE id = ?1"), [&f.task])
+            .unwrap();
+        let ended = f.intent(&accepted.intent.id);
+        assert_eq!(ended.status, expected_status, "{update}");
+        assert_eq!(ended.reason.as_deref(), Some(expected_reason), "{update}");
+        assert_eq!(ended.detail.as_deref(), expected_detail, "{update}");
+        assert_eq!(ended.decided_head_sha.as_deref(), expected_head, "{update}");
+        let last_event = f.db.auto_merge_lifecycle(&decision.id).unwrap().pop().unwrap();
+        assert_eq!(last_event.event, AUTO_MERGE_STATUS_INVALIDATED, "{update}");
+        assert_eq!(last_event.reason.as_deref(), Some(expected_reason), "{update}");
+        assert_eq!(last_event.detail.as_deref(), expected_detail, "{update}");
+    }
+
+    // Writer insert and writer state updates report the writer-specific detail, not revision detail.
+    let f = fixture();
+    let decision = f.propose();
+    let accepted = f.accept();
+    f.db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at)
+             VALUES ('writer-1', ?1, 'ci_remediation', 'running', 'repo', '1')",
+            [&f.task],
+        )
+        .unwrap();
+    let ended = f.intent(&accepted.intent.id);
+    assert_eq!(ended.status, boss_protocol::MERGE_INTENT_INVALIDATED);
+    assert_eq!(
+        ended.reason.as_deref(),
+        Some(boss_protocol::MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION)
+    );
+    assert_eq!(
+        ended.detail.as_deref(),
+        Some(crate::auto_merge_migration::WRITER_DETAIL)
+    );
+    let last_event = f.db.auto_merge_lifecycle(&decision.id).unwrap().pop().unwrap();
+    assert_eq!(
+        last_event.detail.as_deref(),
+        Some(crate::auto_merge_migration::WRITER_DETAIL)
+    );
+
+    let f = fixture();
+    f.db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at, finished_at)
+             VALUES ('writer-2', ?1, 'conflict_resolution', 'completed', 'repo', '1', '1')",
+            [&f.task],
+        )
+        .unwrap();
+    let decision = f.propose();
+    let accepted = f.accept();
+    f.db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET pr_head_after = 'head-3' WHERE id = 'writer-2'",
+            [],
+        )
+        .unwrap();
+    let ended = f.intent(&accepted.intent.id);
+    assert_eq!(ended.status, boss_protocol::MERGE_INTENT_INVALIDATED);
+    assert_eq!(
+        ended.detail.as_deref(),
+        Some(crate::auto_merge_migration::WRITER_DETAIL)
+    );
+    let last_event = f.db.auto_merge_lifecycle(&decision.id).unwrap().pop().unwrap();
+    assert_eq!(
+        last_event.detail.as_deref(),
+        Some(crate::auto_merge_migration::WRITER_DETAIL)
+    );
+}
+
+#[test]
+fn observed_merge_marks_automatic_decision_and_intent_merged() {
+    // GitHub merge path: retire intent as merged before marking the chore PR merged.
+    let f = fixture();
+    let decision = f.propose();
+    let accepted = f.accept();
+    f.db.record_github_merge_intent(
+        GithubMergeIntentInsertInput::builder()
+            .work_item_id(&f.task)
+            .pr_url(PR)
+            .head_sha(HEAD)
+            .build(),
+        "{}",
+    )
+    .unwrap();
+    f.db.retire_github_merge_intent(&f.task, PR, "merged").unwrap();
+    f.db.mark_chore_pr_merged(&f.task, PR).unwrap();
+    assert_eq!(
+        f.db.current_auto_merge(PR).unwrap().unwrap().status,
+        AUTO_MERGE_STATUS_MERGED
+    );
+    assert_eq!(
+        f.db.auto_merge_lifecycle(&decision.id).unwrap().last().unwrap().event,
+        AUTO_MERGE_STATUS_MERGED
+    );
+    assert_eq!(f.intent(&accepted.intent.id).status, boss_protocol::MERGE_INTENT_MERGED);
+
+    // Trunk merge path: retire trunk merge intent as merged before marking the chore PR merged.
+    let f = fixture();
+    let decision = f.propose();
+    let accepted = f.accept();
+    let trunk =
+        f.db.insert_trunk_merge_intent(
+            TrunkMergeIntentInsertInput::builder()
+                .work_item_id(&f.task)
+                .pr_url(PR)
+                .pr_number(42)
+                .repo("example/repo")
+                .target_branch("main")
+                .build(),
+        )
+        .unwrap()
+        .unwrap();
+    f.db.retire_trunk_merge_intent(&trunk.id, "merged").unwrap();
+    f.db.mark_chore_pr_merged(&f.task, PR).unwrap();
+    assert_eq!(
+        f.db.current_auto_merge(PR).unwrap().unwrap().status,
+        AUTO_MERGE_STATUS_MERGED
+    );
+    assert_eq!(
+        f.db.auto_merge_lifecycle(&decision.id).unwrap().last().unwrap().event,
+        AUTO_MERGE_STATUS_MERGED
+    );
+    assert_eq!(f.intent(&accepted.intent.id).status, boss_protocol::MERGE_INTENT_MERGED);
 }

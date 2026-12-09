@@ -93,7 +93,7 @@ const INTENT_JSON: &str = "json_object(
 
 /// `blocked_reason` values that mean the engine is fixing what ended the
 /// merge attempt. Any other block is not an automatic fix's to clear.
-const REMEDIATION_BLOCKED_REASONS: &str = "'merge_conflict', 'ci_failure', 'ci_failure_exhausted'";
+pub(crate) const REMEDIATION_BLOCKED_REASONS: &str = "'merge_conflict', 'ci_failure', 'ci_failure_exhausted'";
 
 pub(super) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(&format!(
