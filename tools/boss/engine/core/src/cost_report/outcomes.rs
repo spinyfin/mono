@@ -143,14 +143,18 @@ pub struct ExperimentOutcomesOptions<'a> {
     pub until_epoch_s: Option<i64>,
 }
 
-/// Active stage/predicate scope for an experiment with a registered
-/// `primary_stage`.
+/// Active stage scope for an experiment with a registered `primary_stage`.
+///
+/// Stage reach (`qualifying_families`, `--reached-stage`, and
+/// `affected_stage_runs`) always counts runs whose pipeline stage equals
+/// `primary_stage`; narrow launch-time predicates are tracked separately in
+/// `ExperimentHealth` so historical runs and broader stage runs are never
+/// misreported as failing to reach the stage.
 #[derive(Debug, Clone, Copy)]
 struct StageScope<'a> {
     experiment: &'a str,
     primary_stage: &'a str,
     predicate_label: Option<&'a str>,
-    use_run_predicate: bool,
 }
 
 impl<'a> StageScope<'a> {
@@ -160,22 +164,32 @@ impl<'a> StageScope<'a> {
             .runs
             .iter()
             .chain(post_merge.into_iter().flatten())
-            .filter(|run| {
-                if self.use_run_predicate {
-                    family
-                        .run_experiment_matches
-                        .get(&run.run_id)
-                        .is_some_and(|keys| keys.iter().any(|key| key == self.experiment))
-                } else {
-                    run_stage(run) == self.primary_stage
-                }
-            })
+            .filter(|run| run_stage(run) == self.primary_stage)
             .collect()
     }
 
     fn family_qualifies(&self, family: &FamilyOutcomeRecord) -> bool {
         !self.matching_runs(family).is_empty()
     }
+}
+
+pub(super) fn resolve_qualification_source(
+    options: &ExperimentOutcomesOptions<'_>,
+) -> boss_feature_flags::QualificationSource {
+    let default = if options.has_run_predicate {
+        boss_feature_flags::QualificationSource::ExperimentMatches
+    } else {
+        boss_feature_flags::QualificationSource::PrimaryStage
+    };
+    options
+        .qualification_source
+        .or_else(|| {
+            options
+                .experiment
+                .and_then(boss_feature_flags::experiment_spec)
+                .map(|spec| spec.focus.qualification_source)
+        })
+        .unwrap_or(default)
 }
 
 /// Fold the families of `experiment` (or every family, when `None`) into
@@ -225,7 +239,6 @@ pub fn build_experiment_outcomes_with_options(
             experiment: exp,
             primary_stage: stage,
             predicate_label: options.run_predicate_label,
-            use_run_predicate: options.has_run_predicate,
         }),
         _ => None,
     };
@@ -303,12 +316,15 @@ pub fn build_experiment_outcomes_with_options(
     let applicable_driver_list: Vec<String> = scoped_drivers
         .map(|drivers| drivers.iter().map(|driver| (*driver).to_owned()).collect())
         .unwrap_or_default();
+    let qualification_recorded_since =
+        experiment.and_then(|_| resolve_qualification_source(options).recorded_since_utc());
     let mut report_notes = notes(
         experiment,
         stage_scope,
         reached_stage,
         scoped_drivers,
         options.since_epoch_s.is_some() || options.until_epoch_s.is_some(),
+        qualification_recorded_since,
     );
     for ((reason, arm, driver), count) in excluded {
         report_notes.push(format!(
@@ -952,7 +968,6 @@ fn affected_stage_run_stats(qualifying: &[&FamilyOutcomeRecord], scope: StageSco
     let runs_per_qualifying_family = ratio(runs, qualifying.len() as u64);
     AffectedStageRunStats::builder()
         .stage(scope.primary_stage)
-        .maybe_predicate_label(scope.predicate_label.map(str::to_owned))
         .runs(runs)
         .runs_measured(runs_measured)
         .runs_unmeasured(runs_unmeasured)
@@ -972,6 +987,7 @@ fn notes(
     reached_stage: bool,
     applicable_drivers: Option<&[&str]>,
     windowed: bool,
+    qualification_recorded_since: Option<&str>,
 ) -> Vec<String> {
     let mut notes = Vec::new();
     match experiment {
@@ -984,12 +1000,9 @@ fn notes(
                 ));
             }
             if reached_stage && let Some(scope) = stage_scope {
-                let criterion = match scope.predicate_label {
-                    Some(label) => format!("at least one run matching `{label}` (stage `{}`)", scope.primary_stage),
-                    None => format!("at least one run in stage `{}`", scope.primary_stage),
-                };
                 notes.push(format!(
-                    "Restricted to qualifying families: a family qualifies in either arm if it has {criterion}. All metrics, per-driver rows, and the {MIN_COMPARABLE_FAMILIES_PER_ARM}-family-per-arm gate count qualifying families only; enrolled totals are shown alongside."
+                    "Restricted to qualifying families: a family qualifies in either arm if it has at least one run in stage `{}`. All metrics, per-driver rows, and the {MIN_COMPARABLE_FAMILIES_PER_ARM}-family-per-arm gate count qualifying families only; enrolled totals are shown alongside.",
+                    scope.primary_stage
                 ));
             } else {
                 notes.push(format!(
@@ -1007,8 +1020,17 @@ fn notes(
             "The experiment's primary stage is `{stage}`; its tokens delta is listed first. A whole-family total is dominated by stages the experiment does not touch, so read the primary stage and the median before the mean."
         ));
         if let Some(label) = scope.predicate_label {
+            match qualification_recorded_since {
+                Some(since) => notes.push(format!(
+                    "Run-level predicate (`{label}`): launch-time predicate qualification is tracked separately in sample health (independent of arm; qualification not recorded before {since}); stage reach and affected-stage per-run figures include every run in stage `{stage}`."
+                )),
+                None => notes.push(format!(
+                    "Run-level predicate (`{label}`): launch-time predicate qualification is tracked separately in sample health (independent of arm); stage reach and affected-stage per-run figures include every run in stage `{stage}`."
+                )),
+            }
+        } else if let Some(since) = qualification_recorded_since {
             notes.push(format!(
-                "Run-level predicate (`{label}`): each run records at launch whether it matched this predicate (independent of arm) so matching control runs are identified symmetrically; historical runs launched before predicate recording carry no match record."
+                "Launch-time eligibility in sample health is recorded per run since {since} (qualification not recorded before {since}); stage reach and affected-stage per-run figures include every run in stage `{stage}`."
             ));
         }
         notes.push(
@@ -2340,7 +2362,7 @@ mod tests {
     }
 
     #[test]
-    fn run_predicate_narrows_qualification_to_matching_runs_in_both_arms() {
+    fn stage_reach_counts_all_stage_runs_while_health_tracks_run_predicate_qualification() {
         let mut records = Vec::new();
         // Treatment: 1 family with no-evidence CI-fix (matches predicate), 1 with evidence CI-fix (does NOT match).
         let mut t_match = family(&[arm_val("treatment")]);
@@ -2364,8 +2386,8 @@ mod tests {
         records.push(c_match);
 
         let mut c_historical = family(&[arm_val("control")]);
-        c_historical.runs = vec![staged_run("c-old", "ci_fix_revision", Some(800))];
-        records.push(c_historical);
+        c_historical.runs = vec![staged_run("c-old", "ci_fix_revision", Some(850))];
+        records.push(c_historical.clone());
 
         let outcomes = build_experiment_outcomes_with_options(
             &records,
@@ -2384,30 +2406,62 @@ mod tests {
             outcomes.run_predicate_label.as_deref(),
             Some("CI-fix revision with no failing check attached")
         );
+        // Every family that ran `ci_fix_revision` counts as having reached it.
         let t = &arm(&outcomes, "treatment").outcomes;
-        assert_eq!(t.families, 1);
+        assert_eq!(t.families, 2);
         assert_eq!(t.enrolled_families, Some(2));
-        assert_eq!(t.qualifying_families, Some(1));
-        assert_eq!(t.affected_stage_runs.as_ref().unwrap().runs, 1);
-        assert_eq!(t.affected_stage_runs.as_ref().unwrap().mean_tokens_per_run, Some(250.0));
+        assert_eq!(t.qualifying_families, Some(2));
+        assert_eq!(t.affected_stage_runs.as_ref().unwrap().runs, 2);
+        assert_eq!(t.affected_stage_runs.as_ref().unwrap().mean_tokens_per_run, Some(575.0));
 
         let c = &arm(&outcomes, "control").outcomes;
-        assert_eq!(c.families, 1);
+        assert_eq!(c.families, 2);
         assert_eq!(c.enrolled_families, Some(2));
-        assert_eq!(c.qualifying_families, Some(1));
-        assert_eq!(c.affected_stage_runs.as_ref().unwrap().runs, 1);
-        assert_eq!(c.affected_stage_runs.as_ref().unwrap().mean_tokens_per_run, Some(750.0));
+        assert_eq!(c.qualifying_families, Some(2));
+        assert_eq!(c.affected_stage_runs.as_ref().unwrap().runs, 2);
+        assert_eq!(c.affected_stage_runs.as_ref().unwrap().mean_tokens_per_run, Some(800.0));
+
+        // Narrow launch-predicate qualification remains distinct in sample health.
         let health = outcomes.health.unwrap();
         let treatment = &health.overall.arms[0];
         assert_eq!(treatment.qualifying_events, Some(1));
+        assert_eq!(treatment.unknown_qualification_runs, 0);
+        assert_eq!(treatment.qualification_recorded_since, None);
         assert_eq!(treatment.qualifying_events_per_day, Some(0.5));
-        assert_eq!(treatment.comparison_projection.days_remaining, Some(28.0));
-        assert_eq!(treatment.comparison_projection.projected_epoch_s, Some(2_592_000));
+        assert_eq!(treatment.comparison_projection.days_remaining, Some(13.0));
+        assert_eq!(treatment.comparison_projection.projected_epoch_s, Some(1_296_000));
         let control = &health.overall.arms[1];
         assert_eq!(control.qualifying_events, Some(1));
         assert_eq!(control.unknown_qualification_runs, 1);
+        assert_eq!(
+            control.qualification_recorded_since.as_deref(),
+            Some("2026-12-03T17:50:39Z")
+        );
         assert_eq!(control.qualifying_events_per_day, Some(86_400.0 / 172_790.0));
-        assert_eq!(control.comparison_projection.days_remaining, Some(28.0));
+        assert_eq!(control.comparison_projection.days_remaining, Some(13.0));
+
+        // When only unmeasured historical runs exist, qualification is unknown (`None`), never `Some(0)`.
+        let historical_only = build_experiment_outcomes_with_options(
+            &[c_historical],
+            &ExperimentOutcomesOptions {
+                experiment: Some("ci_fix_standard_tier"),
+                primary_stage: Some("ci_fix_revision"),
+                run_predicate_label: Some("CI-fix revision with no failing check attached"),
+                since_epoch_s: Some(0),
+                until_epoch_s: Some(172_800),
+                has_run_predicate: true,
+                reached_stage: false,
+                ..Default::default()
+            },
+        );
+        assert_eq!(arm(&historical_only, "control").outcomes.qualifying_families, Some(1));
+        let hist_control = &historical_only.health.unwrap().overall.arms[1];
+        assert_eq!(hist_control.qualifying_events, None);
+        assert_eq!(hist_control.unknown_qualification_runs, 1);
+        assert_eq!(
+            hist_control.qualification_recorded_since.as_deref(),
+            Some("2026-12-03T17:50:39Z")
+        );
     }
 
     #[test]
@@ -2495,7 +2549,12 @@ mod tests {
         assert_eq!(arm.qualifying_events_per_day, Some(1.0));
         f.run_investigation_routing_qualification.clear();
         let legacy = build_experiment_outcomes_with_options(&[f], &options).health.unwrap();
+        assert_eq!(legacy.overall.arms[0].qualifying_events, None);
         assert_eq!(legacy.overall.arms[0].unknown_qualification_runs, 2);
+        assert_eq!(
+            legacy.overall.arms[0].qualification_recorded_since.as_deref(),
+            Some("2026-12-04T05:53:40Z")
+        );
         assert_eq!(legacy.overall.arms[0].qualifying_events_per_day, None);
         assert_eq!(legacy.overall.arms[0].comparison_projection.days_remaining, Some(14.0));
     }

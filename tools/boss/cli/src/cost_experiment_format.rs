@@ -68,10 +68,7 @@ pub(super) fn experiment_outcome_lines(
     if outcomes.reached_stage
         && let Some(stage) = outcomes.primary_stage.as_deref()
     {
-        match outcomes.run_predicate_label.as_deref() {
-            Some(predicate) => lines.push(format!("  Cohort: families matching {predicate} (stage {stage})")),
-            None => lines.push(format!("  Cohort: families that reached {stage}")),
-        }
+        lines.push(format!("  Cohort: families that reached {stage}"));
     }
     match (outcomes.since_epoch_s, outcomes.until_epoch_s) {
         (Some(since), Some(until)) => {
@@ -90,6 +87,8 @@ pub(super) fn experiment_outcome_lines(
         (None, None) => {}
     }
     let stage_ref = outcomes.primary_stage.as_deref();
+    let has_run_predicate = outcomes.run_predicate_label.is_some();
+    let run_prefix = affected_stage_run_deltas_prefix(has_run_predicate);
     let pricing_as_of = outcomes.pricing_table_as_of.as_deref();
     if let Some(as_of) = pricing_as_of {
         lines.push(format!(
@@ -112,7 +111,10 @@ pub(super) fn experiment_outcome_lines(
         ));
         lines.push(format!("    {}", family_token_line(&arm.outcomes)));
         if let Some(stage_runs) = arm.outcomes.affected_stage_runs.as_ref() {
-            lines.push(format!("    {}", affected_stage_runs_line(stage_runs)));
+            lines.push(format!(
+                "    {}",
+                affected_stage_runs_line(stage_runs, has_run_predicate)
+            ));
         }
         if let Some(stages) = stage_tokens_line(&arm.outcomes) {
             lines.push(format!("    {stages}"));
@@ -130,7 +132,10 @@ pub(super) fn experiment_outcome_lines(
             ));
             lines.push(format!("      {}", family_token_line(&driver.outcomes)));
             if let Some(stage_runs) = driver.outcomes.affected_stage_runs.as_ref() {
-                lines.push(format!("      {}", affected_stage_runs_line(stage_runs)));
+                lines.push(format!(
+                    "      {}",
+                    affected_stage_runs_line(stage_runs, has_run_predicate)
+                ));
             }
         }
     }
@@ -143,9 +148,12 @@ pub(super) fn experiment_outcome_lines(
             if let Some(stage) = &outcomes.primary_stage {
                 lines.push(format!("  {}", primary_stage_delta_line(stage, deltas)));
                 if let Some(run_deltas) = deltas.affected_stage_runs.as_ref() {
-                    lines.push(format!("  {}", affected_stage_run_deltas_line(stage, run_deltas)));
+                    lines.push(format!(
+                        "  {}",
+                        affected_stage_run_deltas_line(stage, run_deltas, has_run_predicate)
+                    ));
                     if let Some(reason) = &run_deltas.estimated_usd_not_comparable_reason {
-                        lines.push(format!("  Affected stage {stage} cost delta not comparable: {reason}."));
+                        lines.push(format!("  {run_prefix} {stage} cost delta not comparable: {reason}."));
                     }
                 }
             }
@@ -170,11 +178,11 @@ pub(super) fn experiment_outcome_lines(
                     lines.push(format!(
                         "    first launch on {}: {}",
                         driver.driver,
-                        affected_stage_run_deltas_line(stage, run_deltas)
+                        affected_stage_run_deltas_line(stage, run_deltas, has_run_predicate)
                     ));
                     if let Some(reason) = &run_deltas.estimated_usd_not_comparable_reason {
                         lines.push(format!(
-                            "    first launch on {}: Affected stage {stage} cost delta not comparable: {reason}.",
+                            "    first launch on {}: {run_prefix} {stage} cost delta not comparable: {reason}.",
                             driver.driver
                         ));
                     }
@@ -471,10 +479,16 @@ fn family_token_line(metrics: &boss_protocol::FamilyOutcomeMetrics) -> String {
     )
 }
 
-fn affected_stage_runs_line(stats: &boss_protocol::AffectedStageRunStats) -> String {
-    let scope = match stats.predicate_label.as_deref() {
-        Some(predicate) => format!("{} ({predicate})", stats.stage),
-        None => stats.stage.clone(),
+fn affected_stage_runs_line(stats: &boss_protocol::AffectedStageRunStats, has_run_predicate: bool) -> String {
+    // `predicate_label` remains on the wire type for compatibility with older
+    // servers that sent predicate-scoped per-run stats; current engines emit
+    // stage-wide figures (leaving `predicate_label` unset), which we label as
+    // "primary stage" whenever the experiment has a narrower run predicate so
+    // non-matching runs in the stage are not mislabelled as "affected".
+    let (prefix, scope) = match stats.predicate_label.as_deref() {
+        Some(predicate) => ("affected stage", format!("{} ({predicate})", stats.stage)),
+        None if has_run_predicate => ("primary stage", stats.stage.clone()),
+        None => ("affected stage", stats.stage.clone()),
     };
     let measured_note = if stats.runs_unmeasured > 0 {
         format!(" ({}/{} measured)", stats.runs_measured, stats.runs)
@@ -487,7 +501,7 @@ fn affected_stage_runs_line(stats: &boss_protocol::AffectedStageRunStats) -> Str
         String::new()
     };
     format!(
-        "affected stage {scope} runs: {}{measured_note}; estimated cost/run {} (median {}){unpriced_note}; mean tokens/run {}; median tokens/run {}; runs/qualifying family {}",
+        "{prefix} {scope} runs: {}{measured_note}; estimated cost/run {} (median {}){unpriced_note}; mean tokens/run {}; median tokens/run {}; runs/qualifying family {}",
         stats.runs,
         format_optional_usd(stats.mean_estimated_usd_per_run),
         format_optional_usd(stats.median_estimated_usd_per_run),
@@ -497,9 +511,22 @@ fn affected_stage_runs_line(stats: &boss_protocol::AffectedStageRunStats) -> Str
     )
 }
 
-fn affected_stage_run_deltas_line(stage: &str, deltas: &boss_protocol::AffectedStageRunDeltas) -> String {
+fn affected_stage_run_deltas_prefix(has_run_predicate: bool) -> &'static str {
+    if has_run_predicate {
+        "Primary stage"
+    } else {
+        "Affected stage"
+    }
+}
+
+fn affected_stage_run_deltas_line(
+    stage: &str,
+    deltas: &boss_protocol::AffectedStageRunDeltas,
+    has_run_predicate: bool,
+) -> String {
+    let prefix = affected_stage_run_deltas_prefix(has_run_predicate);
     format!(
-        "Affected stage {stage} per run (treatment - control): estimated cost/run {} (median {}); mean tokens/run {}; median tokens/run {}; runs/qualifying family {}",
+        "{prefix} {stage} per run (treatment - control): estimated cost/run {} (median {}); mean tokens/run {}; median tokens/run {}; runs/qualifying family {}",
         format_optional_signed_usd(deltas.mean_estimated_usd_per_run),
         format_optional_signed_usd(deltas.median_estimated_usd_per_run),
         format_optional_signed_tokens(deltas.mean_tokens_per_run),

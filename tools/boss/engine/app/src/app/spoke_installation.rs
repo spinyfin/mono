@@ -37,7 +37,7 @@ impl SpawnComposer for Composer {
             .hosts
             .get(&input.assignment.host_id)
             .with_context(|| format!("host {} spawn paths are not configured", input.assignment.host_id))?;
-        let spawn = boss_engine_runtime::hub_spawn::compose_remote_spawn(
+        let (spawn, spawn_config) = boss_engine_runtime::hub_spawn::compose_remote_spawn_with_config(
             boss_engine_runtime::hub_spawn::ComposeRemoteSpawn::builder()
                 .db(&self.db)
                 .worker_id(input.worker_id)
@@ -72,7 +72,7 @@ impl SpawnComposer for Composer {
                 result_summary: None,
                 attention: None,
                 slot_id: None,
-                spawn_config: None,
+                spawn_config: Some(spawn_config),
             },
         })
     }
@@ -328,5 +328,13 @@ mod tests {
             .expect("production composer should compose when host paths are present");
         assert!(!composed.spawn.prompt_utf8.is_empty());
         assert_eq!(composed.outcome.wait_state, RunWaitState::WorkerPaneAlive);
+        let spawn_config = composed
+            .outcome
+            .spawn_config
+            .expect("spoke composer must return SpawnConfig so launch arms and qualification are recorded");
+        assert_eq!(spawn_config.driver, "claude");
+        assert_eq!(spawn_config.experiment_arms.as_deref(), Some("{}"));
+        assert_eq!(spawn_config.matched_experiments, Some(Vec::new()));
+        assert_eq!(spawn_config.investigation_routing_qualifies, Some(false));
     }
 }

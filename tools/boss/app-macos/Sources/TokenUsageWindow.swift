@@ -694,16 +694,6 @@ struct TokenUsageWindow: View {
         primaryStageForTarget(effectiveComparisonTarget)
     }
 
-    private var activeExperimentPredicateLabel: String? {
-        guard let key = effectiveComparisonTarget?.experimentKey else { return nil }
-        if let outcomes = chatModel.experimentOutcomes.report?.outcomes, outcomes.experiment == key,
-           let label = outcomes.runPredicateLabel
-        {
-            return label
-        }
-        return chatModel.experimentRegistry.entries?.first(where: { $0.key == key })?.runPredicateLabel
-    }
-
     private var effectiveReachedStage: Bool {
         reachedStageOnly && activeExperimentPrimaryStage != nil
     }
@@ -720,15 +710,12 @@ struct TokenUsageWindow: View {
     }
 
     private func experimentsCohortPicker(stage: String) -> some View {
-        let helpText = activeExperimentPredicateLabel.map {
-            "Restrict comparison to families matching: \($0) (stage \(stage))"
-        } ?? "Switch between all enrolled families and families that reached stage \(stage)"
-        return Picker("Cohort", selection: $reachedStageOnly) {
+        Picker("Cohort", selection: $reachedStageOnly) {
             Text("All enrolled families").tag(false)
             Text("Families that reached \(stage)").tag(true)
         }
         .frame(maxWidth: 280)
-        .help(helpText)
+        .help("Switch between all enrolled families and families that reached stage \(stage)")
     }
 
     private var experimentsDriverPicker: some View {
@@ -1275,7 +1262,8 @@ struct TokenUsageWindow: View {
                 registryEntries: registryEntries,
                 masterSwitchOn: chatModel.experimentRegistry.masterSwitchOn,
                 estimateUsd: estimateUsd,
-                driverFilter: selectedExperimentDriver
+                driverFilter: selectedExperimentDriver,
+                outcomesLoading: chatModel.experimentOutcomes.loading
             )
         }
     }
@@ -1408,6 +1396,7 @@ struct TokenUsageWindow: View {
 
     private func requestExperimentComparison() {
         guard chatModel.isConnected else { return }
+        let clearingReports = experimentsInvalidated || experimentsFingerprint != lastExperimentsFingerprint
         experimentsInvalidated = false
         lastExperimentsFingerprint = experimentsFingerprint
         let rows = makeQuery()
@@ -1416,13 +1405,13 @@ struct TokenUsageWindow: View {
 
         switch effectiveComparisonTarget {
         case .sol:
-            chatModel.requestSolComparison(since: sinceOpt, until: untilOpt)
+            chatModel.requestSolComparison(since: sinceOpt, until: untilOpt, clearingReport: clearingReports)
             if chatModel.experimentRegistry.entries == nil {
                 chatModel.requestExperimentOutcomes(ExperimentOutcomesQuery(
                     experiment: nil,
                     sinceEpochS: sinceOpt,
                     untilEpochS: untilOpt
-                ))
+                ), clearingReport: clearingReports)
             }
         case .experiment(let key):
             requestedExperimentUsageKey = key
@@ -1437,19 +1426,19 @@ struct TokenUsageWindow: View {
                 rollUpRevisions: true,
                 estimateUsd: estimateUsd,
                 experiment: key
-            ))
+            ), clearingReport: clearingReports)
             chatModel.requestExperimentOutcomes(ExperimentOutcomesQuery(
                 experiment: key,
                 sinceEpochS: sinceOpt,
                 untilEpochS: untilOpt,
                 reachedStage: effectiveReachedStage
-            ))
+            ), clearingReport: clearingReports)
         case nil:
             chatModel.requestExperimentOutcomes(ExperimentOutcomesQuery(
                 experiment: nil,
                 sinceEpochS: sinceOpt,
                 untilEpochS: untilOpt
-            ))
+            ), clearingReport: clearingReports)
         }
     }
 

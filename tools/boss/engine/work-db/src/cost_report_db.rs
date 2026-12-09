@@ -408,7 +408,8 @@ fn fill_resolved_drivers_with_cache<'a>(
 /// Fill NULL launch-tuple drivers on cost records from the same chain the
 /// usage rows request uses. Coordinator sessions are skipped. Callers pass
 /// every record in the window before pricing or grouping by driver.
-fn fill_resolved_cost_drivers(db: &WorkDb, records: &mut [CostRunRecord]) {
+pub(crate) fn fill_resolved_cost_drivers<'a>(db: &WorkDb, records: impl IntoIterator<Item = &'a mut CostRunRecord>) {
+    let mut records: Vec<&mut CostRunRecord> = records.into_iter().collect();
     if records.is_empty() {
         return;
     }

@@ -117,6 +117,15 @@ fn remote_unsupported(kind: &ExecutionKind, item: &WorkItem) -> Option<&'static 
 
 /// Compose a validated spoke [`Spawn`] from the shared worker-spawn policy.
 pub async fn compose_remote_spawn(request: ComposeRemoteSpawn<'_>) -> Result<Spawn> {
+    compose_remote_spawn_with_config(request).await.map(|(spawn, _)| spawn)
+}
+
+/// Compose a validated spoke [`Spawn`] together with the resolved [`crate::effort::SpawnConfig`]
+/// so the dispatch coordinator persists the execution's launch record (`{}`
+/// `not_enrolled` arm set) and per-run experiment predicate qualification.
+pub async fn compose_remote_spawn_with_config(
+    request: ComposeRemoteSpawn<'_>,
+) -> Result<(Spawn, crate::effort::SpawnConfig)> {
     let ComposeRemoteSpawn {
         record_launch_evidence,
         db,
@@ -252,7 +261,7 @@ pub async fn compose_remote_spawn(request: ComposeRemoteSpawn<'_>) -> Result<Spa
                 .build(),
         )?;
     }
-    Ok(spawn)
+    Ok((spawn, composed.spawn_config))
 }
 
 /// Peers that predate the launch-input fields would launch with default
@@ -829,5 +838,106 @@ mod tests {
             assert_eq!(features[0].name, "spawn-launch-inputs");
             assert_eq!(features[0].revision, 1);
         }
+    }
+
+    #[tokio::test]
+    async fn compose_remote_spawn_with_config_preserves_launch_record_and_qualification() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (db, mut execution, mut item) = chore_fixture(workspace.path());
+        execution.kind = ExecutionKind::InvestigationImplementation;
+        if let WorkItem::Chore(task) = &mut item {
+            task.kind = boss_protocol::TaskKind::Investigation;
+            task.reasoning = Some(boss_protocol::ReasoningMode::Investigation);
+            task.effort_level = Some(boss_protocol::EffortLevel::Small);
+        }
+        let (_spawn, config) = compose_remote_spawn_with_config(
+            ComposeRemoteSpawn::builder()
+                .db(&db)
+                .worker_id("worker-1")
+                .host_id("spoke-1")
+                .execution(&execution)
+                .item(&item)
+                .workspace_path(Path::new("/remote/ws"))
+                .events_socket_path(Path::new("/spoke/run/events.sock"))
+                .lease_id("lease-1")
+                .workspace_id("ws-1")
+                .opts(opts(Some(true)))
+                .build(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(config.driver, "claude");
+        assert_eq!(config.experiment_arms.as_deref(), Some("{}"));
+        assert_eq!(config.matched_experiments, Some(Vec::new()));
+        assert_eq!(config.investigation_routing_qualifies, Some(true));
+    }
+
+    #[tokio::test]
+    async fn spoke_first_launch_opens_outcome_ledger_and_pins_empty_arms_on_local_relaunch() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (db, execution, item) = chore_fixture(workspace.path());
+        let (_spawn, spoke_config) = compose_remote_spawn_with_config(
+            ComposeRemoteSpawn::builder()
+                .db(&db)
+                .worker_id("worker-1")
+                .host_id("spoke-1")
+                .execution(&execution)
+                .item(&item)
+                .workspace_path(workspace.path())
+                .events_socket_path(Path::new("/spoke/run/events.sock"))
+                .lease_id("lease-1")
+                .workspace_id("ws-1")
+                .opts(opts(Some(true)))
+                .build(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(spoke_config.driver, "claude");
+        assert_eq!(spoke_config.experiment_arms.as_deref(), Some("{}"));
+
+        // Persisting the spoke SpawnConfig opens the PR family outcome ledger with
+        // the spoke's driver as first_driver and pins experiment_arms to "{}".
+        db.record_execution_launch(&crate::work::ExecutionLaunchRecord {
+            execution_id: &execution.id,
+            driver: &spoke_config.driver,
+            model: &spoke_config.model,
+            effort_level: spoke_config.effort_level,
+            experiment_arms: spoke_config.experiment_arms.as_deref(),
+        })
+        .unwrap();
+        assert_eq!(
+            db.stored_experiment_arms(&execution.id).unwrap(),
+            crate::work::StoredExperimentArms::Recorded("{}".into())
+        );
+        let root = db.experiment_family_root(&execution).unwrap();
+        assert_eq!(
+            db.experiment_family_first_driver(&root).unwrap().as_deref(),
+            Some("claude")
+        );
+
+        // A later local relaunch of the same execution with active experiment flags
+        // reuses the recorded "{}" arm set instead of drawing new arms mid-execution.
+        let flags = std::sync::Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+            workspace.path().join("feature-flags.toml"),
+        ));
+        flags.set("token_experiments", true).unwrap();
+        flags.set("slim_worker_brief", true).unwrap();
+        flags.set("slim_worker_brief_ab_split", false).unwrap();
+        let local_relaunch = compose_worker_spawn(
+            &db,
+            "worker-2",
+            &execution,
+            &item,
+            workspace.path(),
+            None,
+            WorkerSpawnOpts::builder()
+                .review_signal_checks(|_| &[])
+                .feature_flags(flags)
+                .bazel_workspace(true)
+                .build(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(local_relaunch.spawn_config.experiment_arms.as_deref(), Some("{}"));
     }
 }

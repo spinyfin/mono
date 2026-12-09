@@ -32,14 +32,34 @@ pub struct ExperimentExcludedFamilies {
     pub families: u64,
 }
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct ExperimentArmHealth {
     pub arm: String,
-    /// Known matching runs; absent when no stage is defined. With unknown
-    /// predicate records this is a lower bound, never an imputed zero.
+    /// Known matching runs; absent when no stage is defined or when every run
+    /// in the window has unknown qualification (never an imputed zero). With
+    /// partial unknown predicate records this is a lower bound over measured runs.
     pub qualifying_events: Option<u64>,
     pub unknown_qualification_runs: u64,
+    /// Subset of `unknown_qualification_runs` whose `created_at` predates
+    /// `qualification_recorded_since`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    #[builder(default)]
+    pub unknown_qualification_runs_before_recording: u64,
+    /// Subset of `unknown_qualification_runs` whose `created_at` is at or after
+    /// `qualification_recorded_since` (for example spoke launches or older
+    /// engine binaries that launched without a qualification record).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    #[builder(default)]
+    pub unknown_qualification_runs_after_recording: u64,
+    /// UTC timestamp when launch-time qualification recording began for this
+    /// experiment's qualification source, populated when `unknown_qualification_runs > 0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qualification_recorded_since: Option<String>,
     pub qualifying_events_per_day: Option<f64>,
     pub window_days: Option<f64>,
     pub comparison_projection: ExperimentGateProjection,
@@ -52,6 +72,11 @@ pub struct ExperimentGateProjection {
     pub required_per_arm: u64,
     pub unit: String,
     pub observed: u64,
+    /// True when the gate unit is qualifying events and every candidate run in
+    /// the window has unknown qualification, so `observed` is unknown rather than zero.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[builder(default)]
+    pub observed_unknown: bool,
     pub days_remaining: Option<f64>,
     pub projected_epoch_s: Option<i64>,
     pub not_projected_reason: Option<String>,

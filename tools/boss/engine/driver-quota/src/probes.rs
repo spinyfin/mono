@@ -165,26 +165,14 @@ pub mod claude {
 
         #[tokio::test]
         async fn probe_unsets_anthropic_api_key_on_the_child() {
-            let dir = std::env::temp_dir().join(format!("boss-driver-quota-claude-env-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).expect("temp dir");
-            let script = dir.join("claude-stub");
-            std::fs::write(
-                &script,
-                "#!/bin/sh\n\
-                 if [ -n \"${ANTHROPIC_API_KEY+x}\" ]; then\n\
+            let dir = crate::admission_transport_tests::FixtureDir::new();
+            let script = dir.script(
+                "if [ -n \"${ANTHROPIC_API_KEY+x}\" ]; then\n\
                    echo 'ANTHROPIC_API_KEY was inherited' >&2\n\
                    exit 1\n\
                  fi\n\
-                 printf '%s\\n' '{\"is_error\":false,\"result\":\"Current week (all models): 0% used\"}'\n",
-            )
-            .expect("write stub");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut perms = std::fs::metadata(&script).expect("stat").permissions();
-                perms.set_mode(0o755);
-                std::fs::set_permissions(&script, perms).expect("chmod");
-            }
+                 printf '%s\\n' '{\"is_error\":false,\"result\":\"Current week (all models): 0% used\"}'",
+            );
 
             // SAFETY: process-global, but this test is the only one that
             // writes the var, and the assertion is on the child, not on
@@ -200,7 +188,6 @@ pub mod claude {
                 }
                 other => panic!("child inherited ANTHROPIC_API_KEY (or stub failed): {other:?}"),
             }
-            let _ = std::fs::remove_file(&script);
         }
 
         #[test]

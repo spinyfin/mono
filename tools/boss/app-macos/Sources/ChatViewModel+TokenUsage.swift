@@ -53,12 +53,12 @@ extension ChatViewModel {
 
     /// Arm-grouped usage rows for the Experiments tab, kept separate from
     /// Breakdown's `tokenUsage` state via per-request id correlation.
-    func requestExperimentUsage(_ query: TokenUsageQuery) {
+    func requestExperimentUsage(_ query: TokenUsageQuery, clearingReport: Bool = true) {
         guard isConnected else {
             return
         }
         let requestId = engine.sendGetTokenUsageRows(query)
-        guard let generation = experimentUsage.beginRequest(requestId: requestId, clearingReport: true) else {
+        guard let generation = experimentUsage.beginRequest(requestId: requestId, clearingReport: clearingReport) else {
             return
         }
         Task { @MainActor [weak self] in
@@ -69,12 +69,12 @@ extension ChatViewModel {
     }
 
     /// PR-family outcomes and experiment listing for the Experiments tab.
-    func requestExperimentOutcomes(_ query: ExperimentOutcomesQuery) {
+    func requestExperimentOutcomes(_ query: ExperimentOutcomesQuery, clearingReport: Bool = true) {
         guard isConnected else {
             return
         }
         let requestId = engine.sendGetExperimentOutcomes(query)
-        guard let generation = experimentOutcomes.beginRequest(requestId: requestId, clearingReport: true) else {
+        guard let generation = experimentOutcomes.beginRequest(requestId: requestId, clearingReport: clearingReport) else {
             if let message = experimentOutcomes.error {
                 experimentRegistry.receiveFailure(message)
             }
@@ -120,12 +120,12 @@ extension ChatViewModel {
     }
 
     /// Dedicated Sol/Astra comparison report (`boss cost sol`).
-    func requestSolComparison(since: Int64? = nil, until: Int64? = nil) {
+    func requestSolComparison(since: Int64? = nil, until: Int64? = nil, clearingReport: Bool = true) {
         guard isConnected else {
             return
         }
         let requestId = engine.sendGetSolComparisonReport(since: since, until: until)
-        guard let generation = solComparison.beginRequest(requestId: requestId, clearingReport: true) else {
+        guard let generation = solComparison.beginRequest(requestId: requestId, clearingReport: clearingReport) else {
             return
         }
         Task { @MainActor [weak self] in
