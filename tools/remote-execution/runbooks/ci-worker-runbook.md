@@ -563,14 +563,14 @@ Common to every Linux host:
   A macOS client forwards `LC_CTYPE=UTF-8`, which is not a locale on the host, so every perl and apt command prints `Setting locale failed` noise from then on. Ubuntu's `sshd_config` accepts `LANG LC_*`; `AcceptEnv` lines accumulate, so a drop-in cannot remove one and the line in the main file is edited in place (a copy is kept once). Run it before C13. Repeating it makes no change.
 
   ```sh
-  sudo cp -n /etc/ssh/sshd_config /etc/ssh/sshd_config.ci-orig
-  sudo sed -i -E 's/^[[:space:]]*AcceptEnv[[:space:]]+LANG[[:space:]]+LC_\*[[:space:]]*$/AcceptEnv LANG/' /etc/ssh/sshd_config
+  sudo cp --update=none /etc/ssh/sshd_config /etc/ssh/sshd_config.ci-orig
+  sudo sed -i -E '/^[[:space:]]*AcceptEnv[[:space:]]/ s/[[:space:]]+LC_\*([[:space:]]|$)/\1/' /etc/ssh/sshd_config
   sudo grep -rn AcceptEnv /etc/ssh/sshd_config /etc/ssh/sshd_config.d/
   sudo sshd -t && sudo systemctl reload ssh
   sudo sshd -T | grep -i '^acceptenv'
   ```
 
-  Expect `acceptenv LANG` and no `LC_*` pattern. Then from the laptop, over a fresh SSH connection, expect no warning:
+  Expect `acceptenv` lines without any `LC_*` pattern (other variables such as `COLORTERM` and `NO_COLOR` may remain). Then from the laptop, over a fresh SSH connection, expect no warning:
 
   ```sh
   ssh <host> 'locale 2>&1 | head -n 3'
