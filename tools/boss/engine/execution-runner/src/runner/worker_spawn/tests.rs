@@ -2478,11 +2478,18 @@ fn source_mention_does_not_replace_effort_instructions() {
     let prompt =
         super::append_effort_escalation_directive("Source mentions propose effort-escalation --level large".into());
     assert!(prompt.contains("## If the work is bigger than estimated"));
-    assert!(prompt.contains("Submission is synchronous and validated immediately."));
+    assert!(prompt.contains(
+        "Submission is synchronous and validated immediately: the response states whether effort was applied or attention was filed."
+    ));
     assert!(prompt.contains("Read the returned decision to learn whether effort changed or the run was released."));
+    assert!(prompt.contains("Attention-only outcome: Submission does not change effort or release the run"));
     assert!(
         prompt.contains("Attention-only decisions require acknowledgement and pause auto-nudges until acknowledged.")
     );
+    assert!(prompt.contains(
+        "Unless the response explicitly says effort was changed, treat the submission as attention-only and continue the work"
+    ));
+    assert!(prompt.contains("Follow that response for what to do next"));
     assert!(prompt.contains(
         "\"$BOSS_BIN\" propose effort-escalation --level <trivial|small|medium|large|max> --reason \"<why>\""
     ));
