@@ -840,11 +840,35 @@ pub(crate) fn record_allocated_driver_at_insert(
     kind: ExecutionKind,
     now: &str,
 ) -> Result<()> {
+    record_allocated_driver(conn, execution_id, work_item_id, kind, now, true)
+}
+
+/// Record routing for a resume whose retry timing is owned by its recovery path.
+pub(crate) fn record_allocated_driver_for_resume(
+    conn: &Connection,
+    execution_id: &str,
+    work_item_id: &str,
+    kind: ExecutionKind,
+    now: &str,
+) -> Result<()> {
+    record_allocated_driver(conn, execution_id, work_item_id, kind, now, false)
+}
+
+fn record_allocated_driver(
+    conn: &Connection,
+    execution_id: &str,
+    work_item_id: &str,
+    kind: ExecutionKind,
+    now: &str,
+    park: bool,
+) -> Result<()> {
     let routing = match decide_execution_driver_for_probe(conn, work_item_id, kind, Some(execution_id)) {
         Ok(routing) => routing,
         Err(err) if err.is::<DriverAllocationWait>() => {
             let wait = err.downcast_ref::<DriverAllocationWait>().unwrap();
-            super::driver_exhaustion::park_allocation(conn, execution_id, wait)?;
+            if park {
+                super::driver_exhaustion::park_allocation(conn, execution_id, wait)?;
+            }
             ProbeDriverRouting::new(DriverDecision::allocation_wait(wait.split), wait.drivers.clone())
         }
         Err(err) if err.downcast_ref::<DriverAllocationRefused>().is_some() => {
@@ -926,20 +950,19 @@ pub(crate) fn record_execution_driver_decision(
             now,
         ],
     )?;
-    // Stamp the chosen driver onto the execution as soon as allocation
-    // picks it, so a failure during workspace provisioning or pane spawn
-    // still lists under `--driver` / `--group-by driver`. `model` stays
-    // NULL until the first successful launch, which is what freezes the
-    // launch tuple; do not overwrite a launched row when allocation is
-    // later revalidated.
-    if let Some(driver) = decision.driver.as_deref().filter(|driver| !driver.is_empty()) {
-        conn.execute(
-            "UPDATE work_executions SET driver = ?2
-             WHERE id = ?1 AND (model IS NULL OR model = '')
-               AND (driver IS NULL OR driver != ?2)",
-            params![execution_id, driver],
-        )?;
-    }
+    stamp_allocated_driver(conn, execution_id, decision)?;
+    Ok(())
+}
+
+/// Keep unlaunched execution identity in sync with allocation, including withdrawal.
+/// A successful launch freezes identity by recording a non-empty model.
+pub(crate) fn stamp_allocated_driver(conn: &Connection, execution_id: &str, decision: &DriverDecision) -> Result<()> {
+    let driver = decision.driver.as_deref().filter(|driver| !driver.is_empty());
+    conn.execute(
+        "UPDATE work_executions SET driver = ?2
+         WHERE id = ?1 AND (model IS NULL OR model = '') AND driver IS NOT ?2",
+        params![execution_id, driver],
+    )?;
     Ok(())
 }
 

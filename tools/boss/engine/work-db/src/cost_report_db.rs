@@ -271,13 +271,19 @@ static USAGE_RUN_COLUMNS: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-fn map_launch_driver(raw: Option<String>) -> RecordedDriver {
+fn map_launch_driver(raw: Option<String>, model: Option<String>) -> RecordedDriver {
     raw.filter(|slug| !slug.is_empty())
-        .map_or(RecordedDriver::Unknown, RecordedDriver::LaunchTuple)
+        .map_or(RecordedDriver::Unknown, |slug| {
+            if model.as_deref().is_some_and(|model| !model.is_empty()) {
+                RecordedDriver::LaunchTuple(slug)
+            } else {
+                RecordedDriver::Resolved(slug)
+            }
+        })
 }
 
 fn map_usage_run_record(row: &Row) -> rusqlite::Result<UsageRunRecord> {
-    let driver = map_launch_driver(row.get(25)?);
+    let driver = map_launch_driver(row.get(25)?, row.get(26)?);
     Ok(UsageRunRecord {
         execution_peers: Vec::new(),
         run_id: row.get(0)?,
@@ -488,7 +494,7 @@ static USAGE_EXECUTION_COLUMNS: LazyLock<String> = LazyLock::new(|| {
 });
 
 fn map_duration_execution_record(row: &Row) -> rusqlite::Result<UsageDurationExecutionRecord> {
-    let driver = map_launch_driver(row.get(9)?);
+    let driver = map_launch_driver(row.get(9)?, row.get(10)?);
     Ok(UsageDurationExecutionRecord {
         execution_id: row.get(0)?,
         work_item_id: row.get(1)?,

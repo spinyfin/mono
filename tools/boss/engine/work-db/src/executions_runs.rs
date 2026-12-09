@@ -788,7 +788,13 @@ impl WorkDb {
                 source,
             ],
         )?;
-        record_allocated_driver_at_insert(&tx, &new_id, &dead.work_item_id, dead.kind.clone(), &now)?;
+        driver_allocation::record_allocated_driver_for_resume(
+            &tx,
+            &new_id,
+            &dead.work_item_id,
+            dead.kind.clone(),
+            &now,
+        )?;
         if let Some((driver, _, _)) = provider {
             super::driver_exhaustion::link_provider_resume(
                 &tx,

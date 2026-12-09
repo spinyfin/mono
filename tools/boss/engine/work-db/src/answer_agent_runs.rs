@@ -547,7 +547,6 @@ impl WorkDb {
                 branch_naming_json,
             ],
         )?;
-        record_allocated_driver_at_insert(&conn, &id, comment_id, boss_protocol::ExecutionKind::AnswerAgent, &now)?;
         query_execution(&conn, &id)?.with_context(|| format!("missing answer-agent execution after insert: {id}"))
     }
 

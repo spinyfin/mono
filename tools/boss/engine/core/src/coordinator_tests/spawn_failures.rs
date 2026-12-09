@@ -1754,9 +1754,8 @@ async fn cube_lease_failure_raises_attention_item_and_dispatch_event() {
     assert!(!stages.contains(&"pane_spawned"));
 }
 
-/// A workspace-provisioning failure must still list under the driver the
-/// allocator already chose. `work_executions.driver` used to stay NULL until
-/// a successful spawn, so `boss execution list --driver kiro` hid the run.
+/// An execution that fails during provisioning lists under its allocated
+/// driver, with its failed status and last error.
 #[tokio::test]
 async fn provisioning_failure_lists_the_execution_under_its_allocated_driver() {
     let dir = tempdir().unwrap();
@@ -1794,9 +1793,19 @@ async fn provisioning_failure_lists_the_execution_under_its_allocated_driver() {
         Some("kiro"),
         "the allocated driver must be on the execution before provisioning"
     );
+    // A queued execution can have a saved decision without an execution stamp.
+    let saved = db.get_execution_driver_decision(&execution_id).unwrap().unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET driver=NULL, model=NULL WHERE id=?1",
+            [&execution_id],
+        )
+        .unwrap();
     coordinator.kick();
     wait_for_execution_status(db.as_ref(), &execution_id, ExecutionStatus::Failed).await;
 
+    assert_eq!(db.get_execution_driver_decision(&execution_id).unwrap(), Some(saved));
     let listed = db
         .query_executions(
             &boss_protocol::ExecutionQuery::builder()
@@ -2309,16 +2318,13 @@ async fn lease_failure_retries_clean_scratch_even_with_old_preference() {
 
 // ── reconcile_workspace_recovery: cube first, patch second ────────────
 
-/// The invariant behind the "executions fail seconds after start with
-/// `driver` unresolved" report.
+/// A spawn abort preserves allocated identity and records its cause.
 ///
 /// `work_executions.driver` is copied from the allocator as soon as it
 /// picks a driver; `model` is frozen by `record_execution_launch_config`
 /// only on the successful-spawn arm. A spawn abort therefore terminalizes
-/// with the allocated driver and a NULL model. That is fine only as long
-/// as the abort's cause is recorded and surfaced somewhere the operator
-/// can reach; a two-second terminal failure with no diagnosable reason is
-/// a defect in its own right.
+/// with the allocated driver and a NULL model. The abort's cause is
+/// recorded and exposed through execution queries and attention items.
 ///
 /// Both abort shapes are covered, because they are bookkept differently:
 /// a genuine spawn failure increments `pre_start_failure_count`, while a
