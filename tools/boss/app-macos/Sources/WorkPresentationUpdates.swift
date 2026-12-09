@@ -229,13 +229,28 @@ final class WorkPresentationValue<Value: Equatable>: ObservableObject {
 /// Row payloads and runtime dictionaries (`tasksByProjectID`,
 /// `taskRuntimesByID`, `doingSectionsByID`, `queuedDispatchByID`, etc.) must
 /// never be added here.
-@MainActor
+///
+/// The type itself is not `@MainActor`. XCTest enumerates classes with
+/// `objc_copyClassList` on the main thread while holding the ObjC runtime
+/// lock; realizing a MainActor-isolated `ObservableObject` runs its
+/// metadata update under that lock and deadlocks against `_dispatch_once`.
+/// Init still runs on the main actor because it subscribes to
+/// `ChatViewModel`. Generic `observe` specializations stay local to `init`
+/// so they are not part of the class metadata XCTest realizes.
 final class WindowPresentationUpdates: ObservableObject {
     @Published private(set) var generation: UInt64 = 0
     private(set) var recentTriggers: [String] = []
     private var subscriptions: Set<AnyCancellable> = []
 
+    @MainActor
     init(model: ChatViewModel) {
+        func observe<P: Publisher>(_ name: String, _ publisher: P) where P.Failure == Never {
+            publisher.dropFirst().sink { [weak self] _ in
+                guard let self else { return }
+                if recentTriggers.count < 16 { recentTriggers.append(name) }
+                generation &+= 1
+            }.store(in: &subscriptions)
+        }
         observe("navigationMode", model.$navigationMode.removeDuplicates())
         observe("isConnected", model.$isConnected.removeDuplicates())
         observe("isWorkSidebarHidden", model.$isWorkSidebarHidden.removeDuplicates())
@@ -272,14 +287,6 @@ final class WindowPresentationUpdates: ObservableObject {
         observe("criticalPriorityRequests", model.$criticalPriorityRequests.removeDuplicates())
         observe("engineSettings", model.$engineSettings.removeDuplicates())
         observe("featureFlags", model.$featureFlags.removeDuplicates())
-    }
-
-    private func observe<P: Publisher>(_ name: String, _ publisher: P) where P.Failure == Never {
-        publisher.dropFirst().sink { [weak self] _ in
-            guard let self else { return }
-            if recentTriggers.count < 16 { recentTriggers.append(name) }
-            generation &+= 1
-        }.store(in: &subscriptions)
     }
 }
 
