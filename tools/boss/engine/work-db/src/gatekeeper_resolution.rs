@@ -940,14 +940,9 @@ fn resolve_ci_judgement_in_tx(
         (GatekeeperTriggerKind::CiFairTestJudgement, GatekeeperResolution::CiRefund { refund }) => {
             let req: CiFairTestJudgementRequest =
                 serde_json::from_str(&event.original_payload_json).context("invalid ci_fair_test_judgement payload")?;
-            let prior_refunds: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM ci_failure_classifications
-                  WHERE work_item_id = ?1 AND pr_url = ?2
-                    AND decision = 'attempt_refunded' AND matched_signature = ?3",
-                params![event.work_item_id, req.pr_url, BG_COORDINATOR_CI_SIGNATURE],
-                |row| row.get(0),
-            )?;
-            let actually_refunded = if *refund && prior_refunds == 0 {
+            let refund_used =
+                crate::ci_failure_classifications::coordinator_refund_used_in_tx(tx, &event.work_item_id, &req.pr_url)?;
+            let actually_refunded = if *refund && !refund_used {
                 crate::ci_failure_classifications::refund_ci_attempt_by_id_in_tx(
                     tx,
                     &event.work_item_id,

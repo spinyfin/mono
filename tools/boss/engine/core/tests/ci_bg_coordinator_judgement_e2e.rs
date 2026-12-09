@@ -723,7 +723,7 @@ async fn flag_off_and_runtime_toggle_off_fall_back_to_deterministic_behaviour() 
     let (host, req_id, event_id, _prompt) = rig.wait_for_turn(1).await?;
     assert_eq!(db.get_ci_attempts_used(&chore2.id)?, 0);
 
-    // Toggle flag OFF mid-evaluation!
+    // Toggle flag OFF mid-evaluation.
     rig.set_ci_flag(&mut human, false).await?;
     host.finish_prompt(req_id);
 
@@ -1008,7 +1008,7 @@ async fn fair_test_judgement_refunds_attempt_when_followup_build_is_unclear() ->
     host.finish_prompt(req_2);
 
     // Wait for prior attempt to be refunded (`consumes_budget = 0`) and replacement attempt to spawn
-    // so net `ci_attempts_used` stays at 1 (1 refunded + 1 replacement = 1, not 2!).
+    // so net `ci_attempts_used` stays at 1 (1 refunded + 1 replacement = 1, not 2).
     let expected_refund_line =
         "Background coordinator refunded prior CI-fix attempt: prior fix never got a clean test run";
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -1292,7 +1292,7 @@ async fn exhausted_budget_grants_at_most_one_extra_attempt_seeds_focus_and_prese
 
     // Retire the extra attempt + revision as failed on a new commit `sha-exhaust-3`, and confirm
     // the ONE-EXTRA-ATTEMPT-PER-PR cap holds: no second coordinator turn is requested and the
-    // parent flips to `blocked: ci_failure_exhausted`!
+    // parent flips to `blocked: ci_failure_exhausted`.
     let active_extra = db
         .active_ci_remediation_for_work_item(&chore.id)?
         .expect("active extra remediation");
@@ -1347,7 +1347,7 @@ async fn exhausted_budget_grants_at_most_one_extra_attempt_seeds_focus_and_prese
     );
 
     // Manual "Try again" (`RetryCiRemediation`) continues to work: resets `ci_attempts_used = 0`,
-    // unblocks the parent to `in_review`, and allows normal CI-fix dispatch again!
+    // unblocks the parent to `in_review`, and allows normal CI-fix dispatch again.
     match human
         .send_request(&FrontendRequest::RetryCiRemediation {
             selector: chore.id.clone(),
@@ -1500,7 +1500,7 @@ async fn unavailable_and_timeout_fall_back_to_deterministic_behaviour_never_pass
         );
 
         let (_host, _req_id, event_id, _) = rig.wait_for_turn(1).await?;
-        // Deliberately do NOT resolve — let `GatekeeperTimeoutSweep` expire the turn!
+        // Deliberately do NOT resolve — let `GatekeeperTimeoutSweep` expire the turn.
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let ev = db.get_gatekeeper_event(&event_id)?.expect("timeout event");

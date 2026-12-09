@@ -140,6 +140,7 @@ struct ClassifiedJob {
 #[derive(Default)]
 struct CheckTally {
     handled: usize,
+    pending: usize,
     needs_fix: usize,
     unclassifiable: usize,
 }
@@ -178,6 +179,7 @@ fn excluded_checks(failures: &[RequiredCheckFailure], tallies: &HashMap<String, 
         }
         if let Some(tally) = tallies.get(&failure.name)
             && tally.handled > 0
+            && tally.pending == 0
             && tally.needs_fix == 0
             && tally.unclassifiable == 0
         {
@@ -491,7 +493,7 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
                         {
                             AmbiguousCoordinatorStep::Pending => {
                                 pending_coordinator_count += 1;
-                                record_tally(&mut tallies, &failure.name).handled += 1;
+                                record_tally(&mut tallies, &failure.name).pending += 1;
                                 continue;
                             }
                             AmbiguousCoordinatorStep::RetryAsInfra { reason } => {
@@ -557,7 +559,28 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
     let mut recorded_any = false;
     let mut any_retry_failed = false;
     let refunded_for_head: Option<String> = if pure_infra_build {
-        match work_db.refund_ci_attempt_for_infra_failure(&candidate.work_item_id, head_sha) {
+        let coordinator_refund = infra_retryable
+            .iter()
+            .find(|(job, _)| job.coordinator_infra_reason.is_some());
+        let refund = if let Some((job, _)) = coordinator_refund {
+            work_db.refund_ci_attempt_for_coordinator_infra_failure(
+                CiFailureClassificationInsertInput::builder()
+                    .product_id(&candidate.product_id)
+                    .work_item_id(&candidate.work_item_id)
+                    .pr_url(&candidate.pr_url)
+                    .head_sha(head_sha)
+                    .check_name(&job.check_name)
+                    .job_id(format!("coordinator-refund:{head_sha}"))
+                    .verdict("infra")
+                    .decision("attempt_refunded")
+                    .matched_signature(BG_COORDINATOR_CI_SIGNATURE)
+                    .maybe_signal_label(job.coordinator_infra_reason.clone())
+                    .build(),
+            )
+        } else {
+            work_db.refund_ci_attempt_for_infra_failure(&candidate.work_item_id, head_sha)
+        };
+        match refund {
             Ok(id) => id,
             Err(err) => {
                 tracing::warn!(
@@ -1036,17 +1059,17 @@ async fn evaluate_ambiguous_with_coordinator(
         return AmbiguousCoordinatorStep::Pending;
     }
 
+    let pr_diff_summary = crate::ci_watch::fetch_pr_diff_summary(&candidate.pr_url, sweep_deadline).await;
     let recent_job_history = gather_job_history(
         work_db,
-        &candidate.product_id,
-        &candidate.work_item_id,
+        candidate,
         &ctx.failure.name,
         ctx.job_record,
         Some(reader),
+        pr_diff_summary.head_ref_name.as_deref(),
         sweep_deadline,
     )
     .await;
-    let pr_diff_summary = crate::ci_watch::fetch_pr_diff_summary(&candidate.pr_url, sweep_deadline).await;
     let req = CiAmbiguousClassificationRequest::builder()
         .job_id(ctx.job_id)
         .check_name(ctx.failure.name.clone())
@@ -1079,6 +1102,7 @@ async fn evaluate_ambiguous_with_coordinator(
         }
         Ok(
             GatekeeperIngressOutcome::Passthrough { .. }
+            | GatekeeperIngressOutcome::Withdrawn { .. }
             | GatekeeperIngressOutcome::TaskMissing
             | GatekeeperIngressOutcome::LiveSignalCapped,
         ) => AmbiguousCoordinatorStep::Fallback,
@@ -1127,17 +1151,17 @@ async fn maybe_defer_for_fair_test_judgement(
         .map(|j| j.check_name.as_str())
         .or_else(|| primary_failure.map(|f| f.name.as_str()))
         .unwrap_or("CI");
+    let pr_diff_summary = crate::ci_watch::fetch_pr_diff_summary(&candidate.pr_url, sweep_deadline).await;
     let recent_job_history = gather_job_history(
         work_db,
-        &candidate.product_id,
-        &candidate.work_item_id,
+        candidate,
         check_name,
         None,
         reader.as_deref(),
+        pr_diff_summary.head_ref_name.as_deref(),
         sweep_deadline,
     )
     .await;
-    let pr_diff_summary = crate::ci_watch::fetch_pr_diff_summary(&candidate.pr_url, sweep_deadline).await;
     let prior_failed_checks = parse_failed_check_names(&prior_attempt.failed_checks);
     let revision_summary = prior_attempt
         .revision_task_id
@@ -1176,11 +1200,11 @@ async fn maybe_defer_for_fair_test_judgement(
 
 pub(crate) async fn gather_job_history(
     work_db: &WorkDb,
-    product_id: &str,
-    work_item_id: &str,
+    candidate: &PendingMergeCheck,
     check_name: &str,
     job_record: Option<&BuildkiteJob>,
     reader: Option<&dyn CiLogReader>,
+    head_ref_name: Option<&str>,
     sweep_deadline: Instant,
 ) -> CiJobHistorySummary {
     let mut on_main = Vec::new();
@@ -1199,7 +1223,8 @@ pub(crate) async fn gather_job_history(
         {
             provider_ok = true;
             for run in runs {
-                if current_branch.as_deref() == Some(run.branch.as_str()) {
+                if current_branch.as_deref() == Some(run.branch.as_str()) || head_ref_name == Some(run.branch.as_str())
+                {
                     continue;
                 }
                 let entry = CiRecentJobRun::builder()
@@ -1221,7 +1246,9 @@ pub(crate) async fn gather_job_history(
         }
     }
 
-    if let Ok(other_rows) = work_db.list_recent_product_ci_classifications(product_id, check_name, work_item_id, 8) {
+    if let Ok(other_rows) =
+        work_db.list_recent_product_ci_classifications(&candidate.product_id, check_name, &candidate.work_item_id, 8)
+    {
         for row in other_rows {
             if on_other_prs.len() >= 8 {
                 break;
@@ -1362,17 +1389,17 @@ pub(crate) async fn build_exhausted_budget_request(
 
     let primary = failures.first();
     let reader = primary.map(|f| build_reader(f.provider, &f.target_url));
+    let pr_diff_summary = crate::ci_watch::fetch_pr_diff_summary(&candidate.pr_url, sweep_deadline).await;
     let recent_job_history = gather_job_history(
         work_db,
-        &candidate.product_id,
-        &candidate.work_item_id,
+        candidate,
         primary.map(|f| f.name.as_str()).unwrap_or("CI"),
         None,
         reader.as_deref(),
+        pr_diff_summary.head_ref_name.as_deref(),
         sweep_deadline,
     )
     .await;
-    let pr_diff_summary = crate::ci_watch::fetch_pr_diff_summary(&candidate.pr_url, sweep_deadline).await;
 
     CiExhaustedBudgetRequest::builder()
         .attempts_used(used)

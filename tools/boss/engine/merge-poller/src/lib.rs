@@ -231,7 +231,10 @@ pub(crate) async fn fetch_pr_diff_summary(pr_url: &str, sweep_deadline: Instant)
     {
         match tokio::time::timeout(
             timeout,
-            boss_github::pr_files::fetch_pr_view_json(pr_url, "title,additions,deletions,changedFiles,files"),
+            boss_github::pr_files::fetch_pr_view_json(
+                pr_url,
+                "title,headRefName,additions,deletions,changedFiles,files",
+            ),
         )
         .await
         {
@@ -247,6 +250,11 @@ pub(crate) async fn fetch_pr_diff_summary(pr_url: &str, sweep_deadline: Instant)
                     .changed_files_count(total_files)
                     .deletions(json.get("deletions").and_then(serde_json::Value::as_u64).unwrap_or(0))
                     .files(files)
+                    .maybe_head_ref_name(
+                        json.get("headRefName")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned),
+                    )
                     .status("ok")
                     .maybe_title(json.get("title").and_then(serde_json::Value::as_str).map(str::to_owned))
                     .build()
@@ -709,7 +717,7 @@ mod coordinator_judgement_routing_tests {
             Ok(Some(BuildkiteBuild {
                 commit: String::new(),
                 number: 9,
-                branch: "boss/this-pr".into(),
+                branch: "gh-readonly-queue/main/pr-4402".into(),
                 state: "failed".into(),
                 web_url: "https://buildkite.com/spinyfin/mono/builds/9".into(),
                 jobs: vec![job("compile", 1), job("crash", 137), job("crash-2", 137)],
@@ -717,10 +725,13 @@ mod coordinator_judgement_routing_tests {
         }
         async fn read_recent_job_history(&self, _: Option<&str>, _: Option<&str>) -> Result<Vec<RecentJobRun>> {
             HISTORY_READS.fetch_add(1, Ordering::SeqCst);
-            let mut runs = vec![run("main", "j-main")];
+            let mut runs = vec![run("main", "j-main"), run("gh-readonly-queue/main/pr-4402", "j-queue")];
             runs.extend((0..9).map(|i| run("boss/this-pr", &format!("j-own-{i}"))));
             runs.push(run("boss/other-pr", "j-other"));
             Ok(runs)
+        }
+        async fn retry_job(&self, id: &str) -> Result<String> {
+            Ok(format!("https://buildkite.com/spinyfin/mono/builds/9#retry-{id}"))
         }
         async fn retrigger(&self, id: &str) -> Result<String> {
             Ok(id.to_owned())
@@ -937,15 +948,90 @@ mod coordinator_judgement_routing_tests {
     }
 
     #[tokio::test]
-    async fn history_omits_this_prs_earlier_builds_before_capping() {
+    async fn successive_coordinator_infra_verdicts_share_one_refund() {
+        let (db, candidate) = seed(0);
+        for (index, job_id) in [(1, "crash"), (2, "crash-2")] {
+            let head = format!("fix-head-{index}");
+            let attempt = db
+                .insert_ci_remediation(crate::work::CiRemediationInsertInput {
+                    product_id: candidate.product_id.clone(),
+                    work_item_id: candidate.work_item_id.clone(),
+                    pr_url: PR.into(),
+                    pr_number: 4402,
+                    head_branch: "boss/this-pr".into(),
+                    head_sha_at_trigger: format!("before-{index}"),
+                    attempt_kind: "fix".into(),
+                    consumes_budget: 1,
+                    failed_checks: "[]".into(),
+                    failure_kind: "pr_branch_ci".into(),
+                    before_commit_sha: None,
+                })
+                .unwrap()
+                .unwrap();
+            db.increment_ci_attempts_used(&candidate.work_item_id).unwrap();
+            db.mark_ci_remediation_abandoned_with_head(&attempt.id, "new_head_sha_inflight", Some(&head))
+                .unwrap();
+            let failures = [failure(job_id)];
+            let triage = || {
+                ci_infra_triage::triage_infra_failures_before_dispatch(
+                    &db,
+                    &CoordinatorOn,
+                    &candidate,
+                    &head,
+                    &failures,
+                    stub_factory,
+                )
+            };
+            assert_eq!(triage().await, ci_infra_triage::InfraTriageOutcome::HandledByInfraRetry);
+            let event = db
+                .list_gatekeeper_events_for_item(&candidate.work_item_id)
+                .unwrap()
+                .into_iter()
+                .find(|event| event.disposition.is_none())
+                .expect("pending classification");
+            db.mark_gatekeeper_event_evaluating(&event.id, Some("spawn"))
+                .unwrap()
+                .unwrap();
+            db.resolve_gatekeeper_event(
+                &GatekeeperBinding {
+                    event_id: event.id,
+                    spawn_token: "spawn".into(),
+                },
+                "provider failure",
+                GatekeeperResolution::CiClassify {
+                    classification: boss_protocol::CiCoordinatorClassification::Infrastructure,
+                },
+            )
+            .unwrap();
+            assert_eq!(triage().await, ci_infra_triage::InfraTriageOutcome::HandledByInfraRetry);
+            let prior = db.get_ci_remediation(&attempt.id).unwrap().unwrap();
+            assert_eq!(prior.consumes_budget, if index == 1 { 0 } else { 1 });
+            let records = db
+                .list_ci_failure_classifications_for_work_item(&candidate.work_item_id, 20)
+                .unwrap();
+            let retry = records
+                .iter()
+                .find(|row| row.job_id == job_id)
+                .expect("job retried even without refund");
+            assert_eq!(retry.retry_job_id.as_deref(), Some(format!("retry-{job_id}").as_str()));
+            assert_eq!(
+                retry.decision,
+                if index == 1 { "retried_and_refunded" } else { "retried" }
+            );
+        }
+        assert_eq!(db.get_ci_attempts_used(&candidate.work_item_id).unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn queue_history_omits_this_prs_head_and_queue_builds_before_capping() {
         let (db, candidate) = seed(0);
         let history = ci_infra_triage::gather_job_history(
             &db,
-            &candidate.product_id,
-            &candidate.work_item_id,
+            &candidate,
             "crash",
             None,
             Some(&StubReader),
+            Some("boss/this-pr"),
             Instant::now() + Duration::from_secs(30),
         )
         .await;
@@ -982,6 +1068,8 @@ mod coordinator_judgement_routing_tests {
                 .len(),
             1
         );
+
+        assert!(outcome.excluded_check_names().is_empty());
 
         // A second ambiguous job finds that question active and gathers nothing.
         let reads = HISTORY_READS.load(Ordering::SeqCst);

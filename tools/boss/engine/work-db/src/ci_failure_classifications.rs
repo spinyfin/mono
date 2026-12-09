@@ -547,11 +547,37 @@ impl WorkDb {
         work_item_id: &str,
         failing_head_sha: &str,
     ) -> Result<Option<String>> {
+        self.refund_ci_attempt_for_infra_failure_inner(work_item_id, failing_head_sha, None)
+    }
+
+    /// Share the one-per-PR coordinator refund allowance with fair-test verdicts.
+    pub fn refund_ci_attempt_for_coordinator_infra_failure(
+        &self,
+        classification: CiFailureClassificationInsertInput,
+    ) -> Result<Option<String>> {
+        self.refund_ci_attempt_for_infra_failure_inner(
+            &classification.work_item_id,
+            &classification.head_sha,
+            Some(&classification),
+        )
+    }
+
+    fn refund_ci_attempt_for_infra_failure_inner(
+        &self,
+        work_item_id: &str,
+        failing_head_sha: &str,
+        coordinator: Option<&CiFailureClassificationInsertInput>,
+    ) -> Result<Option<String>> {
         if failing_head_sha.trim().is_empty() {
             return Ok(None);
         }
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(classification) = coordinator
+            && coordinator_refund_used_in_tx(&tx, work_item_id, &classification.pr_url)?
+        {
+            return Ok(None);
+        }
         let candidate_id: Option<String> = tx
             .query_row(
                 "SELECT c.id
@@ -582,15 +608,42 @@ impl WorkDb {
             &tx,
             work_item_id,
             &attempt_id,
-            "infra_failure_refunded",
-            CiRepairExclusion::InfraRefund,
+            if coordinator.is_some() {
+                "coordinator_infra_refunded"
+            } else {
+                "infra_failure_refunded"
+            },
+            if coordinator.is_some() {
+                CiRepairExclusion::CoordinatorFairTestRefund
+            } else {
+                CiRepairExclusion::InfraRefund
+            },
         )? {
             tx.commit()?;
             return Ok(None);
         }
+        if let Some(classification) = coordinator {
+            let mut classification = classification.clone();
+            classification.refunded_attempt_id = Some(attempt_id.clone());
+            insert_classification_in_tx(&tx, classification)?;
+        }
         tx.commit()?;
         Ok(Some(attempt_id))
     }
+}
+
+pub(crate) fn coordinator_refund_used_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    work_item_id: &str,
+    pr_url: &str,
+) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM ci_failure_classifications
+          WHERE work_item_id = ?1 AND pr_url = ?2
+            AND decision IN ('attempt_refunded', 'retried_and_refunded') AND matched_signature = ?3)",
+        params![work_item_id, pr_url, boss_protocol::BG_COORDINATOR_CI_SIGNATURE],
+        |row| row.get(0),
+    )?)
 }
 
 fn check_still_present_in_detail(check_name: &str, ci_detail: Option<&str>) -> bool {

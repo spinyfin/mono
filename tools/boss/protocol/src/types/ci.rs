@@ -123,6 +123,8 @@ pub struct CiJobHistorySummary {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct CiPrDiffSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_ref_name: Option<String>,
     pub additions: u64,
     pub changed_files_count: u64,
     pub deletions: u64,
