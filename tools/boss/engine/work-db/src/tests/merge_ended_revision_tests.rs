@@ -340,16 +340,16 @@ fn finished_findings_badge_does_not_replace_live_rebase() {
         Some(REVIEW_ENDED),
     ));
     t.ai_review_state = Some("reviewed_with_findings".into());
-    t.ai_review_badge = Some(Box::new(boss_protocol::AiReviewBadge {
-        label: "AI review: 2 findings".into(),
-        system_image: "".into(),
-        tooltip: "".into(),
-        findings_markdown: None,
-        finding_count: Some(2),
-        findings_revision_title: Some("Fix findings".into()),
-        findings_revision_status: Some("done".into()),
-        severity_counts: None,
-    }));
+    t.ai_review_badge = Some(Box::new(
+        boss_protocol::AiReviewBadge::builder()
+            .label("AI review: 2 findings")
+            .system_image("")
+            .tooltip("")
+            .finding_count(2)
+            .findings_revision_title("Fix findings")
+            .findings_revision_status("done")
+            .build(),
+    ));
     let signals = MergeBlockingSignals {
         active_revisions: vec![ActiveRevisionSummary {
             id: "rebase".into(),
