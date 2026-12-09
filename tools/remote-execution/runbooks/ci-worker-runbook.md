@@ -68,6 +68,25 @@ Fleet state recorded here was last reconciled on 2026-12-09 against the hosts an
 - [`tools/remote-execution/prometheus/README.md`](../prometheus/README.md) and [`grafana/README.md`](../grafana/README.md): monitoring, published by Buildkite.
 - [`.buildkite/linux-agents-runbook.md`](../../../.buildkite/linux-agents-runbook.md): the Linux agents and Linux workers, power-loss recovery, the action sandbox.
 
+## Interactive use
+
+To work through a host onboarding together, run the local checklist server and open it in a browser. It shows only the steps that apply to the host you pick, and lets you tick them off as you go; an agent working over SSH ticks steps from its side and they appear in the page within a couple of seconds.
+
+```sh
+bazel run //tools/remote-execution/runbooks:serve
+# then open http://127.0.0.1:8765/  (options: --port N, --runbook PATH, --state-dir DIR)
+```
+
+The server uses only the Python standard library and listens on 127.0.0.1 only. This file is re-read on every page load, so edits to the runbook show up without a restart. Tick state is not stored in git: it is kept per host in `~/.local/state/ci-runbook/<host>.json` (`$XDG_STATE_HOME/ci-runbook` if that is set), keyed by step id, with who ticked each step and when. Ids that no longer exist in the runbook are ignored, not deleted.
+
+An agent reads and updates the same state over HTTP. The optional JSON body names who is ticking (default `human`); an unknown host or step id, or a step that does not apply to the host, gets a 404 with a message saying so.
+
+```sh
+curl -s http://127.0.0.1:8765/api/state/<host>
+curl -s -X POST http://127.0.0.1:8765/api/tick/<host>/a7 -d '{"by": "agent"}'
+curl -s -X POST http://127.0.0.1:8765/api/untick/<host>/a7
+```
+
 ## Step format
 
 The front matter above defines the host classes and the host list. Every step is a task-list item whose line ends in an attribute block, so a tool can render the runbook per host and keep tick state outside git:
