@@ -9,8 +9,8 @@ use boss_protocol::{ExecutionStatus, WorkExecution};
 use crate::startup_pane_reconcile::{PanePresence, PanePresenceOracle};
 use crate::work::WorkDb;
 use crate::workspace_lease_release::{
-    EmptyOccupancy, LeaseReleaseOutcome, NoPreservation, Occupancy, PaneStatus, ReleaseEvidence, TerminalCause,
-    WorkspaceOccupancy, apply_release,
+    LeaseReleaseOutcome, NoPreservation, Occupancy, OwningHostOccupancy, PaneStatus, ReleaseEvidence, TerminalCause,
+    WorkspaceOccupancy, apply_release, remote_cleanup_occupancy,
 };
 
 /// Select the actual blocker, rejecting stale or ambiguous wait metadata.
@@ -177,9 +177,12 @@ impl Recovery<'_> {
             "workspace ownership cannot be confirmed: {ownership}"
         );
         let occupied = if self.adapter.host_id() == "local" {
-            self.occupancy.occupancy(path)
+            match self.occupancy.cleanup(self.db, self.prior) {
+                Some(cleanup) => cleanup.await?,
+                None => self.occupancy.occupancy(path),
+            }
         } else {
-            self.adapter.probe_workspace_occupancy(path).await?
+            remote_cleanup_occupancy(self.db, self.prior, lease, self.adapter).await
         };
         ensure!(
             occupied == Occupancy::Empty,
@@ -214,18 +217,23 @@ impl Recovery<'_> {
             self.db.clear_preserved_tip(&self.prior.id)?;
         }
         self.dead().await?;
+        let tip_detail =
+            outcome
+                .tip
+                .as_ref()
+                .map(|tip| tip.commit_id.as_str())
+                .unwrap_or(if outcome.discarded_missing_workspace {
+                    "no previously preserved tip"
+                } else {
+                    "no unpublished changes"
+                });
         let detail = format!(
-            "{}; preserved tip: {}",
+            "{}; preserved tip: {tip_detail}",
             if outcome.discarded_missing_workspace {
                 "explicitly discarded missing predecessor working copy"
             } else {
                 "preserved predecessor working copy"
             },
-            outcome
-                .tip
-                .as_ref()
-                .map(|tip| tip.commit_id.as_str())
-                .unwrap_or("no unpublished changes")
         );
         // Record the audit row before the lease fence write so a crash cannot
         // lose the record of an explicit discard. The completion event records
@@ -246,6 +254,7 @@ impl Recovery<'_> {
             }),
         );
         let held = rows.iter().any(|row| row.lease_id.as_deref() == Some(lease));
+        let remote_occupancy = OwningHostOccupancy(occupied);
         let released = apply_release(
             self.db,
             self.prior,
@@ -256,7 +265,7 @@ impl Recovery<'_> {
                 occupancy: if self.adapter.host_id() == "local" {
                     self.occupancy
                 } else {
-                    &EmptyOccupancy
+                    &remote_occupancy
                 },
                 preservation: &NoPreservation,
             },

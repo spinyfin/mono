@@ -136,9 +136,11 @@ async fn operator_requires_explicit_discard_for_missing_workspace_or_working_cop
         .await
         .unwrap();
         assert!(message.contains("explicitly discarded missing"));
+        assert!(message.contains("no previously preserved tip"));
+        assert!(!message.contains("no unpublished changes"));
         assert!(
             format!("{:?}", s.db.list_task_field_audit(&s.execution.work_item_id).unwrap())
-                .contains("explicitly discarded missing")
+                .contains("no previously preserved tip")
         );
         starts(&s, &next, &coordinator, &runner).await;
         assert!(!s._dir.path().join("next/during-spawn").exists());
@@ -278,4 +280,100 @@ async fn predecessor_validates_stored_blocker_id_when_present() {
     let (waiting, prior) = crate::clear_predecessor::predecessor(&s.db, &s.execution.work_item_id).unwrap();
     assert_eq!(waiting.id, next.id);
     assert_eq!(prior.id, s.execution.id);
+}
+
+struct CleanupOccupancy;
+
+impl WorkspaceOccupancy for CleanupOccupancy {
+    fn occupancy(&self, _: &Path) -> Occupancy {
+        Occupancy::Occupied
+    }
+
+    fn cleanup<'a>(
+        &'a self,
+        _: &'a WorkDb,
+        _: &'a WorkExecution,
+    ) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Occupancy>> + Send + 'a>>> {
+        Some(Box::pin(async { Ok(Occupancy::Empty) }))
+    }
+}
+
+struct RecoveryRemote {
+    local: Arc<dyn boss_execution_contracts::HostAdapter>,
+    cleaned: std::sync::atomic::AtomicBool,
+}
+
+crate::stub_host_adapter! { RecoveryRemote {
+    fn host_id(&self) -> &str { "remote" }
+    async fn release_workspace(&self, lease: &str) -> anyhow::Result<()> {
+        self.local.release_workspace(lease).await
+    }
+    async fn list_workspaces(&self) -> anyhow::Result<Vec<CubeWorkspaceStatus>> {
+        self.local.list_workspaces().await
+    }
+    async fn probe_remote_worker_alive(&self, _: i64) -> anyhow::Result<Option<bool>> {
+        Ok(Some(false))
+    }
+    async fn cleanup_execution_processes(&self, _: &str, _: &Path) -> anyhow::Result<Occupancy> {
+        self.cleaned.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(Occupancy::Empty)
+    }
+    async fn confirm_workspace_recovery_from(
+        &self,
+        record: &boss_engine_recovery::execution_bookmark::ExecutionBookmark,
+        workspace: &Path,
+        recorded: Option<&boss_engine_recovery::execution_bookmark::PreservedTip>,
+        since: Option<i64>,
+        source: boss_engine_recovery::execution_bookmark::WorkspaceTipSource,
+    ) -> anyhow::Result<boss_engine_recovery::execution_bookmark::PreserveOutcome> {
+        assert!(self.cleaned.load(std::sync::atomic::Ordering::SeqCst));
+        self.local.confirm_workspace_recovery_from(record, workspace, recorded, since, source).await
+    }
+} }
+
+#[tokio::test]
+async fn operator_uses_cleanup_verdict_on_the_owning_host_before_preservation() {
+    for remote in [false, true] {
+        let s = InterruptedResume::new().await;
+        let runner = Arc::new(FakeExecutionRunner {
+            pending: true,
+            ..Default::default()
+        });
+        let coordinator = s.coordinator(runner.clone());
+        let next = wait(&s, &coordinator).await;
+        let local = coordinator.host_adapter();
+        let adapter = RecoveryRemote {
+            local: local.clone(),
+            cleaned: Default::default(),
+        };
+        if remote {
+            s.db.add_host("remote", "user@remote", 4, &[]).unwrap();
+            let conn = s.db.connect().unwrap();
+            conn.execute(
+                "UPDATE work_runs SET host_id = 'remote', remote_pid = 4242 WHERE execution_id = ?1",
+                [&s.execution.id],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE work_executions SET host_id = 'remote' WHERE id = ?1",
+                [&s.execution.id],
+            )
+            .unwrap();
+        }
+        crate::clear_predecessor::clear(
+            &s.db,
+            &next,
+            if remote { &adapter } else { local.as_ref() },
+            &Panes(PanePresence::Absent),
+            &CleanupOccupancy,
+            "operator-test",
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(s.cube.release_calls.lock().await.len(), 1);
+        assert!(s.db.get_execution(&s.execution.id).unwrap().cube_lease_id.is_none());
+        assert!(s.db.preserved_tip(&s.execution.id).unwrap().is_some());
+        starts(&s, &next, &coordinator, &runner).await;
+    }
 }
