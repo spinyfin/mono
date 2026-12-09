@@ -113,7 +113,7 @@ class ClippyGateTest(unittest.TestCase):
                                             env=env, capture_output=True, text=True)
                     queue = event == 'merge_group'
                     rust = name == 'bazel-build-test.sh'
-                    skip_tests = queue and rust
+                    skip_tests = queue
                     failed = (failure == 'build' or (failure == 'manual' and rust)
                               or (failure == 'test' and not skip_tests))
                     self.assertEqual(result.returncode != 0, failed,

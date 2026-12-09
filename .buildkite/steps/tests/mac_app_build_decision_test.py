@@ -845,15 +845,17 @@ class AssemblySelectionTest(unittest.TestCase):
                            env=env, check=True, capture_output=True, text=True)
             return [line.rstrip('\t').split('\t') for line in log.read_text().splitlines()]
 
-    def assert_selection(self, assemble, **metadata):
+    def assert_selection(self, assemble, skip_tests=False, **metadata):
         commands = self.commands(**metadata)
-        self.assertEqual([command[0] for command in commands], ['build', 'test', 'test'])
-        self.assertIn('--build_tests_only', commands[1])
-        self.assertIn('--build_tests_only', commands[2])
+        expected_cmds = ['build'] if skip_tests else ['build', 'test', 'test']
+        self.assertEqual([command[0] for command in commands], expected_cmds)
         self.assertIn('//tools/boss/app-macos/...', commands[0])
         self.assertIn('//tools/boss/installer/...', commands[0])
-        self.assertIn('//tools/boss/app-macos/...', commands[1])
-        self.assertIn('//tools/boss/installer/...', commands[2])
+        if not skip_tests:
+            self.assertIn('--build_tests_only', commands[1])
+            self.assertIn('--build_tests_only', commands[2])
+            self.assertIn('//tools/boss/app-macos/...', commands[1])
+            self.assertIn('//tools/boss/installer/...', commands[2])
         excluded = {word[1:] for word in commands[0] if word.startswith('-//')}
         assembly = {'//tools/boss/app-macos:Boss',
                     '//tools/boss/installer:boss_pkg_payload',
@@ -862,10 +864,11 @@ class AssemblySelectionTest(unittest.TestCase):
                     '//tools/boss/installer:boss_pkg_payload_contains_engine_binary_test',
                     '//tools/boss/installer:sign_boss_app_plan_test'}
         self.assertEqual(excluded, set() if assemble else assembly)
-        payload_test = '-//tools/boss/installer:boss_pkg_payload_contains_engine_binary_test'
-        self.assertEqual(payload_test in commands[2], not assemble)
-        sign_test = '-//tools/boss/installer:sign_boss_app_plan_test'
-        self.assertEqual(sign_test in commands[2], not assemble)
+        if not skip_tests:
+            payload_test = '-//tools/boss/installer:boss_pkg_payload_contains_engine_binary_test'
+            self.assertEqual(payload_test in commands[2], not assemble)
+            sign_test = '-//tools/boss/installer:sign_boss_app_plan_test'
+            self.assertEqual(sign_test in commands[2], not assemble)
         if not assemble:
             self.assert_installer_closure(excluded)
 
@@ -912,11 +915,12 @@ class AssemblySelectionTest(unittest.TestCase):
             with self.subTest(metadata=metadata):
                 self.assert_selection(False, **metadata)
 
-    def test_native_merge_group_skips_assembly_and_runs_independent_tests(self):
+    def test_native_merge_group_skips_assembly_and_tests(self):
         # The event must take precedence even if branch/PR metadata is absent.
         for branch in ['gh-readonly-queue/main/pr-4407', '', 'main']:
             with self.subTest(branch=branch):
-                self.assert_selection(False, BUILDKITE_GITHUB_EVENT='merge_group',
+                self.assert_selection(False, skip_tests=True,
+                                      BUILDKITE_GITHUB_EVENT='merge_group',
                                       BUILDKITE_BRANCH=branch, BUILDKITE_PULL_REQUEST='false')
 
     def test_release_skips_debug_bundle(self):
