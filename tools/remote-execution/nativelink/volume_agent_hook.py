@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
 """Fail before checkout/command and disconnect an agent on an unhealthy Mac."""
 
-import ctypes
 import json
 import os
 from pathlib import Path
-import plistlib
 import socket
-import subprocess
 import sys
 import urllib.request
 
+sys.path.insert(0, str(Path(__file__).parent / "release"))
+from macos_tcc import external_volumes, tcc_preflight
 from volume_probe import Probe, sweep
 
 
@@ -24,50 +23,6 @@ def request_check(config):
 def fresh_stall(result):
     """True only when a fresh sweep observed a timeout; stale rows do not count."""
     return bool(result.get("fresh") and result.get("stalled", not result.get("ok")))
-
-
-def external_volumes():
-    """List mounted external /Volumes/* roots via diskutil without touching /Volumes."""
-    if sys.platform != "darwin":
-        return []
-    result = subprocess.run(
-        ["/usr/sbin/diskutil", "list", "-plist", "external"],
-        capture_output=True,
-        check=False,
-    )
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout).decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"diskutil list -plist external failed: {detail}")
-    payload = plistlib.loads(result.stdout)
-    mounts = set()
-    for disk in payload.get("AllDisksAndPartitions", []):
-        if not isinstance(disk, dict):
-            continue
-        for entry in (disk, *disk.get("Partitions", []), *disk.get("APFSVolumes", [])):
-            if not isinstance(entry, dict):
-                continue
-            mount = entry.get("MountPoint")
-            if isinstance(mount, str) and mount.startswith("/Volumes/") and len(Path(mount).parts) == 3:
-                mounts.add(mount.rstrip("/"))
-    return sorted(mounts)
-
-
-def tcc_preflight(service):
-    """Query macOS TCC without prompting (0=allowed, 1=denied, 2=not_determined)."""
-    tcc = ctypes.CDLL("/System/Library/PrivateFrameworks/TCC.framework/TCC")
-    cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
-    cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
-    cf.CFStringCreateWithCString.restype = ctypes.c_void_p
-    cf.CFRelease.argtypes = [ctypes.c_void_p]
-    tcc.TCCAccessPreflight.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-    tcc.TCCAccessPreflight.restype = ctypes.c_int
-    ref = cf.CFStringCreateWithCString(None, service.encode("utf-8"), 0x08000100)
-    if not ref:
-        raise RuntimeError(f"CFStringCreateWithCString failed for {service}")
-    try:
-        return int(tcc.TCCAccessPreflight(ref, None))
-    finally:
-        cf.CFRelease(ref)
 
 
 def check_agent_tcc(config):
@@ -111,11 +66,26 @@ def check_agent_tcc(config):
     return False
 
 
+def disconnect_agents(config):
+    # Disable launchd respawn before the graceful Agent API disconnect. This
+    # leaves the failing job free to finish, and never kills another job.
+    commands = [Probe(label, command=["/bin/launchctl", "disable",
+                 f"gui/{os.getuid()}/{label}"]) for label in config["agent_labels"]]
+    sweep(commands)
+    stop = Probe("Buildkite disconnect", timeout=10,
+                 command=[config["agent_binary"], "stop"])
+    sweep([stop])
+    if not all(command.up for command in commands) or not stop.up:
+        print("Agent disconnect/disable failed; manually pause this host's agents "
+              "in Buildkite. The hook will continue rejecting jobs.", file=sys.stderr)
+
+
 def check(config, *, enforce_tcc=None):
-    """Return 0 to run the job; 1 to fail it, disabling agents only for a sustained stall."""
+    """Return 0 to run the job; 1 to fail it, disabling agents for missing grants or a sustained stall."""
     if enforce_tcc is None:
         enforce_tcc = "external_volumes" in config
     if enforce_tcc and not check_agent_tcc(config):
+        disconnect_agents(config)
         return 1
     try:
         result = request_check(config)
@@ -167,17 +137,7 @@ def check(config, *, enforce_tcc=None):
     print("Failing this job and disconnecting this agent. After resolving the privacy "
           "prompt, re-enable launchd labels listed in volume-health.json; see the "
           "remote-execution runbook.", file=sys.stderr, flush=True)
-    # Disable launchd respawn before the graceful Agent API disconnect. This
-    # leaves the failing job free to finish, and never kills another job.
-    commands = [Probe(label, command=["/bin/launchctl", "disable",
-                 f"gui/{os.getuid()}/{label}"]) for label in config["agent_labels"]]
-    sweep(commands)
-    stop = Probe("Buildkite disconnect", timeout=10,
-                 command=[config["agent_binary"], "stop"])
-    sweep([stop])
-    if not all(command.up for command in commands) or not stop.up:
-        print("Agent disconnect/disable failed; manually pause this host's agents "
-              "in Buildkite. The hook will continue rejecting jobs.", file=sys.stderr)
+    disconnect_agents(config)
     return 1
 
 

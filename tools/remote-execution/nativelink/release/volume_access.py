@@ -16,6 +16,8 @@ import time
 import uuid
 
 from health import Scheduler
+from local_network import cleanup as cleanup_agent, launchctl, require
+from macos_tcc import external_volumes
 
 
 IDENTIFIER = "com.brianduff.nativelink"
@@ -23,46 +25,6 @@ IDENTIFIER = "com.brianduff.nativelink"
 
 class VolumeAccessDenied(RuntimeError):
     """The signed worker lacks a verified macOS disk or removable-volume TCC grant."""
-
-
-def launchctl(*args):
-    return subprocess.run(["/bin/launchctl", *args], text=True, capture_output=True)
-
-
-def require(result):
-    if result.returncode:
-        detail = (result.stderr or result.stdout).strip()
-        raise RuntimeError(f"{' '.join(map(str, result.args))}: {detail}")
-    return result.stdout
-
-
-def external_volumes():
-    """Return mounted /Volumes/* roots backed by external disks without touching /Volumes."""
-    result = subprocess.run(
-        ["/usr/sbin/diskutil", "list", "-plist", "external"],
-        capture_output=True,
-    )
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout).decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"diskutil list -plist external failed: {detail}")
-    try:
-        payload = plistlib.loads(result.stdout)
-    except Exception as error:
-        raise RuntimeError(f"Cannot parse diskutil external volume plist: {error}") from error
-    if not isinstance(payload, dict):
-        raise RuntimeError("Unexpected diskutil external volume plist structure")
-    mounts = set()
-    for disk in payload.get("AllDisksAndPartitions", []):
-        if not isinstance(disk, dict):
-            continue
-        entries = [disk, *disk.get("Partitions", []), *disk.get("APFSVolumes", [])]
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            mount = entry.get("MountPoint")
-            if isinstance(mount, str) and mount.startswith("/Volumes/") and len(Path(mount).parts) == 3:
-                mounts.add(mount.rstrip("/"))
-    return sorted(mounts)
 
 
 def designated_requirement(binary):
@@ -249,7 +211,6 @@ def _probe_config(directory, host_name, ports, entrypoint):
 
 _CHILD_CHECK_SCRIPT = textwrap.dedent(
     """\
-    import ctypes
     import json
     import os
     from pathlib import Path
@@ -258,22 +219,7 @@ _CHILD_CHECK_SCRIPT = textwrap.dedent(
     CONFIG = json.loads(Path(sys.argv[1]).read_text())
     RESULT_PATH = Path(sys.argv[2])
 
-    tcc = ctypes.CDLL("/System/Library/PrivateFrameworks/TCC.framework/TCC")
-    cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
-    cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
-    cf.CFStringCreateWithCString.restype = ctypes.c_void_p
-    cf.CFRelease.argtypes = [ctypes.c_void_p]
-    tcc.TCCAccessPreflight.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-    tcc.TCCAccessPreflight.restype = ctypes.c_int
-
-    def preflight(service):
-        ref = cf.CFStringCreateWithCString(None, service.encode("utf-8"), 0x08000100)
-        if not ref:
-            raise RuntimeError(f"CFStringCreateWithCString failed for {service}")
-        try:
-            return int(tcc.TCCAccessPreflight(ref, None))
-        finally:
-            cf.CFRelease(ref)
+    from macos_tcc import tcc_preflight as preflight
 
     def write_result(payload):
         RESULT_PATH.write_text(json.dumps(payload, sort_keys=True) + "\\n")
@@ -316,7 +262,10 @@ _CHILD_CHECK_SCRIPT = textwrap.dedent(
     checked = []
     for volume in volumes:
         try:
-            os.listdir(volume)
+            if prompt_external:
+                os.listdir(volume)
+            else:
+                os.statvfs(volume)
         except OSError as exc:
             write_result({
                 "ok": False,
@@ -347,32 +296,15 @@ def _code_label(code):
 
 def cleanup(target, directory, *, wait_for_prompt=False, host_name=None):
     """Unload the temporary LaunchAgent before removing its private internal files."""
-    result = launchctl("bootout", target)
-    attempts = 40
-    for attempt in range(attempts):
-        status = launchctl("print", target)
-        if status.returncode == 113:
-            shutil.rmtree(directory)
-            return
-        require(status)
-        if result.returncode not in (0, 3, 36, 113):
-            require(result)
-        time.sleep(0.25)
-    if wait_for_prompt:
-        label = host_name or "the Mac"
-        input(
-            f"If a Removable Volumes prompt is still open on {label}'s screen, "
-            "answer it now, then press Enter to finish cleanup: "
-        )
-        launchctl("bootout", target)
-        for _ in range(40):
-            status = launchctl("print", target)
-            if status.returncode == 113:
-                shutil.rmtree(directory)
-                return
-            require(status)
-            time.sleep(0.25)
-    raise RuntimeError(f"Temporary probe {target} did not unload; files retained at {directory}")
+    try:
+        cleanup_agent(target, directory, runner=launchctl)
+        return
+    except RuntimeError:
+        if not wait_for_prompt:
+            raise
+    label = host_name or "the Mac"
+    input(f"Answer any open Removable Volumes prompt on {label}, then press Enter to finish cleanup: ")
+    cleanup_agent(target, directory, runner=launchctl)
 
 
 def probe(installed_binary, release_probe, host, volumes, *, prompt_external=False):
@@ -402,6 +334,7 @@ def probe(installed_binary, release_probe, host, volumes, *, prompt_external=Fal
 
     try:
         child_script.write_text(_CHILD_CHECK_SCRIPT)
+        shutil.copy2(Path(__file__).with_name("macos_tcc.py"), directory / "macos_tcc.py")
         child_config.write_text(
             json.dumps({"volumes": list(volumes), "prompt_external": bool(prompt_external)}) + "\n"
         )

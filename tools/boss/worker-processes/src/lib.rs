@@ -163,6 +163,22 @@ class OwnershipTests(unittest.TestCase):
             self.assertEqual(unknown, [])
             self.assertEqual(owners, {})
 
+    def test_owned_descendant_resident_bazel_is_excluded_but_sibling_is_owned(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = os.path.realpath(directory)
+            (Path(directory) / "server").mkdir()
+            (Path(directory) / "server/server.pid.txt").write_text("42\n")
+            args = [b"bazel(workspace)", b"-jar", b"/install/A-server.jar",
+                    os.fsencode("--workspace_directory=" + workspace),
+                    os.fsencode("--output_base=" + directory)]
+            facts = {41: ((1, 0), workspace, [b"sh"], [b"BOSS_RUN_ID=owner"], 1),
+                     42: ((2, 0), "/outside", args, [], 41),
+                     43: ((3, 0), "/outside", [b"sleep", b"60"], [], 41)}
+            with patch(__name__ + ".pids", return_value=[42, 43, 41]), patch(__name__ + ".inspect", side_effect=facts.__getitem__), patch(__name__ + ".birth_and_parent", side_effect=lambda pid: (facts[pid][0], facts[pid][4])), patch(__name__ + ".record_identity"):
+                owned, _, unknown, _ = snapshot("BOSS_RUN_ID", "owner", workspace)
+            self.assertEqual(owned, {41: (1, 0), 43: (3, 0)})
+            self.assertEqual(unknown, [])
+
     def test_registered_shell_survives_parent_exit_and_loses_no_ownership(self):
         for shell in ("/bin/bash", "/bin/zsh") if sys.platform == "darwin" else ("/bin/bash",):
             with self.subTest(shell=shell), tempfile.TemporaryDirectory() as directory:

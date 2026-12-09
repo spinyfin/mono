@@ -152,9 +152,14 @@ class VolumeTests(unittest.TestCase):
         # Missing both FDA and Removable Volumes fails closed before touching volumes or HTTP check.
         with mock.patch("volume_agent_hook.external_volumes", return_value=["/Volumes/build-storage"]), \
                 mock.patch("volume_agent_hook.tcc_preflight", side_effect=[1, 2]), \
-                mock.patch("volume_agent_hook.urllib.request.urlopen") as http_call:
+                mock.patch("volume_agent_hook.urllib.request.urlopen") as http_call, \
+                mock.patch("volume_agent_hook.sweep") as disconnect:
             self.assertEqual(check(config, enforce_tcc=True), 1)
             http_call.assert_not_called()
+            self.assertEqual(disconnect.call_count, 2)
+            self.assertEqual(disconnect.call_args_list[0].args[0][0].command,
+                             ["/bin/launchctl", "disable", f"gui/{os.getuid()}/a"])
+            self.assertEqual(disconnect.call_args_list[1].args[0][0].command, ["fake-agent", "stop"])
 
         # Either FDA=0 or RemovableVolumes=0 permits the normal probe sweep.
         for codes in ([0, 2], [1, 0]):

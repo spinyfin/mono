@@ -1,16 +1,5 @@
 #!/bin/bash
 
-# Sync boss-v* tags before any Bazel command runs so every agent derives the
-# same STABLE_BOSS_BASE_VERSION from tools/boss/installer/workspace-status.sh.
-# shellcheck source=fetch-boss-tags.sh
-source "$(dirname "${BASH_SOURCE[0]}")/fetch-boss-tags.sh"
-echo "--- [ci-env] syncing boss-v* tags from origin"
-if ! ci_fetch_boss_tags; then
-  echo "^^^ +++"
-  echo "[ci-env] error: failed to fetch boss-v* tags from origin (see above). Refusing to run bazel with stale tags that would derive the wrong STABLE_BOSS_BASE_VERSION." >&2
-  exit 1
-fi
-
 OS_TYPE=$(uname -s | tr '[:upper:]' '[:lower:]')
 
 # Before touching any /Volumes/* cache or external output base on Darwin,
@@ -22,6 +11,17 @@ OS_TYPE=$(uname -s | tr '[:upper:]' '[:lower:]')
 # shellcheck source=macos-removable-volumes-check.sh
 source "$(dirname "${BASH_SOURCE[0]}")/macos-removable-volumes-check.sh"
 if ! ci_macos_check_removable_volumes "$OS_TYPE"; then
+  exit 1
+fi
+
+# Sync boss-v* tags before any Bazel command runs so every agent derives the
+# same STABLE_BOSS_BASE_VERSION from tools/boss/installer/workspace-status.sh.
+# shellcheck source=fetch-boss-tags.sh
+source "$(dirname "${BASH_SOURCE[0]}")/fetch-boss-tags.sh"
+echo "--- [ci-env] syncing boss-v* tags from origin"
+if ! ci_fetch_boss_tags; then
+  echo "^^^ +++"
+  echo "[ci-env] error: failed to fetch boss-v* tags from origin (see above). Refusing to run bazel with stale tags that would derive the wrong STABLE_BOSS_BASE_VERSION." >&2
   exit 1
 fi
 

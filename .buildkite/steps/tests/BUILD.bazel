@@ -343,6 +343,7 @@ sh_test(
     data = [
         "//.buildkite/steps:ci-env.sh",
         "//.buildkite/steps:macos-removable-volumes-check.sh",
+        "//tools/remote-execution:nativelink/release/macos_tcc.py",
     ],
 )
 

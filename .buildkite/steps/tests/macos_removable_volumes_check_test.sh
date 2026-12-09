@@ -24,6 +24,10 @@ printf '%s\n' \
   "printf '%s\n' \"\$*\" >> \"${annotate_log}\"" \
   > "${fixture}/bin/buildkite-agent"
 chmod +x "${fixture}/bin/buildkite-agent"
+printf '%s\n' '#!/bin/bash' \
+  'if [[ "$1" == "list" ]]; then echo "PID Status Label"; echo "123 0 com.buildkite.agent"; else' \
+  "printf '%s\n' \"\$*\" >> \"${annotate_log}\"" 'fi' > "${fixture}/bin/launchctl"
+chmod +x "${fixture}/bin/launchctl"
 
 # Verify ci-env.sh runs ci_macos_check_removable_volumes BEFORE disk-cache setup or Bazel.
 python3 -c '
@@ -33,7 +37,8 @@ src_pos = source.index("source \"$(dirname \"${BASH_SOURCE[0]}\")/macos-removabl
 call_pos = source.index("ci_macos_check_removable_volumes \"$OS_TYPE\"", src_pos)
 disk_pos = source.index("ci_disk_cache_gc_configure", call_pos)
 boot_pos = source.index("bazel build --remote_download_outputs=toplevel //tools/repobin:repobin", disk_pos)
-assert src_pos < call_pos < disk_pos < boot_pos
+fetch_pos = source.index("if ! ci_fetch_boss_tags")
+assert src_pos < call_pos < fetch_pos < disk_pos < boot_pos
 ' "$ci_env"
 
 external_plist="${fixture}/external.plist"
@@ -116,6 +121,9 @@ run_check darwin "$external_plist" "1,2" || rc=$?
 grep -qxF "^^^ +++" "${fixture}/stdout" || fail "missing group expander on failure"
 grep -qF "/Volumes/build-storage" "${fixture}/stderr" || fail "missing external volume name in stderr"
 grep -qF -- "--style error" "$annotate_log" || fail "missing Buildkite error annotation"
+
+grep -qF "disable gui/" "$annotate_log" || fail "agent launchd respawn was not disabled"
+grep -qxF "stop" "$annotate_log" || fail "ungranted agent was not disconnected"
 
 if [[ "$failures" -ne 0 ]]; then
   echo "${failures} assertion(s) failed" >&2

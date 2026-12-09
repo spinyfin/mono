@@ -11,7 +11,7 @@
 # Cellar directories, a `brew upgrade buildkite-agent@3` or a new host without
 # Full Disk Access / Removable Volumes permission loses its TCC grant. Touching
 # /Volumes/ssd or /Volumes/build-storage then raises an interactive GUI prompt
-# that blocks every process accessing that volume.
+# that can leave affected I/O waiting for approval.
 #
 # `diskutil list -plist external` queries diskmanagementd over XPC without
 # touching /Volumes/*, and `TCCAccessPreflight` queries tccd with preflight=yes,
@@ -40,70 +40,31 @@ ci_macos_check_removable_volumes() {
   fi
 
   detail="$("$py_bin" -c '
-import ctypes
 import os
 from pathlib import Path
-import plistlib
-import subprocess
 import sys
+
+sys.path.insert(0, sys.argv[1])
+from macos_tcc import external_volumes, tcc_preflight
 
 plist_override = os.environ.get("CI_MACOS_TCC_EXTERNAL_PLIST_FILE", "")
 if plist_override:
-    raw = Path(plist_override).read_bytes()
+    from unittest.mock import patch
+    import subprocess
+    with patch("macos_tcc.subprocess.run", return_value=subprocess.CompletedProcess(
+            [], 0, stdout=Path(plist_override).read_bytes(), stderr=b"")):
+        volumes = external_volumes()
 else:
-    proc = subprocess.run(
-        ["/usr/sbin/diskutil", "list", "-plist", "external"],
-        capture_output=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        msg = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
-        print(f"diskutil list -plist external failed (exit {proc.returncode}): {msg}")
-        sys.exit(1)
-    raw = proc.stdout
-
-payload = plistlib.loads(raw)
-mounts = set()
-for disk in payload.get("AllDisksAndPartitions", []):
-    if not isinstance(disk, dict):
-        continue
-    for entry in (disk, *disk.get("Partitions", []), *disk.get("APFSVolumes", [])):
-        if not isinstance(entry, dict):
-            continue
-        mount = entry.get("MountPoint")
-        if isinstance(mount, str) and mount.startswith("/Volumes/") and len(Path(mount).parts) == 3:
-            mounts.add(mount.rstrip("/"))
-volumes = sorted(mounts)
+    volumes = external_volumes()
 if not volumes:
     print("no external /Volumes/* mounts")
     sys.exit(0)
-
 override = os.environ.get("CI_MACOS_TCC_PREFLIGHT_OVERRIDE", "")
 if override:
-    parts = [int(x.strip()) for x in override.split(",")]
-    if len(parts) != 2:
-        raise ValueError("CI_MACOS_TCC_PREFLIGHT_OVERRIDE must be all_files,removable")
-    all_files, removable = parts
+    all_files, removable = [int(x.strip()) for x in override.split(",")]
 else:
-    tcc = ctypes.CDLL("/System/Library/PrivateFrameworks/TCC.framework/TCC")
-    cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
-    cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
-    cf.CFStringCreateWithCString.restype = ctypes.c_void_p
-    cf.CFRelease.argtypes = [ctypes.c_void_p]
-    tcc.TCCAccessPreflight.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-    tcc.TCCAccessPreflight.restype = ctypes.c_int
-
-    def preflight(service):
-        ref = cf.CFStringCreateWithCString(None, service.encode("utf-8"), 0x08000100)
-        if not ref:
-            raise RuntimeError(f"CFStringCreateWithCString failed for {service}")
-        try:
-            return int(tcc.TCCAccessPreflight(ref, None))
-        finally:
-            cf.CFRelease(ref)
-
-    all_files = preflight("kTCCServiceSystemPolicyAllFiles")
-    removable = preflight("kTCCServiceSystemPolicyRemovableVolumes")
+    all_files = tcc_preflight("kTCCServiceSystemPolicyAllFiles")
+    removable = tcc_preflight("kTCCServiceSystemPolicyRemovableVolumes")
 
 labels = {0: "allowed", 1: "denied", 2: "not_determined"}
 summary = (
@@ -114,7 +75,7 @@ summary = (
 print(summary)
 if all_files != 0 and removable != 0:
     sys.exit(1)
-' 2>&1)" || rc=$?
+' "$(dirname "${BASH_SOURCE[0]}")/../../tools/remote-execution/nativelink/release" 2>&1)" || rc=$?
 
   if [[ "$rc" -ne 0 ]]; then
     echo "^^^ +++"
@@ -122,6 +83,18 @@ if all_files != 0 and removable != 0:
     if command -v buildkite-agent > /dev/null 2>&1; then
       buildkite-agent annotate --style error --context "ci-macos-removable-volumes-${BUILDKITE_JOB_ID:-failed}" \
         "${BUILDKITE_LABEL:-A step} failed on \`${host}\`: \`buildkite-agent\` lacks macOS Full Disk Access / Removable Volumes authorization (${detail}). Refused before touching external storage so the host does not block on an interactive privacy prompt. Grant Full Disk Access to the active \`buildkite-agent\` binary; see \`tools/remote-execution/nativelink/macos-worker-signing.md\`." || true
+    fi
+    # Disable every loaded Buildkite LaunchAgent before disconnecting the
+    # current agent, so launchd cannot immediately put it back in rotation.
+    local label
+    if command -v launchctl > /dev/null 2>&1; then
+      while IFS= read -r label; do
+        [[ -n "$label" ]] || continue
+        launchctl disable "gui/$(id -u)/${label}" || return 1
+      done < <(launchctl list | awk 'NR > 1 && $3 ~ /buildkite/ {print $3}')
+    fi
+    if command -v buildkite-agent > /dev/null 2>&1; then
+      buildkite-agent stop || true
     fi
     return 1
   fi

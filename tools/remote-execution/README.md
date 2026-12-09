@@ -107,7 +107,7 @@ The probe exposes `nativelink_volume_up`, `nativelink_volume_seconds_since_succe
 
 ### Install and update
 
-Deployment is manual. Copy `volume_probe.py`, `volume_exporter.py`, `volume_agent_hook.py` and `install-volume-probe.py` from `nativelink/` to a staging directory on the Mac's internal disk, then run the installer as the logged-in Buildkite user:
+Deployment is manual. Copy `volume_probe.py`, `volume_exporter.py`, `volume_agent_hook.py`, `install-volume-probe.py`, and `release/macos_tcc.py` (preserving its `release/` subdirectory) from `nativelink/` to a staging directory on the Mac's internal disk, then run the installer as the logged-in Buildkite user:
 
 ```sh
 /usr/bin/python3 /internal/staging/install-volume-probe.py \

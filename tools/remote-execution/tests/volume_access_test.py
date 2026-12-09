@@ -186,11 +186,11 @@ class VolumeAccessTests(unittest.TestCase):
         self.assertEqual(payload["stage"], "tcc_preflight")
         self.assertEqual(touches, [])
 
-        # Unattended check with RemovableVolumes=0: reads and verifies external volume.
+        # Unattended check with RemovableVolumes=0: metadata only, never lists contents.
         code, payload, touches = run_child([1, 0], volumes=[str(volume_dir)], prompt_external=False)
         self.assertEqual(code, 0)
         self.assertTrue(payload["ok"])
-        self.assertEqual(touches, [str(volume_dir)])
+        self.assertEqual(touches, [])
 
         # Interactive grant prompt: triggers volume read once, sees updated grant, succeeds.
         code, payload, touches = run_child([1, 2, 1, 0], volumes=[str(volume_dir)], prompt_external=True)
