@@ -51,10 +51,16 @@ struct ClaudeState {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct ActiveTime {
-    turns: BTreeMap<String, Turn>,
+struct CurrentTurns {
     claude: ClaudeState,
     codex: Option<String>,
+    agy: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct ActiveTime {
+    turns: BTreeMap<String, Turn>,
+    current: CurrentTurns,
     anonymous: Option<i64>,
     last_timestamp_ms: Option<i64>,
 }
@@ -72,7 +78,7 @@ impl ActiveTime {
                     Some("end_turn" | "stop_sequence")
                 ) =>
             {
-                if let Some(id) = self.claude.current_turn.clone() {
+                if let Some(id) = self.current.claude.current_turn.clone() {
                     self.close(&id, value, None, TurnState::ClosedAwaitingNative);
                 }
             }
@@ -80,6 +86,8 @@ impl ActiveTime {
                 self.claude_turn_duration(value);
             }
             Some("event_msg") => self.codex_event(value),
+            Some("USER_INPUT") => self.agy_user(value),
+            Some("PLANNER_RESPONSE") => self.agy_planner(value),
             _ => {}
         }
     }
@@ -94,20 +102,22 @@ impl ActiveTime {
             return;
         };
         let key = if let Some(ref id) = native_id {
-            if let Some(existing) = self.claude.native_keys.get(id) {
+            if let Some(existing) = self.current.claude.native_keys.get(id) {
                 Some(existing.clone())
             } else {
                 let candidate = self
+                    .current
                     .claude
                     .current_turn
                     .as_ref()
                     .filter(|turn_key| !self.turns.get(turn_key.as_str()).is_some_and(|turn| turn.native));
                 let key = candidate.cloned().unwrap_or_else(|| format!("claude:{id}"));
-                self.claude.native_keys.insert(id.clone(), key.clone());
+                self.current.claude.native_keys.insert(id.clone(), key.clone());
                 Some(key)
             }
         } else {
-            self.claude
+            self.current
+                .claude
                 .current_turn
                 .as_ref()
                 .filter(|turn_key| !self.turns.get(turn_key.as_str()).is_some_and(|turn| turn.native))
@@ -142,7 +152,7 @@ impl ActiveTime {
                     .any(|block| block.get("text").and_then(Value::as_str).is_some_and(interrupted))
             })
         {
-            if let Some(id) = self.claude.current_turn.clone() {
+            if let Some(id) = self.current.claude.current_turn.clone() {
                 self.close(&id, value, None, TurnState::ClosedFinal);
             }
             return;
@@ -150,7 +160,7 @@ impl ActiveTime {
         if let Some(id) = value.get("uuid").and_then(Value::as_str) {
             let key = format!("claude:{id}");
             self.start(&key, value);
-            self.claude.current_turn = Some(key);
+            self.current.claude.current_turn = Some(key);
         }
     }
 
@@ -163,11 +173,11 @@ impl ActiveTime {
             .pointer("/payload/turn_id")
             .and_then(Value::as_str)
             .map(|id| format!("codex:{id}"))
-            .or_else(|| self.codex.clone());
+            .or_else(|| self.current.codex.clone());
         let Some(key) = key else { return };
         if kind == Some("task_started") {
             self.start(&key, value);
-            self.codex = Some(key);
+            self.current.codex = Some(key);
         } else {
             self.close(
                 &key,
@@ -175,6 +185,39 @@ impl ActiveTime {
                 value.pointer("/payload/duration_ms").and_then(nonnegative_i64),
                 TurnState::ClosedFinal,
             );
+        }
+    }
+
+    fn agy_user(&mut self, value: &Value) {
+        let index = value.get("step_index").and_then(nonnegative_i64).unwrap_or(0);
+        let key = format!("agy:{index}");
+        self.start(&key, value);
+        self.current.agy = Some(key);
+    }
+
+    fn agy_planner(&mut self, value: &Value) {
+        if value
+            .get("source")
+            .and_then(Value::as_str)
+            .is_some_and(|source| source != "MODEL")
+        {
+            return;
+        }
+        let status = value.get("status").and_then(Value::as_str).unwrap_or("");
+        let terminal = status.eq_ignore_ascii_case("DONE")
+            || status.eq_ignore_ascii_case("CANCELED")
+            || status.eq_ignore_ascii_case("CANCELLED")
+            || status.eq_ignore_ascii_case("ERROR");
+        let key = self.current.agy.clone().unwrap_or_else(|| {
+            let index = value.get("step_index").and_then(nonnegative_i64).unwrap_or(0);
+            format!("agy:{index}")
+        });
+        if terminal {
+            self.close(&key, value, None, TurnState::ClosedFinal);
+            self.current.agy = Some(key);
+        } else {
+            self.start(&key, value);
+            self.current.agy = Some(key);
         }
     }
 
@@ -207,10 +250,12 @@ impl ActiveTime {
         // An older truncated turn cannot still be running after the driver
         // has started a newer one. Only inspect the current turn per driver.
         let current_turns = self
+            .current
             .claude
             .current_turn
             .iter()
-            .chain(self.codex.iter())
+            .chain(self.current.codex.iter())
+            .chain(self.current.agy.iter())
             .filter_map(|id| self.turns.get(id));
         if current_turns.clone().any(|turn| turn.state == TurnState::Open) {
             return TurnSettlement::Open {
@@ -218,6 +263,7 @@ impl ActiveTime {
             };
         }
         if self
+            .current
             .claude
             .current_turn
             .as_ref()
@@ -258,7 +304,11 @@ impl ActiveTime {
 }
 
 fn timestamp_ms(value: &Value) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(value.get("timestamp")?.as_str()?)
+    let raw = value
+        .get("timestamp")
+        .or_else(|| value.get("created_at"))
+        .and_then(Value::as_str)?;
+    chrono::DateTime::parse_from_rfc3339(raw)
         .ok()
         .map(|time| time.timestamp_millis())
 }

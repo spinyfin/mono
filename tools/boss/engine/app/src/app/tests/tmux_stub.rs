@@ -262,11 +262,14 @@ impl RecordingPaneRunner {
             .count()
     }
 
-    /// How many `send-keys <session> Escape` calls were issued.
+    /// How many interrupt keystrokes (`send-keys <session> Escape|C-c`) were issued.
     pub(crate) fn escape_presses(&self) -> usize {
         self.calls()
             .iter()
-            .filter(|call| call.contains(&"send-keys".to_owned()) && call.last().map(String::as_str) == Some("Escape"))
+            .filter(|call| {
+                call.contains(&"send-keys".to_owned())
+                    && matches!(call.last().map(String::as_str), Some("Escape" | "C-c"))
+            })
             .count()
     }
 

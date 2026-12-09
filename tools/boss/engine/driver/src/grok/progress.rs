@@ -32,18 +32,19 @@ use boss_protocol::{NormalizeError, WorkerEvent, normalize_hook_event};
 use crate::ProgressSessionNormalizer;
 
 /// Grok's snake_case `hookEventName` values -> Boss's canonical PascalCase
-/// `hook_event_name`. All fourteen events documented in Grok's bundled hooks
-/// guide; the decision-vocabulary spike observed six
-/// (`session_start`, `user_prompt_submit`, `pre_tool_use`, `post_tool_use`,
-/// `stop`, `notification`) on the wire. The other eight
-/// (`session_end`, `post_tool_use_failure`, `permission_denied`,
-/// `stop_failure`, `subagent_start`, `subagent_stop`, `pre_compact`,
-/// `post_compact`) are documented but unobserved — included here so a
-/// canonicalised payload reaches [`normalize_hook_event`] under its real
-/// PascalCase name rather than an untranslated snake_case string; whether
-/// that name is one `normalize_hook_event` recognises is a separate
-/// question the shared function already answers (`SessionEnd` is; the
-/// remaining seven are not — see module tests).
+/// `hook_event_name`. The bundled hooks guide documents fourteen events; this
+/// table also maps `stop_cancelled` (observed in Grok 1.0+). The
+/// decision-vocabulary spike observed six on the wire (`session_start`,
+/// `user_prompt_submit`, `pre_tool_use`, `post_tool_use`, `stop`,
+/// `notification`). Seven of those names map onto a [`WorkerEvent`] variant
+/// directly (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`,
+/// `Stop`, `Notification`, `SessionEnd`). `StopFailure` and `StopCancelled`
+/// are remapped to `Notification` so failed/cancelled turns still reach cost
+/// capture. The remaining documented names (`post_tool_use_failure`,
+/// `permission_denied`, `subagent_start`, `subagent_stop`, `pre_compact`,
+/// `post_compact`) are included so a canonicalised payload reaches
+/// [`normalize_hook_event`] under its real PascalCase name; they come back as
+/// [`NormalizeError::UnknownEvent`] and are ignored-with-logging.
 const EVENT_NAME_MAP: &[(&str, &str)] = &[
     ("session_start", "SessionStart"),
     ("user_prompt_submit", "UserPromptSubmit"),
@@ -55,6 +56,7 @@ const EVENT_NAME_MAP: &[(&str, &str)] = &[
     ("post_tool_use_failure", "PostToolUseFailure"),
     ("permission_denied", "PermissionDenied"),
     ("stop_failure", "StopFailure"),
+    ("stop_cancelled", "StopCancelled"),
     ("subagent_start", "SubagentStart"),
     ("subagent_stop", "SubagentStop"),
     ("pre_compact", "PreCompact"),
@@ -169,8 +171,9 @@ fn canonicalize(raw: &Value) -> Result<Value, NormalizeError> {
 /// Canonicalise one raw Grok hook payload and decode it via the shared,
 /// dialect-agnostic [`normalize_hook_event`].
 ///
-/// An unrecognised (but well-formed) `hook_event_name` — Grok documents
-/// fourteen events; only seven map onto a [`WorkerEvent`] variant — comes
+/// An unrecognised (but well-formed) `hook_event_name` — seven of the
+/// documented events map onto a [`WorkerEvent`] variant; `StopFailure` and
+/// `StopCancelled` are forwarded as `Notification`; the rest come
 /// back as [`NormalizeError::UnknownEvent`] from the shared function. That
 /// is logged and returned as-is: **ignored-with-logging, not rejected**.
 /// Never silently drop a payload that fails to parse for any other reason
@@ -187,6 +190,23 @@ fn normalize_grok_hook_event(raw: &Value) -> Result<WorkerEvent, NormalizeError>
         && let Some(object) = canonical.as_object_mut()
     {
         object.insert("message".to_owned(), Value::String(APPROVAL_PROMPT_MESSAGE.to_owned()));
+    }
+    // API-error turns (`StopFailure`) and interrupted/cut-off turns
+    // (`StopCancelled`) fire instead of `Stop` in Grok 1.0+. Surfacing them as
+    // non-gating `Notification` events lets hook ingress persist
+    // `transcriptPath` and fold any model calls recorded for the turn.
+    if let Some(kind @ ("StopFailure" | "StopCancelled")) = canonical.get("hook_event_name").and_then(Value::as_str) {
+        let kind = kind.to_owned();
+        let detail = canonical
+            .get("error")
+            .or_else(|| canonical.get("reason"))
+            .and_then(Value::as_str)
+            .unwrap_or("unspecified")
+            .to_owned();
+        if let Some(object) = canonical.as_object_mut() {
+            object.insert("hook_event_name".to_owned(), Value::String("Notification".to_owned()));
+            object.insert("message".to_owned(), Value::String(format!("grok {kind}: {detail}")));
+        }
     }
     normalize_hook_event(&canonical).inspect_err(|err| {
         if let NormalizeError::UnknownEvent(name) = err {
@@ -658,14 +678,40 @@ mod tests {
     }
 
     #[test]
+    fn stop_failure_and_stop_cancelled_map_to_notifications_for_cost_capture() {
+        let failure = json!({
+            "hookEventName": "stop_failure",
+            "sessionId": "s-1",
+            "error": "rate_limit",
+            "transcriptPath": "/tmp/updates.jsonl",
+        });
+        assert_eq!(
+            session().normalize_progress_event(&failure).unwrap(),
+            WorkerEvent::Notification {
+                session_id: "s-1".into(),
+                message: "grok StopFailure: rate_limit".into(),
+            }
+        );
+        let cancelled = json!({
+            "hookEventName": "stop_cancelled",
+            "sessionId": "s-1",
+            "reason": "user_interrupt",
+            "transcriptPath": "/tmp/updates.jsonl",
+        });
+        assert_eq!(
+            session().normalize_progress_event(&cancelled).unwrap(),
+            WorkerEvent::Notification {
+                session_id: "s-1".into(),
+                message: "grok StopCancelled: user_interrupt".into(),
+            }
+        );
+    }
+
+    #[test]
     fn documented_but_unimplemented_events_are_ignored_with_logging_not_rejected() {
-        // Seven of the fourteen documented events have no WorkerEvent
-        // variant: they must come back as UnknownEvent (logged upstream),
-        // never a panic and never a silently-dropped Ok(_) with no signal.
         for wire_name in [
             "post_tool_use_failure",
             "permission_denied",
-            "stop_failure",
             "subagent_start",
             "subagent_stop",
             "pre_compact",

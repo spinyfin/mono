@@ -1239,6 +1239,12 @@ pub(super) async fn handle_reap_run(ctx: Dispatch, req: FrontendRequest) {
                 );
                 // Manual-reap termination path: tear down any
                 // driver-owned state outside the workspace.
+                boss_engine_runtime::run_cost::capture_final_run_cost_for_execution(
+                    &server_state.work_db,
+                    &execution.id,
+                    server_state.run_cost_capture.as_ref(),
+                )
+                .await;
                 boss_engine_completion::driver_teardown::teardown_driver_workspace(
                     &server_state.work_db,
                     &execution.id,

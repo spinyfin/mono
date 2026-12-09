@@ -587,7 +587,7 @@ impl boss_tmux::CommandRunner for ScriptedTmuxRunner {
         if argv.iter().any(|a| a == "#{pane_dead}") {
             return Ok(ok(if self.pane_dead { "1" } else { "0" }));
         }
-        if argv.iter().any(|a| a == "send-keys") && argv.last().map(String::as_str) == Some("Escape") {
+        if argv.iter().any(|a| a == "send-keys") && matches!(argv.last().map(String::as_str), Some("Escape" | "C-c")) {
             self.log.lock().unwrap().escape_at = Some(std::time::Instant::now());
             if let Some(cb) = &self.on_escape {
                 cb();
@@ -1656,5 +1656,198 @@ async fn grok_failed_ingest_usage_unavailable_write_does_not_hold_back_kill() {
     assert!(
         fields.input_tokens.is_none(),
         "persist-blocked capture must not write tokens: {fields:?}"
+    );
+}
+
+#[tokio::test]
+async fn agy_reap_captures_transcript_usage_before_killing_session() {
+    let (state, dir) = test_server_state();
+    let db = state.work_db.as_ref();
+    let product_id = create_product(db);
+    let work_item_id = create_active_chore(db, &product_id, "agy reap usage");
+    let execution_id = seed_tmux_run(db, &work_item_id, "boss-1-agy", "tok-agy", 4_194_303);
+    db.record_execution_launch_config(&execution_id, "agy", "gemini-4-neon", None)
+        .unwrap();
+
+    let transcript_path = dir
+        .path()
+        .join("agy-sessions/cid-1/.system_generated/logs/transcript_full.jsonl");
+    std::fs::create_dir_all(transcript_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &transcript_path,
+        concat!(
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon","input_tokens":8420,"cache_read_tokens":2100,"output_tokens":134}"#,
+            "\n",
+            r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"CANCELED","model":"gemini-4-neon"}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    db.set_run_transcript_path_if_unset(&execution_id, transcript_path.to_str().unwrap())
+        .unwrap();
+
+    let runner = ScriptedTmuxRunner::new("tok-agy", None);
+    let tmux =
+        boss_tmux::Tmux::with_runner_and_socket("/opt/homebrew/bin/tmux", runner, boss_tmux::TEST_SOCKET_PATH).unwrap();
+    state.set_tmux_override_for_test(tmux);
+
+    assert_eq!(
+        state.release_worker_pane(&execution_id).await,
+        PaneReleaseOutcome::Reaped
+    );
+    assert_eq!(
+        read_run_usage_fields(db, &execution_id),
+        RunUsageFields::builder()
+            .model("gemini-4-neon")
+            .input_tokens(8420)
+            .output_tokens(134)
+            .cache_read_tokens(2100)
+            .rounds(1)
+            .build(),
+    );
+}
+
+/// An in-flight Antigravity turn is still open at teardown; usage is flushed
+/// only after the interrupt gesture, and capture must run before kill.
+#[tokio::test]
+async fn agy_open_turn_usage_is_captured_after_interrupt_before_kill() {
+    use std::io::Write;
+    use std::time::Duration;
+
+    let (state, dir) = test_server_state();
+    let db = state.work_db.as_ref();
+    let product_id = create_product(db);
+    let work_item_id = create_active_chore(db, &product_id, "agy open turn");
+    let execution_id = seed_tmux_run(db, &work_item_id, "boss-1-agy-open", "tok-agy-open", 4_194_303);
+    db.record_execution_launch_config(&execution_id, "agy", "gemini-4-neon", None)
+        .unwrap();
+
+    let transcript_path = dir
+        .path()
+        .join("agy-sessions/cid-open/.system_generated/logs/transcript_full.jsonl");
+    std::fs::create_dir_all(transcript_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &transcript_path,
+        r#"{"type":"USER_INPUT","step_index":1}"#.to_owned() + "\n",
+    )
+    .unwrap();
+    db.set_run_transcript_path_if_unset(&execution_id, transcript_path.to_str().unwrap())
+        .unwrap();
+
+    let transcript_for_cb = transcript_path.clone();
+    let runner = ScriptedTmuxRunner::new(
+        "tok-agy-open",
+        Some(Box::new(move || {
+            let path = transcript_for_cb.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+                writeln!(
+                    f,
+                    r#"{{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","step_index":1,"model":"gemini-4-neon","input_tokens":8420,"cache_read_tokens":2100,"output_tokens":134}}"#
+                )
+                .unwrap();
+            });
+        })),
+    );
+    let tmux =
+        boss_tmux::Tmux::with_runner_and_socket("/opt/homebrew/bin/tmux", runner.clone(), boss_tmux::TEST_SOCKET_PATH)
+            .unwrap();
+    state.set_tmux_override_for_test(tmux);
+
+    assert_eq!(
+        state.release_worker_pane(&execution_id).await,
+        PaneReleaseOutcome::Reaped
+    );
+    let calls = runner.calls();
+    let esc_pos = calls
+        .iter()
+        .position(|args| args.iter().any(|a| a == "send-keys") && args.last().map(String::as_str) == Some("Escape"))
+        .expect("Escape must be sent to settle the open Antigravity turn");
+    let kill_pos = calls
+        .iter()
+        .position(|args| args.iter().any(|a| a == "if-shell" || a == "kill-session"))
+        .expect("kill-session must still run");
+    assert!(esc_pos < kill_pos, "Escape must precede kill-session: {calls:?}");
+    assert_eq!(
+        read_run_usage_fields(db, &execution_id),
+        RunUsageFields::builder()
+            .model("gemini-4-neon")
+            .input_tokens(8420)
+            .output_tokens(134)
+            .cache_read_tokens(2100)
+            .rounds(1)
+            .build(),
+    );
+}
+
+/// Grok `StopFailure` is remapped to a Notification, which is not a turn
+/// boundary; the delayed post-hook capture must still fold `turn_completed`
+/// written after the hook returns.
+#[tokio::test]
+async fn grok_stop_failure_notification_captures_delayed_turn_completed() {
+    use std::time::Duration;
+
+    let (state, dir) = test_server_state();
+    let db = state.work_db.as_ref();
+    let product_id = create_product(db);
+    let work_item_id = create_active_chore(db, &product_id, "grok stop failure capture");
+    let execution_id = create_old_execution(db, &work_item_id);
+    db.record_execution_launch_config(&execution_id, "grok", "grok-4.6", None)
+        .unwrap();
+    db.start_execution_run(
+        &execution_id,
+        "worker-1",
+        "repo-1",
+        "lease-1",
+        "ws-1",
+        dir.path().to_str().unwrap(),
+    )
+    .unwrap();
+
+    let session_dir = dir.path().join("grok-session-stop-failure");
+    std::fs::create_dir_all(&session_dir).unwrap();
+    let updates_path = session_dir.join("updates.jsonl");
+    std::fs::write(&updates_path, "").unwrap();
+    db.set_run_transcript_path_if_unset(&execution_id, updates_path.to_str().unwrap())
+        .unwrap();
+
+    let incoming = boss_engine_runtime::events_socket::IncomingHookEvent::resolve(
+        &boss_engine_driver::GrokDriver::default(),
+        boss_protocol::WorkerEvent::Notification {
+            session_id: "s-1".into(),
+            message: "grok StopFailure: rate_limit".into(),
+        },
+        Some(execution_id.clone()),
+        Some(updates_path.to_string_lossy().into_owned()),
+        None,
+    )
+    .with_transcript_source(updates_path.to_string_lossy().into_owned(), dir.path().to_owned());
+
+    super::super::transcript_persist::persist_transcript_and_capture_cost(
+        &state,
+        &incoming,
+        &execution_id,
+        Some(updates_path.to_str().unwrap()),
+        false,
+    )
+    .await;
+    std::fs::write(
+        &updates_path,
+        format!("{}\n", grok_turn_completed_line("prompt-fail", "error")),
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(900)).await;
+
+    assert_eq!(
+        read_run_usage_fields(db, &execution_id),
+        RunUsageFields::builder()
+            .model("grok-4.6")
+            .input_tokens(159)
+            .output_tokens(33)
+            .cache_read_tokens(13440)
+            .rounds(2)
+            .build(),
+        "delayed turn_completed after StopFailure must be captured"
     );
 }

@@ -7,6 +7,22 @@
 
 use super::*;
 use boss_engine_live_worker_state::DriverSignalKind;
+use boss_protocol::WorkerEvent;
+
+/// Turn boundaries plus Grok `StopFailure`/`StopCancelled` hooks, which the
+/// driver remaps to `Notification` (not a turn boundary) but still flush
+/// `turn_completed` after the hook returns.
+fn is_cost_boundary(incoming: &boss_engine_runtime::events_socket::IncomingHookEvent) -> bool {
+    incoming.is_turn_boundary() || grok_failed_or_cancelled_notification(&incoming.event)
+}
+
+fn grok_failed_or_cancelled_notification(event: &WorkerEvent) -> bool {
+    matches!(
+        event,
+        WorkerEvent::Notification { message, .. }
+            if message.starts_with("grok StopFailure:") || message.starts_with("grok StopCancelled:")
+    )
+}
 
 /// Persist the transcript path the hook taught us and fold the transcript
 /// into the run's cumulative cost snapshot.
@@ -28,6 +44,25 @@ pub(super) async fn persist_transcript_and_capture_cost(
     resolved_path: Option<&str>,
     from_cache: bool,
 ) {
+    let owned_fallback_path: Option<String>;
+    let (resolved_path, from_cache) = match resolved_path {
+        Some(path) => (Some(path), from_cache),
+        None if incoming.skip_cached_transcript() => (None, false),
+        None => match server_state
+            .work_db
+            .transcript_path_for_execution(run_id)
+            .ok()
+            .flatten()
+            .filter(|path| !path.trim().is_empty())
+        {
+            Some(persisted) => {
+                let _ = server_state.transcript_path_cache.record_if_unset(run_id, &persisted);
+                owned_fallback_path = Some(persisted);
+                (owned_fallback_path.as_deref(), true)
+            }
+            None => (None, false),
+        },
+    };
     if let Some(path) = resolved_path {
         // The second driver-originated signal named in the driver-start
         // contract: a resolved transcript path means the driver created
@@ -111,7 +146,7 @@ pub(super) async fn persist_transcript_and_capture_cost(
         // slot-less path too, so orphaned and late-hook executions retain the
         // final observed cost. Missing synthetic/test paths take one poll only.
         if let Some(containment_root) = containment_root {
-            let settle_attempts = if incoming.is_turn_boundary() && tokio::fs::try_exists(path).await.unwrap_or(false) {
+            let settle_attempts = if is_cost_boundary(incoming) && tokio::fs::try_exists(path).await.unwrap_or(false) {
                 boss_engine_completion::TRIAGE_TRANSCRIPT_READ_ATTEMPTS
             } else {
                 1
@@ -141,6 +176,24 @@ pub(super) async fn persist_transcript_and_capture_cost(
                     );
                     break;
                 }
+            }
+            // Grok's `Stop` hook executes immediately before `turn_completed` is
+            // appended to `updates.jsonl`. Schedule one bounded post-hook
+            // follow-up poll so a parked (`waiting_human`) Grok run still
+            // records `turn_completed` even when Grok flushes after `boss-event`
+            // returns.
+            if is_cost_boundary(incoming) && path.ends_with("updates.jsonl") {
+                let state = Arc::clone(server_state);
+                let exec_id = run_id.to_owned();
+                let path_buf = std::path::PathBuf::from(path);
+                let root_buf = containment_root.map(std::path::Path::to_owned);
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+                    let _ = state
+                        .run_cost_capture
+                        .capture_and_persist(&state.work_db, &exec_id, &path_buf, root_buf.as_deref())
+                        .await;
+                });
             }
         }
     }
@@ -184,4 +237,26 @@ pub(super) async fn transcript_offset_for_run(server_state: &ServerState, run_id
         }
     };
     (Some(path_str), limit.map_or(offset, |limit| offset.min(limit)))
+}
+
+#[cfg(test)]
+mod cost_boundary_tests {
+    use super::*;
+    use boss_protocol::WorkerEvent;
+
+    #[test]
+    fn grok_stop_failure_and_cancelled_notifications_are_cost_boundaries() {
+        assert!(grok_failed_or_cancelled_notification(&WorkerEvent::Notification {
+            session_id: "s".into(),
+            message: "grok StopFailure: rate_limit".into(),
+        }));
+        assert!(grok_failed_or_cancelled_notification(&WorkerEvent::Notification {
+            session_id: "s".into(),
+            message: "grok StopCancelled: user_interrupt".into(),
+        }));
+        assert!(!grok_failed_or_cancelled_notification(&WorkerEvent::Notification {
+            session_id: "s".into(),
+            message: "permission needed".into(),
+        }));
+    }
 }

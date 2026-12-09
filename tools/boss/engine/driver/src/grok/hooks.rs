@@ -64,13 +64,17 @@ const ADAPTER_FILENAME: &str = "boss-grok-hook-adapter.py";
 
 /// Every Grok hook lifecycle event Boss wires to the `boss-event` forwarder.
 /// Matches the documented/observed event set (design §"The event / progress
-/// stream") and mirrors Claude's own lifecycle event list.
+/// stream") and mirrors Claude's own lifecycle event list. Nine names are
+/// wired: the seven that map onto a `WorkerEvent` plus `StopFailure` and
+/// `StopCancelled`, which the progress normalizer forwards as `Notification`.
 const GROK_HOOK_EVENTS: &[&str] = &[
     "SessionStart",
     "UserPromptSubmit",
     "PreToolUse",
     "PostToolUse",
     "Stop",
+    "StopFailure",
+    "StopCancelled",
     "Notification",
     "SessionEnd",
 ];

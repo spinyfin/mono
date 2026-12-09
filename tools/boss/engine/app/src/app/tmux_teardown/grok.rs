@@ -238,7 +238,24 @@ impl ServerState {
                 .await
             }
             GrokSettleStatus::TimedOut => {
-                Some(self.record_grok_teardown_unavailable(execution_id, session_name, &result.progress, settle_window))
+                tracing::warn!(
+                    execution_id,
+                    session = session_name,
+                    turn_started = result.progress.events.started,
+                    turn_ended = result.progress.events.ended,
+                    turn_completed = result.progress.updates.completed,
+                    settle_window_secs = settle_window.as_secs_f64(),
+                    reason = GROK_TEARDOWN_USAGE_UNAVAILABLE_REASON,
+                    "reap_tmux_worker: Grok turn_completed did not arrive before teardown bound; proceeding with reap",
+                );
+                let ingest = self.spawn_ingest_grok_updates(
+                    execution_id,
+                    resolved.paths,
+                    Some(GROK_TEARDOWN_USAGE_UNAVAILABLE_REASON),
+                );
+                Some(tokio::spawn(async move {
+                    let _ = ingest.await;
+                }))
             }
         }
     }
@@ -331,26 +348,6 @@ impl ServerState {
         }
     }
 
-    fn record_grok_teardown_unavailable(
-        &self,
-        execution_id: &str,
-        session_name: &str,
-        progress: &GrokTurnProgress,
-        settle_window: Duration,
-    ) -> tokio::task::JoinHandle<()> {
-        tracing::warn!(
-            execution_id,
-            session = session_name,
-            turn_started = progress.events.started,
-            turn_ended = progress.events.ended,
-            turn_completed = progress.updates.completed,
-            settle_window_secs = settle_window.as_secs_f64(),
-            reason = GROK_TEARDOWN_USAGE_UNAVAILABLE_REASON,
-            "reap_tmux_worker: Grok turn_completed did not arrive before teardown bound; proceeding with reap",
-        );
-        self.spawn_persist_grok_usage_unavailable(execution_id, GROK_TEARDOWN_USAGE_UNAVAILABLE_REASON)
-    }
-
     fn spawn_persist_grok_usage_unavailable(&self, execution_id: &str, reason: &str) -> tokio::task::JoinHandle<()> {
         let work_db = self.work_db.clone();
         let execution_id = execution_id.to_owned();
@@ -421,9 +418,13 @@ async fn ingest_grok_updates(
     let Some(containment_root) = paths.containment_root.clone() else {
         return GrokIngestOutcome::NoUsageRecord;
     };
-    match tokio::fs::try_exists(&updates_path).await {
-        Ok(false) => return GrokIngestOutcome::NoUsageRecord,
-        Err(error) => {
+    let updates_exists = tokio::fs::try_exists(&updates_path).await;
+    let sidecar_exists = tokio::fs::try_exists(updates_path.with_file_name("usage.json"))
+        .await
+        .unwrap_or(false);
+    match updates_exists {
+        Ok(false) if !sidecar_exists => return GrokIngestOutcome::NoUsageRecord,
+        Err(error) if !sidecar_exists => {
             tracing::warn!(
                 execution_id,
                 transcript_path = %updates_path.display(),
@@ -432,7 +433,7 @@ async fn ingest_grok_updates(
             );
             return GrokIngestOutcome::Failed;
         }
-        Ok(true) => {}
+        Ok(_) | Err(_) => {}
     }
     let path_str = updates_path.to_string_lossy().into_owned();
     let db = Arc::clone(&work_db);

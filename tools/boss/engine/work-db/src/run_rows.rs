@@ -341,8 +341,10 @@ impl WorkDb {
     /// rebuilt after transcript replacement assigns every field verbatim,
     /// including NULL, so values removed from the new generation cannot
     /// survive. The one exception is `model`: it is cleared when the snapshot
-    /// is `model_mixed`, and otherwise falls back to the execution's recorded
-    /// launch model when the snapshot observed none. Cache-write TTL splits
+    /// is `model_mixed`, and otherwise stores only a transcript-observed name
+    /// (`NULL` when none was observed, including when the snapshot carried
+    /// Claude Code's `<synthetic>` placeholder). Reports fall back to the
+    /// execution's launch model at read time. Cache-write TTL splits
     /// additionally carry an observed/known signal because NULL also means
     /// "usage observed but the provider omitted its TTL breakdown". The
     /// context-shape columns (first-call context and cache write, peak
@@ -398,8 +400,8 @@ impl WorkDb {
                  END,
                  model = CASE
                      WHEN ?14 = 1 THEN NULL
-                     WHEN ?12 = 1 THEN COALESCE(?2, (SELECT model FROM work_executions WHERE id = ?15))
-                     ELSE COALESCE(?2, model)
+                     WHEN ?12 = 1 THEN NULLIF(?2, '<synthetic>')
+                     ELSE COALESCE(NULLIF(?2, '<synthetic>'), NULLIF(model, '<synthetic>'))
                  END,
                  output_tokens = CASE WHEN ?12 = 1 THEN ?3 ELSE COALESCE(?3, output_tokens) END,
                  input_tokens = CASE WHEN ?12 = 1 THEN ?4 ELSE COALESCE(?4, input_tokens) END,

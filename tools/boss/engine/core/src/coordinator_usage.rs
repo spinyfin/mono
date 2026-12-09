@@ -1325,7 +1325,9 @@ impl SessionTranscriptAccumulator {
                     existing.model = Some(model);
                 }
                 tracked.last_assistant_id = Some(message_id.clone());
-                tracked.last_model = existing.model.clone();
+                if let Some(model) = &existing.model {
+                    tracked.last_model = Some(model.clone());
+                }
                 tracked.last_assistant_ts = Some(existing.timestamp_epoch_s);
                 Some(DirtyFact::Message(message_id))
             }
@@ -1421,7 +1423,7 @@ fn message_fact_slice(input: &SnapshotInput<'_>, msg: &MessageUsageRecord) -> Co
         .maybe_model(msg.model.clone())
         .maybe_input_tokens(usage.map(|u| u.input_tokens))
         .maybe_output_tokens(usage.map(|u| u.output_tokens))
-        .maybe_cache_creation_tokens(usage.map(|u| u.cache_creation_tokens))
+        .maybe_cache_creation_tokens(usage.and_then(|u| u.cache_creation_tokens))
         .maybe_cache_creation_5m_tokens(
             usage.and_then(|u| u.cache_creation_ttl_split_known.then_some(u.cache_creation_5m_tokens)),
         )

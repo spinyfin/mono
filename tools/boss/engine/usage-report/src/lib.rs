@@ -27,8 +27,9 @@ pub mod rows;
 pub mod series;
 
 pub use classify::{
-    CaveatInput, PricedTokens, PricingNotes, UsdEstimateResult, UsdEstimator, cause, caveat, input_convention,
-    normalise_run_tokens, price_run_tokens, run_caveats, run_coverage, spend_class,
+    CaveatInput, PricedTokens, PricingNotes, UsdEstimateResult, UsdEstimator, cause, caveat, effective_run_model,
+    input_convention, normalise_run_tokens, price_run_tokens, priceable_run_model, run_caveats, run_coverage,
+    spend_class,
 };
 pub use dimensions::{PIPELINE_STAGES, pipeline_stage_of};
 pub use duration::build_execution_duration_report;

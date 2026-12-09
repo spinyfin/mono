@@ -72,8 +72,8 @@ pub mod cause {
     /// formula would charge them twice.
     pub const CAPTURE_UNNORMALISED: &str = "capture_unnormalised";
     /// A required token class is unknown, so a complete price cannot be made.
-    /// Grok and Antigravity never report cache writes; that class alone does
-    /// not trip this cause for those drivers.
+    /// Grok, Antigravity, and Codex never report cache writes; that class
+    /// alone does not trip this cause for those drivers.
     pub const TOKENS_INCOMPLETE: &str = "tokens_incomplete";
     /// The observed model is absent or has no complete price in the table.
     pub const UNKNOWN_MODEL: &str = "unknown_model";
@@ -531,17 +531,20 @@ pub(crate) fn known_total(rec: &UsageRunRecord, coverage: RunCoverage) -> Option
     (coverage != RunCoverage::Unmeasured).then(|| run_tokens(rec).known_total())
 }
 
-/// Native Grok and Antigravity capture never reports cache writes. Input,
-/// output and cache-read are enough to price those drivers; the missing
+/// Native Grok, Antigravity, and Codex capture never reports cache writes.
+/// Input, output and cache-read are enough to price those drivers; the missing
 /// write class is disclosed, never stored as zero.
 fn cache_writes_unreported_by_capture(driver: Option<&str>) -> bool {
-    matches!(driver, Some(DRIVER_SLUG_GROK | DRIVER_SLUG_AGY | DRIVER_SLUG_AGY_3P))
+    matches!(
+        driver,
+        Some(DRIVER_SLUG_GROK | DRIVER_SLUG_AGY | DRIVER_SLUG_AGY_3P | DRIVER_SLUG_CODEX)
+    )
 }
 
 /// Tokens and model a rate lookup can use, or the first cause that blocks
 /// pricing. Success means the estimator can be called: every required class
-/// is present, and an unreported cache-write class on Grok/Antigravity is
-/// treated as zero for the formula only.
+/// is present, and an unreported cache-write class on Grok/Antigravity/Codex
+/// is treated as zero for the formula only.
 pub(crate) fn priceable_tokens<'a>(
     driver: Option<&str>,
     tokens: RunTokens,
@@ -631,6 +634,29 @@ pub fn price_run_tokens(
     }
 }
 
+/// Effective model attributed to a run for grouping and pricing: prefers the
+/// observed transcript model unless it is empty or `<synthetic>`, falling back
+/// to the execution's launch model when known, and preserving `<synthetic>`
+/// only when no launch model was recorded.
+pub fn effective_run_model<'a>(run_model: Option<&'a str>, execution_model: Option<&'a str>) -> Option<&'a str> {
+    run_model
+        .filter(|m| !m.is_empty() && *m != SYNTHETIC_MODEL)
+        .or_else(|| execution_model.filter(|m| !m.is_empty() && *m != SYNTHETIC_MODEL))
+        .or_else(|| run_model.filter(|m| !m.is_empty()))
+}
+
+/// Model used for rate-table pricing: replaces `<synthetic>` with the
+/// execution's launch model when known, while keeping `None` (`model_mixed` or
+/// unrecorded) unpriced so mixed-model runs are never priced at one model's rate.
+pub fn priceable_run_model<'a>(run_model: Option<&'a str>, execution_model: Option<&'a str>) -> Option<&'a str> {
+    match run_model.filter(|m| !m.is_empty()) {
+        Some(m) if m == SYNTHETIC_MODEL => execution_model
+            .filter(|em| !em.is_empty() && *em != SYNTHETIC_MODEL)
+            .or(Some(m)),
+        other => other,
+    }
+}
+
 fn price_run(rec: &UsageRunRecord, driver: Option<&str>, pricer: Option<&dyn UsdEstimator>) -> UsdOutcome {
     let tokens = run_tokens(rec);
     if pricer.is_some() && is_credit_billed_run(driver, tokens, rec.provider_credits.is_some()) {
@@ -639,7 +665,7 @@ fn price_run(rec: &UsageRunRecord, driver: Option<&str>, pricer: Option<&dyn Usd
     price_run_tokens(
         driver,
         tokens,
-        rec.run_model.as_deref(),
+        priceable_run_model(rec.run_model.as_deref(), rec.execution_model.as_deref()),
         rec.cache_creation_5m_tokens,
         rec.cache_creation_1h_tokens,
         rec.peak_context_tokens.or(rec.first_call_context_tokens),
@@ -734,7 +760,12 @@ pub(crate) fn visit_run_caveats(
             }
         }
         UsdOutcome::Unpriceable(cause::UNKNOWN_MODEL) => {
-            visit(caveat::UNPRICED_MODEL, &|| Some(observed_or_missing(input.run_model)));
+            visit(caveat::UNPRICED_MODEL, &|| {
+                Some(observed_or_missing(priceable_run_model(
+                    input.run_model,
+                    input.execution_model,
+                )))
+            });
         }
         UsdOutcome::Unpriceable(_) | UsdOutcome::NotRequested => {}
     }
@@ -787,10 +818,13 @@ fn caveats(facts: &RunFacts<'_>, ctx: &ClassifyContext<'_>) -> Vec<UsageCaveat> 
     out
 }
 
-/// The model a USD gap is reported under: the observed model, or a marker
-/// when none was observed.
+/// The model a USD gap is reported under: the priceable model, or a marker
+/// when none was recorded.
 pub(crate) fn model_label(rec: &UsageRunRecord) -> String {
-    observed_or_missing(rec.run_model.as_deref())
+    observed_or_missing(priceable_run_model(
+        rec.run_model.as_deref(),
+        rec.execution_model.as_deref(),
+    ))
 }
 
 fn observed_or_missing(run_model: Option<&str>) -> String {
@@ -878,10 +912,9 @@ pub(crate) fn dimension_value_of<'a>(src: &DimensionSource<'a>, dimension: Usage
             .spend_class
             .map_or_else(|| none("(none)"), |class| same(class.as_str())),
         UsageDimension::Driver => src.driver.map_or_else(|| none("not recorded"), same),
-        UsageDimension::Model => src
-            .run_model
-            .or(src.execution_model)
-            .map_or_else(|| none("(no model recorded)"), same),
+        UsageDimension::Model => {
+            effective_run_model(src.run_model, src.execution_model).map_or_else(|| none("(no model recorded)"), same)
+        }
         UsageDimension::Effort => src
             .execution_effort
             .or(src.task.and_then(|task| task.effort_level.as_deref()))
@@ -1034,6 +1067,12 @@ mod tests {
         assert!(priced.cache_creation_unreported);
         assert!(
             priceable_tokens(Some(DRIVER_SLUG_AGY), native, Some("gemini-4-neon"), None, None)
+                .unwrap()
+                .0
+                .cache_creation_unreported
+        );
+        assert!(
+            priceable_tokens(Some(DRIVER_SLUG_CODEX), native, Some("gpt-5.6-terra"), None, None)
                 .unwrap()
                 .0
                 .cache_creation_unreported
