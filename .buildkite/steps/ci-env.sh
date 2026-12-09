@@ -13,6 +13,18 @@ fi
 
 OS_TYPE=$(uname -s | tr '[:upper:]' '[:lower:]')
 
+# Before touching any /Volumes/* cache or external output base on Darwin,
+# verify via non-prompting TCCAccessPreflight that buildkite-agent holds Full
+# Disk Access or Removable Volumes permission whenever external volumes are
+# mounted. An ungranted agent (for example after a Homebrew upgrade changed its
+# Cellar path and ad-hoc cdhash) fails fast here instead of raising an
+# interactive GUI dialog that blocks the volume for the whole host.
+# shellcheck source=macos-removable-volumes-check.sh
+source "$(dirname "${BASH_SOURCE[0]}")/macos-removable-volumes-check.sh"
+if ! ci_macos_check_removable_volumes "$OS_TYPE"; then
+  exit 1
+fi
+
 # Size the disk-cache GC cap to this host's disk. .ci.bazelrc sets
 # `build:ci --experimental_disk_cache_gc_max_size=3T` fleet-wide; on any host
 # whose cache filesystem is smaller than that, size-based GC never fires and

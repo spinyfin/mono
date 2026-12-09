@@ -319,6 +319,20 @@ class OwnershipTests(unittest.TestCase):
             self.assertFalse(resident_bazel(args, "/workspace-other", 42))
             self.assertFalse(resident_bazel([b"bazel", b"test", b"//..."], "/workspace", 42))
 
+    def test_unowned_foreign_bazel_server_never_touches_external_output_base(self):
+        args = [b"bazel(mono)", b"-jar", b"/install/A-server.jar",
+                b"--workspace_directory=/ci/mono",
+                b"--output_base=/Volumes/build-storage/ci-output-bases/foreign"]
+        facts = {86164: ((1, 0), "/ci/mono", args, [b"PATH=/usr/bin"], 1)}
+        for workspace in (None, "/tmp/mono-test/workspace"):
+            with self.subTest(workspace=workspace), \
+                    patch(__name__ + ".pids", return_value=[86164]), \
+                    patch(__name__ + ".inspect", side_effect=facts.__getitem__), \
+                    patch.object(Path, "read_text", side_effect=AssertionError("foreign output_base touched")):
+                owned, occupants, unknown, owners = snapshot("BOSS_SPAWN_TOKEN", "tok-test", workspace)
+                self.assertEqual((owned, occupants, unknown, owners), ({}, [], [], {}))
+
+
     def test_unowned_occupant_is_reported_and_never_killed(self):
         with tempfile.TemporaryDirectory() as directory:
             child = subprocess.Popen(["sleep", "60"], cwd=directory)

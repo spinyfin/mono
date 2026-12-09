@@ -27,6 +27,7 @@ from health import Scheduler
 from local_network import check as check_local_network
 from macho_uuid import require_distinct, require_uuid
 from macos_metadata import verify as verify_macos_metadata
+from volume_access import check as check_volume_access
 
 RESTORED_EXIT_CODE = 75
 MACOS_LABEL = "com.brianduff.nativelink"
@@ -294,6 +295,7 @@ class Installation:
                 raise RuntimeError(str(error)) from error
             verify_macos_metadata(self.release / "nativelink")
             check_local_network(self.release / "nativelink", self.host)
+            self._check_macos_volume_access()
         return manifest
 
     def _known_unsigned_binaries(self):
@@ -354,6 +356,17 @@ class Installation:
         else:
             self._ensure_logger_started()
 
+    def _check_macos_volume_access(self, *, grant=False):
+        check_volume_access(
+            self.root / "nativelink",
+            self.release / "nativelink",
+            self.release / "release-probe",
+            self.host,
+            self.team,
+            self.release / "signer/sign-boss-app.sh",
+            grant=grant,
+        )
+
     def grant_local_network(self):
         if not self.mac:
             raise RuntimeError("Local Network grants apply only to Mac workers")
@@ -363,6 +376,16 @@ class Installation:
         self.signature(self.release / "nativelink")
         verify_macos_metadata(self.release / "nativelink")
         check_local_network(self.release / "nativelink", self.host, grant=True)
+
+    def grant_volume_access(self):
+        if not self.mac:
+            raise RuntimeError("Disk/volume TCC grants apply only to Mac workers")
+        manifest = verify(self.release)
+        if manifest["platform"] != self.host["platform"]:
+            raise RuntimeError("Wrong release platform")
+        self.signature(self.release / "nativelink")
+        verify_macos_metadata(self.release / "nativelink")
+        self._check_macos_volume_access(grant=True)
 
     def stop(self):
         if self.mac:
@@ -650,6 +673,8 @@ class Installation:
                 self.write_installation(staged)
             self.start()
             self.scheduler.healthy(self.host, self.release / "release-probe", old_id)
+            if self.mac:
+                self._check_macos_volume_access()
         except BaseException as error:
             self.recover(previous, probe_release=old_state.get("release"))
             self.state = copy.deepcopy(old_state)
@@ -827,7 +852,7 @@ class Installation:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("preflight", "deploy", "rollback", "recover_pending",
-                                           "grant_local_network"))
+                                           "grant_local_network", "grant_volume_access"))
     parser.add_argument("release", type=Path)
     parser.add_argument("host")
     parser.add_argument("team")

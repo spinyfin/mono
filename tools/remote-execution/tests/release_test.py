@@ -33,6 +33,7 @@ import macos_metadata
 from local_network_test import IdentityTests, LocalNetworkTests
 from local_network_scan_test import LocalNetworkScanTests
 from log_rotation_test import LogReleaseMixin, LogWriterTests
+from volume_access_test import VolumeAccessTests
 
 
 class ReleaseTests(LogReleaseMixin, unittest.TestCase):
@@ -40,6 +41,7 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
         self.network_check = stack.enter_context(patch.object(install, "check_local_network"))
+        self.volume_check = stack.enter_context(patch.object(install, "check_volume_access"))
         stack.enter_context(patch.object(install, "verify_macos_metadata"))
         self.temp = tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"])
         self.addCleanup(self.temp.cleanup)
@@ -120,6 +122,71 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
         for host in (hosts[0], hosts[2]):
             self.assertIn(transport.grant_command(host, paths[host["name"]], "ABCDE12345"),
                           output.getvalue())
+            self.assertIn(transport.grant_volume_command(host, paths[host["name"]], "ABCDE12345"),
+                          output.getvalue())
+
+    def test_volume_access_preflight_post_deploy_and_grant_flow(self):
+        instance = self.transaction()
+        instance.preflight()
+        self.volume_check.assert_called_once_with(
+            instance.root / "nativelink",
+            instance.release / "nativelink",
+            instance.release / "release-probe",
+            instance.host,
+            instance.team,
+            instance.release / "signer/sign-boss-app.sh",
+            grant=False,
+        )
+        self.volume_check.side_effect = RuntimeError("missing Removable Volumes grant")
+        with self.assertRaisesRegex(RuntimeError, "missing Removable Volumes grant"):
+            instance.deploy()
+        instance.scheduler.drain.assert_not_called()
+        instance.stop.assert_not_called()
+        self.assertFalse(instance.state_path.exists())
+
+        # Post-install volume verification failure triggers automatic rollback.
+        self.volume_check.reset_mock()
+        self.volume_check.side_effect = [None, RuntimeError("post-upgrade TCC lost")]
+        with self.assertRaisesRegex(install.RestoredAfterFailure, "post-upgrade TCC lost"):
+            instance.deploy()
+        self.assertEqual(self.volume_check.call_count, 2)
+        self.assertEqual((instance.root / "nativelink").read_text(), "previous")
+
+        # Grant helper verifies release signature/metadata then invokes grant=True.
+        self.volume_check.reset_mock()
+        self.volume_check.side_effect = None
+        instance.grant_volume_access()
+        self.volume_check.assert_called_once_with(
+            instance.root / "nativelink",
+            instance.release / "nativelink",
+            instance.release / "release-probe",
+            instance.host,
+            instance.team,
+            instance.release / "signer/sign-boss-app.sh",
+            grant=True,
+        )
+
+    def test_grant_volume_controller_runs_from_workstation_without_fleet_state(self):
+        with patch.object(controller, "controller_state_dir") as state, \
+                patch.object(controller.Transport, "command") as command:
+            controller.main([
+                "grant-volume-access", "--host", "determinist",
+                "--release", "/Users/brianduff/nativelink/releases/candidate",
+                "--identity", "/key", "--known-hosts", "/hosts", "--team", "6ZYE3S7J62",
+            ])
+        state.assert_not_called()
+        self.assertEqual(command.call_args.kwargs, {"tty": True})
+        self.assertIn("grant_volume_access", command.call_args.args[1])
+        for host, release, message in (
+                ("empiricist", "/home/bduff/nativelink/releases/candidate", "apply only to Mac workers"),
+                ("determinist", "/tmp/candidate", "must name an installed release directory")):
+            with self.subTest(host=host), patch.object(controller.Transport, "command") as cmd:
+                with self.assertRaisesRegex(ValueError, message):
+                    controller.main([
+                        "grant-volume-access", "--host", host, "--release", release,
+                        "--identity", "/key", "--known-hosts", "/hosts", "--team", "6ZYE3S7J62",
+                    ])
+                cmd.assert_not_called()
 
     def test_grant_controller_runs_from_workstation_without_fleet_state(self):
         with patch.object(controller, "controller_state_dir") as state, \

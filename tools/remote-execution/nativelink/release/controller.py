@@ -64,6 +64,12 @@ class Transport:
             "python3", "-B", str(release / "runtime/install.py"), "grant_local_network",
             str(release), host["name"], team])])
 
+    def grant_volume_command(self, host, release, team):
+        return shlex.join(["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                           "-t", self.address(host), shlex.join([
+            "python3", "-B", str(release / "runtime/install.py"), "grant_volume_access",
+            str(release), host["name"], team])])
+
     def stage(self, host, archive, release, bootstrap):
         root = Path(host["home"]) / "nativelink"
         destination = root / "releases" / release
@@ -120,9 +126,12 @@ def rollout(hosts, releases, transport, scheduler, team, state_path):
         except subprocess.CalledProcessError:
             failures.append(host["name"])
             if host["platform"].startswith("darwin"):
-                print(f"Preflight failed on {host['name']}. For a Local Network denial, "
-                      "run this from your workstation while viewing the Mac's screen:\n"
-                      + transport.grant_command(host, release, team), flush=True)
+                print(f"Preflight failed on {host['name']}. For a macOS privacy denial, "
+                      "run the needed helper from your workstation while viewing the Mac's screen:\n"
+                      "  Local Network:\n  "
+                      + transport.grant_command(host, release, team) + "\n"
+                      "  Disk / Removable Volumes:\n  "
+                      + transport.grant_volume_command(host, release, team), flush=True)
     if failures:
         raise RuntimeError("Fleet preflight failed before any drain: " + ", ".join(failures))
     for host in hosts:
@@ -187,7 +196,8 @@ def rollback_host(fleet, args, transport, state_path):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("deploy", "rollback", "grant-local-network"))
+    parser.add_argument("command", choices=("deploy", "rollback", "grant-local-network",
+                                            "grant-volume-access"))
     parser.add_argument("--artifacts", type=Path)
     parser.add_argument("--host")
     parser.add_argument("--release", help="Installed version directory for one-host rollback or recovery")
@@ -198,18 +208,21 @@ def main(argv=None):
     fleet = inventory(Path(__file__).with_name("hosts.json"))
     if not re.fullmatch(r"[A-Z0-9]{10}", args.team):
         raise ValueError("Expected Apple team ID is required")
-    if args.command == "grant-local-network":
+    if args.command in ("grant-local-network", "grant-volume-access"):
+        remote_command = ("grant_local_network" if args.command == "grant-local-network"
+                          else "grant_volume_access")
+        label = "Local Network" if args.command == "grant-local-network" else "Disk/volume"
         if not args.host or not args.release or not Path(args.release).is_absolute():
             raise ValueError("--host and an absolute staged --release directory are required")
         host = next((h for h in fleet["hosts"] if h["name"] == args.host), None)
         if not host:
             raise ValueError(f"Unknown host: {args.host}")
         if Path(args.release).parent != Path(host["home"]) / "nativelink/releases":
-            raise ValueError("Local Network grant must name an installed release directory")
+            raise ValueError(f"{label} grant must name an installed release directory")
         if not host["platform"].startswith("darwin"):
-            raise ValueError("Local Network grants apply only to Mac workers")
+            raise ValueError(f"{label} grants apply only to Mac workers")
         Transport(args.identity, args.known_hosts).command(host, [
-            "python3", "-B", Path(args.release) / "runtime/install.py", "grant_local_network",
+            "python3", "-B", Path(args.release) / "runtime/install.py", remote_command,
             args.release, host["name"], args.team], tty=True)
         return
     state_dir = controller_state_dir(fleet)
