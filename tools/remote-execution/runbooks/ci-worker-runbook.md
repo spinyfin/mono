@@ -1304,7 +1304,7 @@ Buildkite checks out over SSH as you, and release steps push tags with the same 
 
 ## I. Buildkite agents
 
-Agent tokens: one per host in the `flunge` org's Default cluster, described `<host> (Mac OS)` or `<host> (Linux)`. Get one from Buildkite (Agents › Default cluster › Agent Tokens) or create it with `bk api -X POST /clusters/<cluster-id>/tokens`; write it straight to the host without displaying it (`… | ssh <host> 'umask 077; cat > ~/.buildkite-agent-token'`). Never paste a token into a document or a ticket.
+Agent tokens: one per host in the `flunge` org's Default cluster, described `<host> (Mac OS)` on a Mac or `<host> (Linux)` on Linux. I1 and I9 mint the token with `bk api` and write it straight to the host without displaying it. Never paste a token into a document or a ticket.
 
 | Host type    | `macos-arm64` agents       | `bazel-any` agents                        | Notes                                                          |
 | ------------ | -------------------------- | ----------------------------------------- | -------------------------------------------------------------- |
@@ -1316,17 +1316,25 @@ Start every new host's `bazel-any` agents on `queue=bazel-any-test`, smoke-test,
 
 ### macOS
 
-- [ ] Create an agent token for `<host>` {#i1 who=laptop hosts=mac}
+- [ ] Create an agent token for `<host>` {#i1 who=claude hosts=mac}
 
-  In Buildkite's Agents › Default cluster › Agent Tokens UI, obtain the per-host token (description `<host> (Mac OS)` or `<host> (Linux)`). On the laptop, paste it at the hidden prompt; do not print it. Repeating this replaces only the staging file. I2/I10 consumes it.
+  From the laptop, mint a Default-cluster token described `<host> (Mac OS)` and write it straight to the host. If the staging file is already present, print its length and skip. If I2 has already consumed it into the agent config, skip rather than minting a second token. The Agents › Default cluster › Agent Tokens UI is a fallback only when `bk` cannot create a token; pipe that value the same way and never print it. Repeating this replaces only the staging file. I2 consumes it.
 
   ```sh
-  python3 - <<'PY'
-  import getpass, subprocess
-  token = getpass.getpass('Buildkite token for <host>: ')
-  assert token and '\n' not in token
-  subprocess.run(['ssh', '<host>', 'umask 077; cat > ~/.buildkite-agent-token; test -s ~/.buildkite-agent-token && echo TOKEN_STAGED'], input=token + '\n', text=True, check=True)
-  PY
+  # Laptop
+  HOST='<host>'
+  CLUSTER=$(bk api /organizations/flunge/clusters | jq -r '.[] | select(.name=="Default") | .id')
+  test -n "$CLUSTER"
+  if ssh "$HOST" 'test -s ~/.buildkite-agent-token'; then
+    ssh "$HOST" 'wc -c < ~/.buildkite-agent-token'
+  elif ssh "$HOST" 'test -s /opt/homebrew/etc/buildkite-agent/buildkite-agent.cfg'; then
+    echo 'I1 already consumed; I2 will reuse the existing config token'
+  else
+    bk api -X POST "/organizations/flunge/clusters/${CLUSTER}/tokens" \
+      -d "{\"description\":\"${HOST} (Mac OS)\"}" \
+      | jq -er '.token' \
+      | ssh "$HOST" 'umask 077; cat > ~/.buildkite-agent-token; test -s ~/.buildkite-agent-token && wc -c < ~/.buildkite-agent-token'
+  fi
   ```
 
 - [ ] Write the two agent configs {#i2 who=claude hosts=mac}
@@ -1403,17 +1411,25 @@ Start every new host's `bazel-any` agents on `queue=bazel-any-test`, smoke-test,
 
 ### Linux
 
-- [ ] Create an agent token {#i9 who=laptop hosts=linux}
+- [ ] Create an agent token {#i9 who=claude hosts=linux}
 
-  In Buildkite's Agents › Default cluster › Agent Tokens UI, obtain the per-host token (description `<host> (Mac OS)` or `<host> (Linux)`). On the laptop, paste it at the hidden prompt; do not print it. Repeating this replaces only the staging file. I2/I10 consumes it.
+  From the laptop, mint a Default-cluster token described `<host> (Linux)` and write it straight to the host. If the staging file is already present, print its length and skip. If I10 has already consumed it into the agent config, skip rather than minting a second token. The Agents › Default cluster › Agent Tokens UI is a fallback only when `bk` cannot create a token; pipe that value the same way and never print it. Repeating this replaces only the staging file. I10 consumes it.
 
   ```sh
-  python3 - <<'PY'
-  import getpass, subprocess
-  token = getpass.getpass('Buildkite token for <host>: ')
-  assert token and '\n' not in token
-  subprocess.run(['ssh', '<host>', 'umask 077; cat > ~/.buildkite-agent-token; test -s ~/.buildkite-agent-token && echo TOKEN_STAGED'], input=token + '\n', text=True, check=True)
-  PY
+  # Laptop
+  HOST='<host>'
+  CLUSTER=$(bk api /organizations/flunge/clusters | jq -r '.[] | select(.name=="Default") | .id')
+  test -n "$CLUSTER"
+  if ssh "$HOST" 'test -s ~/.buildkite-agent-token'; then
+    ssh "$HOST" 'wc -c < ~/.buildkite-agent-token'
+  elif ssh "$HOST" 'sudo test -s /etc/buildkite-agent/buildkite-agent.cfg'; then
+    echo 'I9 already consumed; I10 will reuse the existing config token'
+  else
+    bk api -X POST "/organizations/flunge/clusters/${CLUSTER}/tokens" \
+      -d "{\"description\":\"${HOST} (Linux)\"}" \
+      | jq -er '.token' \
+      | ssh "$HOST" 'umask 077; cat > ~/.buildkite-agent-token; test -s ~/.buildkite-agent-token && wc -c < ~/.buildkite-agent-token'
+  fi
   ```
 
 - [ ] Write the agent config and environment hook {#i10 who=laptop hosts=linux}
@@ -1888,13 +1904,6 @@ Every step here binds to the Tailscale address: check `tailscale ip -4` prints a
   PY
   ```
 
-  Authorize the existing deploy public key on the new host. On the laptop, use the public half of `NATIVELINK_DEPLOY_SSH_KEY` from the credential store (never generate a replacement):
-
-  ```sh
-  ssh-copy-id -i <absolute-deploy-public-key-file> <host>
-  ssh <host> 'ssh-keygen -lf ~/.ssh/authorized_keys'
-  ```
-
   Check the effective server forwarding policy in an interactive SSH session on the new host. Defaults normally allow it; only if forwarding is disabled, install the following per-user rule, using `brianduff`:
 
   ```sh
@@ -1911,7 +1920,96 @@ Every step here binds to the Tailscale address: check `tailscale ip -4` prints a
   sudo /usr/sbin/sshd -T -C "user=$LOGIN,host=<host>,addr=<laptop-LAN-IP>" | grep -E '^(allowtcpforwarding|permitlisten) '
   ```
 
-  Remote Login starts sshd for new connections, so reconnect for the new policy. Confirm the effective output allows both listeners; an earlier overriding rule must be resolved before deployment. In the Buildkite secrets UI, update `NATIVELINK_DEPLOY_KNOWN_HOSTS` with the independently verified host-key entry, retaining the other hosts. Read the fingerprint at the host console (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`); never trust an unverified network scan. The UI operation is intentionally human because it edits a secret. Finish K6 before publishing this PR.
+  Remote Login starts sshd for new connections, so reconnect for the new policy. Confirm the effective output allows both listeners; an earlier overriding rule must be resolved before deployment. J18 authorizes the deploy key and updates `NATIVELINK_DEPLOY_KNOWN_HOSTS`. Finish J18 and K6 before publishing this PR.
+
+- [ ] Authorize the deploy key and pin the host keys {#j18 who=claude hosts=mac}
+
+  From the laptop, authorize the existing deploy public key on this host (the public half of `NATIVELINK_DEPLOY_SSH_KEY` from the credential store; never generate a replacement). Then rebuild `NATIVELINK_DEPLOY_KNOWN_HOSTS` from each inventoried host's own `/etc/ssh/ssh_host_ed25519_key.pub` over the already-trusted B3 SSH session, including this host. Cross-check fingerprints, validate every entry with strict host-key checking and the deploy private key, upload with `bk api`, and confirm `updated_at` changed. Stop if any key cannot be verified. Do not use `ssh-keyscan` as the trust root. Every inventoried host must answer SSH.
+
+  ```sh
+  # Laptop
+  HOST='<host>'
+  REPO='<absolute-mono-checkout>'
+  DEPLOY_PUB='<absolute-deploy-public-key-file>'
+  DEPLOY_KEY='<absolute-deploy-private-key-file>'
+  DEPLOY_USER='brianduff'
+  WORKDIR=$(mktemp -d)
+  trap 'rm -rf "$WORKDIR"' EXIT
+  umask 077
+  ssh-copy-id -i "$DEPLOY_PUB" "$HOST"
+  ssh "$HOST" 'ssh-keygen -lf ~/.ssh/authorized_keys'
+  HOST="$HOST" REPO="$REPO" DEPLOY_USER="$DEPLOY_USER" WORKDIR="$WORKDIR" python3 - <<'PY'
+  import json, os, subprocess, sys
+  from pathlib import Path
+  host = os.environ['HOST']
+  work = Path(os.environ['WORKDIR'])
+  repo = Path(os.environ['REPO'])
+  default_user = os.environ['DEPLOY_USER']
+  doc = json.loads((repo / 'tools/remote-execution/nativelink/release/hosts.json').read_text())
+  users = {entry['name']: entry['user'] for entry in doc['hosts']}
+  names = list(users)
+  if host not in users:
+      names.append(host)
+      users[host] = default_user
+  failed = []
+  lines = []
+  for name in names:
+      pub = subprocess.run(['ssh', name, 'cat /etc/ssh/ssh_host_ed25519_key.pub'], capture_output=True, text=True)
+      if pub.returncode != 0 or not pub.stdout.strip():
+          failed.append(name)
+          print('UNVERIFIED', name, 'cannot read /etc/ssh/ssh_host_ed25519_key.pub', file=sys.stderr)
+          continue
+      parts = pub.stdout.split()
+      if len(parts) < 2 or parts[0] != 'ssh-ed25519':
+          failed.append(name)
+          print('UNVERIFIED', name, 'expected ssh-ed25519 host key', file=sys.stderr)
+          continue
+      tmp = work / (name + '.pub')
+      tmp.write_text(pub.stdout if pub.stdout.endswith('\n') else pub.stdout + '\n')
+      remote = subprocess.run(['ssh', name, 'ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub'], capture_output=True, text=True)
+      local = subprocess.run(['ssh-keygen', '-lf', str(tmp)], capture_output=True, text=True)
+      if remote.returncode != 0 or local.returncode != 0 or remote.stdout.split()[1:2] != local.stdout.split()[1:2]:
+          failed.append(name)
+          print('UNVERIFIED', name, 'fingerprint mismatch', remote.stdout.strip(), local.stdout.strip(), file=sys.stderr)
+          continue
+      print(name, local.stdout.split()[1], users[name])
+      lines.append(name + ',' + name + '.local ' + parts[0] + ' ' + parts[1])
+  if failed:
+      sys.exit('stop: unverified host keys: ' + ', '.join(failed))
+  (work / 'users.json').write_text(json.dumps(users))
+  (work / 'known_hosts').write_text('\n'.join(lines) + '\n')
+  PY
+  USERS_JSON="$WORKDIR/users.json" KNOWN_HOSTS="$WORKDIR/known_hosts" DEPLOY_KEY="$DEPLOY_KEY" python3 - <<'PY'
+  import json, os, subprocess, sys
+  from pathlib import Path
+  users = json.loads(Path(os.environ['USERS_JSON']).read_text())
+  known = os.environ['KNOWN_HOSTS']
+  key = os.environ['DEPLOY_KEY']
+  failed = []
+  for name, user in users.items():
+      cmd = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+             '-o', 'StrictHostKeyChecking=yes', '-o', 'IdentitiesOnly=yes',
+             '-o', 'GlobalKnownHostsFile=/dev/null', '-o', 'UserKnownHostsFile=' + known,
+             '-o', 'IdentityFile=' + key, '-o', 'User=' + user, name, 'hostname']
+      result = subprocess.run(cmd, capture_output=True, text=True)
+      if result.returncode != 0:
+          failed.append(name)
+          print('UNVERIFIED', name, result.stderr.strip(), file=sys.stderr)
+          continue
+      print('STRICT_OK', name, result.stdout.strip())
+  if failed:
+      sys.exit('stop: strict host-key checking failed: ' + ', '.join(failed))
+  PY
+  CLUSTER=$(bk api /organizations/flunge/clusters | jq -r '.[] | select(.name=="Default") | .id')
+  SECRET=$(bk api "/organizations/flunge/clusters/${CLUSTER}/secrets" | jq -er '.[] | select(.key=="NATIVELINK_DEPLOY_KNOWN_HOSTS") | .id')
+  test -n "$CLUSTER" && test -n "$SECRET"
+  BEFORE=$(bk api "/organizations/flunge/clusters/${CLUSTER}/secrets/${SECRET}" | jq -er '.updated_at')
+  PAYLOAD=$(python3 -c 'import json,pathlib,sys; print(json.dumps({"value": pathlib.Path(sys.argv[1]).read_text()}))' "$WORKDIR/known_hosts")
+  bk api -X PUT "/organizations/flunge/clusters/${CLUSTER}/secrets/${SECRET}/value" -d "$PAYLOAD" >/dev/null
+  AFTER=$(bk api "/organizations/flunge/clusters/${CLUSTER}/secrets/${SECRET}" | jq -er '.updated_at')
+  echo "updated_at $BEFORE -> $AFTER"
+  test "$AFTER" != "$BEFORE"
+  ```
 
 - [ ] Add the host to Prometheus {#k6 who=laptop hosts=mac}
 
@@ -2060,13 +2158,6 @@ Every step here binds to the Tailscale address: check `tailscale ip -4` prints a
   PY
   ```
 
-  Authorize the existing deploy public key on the new host. On the laptop, use the public half of `NATIVELINK_DEPLOY_SSH_KEY` from the credential store (never generate a replacement):
-
-  ```sh
-  ssh-copy-id -i <absolute-deploy-public-key-file> <host>
-  ssh <host> 'ssh-keygen -lf ~/.ssh/authorized_keys'
-  ```
-
   Check the effective server forwarding policy in an interactive SSH session on the new host. Defaults normally allow it; only if forwarding is disabled, install the following per-user rule, using `bduff`:
 
   ```sh
@@ -2084,9 +2175,98 @@ Every step here binds to the Tailscale address: check `tailscale ip -4` prints a
   sudo /usr/sbin/sshd -T -C "user=$LOGIN,host=<host>,addr=<laptop-LAN-IP>" | grep -E '^(allowtcpforwarding|permitlisten) '
   ```
 
-  Reload applies the new policy to new connections. Confirm the effective output allows both listeners; an earlier overriding rule must be resolved before deployment. In the Buildkite secrets UI, update `NATIVELINK_DEPLOY_KNOWN_HOSTS` with the independently verified host-key entry, retaining the other hosts. Read the fingerprint at the host console (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`); never trust an unverified network scan. The UI operation is intentionally human because it edits a secret. Finish K11 before publishing this PR.
+  Reload applies the new policy to new connections. Confirm the effective output allows both listeners; an earlier overriding rule must be resolved before deployment. J19 authorizes the deploy key and updates `NATIVELINK_DEPLOY_KNOWN_HOSTS`. Finish J19 and K11 before publishing this PR.
 
   After K11 merges and publishes monitoring, run the hub-count commands shown in K11; do not increment a count blindly on a repeat run.
+
+- [ ] Authorize the deploy key and pin the host keys {#j19 who=claude hosts=linux}
+
+  From the laptop, authorize the existing deploy public key on this host (the public half of `NATIVELINK_DEPLOY_SSH_KEY` from the credential store; never generate a replacement). Then rebuild `NATIVELINK_DEPLOY_KNOWN_HOSTS` from each inventoried host's own `/etc/ssh/ssh_host_ed25519_key.pub` over the already-trusted B3 SSH session, including this host. Cross-check fingerprints, validate every entry with strict host-key checking and the deploy private key, upload with `bk api`, and confirm `updated_at` changed. Stop if any key cannot be verified. Do not use `ssh-keyscan` as the trust root. Every inventoried host must answer SSH.
+
+  ```sh
+  # Laptop
+  HOST='<host>'
+  REPO='<absolute-mono-checkout>'
+  DEPLOY_PUB='<absolute-deploy-public-key-file>'
+  DEPLOY_KEY='<absolute-deploy-private-key-file>'
+  DEPLOY_USER='bduff'
+  WORKDIR=$(mktemp -d)
+  trap 'rm -rf "$WORKDIR"' EXIT
+  umask 077
+  ssh-copy-id -i "$DEPLOY_PUB" "$HOST"
+  ssh "$HOST" 'ssh-keygen -lf ~/.ssh/authorized_keys'
+  HOST="$HOST" REPO="$REPO" DEPLOY_USER="$DEPLOY_USER" WORKDIR="$WORKDIR" python3 - <<'PY'
+  import json, os, subprocess, sys
+  from pathlib import Path
+  host = os.environ['HOST']
+  work = Path(os.environ['WORKDIR'])
+  repo = Path(os.environ['REPO'])
+  default_user = os.environ['DEPLOY_USER']
+  doc = json.loads((repo / 'tools/remote-execution/nativelink/release/hosts.json').read_text())
+  users = {entry['name']: entry['user'] for entry in doc['hosts']}
+  names = list(users)
+  if host not in users:
+      names.append(host)
+      users[host] = default_user
+  failed = []
+  lines = []
+  for name in names:
+      pub = subprocess.run(['ssh', name, 'cat /etc/ssh/ssh_host_ed25519_key.pub'], capture_output=True, text=True)
+      if pub.returncode != 0 or not pub.stdout.strip():
+          failed.append(name)
+          print('UNVERIFIED', name, 'cannot read /etc/ssh/ssh_host_ed25519_key.pub', file=sys.stderr)
+          continue
+      parts = pub.stdout.split()
+      if len(parts) < 2 or parts[0] != 'ssh-ed25519':
+          failed.append(name)
+          print('UNVERIFIED', name, 'expected ssh-ed25519 host key', file=sys.stderr)
+          continue
+      tmp = work / (name + '.pub')
+      tmp.write_text(pub.stdout if pub.stdout.endswith('\n') else pub.stdout + '\n')
+      remote = subprocess.run(['ssh', name, 'ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub'], capture_output=True, text=True)
+      local = subprocess.run(['ssh-keygen', '-lf', str(tmp)], capture_output=True, text=True)
+      if remote.returncode != 0 or local.returncode != 0 or remote.stdout.split()[1:2] != local.stdout.split()[1:2]:
+          failed.append(name)
+          print('UNVERIFIED', name, 'fingerprint mismatch', remote.stdout.strip(), local.stdout.strip(), file=sys.stderr)
+          continue
+      print(name, local.stdout.split()[1], users[name])
+      lines.append(name + ',' + name + '.local ' + parts[0] + ' ' + parts[1])
+  if failed:
+      sys.exit('stop: unverified host keys: ' + ', '.join(failed))
+  (work / 'users.json').write_text(json.dumps(users))
+  (work / 'known_hosts').write_text('\n'.join(lines) + '\n')
+  PY
+  USERS_JSON="$WORKDIR/users.json" KNOWN_HOSTS="$WORKDIR/known_hosts" DEPLOY_KEY="$DEPLOY_KEY" python3 - <<'PY'
+  import json, os, subprocess, sys
+  from pathlib import Path
+  users = json.loads(Path(os.environ['USERS_JSON']).read_text())
+  known = os.environ['KNOWN_HOSTS']
+  key = os.environ['DEPLOY_KEY']
+  failed = []
+  for name, user in users.items():
+      cmd = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+             '-o', 'StrictHostKeyChecking=yes', '-o', 'IdentitiesOnly=yes',
+             '-o', 'GlobalKnownHostsFile=/dev/null', '-o', 'UserKnownHostsFile=' + known,
+             '-o', 'IdentityFile=' + key, '-o', 'User=' + user, name, 'hostname']
+      result = subprocess.run(cmd, capture_output=True, text=True)
+      if result.returncode != 0:
+          failed.append(name)
+          print('UNVERIFIED', name, result.stderr.strip(), file=sys.stderr)
+          continue
+      print('STRICT_OK', name, result.stdout.strip())
+  if failed:
+      sys.exit('stop: strict host-key checking failed: ' + ', '.join(failed))
+  PY
+  CLUSTER=$(bk api /organizations/flunge/clusters | jq -r '.[] | select(.name=="Default") | .id')
+  SECRET=$(bk api "/organizations/flunge/clusters/${CLUSTER}/secrets" | jq -er '.[] | select(.key=="NATIVELINK_DEPLOY_KNOWN_HOSTS") | .id')
+  test -n "$CLUSTER" && test -n "$SECRET"
+  BEFORE=$(bk api "/organizations/flunge/clusters/${CLUSTER}/secrets/${SECRET}" | jq -er '.updated_at')
+  PAYLOAD=$(python3 -c 'import json,pathlib,sys; print(json.dumps({"value": pathlib.Path(sys.argv[1]).read_text()}))' "$WORKDIR/known_hosts")
+  bk api -X PUT "/organizations/flunge/clusters/${CLUSTER}/secrets/${SECRET}/value" -d "$PAYLOAD" >/dev/null
+  AFTER=$(bk api "/organizations/flunge/clusters/${CLUSTER}/secrets/${SECRET}" | jq -er '.updated_at')
+  echo "updated_at $BEFORE -> $AFTER"
+  test "$AFTER" != "$BEFORE"
+  ```
 
 - [ ] Add the host to Prometheus {#k11 who=laptop hosts=linux}
 
@@ -2587,7 +2767,7 @@ These are one-off fixes for the existing fleet, found in the 2026-12-09 audit; r
   sudo lsof +D /mnt/ssd/nativelink-linux-worker/content.exec
   ```
 
-  Proceed only after confirming the active config points exclusively at `/mnt/ssd/nativelink-linux-worker/v1.8`, no unit references either old directory, and neither `lsof` scan finds open files. Investigate scan errors rather than treating them as no matches. Then remove only the two old directories with `sudo rm -rf -- /mnt/ssd/nativelink-linux-worker/content /mnt/ssd/nativelink-linux-worker/content.exec`. Verify reclaimed space:
+  Proceed only after confirming the active config points exclusively at `/mnt/ssd/nativelink-linux-worker/v1.8`, no unit references either old directory, and neither `lsof` scan finds open files. Investigate scan errors rather than treating them as no matches. Then remove only the two old directories with the command below. Verify reclaimed space:
 
   ```sh
   sudo rm -rf -- /mnt/ssd/nativelink-linux-worker/content /mnt/ssd/nativelink-linux-worker/content.exec
