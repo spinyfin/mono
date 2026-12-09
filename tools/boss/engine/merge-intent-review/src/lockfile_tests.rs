@@ -11,12 +11,12 @@ use serde_json::{Value, json};
 
 use super::*;
 
-struct NoopReviewer {
-    calls: Mutex<Vec<String>>,
+pub(super) struct NoopReviewer {
+    pub(super) calls: Mutex<Vec<String>>,
 }
 
 impl NoopReviewer {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             calls: Mutex::new(Vec::new()),
         }
@@ -31,9 +31,9 @@ impl SemanticReviewer for NoopReviewer {
     }
 }
 
-struct CannedReviewer {
-    reply: Reply,
-    prompts: Mutex<Vec<String>>,
+pub(super) struct CannedReviewer {
+    pub(super) reply: Reply,
+    pub(super) prompts: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -44,12 +44,12 @@ impl SemanticReviewer for CannedReviewer {
     }
 }
 
-struct DualFetcher {
-    metadata: boss_github::pr_files::PrComparisonMetadata,
-    before: Value,
-    after: Value,
-    diffs: HashMap<(String, String), String>,
-    diff_requests: Mutex<Vec<(String, String, String)>>,
+pub(super) struct DualFetcher {
+    pub(super) metadata: boss_github::pr_files::PrComparisonMetadata,
+    pub(super) before: Value,
+    pub(super) after: Value,
+    pub(super) diffs: HashMap<(String, String), String>,
+    pub(super) diff_requests: Mutex<Vec<(String, String, String)>>,
 }
 
 #[tokio::test]
@@ -281,7 +281,7 @@ fn content_only_unified_diff(path: &str) -> String {
     )
 }
 
-fn pr_metadata(changed_files: u64) -> boss_github::pr_files::PrComparisonMetadata {
+pub(super) fn pr_metadata(changed_files: u64) -> boss_github::pr_files::PrComparisonMetadata {
     boss_github::pr_files::PrComparisonMetadata::builder()
         .number(3839)
         .title("Fix retry backoff")
@@ -294,7 +294,7 @@ fn pr_metadata(changed_files: u64) -> boss_github::pr_files::PrComparisonMetadat
         .build()
 }
 
-async fn run_gate(
+pub(super) async fn run_gate(
     flag_enabled: bool,
     fetcher: &dyn source::SourceFetcher,
     verifier: Option<Arc<dyn LockfileVerifier>>,

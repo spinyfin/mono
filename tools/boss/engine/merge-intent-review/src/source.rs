@@ -117,6 +117,15 @@ impl SourceFetcher for GithubFetcher {
     }
 }
 
+/// Comparison with generated-lockfile verification switched off.
+///
+/// GitHub's JSON compare leaves `files[].patch` out for a large text change,
+/// while the unified diff media type still carries the full text. An ordinary
+/// file's omitted patch is therefore recovered from the unified diff here too:
+/// that recovery is not lockfile verification, and a large source file must
+/// not send the merge to a human on either path. Generated lockfiles keep
+/// requiring an inline patch while their verification is off, because
+/// regeneration is the only evidence this gate accepts for them.
 pub(super) async fn load_using(
     fetcher: &dyn SourceFetcher,
     pr_url: &str,
@@ -129,14 +138,12 @@ pub(super) async fn load_using(
     // own merge base, including across force-pushed rebases.
     let before = fetcher.compare(repository, base, heads[0]).await?;
     let after = fetcher.compare(repository, base, heads[1]).await?;
-    let mut before_raw = parse_raw_diff(&before, approved)?;
-    let mut after_raw = parse_raw_diff(&after, repaired)?;
-    if after_raw.entries.len() as u64 != metadata.changed_files {
-        return Err(SourceError::incomplete("incomplete repaired PR inventory"));
-    }
-    let missing = collect_missing_text_patch_paths(&before_raw, &after_raw);
-    populate_missing_patches_from_diff(fetcher, repository, &mut before_raw, &missing, false).await?;
-    populate_missing_patches_from_diff(fetcher, repository, &mut after_raw, &missing, false).await?;
+
+    let (mut before_raw, mut after_raw) = parse_comparison_pair(&metadata, approved, repaired, &before, &after)?;
+    let mut omitted = collect_missing_text_patch_paths(&before_raw, &after_raw);
+    omitted.retain(|path| !boss_deterministic_resolvers::is_generated_lockfile(path));
+    recover_omitted_text_patches(fetcher, repository, &mut before_raw, &mut after_raw, &omitted).await?;
+
     Ok(RangeDiff::new(
         finalize_raw_diff(before_raw)?,
         finalize_raw_diff(after_raw)?,
@@ -155,11 +162,7 @@ pub(super) async fn load_verified(
     let before = fetcher.compare(repository, base, heads[0]).await?;
     let after = fetcher.compare(repository, base, heads[1]).await?;
 
-    let mut before_raw = parse_raw_diff(&before, approved)?;
-    let mut after_raw = parse_raw_diff(&after, repaired)?;
-    if after_raw.entries.len() as u64 != metadata.changed_files {
-        return Err(SourceError::incomplete("incomplete repaired PR inventory"));
-    }
+    let (mut before_raw, mut after_raw) = parse_comparison_pair(&metadata, approved, repaired, &before, &after)?;
 
     let lockfiles_to_verify = select_lockfiles_for_verification(&before_raw, &after_raw);
     let mut verified_lockfiles = Vec::new();
@@ -197,11 +200,8 @@ pub(super) async fn load_verified(
         }
     }
 
-    let fallback_paths = collect_missing_text_patch_paths(&before_raw, &after_raw);
-    if !fallback_paths.is_empty() {
-        populate_missing_patches_from_diff(fetcher, repository, &mut before_raw, &fallback_paths, true).await?;
-        populate_missing_patches_from_diff(fetcher, repository, &mut after_raw, &fallback_paths, true).await?;
-    }
+    let omitted = collect_missing_text_patch_paths(&before_raw, &after_raw);
+    recover_omitted_text_patches(fetcher, repository, &mut before_raw, &mut after_raw, &omitted).await?;
 
     Ok(RangeDiff {
         before: finalize_raw_diff(before_raw)?,
@@ -264,6 +264,27 @@ pub(super) fn comparison_endpoints<'a>(
     Ok((&metadata.base_repository, &metadata.base_sha, [approved, repaired]))
 }
 
+/// Parses both sides of a comparison and checks the repaired side against the
+/// PR's own changed-file count, so a short inventory can never pass for a
+/// complete one.
+fn parse_comparison_pair(
+    metadata: &boss_github::pr_files::PrComparisonMetadata,
+    approved: &str,
+    repaired: &str,
+    before: &Value,
+    after: &Value,
+) -> Result<(RawDiff, RawDiff), SourceError> {
+    let before = parse_raw_diff(before, approved)?;
+    let after = parse_raw_diff(after, repaired)?;
+    if after.entries.len() as u64 != metadata.changed_files {
+        return Err(SourceError::incomplete("incomplete repaired PR inventory"));
+    }
+    Ok((before, after))
+}
+
+/// Assembles a comparison from inline JSON patches alone, with no fetcher to
+/// recover an omitted patch from. Unit tests use it to exercise inventory
+/// parsing and normalization directly.
 #[cfg(test)]
 pub(super) fn assemble(
     metadata: &boss_github::pr_files::PrComparisonMetadata,
@@ -273,12 +294,8 @@ pub(super) fn assemble(
     after: &Value,
 ) -> Result<RangeDiff, SourceError> {
     comparison_endpoints(metadata, approved, repaired)?;
-    let before = parse_diff(before, approved)?;
-    let after = parse_diff(after, repaired)?;
-    if after.files.len() as u64 != metadata.changed_files {
-        return Err(SourceError::incomplete("incomplete repaired PR inventory"));
-    }
-    Ok(RangeDiff::new(before, after))
+    let (before, after) = parse_comparison_pair(metadata, approved, repaired, before, after)?;
+    Ok(RangeDiff::new(finalize_raw_diff(before)?, finalize_raw_diff(after)?))
 }
 
 async fn load_diff(repository: &str, base: &str, head: &str) -> Result<Value, SourceError> {
@@ -437,6 +454,7 @@ fn finalize_raw_diff(raw: RawDiff) -> Result<PrDiff, SourceError> {
     })
 }
 
+/// One side from inline JSON patches alone; see [`assemble`].
 #[cfg(test)]
 pub(super) fn parse_diff(value: &Value, head: &str) -> Result<PrDiff, SourceError> {
     finalize_raw_diff(parse_raw_diff(value, head)?)
@@ -596,6 +614,9 @@ fn select_lockfiles_for_verification(before: &RawDiff, after: &RawDiff) -> Vec<S
     verify
 }
 
+/// Files whose text changed but whose patch GitHub left out of the JSON
+/// compare response. A pure rename (no line changes) legitimately has no
+/// patch; a file with no counted line changes is binary and stays unrecovered.
 fn collect_missing_text_patch_paths(before: &RawDiff, after: &RawDiff) -> BTreeSet<String> {
     before
         .entries
@@ -604,6 +625,24 @@ fn collect_missing_text_patch_paths(before: &RawDiff, after: &RawDiff) -> BTreeS
         .filter(|entry| entry.binary.is_none() && entry.file.patch.is_none())
         .map(|entry| entry.file.filename.clone())
         .collect()
+}
+
+/// Fills in the omitted patches for `paths` on both sides from each side's own
+/// unified diff (merge base to head). Whatever cannot be recovered completely
+/// stays patchless and fails closed when the side is finalized: a missing
+/// patch is never read as "no change".
+async fn recover_omitted_text_patches(
+    fetcher: &dyn SourceFetcher,
+    repository: &str,
+    before: &mut RawDiff,
+    after: &mut RawDiff,
+    paths: &BTreeSet<String>,
+) -> Result<(), SourceError> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    populate_missing_patches_from_diff(fetcher, repository, before, paths, true).await?;
+    populate_missing_patches_from_diff(fetcher, repository, after, paths, true).await
 }
 
 async fn populate_missing_patches_from_diff(

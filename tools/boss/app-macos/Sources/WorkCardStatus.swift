@@ -197,6 +197,12 @@ struct WorkCardStatus: Equatable, Identifiable {
     var startAIReviewPending: Bool = false
     /// Plain-language error for the last start-review attempt; shown inline.
     var startAIReviewError: String? = nil
+    /// Merge only: the engine's sentence naming who moves the merge forward.
+    var nextStep: String? = nil
+    /// Merge only: true when that actor is the person looking at the card.
+    var waitsOnPerson: Bool = false
+    /// Merge only: the step the popover offers the person.
+    var mergeAction: WorkMergePopoverAction? = nil
 
     private struct ResolvedReview {
         let status: WorkCardStatus
@@ -661,6 +667,9 @@ struct WorkCardStatus: Equatable, Identifiable {
                               summary: status.summary, detail: sanitizedDetail,
                               repairReview: status.repairReview, link: pr)
             result.requestMerge = status.requestMerge
+            result.nextStep = status.nextStep
+            result.waitsOnPerson = status.nextActor == "human"
+            result.mergeAction = status.action.flatMap(WorkMergePopoverAction.init(rawValue:))
             let queue = MergeQueueDetail.parse(task.mergeQueueDetail)
             if (task.mergeQueueState == "queued" || task.mergeQueueState == "auto_merge_enabled"
                 || task.mergeIntent?.isActive == true), task.mergeQueueState != "merged",

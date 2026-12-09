@@ -1,5 +1,19 @@
 import SwiftUI
 
+/// The consent every merge request asks for, wherever the request starts:
+/// this control's dialog, or the merge status popover's inline confirmation.
+enum MergeWhenReadyConsent {
+    static let confirmTitle = "Confirm Merge When Ready"
+    static let message = "This will queue the PR for merging once all required checks pass. This action cannot be undone."
+
+    /// One line in the merge-request diagnostics log.
+    static func record(_ event: String, workItemID: String?, surface: String, _ extra: [String: Any] = [:]) {
+        var body: [String: Any] = ["work_item_id": workItemID ?? "", "surface": surface]
+        body.merge(extra) { _, new in new }
+        MergeRequestDiagnostics.record(event, body: body)
+    }
+}
+
 /// Shared "Merge When Ready" button + confirmation dialog, used by both the
 /// kanban card badge strip and the review-guide viewer header. This view
 /// owns only the button/dialog presentation, never eligibility: the caller
@@ -32,9 +46,7 @@ struct MergeWhenReadyControl: View {
     @State private var dialogAnswered = false
 
     private func record(_ event: String, _ extra: [String: Any] = [:]) {
-        var body: [String: Any] = ["work_item_id": workItemID ?? "", "surface": surface]
-        body.merge(extra) { _, new in new }
-        MergeRequestDiagnostics.record(event, body: body)
+        MergeWhenReadyConsent.record(event, workItemID: workItemID, surface: surface, extra)
     }
 
     var body: some View {
@@ -64,7 +76,7 @@ struct MergeWhenReadyControl: View {
             isPresented: $showConfirmation,
             titleVisibility: .visible
         ) {
-            Button("Confirm Merge When Ready") {
+            Button(MergeWhenReadyConsent.confirmTitle) {
                 dialogAnswered = true
                 record("confirmation_answer", ["dialog": "merge_when_ready", "answer": "confirm"])
                 onConfirm()
@@ -74,7 +86,7 @@ struct MergeWhenReadyControl: View {
                 record("confirmation_answer", ["dialog": "merge_when_ready", "answer": "cancel"])
             }
         } message: {
-            Text("This will queue the PR for merging once all required checks pass. This action cannot be undone.")
+            Text(MergeWhenReadyConsent.message)
         }
     }
 
