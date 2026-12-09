@@ -276,7 +276,7 @@ pub struct LiveWorkerState {
     /// Attributed worker pool this run belongs to: `"main"`,
     /// `"automation"`, or `"review"`. Independent of which physical
     /// slot it occupies — automation work can spill into a main-pool
-    /// Lower Decks slot and still reports `"automation"` here, matching
+    /// spill-page slot and still reports `"automation"` here, matching
     /// [`crate::WorkerPoolEntry::name`] / the coordinator's
     /// attributed-pool label. `None` for spawns outside the work-item
     /// dispatch path (tests; any future direct-launch flow).

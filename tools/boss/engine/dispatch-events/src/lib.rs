@@ -626,8 +626,8 @@ pub enum Stage {
     BreakerRecoveryProbeAdmitted,
     /// A ready mainline item preempted an in-progress spilled automation
     /// run to obtain an interactive slot (see
-    /// `boss_engine::dispatch_spillover`). Fires only when every Bridge Crew
-    /// and Lower Decks slot is occupied; never for a review or automation
+    /// `boss_engine::dispatch_spillover`). Fires only when every interactive
+    /// slot is occupied; never for a review or automation
     /// item, and never against a mainline or review victim.
     ///
     /// Emitted TWICE per preemption — once bound to the victim execution

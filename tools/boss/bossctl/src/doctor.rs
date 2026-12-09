@@ -2329,14 +2329,14 @@ fn write_timeline_event(out: &mut String, event: &DispatchEvent, stage_duration_
         "  {}  {}/{}  +{}ms  worker={}",
         event.ts_epoch_ms, event.stage, event.outcome, stage_duration_ms, worker,
     );
-    // Decode the claimed slot + interactive page from the worker id so a
-    // Lower Decks spawn/claim failure is distinguishable from a Bridge Crew
-    // one at a glance. Automation/review workers resolve a slot but no page.
+    // Decode the claimed slot and pool from the worker id so a failure on
+    // interactive slot 57 is distinguishable from automation/review without
+    // the retired page names. Remote virtual slots resolve as `remote`.
     if let Some(worker_id) = &event.worker_id
         && let Some(slot) = boss_execution_contracts::slot_id_from_worker_id(worker_id)
     {
-        let _ = match boss_execution_contracts::worker_page_label(slot) {
-            Some(page) => writeln!(out, "    page:      {page} (slot {slot})"),
+        let _ = match boss_execution_contracts::worker_pool_display_label(slot) {
+            Some(pool) => writeln!(out, "    pool:      {pool} (slot {slot})"),
             None => writeln!(out, "    slot:      {slot}"),
         };
     }

@@ -153,7 +153,7 @@ pub(super) async fn handle_worker_pool_summary(ctx: Dispatch, req: FrontendReque
             let mut claims = Vec::new();
             for claim in pool.claims().await {
                 // `spilled_from_pool` keeps automation identifiable once it
-                // spills into a Lower Decks slot: the claim then sits in the
+                // spills into an interactive spill-page slot: the claim then sits in the
                 // main pool under an ordinary `worker-N` id, so without an
                 // explicit attribution this listing would report it as
                 // mainline work. Compare the execution's attributed pool

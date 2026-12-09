@@ -28,7 +28,7 @@ use super::*;
 /// of dispatch class, priority, or arrival order. `drain_ready_queue`
 /// enforces that structurally by walking this order twice — mainline and
 /// review claim their pools in pass 1; only in pass 2 may automation that
-/// missed its own pool spill into a Lower Decks slot. So an automation row
+/// missed its own pool spill into an interactive spill-page slot. So an automation row
 /// sorted first here still loses an interactive slot to a mainline row
 /// sorted last. See `crate::dispatch_spillover` for the full priority
 /// order (mainline > review > spilled automation) and the preemption rule.

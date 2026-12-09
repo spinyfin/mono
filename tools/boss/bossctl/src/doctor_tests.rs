@@ -742,6 +742,40 @@ fn a_damaged_mirror_yields_recovered_events_and_reported_losses() {
     );
 }
 
+#[test]
+fn diagnose_timeline_labels_slots_with_pool_name() {
+    let interactive = ev_from_json(
+        r#"{"ts_epoch_ms":1,"stage":"worker_claimed","outcome":"ok","execution_id":"e1","worker_id":"worker-29"}"#,
+    );
+    let rendered = render_timeline(&[interactive], &[], 1);
+    assert!(
+        rendered.contains("pool:      interactive (slot 57)"),
+        "upper-main slot 57 must show as interactive:\n{rendered}"
+    );
+    assert!(!rendered.contains("Deck"), "{rendered}");
+    assert!(!rendered.contains("Bridge Crew"), "{rendered}");
+    assert!(!rendered.contains("Lower Decks"), "{rendered}");
+    assert!(!rendered.contains("page:"), "{rendered}");
+
+    let automation = ev_from_json(
+        r#"{"ts_epoch_ms":1,"stage":"worker_claimed","outcome":"ok","execution_id":"e1","worker_id":"auto-worker-1"}"#,
+    );
+    let rendered = render_timeline(&[automation], &[], 1);
+    assert!(
+        rendered.contains("pool:      automation (slot 17)"),
+        "automation home-pool slot:\n{rendered}"
+    );
+
+    let review = ev_from_json(
+        r#"{"ts_epoch_ms":1,"stage":"worker_claimed","outcome":"ok","execution_id":"e1","worker_id":"review-1"}"#,
+    );
+    let rendered = render_timeline(&[review], &[], 1);
+    assert!(
+        rendered.contains("pool:      review (slot 25)"),
+        "review home-pool slot:\n{rendered}"
+    );
+}
+
 /// The timeline itself must carry the marker — the whole point is that a
 /// reader of the timeline cannot see it as complete. Asserted against the
 /// rendered text, at the right position, not merely against a count.
