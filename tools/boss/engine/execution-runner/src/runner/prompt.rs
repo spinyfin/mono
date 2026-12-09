@@ -57,6 +57,7 @@ pub(super) struct ExecutionPromptParams<'a> {
     work_item: &'a WorkItem,
     workspace_path: &'a Path,
     parent_project: Option<&'a Project>,
+    slim_project_context: Option<&'a str>,
     cube_change_id: Option<&'a str>,
     /// The coordinator's shared-store recovery result; never inferred from a lease.
     bookmark_recovery: Option<&'a (String, bool)>,
@@ -258,6 +259,7 @@ fn compose_execution_prompt_body(
         execution,
         work_item,
         parent_project,
+        slim_project_context,
         workspace_path,
         cube_change_id,
         bookmark_recovery,
@@ -385,7 +387,10 @@ fn compose_execution_prompt_body(
     // parent project rather than on the task row. Surface it inline
     // so the worker has the project's name/goal/description to
     // anchor against, regardless of the execution kind.
-    if let Some(project) = parent_project {
+    if let Some(context) = slim_project_context {
+        super::worker_spawn::application::decision(applications, "containing_project_slim", true, Some("prompt"), "");
+        prompt.push_str(context);
+    } else if let Some(project) = parent_project {
         prompt.push_str(&format!("- parent project: `{}`\n", project.name));
         if let Some(details) = project_details(project) {
             prompt.push_str("- project details:\n");

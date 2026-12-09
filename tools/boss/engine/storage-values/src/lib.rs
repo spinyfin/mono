@@ -293,6 +293,9 @@ pub struct FamilyOutcomeRecord {
     pub review_batches: u64,
     /// Findings of accepted automated review verdicts before the merge.
     pub findings: u64,
+    /// Informative accepted verdicts counted by the same cutoff as findings.
+    #[builder(default)]
+    pub accepted_reviews: u64,
     /// Follow-up tasks minted by post-merge reviews.
     pub followups: u64,
     /// Every recorded run of the family up to the merge (or up to now for an

@@ -108,6 +108,20 @@ Run at most four experiments at once. The fall-back read for a surprising result
 
 Declared a failure on 2026-12-01: the injected rule ("Batch independent tool calls…") barely changed worker behaviour. Codex never batched, and Claude's parallel-call rate was unchanged. The treatment text, flags, and lane claim are gone. `boss cost experiment batched_search` still reports the arms executions recorded while it ran, and says it is retired. Postmortem: [Why it likely failed](token-experiments-outcomes.md#why-it-likely-failed).
 
+### `containing_project_slim`
+
+**Ships inert.** `containing_project_slim` defaults off; the repo owner can enable it in Debug → Feature Flags or with `bossctl flags set containing_project_slim on`. Its `_ab_split` flag defaults on for a family-stable half-and-half split. Turning the split off treats every family; turning the experiment off restores subsequent launches. Retries use the existing recorded-arm and stopped-arm rules.
+
+The treatment retains the containing project's name, nonempty goal and summary, design-document pointer, and declared prerequisites and dependents with their status. All other non-deleted project items become one count and status breakdown, followed by `"$BOSS_BIN" project show <project-id>` to retrieve the full task listing. Counts include archived items and revisions and are computed before the control's 40-item review-guide cap. Dependency membership uses IDs rather than names. Both blocking and merge-order edges count as declared relationships. Empty fields and registered engine audit lines (including `[doc-detector]`) are omitted from the supplied descriptions; stored records are unchanged.
+
+The shared compact renderer is used by worker briefs and primary/update review guides. The worker's existing parent-project block and the guide's existing containing-project block remain byte-for-byte unchanged in control. Reviewers, delta reviewers, post-merge reviewers and supervisors share the separate review-brief packet: it already removes engine audit lines and carries a design-document section rather than a containing-project sibling list, so its rendering is unchanged.
+
+**Lane:** `worker_prompt`, because this changes the brief given to Standard workers. Registration priority puts it after `blocking_waits`, `terse_worker_output_instructions`, `ci_as_build`, `ci_fix_detailed_brief`, `ci_as_checkleft` and `slim_worker_brief`; any of them holds this experiment off, so they cannot run together. The primary measurement stage is `review_guide`, where sibling lists currently dominate large-project context; also compare `filed_work` and revision stages.
+
+**Measurement:** `boss cost rows --experiment containing_project_slim --group-by experiment_arm,pipeline_stage --filter driver=claude` reports first-call context (including its observed-run count) and per-run token rows by arm and stage. Repeat with `--filter driver=codex`; compare within one driver, never pool them. Use total tokens divided by measured runs for tokens per run. `boss cost experiment containing_project_slim` reports family merge rate and findings per accepted review by arm and driver. The latter divides findings by informative accepted verdicts using the same before-merge cutoff, excluding stale/failed verdicts; it is absent when no accepted review exists. Existing findings/PR remains available. Guides after merge are visible in usage rows, not in the pre-merge family token total.
+
+**Guardrails and early stop:** use the existing rate-guardrail sample policy below; stop if merge rate deteriorates or findings per review materially changes without an explained change in review quality. Inspect reviews of dependency-heavy projects for missed context before adopting. No production benefit is claimed until the owner enables a split and sufficient comparable families are observed.
+
 <a id="blocking_waits"></a>
 
 ### `blocking_waits` (paused 2026-12-03)

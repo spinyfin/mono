@@ -1191,6 +1191,14 @@ pub async fn compose_worker_spawn(
     } else {
         experiment_arms
     };
+    let slim_project = experiment_arms.is_treated("containing_project_slim");
+    let cleaned_work_item;
+    let prompt_work_item = if slim_project {
+        cleaned_work_item = super::project_context::without_engine_notes(work_item);
+        &cleaned_work_item
+    } else {
+        work_item
+    };
     let (evidence_arms, mut applications) = application::for_launch(
         work_db,
         &execution.id,
@@ -1305,11 +1313,14 @@ pub async fn compose_worker_spawn(
                     ExecutionPromptParams::builder()
                         .review_signal_checks(review_signal_checks)
                         .execution(execution)
-                        .work_item(work_item)
+                        .work_item(prompt_work_item)
                         .workspace_path(workspace_path)
                         .maybe_bookmark_recovery(bookmark_recovery.as_ref())
                         .maybe_restore_report(restore_report.as_ref())
                         .maybe_parent_project(parent_project.as_ref())
+                        .maybe_slim_project_context(
+                            super::project_context::for_launch(work_db, work_item, slim_project)?.as_deref(),
+                        )
                         .maybe_cube_change_id(cube_change_id)
                         .maybe_conflict_attempt(conflict_attempt.as_ref())
                         .maybe_ci_attempt(ci_attempt.as_ref())
@@ -1342,11 +1353,14 @@ pub async fn compose_worker_spawn(
                 ExecutionPromptParams::builder()
                     .review_signal_checks(review_signal_checks)
                     .execution(execution)
-                    .work_item(work_item)
+                    .work_item(prompt_work_item)
                     .workspace_path(workspace_path)
                     .maybe_bookmark_recovery(bookmark_recovery.as_ref())
                     .maybe_restore_report(restore_report.as_ref())
                     .maybe_parent_project(parent_project.as_ref())
+                    .maybe_slim_project_context(
+                        super::project_context::for_launch(work_db, work_item, slim_project)?.as_deref(),
+                    )
                     .maybe_cube_change_id(cube_change_id)
                     .maybe_conflict_attempt(conflict_attempt.as_ref())
                     .maybe_ci_attempt(ci_attempt.as_ref())
@@ -1718,17 +1732,22 @@ pub async fn compose_worker_spawn(
             work_db,
             execution,
             workspace_path,
+            slim_project,
+            &mut applications,
         )?))
     } else {
         super::prompt::compose_execution_prompt_with_evidence(
             ExecutionPromptParams::builder()
                 .review_signal_checks(review_signal_checks)
                 .execution(execution)
-                .work_item(work_item)
+                .work_item(prompt_work_item)
                 .workspace_path(workspace_path)
                 .maybe_bookmark_recovery(bookmark_recovery.as_ref())
                 .maybe_restore_report(restore_report.as_ref())
                 .maybe_parent_project(parent_project.as_ref())
+                .maybe_slim_project_context(
+                    super::project_context::for_launch(work_db, work_item, slim_project)?.as_deref(),
+                )
                 .maybe_cube_change_id(cube_change_id)
                 .maybe_conflict_attempt(conflict_attempt.as_ref())
                 .maybe_ci_attempt(ci_attempt.as_ref())

@@ -212,6 +212,7 @@ fn a_comparable_experiment_prints_window_and_treatment_minus_control_deltas() {
             .revisions_per_merged_pr(-0.5)
             .review_batches_per_pr(0.0)
             .review_findings_per_pr(-1.25)
+            .review_findings_per_review(-0.5)
             .post_merge_followups_per_merged_pr(-0.1)
             .tokens_per_merged_family(-250_000.0)
             .median_tokens_per_merged_family(-300_000.0)
@@ -266,7 +267,7 @@ fn a_comparable_experiment_prints_window_and_treatment_minus_control_deltas() {
     assert!(text.contains("Window:"), "{text}");
     assert!(
         text.contains(
-            "Delta (treatment - control): estimated cost/merged family +$4.00 (median +$3.50, trimmed mean unknown); merge rate +12.5pp; first CI -5.0pp; CI-fix loops/family -0.50 (median -1.00); median time to merge -6m 40s; median time to ready -5m; revisions/family -0.25; revisions/merged PR -0.50; review batches/PR +0.00; findings/PR -1.25; post-merge follow-ups/merged PR -0.10"
+            "Delta (treatment - control): estimated cost/merged family +$4.00 (median +$3.50, trimmed mean unknown); merge rate +12.5pp; first CI -5.0pp; CI-fix loops/family -0.50 (median -1.00); median time to merge -6m 40s; median time to ready -5m; revisions/family -0.25; revisions/merged PR -0.50; review batches/PR +0.00; findings/PR -1.25; findings/review -0.50; post-merge follow-ups/merged PR -0.10"
         ),
         "{text}"
     );
@@ -553,15 +554,15 @@ fn cost_first_readout_leads_with_estimated_cost_before_tokens() {
     let before = token_first_readout_lines(&report).join("\n");
 
     let expected_before = [
-        "  treatment: 15 families (15 reached filed_work), 15 merged (100.0%); first CI passes 0/0 (—); CI-fix loops/family 0.00 (median 0.00); median time to merge unknown; median time to ready unknown; revisions/family 0.00; revisions/merged PR 0.00; review batches/PR 0.00; findings/PR 0.00; post-merge follow-ups/merged PR 0.00; tokens/merged family 20,600,000 (median 20,600,000, trimmed mean 20,600,000); output tokens/merged family 110,000; cache-read tokens/merged family 19,500,000; tokens/CI-fix run unknown; median CI-fix wall unknown; next-CI green —; band-aid —; CI-fix attempts 0; CI-fix unobserved 0; band-aid measured 0; band-aid unavailable 0; CI-fix retriggers 0; CI-fix rebases 0; CI-fix no-push 0; CI-fix fallbacks 0",
+        "  treatment: 15 families (15 reached filed_work), 15 merged (100.0%); first CI passes 0/0 (—); CI-fix loops/family 0.00 (median 0.00); median time to merge unknown; median time to ready unknown; revisions/family 0.00; revisions/merged PR 0.00; review batches/PR 0.00; findings/PR 0.00; findings/review unknown; post-merge follow-ups/merged PR 0.00; tokens/merged family 20,600,000 (median 20,600,000, trimmed mean 20,600,000); output tokens/merged family 110,000; cache-read tokens/merged family 19,500,000; tokens/CI-fix run unknown; median CI-fix wall unknown; next-CI green —; band-aid —; CI-fix attempts 0; CI-fix unobserved 0; band-aid measured 0; band-aid unavailable 0; CI-fix retriggers 0; CI-fix rebases 0; CI-fix no-push 0; CI-fix fallbacks 0",
         "    affected stage filed_work runs: 15; mean tokens/run 20,600,000; median tokens/run 20,600,000; runs/qualifying family 1.00",
         "    tokens/merged family by stage: filed_work 20,600,000 (median 20,600,000)",
-        "  control: 15 families (15 reached filed_work), 15 merged (100.0%); first CI passes 0/0 (—); CI-fix loops/family 0.00 (median 0.00); median time to merge unknown; median time to ready unknown; revisions/family 0.00; revisions/merged PR 0.00; review batches/PR 0.00; findings/PR 0.00; post-merge follow-ups/merged PR 0.00; tokens/merged family 19,300,000 (median 19,300,000, trimmed mean 19,300,000); output tokens/merged family 104,000; cache-read tokens/merged family 18,300,000; tokens/CI-fix run unknown; median CI-fix wall unknown; next-CI green —; band-aid —; CI-fix attempts 0; CI-fix unobserved 0; band-aid measured 0; band-aid unavailable 0; CI-fix retriggers 0; CI-fix rebases 0; CI-fix no-push 0; CI-fix fallbacks 0",
+        "  control: 15 families (15 reached filed_work), 15 merged (100.0%); first CI passes 0/0 (—); CI-fix loops/family 0.00 (median 0.00); median time to merge unknown; median time to ready unknown; revisions/family 0.00; revisions/merged PR 0.00; review batches/PR 0.00; findings/PR 0.00; findings/review unknown; post-merge follow-ups/merged PR 0.00; tokens/merged family 19,300,000 (median 19,300,000, trimmed mean 19,300,000); output tokens/merged family 104,000; cache-read tokens/merged family 18,300,000; tokens/CI-fix run unknown; median CI-fix wall unknown; next-CI green —; band-aid —; CI-fix attempts 0; CI-fix unobserved 0; band-aid measured 0; band-aid unavailable 0; CI-fix retriggers 0; CI-fix rebases 0; CI-fix no-push 0; CI-fix fallbacks 0",
         "    affected stage filed_work runs: 15; mean tokens/run 19,300,000; median tokens/run 19,300,000; runs/qualifying family 1.00",
         "    tokens/merged family by stage: filed_work 19,300,000 (median 19,300,000)",
         "  Primary stage filed_work (treatment - control): tokens/merged family +1,300,000 (median +1,300,000)",
         "  Affected stage filed_work per run (treatment - control): mean tokens/run +1,300,000; median tokens/run +1,300,000; runs/qualifying family +0.00",
-        "  Delta (treatment - control): merge rate +0.0pp; first CI unknown; CI-fix loops/family +0.00 (median +0.00); median time to merge unknown; median time to ready unknown; revisions/family +0.00; revisions/merged PR +0.00; review batches/PR +0.00; findings/PR +0.00; post-merge follow-ups/merged PR +0.00; tokens/merged family +1,300,000 (median +1,300,000, trimmed mean +1,300,000); output tokens/merged family +6,000; cache-read tokens/merged family +1,200,000; tokens/CI-fix run unknown; median CI-fix wall unknown; next-CI green unknown; band-aid unknown",
+        "  Delta (treatment - control): merge rate +0.0pp; first CI unknown; CI-fix loops/family +0.00 (median +0.00); median time to merge unknown; median time to ready unknown; revisions/family +0.00; revisions/merged PR +0.00; review batches/PR +0.00; findings/PR +0.00; findings/review unknown; post-merge follow-ups/merged PR +0.00; tokens/merged family +1,300,000 (median +1,300,000, trimmed mean +1,300,000); output tokens/merged family +6,000; cache-read tokens/merged family +1,200,000; tokens/CI-fix run unknown; median CI-fix wall unknown; next-CI green unknown; band-aid unknown",
         "  Delta by stage, tokens/merged family: filed_work +1,300,000 (median +1,300,000)",
     ]
     .join("\n");

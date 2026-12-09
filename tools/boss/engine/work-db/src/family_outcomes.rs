@@ -515,12 +515,14 @@ fn read_family_outcomes_for_ledger(
         mut ci_remediation_execs,
         mut review_batches,
         mut findings,
+        mut accepted_reviews,
         mut followups,
         mut runs,
         mut post_merge_runs,
         mut run_experiment_matches,
         mut run_investigation_routing_qualification,
     ) = (
+        HashMap::new(),
         HashMap::new(),
         HashMap::new(),
         HashMap::new(),
@@ -596,20 +598,25 @@ fn read_family_outcomes_for_ledger(
             .map(|outcome| format!("'{outcome}'"))
             .collect::<Vec<_>>()
             .join(",");
-        findings = count_by_family(
-            conn,
-            &format!(
-                "{} SELECT roots.cycle_root_id, COALESCE(SUM(v.findings_count), 0)
+        for (aggregate, counts) in [
+            ("COALESCE(SUM(v.findings_count), 0)", &mut findings),
+            ("COUNT(*)", &mut accepted_reviews),
+        ] {
+            *counts = count_by_family(
+                conn,
+                &format!(
+                    "{} SELECT roots.cycle_root_id, {aggregate}
                  FROM roots
                  JOIN pr_family_outcomes o ON o.work_item_id = roots.cycle_root_id
                  JOIN pr_review_verdicts v ON v.work_item_id = roots.task_id
                  WHERE v.gate_outcome IN ({accepted})
                    AND (o.merged_at IS NULL OR CAST(v.created_at AS INTEGER) <= CAST(o.merged_at AS INTEGER))
                  GROUP BY roots.cycle_root_id",
-                family_cte_of_bound_roots()
-            ),
-            &ids,
-        )?;
+                    family_cte_of_bound_roots()
+                ),
+                &ids,
+            )?;
+        }
         // A post-merge verdict records the follow-up it minted; one tombstoned as an
         // orphan of a superseded verdict does not count.
         followups = count_by_family(
@@ -654,6 +661,7 @@ fn read_family_outcomes_for_ledger(
                 .revisions(revisions.remove(&root).unwrap_or(0))
                 .review_batches(review_batches.remove(&root).unwrap_or(0))
                 .findings(findings.remove(&root).unwrap_or(0))
+                .accepted_reviews(accepted_reviews.remove(&root).unwrap_or(0))
                 .followups(followups.remove(&root).unwrap_or(0))
                 .runs(runs.remove(&root).unwrap_or_default())
                 .post_merge_runs(post_merge_runs.remove(&root).unwrap_or_default())

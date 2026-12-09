@@ -75,7 +75,7 @@ pub enum Relation {
 }
 
 impl Relation {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::BuildsOn => "builds on (earlier piece)",
             Self::Enables => "enabled by this change (later piece)",
@@ -96,6 +96,8 @@ pub struct RelatedWork {
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct Project {
+    #[builder(default)]
+    pub id: String,
     pub name: String,
     pub goal: String,
     pub description: String,
@@ -110,6 +112,8 @@ pub struct Project {
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 pub struct GuideContext {
     pub root: RootTask,
+    #[builder(default)]
+    pub slim_project: bool,
     /// Oldest first. Empty for a primary change with no revisions.
     #[builder(default)]
     pub revisions: Vec<Revision>,
@@ -128,9 +132,17 @@ pub fn render_guide_context(context: &GuideContext) -> String {
 
     out.push_str("#### Original change\n\n");
     let _ = writeln!(out, "- Title: {}", one_line(&context.root.name));
-    out.push_str("- Task description:\n\n");
-    out.push_str(&quote_description(context.root.description.as_deref()));
-    out.push('\n');
+    if !context.slim_project
+        || context
+            .root
+            .description
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty())
+    {
+        out.push_str("- Task description:\n\n");
+        out.push_str(&quote_description(context.root.description.as_deref()));
+        out.push('\n');
+    }
 
     out.push_str("#### Revisions filed against this PR\n\n");
     if context.revisions.is_empty() {
@@ -161,9 +173,23 @@ pub fn render_guide_context(context: &GuideContext) -> String {
                 revision.status,
                 one_line(&revision.name)
             );
-            out.push_str(&quote_description(revision.description.as_deref()));
-            out.push('\n');
+            if !context.slim_project
+                || revision
+                    .description
+                    .as_deref()
+                    .is_some_and(|text| !text.trim().is_empty())
+            {
+                out.push_str(&quote_description(revision.description.as_deref()));
+                out.push('\n');
+            }
         }
+    }
+
+    if context.slim_project {
+        if let Some(project) = &context.project {
+            out.push_str(&crate::render_slim_project(project));
+        }
+        return out;
     }
 
     out.push_str("#### Containing project\n\n");
@@ -202,13 +228,13 @@ pub fn render_guide_context(context: &GuideContext) -> String {
 }
 
 /// Collapse whitespace so a title or goal cannot introduce structure.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Block-quote a free-form description so its own headings and lists cannot
 /// be mistaken for prompt structure, truncating it with a visible marker.
-fn quote_description(description: Option<&str>) -> String {
+pub(crate) fn quote_description(description: Option<&str>) -> String {
     let text = description.map(str::trim).filter(|text| !text.is_empty());
     let Some(text) = text else {
         return "> (no description recorded)\n".to_owned();
