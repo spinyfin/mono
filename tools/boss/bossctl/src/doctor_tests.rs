@@ -745,33 +745,81 @@ fn a_damaged_mirror_yields_recovered_events_and_reported_losses() {
 #[test]
 fn diagnose_timeline_labels_slots_with_pool_name() {
     let interactive = ev_from_json(
-        r#"{"ts_epoch_ms":1,"stage":"worker_claimed","outcome":"ok","execution_id":"e1","worker_id":"worker-29"}"#,
+        r#"{"ts_epoch_ms":1,"stage":"worker_claimed","outcome":"ok","execution_id":"e1","worker_id":"worker-29","details":{"pool":"main","execution_kind":"implementation","slot_id":57,"page":"Deck 4","spilled":false}}"#,
     );
-    let rendered = render_timeline(&[interactive], &[], 1);
+    let rendered = render_timeline(&[interactive.clone()], &[], 1);
     assert!(
-        rendered.contains("pool:      interactive (slot 57)"),
-        "upper-main slot 57 must show as interactive:\n{rendered}"
+        rendered.contains("slot:      57 (interactive pool)"),
+        "upper-main slot 57 must show its physical pool:\n{rendered}"
     );
+    assert!(rendered.contains(r#""slot_id":57"#), "{rendered}");
+    assert!(rendered.contains(r#""pool":"main""#), "{rendered}");
+    assert!(rendered.contains(r#""execution_kind":"implementation""#), "{rendered}");
+    assert!(rendered.contains(r#""spilled":false"#), "{rendered}");
     assert!(!rendered.contains("Deck"), "{rendered}");
     assert!(!rendered.contains("Bridge Crew"), "{rendered}");
     assert!(!rendered.contains("Lower Decks"), "{rendered}");
-    assert!(!rendered.contains("page:"), "{rendered}");
+    assert!(!rendered.contains("page"), "{rendered}");
+
+    let evidence = evidence_line(&interactive);
+    assert!(evidence.contains(r#""slot_id":57"#), "{evidence}");
+    assert!(evidence.contains(r#""pool":"main""#), "{evidence}");
+    assert!(evidence.contains(r#""execution_kind":"implementation""#), "{evidence}");
+    assert!(!evidence.contains("Deck"), "{evidence}");
+    assert!(!evidence.contains("Bridge Crew"), "{evidence}");
+    assert!(!evidence.contains("Lower Decks"), "{evidence}");
+    assert!(!evidence.contains("page"), "{evidence}");
+
+    let lower_slots = [
+        ev_from_json(
+            r#"{"ts_epoch_ms":2,"stage":"spawn","outcome":"ok","execution_id":"e1","worker_id":"worker-1","details":{"run_id":"r1","slot_id":1,"page":"Bridge Crew"}}"#,
+        ),
+        ev_from_json(
+            r#"{"ts_epoch_ms":3,"stage":"spawn","outcome":"ok","execution_id":"e1","worker_id":"worker-9","details":{"run_id":"r2","slot_id":9,"page":"Lower Decks"}}"#,
+        ),
+    ];
+    let rendered_lower = render_timeline(&lower_slots, &[], 3);
+    assert!(
+        rendered_lower.contains("slot:      1 (interactive pool)"),
+        "{rendered_lower}"
+    );
+    assert!(
+        rendered_lower.contains("slot:      9 (interactive pool)"),
+        "{rendered_lower}"
+    );
+    assert!(rendered_lower.contains(r#""run_id":"r1""#), "{rendered_lower}");
+    assert!(rendered_lower.contains(r#""run_id":"r2""#), "{rendered_lower}");
+    assert!(!rendered_lower.contains("Bridge Crew"), "{rendered_lower}");
+    assert!(!rendered_lower.contains("Lower Decks"), "{rendered_lower}");
+    assert!(!rendered_lower.contains("page"), "{rendered_lower}");
+
+    let page_only = ev_from_json(
+        r#"{"ts_epoch_ms":4,"stage":"spawn","outcome":"ok","execution_id":"e1","worker_id":"worker-1","details":{"page":"Bridge Crew"}}"#,
+    );
+    let rendered_page_only = render_timeline(&[page_only.clone()], &[], 4);
+    assert!(!rendered_page_only.contains("details:"), "{rendered_page_only}");
+    assert!(
+        !evidence_line(&page_only).contains("details="),
+        "{}",
+        evidence_line(&page_only)
+    );
 
     let automation = ev_from_json(
-        r#"{"ts_epoch_ms":1,"stage":"worker_claimed","outcome":"ok","execution_id":"e1","worker_id":"auto-worker-1"}"#,
+        r#"{"ts_epoch_ms":1,"stage":"worker_claimed","outcome":"ok","execution_id":"e1","worker_id":"auto-worker-1","details":{"pool":"automation","slot_id":17,"page":null,"spilled":false}}"#,
     );
     let rendered = render_timeline(&[automation], &[], 1);
     assert!(
-        rendered.contains("pool:      automation (slot 17)"),
+        rendered.contains("slot:      17 (automation pool)"),
         "automation home-pool slot:\n{rendered}"
     );
+    assert!(!rendered.contains("page"), "{rendered}");
 
     let review = ev_from_json(
         r#"{"ts_epoch_ms":1,"stage":"worker_claimed","outcome":"ok","execution_id":"e1","worker_id":"review-1"}"#,
     );
     let rendered = render_timeline(&[review], &[], 1);
     assert!(
-        rendered.contains("pool:      review (slot 25)"),
+        rendered.contains("slot:      25 (review pool)"),
         "review home-pool slot:\n{rendered}"
     );
 }

@@ -10,6 +10,7 @@
 //! last non-`stage_stalled` event; never gate on frozen
 //! `stage_stalled.details.elapsed_in_stage_ms`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
@@ -341,6 +342,26 @@ pub(crate) fn work_item_of(event: &DispatchEvent) -> Option<String> {
     event.work_item_id.clone()
 }
 
+/// Return a display-only view of `event.details` without the persisted `page`
+/// key so human-facing output shows slot/pool fields while keeping stored JSON
+/// records unchanged.
+fn details_for_display(details: &Value) -> Option<Cow<'_, Value>> {
+    if details.is_null() {
+        return None;
+    }
+    if let Some(obj) = details.as_object()
+        && obj.contains_key("page")
+    {
+        let mut filtered = obj.clone();
+        filtered.remove("page");
+        if filtered.is_empty() {
+            return None;
+        }
+        return Some(Cow::Owned(Value::Object(filtered)));
+    }
+    Some(Cow::Borrowed(details))
+}
+
 pub(crate) fn evidence_line(event: &DispatchEvent) -> String {
     let mut line = format!(
         "ts={} stage={}/{} exec={}",
@@ -354,8 +375,8 @@ pub(crate) fn evidence_line(event: &DispatchEvent) -> String {
         };
         line.push_str(&format!(" error={clipped}"));
     }
-    if !event.details.is_null()
-        && let Ok(text) = serde_json::to_string(&event.details)
+    if let Some(details) = details_for_display(&event.details)
+        && let Ok(text) = serde_json::to_string(details.as_ref())
     {
         let clipped = if text.len() > 200 {
             format!("{}…", &text[..200])
@@ -2329,14 +2350,14 @@ fn write_timeline_event(out: &mut String, event: &DispatchEvent, stage_duration_
         "  {}  {}/{}  +{}ms  worker={}",
         event.ts_epoch_ms, event.stage, event.outcome, stage_duration_ms, worker,
     );
-    // Decode the claimed slot and pool from the worker id so a failure on
-    // interactive slot 57 is distinguishable from automation/review without
-    // the retired page names. Remote virtual slots resolve as `remote`.
+    // Decode the claimed slot and its physical pool from the worker id so
+    // interactive, automation, review, and progression slots can be told
+    // apart; remote virtual slots resolve as `remote`.
     if let Some(worker_id) = &event.worker_id
         && let Some(slot) = boss_execution_contracts::slot_id_from_worker_id(worker_id)
     {
         let _ = match boss_execution_contracts::worker_pool_display_label(slot) {
-            Some(pool) => writeln!(out, "    pool:      {pool} (slot {slot})"),
+            Some(pool) => writeln!(out, "    slot:      {slot} ({pool} pool)"),
             None => writeln!(out, "    slot:      {slot}"),
         };
     }
@@ -2349,8 +2370,8 @@ fn write_timeline_event(out: &mut String, event: &DispatchEvent, stage_duration_
     if let Some(err) = &event.error_message {
         let _ = writeln!(out, "    error:     {err}");
     }
-    if !event.details.is_null() {
-        let _ = match serde_json::to_string(&event.details) {
+    if let Some(details) = details_for_display(&event.details) {
+        let _ = match serde_json::to_string(details.as_ref()) {
             Ok(text) => writeln!(out, "    details:   {text}"),
             Err(_) => writeln!(out, "    details:   <unserializable>"),
         };

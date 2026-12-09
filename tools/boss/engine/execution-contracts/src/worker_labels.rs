@@ -5,13 +5,13 @@ use boss_protocol::worker_identity::{WorkerSlotIdentity, WorkerSlotPool};
 
 use crate::{MAX_WORKER_POOL_SIZE, WORKER_PAGE_SIZE};
 
-/// Historical page name stored in `dispatch.jsonl` `page` details for an
-/// interactive/main-pool `slot_id`, or `None` for slots outside that pool
-/// (automation, review, progression, or remote virtual slots). The values
-/// are the retired page names (page 0 "Bridge Crew", page 1 "Lower Decks",
-/// later pages "Deck N") so already-written JSON keeps a stable spelling.
-/// `bossctl dispatch diagnose` does not print this; it uses
-/// [`worker_pool_display_label`] (pool name plus slot number).
+/// Page name stored in `dispatch.jsonl` `page` details for an
+/// interactive/main-pool `slot_id` (page 0 `"Bridge Crew"`, page 1
+/// `"Lower Decks"`, later pages `"Deck N"`), or `None` for slots outside
+/// that pool (automation, review, progression, or remote virtual slots).
+/// Kept for stable JSON spelling in `dispatch.jsonl`; `bossctl dispatch
+/// diagnose` omits the `page` field from rendered details and uses
+/// [`worker_pool_display_label`] instead.
 pub fn worker_page_label(slot_id: u8) -> Option<String> {
     let identity = WorkerSlotIdentity::from_legacy_slot(slot_id)?;
     if identity.pool != WorkerSlotPool::Local(DispatchPool::Main) {
@@ -30,8 +30,8 @@ pub fn worker_page_label(slot_id: u8) -> Option<String> {
 
 /// User-facing pool name for a legacy slot (`"interactive"`, `"automation"`,
 /// `"review"`, `"progression"`, or `"remote"`). Used by
-/// `bossctl dispatch diagnose` so a failure on slot 57 reads as an
-/// interactive-pool slot rather than a retired page name.
+/// `bossctl dispatch diagnose` to label each slot with its physical pool
+/// (including upper interactive slots 45–60 and remote virtual slots).
 pub fn worker_pool_display_label(slot_id: u8) -> Option<&'static str> {
     let identity = WorkerSlotIdentity::from_legacy_slot(slot_id)?;
     Some(match identity.pool {
