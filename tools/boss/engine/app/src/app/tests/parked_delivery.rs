@@ -207,6 +207,14 @@ async fn a_parked_codex_write_that_starts_no_turn_is_a_failed_delivery() {
         ),
         "the ladder must learn the nudge was not delivered",
     );
+
+    // The failure is final: the delivery deadline passing later must keep the
+    // pane diagnostics and file nothing more.
+    tokio::time::sleep(crate::app::probe_deadline::PROBE_MAX_DELIVERY_LIFETIME + Duration::from_secs(1)).await;
+    let expired_record = server_state.probe_record(&probe_id).unwrap();
+    assert_eq!(expired_record.state, ProbeDeliveryState::Unconfirmed);
+    assert_eq!(expired_record.detail.as_deref(), Some(detail.as_str()));
+    assert_eq!(undelivered_probe_attentions(&server_state, &run_id).len(), 1);
 }
 
 /// Return pressed again is what delivers a write whose first Return was

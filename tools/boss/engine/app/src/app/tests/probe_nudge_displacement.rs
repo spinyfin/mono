@@ -200,6 +200,86 @@ fn assert_execution_live(server_state: &ServerState, run_id: &str, what: &str) {
     assert!(status.is_live(), "{what}: execution is {status:?}");
 }
 
+/// A nudge still buffered in the CLI's input queue when an interrupting probe
+/// displaces it settles `Unconfirmed`. The ladder must read that as a
+/// displacement, however often it happens, not as a failed delivery.
+#[tokio::test(start_paused = true)]
+async fn displaced_buffered_nudges_are_not_charged_as_delivery_failures() {
+    let (server_state, _dir) = test_server_state_with_overrides(ServerStateOverrides {
+        pr_detector: Some(no_pr_detector()),
+        ..Default::default()
+    });
+    let product = boss_engine_runtime::test_support::create_test_product_with_repo(
+        &server_state.work_db,
+        "displaced-buffered-nudge-product",
+        Some("git@github.com:spinyfin/mono.git"),
+    );
+    let chore = boss_engine_runtime::test_support::create_test_chore_manual(
+        &server_state.work_db,
+        product.id.clone(),
+        "Implement feature while being redirected",
+    );
+    let run_id = server_state
+        .work_db
+        .request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
+        .unwrap()
+        .id;
+    let workspace = tempfile::tempdir().unwrap();
+    server_state
+        .work_db
+        .start_execution_run(
+            &run_id,
+            "worker-5",
+            "mono",
+            "lease-1",
+            "ws-1",
+            workspace.path().to_str().unwrap(),
+        )
+        .unwrap();
+    register_idle_worker(&server_state, &run_id, 5);
+    let runner = install_live_tmux_delivery(&server_state, &run_id, 5, "boss-5");
+    server_state.set_tmux_override_for_test(tmux_stub::tmux_with_runner(runner));
+
+    let first_stop = server_state.completion_handler.on_stop(&run_id).await;
+    assert!(matches!(first_stop, StopOutcome::AwaitingInput), "{first_stop:?}");
+    dispatch_probe_on_stop(&server_state, &completed_stop(&run_id)).await;
+
+    // One round more than the delivery-failure limit.
+    for round in 1..=4 {
+        for _ in 0..200 {
+            if server_state.in_flight_probe_id(&run_id).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let nudge = server_state.in_flight_probe_id(&run_id).expect("nudge written");
+        server_state.set_probe_lifecycle(&nudge, ProbeDeliveryState::Buffered);
+
+        let urgent = server_state.queue_probe_resolving_worker_signal(run_id.clone(), "redirect".into(), false, true);
+        server_state
+            .try_reserve_specific_probe_for_delivery(&run_id, &urgent, None, 0)
+            .expect("an interrupting probe displaces a buffered nudge");
+        assert_eq!(
+            server_state.settle_interrupted_probe_reply(&run_id, &urgent),
+            std::slice::from_ref(&nudge)
+        );
+        assert_eq!(
+            server_state.probe_lifecycle_state(&nudge),
+            Some(ProbeDeliveryState::Unconfirmed),
+        );
+        // The redirecting probe's own turn completes.
+        server_state.set_probe_lifecycle(&urgent, ProbeDeliveryState::Replied);
+        server_state.take_in_flight_probe(&run_id);
+
+        let outcome = server_state.completion_handler.recheck_background_nudge(&run_id).await;
+        assert!(
+            matches!(outcome, Some(StopOutcome::AwaitingInput)),
+            "round {round}: expected the nudge to be re-delivered, got {outcome:?}",
+        );
+        assert_execution_live(&server_state, &run_id, &format!("round {round}"));
+    }
+}
+
 /// When the interrupted turn's own `Stop` reaches the engine, relative to the
 /// interrupting probe being written into the pane.
 #[derive(Clone, Copy, Debug)]

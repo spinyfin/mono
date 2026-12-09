@@ -248,11 +248,16 @@ impl ProbeQueuer for ServerStateProbeQueuer {
             // short, which says nothing against its pane: a boundary is
             // coming, and failing a working worker for it would be wrong.
             ProbeDeliveryState::Dropped | ProbeDeliveryState::InterruptFailed => NudgeDelivery::Withdrawn { nudge_id },
-            ProbeDeliveryState::Orphaned if record.displaced_by_probe.is_some() => NudgeDelivery::Displaced {
-                nudge_id,
-                was_submitted: record.submitted == Some(true) && record.resumed == Some(ProbeResumeEvidence::Confirmed),
-                by_probe_id: record.displaced_by_probe.unwrap_or_default(),
-            },
+            // A displaced nudge settles `Orphaned`, or `Unconfirmed` when its
+            // text was still buffered. Neither is a delivery failure.
+            ProbeDeliveryState::Unconfirmed | ProbeDeliveryState::Orphaned if record.displaced_by_probe.is_some() => {
+                NudgeDelivery::Displaced {
+                    nudge_id,
+                    was_submitted: record.submitted == Some(true)
+                        && record.resumed == Some(ProbeResumeEvidence::Confirmed),
+                    by_probe_id: record.displaced_by_probe.unwrap_or_default(),
+                }
+            }
             ProbeDeliveryState::Unconfirmed
             | ProbeDeliveryState::Abandoned
             | ProbeDeliveryState::Orphaned
@@ -605,6 +610,11 @@ pub(super) struct ProbeRecord {
     /// probe, the displacing probe id. Distinguishes engine-initiated
     /// displacement from an unreachable pane in [`ServerStateProbeQueuer::nudge_delivery`].
     pub(super) displaced_by_probe: Option<String>,
+    /// A settle path recorded `Unconfirmed` as this probe's final outcome and
+    /// gave up its claim, so the delivery deadline has nothing left to expire.
+    /// An `Unconfirmed` probe without this is still awaiting receipt.
+    #[builder(default)]
+    pub(super) settled_unconfirmed: bool,
     /// Current delivery deadline (refreshed when reserved after waiting behind
     /// another in-flight probe, bounded by `max_deadline`).
     pub(super) deadline: Option<tokio::time::Instant>,
@@ -768,6 +778,7 @@ impl ServerState {
                 } else {
                     ProbeDeliveryState::Unconfirmed
                 };
+                record.settled_unconfirmed = !confirmed;
                 record.submitted = Some(true);
                 record.resumed = Some(if confirmed {
                     ProbeResumeEvidence::Confirmed
@@ -2214,6 +2225,7 @@ impl ServerState {
                     format!("reply turn interrupted by probe {probe_id}")
                 });
                 record.displaced_by_probe = Some(probe_id.to_owned());
+                record.settled_unconfirmed = was_buffered;
                 ids.push(reply.probe_id);
             }
             previous = reply.previous_reply.take();
