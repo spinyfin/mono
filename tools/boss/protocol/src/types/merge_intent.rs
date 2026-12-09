@@ -110,7 +110,7 @@ impl MergeRepairReview {
     pub fn is_valid(&self) -> bool {
         compact_review_text(&self.summary, 180)
             && !self.summary.contains([';', ':'])
-            && self.summary.split_terminator(['.', '!', '?']).count() <= 1
+            && summary_sentence_count(&self.summary) <= 1
             && self.items.iter().all(|item| {
                 !item.file.is_empty()
                     && item.file.chars().count() <= 512
@@ -118,6 +118,21 @@ impl MergeRepairReview {
                     && compact_review_text(&item.description, 140)
             })
     }
+}
+
+fn summary_sentence_count(text: &str) -> usize {
+    let mut quoted = false;
+    let mut ends = 0;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '`' {
+            quoted = !quoted;
+        }
+        if !quoted && matches!(ch, '.' | '!' | '?') && chars.peek().is_some_and(|next| next.is_whitespace()) {
+            ends += 1;
+        }
+    }
+    ends + usize::from(!text.trim().is_empty())
 }
 
 fn compact_review_text(text: &str, limit: usize) -> bool {

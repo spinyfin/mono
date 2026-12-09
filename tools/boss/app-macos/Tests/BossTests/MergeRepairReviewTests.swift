@@ -5,6 +5,24 @@ import XCTest
 
 @MainActor
 final class MergeRepairReviewTests: XCTestCase {
+    func testDetailWindowIsIndependentOfTransientBoardPopover() throws {
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentViewController = NSHostingController(rootView: WorkCardStatusPopoverContent(
+            status: BossMergeRepairCapture.status(count: 20)
+        ))
+        let detail = MergeRepairReviewWindow.makeWindow(review: BossMergeRepairCapture.review(count: 20))
+        defer { detail.close() }
+        popover.close()
+        popover.contentViewController = nil
+        XCTAssertNotNil(detail.contentViewController)
+        XCTAssertNil(detail.sheetParent)
+        XCTAssertNil(detail.parent)
+        XCTAssertFalse(detail.isReleasedWhenClosed)
+        XCTAssertEqual(detail.title, "Merge review details")
+        XCTAssertEqual(detail.tabbingMode, .disallowed)
+    }
+
     func testEnginePayloadCarriesItemsAndKeepsRawTextOutOfPopoverProse() throws {
         let review = try XCTUnwrap(WorkMergePopoverStatus.parse([
             "summary": "Merge: review needed", "detail": "The conflict fix needs review.", "tone": "attention",
@@ -16,7 +34,7 @@ final class MergeRepairReviewTests: XCTestCase {
         XCTAssertEqual(review.detail, "The AFTER patch contains raw model evidence.")
         for count in [1, 5, 20] {
             let status = BossMergeRepairCapture.status(count: count)
-            XCTAssertEqual(status.detail, "")
+            XCTAssertTrue(status.detail.contains("Review these changes, then request the merge again."))
             XCTAssertNil(status.findingSummary)
             XCTAssertTrue(status.findingDetails.isEmpty)
             XCTAssertEqual(status.repairReview?.visibleItems.count, min(5, count))

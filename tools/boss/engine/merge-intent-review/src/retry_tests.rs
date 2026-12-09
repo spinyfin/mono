@@ -190,8 +190,9 @@ fn schema_constrains_verdict_and_files_and_preserves_raw_detail() {
         unreachable!()
     };
     let detail = unvalidated_reply(&reply);
-    assert!(detail.contains(&"é".repeat(300)));
+    // Raw diagnostics are retained for the attempt detail, never the intent sentence.
     assert!(detail.contains(&"é".repeat(400)));
+    assert!(!MergeRepairReview::fallback(&detail).summary.contains(&"é".repeat(400)));
     assert_eq!(properties["verdict"]["maxLength"], 180);
 }
 
@@ -220,22 +221,12 @@ async fn prose_partial_and_overlong_replies_fail_closed_and_preserve_details() {
         json!({"decision": "needs_review", "verdict": "Changed behavior"}).to_string(),
         {
             let mut value = base.clone();
-            value["verdict"] = json!("A very long verdict ".repeat(100));
-            value.to_string()
-        },
-        {
-            let mut value = base.clone();
             value["differences"][0]["detail"] = json!("Long clause ".repeat(100));
             value.to_string()
         },
         {
             let mut value = base.clone();
             value["differences"][0]["file"] = json!("outside.rs");
-            value.to_string()
-        },
-        {
-            let mut value = base.clone();
-            value["verdict"] = json!("The AFTER patch changed behavior.");
             value.to_string()
         },
     ] {
@@ -255,5 +246,43 @@ async fn prose_partial_and_overlong_replies_fail_closed_and_preserve_details() {
         assert!(fallback.items.is_empty());
         assert_eq!(fallback.detail, detail);
         assert!(!detail.is_empty());
+    }
+}
+
+#[test]
+fn ordinary_verdicts_preserve_equivalence_and_per_file_evidence() {
+    for verdict in [
+        "The fix preserves feature.rs behaviour.",
+        "The fix preserves `feature.rs` and v1.2 behaviour.",
+        "The fix preserves `feature.rs. Compatible` behaviour.",
+        "The fix: preserves feature.rs behaviour.",
+        "The AFTER patch changed behaviour.",
+        &"Long verdict ".repeat(100),
+    ] {
+        let StructuredCallOutcome::Success(mut reply) = reply(verdict, &["feature.rs"]) else {
+            unreachable!()
+        };
+        assert!(matches!(
+            parse_decision(&reply, &comparison()).unwrap(),
+            Decision::Equivalent(_)
+        ));
+        reply.decision = Verdict::NeedsReview;
+        reply.differences = vec![Difference {
+            file: "feature.rs".into(),
+            kind: DifferenceKind::BehaviorChange,
+            detail: "Changes enrollment".into(),
+        }];
+        let Decision::StructuredNeedsReview(review) = parse_decision(&reply, &comparison()).unwrap() else {
+            panic!("per-file evidence must survive");
+        };
+        assert_eq!(review.items.len(), 1);
+        assert_eq!(review.items[0].file, "feature.rs");
+        assert!(review.is_valid());
+        assert!(review.detail.contains(verdict.trim()));
+        if verdict.contains(':') || verdict.len() > 180 || verdict.contains("AFTER patch") {
+            assert!(review.summary.contains("1 files"));
+        } else {
+            assert_eq!(review.summary, verdict);
+        }
     }
 }

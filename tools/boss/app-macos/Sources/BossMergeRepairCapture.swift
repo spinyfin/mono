@@ -24,7 +24,7 @@ enum BossMergeRepairCapture {
                             deletedAt: nil, createdAt: "", updatedAt: "")
         let review = review(count: count, oversized: oversized)
         task.mergePopoverStatus = WorkMergePopoverStatus(
-            repairReview: review, summary: "Merge: review needed", detail: review.summary, tone: "attention"
+            repairReview: review, summary: "Merge: review needed", detail: review.summary + "\nReview these changes, then request the merge again.", tone: "attention"
         )
         return WorkCardStatus.build(task: task, context: WorkCardSnapshotContext(column: .review)).first { $0.id == .merge }!
     }

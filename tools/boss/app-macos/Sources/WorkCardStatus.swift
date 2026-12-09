@@ -578,7 +578,7 @@ struct WorkCardStatus: Equatable, Identifiable {
             default: .neutral
             }
             var result = Self(id: .merge, tone: tone, symbol: symbol,
-                              summary: status.summary, detail: status.repairReview == nil ? status.detail : "",
+                              summary: status.summary, detail: status.detail,
                               repairReview: status.repairReview, link: pr)
             let queue = MergeQueueDetail.parse(task.mergeQueueDetail)
             if (task.mergeQueueState == "queued" || task.mergeQueueState == "auto_merge_enabled"

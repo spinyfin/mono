@@ -358,7 +358,7 @@ impl WorkDb {
             &MergeIntentEnd {
                 status: boss_protocol::MERGE_INTENT_NEEDS_REVIEW,
                 reason: boss_protocol::MERGE_INTENT_REASON_NO_DECISION,
-                detail: Some(format!("Review before merging: {}", review.detail)),
+                detail: Some(format!("Review before merging: {}", review.summary)),
                 decided_head_sha: Some(head.to_owned()),
             },
         )?;

@@ -282,7 +282,10 @@ fn merge_review_preserves_full_finding_and_removes_presentation_prefixes() {
     );
     let result = resolve(&task, None);
     assert_eq!(result.summary, "Merge: review needed");
-    assert_eq!(result.detail, "The conflict fix needs your review before merging.");
+    assert_eq!(
+        result.detail,
+        "The conflict fix needs your review before merging.\nReview these changes, then request the merge again."
+    );
     let review = result.repair_review.as_ref().unwrap();
     assert!(review.items.is_empty());
     assert_eq!(review.detail, finding.trim());
@@ -650,14 +653,29 @@ fn persisted_review_payload_is_bound_to_the_reviewed_head() {
                 description: "Allows previously rejected requests".into(),
             })
             .collect(),
-        detail: "Full before/after comparison".into(),
+        detail: "é".repeat(4000),
     };
     db.end_merge_intent_after_structured_review("request", "repaired", &review)
         .unwrap();
+    let stored: String = db
+        .connect()
+        .unwrap()
+        .query_row("SELECT detail FROM merge_intents WHERE id = ?1", ["request"], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(stored, format!("Review before merging: {}", review.summary));
+    assert!(!stored.contains(&"é".repeat(400)));
     let mut tasks = vec![task];
     attach(&db.connect().unwrap(), &mut tasks, &mut [], &HashMap::new());
     let payload = serde_json::to_value(tasks[0].merge_popover_status.as_ref().unwrap()).unwrap();
-    assert_eq!(payload["detail"], review.summary);
+    assert_eq!(
+        payload["detail"],
+        format!(
+            "{}\nReview these changes, then request the merge again.",
+            review.summary
+        )
+    );
     assert_eq!(payload["repair_review"]["items"].as_array().unwrap().len(), 20);
     assert_eq!(payload["repair_review"]["items"][0]["file"], "src/feature_0.rs");
     assert_eq!(payload["repair_review"]["detail"], review.detail);
@@ -696,6 +714,29 @@ fn unclassified_review_does_not_claim_a_conflict_fix() {
     let detail = "The branch changed outside the automatic repair.";
     intent(&mut task, "needs_review", Some(detail));
     let result = resolve(&task, None);
-    assert_eq!(result.detail, "The latest changes need your review before merging.");
+    assert_eq!(
+        result.detail,
+        "The latest changes need your review before merging.\nReview these changes, then request the merge again."
+    );
     assert_eq!(result.repair_review.unwrap().detail, detail);
+}
+
+#[test]
+fn unspecified_review_again_cause_is_neutral_and_actionable() {
+    let mut task = card();
+    intent(
+        &mut task,
+        "needs_review",
+        Some("Review before merging again: an automatic CI fix changed the PR"),
+    );
+    let result = resolve(&task, None);
+    assert_eq!(
+        result.repair_review.unwrap().summary,
+        "The latest changes need your review before merging."
+    );
+    assert!(
+        result
+            .detail
+            .contains("Review these changes, then request the merge again.")
+    );
 }

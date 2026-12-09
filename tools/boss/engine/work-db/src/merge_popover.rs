@@ -27,8 +27,7 @@ pub(crate) fn attach(
             if status.repair_review.is_some()
                 && let Some(review) = card.merge_intent.as_ref().and_then(|i| reviews.get(&i.id))
             {
-                status.detail = review.summary.clone();
-                status.repair_review = Some(review.clone());
+                status = review_status(review.clone());
             }
             status
         });
@@ -81,7 +80,10 @@ fn repair_review_status(raw: &str) -> MergePopoverStatus {
 fn review_status(review: boss_protocol::MergeRepairReview) -> MergePopoverStatus {
     MergePopoverStatus {
         summary: "Merge: review needed".into(),
-        detail: review.summary.clone(),
+        detail: format!(
+            "{}\nReview these changes, then request the merge again.",
+            review.summary
+        ),
         tone: "attention".into(),
         repair_review: Some(review),
     }
@@ -668,7 +670,9 @@ fn resolve_needs_review_detail(task: &Task, raw: &str) -> MergePopoverStatus {
                     .into(),
             );
         }
-        return repair_review_status(rest);
+        let mut review = boss_protocol::MergeRepairReview::fallback(rest.trim());
+        review.summary = "The latest changes need your review before merging.".into();
+        return review_status(review);
     }
     if let Some(rest) = text.strip_prefix("Review before merging:") {
         let lower = rest.to_ascii_lowercase();

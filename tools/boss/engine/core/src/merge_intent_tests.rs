@@ -1729,7 +1729,7 @@ async fn skipped_ai_review_defers_to_the_semantic_review_decision() {
     assert_eq!(shown.decided_head_sha.as_deref(), Some(FIXED));
     assert_eq!(
         shown.detail.as_deref(),
-        Some("Review before merging: src/feature.rs: changes enrollment")
+        Some("Review before merging: The conflict fix needs your review before merging.")
     );
     let (class, detail): (Option<String>, String) =
         f.db.connect()
@@ -2070,7 +2070,22 @@ async fn a_conflict_fix_that_changes_authored_lines_needs_review_naming_files() 
     assert!(f.github.merges().is_empty());
     let shown = f.on_card().unwrap();
     assert_eq!(shown.status, MERGE_INTENT_NEEDS_REVIEW);
-    let detail = shown.detail.unwrap();
+    assert_eq!(
+        shown.detail.as_deref(),
+        Some("Review before merging: The conflict fix needs your review before merging.")
+    );
+    let stored: String =
+        f.db.connect()
+            .unwrap()
+            .query_row(
+                "SELECT detail FROM merge_intent_review_attempts WHERE intent_id = ?1 AND head_sha = ?2",
+                rusqlite::params![shown.id, FIXED],
+                |row| row.get(0),
+            )
+            .unwrap();
+    let detail = serde_json::from_str::<boss_protocol::MergeRepairReview>(&stored)
+        .unwrap()
+        .detail;
     assert!(detail.contains("src/feature.rs"), "{detail}");
     assert!(detail.contains("Enrolls every driver"), "{detail}");
 }
@@ -2365,7 +2380,10 @@ async fn semantic_review_ends_definitive_failures_and_remembers_exact_head_appro
                 assert!(f.github.merges().is_empty());
                 assert!(f.standing().is_none());
                 let shown = f.on_card().unwrap();
-                assert!(shown.detail.unwrap().contains(&finding.detail));
+                assert_eq!(
+                    shown.detail.as_deref(),
+                    Some(format!("Review before merging: {}", finding.summary).as_str())
+                );
                 let stored: String =
                     f.db.connect()
                         .unwrap()
@@ -2384,7 +2402,26 @@ async fn semantic_review_ends_definitive_failures_and_remembers_exact_head_appro
             Decision::NeedsReview(detail) => {
                 assert!(f.github.merges().is_empty());
                 assert!(f.standing().is_none());
-                assert!(f.on_card().unwrap().detail.unwrap().contains(&detail));
+                let shown = f.on_card().unwrap();
+                assert_eq!(
+                    shown.detail.as_deref(),
+                    Some("Review before merging: The conflict fix needs your review before merging.")
+                );
+                let stored: String =
+                    f.db.connect()
+                        .unwrap()
+                        .query_row(
+                            "SELECT detail FROM merge_intent_review_attempts WHERE intent_id = ?1 AND head_sha = ?2",
+                            rusqlite::params![shown.id, FIXED],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                assert_eq!(
+                    serde_json::from_str::<boss_protocol::MergeRepairReview>(&stored)
+                        .unwrap()
+                        .detail,
+                    detail
+                );
                 settle(&f.db, &f.candidate, &f.github, &review).await.unwrap();
             }
         }

@@ -32,13 +32,13 @@ struct WorkMergeRepairReview: Hashable {
 
 struct MergeRepairReviewContent: View {
     let review: WorkMergeRepairReview
-    @State private var showingFullDetails = false
+    let explanation: String
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(review.summary)
+            Text(explanation)
                 .font(.callout)
-                .lineLimit(4)
+                .lineLimit(6)
                 .fixedSize(horizontal: false, vertical: true)
             ForEach(Array(review.visibleItems.enumerated()), id: \.offset) { _, item in
                 HStack(alignment: .top, spacing: 6) {
@@ -54,12 +54,9 @@ struct MergeRepairReviewContent: View {
             if review.remainingCount > 0 {
                 Text("and \(review.remainingCount) more").font(.caption).foregroundStyle(.secondary)
             }
-            Button("View full details") { showingFullDetails = true }
+            Button("View full details") { MergeRepairReviewWindow.show(review: review) }
                 .buttonStyle(.link)
                 .font(.caption)
-                .sheet(isPresented: $showingFullDetails) {
-                    MergeRepairReviewDetail(review: review)
-                }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -67,11 +64,11 @@ struct MergeRepairReviewContent: View {
 
 private struct MergeRepairReviewDetail: View {
     let review: WorkMergeRepairReview
-    @Environment(\.dismiss) private var dismiss
+    let close: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Conflict fix review").font(.headline)
+            Text("Merge review details").font(.headline)
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(review.summary).font(.callout)
@@ -84,9 +81,36 @@ private struct MergeRepairReviewDetail: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            HStack { Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.defaultAction) }
+            HStack { Spacer(); Button("Done") { close() }.keyboardShortcut(.defaultAction) }
         }
         .padding(20)
         .frame(width: 640, height: 500)
+    }
+}
+
+@MainActor
+enum MergeRepairReviewWindow {
+    private(set) static var window: NSWindow?
+
+    static func makeWindow(review: WorkMergeRepairReview) -> NSWindow {
+        let detailWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 680, height: 540),
+            styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false
+        )
+        detailWindow.isReleasedWhenClosed = false
+        detailWindow.title = "Merge review details"
+        SecondaryWindowConfiguration.apply(to: detailWindow)
+        detailWindow.contentViewController = NSHostingController(rootView: MergeRepairReviewDetail(review: review) { [weak detailWindow] in
+            detailWindow?.close()
+        })
+        return detailWindow
+    }
+
+    static func show(review: WorkMergeRepairReview) {
+        window?.close()
+        let detailWindow = makeWindow(review: review)
+        window = detailWindow
+        detailWindow.center()
+        detailWindow.makeKeyAndOrderFront(nil)
     }
 }
