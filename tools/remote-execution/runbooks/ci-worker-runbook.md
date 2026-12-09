@@ -250,7 +250,7 @@ Common to every Linux host:
 
 - [ ] Give the built-in network port an IPv4 address {#c12 who=at-mac hosts=linux}
 
-  Do this at the console while the installer connection still works. Replace the interface and MAC placeholders using `ip -br link`; configure the built-in wired port before removing Wi-Fi or a USB adapter. `netplan set` replaces an existing value as well as adding a missing one. Removing Wi-Fi configuration is deliberate on these dedicated workers. If there are other definitions matching this same Ethernet MAC, resolve them at the console before applying.
+  Do this at the console while the installer connection still works. Replace the interface and MAC placeholders using `ip -br link`. This adds the built-in wired port, matched by its MAC, next to whatever the installer configured; it does not remove the installer's Wi-Fi or adapter entry (C20 does that, only after wired reachability is verified). `optional: true` stops boot from waiting for a lease on this port when the cable is unplugged. `netplan set` replaces an existing value as well as adding a missing one. If other definitions match this same Ethernet MAC, resolve them at the console before applying.
 
   ```sh
   ip -br link
@@ -258,17 +258,31 @@ Common to every Linux host:
   MAC='<wired-MAC-address>'
   sudo netplan set "network.ethernets.$IFACE.match.macaddress=$MAC"
   sudo netplan set "network.ethernets.$IFACE.dhcp4=true"
-  sudo netplan set 'network.wifis=null'
-  sudo netplan generate && sudo netplan apply
-  for link in /sys/class/net/*; do
-    if [ -d "$link/wireless" ]; then sudo ip link set "${link##*/}" down; fi
-  done
-  sudo netplan get
+  sudo netplan set "network.ethernets.$IFACE.optional=true"
+  sudo netplan generate
+  ```
+
+  Apply it so a mistake rolls back. At the console, `netplan try` reverts on its own unless you press Enter within the timeout:
+
+  ```sh
+  sudo netplan try --timeout 120
+  ```
+
+  If you are applying over SSH instead, schedule the apply so the SSH reply returns before the network changes (there is no rollback, so keep the console reachable):
+
+  ```sh
+  sudo systemd-run --on-active=2 --unit=ci-netplan-apply netplan apply
+  ```
+
+  Print the resulting entry and addresses:
+
+  ```sh
+  sudo netplan get "ethernets.$IFACE"
   ip -br -4 addr
   ip -4 route show default
   ```
 
-  Expect the wired port to have a `192.168.4.x/22` address and carry the default route. Disconnect any temporary adapter only after this succeeds.
+  Expect the wired port to have a `192.168.4.x/22` address and carry the default route. Keep any temporary adapter and the Wi-Fi entry until this succeeds.
 
 - [ ] Note the second disk {#a11 who=at-mac hosts=linux}
 
@@ -276,7 +290,7 @@ Common to every Linux host:
 
 - [ ] Establish wired Ethernet before handing off the console {#a13 who=at-mac hosts=linux}
 
-  Connect the built-in Ethernet port to the hub's LAN. If the installer used Wi-Fi or a USB adapter, complete C12 at the console, then disconnect Wi-Fi/the temporary adapter and repeat A12's laptop resolution check. Do not unplug the only working connection while depending on SSH to fix it. C11 later verifies this setup remotely.
+  Connect the built-in Ethernet port to the hub's LAN. If the installer used Wi-Fi or a USB adapter, complete C12 at the console, confirm the route below, run C20 to remove the installer's Wi-Fi entry, then disconnect Wi-Fi/the temporary adapter and repeat A12's laptop resolution check. Do not unplug the only working connection while depending on SSH to fix it. C11 later verifies this setup remotely.
 
   ```sh
   ip -br link
@@ -286,22 +300,76 @@ Common to every Linux host:
 
   The default route must use wired Ethernet, with a `192.168.4.x/22` address on the hub's LAN, before B and before any I/J services start.
 
-## B. SSH access and hand-off
+- [ ] Remove the installer's Wi-Fi configuration {#c20 who=at-mac hosts=linux}
 
-- [ ] Add the host to your SSH config {#b1 who=laptop}
-
-  Linux requires A10 (OpenSSH and hostname), A12 (Avahi) and C12/A13 (wired reachability); macOS requires A4–A6. Keep this managed entry first so it wins over wildcard defaults. On the laptop, choose `bduff` for Linux or `brianduff` for macOS. L4 changes only this host's managed entry.
+  Only after C12 and A13 showed the wired port carrying the default route. Skip if the install was wired and there is no `wifis` section in `sudo netplan get`. The guard refuses to continue while the default route is on a wireless port; the worker and agents must never run over Wi-Fi.
 
   ```sh
-  HOST='<host>' LOGIN='bduff' python3 - <<'PY'
+  DEF=$(ip -4 route show default | awk '{print $5; exit}')
+  if [ -z "$DEF" ] || [ -d "/sys/class/net/$DEF/wireless" ]; then echo 'Default route is not on a wired port; stop'; exit 1; fi
+  sudo netplan set 'network.wifis=null'
+  sudo netplan apply
+  for link in /sys/class/net/*; do
+    if [ -d "$link/wireless" ]; then sudo ip link set "${link##*/}" down; fi
+  done
+  sudo netplan get
+  ip -br -4 addr
+  ip -4 route show default
+  ```
+
+- [ ] Join the tailnet at the console, if the laptop will be remote {#a14 who=at-mac hosts=linux}
+
+  Do this when the laptop is not on the hub's LAN, so B6 can reach the host by its tailnet name (MagicDNS) instead of `<host>.local`. It needs working Internet from A12/C12. The install script is the same one E5 uses and E5/E6 repeat harmlessly afterwards. The command prints a login URL; open it in the laptop browser and approve the machine. Skip it when the laptop is on the same LAN.
+
+  ```sh
+  command -v tailscale >/dev/null || { curl -fsSL https://tailscale.com/install.sh -o /tmp/tailscale-install.sh && sh /tmp/tailscale-install.sh; }
+  sudo tailscale up --hostname=<host> --operator=bduff
+  tailscale ip -4
+  tailscale status
+  ```
+
+## B. SSH access and hand-off
+
+- [ ] Add the host to your SSH config {#b1 who=laptop hosts=mac}
+
+  Requires A4–A6 (name, Remote Login, restart). Keep this managed entry first so it wins over wildcard defaults. The account is `brianduff`, written literally; there is nothing to edit but the host name. L4 changes only this host's managed entry. For a Linux host use B6.
+
+  ```sh
+  HOST='<host>' python3 - <<'PY'
   import os
   from pathlib import Path
-  host, user = os.environ['HOST'], os.environ['LOGIN']
-  assert user in ('bduff', 'brianduff') and '<' not in host
+  host = os.environ['HOST']
+  assert '<' not in host
   directory = Path.home() / '.ssh/config.d'
   directory.mkdir(parents=True, exist_ok=True)
   entry = directory / ('ci-' + host)
-  entry.write_text(f'Host {host}\n  HostName {host}.local\n  User {user}\n  IdentityFile ~/.ssh/home_id_ed25519\n  AddKeysToAgent yes\n  UseKeychain yes\n')
+  entry.write_text(f'Host {host}\n  HostName {host}.local\n  User brianduff\n  IdentityFile ~/.ssh/home_id_ed25519\n  AddKeysToAgent yes\n  UseKeychain yes\n')
+  entry.chmod(0o600)
+  config = Path.home() / '.ssh/config'
+  include = 'Include ~/.ssh/config.d/ci-*'
+  lines = config.read_text().splitlines() if config.exists() else []
+  config.write_text(include + '\n' + '\n'.join(line for line in lines if line.strip() != include) + '\n')
+  config.chmod(0o600)
+  print(entry.read_text())
+  PY
+  ssh -G <host> | grep -E '^(hostname|user|identityfile) '
+  ```
+
+- [ ] Add the host to your SSH config {#b6 who=laptop hosts=linux}
+
+  Requires A10 (OpenSSH and hostname), A12 (Avahi) and C12/A13 (wired reachability). The account is `bduff`, written literally. Choose the route in `ROUTE`: `lan` (laptop on the hub's LAN) writes `HostName <host>.local`; `tailnet` (laptop remote) writes no `HostName` line at all, because once the host has joined the tailnet (A14 at the console) MagicDNS resolves the bare name `<host>`, and the laptop must be on the same tailnet. L4 later drops the `.local` line the same way. Keep this managed entry first so it wins over wildcard defaults.
+
+  ```sh
+  HOST='<host>' ROUTE='lan' python3 - <<'PY'
+  import os
+  from pathlib import Path
+  host, route = os.environ['HOST'], os.environ['ROUTE']
+  assert '<' not in host and route in ('lan', 'tailnet')
+  hostname = f'  HostName {host}.local\n' if route == 'lan' else ''
+  directory = Path.home() / '.ssh/config.d'
+  directory.mkdir(parents=True, exist_ok=True)
+  entry = directory / ('ci-' + host)
+  entry.write_text(f'Host {host}\n{hostname}  User bduff\n  IdentityFile ~/.ssh/home_id_ed25519\n  AddKeysToAgent yes\n  UseKeychain yes\n')
   entry.chmod(0o600)
   config = Path.home() / '.ssh/config'
   include = 'Include ~/.ssh/config.d/ci-*'
@@ -315,7 +383,7 @@ Common to every Linux host:
 
 - [ ] Install your public key {#b2 who=laptop}
 
-  Answer `yes` to the host key question, then type the account password once.
+  Requires B1 (macOS) or B6 (Linux): the managed `ci-<host>` entry that names the host, the account and the key. Answer `yes` to the host key question, then type the account password once.
 
   ```sh
   ssh-copy-id -i ~/.ssh/home_id_ed25519.pub <host>
@@ -323,7 +391,7 @@ Common to every Linux host:
 
 - [ ] Confirm passwordless login {#b3 who=laptop}
 
-  Expect the host name, the OS version and the account name, with no prompt.
+  Requires B1 (macOS) or B6 (Linux) and the key from B2. Expect the host name, the OS version and the account name, with no prompt.
 
   ```sh
   ssh -o BatchMode=yes <host> 'hostname; sw_vers -productVersion 2>/dev/null || lsb_release -ds; id -un'
@@ -331,7 +399,7 @@ Common to every Linux host:
 
 - [ ] Allow sudo without a password, for the duration of setup {#b4 who=laptop}
 
-  From the laptop, use `bduff` on Linux or `brianduff` on macOS. An interactive SSH session supplies the account password; the final check must return `SUDO_OK` before any `who=claude` step. L3 removes this temporary grant.
+  Requires B1 (macOS) or B6 (Linux) and B3. The account is the one in that managed entry (`brianduff` on macOS, `bduff` on Linux), and the command below reads it from the host with `id -un`, so there is nothing to edit. An interactive SSH session supplies the account password; the final check must return `SUDO_OK` before any `who=claude` step. L3 removes this temporary grant.
 
   ```sh
   ssh -t <host> 'LOGIN=$(id -un); printf "%s ALL=(ALL) NOPASSWD: ALL\n" "$LOGIN" | sudo tee /etc/sudoers.d/ci-bootstrap >/dev/null && sudo chmod 440 /etc/sudoers.d/ci-bootstrap && sudo visudo -cf /etc/sudoers.d/ci-bootstrap'
@@ -389,7 +457,11 @@ Common to every Linux host:
   sudo sysadminctl -autologin set -userName brianduff -password -
   ```
 
-  Confirm from the laptop: `ssh <host> 'sysadminctl -autologin status; sudo ls -l /etc/kcpassword'` (expect `Automatic login user: brianduff` and a root-owned `/etc/kcpassword`).
+  Confirm from the laptop (expect `Automatic login user: brianduff` and a root-owned `/etc/kcpassword`):
+
+  ```sh
+  ssh <host> 'sysadminctl -autologin status; sudo ls -l /etc/kcpassword'
+  ```
 
 - [ ] Never sleep, restart after power loss {#c5 who=claude hosts=mac}
 
@@ -485,6 +557,24 @@ Common to every Linux host:
   ```
 
   On an AMD Beelink, `free -g` reporting about 32 GB less than installed means A9 has not been done.
+
+- [ ] Stop forwarded `LC_*` locale warnings {#c21 who=claude hosts=linux}
+
+  A macOS client forwards `LC_CTYPE=UTF-8`, which is not a locale on the host, so every perl and apt command prints `Setting locale failed` noise from then on. Ubuntu's `sshd_config` accepts `LANG LC_*`; `AcceptEnv` lines accumulate, so a drop-in cannot remove one and the line in the main file is edited in place (a copy is kept once). Run it before C13. Repeating it makes no change.
+
+  ```sh
+  sudo cp -n /etc/ssh/sshd_config /etc/ssh/sshd_config.ci-orig
+  sudo sed -i -E 's/^[[:space:]]*AcceptEnv[[:space:]]+LANG[[:space:]]+LC_\*[[:space:]]*$/AcceptEnv LANG/' /etc/ssh/sshd_config
+  sudo grep -rn AcceptEnv /etc/ssh/sshd_config /etc/ssh/sshd_config.d/
+  sudo sshd -t && sudo systemctl reload ssh
+  sudo sshd -T | grep -i '^acceptenv'
+  ```
+
+  Expect `acceptenv LANG` and no `LC_*` pattern. Then from the laptop, over a fresh SSH connection, expect no warning:
+
+  ```sh
+  ssh <host> 'locale 2>&1 | head -n 3'
+  ```
 
 - [ ] Update and install the base packages {#c13 who=claude hosts=linux}
 
@@ -587,6 +677,14 @@ Common to every Linux host:
   ```
 
 - [ ] Swap {#c19 who=claude hosts=linux}
+
+  First lower `vm.swappiness` from the default 60 to 10 and persist it: the workers hold large tmpfs mounts and action peaks, and a high value pushes anonymous pages to swap while page cache and RAM headroom are still available. Repeating it rewrites the same file.
+
+  ```sh
+  printf 'vm.swappiness = 10\n' | sudo tee /etc/sysctl.d/90-ci-swappiness.conf
+  sudo sysctl --system >/dev/null
+  sysctl vm.swappiness
+  ```
 
   Retain the installer's swap. If more is needed for action peaks, choose the additional GiB below (headcrash uses 24 GiB in `/swap2.img`). This creates only a missing file, preserves active swap, and adds one fstab entry. Check disk headroom first.
 
@@ -708,7 +806,7 @@ Common to every Linux host:
 
 - [ ] Install bazelisk as `bazel`, and the tools release jobs call {#d7 who=claude hosts=linux}
 
-  Install Bazelisk 1.29.0, GitHub CLI, Node 26 and Azure CLI. Run as `bduff` with setup sudo. Repository keys and source files are replaced rather than appended.
+  Install Bazelisk 1.29.0, GitHub CLI, Node 26 and Azure CLI. Run as `bduff` with setup sudo. The apt sources are written out explicitly (no vendor install scripts): GitHub CLI `stable main`, NodeSource `node_26.x`, and the Azure CLI repository with suite `resolute` (Ubuntu 26.04). Keyrings and source files are overwritten, so a repeat run produces the same files.
 
   ```sh
   curl -fL https://github.com/bazelbuild/bazelisk/releases/download/v1.29.0/bazelisk-amd64.deb -o /tmp/bazelisk-amd64.deb
@@ -716,13 +814,19 @@ Common to every Linux host:
   test -e /usr/bin/bazel || sudo ln -s bazelisk /usr/bin/bazel
   sudo install -d -m 755 /etc/apt/keyrings
   curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg >/dev/null
-  sudo chmod 644 /etc/apt/keyrings/githubcli-archive-keyring.gpg
+  curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | sudo gpg --batch --yes --dearmor -o /etc/apt/keyrings/nodesource.gpg
+  curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | sudo gpg --batch --yes --dearmor -o /etc/apt/keyrings/microsoft.gpg
+  sudo chmod 644 /etc/apt/keyrings/githubcli-archive-keyring.gpg /etc/apt/keyrings/nodesource.gpg /etc/apt/keyrings/microsoft.gpg
   printf 'deb [arch=amd64 signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main\n' | sudo tee /etc/apt/sources.list.d/github-cli.list
-  curl -fsSL https://deb.nodesource.com/setup_26.x -o /tmp/nodesource-setup.sh
-  sudo bash /tmp/nodesource-setup.sh
-  sudo apt-get update && sudo apt-get install -y gh nodejs
-  curl -fsSL https://aka.ms/InstallAzureCLIDeb -o /tmp/azure-cli-install.sh
-  sudo bash /tmp/azure-cli-install.sh
+  printf 'deb [arch=amd64 signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_26.x nodistro main\n' | sudo tee /etc/apt/sources.list.d/nodesource.list
+  printf 'deb [arch=amd64 signed-by=/etc/apt/keyrings/microsoft.gpg] https://packages.microsoft.com/repos/azure-cli/ resolute main\n' | sudo tee /etc/apt/sources.list.d/azure-cli.list
+  sudo apt-get update && sudo apt-get install -y gh nodejs azure-cli
+  ```
+
+  Print the source files and the installed versions:
+
+  ```sh
+  cat /etc/apt/sources.list.d/github-cli.list /etc/apt/sources.list.d/nodesource.list /etc/apt/sources.list.d/azure-cli.list
   bazelisk --version; gh --version; node --version; az version
   ```
 
@@ -736,15 +840,17 @@ Common to every Linux host:
   ls -l /usr/bin/gawk /usr/bin/mawk
   ```
 
-  From the laptop, compare the resolved paths on the reachable Linux fleet before starting jobs:
+  From the laptop, resolve every tool in `_RUNTIME_TOOLS` (read from your mono checkout, so the list never goes stale) on each reachable Linux peer and on the new host, then diff each peer against the new host. Any line the diff prints is a tool that resolves to a different path; fix the installation, not the cache.
 
   ```sh
+  TOOLS=$(sed -n '/^_RUNTIME_TOOLS = \[/,/^\]/p' <absolute-mono-checkout>/tools/test-sandbox/repositories.bzl | grep -o '"[^"]*"' | tr -d '"')
   for peer in headcrash empiricist zoologist <host>; do
-    ssh "$peer" 'hostname; readlink -f /usr/bin/awk; ls -l /usr/bin/gawk /usr/bin/mawk'
+    printf '%s\n' "$TOOLS" | ssh "$peer" 'while read -r t; do for d in /usr/bin /bin; do if [ -e "$d/$t" ]; then printf "%s %s\n" "$t" "$(readlink -f "$d/$t")"; break; fi; done; done' > "/tmp/ci-tools-$peer.txt"
   done
+  for peer in headcrash empiricist zoologist; do echo "== $peer vs <host>"; diff "/tmp/ci-tools-$peer.txt" /tmp/ci-tools-<host>.txt && echo SAME; done
   ```
 
-  Include diziet after O3 restores it. Compare other `_RUNTIME_TOOLS` the same way if a path differs.
+  Add diziet to both `for peer` lists after O3 restores it; it is offline now, so it is not in the lists above.
 
 - [ ] Prepare the Linux checkout and disk tools {#d9 who=claude hosts=linux}
 
@@ -779,7 +885,7 @@ The fleet runs the Homebrew daemon, not the Mac app, so the tunnel is up before 
 
 - [ ] Join the tailnet {#e2 who=browser hosts=mac}
 
-  The command prints a login URL; open it on the laptop and approve the machine.
+  The command prints a login URL; open it on the laptop and approve the machine. Once the laptop is on the same tailnet, MagicDNS resolves the bare name `<host>`, so L4 can drop the `HostName` line from B1's entry.
 
   ```sh
   sudo /opt/homebrew/bin/tailscale up --hostname=<host> --accept-routes --operator=brianduff
@@ -790,6 +896,8 @@ The fleet runs the Homebrew daemon, not the Mac app, so the tunnel is up before 
 
 - [ ] Install `tailscaled` {#e5 who=claude hosts=linux}
 
+  A14 already does this at the console when the laptop is remote; this step then only confirms it. It needs the setup sudo rule from B4, which is why a remote laptop must use A14 first.
+
   ```sh
   command -v tailscale >/dev/null || { curl -fsSL https://tailscale.com/install.sh -o /tmp/tailscale-install.sh && sh /tmp/tailscale-install.sh; }
   tailscale version
@@ -798,7 +906,7 @@ The fleet runs the Homebrew daemon, not the Mac app, so the tunnel is up before 
 
 - [ ] Join the tailnet {#e6 who=browser hosts=linux}
 
-  Run on the host, then approve the printed URL in the laptop browser. Repeating with the same options retains the joined node.
+  Run on the host, then approve the printed URL in the laptop browser. Repeating with the same options retains the joined node (A14 may already have joined it). With the laptop on the same tailnet, MagicDNS resolves the bare name `<host>`, so L4 can drop the `HostName` line from the managed SSH entry.
 
   ```sh
   sudo tailscale up --hostname=<host> --operator=bduff
@@ -816,17 +924,24 @@ The fleet runs the Homebrew daemon, not the Mac app, so the tunnel is up before 
   ssh <host> 'tailscale status --json' | python3 -c "import json,sys; print('key expiry:', json.load(sys.stdin)['Self'].get('KeyExpiry') or 'disabled')"
   ```
 
-- [ ] Check that the hub answers over Tailscale and on the LAN {#e4 who=claude}
+- [ ] Check that the hub answers over Tailscale and on the LAN {#e4 who=claude hosts=mac}
 
   CI on this host reaches the hub as `rbe.dubh.org` (DNS A record for headcrash's Tailscale address, 100.125.86.125); the worker reaches it as `rbe.local`, published by headcrash's `rbe-alias.service`. If `rbe.local` does not resolve, the host is not on the hub's LAN.
 
   ```sh
-  # macOS
   dscacheutil -q host -a name rbe.dubh.org | grep ip_address
   curl -s --max-time 10 -o /dev/null -w 'tailnet %{http_code}\n' http://rbe.dubh.org:50051/status
   dscacheutil -q host -a name rbe.local | grep ip_address
   nc -z -G 5 rbe.local 50061 && echo WORKER_PORT_OK
-  # Linux
+  ```
+
+- [ ] Check that the hub answers over Tailscale and on the LAN {#e7 who=claude hosts=linux}
+
+  CI on this host reaches the hub as `rbe.dubh.org` (DNS A record for headcrash's Tailscale address, 100.125.86.125); the worker reaches it as `rbe.local`, published by headcrash's `rbe-alias.service`. If `rbe.local` does not resolve, the host is not on the hub's LAN.
+
+  ```sh
+  getent ahostsv4 rbe.dubh.org | head -1
+  curl -s --max-time 10 -o /dev/null -w 'tailnet %{http_code}\n' http://rbe.dubh.org:50051/status
   getent ahostsv4 rbe.local | head -1; nc -z -w 5 rbe.local 50061 && echo WORKER_PORT_OK
   ```
 
@@ -854,7 +969,11 @@ CI hard-codes `/Volumes/ssd/bazel/{disk_cache,repo_cache}` and `/private/var/tmp
   cat /etc/fstab
   ```
 
-  Applies to every external disk: `/Volumes/ssd` and `/Volumes/build-storage`. After any restart check `mount | grep /Volumes/` before trusting the host.
+  Applies to every external disk: `/Volumes/ssd` and `/Volumes/build-storage`. After any restart check the mounts before trusting the host:
+
+  ```sh
+  mount | grep /Volumes/
+  ```
 
 - [ ] Create the internal volume named `ssd` {#f1 who=claude hosts=mac-studio,m6-mini}
 
@@ -929,7 +1048,11 @@ CI hard-codes `/Volumes/ssd/bazel/{disk_cache,repo_cache}` and `/private/var/tmp
   touch "$BUILD_VOLUME/.metadata_never_index"
   ```
 
-  The symlink itself must be owned by `brianduff`. One made with `sudo ln -s` is owned by root, and every Bazel job then fails with `error: 13 Permission denied` (2026-12-08); repair with `sudo chown -h brianduff:staff /private/var/tmp/bazel_darwin_ci_output_base`.
+  The symlink itself must be owned by `brianduff`. One made with `sudo ln -s` is owned by root, and every Bazel job then fails with `error: 13 Permission denied` (2026-12-08); repair it with:
+
+  ```sh
+  sudo chown -h brianduff:staff /private/var/tmp/bazel_darwin_ci_output_base
+  ```
 
   On a host that already has output bases, follow the copy-and-verify migration in `disk-budget.md`, "Close the shortfalls", with every Bazel server stopped. Compare with `rsync -rlptDnciO --delete` (itemized, no owner/group), as that document does; a plain `diff -qr` follows dangling Bazel convenience symlinks and exits 2 (`diff -qr --no-dereference` was used by hand on the first hosts). Output bases contain read-only files: `chmod -R u+w` the old copy before deleting it. Before resuming agents, run the local `//tools/boss/app-macos/...` test gate from that document. A disconnected disk must stop builds; do not recreate the mount point on the internal disk.
 
@@ -1090,7 +1213,12 @@ Copied from a fleet Mac rather than downloaded: identical bundles at the exact p
   sudo dseditgroup -o edit -a brianduff -t user _developer
   ```
 
-  Expect `Xcode 27.2 / Build version 27B52`, `Xcode 26.5 / Build version 17F42`, and `xcodebuild -checkFirstLaunchStatus` returning 0.
+  Verify. Expect `Xcode 27.2 / Build version 27B52`, `Xcode 26.5 / Build version 17F42`, and a first-launch status of 0:
+
+  ```sh
+  for v in 27.2.0 26.5.0; do env DEVELOPER_DIR=/Applications/Xcode-$v.app/Contents/Developer xcodebuild -version; done
+  xcodebuild -checkFirstLaunchStatus; echo "first-launch status $?"
+  ```
 
 - [ ] Install the iOS 26.5 simulator runtime {#g3 who=claude hosts=mac}
 
@@ -1123,7 +1251,12 @@ Buildkite checks out over SSH as you, and release steps push tags with the same 
 
 - [ ] Verify checkout access {#h3 who=claude hosts=mac}
 
-  `ssh -T git@github.com; git ls-remote git@github.com:spinyfin/mono.git HEAD`.
+  ```sh
+  ssh -T git@github.com
+  git ls-remote git@github.com:spinyfin/mono.git HEAD
+  ```
+
+  `ssh -T` greets you by user name (and exits 1, which is normal); `ls-remote` must print a commit.
 
 - [ ] Sign `gh` in on the host {#h4 who=screen-sharing hosts=mac}
 
@@ -1444,7 +1577,7 @@ Slots: start at the value for the host's class and raise only after a day of rea
 - [ ] Privacy grants for the worker {#j5 who=screen-sharing hosts=mac}
 
   Three separate grants. Developer ID signing keeps the identity stable across releases, so these should survive upgrades; every rollout re-checks Local Network on every Mac.
-  1. **Developer Tools**: `sudo spctl developer-mode enable-terminal` (over SSH) so the list exists, then System Settings › Privacy & Security › Developer Tools › **+**, ⌘⇧G, `/Users/brianduff/nativelink/nativelink`, switch on. Without it macOS malware-scans every compiler the worker stages (`syspolicyd`/`XprotectService` at the top of `ps`). Remove any old ad-hoc `nativelink` entry.
+  1. **Developer Tools**: run the command block at the end of this step over SSH so the list exists, then System Settings › Privacy & Security › Developer Tools › **+**, ⌘⇧G, `/Users/brianduff/nativelink/nativelink`, switch on. Without it macOS malware-scans every compiler the worker stages (`syspolicyd`/`XprotectService` at the top of `ps`). Remove any old ad-hoc `nativelink` entry.
   2. **Local Network**: run the one-time grant helper from your laptop while watching the Mac's screen, and click **Allow** when told. It runs the signed binary from the staged release under a temporary LaunchAgent and only succeeds when that binary opens a TCP connection to the hub. A plain `nc`/SSH test proves nothing for the worker's identity.
 
      ```sh
@@ -1453,7 +1586,13 @@ Slots: start at the value for the host's class and raise only after a day of rea
        --identity <deploy key> --known-hosts <pinned known_hosts> --team 6ZYE3S7J62
      ```
 
-     The same check can run on the host itself from the staged release: `ssh -t <host> 'python3 -B ~/nativelink/releases/<build>-<commit>/runtime/install.py grant_local_network ~/nativelink/releases/<build>-<commit> <host> 6ZYE3S7J62'`. Grants used to land on the wrong binary because the signed and ad-hoc builds shared one Mach-O UUID; mono#4418 gave the signed build a unique UUID, so a grant to an old ad-hoc `nativelink` entry does not count. If the release has not been staged on this host yet (a fresh host), approve the worker's first start (J6) and click **Allow** on the prompt, or turn `com.brianduff.nativelink` on under Privacy & Security › Local Network; remove stale `nativelink` rows first. Until it is allowed the log shows `No route to host (os error 65)` twice a second.
+     The same check can run on the host itself from the staged release:
+
+     ```sh
+     ssh -t <host> 'python3 -B ~/nativelink/releases/<build>-<commit>/runtime/install.py grant_local_network ~/nativelink/releases/<build>-<commit> <host> 6ZYE3S7J62'
+     ```
+
+     Grants used to land on the wrong binary because the signed and ad-hoc builds shared one Mach-O UUID; mono#4418 gave the signed build a unique UUID, so a grant to an old ad-hoc `nativelink` entry does not count. If the release has not been staged on this host yet (a fresh host), approve the worker's first start (J6) and click **Allow** on the prompt, or turn `com.brianduff.nativelink` on under Privacy & Security › Local Network; remove stale `nativelink` rows first. Until it is allowed the log shows `No route to host (os error 65)` twice a second.
 
   3. **Removable volumes / Full Disk Access**, only if the store (`NL_WORKER_DATA`) or a cache is on an external disk: Full Disk Access › **+** › `/Users/brianduff/nativelink/nativelink`. On the Macs with `/Volumes/build-storage`, macOS has also shown removable-volume prompts naming `nativelink` although its store is internal (guess: actions run as its children and touch the output bases); answer **Allow** and check Files and Folders › nativelink › Removable Volumes. A durable pre-grant for this case is not yet worked out. Never grant Full Disk Access to a shell or interpreter.
 
@@ -1727,7 +1866,7 @@ Every step here binds to the Tailscale address: check `tailscale ip -4` prints a
 
 - [ ] Add the host to the release inventory {#j8 who=laptop hosts=mac}
 
-  After the worker gate and exporters are healthy, prepare the inventory and Prometheus changes in **one** PR. Do not publish the inventory alone: validation requires matching monitoring entries. Run from the laptop main checkout, using the bootstrap record saved on the host by J3 (Mac) or J13 (Linux):
+  After the worker gate and exporters are healthy, prepare the inventory and Prometheus changes in **one** PR. Do not publish the inventory alone: validation requires matching monitoring entries. Run from the laptop main checkout, using the bootstrap record saved on the host by J3:
 
   ```sh
   scp <host>:nativelink/bootstrap-host.json /tmp/ci-bootstrap-host.json
@@ -1756,31 +1895,30 @@ Every step here binds to the Tailscale address: check `tailscale ip -4` prints a
   ssh <host> 'ssh-keygen -lf ~/.ssh/authorized_keys'
   ```
 
-  Check the effective server forwarding policy in an interactive SSH session on the new host. Defaults normally allow it; only if forwarding is disabled, install the following per-user rule, using `brianduff` on macOS or `bduff` on Linux:
+  Check the effective server forwarding policy in an interactive SSH session on the new host. Defaults normally allow it; only if forwarding is disabled, install the following per-user rule, using `brianduff`:
 
   ```sh
-  LOGIN='<login-user>'
+  LOGIN='brianduff'
   sudo /usr/sbin/sshd -T -C "user=$LOGIN,host=<host>,addr=<laptop-LAN-IP>" | grep -E '^(allowtcpforwarding|permitlisten) '
   ```
 
   If needed, this repeatable override permits the two loopback listeners for the worker login:
 
   ```sh
-  LOGIN='<login-user>'
+  LOGIN='brianduff'
   printf 'Match User %s\n  AllowTcpForwarding yes\n  PermitListen 127.0.0.1:19781 127.0.0.1:19782\nMatch all\n' "$LOGIN" | sudo tee /etc/ssh/sshd_config.d/00-nativelink-forward.conf
   sudo /usr/sbin/sshd -t || exit 1
-  if [ "$(uname -s)" = Linux ]; then sudo systemctl reload ssh; fi
   sudo /usr/sbin/sshd -T -C "user=$LOGIN,host=<host>,addr=<laptop-LAN-IP>" | grep -E '^(allowtcpforwarding|permitlisten) '
   ```
 
-  On macOS, Remote Login starts sshd for new connections, so reconnect for the new policy. Confirm the effective output allows both listeners; an earlier overriding rule must be resolved before deployment. In the Buildkite secrets UI, update `NATIVELINK_DEPLOY_KNOWN_HOSTS` with the independently verified host-key entry, retaining the other hosts. Read the fingerprint at the host console (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`); never trust an unverified network scan. The UI operation is intentionally human because it edits a secret. Finish K6 (Mac) or K11 (Linux) before publishing this PR.
+  Remote Login starts sshd for new connections, so reconnect for the new policy. Confirm the effective output allows both listeners; an earlier overriding rule must be resolved before deployment. In the Buildkite secrets UI, update `NATIVELINK_DEPLOY_KNOWN_HOSTS` with the independently verified host-key entry, retaining the other hosts. Read the fingerprint at the host console (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`); never trust an unverified network scan. The UI operation is intentionally human because it edits a secret. Finish K6 before publishing this PR.
 
 - [ ] Add the host to Prometheus {#k6 who=laptop hosts=mac}
 
   After the exporters are responding, update the same laptop checkout as the inventory step. Set the Tailscale IPv4 printed by E; for headcrash's existing hub node exporter retain `127.0.0.1`. This edits only this host's static entries, preserving other hosts and comments. Run it twice to confirm the second diff is unchanged.
 
   ```sh
-  REPO='<absolute-mono-checkout>' HOST='<host>' IP='<Tailscale-IPv4>' PLATFORM='<macos-or-linux>' python3 - <<'PY'
+  REPO='<absolute-mono-checkout>' HOST='<host>' IP='<Tailscale-IPv4>' PLATFORM='macos' python3 - <<'PY'
   import ipaddress, json, os, re, sys
   from pathlib import Path
   root = Path(os.environ['REPO'])
@@ -1846,13 +1984,18 @@ Every step here binds to the Tailscale address: check `tailscale ip -4` prints a
 
 - [ ] Confirm the targets are up {#k7 who=claude hosts=mac}
 
-  On headcrash: `curl -s 'http://127.0.0.1:9090/api/v1/targets?state=active'` shows `node`, `nativelink-volume` and `fseventsd` `up` for `<host>`, and the host appears on the NativeLink Workers and Mac fseventsd dashboards in Grafana (`http://headcrash:3000`).
+  Query Prometheus on headcrash for this host's Tailscale address; `node`, `nativelink-volume` and `fseventsd` must all show `up`. The host also appears on the NativeLink Workers and Mac fseventsd dashboards in Grafana (`http://headcrash:3000`).
+
+  ```sh
+  IP=$(ssh <host> 'tailscale ip -4 | head -n1')
+  ssh headcrash "curl -s 'http://127.0.0.1:9090/api/v1/targets?state=active'" | jq -r '.data.activeTargets[] | [.labels.job, .scrapeUrl, .health] | @tsv' | grep -F "$IP"
+  ```
 
 ### Linux
 
 - [ ] Install the Beszel agent {#k8 who=claude hosts=linux}
 
-  Copy the binary and its three units from an existing Linux host (they carry the hub's public key and the daily self-update timer), then set this host's listen address and extra filesystems:
+  Copy the binary and its three units from an existing Linux host (they carry the hub's public key and the daily self-update timer), then set this host's listen address. The extra filesystem is added only when `/mnt/ssd` is mounted (after F6), so run this step after F6 on a host that gets a second disk. Older hosts name the device instead of the mount point (`sda1__ssd`).
 
   ```sh
   # Laptop
@@ -1861,7 +2004,10 @@ Every step here binds to the Tailscale address: check `tailscale ip -4` prints a
   id beszel >/dev/null 2>&1 || sudo useradd --system --home-dir /nonexistent --shell /bin/false beszel
   sudo chown -R beszel:beszel /opt/beszel-agent
   sudo mkdir -p /etc/systemd/system/beszel-agent.service.d
-  printf '[Unit]\nAfter=tailscaled.service\n\n[Service]\nEnvironment="LISTEN=%s:45876"\nEnvironment="EXTRA_FILESYSTEMS=/mnt/ssd__ssd"\n' "$(tailscale ip -4)" | sudo tee /etc/systemd/system/beszel-agent.service.d/override.conf
+  {
+    printf '[Unit]\nAfter=tailscaled.service\n\n[Service]\nEnvironment="LISTEN=%s:45876"\n' "$(tailscale ip -4 | head -n1)"
+    if mountpoint -q /mnt/ssd; then printf 'Environment="EXTRA_FILESYSTEMS=/mnt/ssd__ssd"\n'; fi
+  } | sudo tee /etc/systemd/system/beszel-agent.service.d/override.conf
   sudo systemctl daemon-reload && sudo systemctl enable --now beszel-agent beszel-agent-update.timer
   ```
 
@@ -1883,14 +2029,16 @@ Every step here binds to the Tailscale address: check `tailscale ip -4` prints a
     systemctl --user disable --now node-exporter.service
   fi
   sudo bash <checkout>/tools/remote-execution/node_exporter/setup-ubuntu.sh --mode worker
-  curl -fsS "http://$(tailscale ip -4 | head -n1):9100/metrics" | head -n 5
+  ADDR=$(tailscale ip -4 | head -n1)
+  curl -fsS --retry 15 --retry-connrefused --retry-delay 1 -o /tmp/node-exporter.metrics "http://$ADDR:9100/metrics" || { echo 'node_exporter did not answer after 15 retries'; exit 1; }
+  head -n 5 /tmp/node-exporter.metrics
   ```
 
   (The older Linux workers still run a user unit `node-exporter.service` on 9100; disable it before running the script on them, as `prometheus/README.md` describes.)
 
 - [ ] Add the host to `release/hosts.json` and raise `NL_HEALTH_EXPECTED_WORKERS` {#j17 who=laptop hosts=linux}
 
-  After the worker gate and exporters are healthy, prepare the inventory and Prometheus changes in **one** PR. Do not publish the inventory alone: validation requires matching monitoring entries. Run from the laptop main checkout, using the bootstrap record saved on the host by J3 (Mac) or J13 (Linux):
+  After the worker gate and exporters are healthy, prepare the inventory and Prometheus changes in **one** PR. Do not publish the inventory alone: validation requires matching monitoring entries. Run from the laptop main checkout, using the bootstrap record saved on the host by J13:
 
   ```sh
   scp <host>:nativelink/bootstrap-host.json /tmp/ci-bootstrap-host.json
@@ -1919,24 +2067,24 @@ Every step here binds to the Tailscale address: check `tailscale ip -4` prints a
   ssh <host> 'ssh-keygen -lf ~/.ssh/authorized_keys'
   ```
 
-  Check the effective server forwarding policy in an interactive SSH session on the new host. Defaults normally allow it; only if forwarding is disabled, install the following per-user rule, using `brianduff` on macOS or `bduff` on Linux:
+  Check the effective server forwarding policy in an interactive SSH session on the new host. Defaults normally allow it; only if forwarding is disabled, install the following per-user rule, using `bduff`:
 
   ```sh
-  LOGIN='<login-user>'
+  LOGIN='bduff'
   sudo /usr/sbin/sshd -T -C "user=$LOGIN,host=<host>,addr=<laptop-LAN-IP>" | grep -E '^(allowtcpforwarding|permitlisten) '
   ```
 
   If needed, this repeatable override permits the two loopback listeners for the worker login:
 
   ```sh
-  LOGIN='<login-user>'
+  LOGIN='bduff'
   printf 'Match User %s\n  AllowTcpForwarding yes\n  PermitListen 127.0.0.1:19781 127.0.0.1:19782\nMatch all\n' "$LOGIN" | sudo tee /etc/ssh/sshd_config.d/00-nativelink-forward.conf
   sudo /usr/sbin/sshd -t || exit 1
-  if [ "$(uname -s)" = Linux ]; then sudo systemctl reload ssh; fi
+  sudo systemctl reload ssh
   sudo /usr/sbin/sshd -T -C "user=$LOGIN,host=<host>,addr=<laptop-LAN-IP>" | grep -E '^(allowtcpforwarding|permitlisten) '
   ```
 
-  On macOS, Remote Login starts sshd for new connections, so reconnect for the new policy. Confirm the effective output allows both listeners; an earlier overriding rule must be resolved before deployment. In the Buildkite secrets UI, update `NATIVELINK_DEPLOY_KNOWN_HOSTS` with the independently verified host-key entry, retaining the other hosts. Read the fingerprint at the host console (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`); never trust an unverified network scan. The UI operation is intentionally human because it edits a secret. Finish K6 (Mac) or K11 (Linux) before publishing this PR.
+  Reload applies the new policy to new connections. Confirm the effective output allows both listeners; an earlier overriding rule must be resolved before deployment. In the Buildkite secrets UI, update `NATIVELINK_DEPLOY_KNOWN_HOSTS` with the independently verified host-key entry, retaining the other hosts. Read the fingerprint at the host console (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`); never trust an unverified network scan. The UI operation is intentionally human because it edits a secret. Finish K11 before publishing this PR.
 
   After K11 merges and publishes monitoring, run the hub-count commands shown in K11; do not increment a count blindly on a repeat run.
 
@@ -1945,7 +2093,7 @@ Every step here binds to the Tailscale address: check `tailscale ip -4` prints a
   After the exporters are responding, update the same laptop checkout as the inventory step. Set the Tailscale IPv4 printed by E; for headcrash's existing hub node exporter retain `127.0.0.1`. This edits only this host's static entries, preserving other hosts and comments. Run it twice to confirm the second diff is unchanged.
 
   ```sh
-  REPO='<absolute-mono-checkout>' HOST='<host>' IP='<Tailscale-IPv4>' PLATFORM='<macos-or-linux>' python3 - <<'PY'
+  REPO='<absolute-mono-checkout>' HOST='<host>' IP='<Tailscale-IPv4>' PLATFORM='linux' python3 - <<'PY'
   import ipaddress, json, os, re, sys
   from pathlib import Path
   root = Path(os.environ['REPO'])
@@ -2177,7 +2325,7 @@ Complete J and K, and M on Macs, before loading either agent queue. Keep Screen 
 
 ## L. Prove it, then lock it down
 
-- [ ] Reboot and check that everything comes back unattended {#l1 who=claude}
+- [ ] Reboot and check that everything comes back unattended {#l1 who=claude hosts=mac}
 
   When the agents are idle, initiate the restart from the laptop (SSH may disconnect). Wait for the machine to return, then run the checks:
 
@@ -2186,14 +2334,26 @@ Complete J and K, and M on Macs, before loading either agent queue. Keep Screen 
   ```
 
   ```sh
-  # macOS
   ssh <host> 'stat -f %Su /dev/console; uptime; launchctl list | grep -E "buildkite|nativelink|beszel|node_exporter|fseventsd"; sudo launchctl print system/com.brianduff.fseventsd-watchdog | grep "state ="; tailscale status | head -1; mount | grep /Volumes/; pmset -g | grep -E " sleep|autorestart"; grep -a "Worker registered with scheduler" ~/Library/Logs/nativelink/nativelink.log | tail -1 | cut -c1-60'
-  # Linux
+  bk agent list --per-page 100 | jq -r '.[] | select(.name|startswith("<host>")) | [.name,.connection_state] | @tsv'
+  ```
+
+  Expect console owner `brianduff`, eight launchd jobs with a PID (two Buildkite, the worker, the volume probe, Beszel, node_exporter, the fseventsd monitor, SwiftBar's launcher), the watchdog running, external disks mounted, `sleep 0`, a `Worker registered` line stamped after the restart (this is what proves the Local Network grant), and every agent connected.
+
+- [ ] Reboot and check that everything comes back unattended {#l5 who=claude hosts=linux}
+
+  When the agents are idle, initiate the restart from the laptop (SSH may disconnect). Wait for the machine to return, then run the checks:
+
+  ```sh
+  ssh <host> 'sudo shutdown -r now'
+  ```
+
+  ```sh
   ssh <host> 'export XDG_RUNTIME_DIR=/run/user/$(id -u); uptime; findmnt -no SOURCE,FSTYPE /mnt/ssd; systemctl is-active buildkite-agent beszel-agent tailscaled ufw prometheus-node-exporter | tr "\n" " "; systemctl --user is-active nativelink-worker nativelink-sandbox-status | tr "\n" " "; loginctl show-user bduff -p Linger; systemctl --failed --no-legend | wc -l'
   bk agent list --per-page 100 | jq -r '.[] | select(.name|startswith("<host>")) | [.name,.connection_state] | @tsv'
   ```
 
-  macOS: console owner `brianduff`, eight launchd jobs with a PID (two Buildkite, the worker, the volume probe, Beszel, node_exporter, the fseventsd monitor, SwiftBar's launcher), the watchdog running, external disks mounted, `sleep 0`, a `Worker registered` line stamped after the restart (this is what proves the Local Network grant), and every agent connected. Linux: everything active with nobody logged in, `Linger=yes`, no failed units.
+  Expect everything active with nobody logged in, `Linger=yes`, no failed units, and every agent connected.
 
 - [ ] Make SSH key-only {#l2 who=claude}
 
@@ -2225,17 +2385,20 @@ Complete J and K, and M on Macs, before loading either agent queue. Keep Screen 
 
 - [ ] Point SSH at the Tailscale name {#l4 who=laptop}
 
-  After E has joined the tailnet and L1 passed, update B1's managed entry on the laptop. This changes only this host's `HostName`, even on a repeat run. Verify the effective name and connectivity before considering the switch complete.
+  After E has joined the tailnet and the reboot check (L1 or L5) passed, update the managed entry from B1 or B6 on the laptop. With the laptop on the same tailnet, MagicDNS resolves the bare name `<host>`, so the default (`MODE='magicdns'`) removes the `HostName` line and the entry's `Host <host>` name does the work. Use `MODE='fqdn'` only if the bare name does not resolve; it sets `HostName <host>.taildbc1e.ts.net`. Either way only this host's entry changes and a repeat run gives the same file. Verify the effective name and connectivity before considering the switch complete.
 
   ```sh
-  HOST='<host>' python3 - <<'PY'
+  HOST='<host>' MODE='magicdns' python3 - <<'PY'
   import os, re
   from pathlib import Path
-  host = os.environ['HOST']
+  host, mode = os.environ['HOST'], os.environ['MODE']
+  assert mode in ('magicdns', 'fqdn')
   p = Path.home() / '.ssh/config.d' / ('ci-' + host)
   text = p.read_text()
-  text, count = re.subn(r'(?mi)^\s*#?\s*HostName\s+.*$', '  HostName ' + host + '.taildbc1e.ts.net', text)
-  assert count == 1, 'Expected B1 managed entry'
+  assert text.startswith('Host ' + host + '\n'), 'Expected the managed entry from B1 or B6'
+  text = re.sub(r'(?mi)^\s*#?\s*HostName\s+.*\n', '', text)
+  if mode == 'fqdn':
+      text = text.replace('Host ' + host + '\n', 'Host ' + host + '\n  HostName ' + host + '.taildbc1e.ts.net\n', 1)
   p.write_text(text)
   print(text)
   PY
@@ -2342,7 +2505,11 @@ These are one-off fixes for the existing fleet, found in the 2026-12-09 audit; r
   systemctl --user is-active nativelink-sandbox-sync.timer nativelink-sandbox-status.service
   ```
 
-  If any of these fails, install it as in J12, then verify with `curl --fail "http://<private ip>:9787/sandbox"` and the three checks above.
+  If any of these fails, install it as in J12, then verify with the three checks above and:
+
+  ```sh
+  curl --fail "http://<private ip>:9787/sandbox"
+  ```
 
 - [ ] Check and install the action sandbox on empiricist {#o5 who=claude hosts=empiricist}
 
@@ -2409,9 +2576,10 @@ These are one-off fixes for the existing fleet, found in the 2026-12-09 audit; r
 
   Why: the read-only check on 2026-12-09 at 11:38 PST found `/mnt/ssd` 99% full (590G, 7.1G free), with apparently orphaned `content` (82G) and `content.exec` (13G) beside the active `v1.8` store.
 
-  From the laptop, connect to headcrash with a login that can use `sudo`. Confirm the running worker uses `~/nativelink/worker.json5` (inspect `systemctl --user show nativelink-worker.service -p ExecStart` and its process command line), then check the config and unit files:
+  From the laptop, connect to headcrash with a login that can use `sudo`. Confirm the running worker uses `~/nativelink/worker.json5` (inspect its process command line and the unit's `ExecStart`), then check the config and unit files:
 
   ```sh
+  systemctl --user show nativelink-worker.service -p ExecStart
   grep -nE "nativelink-linux-worker|content" ~/nativelink/worker.json5
   systemctl --user cat nativelink-worker.service
   sudo grep -RFn -e /mnt/ssd/nativelink-linux-worker/content /etc/systemd/system /usr/lib/systemd/system ~/.config/systemd/user
