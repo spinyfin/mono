@@ -395,7 +395,7 @@ fn review_batch_admission_repark_shortens_long_quota_and_mixed_deadlines() {
     );
 
     let adm_wait = admission(t + 5);
-    let adm_plan = park_with(&[adm_wait.clone()]).expect("admission repark writes");
+    let adm_plan = park_with(std::slice::from_ref(&adm_wait)).expect("admission repark writes");
     assert_eq!(adm_plan.cause, ParkCause::Admission);
     assert_eq!(adm_plan.until, adm_wait.until_epoch_s);
     let after_quota = db.review_batch(&batch.id).unwrap().unwrap();
@@ -424,7 +424,7 @@ fn review_batch_admission_repark_shortens_long_quota_and_mixed_deadlines() {
     );
 
     let adm_after_mixed = admission(t + 15);
-    let repark_plan = park_with(&[adm_after_mixed.clone()]).expect("admission repark after mixed writes");
+    let repark_plan = park_with(std::slice::from_ref(&adm_after_mixed)).expect("admission repark after mixed writes");
     assert_eq!(repark_plan.cause, ParkCause::Admission);
     assert_eq!(repark_plan.until, adm_after_mixed.until_epoch_s);
     assert_eq!(
