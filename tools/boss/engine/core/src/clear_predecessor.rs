@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result, ensure};
 use boss_engine_recovery::execution_bookmark::WorkspaceTipSource;
+use boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_AWAITING_PREDECESSOR_PRESERVATION;
 use boss_execution_contracts::HostAdapter;
 use boss_protocol::{ExecutionStatus, WorkExecution};
 
@@ -19,7 +20,7 @@ pub fn predecessor(db: &WorkDb, work_item_id: &str) -> Result<(WorkExecution, Wo
         .into_iter()
         .filter(|row| {
             row.status == ExecutionStatus::Ready
-                && row.dispatch_wait_reason.as_deref() == Some("awaiting_predecessor_preservation")
+                && row.dispatch_wait_reason.as_deref() == Some(DISPATCH_WAIT_REASON_AWAITING_PREDECESSOR_PRESERVATION)
         })
         .collect();
     ensure!(
@@ -28,11 +29,16 @@ pub fn predecessor(db: &WorkDb, work_item_id: &str) -> Result<(WorkExecution, Wo
         waiting.len()
     );
     let successor = waiting.into_iter().next().expect("one waiting execution");
-    let id = successor
-        .dispatch_wait_blocker_id
-        .as_deref()
-        .context("wait has no recorded predecessor")?;
-    let predecessor = db.get_execution(id)?;
+    let predecessor = db
+        .recovery_predecessor_holding_lease(&successor)?
+        .context("no recovery predecessor still holds a workspace lease; retry normal dispatch")?;
+    if let Some(id) = successor.dispatch_wait_blocker_id.as_deref() {
+        ensure!(
+            id == predecessor.id,
+            "recorded wait blocker {id} does not match recovery predecessor {}",
+            predecessor.id
+        );
+    }
     ensure!(
         predecessor.work_item_id == successor.work_item_id && predecessor.kind == successor.kind,
         "recorded predecessor does not belong to this recovery chain"
@@ -221,8 +227,9 @@ impl Recovery<'_> {
                 .map(|tip| tip.commit_id.as_str())
                 .unwrap_or("no unpublished changes")
         );
-        // Durable intent precedes the lease fence write, so a crash cannot hide
-        // the operator's discard decision. The completion event records release.
+        // Record the audit row before the lease fence write so a crash cannot
+        // lose the record of an explicit discard. The completion event records
+        // the release.
         self.db.record_reconcile_audit(
             &self.prior.work_item_id,
             boss_engine_utils::epoch_time::now_epoch_secs(),

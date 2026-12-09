@@ -1,5 +1,6 @@
 use super::*;
 use crate::startup_pane_reconcile::{PanePresence, PanePresenceOracle};
+use boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_AWAITING_PREDECESSOR_PRESERVATION;
 
 struct Panes(PanePresence);
 
@@ -10,12 +11,17 @@ impl PanePresenceOracle for Panes {
     }
 }
 
-fn wait(s: &InterruptedResume) -> WorkExecution {
+async fn wait(s: &InterruptedResume, coordinator: &Arc<ExecutionCoordinator>) -> WorkExecution {
     s.db.mark_execution_orphaned(&s.execution.id, "worker lost").unwrap();
     let next = s.successor();
-    s.db.set_dispatch_wait_with_blocker(&next.id, "awaiting_predecessor_preservation", Some(&s.execution.id))
-        .unwrap();
-    s.db.get_execution(&next.id).unwrap()
+    coordinator.drain_ready_queue_for_test().await;
+    let next = s.db.get_execution(&next.id).unwrap();
+    assert_eq!(
+        next.dispatch_wait_reason.as_deref(),
+        Some(DISPATCH_WAIT_REASON_AWAITING_PREDECESSOR_PRESERVATION)
+    );
+    assert!(next.dispatch_wait_blocker_id.is_none());
+    next
 }
 
 async fn starts(
@@ -39,7 +45,12 @@ async fn starts(
 async fn operator_preserves_orphan_and_successor_restores_work() {
     for already_released in [false, true] {
         let s = InterruptedResume::new().await;
-        let next = wait(&s);
+        let runner = Arc::new(FakeExecutionRunner {
+            pending: true,
+            ..Default::default()
+        });
+        let coordinator = s.coordinator(runner.clone());
+        let next = wait(&s, &coordinator).await;
         if already_released {
             s.cube.active_leases.lock().await.clear();
             s.cube.list_workspaces_response.lock().await.push(
@@ -51,11 +62,6 @@ async fn operator_preserves_orphan_and_successor_restores_work() {
                     .build(),
             );
         }
-        let runner = Arc::new(FakeExecutionRunner {
-            pending: true,
-            ..Default::default()
-        });
-        let coordinator = s.coordinator(runner.clone());
         let message = crate::clear_predecessor::clear(
             &s.db,
             &next,
@@ -91,18 +97,18 @@ async fn operator_preserves_orphan_and_successor_restores_work() {
 async fn operator_requires_explicit_discard_for_missing_workspace_or_working_copy() {
     for remove_workspace in [false, true] {
         let s = InterruptedResume::new().await;
-        let next = wait(&s);
+        let runner = Arc::new(FakeExecutionRunner {
+            pending: true,
+            ..Default::default()
+        });
+        let coordinator = s.coordinator(runner.clone());
+        let next = wait(&s, &coordinator).await;
         std::fs::remove_dir_all(if remove_workspace {
             s.repo.replacement.clone()
         } else {
             s.repo.replacement.join(".jj")
         })
         .unwrap();
-        let runner = Arc::new(FakeExecutionRunner {
-            pending: true,
-            ..Default::default()
-        });
-        let coordinator = s.coordinator(runner.clone());
         let adapter = coordinator.host_adapter();
         let error = crate::clear_predecessor::clear(
             &s.db,
@@ -149,12 +155,12 @@ async fn operator_refuses_live_and_uncertain_predecessors_even_with_discard() {
         PanePresence::Absent,
     ] {
         let s = InterruptedResume::new().await;
-        let next = wait(&s);
+        let coordinator = s.coordinator(Arc::new(FakeExecutionRunner::default()));
+        let next = wait(&s, &coordinator).await;
         if presence == PanePresence::Absent {
             s.db.set_run_shell_pid_for_execution(&s.execution.id, i64::from(std::process::id()))
                 .unwrap();
         }
-        let coordinator = s.coordinator(Arc::new(FakeExecutionRunner::default()));
         let error = crate::clear_predecessor::clear(
             &s.db,
             &next,
@@ -176,8 +182,8 @@ async fn operator_refuses_live_and_uncertain_predecessors_even_with_discard() {
 #[tokio::test]
 async fn operator_refuses_occupied_workspace() {
     let s = InterruptedResume::new().await;
-    let next = wait(&s);
     let coordinator = s.coordinator(Arc::new(FakeExecutionRunner::default()));
+    let next = wait(&s, &coordinator).await;
     let error = crate::clear_predecessor::clear(
         &s.db,
         &next,
@@ -196,9 +202,9 @@ async fn operator_refuses_occupied_workspace() {
 #[tokio::test]
 async fn operator_discard_does_not_override_preservation_errors() {
     let s = InterruptedResume::new().await;
-    let next = wait(&s);
-    std::fs::write(s.repo.replacement.join(".jj/repo"), "missing-store").unwrap();
     let coordinator = s.coordinator(Arc::new(FakeExecutionRunner::default()));
+    let next = wait(&s, &coordinator).await;
+    std::fs::write(s.repo.replacement.join(".jj/repo"), "missing-store").unwrap();
     assert!(
         crate::clear_predecessor::clear(
             &s.db,
@@ -219,7 +225,8 @@ async fn operator_discard_does_not_override_preservation_errors() {
 #[tokio::test]
 async fn operator_discard_never_snapshots_or_releases_a_new_holder() {
     let s = InterruptedResume::new().await;
-    let next = wait(&s);
+    let coordinator = s.coordinator(Arc::new(FakeExecutionRunner::default()));
+    let next = wait(&s, &coordinator).await;
     s.cube.active_leases.lock().await.clear();
     s.cube.active_leases.lock().await.push(
         CubeWorkspaceStatus::builder()
@@ -230,7 +237,6 @@ async fn operator_discard_never_snapshots_or_releases_a_new_holder() {
             .lease_generation(2)
             .build(),
     );
-    let coordinator = s.coordinator(Arc::new(FakeExecutionRunner::default()));
     let error = crate::clear_predecessor::clear(
         &s.db,
         &next,
@@ -246,4 +252,30 @@ async fn operator_discard_never_snapshots_or_releases_a_new_holder() {
     assert!(s.db.preserved_tip(&s.execution.id).unwrap().is_none());
     assert!(s.db.get_execution(&s.execution.id).unwrap().cube_lease_id.is_some());
     assert!(s.cube.release_calls.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn predecessor_validates_stored_blocker_id_when_present() {
+    let s = InterruptedResume::new().await;
+    let coordinator = s.coordinator(Arc::new(FakeExecutionRunner::default()));
+    let next = wait(&s, &coordinator).await;
+
+    s.db.set_dispatch_wait_with_blocker(
+        &next.id,
+        DISPATCH_WAIT_REASON_AWAITING_PREDECESSOR_PRESERVATION,
+        Some("exec_stale_other"),
+    )
+    .unwrap();
+    let error = crate::clear_predecessor::predecessor(&s.db, &s.execution.work_item_id).unwrap_err();
+    assert!(format!("{error:#}").contains("does not match recovery predecessor"));
+
+    s.db.set_dispatch_wait_with_blocker(
+        &next.id,
+        DISPATCH_WAIT_REASON_AWAITING_PREDECESSOR_PRESERVATION,
+        Some(&s.execution.id),
+    )
+    .unwrap();
+    let (waiting, prior) = crate::clear_predecessor::predecessor(&s.db, &s.execution.work_item_id).unwrap();
+    assert_eq!(waiting.id, next.id);
+    assert_eq!(prior.id, s.execution.id);
 }
