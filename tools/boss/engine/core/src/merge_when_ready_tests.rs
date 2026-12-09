@@ -379,6 +379,19 @@ async fn an_unrecorded_continuation_retries_disarm_after_a_failure() {
     disarm_stopped_merge(&db, &NoopExecutionPublisher, &candidate, &retry).await;
     assert!(db.merge_disarm_pending(&task.id, &candidate.pr_url).unwrap());
     assert_eq!(retry.disarms.load(Ordering::SeqCst), 1);
+    let card = db
+        .get_work_tree(&product.id)
+        .unwrap()
+        .chores
+        .into_iter()
+        .find(|t| t.id == task.id)
+        .unwrap();
+    assert!(card.merge_queue_detail.as_deref().unwrap().contains("boom"));
+    let history = merge_history(&db, &task.id);
+    assert!(
+        history.iter().any(|(event, _, detail)| event == "disarm_failed"
+            && detail.as_deref().is_some_and(|text| text.contains("boom")))
+    );
     disarm_stopped_merge(&db, &NoopExecutionPublisher, &candidate, &retry).await;
     assert!(!db.merge_disarm_pending(&task.id, &candidate.pr_url).unwrap());
     assert_eq!(retry.disarms.load(Ordering::SeqCst), 2);

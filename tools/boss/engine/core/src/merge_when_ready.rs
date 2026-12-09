@@ -145,23 +145,12 @@ pub async fn gh_merge_when_ready_matching_head(
 mod orchestration;
 use orchestration::{GithubMergeClient, orchestrate};
 
-/// Turn off GitHub auto-merge for `pr_url` (`gh pr merge --disable-auto`).
+#[path = "merge_disarm.rs"]
+mod disarm;
+
+/// Remove queued and automatic merge requests, confirming GitHub's state.
 pub async fn gh_disarm_auto_merge(pr_url: &str) -> Result<()> {
-    let output = gh_scope(
-        callers::MERGE_WHEN_READY,
-        gh_output(&["pr", "merge", "--disable-auto", pr_url]),
-    )
-    .await
-    .map_err(|e| anyhow!("failed to spawn `gh pr merge --disable-auto`: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        return Err(anyhow!(
-            "gh pr merge --disable-auto failed: {}",
-            format!("{}{}", stderr.trim(), stdout.trim()).trim()
-        ));
-    }
-    Ok(())
+    disarm::disarm(&disarm::Github, pr_url).await
 }
 
 /// Executes the Direct merge-mechanism side effect (`gh pr merge --auto
@@ -186,7 +175,7 @@ pub trait DirectMergeExecutor: Send + Sync {
     /// the engine has stopped merging cannot be merged by GitHub anyway.
     async fn disarm(&self, pr_url: &str) -> Result<()>;
 
-    /// Whether GitHub currently has auto-merge armed for the PR. Consulted
+    /// Whether GitHub currently has a queued or automatic merge for the PR. Consulted
     /// when [`Self::disarm`] fails, to tell "nothing was left to turn off"
     /// from a real failure. Executors that cannot tell report an error, which
     /// is treated as "still armed".
@@ -293,9 +282,8 @@ pub async fn disarm_stopped_merge(
                         .then_some("merge_disarm_completed"))
                 }
             }
-            // A failed `--disable-auto` can only mean there was nothing to turn
-            // off (auto-merge was switched off elsewhere): ask GitHub rather
-            // than guess from the error wording, which is not a stable contract.
+            // A concurrent withdrawal may have finished the job. Confirm both
+            // queue membership and auto-merge state before retiring the obligation.
             Err(err) if matches!(executor.auto_merge_enabled(&candidate.pr_url).await, Ok(false)) => {
                 tracing::debug!(
                     work_item_id = %candidate.work_item_id,
@@ -309,6 +297,7 @@ pub async fn disarm_stopped_merge(
                     .then_some("merge_disarm_completed"))
             }
             Err(err) => {
+                db.observe_merge_lifecycle_detail(&candidate.work_item_id, "disarm_failed", "github_withdrawal_failed", Some(&format!("{err:#}")));
                 tracing::warn!(
                     work_item_id = %candidate.work_item_id,
                     pr_url = %candidate.pr_url,
@@ -590,32 +579,11 @@ impl DirectMergeExecutor for CommandDirectMergeExecutor {
     }
 }
 
-/// Whether GitHub has auto-merge armed for `pr_url` (`autoMergeRequest` is
-/// non-null in `gh pr view --json autoMergeRequest`).
+/// Whether GitHub still has a queued or automatic merge request for `pr_url`.
 pub async fn gh_auto_merge_enabled(pr_url: &str) -> Result<bool> {
-    let output = gh_scope(
-        callers::MERGE_WHEN_READY,
-        gh_output(&[
-            "pr",
-            "view",
-            pr_url,
-            "--json",
-            "autoMergeRequest",
-            "--jq",
-            ".autoMergeRequest != null",
-        ]),
-    )
-    .await
-    .map_err(|err| anyhow!("failed to spawn `gh pr view` for auto-merge state: {err}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(anyhow!("failed to read auto-merge state: {}", stderr.trim()));
-    }
-    match String::from_utf8_lossy(&output.stdout).trim() {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        other => Err(anyhow!("unexpected auto-merge state `{other}`")),
-    }
+    use disarm::Client;
+    let state = disarm::Github.probe(pr_url).await?;
+    Ok(state.queued || state.auto)
 }
 
 /// Classify failed `gh pr merge` output. Unanswered transport, 5xx and
