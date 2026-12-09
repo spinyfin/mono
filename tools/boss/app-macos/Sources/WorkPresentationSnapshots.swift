@@ -36,6 +36,7 @@ struct WorkBoardLayout: Equatable {
 
     @MainActor
     init(model: ChatViewModel) {
+        NavigatorWorkCounters.shared.record(.boardLayoutBuild)
         columns = Dictionary(uniqueKeysWithValues: WorkBoardColumnKey.allCases.map {
             ($0, model.workSections(in: $0).map(WorkBoardSectionLayout.init))
         })

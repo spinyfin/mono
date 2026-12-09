@@ -9,14 +9,12 @@ struct NavigatorChromeValue: Equatable {
     let isConnected: Bool
     let compatibilityMessage: String?
     let scopeKey: String
-    let sections: [NavigatorSectionRows]
+    let list: NavigatorSnapshot
     let collapsed: Set<NavigatorSection>
     let selectedRootID: String?
     let revealGeneration: UUID
     let isSearchActive: Bool
     let searchText: String
-    /// Row id → project name; empty when the scope is a single project.
-    let projectNames: [String: String]
     let scopeSelection: String
     let selectedProductName: String?
     let visibleProjectCount: Int
@@ -24,27 +22,36 @@ struct NavigatorChromeValue: Equatable {
     let selectedProject: WorkProject?
     let projectAttentionCount: Int
 
+    var sections: [NavigatorSectionRows] { list.sections }
+    var projectNames: [String: String] { list.projectNames }
+
+    /// SwiftUI also runs this on values captured by view closures, so it stays
+    /// independent of the task count: cheap scalars first, and the rows by
+    /// their snapshot revision alone.
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        NavigatorWorkCounters.shared.record(.chromeComparison)
+        return lhs.selectedRootID == rhs.selectedRootID && lhs.revealGeneration == rhs.revealGeneration
+            && lhs.list == rhs.list && lhs.isSearchActive == rhs.isSearchActive && lhs.searchText == rhs.searchText
+            && lhs.isConnected == rhs.isConnected && lhs.scopeKey == rhs.scopeKey
+            && lhs.scopeSelection == rhs.scopeSelection && lhs.visibleProjectCount == rhs.visibleProjectCount
+            && lhs.projectAttentionCount == rhs.projectAttentionCount
+            && lhs.compatibilityMessage == rhs.compatibilityMessage
+            && lhs.selectedProductName == rhs.selectedProductName && lhs.collapsed == rhs.collapsed
+            && lhs.projects == rhs.projects && lhs.selectedProject == rhs.selectedProject
+    }
+
     @MainActor
     init(model: ChatViewModel) {
         isConnected = model.isConnected
         compatibilityMessage = model.navigatorCompatibilityMessage
         scopeKey = model.navigatorScopeKey
-        sections = model.navigatorSections
+        list = model.navigatorSnapshot
         collapsed = model.navigatorCollapsed
         selectedRootID = model.navigator.selectedRootID
         revealGeneration = model.navigator.revealGeneration
         isSearchActive = model.isWorkSearchActive
         searchText = model.workSearchText
         let visible = model.visibleSelectedProjectFilterIDs
-        var names: [String: String] = [:]
-        if visible.count != 1 {
-            for section in sections {
-                for row in section.rows {
-                    if let name = model.projectName(for: row.task.projectID) { names[row.id] = name }
-                }
-            }
-        }
-        projectNames = names
         if model.filterToChoresOnly {
             scopeSelection = "unprojected"
         } else if visible.count > 1 {

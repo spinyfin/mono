@@ -194,8 +194,9 @@ struct WorkNavigatorObservedRow: View {
     }
 
     var body: some View {
-        WorkNavigatorRow(row: row, project: project, width: width, isSelected: isSelected,
+        NavigatorWorkCounters.shared.record(.rowBody)
+        return WorkNavigatorRow(row: row, project: project, width: width, isSelected: isSelected,
                          isWorkerActive: live.isWorkerActive)
-            .onChange(of: row) { _, row in live.setRow(row) }
+            .onChange(of: row.projection) { _, _ in live.setRow(row) }
     }
 }

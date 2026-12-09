@@ -23,8 +23,9 @@ struct WorkNavigatorView: View, @MainActor Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.model === rhs.model && lhs.workspace === rhs.workspace }
 
     var body: some View {
+        NavigatorWorkCounters.shared.record(.navigatorBody)
         let value = state.value
-        VStack(spacing: 0) {
+        return VStack(spacing: 0) {
             if !value.isConnected {
                 Text("Disconnected — showing the last snapshot. Changes are unavailable until reconnect.")
                     .font(.callout).foregroundStyle(.secondary).padding(8)
@@ -57,13 +58,16 @@ struct WorkNavigatorView: View, @MainActor Equatable {
         .environmentObject(model)
     }
 
+    // Bindings and actions below capture ids and scalars, never `value` or a
+    // row: SwiftUI compares what a closure captured on every transaction.
     private func navigator(_ value: NavigatorChromeValue) -> some View {
         let scope = value.scopeKey
         let sections = value.sections
+        let searchText = value.searchText
         return VStack(spacing: 8) {
             scopePicker(value)
             TextField("Search tasks and revision asks", text: Binding(
-                get: { value.searchText }, set: { model.workSearchText = $0 }))
+                get: { searchText }, set: { model.workSearchText = $0 }))
                 .textFieldStyle(.roundedBorder).padding(.horizontal, 8)
             GeometryReader { geometry in
                 ScrollViewReader { proxy in
@@ -76,10 +80,12 @@ struct WorkNavigatorView: View, @MainActor Equatable {
                                         Text("No tasks").font(.caption).foregroundStyle(.secondary).padding(8)
                                     }
                                     ForEach(section.rows) { row in
+                                        let rowID = row.id
+                                        let askID = row.matchingAskID
                                         Button {
-                                            model.selectWorkCard(row.id)
-                                            model.selectNavigatorRoot(row.id, askID: row.matchingAskID)
-                                            focus = .row(row.id)
+                                            model.selectWorkCard(rowID)
+                                            model.selectNavigatorRoot(rowID, askID: askID)
+                                            focus = .row(rowID)
                                         } label: {
                                             WorkNavigatorObservedRow(row: row,
                                                 project: value.projectNames[row.id],
@@ -89,9 +95,9 @@ struct WorkNavigatorView: View, @MainActor Equatable {
                                         }
                                         .buttonStyle(.plain)
                                         .focusable()
-                                        .focused($focus, equals: .row(row.id))
+                                        .focused($focus, equals: .row(rowID))
                                         .onKeyPress(.return) { focus = .detail; return .handled }
-                                        .id(row.id)
+                                        .id(rowID)
                                     }
                                 }
                             }
@@ -125,9 +131,10 @@ struct WorkNavigatorView: View, @MainActor Equatable {
     }
 
     private func scopePicker(_ value: NavigatorChromeValue) -> some View {
-        HStack {
+        let selection = value.scopeSelection
+        return HStack {
             Picker("Scope", selection: Binding(
-                get: { value.scopeSelection },
+                get: { selection },
                 set: { id in
                     guard id != "multiple" else { return }
                     model.changeNavigatorScope {
@@ -146,8 +153,11 @@ struct WorkNavigatorView: View, @MainActor Equatable {
                 ForEach(value.projects) { project in Text(project.name).tag(project.id) }
             }
             .labelsHidden()
-            if let project = value.selectedProject {
-                Button { model.pendingWorkEditRequest = WorkEditRequest(item: .project(project)) } label: { Image(systemName: "info.circle") }
+            if let projectID = value.selectedProject?.id {
+                Button {
+                    guard let project = model.project(withID: projectID) else { return }
+                    model.pendingWorkEditRequest = WorkEditRequest(item: .project(project))
+                } label: { Image(systemName: "info.circle") }
                     .help("Project information").disabled(!value.isConnected)
             }
             if value.projectAttentionCount > 0 {
@@ -162,10 +172,11 @@ struct WorkNavigatorView: View, @MainActor Equatable {
     }
 
     private func sectionHeader(_ section: NavigatorSectionRows, value: NavigatorChromeValue) -> some View {
-        let expanded = !value.collapsed.contains(section.section)
+        let kind = section.section
+        let expanded = !value.collapsed.contains(kind)
         return Button {
-            model.setNavigatorSection(section.section, expanded: !expanded)
-            focus = .section(section.section)
+            model.setNavigatorSection(kind, expanded: !expanded)
+            focus = .section(kind)
         } label: {
             HStack {
                 Image(systemName: expanded ? "chevron.down" : "chevron.right").frame(width: 12)

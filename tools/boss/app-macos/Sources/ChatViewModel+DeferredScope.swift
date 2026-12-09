@@ -5,6 +5,7 @@ extension ChatViewModel {
     var deferredWorkIndex: DeferredWorkIndex {
         if taskIndexByID == nil { rebuildTaskIndex() }
         if cachedDeferredWorkIndex == nil {
+            NavigatorWorkCounters.shared.record(.deferredIndexBuild)
             cachedDeferredWorkIndex = DeferredWorkIndex(
                 tasks: taskIndexByID ?? [:], dependencies: dependenciesByProductID
             )

@@ -17,9 +17,19 @@ struct WorkBoardView: View, @MainActor Equatable {
     init(model: ChatViewModel, style: KanbanBoardStyle) {
         self.model = model
         kanbanBoardStyle = style
-        _layout = StateObject(wrappedValue: WorkPresentationValue(updates: model.presentationUpdates) {
-            WorkBoardLayout(model: model)
-        })
+        _layout = StateObject(wrappedValue: Self.layoutPresentation(model: model))
+    }
+
+    /// The board stays mounted, hidden, behind the Navigator. Hold the last
+    /// layout until it is visible again; the mode switch itself publishes.
+    static func layoutPresentation(model: ChatViewModel) -> WorkPresentationValue<WorkBoardLayout> {
+        var last: WorkBoardLayout?
+        return WorkPresentationValue(updates: model.presentationUpdates) {
+            if let last, model.navigator.mode != .kanban { return last }
+            let next = WorkBoardLayout(model: model)
+            last = next
+            return next
+        }
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
