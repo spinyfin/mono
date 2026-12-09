@@ -346,9 +346,9 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(uuids, {"A", "B"})
         run.assert_called_once()
 
-    def test_default_inventory_does_not_walk_worker_data_or_unrelated_cache(self):
+    def test_default_inventory_checks_worker_data_and_unrelated_cache(self):
         with tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"]) as directory:
-            home = Path(directory)
+            home = Path(directory).resolve()
             candidate = home / "nativelink/releases/new/nativelink"
             candidate.parent.mkdir(parents=True)
             write_macho(candidate)
@@ -356,32 +356,37 @@ class IdentityTests(unittest.TestCase):
             data.mkdir()
             unrelated = home / ".cache/unrelated"
             unrelated.mkdir(parents=True)
-            data.chmod(0)
-            unrelated.chmod(0)
+            roots = [root for root in local_network.default_scan_roots(candidate, home)
+                     if root == home or home in root.parents]
             scandir = os.scandir
-            visited = []
-            def bounded_scan(root):
-                visited.append(root)
-                self.assertNotIn(Path(root), (home, home / "nativelink", data, unrelated))
-                return scandir(root)
-            try:
-                with patch.object(local_network.os, "scandir", side_effect=bounded_scan), \
-                        patch.object(local_network, "binary_identity",
-                                     return_value=(local_network.IDENTIFIER, {"A"})):
-                    local_network.verify_unique_identity(candidate, home=home)
-                self.assertTrue(visited)
-            finally:
-                data.chmod(0o700)
-                unrelated.chmod(0o700)
+            with patch.object(local_network.os, "scandir", wraps=scandir) as scans, \
+                    patch.object(local_network, "binary_identity",
+                                 return_value=(local_network.IDENTIFIER, {"A"})):
+                local_network.verify_unique_identity(candidate, home=home, scan_roots=roots)
+            visited = [Path(call.args[0]) for call in scans.call_args_list]
+            for location in (home, home / "nativelink", data, unrelated):
+                self.assertEqual(visited.count(location), 1)
+            for location in (data, unrelated):
+                with self.subTest(location=location):
+                    other = location / "nativelink"
+                    write_macho(other)
+                    with patch.object(local_network, "binary_identity", side_effect=[
+                            (local_network.IDENTIFIER, {"A"}), (None, {"A"})]):
+                        with self.assertRaisesRegex(RuntimeError, "LC_UUID collision"):
+                            local_network.verify_unique_identity(candidate, home=home, scan_roots=roots)
+                    other.unlink()
 
     def test_default_inventory_checks_recorded_snapshots_comparison_and_build_output(self):
         with tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"]) as directory:
-            home = Path(directory)
+            fixture = Path(directory).resolve()
+            home = fixture / "home"
             candidate = home / "nativelink/releases/new/nativelink"
             candidate.parent.mkdir(parents=True)
             write_macho(candidate)
-            release_bazel_out = home / "bazel-out-release/bin"
-            manual_bazel_out = home / "bazel-out-manual/bin"
+            # Directory links leave the home tree, so these copies require the
+            # explicit file roots even though physical build trees stay scanned.
+            release_bazel_out = fixture / "ssd/bazel-out-release/bin"
+            manual_bazel_out = fixture / "ssd/bazel-out-manual/bin"
             for out_dir in (release_bazel_out, manual_bazel_out):
                 out_dir.mkdir(parents=True)
             release_checkout = home / ".cache/nativelink-release/darwin-arm64/recipe123"
@@ -391,9 +396,9 @@ class IdentityTests(unittest.TestCase):
             manual_checkout.mkdir(parents=True)
             (manual_checkout / "bazel-bin").symlink_to(manual_bazel_out)
             locations = [
-                home / "previous",
-                home / "owned",
-                home / "bootstrap",
+                fixture / "previous",
+                fixture / "owned",
+                fixture / "bootstrap",
                 home / "nativelink/network-comparison/bare",
                 release_checkout / "bazel-bin",
                 manual_checkout / "bazel-bin",
@@ -412,11 +417,17 @@ class IdentityTests(unittest.TestCase):
                 with self.subTest(location=location):
                     other = location / "nativelink"
                     write_macho(other)
+                    roots = [root for root in local_network.default_scan_roots(candidate, home)
+                             if fixture in root.parents]
+                    expected_root = location.parent if location == locations[3] else location
+                    if location in locations[4:]:
+                        expected_root = other.resolve()
+                    self.assertIn(expected_root, roots)
                     with patch.object(local_network.os, "scandir", side_effect=assert_no_bazel_bin_walk), \
                             patch.object(local_network, "binary_identity", side_effect=[
                                 (local_network.IDENTIFIER, {"A"}), (None, {"A"})]):
                         with self.assertRaisesRegex(RuntimeError, "LC_UUID collision"):
-                            local_network.verify_unique_identity(candidate, home=home)
+                            local_network.verify_unique_identity(candidate, home=home, scan_roots=roots)
                     other.unlink()
 
     def test_documented_comparison_staging_imports_identity_comparison(self):
