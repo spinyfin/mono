@@ -420,15 +420,15 @@ async fn model_less_agy_snapshots_keep_the_launch_model_until_observed_or_mixed(
         )
     };
 
-    // Model-less full replacement stores the launch model so pricing and
-    // grouping agree. `NULL` is reserved for mixed-model runs.
+    // Model-less full replacement stores NULL; readers fall back to the launch
+    // model (so pricing and grouping agree) and flag `model_from_launch_tuple`.
     std::fs::write(&path, step(1, None)).unwrap();
     capture
         .capture_and_persist(&db, &execution.id, &path, None)
         .await
         .unwrap();
     let (model, labels) = model_of_report(&db);
-    assert_eq!(model.as_deref(), Some("gemini-launch"));
+    assert_eq!(model, None, "inferred model is not persisted as if observed");
     assert_eq!(labels, vec!["gemini-launch".to_owned()]);
     let records = db.cost_records_for_window(0, i64::MAX).unwrap();
     assert_eq!(
@@ -459,7 +459,7 @@ async fn model_less_agy_snapshots_keep_the_launch_model_until_observed_or_mixed(
         .unwrap();
     assert_eq!(model_of_report(&db).0.as_deref(), Some("gemini-observed"));
 
-    // Mixed observed models clear the model rather than reverting to the launch model.
+    // Mixed observed models store the mixed sentinel rather than reverting to the launch model.
     std::fs::write(
         &path,
         format!("{}{}", step(1, Some("gemini-observed")), step(2, Some("gemini-other"))),
@@ -471,7 +471,7 @@ async fn model_less_agy_snapshots_keep_the_launch_model_until_observed_or_mixed(
         .await
         .unwrap();
     let (mixed_model, _) = model_of_report(&db);
-    assert_eq!(mixed_model, None);
+    assert_eq!(mixed_model.as_deref(), Some(boss_protocol::MIXED_MODEL_SENTINEL));
     let mixed_records = db.cost_records_for_window(0, i64::MAX).unwrap();
     assert_eq!(
         boss_usage_report::priceable_run_model(
@@ -510,7 +510,10 @@ async fn model_less_agy_snapshots_keep_the_launch_model_until_observed_or_mixed(
         .capture_and_persist(&db, &execution.id, &path, None)
         .await
         .unwrap();
-    assert_eq!(model_of_report(&db).0, None);
+    assert_eq!(
+        model_of_report(&db).0.as_deref(),
+        Some(boss_protocol::MIXED_MODEL_SENTINEL)
+    );
 }
 
 #[tokio::test]
@@ -1612,4 +1615,92 @@ fn codex_discovery_ignores_newer_unrelated_jsonl_and_refuses_ambiguous_rollouts(
         super::discover_codex_transcript_in_root(&db, &execution.id, &root).is_none(),
         "several validated rollouts stay unbound"
     );
+}
+
+fn ingest_turn(
+    native: &mut native::NativeUsage,
+    updates: &Path,
+    prompt_id: &str,
+    input: i64,
+    cached: i64,
+    output: i64,
+) {
+    let line = grok_turn(
+        prompt_id,
+        json!({
+            "inputTokens": input, "cachedReadTokens": cached, "outputTokens": output, "modelCalls": 1,
+            "modelUsage": {"grok-4.5-build": {
+                "inputTokens": input, "cacheReadInputTokens": cached, "outputTokens": output
+            }}
+        }),
+    );
+    native.ingest(updates, &serde_json::from_str(&line).unwrap());
+}
+
+#[test]
+fn grok_summary_win_keeps_transcript_turns_across_polls_and_unreadable_sidecar() {
+    let updates = Path::new("/session/updates.jsonl");
+    let mut live = native::NativeUsage::default();
+    ingest_turn(&mut live, updates, "p1", 1_000, 0, 10);
+    // Truncated updates: the cumulative summary exceeds the one per-turn row.
+    live.ingest_grok_usage_file(
+        updates,
+        &json!({"primaryModelId": "grok-4.5-build", "inputTokens": 5_000, "cachedReadTokens": 0,
+                "outputTokens": 50, "modelCalls": 3}),
+    );
+    assert_eq!(live.snapshot().unwrap().input_tokens, Some(5_000));
+
+    // The sidecar is unreadable on later polls (no `ingest_grok_usage_file`),
+    // yet new transcript turns keep arriving. Neither the stale summary nor the
+    // earlier turn may be lost or double counted.
+    ingest_turn(&mut live, updates, "p2", 4_000, 0, 40);
+    ingest_turn(&mut live, updates, "p3", 3_000, 0, 30);
+    let live_snapshot = live.snapshot().unwrap();
+    assert_eq!(live_snapshot.input_tokens, Some(1_000 + 4_000 + 3_000));
+    assert_eq!(live_snapshot.output_tokens, Some(10 + 40 + 30));
+
+    // A sidecar that is still stale on the next successful read changes nothing.
+    live.ingest_grok_usage_file(
+        updates,
+        &json!({"primaryModelId": "grok-4.5-build", "inputTokens": 5_000, "cachedReadTokens": 0,
+                "outputTokens": 50, "modelCalls": 3}),
+    );
+    assert_eq!(live.snapshot().unwrap().input_tokens, live_snapshot.input_tokens);
+
+    // A fresh capture of the same files agrees with the live incremental one.
+    let mut fresh = native::NativeUsage::default();
+    for (id, input, output) in [("p1", 1_000, 10), ("p2", 4_000, 40), ("p3", 3_000, 30)] {
+        ingest_turn(&mut fresh, updates, id, input, 0, output);
+    }
+    fresh.ingest_grok_usage_file(
+        updates,
+        &json!({"primaryModelId": "grok-4.5-build", "inputTokens": 5_000, "cachedReadTokens": 0,
+                "outputTokens": 50, "modelCalls": 3}),
+    );
+    assert_eq!(fresh.snapshot().unwrap().input_tokens, live_snapshot.input_tokens);
+}
+
+#[test]
+fn grok_turn_usage_with_unknown_count_keeps_the_total_unknown() {
+    let first = grok_turn_usage("p1", 110, 10, 5, 1);
+    // A second per-call row whose output count is missing.
+    let second = json!({"method":"_x.ai/session/update","params":{"update":{
+        "sessionUpdate":"turn_usage","prompt_id":"p1",
+        "usage":{"inputTokens":220,"cachedReadTokens":20,"modelCalls":1}}}})
+    .to_string();
+    let merged = fold_once(&format!("{first}\n{second}\n"));
+    assert_eq!(merged.output_tokens, None);
+    assert!(merged.usage_unavailable.is_some());
+    assert_eq!(merged.input_tokens, Some((110 - 10) + (220 - 20)));
+}
+
+#[test]
+fn grok_turn_usage_without_single_call_delta_signal_keeps_the_latest_row() {
+    // A row reporting several model calls may be cumulative within the turn.
+    let first = grok_turn_usage("p1", 110, 10, 5, 1);
+    let cumulative = grok_turn_usage("p1", 330, 30, 12, 2);
+    let merged = fold_once(&format!("{first}\n{cumulative}\n"));
+    assert_eq!(merged.input_tokens, Some(330 - 30));
+    assert_eq!(merged.output_tokens, Some(12));
+    assert_eq!(merged.rounds, Some(2));
 }

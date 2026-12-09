@@ -961,6 +961,33 @@ fn caveat_codes_follow_each_case() {
 }
 
 #[test]
+fn mixed_model_runs_carry_model_mixed_not_model_from_launch_tuple() {
+    let mut mixed = with_model(
+        tokens(run("r", "e", "t1", BASE_EPOCH_S), 1, 1, 1, 1),
+        boss_protocol::MIXED_MODEL_SENTINEL,
+    );
+    mixed.execution_model = Some("opus".into());
+    let mixed_codes = caveat_codes_of(mixed);
+    assert!(mixed_codes.contains(&caveat::MODEL_MIXED.to_owned()), "{mixed_codes:?}");
+    assert!(
+        !mixed_codes.contains(&caveat::MODEL_FROM_LAUNCH_TUPLE.to_owned()),
+        "{mixed_codes:?}"
+    );
+    assert_eq!(
+        priceable_run_model(Some(boss_protocol::MIXED_MODEL_SENTINEL), Some("opus")),
+        None
+    );
+
+    // A model-less (inferred) run keeps the launch-tuple caveat and prices at the launch model.
+    let mut inferred = tokens(run("r", "e", "t1", BASE_EPOCH_S), 1, 1, 1, 1);
+    inferred.execution_model = Some("opus".into());
+    let inferred_codes = caveat_codes_of(inferred);
+    assert!(inferred_codes.contains(&caveat::MODEL_FROM_LAUNCH_TUPLE.to_owned()));
+    assert!(!inferred_codes.contains(&caveat::MODEL_MIXED.to_owned()));
+    assert_eq!(priceable_run_model(None, Some("opus")), Some("opus"));
+}
+
+#[test]
 fn grok_and_antigravity_measured_runs_are_partial_with_only_the_tokens_partial_caveat() {
     // Grok and Antigravity report every class except cache creation, so a measured run is partial.
     for driver in ["grok", "agy", "agy-3p"] {

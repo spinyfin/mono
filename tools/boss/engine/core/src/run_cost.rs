@@ -1312,12 +1312,11 @@ impl RunCostCapture {
 
     /// Track a delayed Grok recapture so [`Self::forget`] can abort it.
     pub fn track_delayed_recapture(&self, execution_id: &str, handle: tokio::task::JoinHandle<()>) {
-        self.delayed
-            .lock()
-            .expect("run cost capture mutex poisoned")
-            .entry(execution_id.to_owned())
-            .or_default()
-            .push(handle);
+        let mut delayed = self.delayed.lock().expect("run cost capture mutex poisoned");
+        let handles = delayed.entry(execution_id.to_owned()).or_default();
+        // Long runs fire this per hook; keep only recaptures still pending.
+        handles.retain(|pending| !pending.is_finished());
+        handles.push(handle);
     }
 
     /// Await delayed recapture tasks for one execution (tests).

@@ -82,6 +82,26 @@ async fn no_such_session_releases_the_pool_slot_after_a_refused_reap() {
     assert!(runner.calls().iter().all(|args| args[2] == "show-environment"));
 }
 
+/// Production wiring: with the shared capture handle, hook ingress and the
+/// lifecycle/sweep capture see the same tails and locks.
+#[tokio::test]
+async fn server_state_run_cost_capture_shares_tails_with_process_capture_when_wired_to_shared() {
+    let (state, _dir) = test_server_state_with_overrides(ServerStateOverrides {
+        run_cost_capture: Some(boss_engine_runtime::run_cost::shared_run_cost_capture()),
+        ..Default::default()
+    });
+    assert!(std::ptr::eq(
+        state.run_cost_capture.as_ref(),
+        boss_engine_runtime::run_cost::process_run_cost_capture(),
+    ));
+    // The unit-test default stays isolated from the process-wide instance.
+    let (isolated, _dir2) = test_server_state();
+    assert!(!std::ptr::eq(
+        isolated.run_cost_capture.as_ref(),
+        boss_engine_runtime::run_cost::process_run_cost_capture(),
+    ));
+}
+
 #[tokio::test]
 async fn terminal_run_retains_confinement_when_teardown_is_refused() {
     let (state, _dir) = test_server_state();
@@ -1783,8 +1803,9 @@ async fn agy_open_turn_usage_is_captured_after_interrupt_before_kill() {
 
 /// Grok `StopFailure` / `StopCancelled` are remapped to Notification, which
 /// is not a turn boundary; the delayed post-hook capture must still fold
-/// `turn_completed` written after the hook returns. Awaits the tracked
-/// recapture handle instead of sleeping a wall-clock margin.
+/// `turn_completed` written after the hook returns. The test waits for the
+/// tracked delayed-recapture task to finish via `drain_delayed_recapture`,
+/// then asserts the folded usage.
 async fn grok_stop_notification_captures_delayed_turn_completed(
     chore_name: &str,
     session_dir_name: &str,

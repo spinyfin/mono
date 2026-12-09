@@ -596,6 +596,8 @@ struct ServerStateOverrides {
     design_docs: Option<Arc<boss_engine_design_docs::DesignDocsService>>,
     read_admission: Option<Arc<read_admission::ReadAdmission>>,
     live_read_admission: Option<Arc<read_admission::ReadAdmission>>,
+    /// Run-cost capture override; `None` uses `transcript_persist::run_cost_capture_for_app`.
+    run_cost_capture: Option<Arc<boss_engine_runtime::run_cost::RunCostCapture>>,
     /// Global limiter for on-demand coordinator guidance fetches. `None` uses
     /// `coordinator_guidance::MAX_CONCURRENT_FETCHES` permits.
     guidance_fetches: Option<Arc<tokio::sync::Semaphore>>,
@@ -1510,6 +1512,7 @@ impl ServerState {
             design_docs: design_docs_override,
             read_admission: read_admission_override,
             live_read_admission: live_read_admission_override,
+            run_cost_capture: run_cost_capture_override,
             guidance_fetches: guidance_fetches_override,
             org_recheck: org_recheck_override,
             merge_probe: merge_probe_override,
@@ -2137,7 +2140,9 @@ impl ServerState {
                 .transcript_path_cache(Arc::new(
                     boss_engine_runtime::live_status_loop::TranscriptPathCache::new(),
                 ))
-                .run_cost_capture(transcript_persist::run_cost_capture_for_app())
+                .run_cost_capture(
+                    run_cost_capture_override.unwrap_or_else(transcript_persist::run_cost_capture_for_app),
+                )
                 .read_admission(read_admission_override.unwrap_or_default())
                 .maybe_live_read_admission(live_read_admission_override)
                 .maybe_guidance_fetches(guidance_fetches_override)

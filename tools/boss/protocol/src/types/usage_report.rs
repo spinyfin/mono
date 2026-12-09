@@ -42,6 +42,12 @@ fn is_zero_u32(value: &u32) -> bool {
 
 use super::{CostBucket, CostMeasurement, default_true};
 
+/// Value persisted in `work_runs.model` when a run observed more than one
+/// distinct model. `NULL` means no model was observed (the launch model is
+/// then used at read time), so the two cases carry different caveats and a
+/// mixed run is never priced at a single model's rate.
+pub const MIXED_MODEL_SENTINEL: &str = "<mixed>";
+
 /// Default `work_runs.usage_unavailable` text set before any provider token
 /// usage is observed. Shared across `work-db` (column default and snapshot
 /// fallback) and `usage-report` (suppressing the token-absence sentinel on
