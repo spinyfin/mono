@@ -1320,21 +1320,31 @@ fn find_duplicate_followup_target_in_tx(
     Ok(row)
 }
 
+/// Origin, dependency, and write attribution shared by follow-up creation modes.
+pub(crate) struct FollowupCreationContext<'a> {
+    pub origin: &'a Task,
+    pub unfinished_source: Option<&'a UnfinishedSource>,
+    pub actor: &'a str,
+    pub provenance: Option<&'a str>,
+}
+
 /// Shared single-member task/chore creation path for follow-up proposals.
 /// Called by both [`action_followup_group`] (human batch-accept) and
 /// [`WorkDb::triage_followup_proposal`] (background coordinator accept and
 /// forward-as-card).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn create_followup_task_for_member_in_tx(
     conn: &Connection,
-    origin: &Task,
-    unfinished_source: Option<&UnfinishedSource>,
+    context: FollowupCreationContext<'_>,
     m: &Attention,
     override_: &FollowupMemberOverride,
     mode: FollowupAcceptMode<'_>,
-    actor: &str,
-    provenance: Option<&str>,
 ) -> Result<(Task, String)> {
+    let FollowupCreationContext {
+        origin,
+        unfinished_source,
+        actor,
+        provenance,
+    } = context;
     let name = override_
         .name
         .as_deref()
@@ -1380,7 +1390,12 @@ pub(crate) fn create_followup_task_for_member_in_tx(
         None => origin.project_id.clone(),
     };
 
-    let (origin_task_short_id, origin_pr_number) = origin_provenance_in_tx(conn, origin)?;
+    let (origin_task_short_id, origin_pr_number) = if matches!(mode, FollowupAcceptMode::Human) {
+        (None, None)
+    } else {
+        let (short_id, pr_number) = origin_provenance_in_tx(conn, origin)?;
+        (short_id.filter(|_| product_id == origin.product_id), pr_number)
+    };
 
     if matches!(mode, FollowupAcceptMode::BackgroundCoordinator { .. })
         && let Some((existing_id, existing_short_id)) =
@@ -1394,9 +1409,7 @@ pub(crate) fn create_followup_task_for_member_in_tx(
 
     let mut depends_on = Vec::new();
     let mut autostart = matches!(mode, FollowupAcceptMode::Human);
-    if !matches!(mode, FollowupAcceptMode::BackgroundCoordinatorForwardCard)
-        && let Some(source) = unfinished_source
-    {
+    if let Some(source) = unfinished_source {
         if product_id == source.product_id {
             if source.can_block_same_product {
                 depends_on.push(source.prerequisite_task_id.clone());
@@ -1443,7 +1456,7 @@ pub(crate) fn create_followup_task_for_member_in_tx(
     // Honor an explicit chore kind from the proposal or override.
     let as_chore = work_kind == Some("chore") || project_id.is_none();
 
-    let mut created = if as_chore {
+    let created = if as_chore {
         insert_chore_in_tx_as_actor_with_provenance(
             conn,
             CreateChoreInput::builder()
@@ -1523,11 +1536,14 @@ pub(crate) fn create_followup_task_for_member_in_tx(
         }
         FollowupAcceptMode::BackgroundCoordinatorForwardCard => {
             // Leave `worker_proposals` in `proposed` until the human answers the card.
-            let _ = &mut created;
             "forwarded to human as decision card".to_owned()
         }
     };
 
+    conn.execute(
+        "INSERT INTO followup_materializations (attention_id, task_id) VALUES (?1, ?2)",
+        params![m.id, created.id],
+    )?;
     Ok((created, decision_reason))
 }
 
@@ -1751,18 +1767,36 @@ fn action_followup_group(
     let unfinished_source = resolve_unfinished_source(conn, &origin, pr_checker)?;
 
     let mut created_ids = Vec::with_capacity(accepted.len());
-    let mut created_refs = Vec::with_capacity(accepted.len());
+    let mut created_refs: Vec<serde_json::Value> = group
+        .produced_artifact_ref
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|value| value.get("tasks").and_then(serde_json::Value::as_array).cloned())
+        .unwrap_or_default();
     for m in accepted {
+        let materialized: Option<String> = conn
+            .query_row(
+                "SELECT task_id FROM followup_materializations WHERE attention_id = ?1",
+                [&m.id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = materialized {
+            created_ids.push(id);
+            continue;
+        }
         let override_ = overrides.get(&m.id).unwrap_or(&empty_override);
         let (created, _decision_reason) = create_followup_task_for_member_in_tx(
             conn,
-            &origin,
-            unfinished_source.as_ref(),
+            FollowupCreationContext {
+                origin: &origin,
+                unfinished_source: unfinished_source.as_ref(),
+                actor,
+                provenance,
+            },
             m,
             override_,
             FollowupAcceptMode::Human,
-            actor,
-            provenance,
         )?;
         created_refs.push(serde_json::json!({
             "task_id": created.id,
@@ -1777,6 +1811,14 @@ fn action_followup_group(
     // `proposed` forever even though the group it staged into is now
     // terminal.
     for m in members.iter().filter(|m| m.answer_state != "answered") {
+        let materialized: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM followup_materializations WHERE attention_id = ?1)",
+            [&m.id],
+            |row| row.get(0),
+        )?;
+        if materialized {
+            continue;
+        }
         mark_followup_proposal_decided_in_tx(
             conn,
             m.source_proposal_id.as_deref(),

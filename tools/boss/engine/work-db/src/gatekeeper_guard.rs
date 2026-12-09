@@ -145,16 +145,9 @@ impl WorkDb {
         }
         check_active_turn(&event, binding)?;
         let task = query_task(&tx, &event.work_item_id)?;
-        let snapshot_stale = match event.trigger_kind {
-            // Follow-up triage outlives edits to the originating task's brief
-            // or status; only soft-deletion of the originating item invalidates it.
-            boss_protocol::GatekeeperTriggerKind::FollowupProposals => {
-                task.as_ref().is_none_or(|task| task.deleted_at.is_some())
-            }
-            _ => task.as_ref().is_none_or(|task| {
-                task.deleted_at.is_some() || task_description_sha256(&task.description) != event.task_description_sha256
-            }),
-        };
+        let snapshot_stale = task.as_ref().is_none_or(|task| {
+            task.deleted_at.is_some() || task_description_sha256(&task.description) != event.task_description_sha256
+        });
         if snapshot_stale {
             tx.execute("UPDATE gatekeeper_events SET state = 'resolved', disposition = 'superseded_by_operator', resolved_at = ?2 WHERE id = ?1", params![event.id, now_string()])?;
             tx.commit()?;
@@ -200,11 +193,7 @@ impl WorkDb {
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
         let prior_count: i64 = tx.query_row("SELECT COUNT(*) FROM gatekeeper_actions WHERE gatekeeper_event_id = ?1 AND action_kind IN ('create_followup', 'create_prerequisite', 'create_revision')", [&event.id], |row| row.get(0))?;
-        let is_followup_triage = event.trigger_kind == boss_protocol::GatekeeperTriggerKind::FollowupProposals
-            && matches!(
-                kind,
-                GatekeeperActionKind::CreateFollowup | GatekeeperActionKind::RaiseCard
-            );
+        let is_followup_triage = event.trigger_kind == boss_protocol::GatekeeperTriggerKind::FollowupProposals;
         if is_followup_triage {
             if created.len() > 1 {
                 return Err(refuse(

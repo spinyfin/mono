@@ -839,6 +839,16 @@ pub(super) fn apply_item_answer_in_tx(
         question,
         proposal_id,
     } = target;
+    let forwarded_followup_card: bool = ctx.is_canonical
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM followup_materializations m
+         JOIN attentions a ON a.id = m.attention_id
+         LEFT JOIN worker_proposals p ON p.id = a.source_proposal_id
+         WHERE m.task_id = ?1 AND m.question_id = ?2
+           AND (a.source_proposal_id IS NULL OR p.kind = 'followup_task'))",
+            params![task.id, question.question.id],
+            |row| row.get(0),
+        )?;
     let mut effect = ItemAnswerEffect::default();
     let mut archive_reason = None;
     let ladder_question = ctx.is_canonical && crate::progression_ladder::is_ladder_question(tx, &question.question.id)?;
@@ -954,11 +964,7 @@ pub(super) fn apply_item_answer_in_tx(
             )?;
             effect.prerequisite_work_item_id = Some(linked.id);
         }
-        (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::YesNo)
-            if task
-                .created_via
-                .starts_with(boss_protocol::CREATED_VIA_BG_FOLLOWUP_CARD_PREFIX) =>
-        {
+        (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::YesNo) if forwarded_followup_card => {
             // Forwarded follow-up proposal accepted by human: keep it parked in
             // the backlog (`autostart = 0`, `status = 'todo'`) so the human
             // controls when it starts, and mark the originating proposal applied.
@@ -989,11 +995,7 @@ pub(super) fn apply_item_answer_in_tx(
             stage_task_board_change(pending, tx, &task.id)?;
             effect.touched_work_item_ids.push(task.id.clone());
         }
-        (OperatorAnswer::YesNo { value: false }, OperatorAnswerType::YesNo)
-            if task
-                .created_via
-                .starts_with(boss_protocol::CREATED_VIA_BG_FOLLOWUP_CARD_PREFIX) =>
-        {
+        (OperatorAnswer::YesNo { value: false }, OperatorAnswerType::YesNo) if forwarded_followup_card => {
             if !proposal_id.is_empty() {
                 crate::proposals::mark_followup_proposal_decided_in_tx(
                     tx,
@@ -1045,11 +1047,7 @@ pub(super) fn apply_item_answer_in_tx(
         (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. })
             if ctx.disposition == Some(ChoiceDisposition::Archive) =>
         {
-            if task
-                .created_via
-                .starts_with(boss_protocol::CREATED_VIA_BG_FOLLOWUP_CARD_PREFIX)
-                && !proposal_id.is_empty()
-            {
+            if forwarded_followup_card && !proposal_id.is_empty() {
                 crate::proposals::mark_followup_proposal_decided_in_tx(
                     tx,
                     Some(proposal_id),

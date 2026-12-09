@@ -583,6 +583,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: driver_allocation::launch_flag_fold_migration::migrate,
         },
         Migration {
+            id: schema_gatekeeper::FOLLOWUP_MATERIALIZATIONS_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: schema_gatekeeper::migrate_followup_materializations,
+        },
+        Migration {
             id: driver_allocation::traffic_split_migration::MIGRATION_ID.into(),
             legacy_version: None,
             apply: driver_allocation::traffic_split_migration::migrate,

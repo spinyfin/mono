@@ -993,7 +993,7 @@ pub(crate) fn mark_followup_proposal_decided_in_tx(
     conn.execute(
         "UPDATE worker_proposals
          SET state = ?2, decided_by = ?3, decision_reason = ?4, applied_ref = ?5, decided_at = ?6
-         WHERE id = ?1",
+         WHERE id = ?1 AND kind = 'followup_task' AND state = 'proposed'",
         params![
             proposal_id,
             state.as_str(),

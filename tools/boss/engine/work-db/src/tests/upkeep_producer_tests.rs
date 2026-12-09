@@ -836,3 +836,445 @@ fn every_candidate_listing_is_registered_or_exempted() {
     }
     assert!(failures.is_empty(), "upkeep listing coverage:\n{}", failures.join("\n"));
 }
+
+// Follow-up batch lifecycle, including timeout/manual handoff and late arrivals.
+mod followup_triage_tests {
+    use crate::gatekeeper_guard::GatekeeperBinding;
+    use crate::pr_state::{FakePrStateChecker, PrOpenState};
+    use crate::test_support::{create_test_chore, create_test_product, open_db};
+    use crate::tests::gatekeeper_routing_tests::{
+        load_task, sample_question, start_chore_execution, submit_run_done_question,
+    };
+    use crate::{ProposalApplyFlags, SubmitWorkerProposalInput, WorkDb};
+    use boss_protocol::{CreateAttentionInput, FollowupMemberOverride, GatekeeperFollowupAction, GatekeeperResolution};
+    use boss_protocol::{
+        GatekeeperDisposition, GatekeeperEventState, OperatorAnswer, OperatorAnswerType, ProposalKind, ProposalState,
+        Task, TaskStatus,
+    };
+    use rusqlite::params;
+
+    fn member(db: &WorkDb, origin: &Task, name: &str) -> (boss_protocol::Attention, boss_protocol::AttentionGroup) {
+        db.create_attention(
+            CreateAttentionInput::builder()
+                .kind("followup")
+                .association_task_id(&origin.id)
+                .source_kind("task_transcript")
+                .source_task_id(&origin.id)
+                .proposed_name(name)
+                .proposed_description("Improve follow-up handling")
+                .build(),
+        )
+        .unwrap()
+    }
+
+    fn staged_member(
+        db: &WorkDb,
+        origin: &Task,
+        execution: &str,
+        name: &str,
+    ) -> (boss_protocol::Attention, boss_protocol::AttentionGroup) {
+        let payload = serde_json::json!({"proposed_name": name, "proposed_description": "Improve follow-up handling", "rationale": "Found during implementation"}).to_string();
+        db.submit_worker_proposal_with_apply_flags(
+            SubmitWorkerProposalInput {
+                execution_id: execution,
+                work_item_id: &origin.id,
+                kind: ProposalKind::FollowupTask,
+                payload_json: &payload,
+                idempotency_key: name,
+            },
+            ProposalApplyFlags {
+                background_coordinator: true,
+                bg_coordinator_followup_triage: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap()
+        .staged_followup
+        .unwrap()
+    }
+
+    fn claim(db: &WorkDb) -> GatekeeperBinding {
+        db.enqueue_pending_followup_batches().unwrap();
+        let events = db.gatekeeper_digest(None, 20).unwrap().events;
+        let queued: Vec<_> = events
+            .iter()
+            .filter(|detail| detail.event.state == GatekeeperEventState::Queued)
+            .collect();
+        assert_eq!(queued.len(), 1);
+        let id = queued[0].event.id.clone();
+        db.mark_gatekeeper_event_evaluating(&id, Some("followup-regression"))
+            .unwrap()
+            .unwrap();
+        GatekeeperBinding {
+            event_id: id,
+            spawn_token: "followup-regression".to_owned(),
+        }
+    }
+
+    fn accept(db: &WorkDb, binding: &GatekeeperBinding, id: &str) -> String {
+        db.triage_followup_proposal(
+            binding,
+            id,
+            GatekeeperFollowupAction::Accept {
+                overrides: Default::default(),
+                reason: None,
+            },
+        )
+        .unwrap()
+        .created_task_id
+        .unwrap()
+    }
+
+    #[test]
+    fn partial_automatic_accept_then_human_batch_reuses_materialization_with_or_without_proposal_id() {
+        for staged in [false, true] {
+            let (_dir, db) = open_db();
+            let product = create_test_product(&db);
+            let origin = create_test_chore(&db, product.id, "Mixed triage origin");
+            let exec = start_chore_execution(&db, &origin.id);
+            let (automatic, group) = if staged {
+                staged_member(&db, &origin, &exec, "Automatic member")
+            } else {
+                member(&db, &origin, "Automatic member")
+            };
+            let (human, _) = member(&db, &origin, "Human member");
+            let (rejected, _) = staged_member(&db, &origin, &exec, "Rejected member");
+            let binding = claim(&db);
+            let automatic_id = accept(&db, &binding, &automatic.id);
+            db.triage_followup_proposal(
+                &binding,
+                &rejected.id,
+                GatekeeperFollowupAction::Reject {
+                    reason: "Already covered by existing work".to_owned(),
+                },
+            )
+            .unwrap();
+            db.promote_gatekeeper_event_passthrough(&binding.event_id, GatekeeperDisposition::PassthroughTimeout)
+                .unwrap();
+            db.answer_attention(&human.id, None, false, false).unwrap();
+            let result = db
+                .action_attention_group(
+                    &group.id,
+                    false,
+                    &Default::default(),
+                    &FakePrStateChecker::always(PrOpenState::Open),
+                )
+                .unwrap();
+            assert_eq!(result.produced_work_item_ids.len(), 2);
+            assert!(result.produced_work_item_ids.contains(&automatic_id));
+            let artifact: serde_json::Value =
+                serde_json::from_str(result.group.produced_artifact_ref.as_ref().unwrap()).unwrap();
+            assert_eq!(artifact["tasks"].as_array().unwrap().len(), 2);
+            let automatic_task = load_task(&db, &automatic_id);
+            assert!(!automatic_task.autostart);
+            assert_eq!(automatic_task.origin_task_short_id, origin.short_id);
+            let human_id = result
+                .produced_work_item_ids
+                .iter()
+                .find(|id| **id != automatic_id)
+                .unwrap();
+            let human_task = load_task(&db, human_id);
+            assert!(human_task.autostart);
+            assert_eq!(human_task.origin_task_short_id, None);
+            assert_eq!(human_task.origin_pr_number, None);
+            let count: i64 = db
+                .connect()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM tasks WHERE name = 'Automatic member'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 1);
+            let proposals = db
+                .list_worker_proposals(None, Some(&origin.id), Some(ProposalKind::FollowupTask), None, None)
+                .unwrap();
+            let rejected_row = proposals
+                .iter()
+                .find(|p| Some(&p.id) == rejected.source_proposal_id.as_ref())
+                .unwrap();
+            assert_eq!(
+                rejected_row.decided_by,
+                Some(boss_protocol::ProposalDecider::Coordinator)
+            );
+            assert_eq!(
+                rejected_row.decision_reason.as_deref(),
+                Some("Already covered by existing work")
+            );
+            if staged {
+                let row = proposals
+                    .iter()
+                    .find(|p| Some(&p.id) == automatic.source_proposal_id.as_ref())
+                    .unwrap();
+                assert_eq!(row.applied_ref.as_deref(), Some(automatic_id.as_str()));
+                assert_eq!(row.decided_by, Some(boss_protocol::ProposalDecider::Coordinator));
+            }
+        }
+    }
+
+    #[test]
+    fn late_member_gets_a_new_batch_after_current_snapshot_resolves() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let origin = create_test_chore(&db, product.id, "Late proposal origin");
+        let exec = start_chore_execution(&db, &origin.id);
+        let (first, _) = staged_member(&db, &origin, &exec, "First member");
+        let binding = claim(&db);
+        let (late, _) = staged_member(&db, &origin, &exec, "Late member");
+        accept(&db, &binding, &first.id);
+        db.resolve_gatekeeper_event(
+            &binding,
+            "Triaged the snapshot",
+            GatekeeperResolution::Answer { answer: None },
+        )
+        .unwrap();
+        let next = claim(&db);
+        assert_ne!(next.event_id, binding.event_id);
+        let event = db.get_gatekeeper_event(&next.event_id).unwrap().unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&event.original_payload_json).unwrap();
+        assert_eq!(payload["proposals"].as_array().unwrap().len(), 1);
+        assert_eq!(payload["proposals"][0]["attention_id"], late.id);
+        accept(&db, &next, &late.id);
+        db.resolve_gatekeeper_event(
+            &next,
+            "Triaged late proposal",
+            GatekeeperResolution::Answer { answer: None },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn human_edit_supersedes_triage_and_ordinary_background_mutation() {
+        for actor in ["human", "boss"] {
+            let (_dir, db) = open_db();
+            let product = create_test_product(&db);
+            let origin = create_test_chore(&db, product.id, "Concurrent edit origin");
+            let (proposal, _) = member(&db, &origin, "Pending member");
+            let binding = claim(&db);
+            db.update_work_item_as_actor(
+                &origin.id,
+                boss_protocol::WorkItemPatch {
+                    description: Some("New human brief".to_owned()),
+                    ..Default::default()
+                },
+                actor,
+            )
+            .unwrap();
+            let err = db
+                .triage_followup_proposal(
+                    &binding,
+                    &proposal.id,
+                    GatekeeperFollowupAction::Reject {
+                        reason: "Old reasoning".to_owned(),
+                    },
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("superseded"), "{err}");
+            let err = db
+                .apply_gatekeeper_mutation(
+                    &binding,
+                    boss_protocol::FrontendRequest::UpdateWorkItem {
+                        id: origin.id.clone(),
+                        patch: Box::new(boss_protocol::WorkItemPatch {
+                            description: Some("Stale coordinator brief".to_owned()),
+                            ..Default::default()
+                        }),
+                    },
+                    |_| false,
+                )
+                .err()
+                .unwrap();
+            assert!(err.to_string().contains("superseded"), "{err}");
+            assert_eq!(load_task(&db, &origin.id).description, "New human brief");
+        }
+    }
+
+    #[test]
+    fn forwarded_card_waits_for_origin_and_later_questions_keep_normal_semantics() {
+        for answer in [true, false] {
+            let (_dir, db) = open_db();
+            let product = create_test_product(&db);
+            let origin = create_test_chore(&db, product.id, "Forward origin");
+            let origin_exec = start_chore_execution(&db, &origin.id);
+            let (proposal, _) = staged_member(&db, &origin, &origin_exec, "Forwarded member");
+            let binding = claim(&db);
+            let card_id = db
+                .triage_followup_proposal(
+                    &binding,
+                    &proposal.id,
+                    GatekeeperFollowupAction::Forward {
+                        question: Box::new(sample_question("Approve this follow-up?")),
+                        overrides: Default::default(),
+                    },
+                )
+                .unwrap()
+                .created_task_id
+                .unwrap();
+            let dependency: bool = db.connect().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM work_item_dependencies WHERE dependent_id = ?1 AND prerequisite_id = ?2)",
+            params![card_id, origin.id], |r| r.get(0)).unwrap();
+            assert!(dependency);
+            db.resolve_gatekeeper_event(
+                &binding,
+                "Forwarded decision",
+                GatekeeperResolution::Answer { answer: None },
+            )
+            .unwrap();
+            db.answer_operator_question(&card_id, OperatorAnswer::YesNo { value: true })
+                .unwrap();
+            assert!(!load_task(&db, &card_id).autostart);
+            crate::task_status_audit::execute(
+                &db.connect().unwrap(),
+                "merge",
+                "engine",
+                "UPDATE tasks SET status = 'done' WHERE id = ?1",
+                [&origin.id],
+            )
+            .unwrap();
+            let exec = start_chore_execution(&db, &card_id);
+            let question = sample_question("Use the revised implementation approach?");
+            submit_run_done_question(&db, &exec, &card_id, &question, false, "ordinary-question");
+            db.record_worker_awaiting_operator_answer(&exec, "blocked", &question)
+                .unwrap()
+                .unwrap();
+            db.answer_operator_question(&card_id, OperatorAnswer::YesNo { value: answer })
+                .unwrap();
+            let task = load_task(&db, &card_id);
+            assert_ne!(task.status, TaskStatus::Archived);
+            if answer {
+                assert!(task.autostart, "ordinary Yes must resume the worker");
+            }
+            let row = db
+                .list_worker_proposals(None, Some(&card_id), Some(ProposalKind::RunDone), None, None)
+                .unwrap();
+            assert_eq!(row[0].state, ProposalState::Applied);
+            assert_ne!(
+                row[0].decision_reason.as_deref(),
+                Some("human declined forwarded follow-up proposal")
+            );
+        }
+    }
+
+    #[test]
+    fn multiple_choice_forward_is_refused_without_creating_a_placeholder() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let origin = create_test_chore(&db, product.id, "Choice origin");
+        let (proposal, _) = member(&db, &origin, "Choice member");
+        let binding = claim(&db);
+        let mut question = sample_question("Which implementation?");
+        question.answer_type = OperatorAnswerType::MultipleChoice {
+            choices: vec!["First".to_owned(), "Second".to_owned()],
+            options: vec![
+                boss_protocol::OperatorChoiceOption::resume("First"),
+                boss_protocol::OperatorChoiceOption::new("Second", boss_protocol::ChoiceDisposition::Archive),
+            ],
+        };
+        question.explanation = "Context:\nChoose an approach.\nFirst:\nUse the first approach.\nSecond:\nArchive the proposal.\nRecommendation:\nUse the first approach.".to_owned();
+        let err = db
+            .triage_followup_proposal(
+                &binding,
+                &proposal.id,
+                GatekeeperFollowupAction::Forward {
+                    question: Box::new(question),
+                    overrides: Default::default(),
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("yes/no"), "{err}");
+        assert!(
+            db.gatekeeper_event_detail(&binding.event_id)
+                .unwrap()
+                .actions
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn cross_product_background_creation_does_not_copy_product_local_origin_id() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let other = create_test_product(&db);
+        let origin = create_test_chore(&db, product.id, "Reparent origin");
+        let (proposal, _) = member(&db, &origin, "Reparent member");
+        let second = member(&db, &origin, "Another reparent member").0;
+        let conn = db.connect().unwrap();
+        let source = crate::attentions::resolve_unfinished_source_in_tx(
+            &conn,
+            &origin,
+            &FakePrStateChecker::always(PrOpenState::Open),
+        )
+        .unwrap();
+        for (index, mode) in [
+            crate::attentions::FollowupAcceptMode::BackgroundCoordinator { reason: None },
+            crate::attentions::FollowupAcceptMode::BackgroundCoordinatorForwardCard,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let proposal = if index == 0 { proposal.clone() } else { second.clone() };
+            let (task, _) = crate::attentions::create_followup_task_for_member_in_tx(
+                &conn,
+                crate::attentions::FollowupCreationContext {
+                    origin: &origin,
+                    unfinished_source: source.as_ref(),
+                    actor: "bg_coordinator",
+                    provenance: None,
+                },
+                &proposal,
+                &FollowupMemberOverride::builder().product_id(&other.id).build(),
+                mode,
+            )
+            .unwrap();
+            assert_eq!(task.origin_task_short_id, None);
+            assert!(!task.autostart);
+            assert!(task.description.contains("Wait for source PR"));
+        }
+    }
+
+    #[test]
+    fn materialization_upgrade_recovers_existing_accept_and_forward_actions() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let origin = create_test_chore(&db, product.id, "Upgrade origin");
+        let (accepted, _) = member(&db, &origin, "Existing accept");
+        let (forwarded, _) = member(&db, &origin, "Existing forward");
+        let binding = claim(&db);
+        let accepted_id = accept(&db, &binding, &accepted.id);
+        let card_id = db
+            .triage_followup_proposal(
+                &binding,
+                &forwarded.id,
+                GatekeeperFollowupAction::Forward {
+                    question: Box::new(sample_question("Approve the follow-up?")),
+                    overrides: Default::default(),
+                },
+            )
+            .unwrap()
+            .created_task_id
+            .unwrap();
+        {
+            let conn = db.connect().unwrap();
+            conn.execute_batch("DROP TABLE followup_materializations").unwrap();
+            crate::schema_gatekeeper::migrate_followup_materializations(&conn).unwrap();
+            crate::schema_gatekeeper::migrate_followup_materializations(&conn).unwrap();
+            let rows: Vec<(String, Option<String>)> = conn
+                .prepare("SELECT task_id, question_id FROM followup_materializations ORDER BY task_id")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().any(|(id, q)| id == &accepted_id && q.is_none()));
+            assert!(rows.iter().any(|(id, q)| id == &card_id && q.is_some()));
+            let violations: i64 = conn
+                .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(violations, 0);
+        }
+        db.answer_operator_question(&card_id, OperatorAnswer::YesNo { value: false })
+            .unwrap();
+        assert_eq!(load_task(&db, &card_id).status, TaskStatus::Archived);
+    }
+}

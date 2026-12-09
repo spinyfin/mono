@@ -22,7 +22,7 @@ use crate::pr_state::{FakePrStateChecker, PrOpenState};
 use crate::test_support::{create_ready_chore_execution, create_test_chore, create_test_product, open_db};
 use crate::{CreateRevisionInput, ProposalApplyFlags, SubmitWorkerProposalInput, WorkDb};
 
-fn sample_question(text: &str) -> OperatorQuestion {
+pub(super) fn sample_question(text: &str) -> OperatorQuestion {
     OperatorQuestion {
         text: text.to_owned(),
         answer_type: OperatorAnswerType::YesNo,
@@ -30,20 +30,20 @@ fn sample_question(text: &str) -> OperatorQuestion {
     }
 }
 
-fn load_task(db: &WorkDb, id: &str) -> Task {
+pub(super) fn load_task(db: &WorkDb, id: &str) -> Task {
     crate::query_ensure::query_task(&db.connect().unwrap(), id)
         .unwrap()
         .unwrap()
 }
 
-fn start_chore_execution(db: &WorkDb, chore_id: &str) -> String {
+pub(super) fn start_chore_execution(db: &WorkDb, chore_id: &str) -> String {
     let exec = create_ready_chore_execution(db, chore_id.to_owned());
     db.start_execution_run(&exec.id, "w", "s", "lease", "ws", "/tmp/ws")
         .unwrap();
     exec.id
 }
 
-fn submit_run_done_question(
+pub(super) fn submit_run_done_question(
     db: &WorkDb,
     exec_id: &str,
     chore_id: &str,
@@ -2579,7 +2579,9 @@ fn followup_proposals_batch_delivery_accept_dedup_reject_forward_and_audit() {
     );
     let group_id = p1.staged_followup.as_ref().unwrap().1.id.clone();
 
-    // All three proposals coalesce into ONE queued `followup_proposals` event.
+    let p4 = submit("fu-4", "Improve parser diagnostics", "Report input offsets.", "chore");
+
+    // All four proposals coalesce into ONE queued `followup_proposals` event.
     let events = db.list_gatekeeper_events_for_item(&origin.id).unwrap();
     assert_eq!(events.len(), 1);
     let ev = &events[0];
@@ -2587,15 +2589,15 @@ fn followup_proposals_batch_delivery_accept_dedup_reject_forward_and_audit() {
     assert_eq!(ev.state, GatekeeperEventState::Queued);
     let batch_payload: serde_json::Value = serde_json::from_str(&ev.original_payload_json).unwrap();
     assert_eq!(batch_payload["group_id"], group_id);
-    assert_eq!(batch_payload["proposals"].as_array().unwrap().len(), 3);
+    assert_eq!(batch_payload["proposals"].as_array().unwrap().len(), 4);
 
     // Originating task moving to `done` must NOT supersede the active followup_proposals event.
-    db.update_work_item(
-        &origin.id,
-        boss_protocol::WorkItemPatch {
-            status: Some("done".to_owned()),
-            ..Default::default()
-        },
+    crate::task_status_audit::execute(
+        &db.connect().unwrap(),
+        "merge",
+        "engine",
+        "UPDATE tasks SET status = 'done' WHERE id = ?1",
+        [&origin.id],
     )
     .unwrap();
     assert_eq!(
@@ -2676,6 +2678,16 @@ fn followup_proposals_batch_delivery_accept_dedup_reject_forward_and_audit() {
     assert_eq!(p1_row.decided_by, Some(boss_protocol::ProposalDecider::Coordinator));
     assert_eq!(p1_row.applied_ref.as_deref(), Some(created_id.as_str()));
 
+    db.triage_followup_proposal(
+        &binding,
+        &p4.proposal.id,
+        boss_protocol::GatekeeperFollowupAction::Accept {
+            overrides: Default::default(),
+            reason: None,
+        },
+    )
+    .unwrap();
+
     // 2. Dedup blocks accepting p2 (same title as existing_dup); rejecting records the reason.
     let dup_err = db
         .triage_followup_proposal(
@@ -2747,11 +2759,11 @@ fn followup_proposals_batch_delivery_accept_dedup_reject_forward_and_audit() {
     );
     assert!(card_task.operator_question.is_some());
 
-    // Resolve the batch event now that all 3 proposals are decided.
+    // Resolve the batch event now that all 4 proposals are decided.
     let detail = db
         .resolve_gatekeeper_event(
             &binding,
-            "Accepted 1 parked follow-up, rejected 1 duplicate, forwarded 1 policy question",
+            "Accepted 2 parked follow-ups, rejected 1 duplicate, forwarded 1 policy question",
             boss_protocol::GatekeeperResolution::Answer { answer: None },
         )
         .unwrap();

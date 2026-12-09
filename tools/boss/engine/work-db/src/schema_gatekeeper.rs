@@ -13,6 +13,7 @@ use crate::schema_init::{table_exists, table_has_column};
 
 pub(super) const MIGRATION_ID: &str = "20261203_2105_background_coordinator_gatekeeper";
 pub(super) const EVALUATION_ATTEMPTS_MIGRATION_ID: &str = "20261206_1600_gatekeeper_evaluation_attempts";
+pub(super) const FOLLOWUP_MATERIALIZATIONS_MIGRATION_ID: &str = "20261209_0430_followup_materializations";
 pub(super) const FOLLOWUP_PROPOSALS_TRIGGER_MIGRATION_ID: &str = "20261209_0415_gatekeeper_followup_proposals_trigger";
 
 const GATEKEEPER_TABLES_SQL: &str = "
@@ -355,7 +356,21 @@ pub(super) fn migrate_preserve_questions(conn: &Connection) -> Result<()> {
 /// task merges). Only soft-deleting the originating task supersedes an active
 /// `followup_proposals` event.
 pub(super) fn migrate_followup_proposals_trigger(conn: &Connection) -> Result<()> {
+    install_followup_proposals_trigger(conn, false)
+}
+
+fn install_followup_proposals_trigger(conn: &Connection, protect_operator_edits: bool) -> Result<()> {
     let engine = boss_protocol::LAST_STATUS_ACTOR_ENGINE;
+    let followup_exception = if protect_operator_edits {
+        "1"
+    } else {
+        "trigger_kind != 'followup_proposals'"
+    };
+    let operator_exception = if protect_operator_edits {
+        "1"
+    } else {
+        "NEW.deleted_at IS NOT NULL OR trigger_kind != 'followup_proposals'"
+    };
     conn.execute_batch(&format!(
         "DROP TRIGGER IF EXISTS gatekeeper_events_task_override;
          CREATE TRIGGER gatekeeper_events_task_override
@@ -373,7 +388,7 @@ pub(super) fn migrate_followup_proposals_trigger(conn: &Connection) -> Result<()
                AND state IN ('queued', 'evaluating')
                AND trigger_kind != 'unparkable_question'
                AND (NEW.deleted_at IS NOT NULL
-                 OR (trigger_kind != 'followup_proposals'
+                 OR ({followup_exception}
                    AND COALESCE((SELECT actor FROM task_status_audit_context), '{engine}') != '{engine}'))
                AND (NEW.deleted_at IS NOT NULL
                  OR (NEW.status IS NOT OLD.status AND NEW.status != 'blocked')
@@ -391,7 +406,7 @@ pub(super) fn migrate_followup_proposals_trigger(conn: &Connection) -> Result<()
            UPDATE gatekeeper_events
            SET state = 'resolved', disposition = 'superseded_by_operator', resolved_at = strftime('%s', 'now')
            WHERE state IN ('queued', 'evaluating')
-             AND (NEW.deleted_at IS NOT NULL OR trigger_kind != 'followup_proposals')
+             AND ({operator_exception})
              AND (
                work_item_id = NEW.id
                OR id IN (SELECT gatekeeper_event_id FROM gatekeeper_actions WHERE target_id = NEW.id)
@@ -399,6 +414,27 @@ pub(super) fn migrate_followup_proposals_trigger(conn: &Connection) -> Result<()
          END;"
     ))?;
     Ok(())
+}
+
+/// Record materialization independently of attention answer state and restore
+/// human edit precedence while allowing engine status transitions.
+pub(super) fn migrate_followup_materializations(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS followup_materializations (
+            attention_id TEXT PRIMARY KEY NOT NULL REFERENCES attentions(id),
+            task_id TEXT NOT NULL REFERENCES tasks(id),
+            question_id TEXT UNIQUE REFERENCES operator_questions(id)
+         );
+         INSERT OR IGNORE INTO followup_materializations (attention_id, task_id, question_id)
+         SELECT json_extract(a.detail_json, '$.attention_id'), a.target_id,
+                json_extract(a.detail_json, '$.question_id')
+         FROM gatekeeper_actions a
+         JOIN gatekeeper_events e ON e.id = a.gatekeeper_event_id
+         WHERE e.trigger_kind = 'followup_proposals'
+           AND a.action_kind IN ('create_followup', 'raise_card')
+           AND json_extract(a.detail_json, '$.attention_id') IS NOT NULL;",
+    )?;
+    install_followup_proposals_trigger(conn, true)
 }
 
 #[cfg(test)]

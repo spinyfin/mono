@@ -59,7 +59,7 @@ closing the event:
   or `--work-kind` to tighten scope or place it in the right project). Accepted
   tasks are always created with autostart off (parked in the backlog) so the
   human decides when to start them.
-- Forward a proposal to the human as a decision card with
+- Forward a proposal to the human as a Yes/No decision card with
   `boss gatekeeper followup forward <event-id> <proposal-or-attention-id> --question "..." --explanation-file scratch/...`
   when it is a judgment call: policy or architecture changes, unclear value, or
   conflicts with in-flight work.

@@ -364,15 +364,14 @@ impl WorkDb {
                     )?;
                     let (created, decision_reason) = crate::attentions::create_followup_task_for_member_in_tx(
                         tx,
-                        &origin,
-                        unfinished_source.as_ref(),
+                        crate::attentions::FollowupCreationContext {
+                            origin: &origin, unfinished_source: unfinished_source.as_ref(), actor: ACTOR, provenance: Some(&event.id),
+                        },
                         &member,
                         &overrides,
                         crate::attentions::FollowupAcceptMode::BackgroundCoordinator {
                             reason: reason.as_deref(),
                         },
-                        ACTOR,
-                        Some(&event.id),
                     )
                     .map_err(|err| refuse(Refusal::InvalidResolution, err.to_string()))?;
                     tx.execute(
@@ -471,24 +470,23 @@ impl WorkDb {
                     }
                     boss_protocol::validate_gatekeeper_card(&question)
                         .map_err(|err| refuse(Refusal::InvalidResolution, err))?;
-                    if !matches!(
-                        question.answer_type,
-                        OperatorAnswerType::YesNo | OperatorAnswerType::MultipleChoice { .. }
-                    ) {
+                    if !matches!(question.answer_type, OperatorAnswerType::YesNo) {
                         return Err(refuse(
                             Refusal::InvalidResolution,
-                            "A forwarded follow-up card must ask a yes/no or multiple-choice decision.",
+                            "A forwarded follow-up card must ask a yes/no decision.",
                         ));
                     }
+                    let unfinished_source = crate::attentions::resolve_unfinished_source_in_tx(
+                        tx, &origin, self.pr_state_checker.as_ref(),
+                    )?;
                     let (card_task, _) = crate::attentions::create_followup_task_for_member_in_tx(
                         tx,
-                        &origin,
-                        None,
+                        crate::attentions::FollowupCreationContext {
+                            origin: &origin, unfinished_source: unfinished_source.as_ref(), actor: ACTOR, provenance: Some(&event.id),
+                        },
                         &member,
                         &overrides,
                         crate::attentions::FollowupAcceptMode::BackgroundCoordinatorForwardCard,
-                        ACTOR,
-                        Some(&event.id),
                     )
                     .map_err(|err| refuse(Refusal::InvalidResolution, err.to_string()))?;
                     let question_id = next_id("oq");
@@ -504,6 +502,10 @@ impl WorkDb {
                             now,
                             event.id,
                         ],
+                    )?;
+                    tx.execute(
+                        "UPDATE followup_materializations SET question_id = ?2 WHERE attention_id = ?1",
+                        params![member.id, question_id],
                     )?;
                     publish_card(tx, &card_task.id, &question.text, &now)?;
                     let forward_marker = format!("forwarded_to_human:{question_id}");
@@ -590,8 +592,9 @@ impl WorkDb {
                 }
                 let group_id = followup_event_group_id(event)?;
                 let remaining_open: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM attentions WHERE group_id = ?1 AND answer_state = 'open'",
-                    [&group_id],
+                    "SELECT COUNT(*) FROM attentions WHERE group_id = ?1 AND answer_state = 'open'
+                     AND id IN (SELECT json_extract(value, '$.attention_id') FROM json_each(?2, '$.proposals'))",
+                    params![group_id, event.original_payload_json],
                     |row| row.get(0),
                 )?;
                 if remaining_open > 0 {
