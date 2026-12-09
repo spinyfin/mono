@@ -49,10 +49,10 @@ pub(crate) fn applied(applications: &TreatmentApplications) -> bool {
 }
 
 /// The "CI is your checkleft gate" section injected for treated runs.
-pub(super) fn gate_text(worker_signal_seam_enabled: bool) -> String {
+pub(super) fn gate_text() -> String {
     let cube = boss_engine_worker_bin::WORKER_CUBE_INVOCATION;
     let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
-    let blocked_action = super::prepush_blocked_action(worker_signal_seam_enabled);
+    let blocked_action = super::prepush_blocked_action();
     let background_wait = crate::prompt_fragments::background_wait_declaration(boss);
     format!(
         "\n{HEADING}\n\

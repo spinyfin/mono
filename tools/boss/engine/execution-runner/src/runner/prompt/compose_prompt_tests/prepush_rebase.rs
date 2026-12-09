@@ -163,7 +163,7 @@ fn revision_ci_and_conflict_workers_keep_the_existing_rebase_flow_only() {
 #[test]
 fn bazel_gate_defers_lint_commands_to_repository_instructions() {
     for run_done in [false, true] {
-        let gate = bazel_prepush_gate_text(false, run_done, false);
+        let gate = bazel_prepush_gate_text(run_done, false);
         assert!(gate.contains("A plain `bazel build` may not run lint checks such as Clippy"));
         assert!(gate.contains("AGENTS.md describes before pushing"));
         assert!(!gate.contains("runs at push time via the checkleft guard"));

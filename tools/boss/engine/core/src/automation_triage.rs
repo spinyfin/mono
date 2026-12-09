@@ -351,8 +351,7 @@ mod tests {
     // implementation task 11): `automation_outcome_proposals_seam` teaches
     // `boss propose automation-outcome` instead of the legacy `automation:
     // task`/`automation: skip` markers, in both the triage preamble and
-    // CLAUDE.md. Mirrors the `deferred_scope_proposals_seam` /
-    // `followup_proposals_seam` prompt tests for the earlier seams.
+    // CLAUDE.md.
     // -----------------------------------------------------------
 
     #[test]

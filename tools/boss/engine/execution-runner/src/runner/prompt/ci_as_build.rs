@@ -54,9 +54,9 @@ pub(crate) const COMBINED_HEADING: &str = "## CI is your build and checkleft gat
 /// The "CI is your build" section that replaces the pre-push build gate.
 /// `conflict_resolution` selects the wording for a conflict-resolution
 /// revision, whose control gate is the merge-correctness build.
-/// `worker_signal_seam_enabled` selects the same blocked-escalation wording
+/// Uses the same unconditional blocked-escalation wording
 /// the control gate uses.
-pub(super) fn gate_text(conflict_resolution: bool, worker_signal_seam_enabled: bool) -> String {
+pub(super) fn gate_text(conflict_resolution: bool) -> String {
     let cube = boss_engine_worker_bin::WORKER_CUBE_INVOCATION;
     let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
     let what_goes_away = if conflict_resolution {
@@ -69,7 +69,7 @@ pub(super) fn gate_text(conflict_resolution: bool, worker_signal_seam_enabled: b
     } else {
         "When the change is ready, push it"
     };
-    let blocked_action = super::prepush_blocked_action(worker_signal_seam_enabled);
+    let blocked_action = super::prepush_blocked_action();
     let background_wait = crate::prompt_fragments::background_wait_declaration(boss);
     format!(
         "\n{HEADING} (Bazel workspace with Buildkite CI)\n\
@@ -98,7 +98,7 @@ pub(super) fn gate_text(conflict_resolution: bool, worker_signal_seam_enabled: b
 /// CI. Cube's checkleft push gate and the pre-push checkleft hook are off
 /// for the run. Individual local builds/tests and individual checkleft
 /// checks while fixing a lint failure stay allowed.
-pub(super) fn combined_gate_text(conflict_resolution: bool, worker_signal_seam_enabled: bool) -> String {
+pub(super) fn combined_gate_text(conflict_resolution: bool) -> String {
     let cube = boss_engine_worker_bin::WORKER_CUBE_INVOCATION;
     let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
     let what_goes_away = if conflict_resolution {
@@ -111,7 +111,7 @@ pub(super) fn combined_gate_text(conflict_resolution: bool, worker_signal_seam_e
     } else {
         "When the change is ready, push it"
     };
-    let blocked_action = super::prepush_blocked_action(worker_signal_seam_enabled);
+    let blocked_action = super::prepush_blocked_action();
     let background_wait = crate::prompt_fragments::background_wait_declaration(boss);
     format!(
         "\n{COMBINED_HEADING} (Bazel workspace with Buildkite CI)\n\

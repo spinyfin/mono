@@ -36,8 +36,7 @@ async fn compose_with(arms: Option<ExperimentArmSet>, workspace: &Path) -> Compo
         .build();
     let opts = WorkerSpawnOpts::builder()
         .review_signal_checks(|_| &[])
-        .run_done_proposals_seam_enabled(true)
-        .worker_signal_proposals_seam_enabled(true);
+        .run_done_proposals_seam_enabled(true);
     let opts = match arms {
         Some(arms) => opts.experiment_arms(arms).build(),
         None => opts.build(),

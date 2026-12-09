@@ -12,7 +12,6 @@ use boss_protocol::ExecutionKind;
 #[derive(bon::Builder)]
 pub(super) struct RunDoneParams<'a> {
     pub seam_enabled: bool,
-    pub worker_signal_seam_enabled: bool,
     pub conflict_resolution: bool,
     pub standard_worker: bool,
     pub execution_kind: &'a ExecutionKind,
@@ -220,25 +219,11 @@ fn run_done_gate_exception_slim(conflict_resolution: bool, bazel_workspace: Opti
 /// real consequence — held, then asked, then failed visibly, never
 /// quietly successful.
 ///
-/// `worker_signal_seam_enabled` mirrors `worker_signal_proposals_seam`.
-/// Teaching `"$BOSS_BIN" propose blocked` is that flag's job (see
-/// [`worker_escalation_protocol_directive`](super::worker_escalation_protocol_directive)); this directive must not
-/// teach the verb when that flag is off, even if `run_done_proposals_seam`
-/// is on — the two flags are independently defaulted off, and a worker
-/// must never be taught a verb the engine won't yet read proposals-first
-/// for. The `propose done` verb itself remains gated only on `seam_enabled`.
-///
 /// `conflict_resolution` is true when this prompt also carries a
 /// conflict-resolution merge-correctness gate (Bazel or non-Bazel). That
 /// gate is an absolute compile-or-do-not-push stop and never receives the
 /// unattributable-failure exception; the closing paragraph here must not
 /// read as overriding it.
-/// The marker fallback (`worker_signal_seam_enabled` off) must also not
-/// claim a `[blocked]` marker records synchronously: that parser runs only
-/// at the Stop boundary (`completion::stop`), never from
-/// `finalize_declared_run_done`, so a marker emitted immediately before
-/// this terminal call is lost. The mixed-flag path therefore stores the
-/// blocker in `--summary` instead.
 ///
 /// `standard_worker` is true when
 /// [`crate::worker_setup::worker_kind_for_execution`] maps this execution to
@@ -253,7 +238,6 @@ fn run_done_directive(params: &RunDoneParams<'_>) -> String {
     if !params.seam_enabled {
         return String::new();
     }
-    let worker_signal_seam_enabled = params.worker_signal_seam_enabled;
     let conflict_resolution = params.conflict_resolution;
     let standard_worker = params.standard_worker;
     let bazel_workspace = params.bazel_workspace;
@@ -282,7 +266,7 @@ fn run_done_directive(params: &RunDoneParams<'_>) -> String {
              run, releases the slot and lease, and parks the row for a human."
         )
     };
-    let (blocked_file, blocked_while_continuing) = if worker_signal_seam_enabled {
+    let (blocked_file, blocked_while_continuing) = {
         let question_carve_out = if standard_worker {
             ", unless the declaration carries a question as described below"
         } else {
@@ -294,26 +278,13 @@ fn run_done_directive(params: &RunDoneParams<'_>) -> String {
             ),
             format!("`{boss} propose blocked --reason \"...\"` alone records"),
         )
-    } else {
-        (
-            "Put the blocker reason in this call's `--summary` (a `[blocked] reason=\"...\"` marker \
-             emitted immediately before this call is never parsed — the marker is Stop-boundary-only)"
-                .to_string(),
-            "a `[blocked] reason=\"...\"` marker is parsed only at the Stop boundary (when the turn \
-             ends without a terminal `propose done`) and records"
-                .to_string(),
-        )
     };
     let gate_exception = run_done_gate_exception(conflict_resolution, bazel_workspace);
     let operator_question_block = if standard_worker {
-        let question_companion = if worker_signal_seam_enabled {
-            format!(
-                " A declaration that carries a question is its own blocker record: do NOT also file \
+        let question_companion = format!(
+            " A declaration that carries a question is its own blocker record: do NOT also file \
                  `{boss} propose blocked`, because that raises a separate attention item the answer never clears."
-            )
-        } else {
-            String::new()
-        };
+        );
         let revision_footprint_recheck = if ci_as_checkleft {
             "**Revisions re-check the footprint:** check the non-deleted file count with `jj diff --stat` against the PR base before every push."
         } else {
@@ -406,9 +377,8 @@ fn run_done_directive(params: &RunDoneParams<'_>) -> String {
 /// long-form question contract and file-count protocol in the worker rules.
 ///
 /// Must keep every invariant documented on [`run_done_directive`]: the
-/// declaration comes after the push, `propose blocked` is taught only when
-/// `worker_signal_seam_enabled` is on (the mixed-flag path stores the blocker in
-/// `--summary`), and question flags are Standard-only.
+/// declaration comes after the push, blocker proposals are unconditional,
+/// and question flags are Standard-only.
 fn run_done_directive_slim(params: &RunDoneParams<'_>) -> String {
     let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
     let kind_str = params.execution_kind.as_str();
@@ -431,23 +401,12 @@ fn run_done_directive_slim(params: &RunDoneParams<'_>) -> String {
     } else {
         ""
     };
-    let (blocked_file, blocked_while_continuing) = if params.worker_signal_seam_enabled {
-        (
-            format!(
-                "File `{boss} propose blocked --reason \"...\"` alongside it (before this call), unless the declaration carries a question"
-            ),
-            format!("`{boss} propose blocked --reason \"...\"` alone records"),
-        )
-    } else {
-        (
-            "Put the blocker reason in this call's `--summary` (a `[blocked] reason=\"...\"` marker \
-             emitted immediately before this call is never parsed — the marker is Stop-boundary-only)"
-                .to_string(),
-            "a `[blocked] reason=\"...\"` marker is parsed only at the Stop boundary (when the turn \
-             ends without a terminal `propose done`) and records"
-                .to_string(),
-        )
-    };
+    let (blocked_file, blocked_while_continuing) = (
+        format!(
+            "File `{boss} propose blocked --reason \"...\"` alongside it (before this call), unless the declaration carries a question"
+        ),
+        format!("`{boss} propose blocked --reason \"...\"` alone records"),
+    );
     let delivered_example = match params.execution_kind {
         ExecutionKind::CiRemediation => "you completed the CI remediation",
         ExecutionKind::ProductDesign => "you completed the assigned work",

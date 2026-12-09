@@ -224,9 +224,6 @@ fn worker_prompts_for_every_dispatch_kind_avoid_internal_vocabulary() {
                         .editorial_rules(&rules)
                         .pr_template_set(&crate::pr_template::PrTemplateSet::default())
                         .editorial_enabled(editorial)
-                        .worker_signal_proposals_seam_enabled(seams)
-                        .deferred_scope_proposals_seam_enabled(seams)
-                        .followup_proposals_seam_enabled(seams)
                         .run_done_proposals_seam_enabled(seams)
                         .build(),
                 );

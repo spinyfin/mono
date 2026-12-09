@@ -276,7 +276,7 @@ Submission is synchronous and validated immediately (`--level` must be one of `t
 
 The engine files a `worker_escalation` attention item on the originating work item and pauses auto-nudges until it is acknowledged. It does not change effort, write an `effort_escalations` audit row, or release the run. This applies to task and non-task executions alike. A human or coordinator must reclassify the work before a later dispatch uses a different effort level.
 
-Legacy `[effort-escalation]` markers still file attention items at Stop. New workers are taught the synchronous command regardless of `worker_signal_proposals_seam`; that flag controls proposal-first marker detection, not command admission.
+Legacy `[effort-escalation]` markers still file attention items at Stop. New workers are always taught the synchronous command; proposal submission and legacy marker detection are unconditional.
 
 Automatic effort updates and run release under `auto_apply_effort_escalation`, plus corrective-only handling of leftover markers, belong to [PR #4357](https://github.com/spinyfin/mono/pull/4357) and are not current behavior.
 
