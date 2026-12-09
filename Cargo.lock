@@ -477,6 +477,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-auto-merge-policy"
+version = "0.1.0"
+dependencies = [
+ "bon",
+ "globset",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "boss-backoff"
 version = "0.1.0"
 dependencies = [

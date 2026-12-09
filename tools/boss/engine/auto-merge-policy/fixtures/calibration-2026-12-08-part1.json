@@ -1,0 +1,2045 @@
+[
+  {
+    "number": 4467,
+    "inventory": {
+      "complete": false,
+      "reported_files": 2,
+      "files": [
+        {
+          "path": "tools/boss/engine/core/src/gatekeeper_timeout_sweep.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 2,
+          "deletions": 2,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/core/src/review_guide_validation.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 1,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4459,
+    "inventory": {
+      "complete": false,
+      "reported_files": 1,
+      "files": [
+        {
+          "path": "tools/boss/app-macos/Sources/Ghostty/BossPaneModel.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 4,
+          "deletions": 0,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4454,
+    "inventory": {
+      "complete": false,
+      "reported_files": 2,
+      "files": [
+        {
+          "path": ".buildkite/steps/nativelink-release.sh",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 5,
+          "deletions": 4,
+          "patch_complete": false
+        },
+        {
+          "path": ".buildkite/steps/tests/bazel_startup_flags_test.sh",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 2,
+          "deletions": 2,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4453,
+    "inventory": {
+      "complete": false,
+      "reported_files": 5,
+      "files": [
+        {
+          "path": "tools/boss/app-macos/BUILD.bazel",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 15,
+          "deletions": 3,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/driver_routing_labels_swift_up_to_date_test.sh",
+          "previous_path": null,
+          "change": "deleted",
+          "kind": "unknown",
+          "additions": 0,
+          "deletions": 8,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/engine_binary_name_swift_up_to_date_test.sh",
+          "previous_path": null,
+          "change": "deleted",
+          "kind": "unknown",
+          "additions": 0,
+          "deletions": 24,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/swift_source_up_to_date_test.sh",
+          "previous_path": null,
+          "change": "added",
+          "kind": "unknown",
+          "additions": 36,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/docs/operational-docs.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 5,
+          "deletions": 4,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4452,
+    "inventory": {
+      "complete": false,
+      "reported_files": 4,
+      "files": [
+        {
+          "path": "tools/boss/app-macos/Sources/ChatViewModel+DeferredScope.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 78,
+          "deletions": 2,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/ChatViewModel+Dependencies.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/ChatViewModel.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 8,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Tests/BossTests/DeferredScopeInFlightTests.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 87,
+          "deletions": 0,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4450,
+    "inventory": {
+      "complete": false,
+      "reported_files": 5,
+      "files": [
+        {
+          "path": "tools/remote-execution/README.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/remote-execution/nativelink/headcrash-worker/host/grafana-server.service.d/50-coordinator.conf",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 7,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/remote-execution/nativelink/headcrash-worker/host/otelcol-contrib.service.d/50-coordinator.conf",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/remote-execution/nativelink/headcrash-worker/host/prometheus.service.d/50-coordinator.conf",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 6,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/remote-execution/tests/config_test.sh",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 27,
+          "deletions": 6,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4447,
+    "inventory": {
+      "complete": false,
+      "reported_files": 4,
+      "files": [
+        {
+          "path": ".buildkite/linux-agents-runbook.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": ".buildkite/steps/disk-cache-gc-cap.sh",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 7,
+          "deletions": 6,
+          "patch_complete": false
+        },
+        {
+          "path": ".ci.darwin.startup.bazelrc",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 17,
+          "deletions": 15,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/remote-execution/disk-budget.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 81,
+          "deletions": 12,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4440,
+    "inventory": {
+      "complete": false,
+      "reported_files": 6,
+      "files": [
+        {
+          "path": "tools/boss/engine/app/src/app.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 4,
+          "deletions": 4,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/app/src/app/ci_jobs.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 28,
+          "deletions": 3,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/app/src/app/tests/bg_ci_verbs.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 7,
+          "deletions": 16,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/protocol/src/types/ci.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 7,
+          "deletions": 2,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/protocol/src/wire/events.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 9,
+          "deletions": 2,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/protocol/src/wire/requests.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 42,
+          "deletions": 27,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4438,
+    "inventory": {
+      "complete": false,
+      "reported_files": 5,
+      "files": [
+        {
+          "path": ".buildkite/README.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 4,
+          "deletions": 4,
+          "patch_complete": false
+        },
+        {
+          "path": ".buildkite/steps/mac-app-build.sh",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 6,
+          "deletions": 11,
+          "patch_complete": false
+        },
+        {
+          "path": ".buildkite/steps/tests/clippy_gate_test.py",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 13,
+          "deletions": 6,
+          "patch_complete": false
+        },
+        {
+          "path": ".buildkite/steps/tests/mac_app_build_decision_test.py",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 7,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/coordinator-chat/src/conversation.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 3,
+          "deletions": 2,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4436,
+    "inventory": {
+      "complete": false,
+      "reported_files": 5,
+      "files": [
+        {
+          "path": "tools/boss/app-macos/Sources/FindingDecisionExplanation.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 2,
+          "deletions": 2,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/OperatorQuestionItemViews.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 11,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/WorkBoardCardOperatorQuestion.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/work-db/src/finding_confirmation.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 20,
+          "deletions": 10,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/work-db/src/finding_confirmation_regression_tests.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 99,
+          "deletions": 3,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4435,
+    "inventory": {
+      "complete": false,
+      "reported_files": 7,
+      "files": [
+        {
+          "path": "tools/boss/app-macos/Sources/DriverTrafficSplit.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 15,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/Settings/SettingsView.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 3,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Tests/BossTests/DriverTrafficSplitTests.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 13,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/bossctl/src/traffic_split.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 2,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/work-db/src/driver_exhaustion.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 7,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/protocol/src/types/driver_split.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 4,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/protocol/src/wire/frontend_event_field_tests.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 5,
+          "deletions": 0,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4433,
+    "inventory": {
+      "complete": false,
+      "reported_files": 6,
+      "files": [
+        {
+          "path": "tools/boss/engine/core/src/conformance/goldens/claude_md_standard.md.golden",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/core/src/conformance/goldens/claude_md_standard_slim.md.golden",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/execution-runner/src/runner/prompt.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 6,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/execution-runner/src/runner/prompt/compose_prompt_tests.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 4,
+          "deletions": 4,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/execution-runner/src/runner/prompt/conflict_prompt_tests.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 110,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/execution-runner/src/worker_setup.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 4,
+          "deletions": 2,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4428,
+    "inventory": {
+      "complete": false,
+      "reported_files": 7,
+      "files": [
+        {
+          "path": "tools/remote-execution/BUILD.bazel",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 5,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/remote-execution/grafana/dashboards/nativelink-overview.json",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 5,
+          "deletions": 5,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/remote-execution/prometheus/BUILD.bazel",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/remote-execution/prometheus/README.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 3,
+          "deletions": 3,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/remote-execution/prometheus/prometheus.yml",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 14,
+          "deletions": 2,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/remote-execution/prometheus/test_prometheus.py",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 57,
+          "deletions": 4,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/remote-execution/prometheus/validate.py",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 30,
+          "deletions": 2,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4427,
+    "inventory": {
+      "complete": false,
+      "reported_files": 4,
+      "files": [
+        {
+          "path": "tools/remote-execution/prometheus/README.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 2,
+          "deletions": 2,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/remote-execution/prometheus/prometheus.yml",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 11,
+          "deletions": 6,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/remote-execution/prometheus/test_prometheus.py",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 18,
+          "deletions": 12,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/remote-execution/prometheus/validate.py",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 9,
+          "deletions": 1,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4425,
+    "inventory": {
+      "complete": false,
+      "reported_files": 6,
+      "files": [
+        {
+          "path": "tools/boss/app-macos/Sources/Settings/DriverQuotaSection.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Tests/BossTests/DriverQuotaSectionTests.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 13,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/docs/agy-driver-quota.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 2,
+          "deletions": 2,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/driver-quota/src/admission.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 15,
+          "deletions": 5,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/driver-quota/src/admission/tests.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 31,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/driver-quota/src/agy.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 38,
+          "deletions": 2,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4423,
+    "inventory": {
+      "complete": false,
+      "reported_files": 1,
+      "files": [
+        {
+          "path": "tools/remote-execution/nativelink/patches/local-network-probe.patch",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 4,
+          "deletions": 6,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4422,
+    "inventory": {
+      "complete": false,
+      "reported_files": 1,
+      "files": [
+        {
+          "path": "tools/remote-execution/nativelink/macos-worker-signing.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 13,
+          "deletions": 0,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4412,
+    "inventory": {
+      "complete": false,
+      "reported_files": 4,
+      "files": [
+        {
+          "path": "tools/test-sandbox/BUILD.bazel",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 7,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/test-sandbox/README.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 3,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/test-sandbox/repositories.bzl",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 15,
+          "deletions": 5,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/test-sandbox/repositories_test.bzl",
+          "previous_path": null,
+          "change": "added",
+          "kind": "unknown",
+          "additions": 75,
+          "deletions": 0,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4411,
+    "inventory": {
+      "complete": false,
+      "reported_files": 3,
+      "files": [
+        {
+          "path": "third_party/patches/rules_rs-rules_rust-test-wrapper.patch",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 13,
+          "deletions": 22,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/test-sandbox/test_filter_guard_test.sh",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 26,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/test-sandbox/test_wrapper_scale_test.sh",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 4,
+          "deletions": 4,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4410,
+    "inventory": {
+      "complete": false,
+      "reported_files": 5,
+      "files": [
+        {
+          "path": ".buildkite/README.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 14,
+          "deletions": 2,
+          "patch_complete": false
+        },
+        {
+          "path": ".buildkite/steps/bazel-build-test.sh",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 7,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": ".buildkite/steps/mac-app-build.sh",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 15,
+          "deletions": 2,
+          "patch_complete": false
+        },
+        {
+          "path": ".buildkite/steps/tests/BUILD.bazel",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 2,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": ".buildkite/steps/tests/clippy_gate_test.py",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 82,
+          "deletions": 0,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4400,
+    "inventory": {
+      "complete": false,
+      "reported_files": 2,
+      "files": [
+        {
+          "path": "tools/boss/engine/driver/src/agy/environment.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 43,
+          "deletions": 36,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/driver/src/agy/environment_tests.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 75,
+          "deletions": 4,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4393,
+    "inventory": {
+      "complete": false,
+      "reported_files": 2,
+      "files": [
+        {
+          "path": "tools/boss/docs/token-experiments-outcomes.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 70,
+          "deletions": 22,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/docs/token-experiments.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 16,
+          "deletions": 4,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4385,
+    "inventory": {
+      "complete": false,
+      "reported_files": 6,
+      "files": [
+        {
+          "path": "Cargo.lock",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/driver-quota/BUILD.bazel",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/driver-quota/src/probes.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 78,
+          "deletions": 13,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/driver/BUILD.bazel",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 2,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/driver/Cargo.toml",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/spoke-preflight/src/lib.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 2,
+          "deletions": 2,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4377,
+    "inventory": {
+      "complete": false,
+      "reported_files": 4,
+      "files": [
+        {
+          "path": ".buildkite/steps/changelog-release.sh",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 13,
+          "deletions": 5,
+          "patch_complete": false
+        },
+        {
+          "path": ".buildkite/steps/tests/changelog_release_test.sh",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 73,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/changelog/BUILD.bazel",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 0,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/release/src/commands.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 75,
+          "deletions": 19,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4375,
+    "inventory": {
+      "complete": false,
+      "reported_files": 5,
+      "files": [
+        {
+          "path": ".buildkite/steps/tests/BUILD.bazel",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": ".buildkite/steps/tests/bazel_step_flags_test.sh",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 20,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "BOSS_CI_VERIFICATION.json",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 3,
+          "deletions": 3,
+          "patch_complete": false
+        },
+        {
+          "path": "BUILD.bazel",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 5,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/docs/investigations/ci-verification-local-cost-2026-12-06.md",
+          "previous_path": null,
+          "change": "added",
+          "kind": "unknown",
+          "additions": 160,
+          "deletions": 0,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4372,
+    "inventory": {
+      "complete": false,
+      "reported_files": 3,
+      "files": [
+        {
+          "path": "tools/boss/app-macos/Sources/BoardLoadingView.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 16,
+          "deletions": 3,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/ContentView.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 24,
+          "deletions": 21,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Tests/BossTests/RefreshBannerGateTests.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 72,
+          "deletions": 0,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4352,
+    "inventory": {
+      "complete": false,
+      "reported_files": 1,
+      "files": [
+        {
+          "path": "tools/boss/docs/investigations/coordinator-driver-model-configuration.md",
+          "previous_path": null,
+          "change": "added",
+          "kind": "unknown",
+          "additions": 198,
+          "deletions": 0,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4339,
+    "inventory": {
+      "complete": false,
+      "reported_files": 1,
+      "files": [
+        {
+          "path": "tools/boss/engine/effort/src/lib.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 1,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4332,
+    "inventory": {
+      "complete": false,
+      "reported_files": 1,
+      "files": [
+        {
+          "path": "tools/boss/app-macos/Sources/Ghostty/BossPaneModel.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 19,
+          "deletions": 5,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4327,
+    "inventory": {
+      "complete": false,
+      "reported_files": 1,
+      "files": [
+        {
+          "path": "tools/boss/docs/token-experiments-outcomes.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 40,
+          "deletions": 23,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4293,
+    "inventory": {
+      "complete": false,
+      "reported_files": 6,
+      "files": [
+        {
+          "path": "tools/boss/app-macos/Sources/ChatViewModel+MergeRequestFeedback.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 0,
+          "deletions": 4,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/ChatViewModel+ReviewActions.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 10,
+          "deletions": 2,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/ChatViewModel.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 5,
+          "deletions": 4,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Tests/BossTests/MergeCardInteractionTests.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Tests/BossTests/MergeRequestRecoveryTests.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Tests/BossTests/MergeWhenReadyFeedbackTests.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 91,
+          "deletions": 2,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4285,
+    "inventory": {
+      "complete": false,
+      "reported_files": 3,
+      "files": [
+        {
+          "path": "tools/boss/engine/merge-poller/src/probe_tier.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 7,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/merge-poller/src/tests/probe_chunk_tests.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 11,
+          "deletions": 10,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/merge-poller/src/walk_order.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 9,
+          "deletions": 0,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4280,
+    "inventory": {
+      "complete": false,
+      "reported_files": 1,
+      "files": [
+        {
+          "path": "tools/boss/engine/core/tests/coordinator_inbox_live.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 44,
+          "deletions": 8,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4278,
+    "inventory": {
+      "complete": false,
+      "reported_files": 1,
+      "files": [
+        {
+          "path": "BOSS_COORDINATOR.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 4,
+          "deletions": 0,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4270,
+    "inventory": {
+      "complete": false,
+      "reported_files": 2,
+      "files": [
+        {
+          "path": "tools/boss/engine/app/src/app/pane_ops.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 10,
+          "deletions": 5,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/app/src/app/tests/selected_product.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 64,
+          "deletions": 0,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4269,
+    "inventory": {
+      "complete": false,
+      "reported_files": 5,
+      "files": [
+        {
+          "path": "tools/checkleft/BUILD.bazel",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 6,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/checkleft/opt_transition.bzl",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 10,
+          "deletions": 4,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/checkleft/opt_transition_test.bzl",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 13,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/repobin/src/app.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 7,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/repobin/src/bazel.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 58,
+          "deletions": 6,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4266,
+    "inventory": {
+      "complete": false,
+      "reported_files": 1,
+      "files": [
+        {
+          "path": "tools/boss/app-macos/Sources/WorkSidebarView.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 0,
+          "deletions": 6,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4245,
+    "inventory": {
+      "complete": false,
+      "reported_files": 2,
+      "files": [
+        {
+          "path": "tools/boss/app-macos/Sources/WorkBoardCard.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 15,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Tests/BossTests/MergeCardInteractionTests.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 50,
+          "deletions": 4,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4241,
+    "inventory": {
+      "complete": false,
+      "reported_files": 7,
+      "files": [
+        {
+          "path": "tools/checkleft/BUILD.bazel",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 27,
+          "deletions": 2,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/checkleft/checks/lint/rust.yaml",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 4,
+          "deletions": 2,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/checkleft/src/external/declarative/executor.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 10,
+          "deletions": 4,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/checkleft/src/external/declarative/mod.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 4,
+          "deletions": 5,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/checkleft/src/external/declarative/tests_bazel_environment.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 42,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/checkleft/tests/fixtures/aspect_owners/BUILD.bazel",
+          "previous_path": null,
+          "change": "added",
+          "kind": "unknown",
+          "additions": 27,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/checkleft/tests/fixtures/aspect_owners/query.bzl",
+          "previous_path": null,
+          "change": "added",
+          "kind": "unknown",
+          "additions": 3,
+          "deletions": 0,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4237,
+    "inventory": {
+      "complete": false,
+      "reported_files": 4,
+      "files": [
+        {
+          "path": "tools/boss/engine/blocked-pr-diagnosis/src/lib.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 2,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/merge-poller/src/tests/poll_stability_tests.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 3,
+          "deletions": 3,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/work-db/src/review_section.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 64,
+          "deletions": 25,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/work-db/src/tests/navigator_projection_tests.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 1,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4235,
+    "inventory": {
+      "complete": false,
+      "reported_files": 6,
+      "files": [
+        {
+          "path": "tools/boss/app-macos/Sources/LiveWorkerStateStore.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 4,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Tests/BossTests/WorkerLiveStateDedupTests.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 5,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/app/src/app/broadcasts.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/app/src/app/panes.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 16,
+          "deletions": 11,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/protocol/src/request_contract.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 3,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/protocol/src/request_contract_tests.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 13,
+          "deletions": 1,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4232,
+    "inventory": {
+      "complete": false,
+      "reported_files": 5,
+      "files": [
+        {
+          "path": "tools/boss/app-macos/Sources/TrekIconAssets.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 23,
+          "deletions": 6,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/WorkBoardCardStatusRow.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 33,
+          "deletions": 3,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/WorkCardStatus.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 2,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Tests/BossTests/WorkCardStatusTests.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 87,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/test_shards.bzl",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 2,
+          "deletions": 1,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4222,
+    "inventory": {
+      "complete": false,
+      "reported_files": 2,
+      "files": [
+        {
+          "path": "tools/boss/engine/merge-intent-review/src/lib.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 6,
+          "deletions": 2,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/merge-intent-review/src/tests.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 21,
+          "deletions": 12,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4221,
+    "inventory": {
+      "complete": false,
+      "reported_files": 3,
+      "files": [
+        {
+          "path": "tools/boss/app-macos/Sources/Models.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 7,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/WorkCardStatus.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 8,
+          "deletions": 2,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Tests/BossTests/WorkCardStatusTests.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 19,
+          "deletions": 0,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4213,
+    "inventory": {
+      "complete": false,
+      "reported_files": 8,
+      "files": [
+        {
+          "path": "tools/boss/docs/token-experiments-outcomes.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 2,
+          "deletions": 2,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/docs/token-experiments.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 2,
+          "deletions": 2,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/app/src/app/cost.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 7,
+          "deletions": 6,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/driver/src/codex/config_compatibility_tests.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 61,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/driver/src/lib.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 9,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/execution-runner/src/runner/prompt/tool_use.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 4,
+          "deletions": 5,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/feature-flags/src/experiments.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 6,
+          "deletions": 8,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/feature-flags/src/lib.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 2,
+          "deletions": 2,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4210,
+    "inventory": {
+      "complete": false,
+      "reported_files": 2,
+      "files": [
+        {
+          "path": "tools/boss/docs/token-experiments-outcomes.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 66,
+          "deletions": 25,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/docs/token-experiments.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 5,
+          "deletions": 1,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4209,
+    "inventory": {
+      "complete": false,
+      "reported_files": 2,
+      "files": [
+        {
+          "path": "tools/boss/docs/token-experiments-outcomes.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 28,
+          "deletions": 5,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/docs/token-experiments.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 2,
+          "deletions": 0,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4207,
+    "inventory": {
+      "complete": false,
+      "reported_files": 5,
+      "files": [
+        {
+          "path": "tools/boss/app-macos/Sources/BossCardPulseCapture.swift",
+          "previous_path": null,
+          "change": "added",
+          "kind": "unknown",
+          "additions": 88,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/BossCardStatusCapture.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 2,
+          "deletions": 2,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/BossRevealCapture.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 4,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/WorkBoardCardStatusRow.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 3,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/docs/kanban-card-status.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 14,
+          "deletions": 0,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4206,
+    "inventory": {
+      "complete": false,
+      "reported_files": 1,
+      "files": [
+        {
+          "path": "tools/boss/docs/designs/route-work-to-antigravity-s-claude-and-gpt-models-with-their-own-quota-and-accounting.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 18,
+          "deletions": 5,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 4205,
+    "inventory": {
+      "complete": false,
+      "reported_files": 2,
+      "files": [
+        {
+          "path": "tools/boss/app-macos/Sources/WorkCardStatus.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 13,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Tests/BossTests/WorkCardStatusTests.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 43,
+          "deletions": 2,
+          "patch_complete": false
+        }
+      ]
+    }
+  }
+]
