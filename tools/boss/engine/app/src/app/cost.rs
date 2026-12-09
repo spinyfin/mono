@@ -143,6 +143,8 @@ fn bg_coordinator_live_record(
         .spawn_token(record.spawn_token)
         .spawn_state("created")
         .model(record.model)
+        .maybe_effort(record.effort)
+        .maybe_effort_source(record.effort_source)
         .spawned_at(record.started_at)
         .maybe_pane_id(record.pane_id)
         .chat_generation_id(record.generation_id)
@@ -1139,13 +1141,14 @@ mod tests {
             )
             .unwrap();
         let execution = create_ready_chore_execution(db, &root.id);
-        db.record_execution_launch(&boss_work_db::ExecutionLaunchRecord {
-            execution_id: &execution.id,
-            driver: "claude",
-            model: "model",
-            effort_level: None,
-            experiment_arms: Some(arms),
-        })
+        db.record_execution_launch(
+            &boss_work_db::ExecutionLaunchRecord::builder()
+                .execution_id(&execution.id)
+                .driver("claude")
+                .model("model")
+                .experiment_arms(arms)
+                .build(),
+        )
         .unwrap();
         if merged {
             // Launch times and opened_at must sit before the merge stamp, or
@@ -1654,13 +1657,14 @@ mod tests {
         let later = boss_work_db::test_support::create_ready_chore_execution(&state.work_db, &spanning);
         state
             .work_db
-            .record_execution_launch(&boss_work_db::ExecutionLaunchRecord {
-                execution_id: &later.id,
-                driver: "claude",
-                model: "model",
-                effort_level: None,
-                experiment_arms: Some(r#"{"claude_lean_environment_v2":"treatment"}"#),
-            })
+            .record_execution_launch(
+                &boss_work_db::ExecutionLaunchRecord::builder()
+                    .execution_id(&later.id)
+                    .driver("claude")
+                    .model("model")
+                    .experiment_arms(r#"{"claude_lean_environment_v2":"treatment"}"#)
+                    .build(),
+            )
             .unwrap();
         for key in ["claude_lean_environment", "claude_lean_environment_v2"] {
             let (_, payload) = ask_experiment(&state, Some(key), key).await;
@@ -2086,5 +2090,114 @@ mod run_history_tests {
         assert!(rows.is_empty());
         let mut empty: Vec<&str> = Vec::new();
         assert!(!truncate_run_history_rows(&mut empty, Some(0)));
+    }
+
+    #[test]
+    fn bg_coordinator_live_record_forwards_effort_and_effort_source() {
+        let bg = boss_work_db::bg_coordinator::BgCoordinatorRecord::builder()
+            .spawn_token("tok-bg")
+            .generation_id("gen-1")
+            .model("opus")
+            .effort("high")
+            .effort_source("coordinator_setting")
+            .started_at(1_700_000_000)
+            .build();
+        let live = super::bg_coordinator_live_record(bg);
+        assert_eq!(live.effort.as_deref(), Some("high"));
+        assert_eq!(live.effort_source.as_deref(), Some("coordinator_setting"));
+    }
+
+    #[tokio::test]
+    async fn interactive_and_background_coordinator_slices_persist_effort_value_and_source() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = boss_work_db::WorkDb::open(dir.path().join("state.db")).unwrap();
+        let claude_config = dir.path().join("claude-config");
+        let working_dir = dir.path().join("boss-session");
+        let bg_working_dir = dir.path().join("bg-coordinator");
+        std::fs::create_dir_all(&working_dir).unwrap();
+        std::fs::create_dir_all(&bg_working_dir).unwrap();
+        let projects_dir_for = |cwd: &std::path::Path| {
+            let encoded: String = cwd
+                .to_string_lossy()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect();
+            claude_config.join("projects").join(encoded)
+        };
+        let projects_dir = projects_dir_for(&working_dir);
+        let bg_projects_dir = projects_dir_for(&bg_working_dir);
+        std::fs::create_dir_all(&projects_dir).unwrap();
+        std::fs::create_dir_all(&bg_projects_dir).unwrap();
+
+        let line = concat!(
+            r#"{"type":"assistant","timestamp":"2026-11-25T10:05:00Z","message":{"id":"msg-1","model":"claude-opus-4-6","usage":{"input_tokens":100,"output_tokens":25,"cache_creation_input_tokens":0,"cache_read_input_tokens":500}}}"#,
+            "\n",
+        );
+        std::fs::write(projects_dir.join("sess-interactive-default.jsonl"), line).unwrap();
+        std::fs::write(bg_projects_dir.join("sess-bg-default.jsonl"), line).unwrap();
+
+        let interactive_rec = boss_work_db::CoordinatorTmuxRecord::builder()
+            .session_name("boss-coordinator")
+            .spawn_token("tok-int")
+            .spawn_state("created")
+            .model("opus")
+            .effort_source("driver_default")
+            .spawned_at(1_795_514_000)
+            .build();
+        let bg_rec = super::bg_coordinator_live_record(
+            boss_work_db::bg_coordinator::BgCoordinatorRecord::builder()
+                .spawn_token("tok-bg")
+                .generation_id("gen-1")
+                .model("opus")
+                .effort("medium")
+                .effort_source("coordinator_default")
+                .started_at(1_795_514_000)
+                .build(),
+        );
+
+        let recorder = boss_engine_runtime::coordinator_usage::CoordinatorUsageRecorder::for_claude_transcripts();
+        let ctx = boss_engine_runtime::coordinator_usage::CoordinatorUsageContext::builder()
+            .working_directory(working_dir)
+            .claude_config_dir(claude_config)
+            .live_record(interactive_rec)
+            .bg_working_directory(bg_working_dir)
+            .bg_live_record(bg_rec)
+            .now_epoch_s(1_795_520_000)
+            .build();
+        assert_eq!(recorder.sync(&db, &ctx).await.unwrap(), 2);
+
+        let conn = db.connect().unwrap();
+        let slice_effort = |session_id: &str| -> (Option<String>, Option<String>) {
+            conn.query_row(
+                "SELECT effort_value, effort_source FROM coordinator_usage_slices WHERE session_id = ?1",
+                [session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        let state_effort = |session_id: &str| -> (Option<String>, Option<String>) {
+            conn.query_row(
+                "SELECT effort_value, effort_source FROM coordinator_usage_capture_state WHERE session_id = ?1",
+                [session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            slice_effort("sess-interactive-default"),
+            (Some("default".to_owned()), Some("driver_default".to_owned()))
+        );
+        assert_eq!(
+            state_effort("sess-interactive-default"),
+            (Some("default".to_owned()), Some("driver_default".to_owned()))
+        );
+        assert_eq!(
+            slice_effort("sess-bg-default"),
+            (Some("medium".to_owned()), Some("coordinator_default".to_owned()))
+        );
+        assert_eq!(
+            state_effort("sess-bg-default"),
+            (Some("medium".to_owned()), Some("coordinator_default".to_owned()))
+        );
     }
 }

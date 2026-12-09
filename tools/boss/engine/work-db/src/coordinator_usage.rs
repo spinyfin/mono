@@ -380,6 +380,15 @@ pub struct CoordinatorUsageSlice {
     /// arms were recorded.
     #[serde(default)]
     pub experiment_arms: Option<String>,
+    /// Resolved driver-level reasoning effort value for this coordinator
+    /// session (`"default"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`).
+    /// `None` for sessions captured before effort was recorded.
+    #[serde(default)]
+    pub effort_value: Option<String>,
+    /// Where [`Self::effort_value`] came from (`"coordinator_setting"`,
+    /// `"coordinator_default"`, or `"driver_default"`). `None` when unrecorded.
+    #[serde(default)]
+    pub effort_source: Option<String>,
 }
 
 /// Complete or incremental usage update for one coordinator session produced by
@@ -426,6 +435,10 @@ pub struct CoordinatorSessionSnapshot {
     /// the session is first captured, and ignored for a session already known:
     /// a later flag change does not change what a running session was under.
     pub experiment_arms: Option<String>,
+    /// Session-level resolved reasoning effort value (preserved across completion).
+    pub effort_value: Option<String>,
+    /// Session-level reasoning effort provenance (preserved across completion).
+    pub effort_source: Option<String>,
 }
 
 impl CoordinatorUsageSlice {
@@ -690,14 +703,16 @@ fn upsert_sql(merge: bool) -> String {
              model_key, model, input_tokens, output_tokens,
              cache_creation_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens,
              cache_read_tokens, rounds, agent_active_ms, usage_unavailable, updated_at,
-             peak_context_tokens, compactions, inbound_turns, experiment_arms, kind
+             peak_context_tokens, compactions, inbound_turns, experiment_arms, kind,
+             effort_value, effort_source
          ) VALUES (
              ?1, ?2, ?3, ?4, ?5, ?6,
              ?7, ?8, ?9, ?10, ?11,
              ?12, ?13, ?14, ?15,
              ?16, ?17, ?18,
              ?19, ?20, ?21, ?22, ?23,
-             ?24, ?25, ?26, ?27, ?28
+             ?24, ?25, ?26, ?27, ?28,
+             ?29, ?30
          )
          ON CONFLICT(session_id, bucket_start_epoch_s, model_key) DO UPDATE SET
              id = excluded.id,
@@ -713,6 +728,8 @@ fn upsert_sql(merge: bool) -> String {
              {column_updates},
              usage_unavailable = excluded.usage_unavailable,
              experiment_arms = COALESCE(coordinator_usage_slices.experiment_arms, excluded.experiment_arms),
+             effort_value = COALESCE(coordinator_usage_slices.effort_value, excluded.effort_value),
+             effort_source = COALESCE(coordinator_usage_slices.effort_source, excluded.effort_source),
              updated_at = excluded.updated_at"
     )
 }
@@ -746,6 +763,8 @@ fn load_slices(conn: &Connection, session: &str) -> Result<Vec<CoordinatorUsageS
         "compactions",
         "inbound_turns",
         "experiment_arms",
+        "effort_value",
+        "effort_source",
     ];
     let pairs = columns
         .iter()
@@ -827,6 +846,8 @@ fn execute_slice_upsert(stmt: &mut rusqlite::Statement<'_>, slice: &CoordinatorU
         slice.inbound_turns,
         slice.experiment_arms,
         slice.kind,
+        slice.effort_value,
+        slice.effort_source,
     ])?;
     Ok(())
 }
@@ -961,6 +982,8 @@ impl StoredFact {
             compactions: self.compactions,
             inbound_turns: self.inbound_turns,
             experiment_arms: meta.experiment_arms.clone(),
+            effort_value: meta.effort_value.clone(),
+            effort_source: meta.effort_source.clone(),
         }
     }
 }
@@ -976,6 +999,8 @@ struct SessionMeta {
     source: String,
     driver: Option<String>,
     host_id: String,
+    effort_value: Option<String>,
+    effort_source: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
@@ -991,6 +1016,8 @@ struct CaptureStateRow {
     experiment_arms: Option<String>,
     #[builder(default = default_coordinator_kind())]
     kind: String,
+    effort_value: Option<String>,
+    effort_source: Option<String>,
 }
 
 const SELECT_FACT_SQL: &str = "
@@ -1091,7 +1118,7 @@ fn upsert_facts_snapshot(
     let state_row: Option<CaptureStateRow> = conn
         .query_row(
             "SELECT gap, legacy_slices, spawn_token, launched_model, source, driver, host_id,
-                    experiment_arms, kind
+                    experiment_arms, kind, effort_value, effort_source
              FROM coordinator_usage_capture_state
              WHERE session_id = ?1",
             [&snapshot.session_id],
@@ -1109,6 +1136,8 @@ fn upsert_facts_snapshot(
                         .get::<_, Option<String>>(8)?
                         .filter(|kind| !kind.is_empty())
                         .unwrap_or_else(default_coordinator_kind),
+                    effort_value: row.get(9)?,
+                    effort_source: row.get(10)?,
                 })
             },
         )
@@ -1187,6 +1216,22 @@ fn upsert_facts_snapshot(
                 .or_else(|| state_row.as_ref().and_then(|s| s.host_id.clone()))
                 .or_else(|| legacy_sample.map(|s| s.host_id.clone()))
                 .unwrap_or_else(|| "local".to_owned()),
+        )
+        .maybe_effort_value(
+            state_row
+                .as_ref()
+                .and_then(|s| s.effort_value.clone())
+                .or_else(|| snapshot.effort_value.clone())
+                .or_else(|| sample.and_then(|s| s.effort_value.clone()))
+                .or_else(|| legacy_sample.and_then(|s| s.effort_value.clone())),
+        )
+        .maybe_effort_source(
+            state_row
+                .as_ref()
+                .and_then(|s| s.effort_source.clone())
+                .or_else(|| snapshot.effort_source.clone())
+                .or_else(|| sample.and_then(|s| s.effort_source.clone()))
+                .or_else(|| legacy_sample.and_then(|s| s.effort_source.clone())),
         )
         .build();
     let effective_status = snapshot
@@ -1525,16 +1570,22 @@ fn upsert_facts_snapshot(
              SET status = ?2,
                  spawn_token = COALESCE(?3, spawn_token),
                  launched_model = COALESCE(?4, launched_model),
-                 updated_at = ?5
+                 effort_value = COALESCE(?5, effort_value),
+                 effort_source = COALESCE(?6, effort_source),
+                 updated_at = ?7
              WHERE session_id = ?1
                AND (status != ?2
                     OR (?3 IS NOT NULL AND spawn_token IS NULL)
-                    OR (?4 IS NOT NULL AND launched_model IS NULL))",
+                    OR (?4 IS NOT NULL AND launched_model IS NULL)
+                    OR (?5 IS NOT NULL AND effort_value IS NULL)
+                    OR (?6 IS NOT NULL AND effort_source IS NULL))",
             params![
                 snapshot.session_id,
                 effective_status,
                 meta.spawn_token,
                 meta.launched_model,
+                meta.effort_value,
+                meta.effort_source,
                 now,
             ],
         )?;
@@ -1555,13 +1606,15 @@ fn upsert_facts_snapshot(
         host_id: Some(meta.host_id),
         experiment_arms: meta.experiment_arms,
         kind: meta.kind,
+        effort_value: meta.effort_value,
+        effort_source: meta.effort_source,
     };
     if state_row.as_ref() != Some(&next_state) {
         conn.execute(
             "INSERT INTO coordinator_usage_capture_state (
                  session_id, gap, legacy_slices, spawn_token, launched_model, source, driver, host_id,
-                 experiment_arms, kind
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 experiment_arms, kind, effort_value, effort_source
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(session_id) DO UPDATE SET
                  gap = excluded.gap,
                  legacy_slices = excluded.legacy_slices,
@@ -1571,7 +1624,9 @@ fn upsert_facts_snapshot(
                  driver = excluded.driver,
                  host_id = excluded.host_id,
                  experiment_arms = excluded.experiment_arms,
-                 kind = excluded.kind",
+                 kind = excluded.kind,
+                 effort_value = excluded.effort_value,
+                 effort_source = excluded.effort_source",
             params![
                 snapshot.session_id,
                 next_state.read_gap,
@@ -1583,6 +1638,8 @@ fn upsert_facts_snapshot(
                 next_state.host_id,
                 next_state.experiment_arms,
                 next_state.kind,
+                next_state.effort_value,
+                next_state.effort_source,
             ],
         )?;
     }
@@ -1995,6 +2052,7 @@ mod tests {
         )
         .unwrap();
         {
+            let effort_migration_id = crate::execution_launch_config::EXECUTION_AND_COORDINATOR_EFFORT_MIGRATION_ID;
             let conn = db.connect().unwrap();
             conn.execute_batch(&format!(
                 "DROP TABLE coordinator_usage_facts;
@@ -2004,7 +2062,8 @@ mod tests {
                     '20261127_2305_coordinator_usage_capture_state',
                     '{FACTS_TYPED_AND_INDEXES_MIGRATION_ID}',
                     '{CONTEXT_EVENTS_MIGRATION_ID}',
-                    '{KIND_MIGRATION_ID}'
+                    '{KIND_MIGRATION_ID}',
+                    '{effort_migration_id}'
                 );"
             ))
             .unwrap();
@@ -2036,6 +2095,7 @@ mod tests {
             .slices(vec![slice])
             .build();
         db.upsert_coordinator_session_usage(&snapshot).unwrap();
+        let effort_migration_id = crate::execution_launch_config::EXECUTION_AND_COORDINATOR_EFFORT_MIGRATION_ID;
         db.connect()
             .unwrap()
             .execute_batch(&format!(
@@ -2044,7 +2104,8 @@ mod tests {
                     '20261127_2305_coordinator_usage_capture_state',
                     '{FACTS_TYPED_AND_INDEXES_MIGRATION_ID}',
                     '{CONTEXT_EVENTS_MIGRATION_ID}',
-                    '{KIND_MIGRATION_ID}'
+                    '{KIND_MIGRATION_ID}',
+                    '{effort_migration_id}'
                 );"
             ))
             .unwrap();

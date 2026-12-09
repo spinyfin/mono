@@ -2494,3 +2494,172 @@ fn source_mention_does_not_replace_effort_instructions() {
         "\"$BOSS_BIN\" propose effort-escalation --level <trivial|small|medium|large|max> --reason \"<why>\""
     ));
 }
+
+#[test]
+fn resolved_effort_value_and_source_cover_every_execution_kind() {
+    use crate::effort::EffortResolutionSource;
+
+    let registry = crate::driver::DriverRegistry::default();
+    let resolve_kind = |kind: ExecutionKind,
+                        task_kind: Option<&TaskKind>,
+                        effort: Option<EffortLevel>,
+                        reasoning: Option<ReasoningMode>,
+                        driver: Option<&str>,
+                        design_xhigh: bool| {
+        let product = boss_protocol::Product::builder()
+            .id("prod_1")
+            .name("P")
+            .slug("p")
+            .description("")
+            .status("active")
+            .created_at("1")
+            .updated_at("1")
+            .build();
+        let task = boss_protocol::Task::builder()
+            .id("task_1")
+            .product_id("prod_1")
+            .kind(TaskKind::Chore)
+            .name("Work")
+            .description("")
+            .status(boss_protocol::TaskStatus::Active)
+            .created_at("1")
+            .updated_at("1")
+            .build();
+        let work_item = match kind {
+            ExecutionKind::ProductDesign => WorkItem::Product(product),
+            _ => WorkItem::Task(task),
+        };
+        let execution = WorkExecution::builder()
+            .id("exec_1")
+            .work_item_id("task_1")
+            .kind(kind)
+            .status(boss_protocol::ExecutionStatus::Ready)
+            .repo_remote_url("https://github.com/org/repo.git")
+            .created_at("1")
+            .build();
+        let params = MainPoolSpawnParams::builder()
+            .execution(&execution)
+            .work_item(&work_item)
+            .maybe_work_item_kind(task_kind)
+            .maybe_row_effort(effort)
+            .maybe_row_driver(driver)
+            .maybe_row_reasoning(reasoning)
+            .row_design_reasoning_effort_xhigh(design_xhigh)
+            .build();
+        resolve_main_pool_spawn_config(&registry, &params, false, false, &mut Default::default()).unwrap()
+    };
+
+    // Implementation, revision, ci_remediation, conflict_resolution, progression with explicit effort_level
+    for kind in [
+        ExecutionKind::TaskImplementation,
+        ExecutionKind::ChoreImplementation,
+        ExecutionKind::RevisionImplementation,
+        ExecutionKind::CiRemediation,
+        ExecutionKind::ConflictResolution,
+        ExecutionKind::Progression,
+        ExecutionKind::InvestigationImplementation,
+    ] {
+        let cfg = resolve_kind(
+            kind.clone(),
+            Some(&TaskKind::Chore),
+            Some(EffortLevel::Medium),
+            Some(ReasoningMode::Standard),
+            Some("claude"),
+            false,
+        );
+        assert_eq!(cfg.persisted_effort_value(), Some("high"), "{kind:?}");
+        assert_eq!(cfg.effort_source, EffortResolutionSource::EffortLevel, "{kind:?}");
+    }
+
+    // Design with explicit xhigh override
+    let design_xhigh = resolve_kind(
+        ExecutionKind::TaskImplementation,
+        Some(&TaskKind::Design),
+        Some(EffortLevel::Medium),
+        Some(ReasoningMode::Investigation),
+        Some("claude"),
+        true,
+    );
+    assert_eq!(design_xhigh.persisted_effort_value(), Some("xhigh"));
+    assert_eq!(design_xhigh.effort_source, EffortResolutionSource::DesignXhighOverride);
+
+    // ProductDesign, ProjectDesign, AutomationTriage, AnswerAgent without effort_level -> DriverDefault ("default")
+    for kind in [
+        ExecutionKind::ProductDesign,
+        ExecutionKind::ProjectDesign,
+        ExecutionKind::AutomationTriage,
+        ExecutionKind::AnswerAgent,
+    ] {
+        let cfg = resolve_kind(kind.clone(), None, None, None, Some("claude"), false);
+        assert_eq!(cfg.effort_value, None, "{kind:?}");
+        assert_eq!(cfg.persisted_effort_value(), Some("default"), "{kind:?}");
+        assert_eq!(cfg.effort_source, EffortResolutionSource::DriverDefault, "{kind:?}");
+    }
+
+    // Kiro amazon-ergo has no effort knob -> persisted effort_value = None, effort_source = NoEffortKnob
+    let kiro_ergo = resolve_kind(
+        ExecutionKind::ChoreImplementation,
+        Some(&TaskKind::Chore),
+        Some(EffortLevel::Large),
+        Some(ReasoningMode::Standard),
+        Some("kiro"),
+        false,
+    );
+    assert_eq!(kiro_ergo.model, "amazon-ergo");
+    assert_eq!(kiro_ergo.effort_value, None);
+    assert_eq!(kiro_ergo.persisted_effort_value(), None);
+    assert_eq!(kiro_ergo.effort_source, EffortResolutionSource::NoEffortKnob);
+
+    // Pre-merge, post-merge, and supervisor review batch members
+    let make_member = |role: ReviewBatchMemberRole| {
+        ReviewBatchMember::builder()
+            .id("mem_1")
+            .batch_id("batch_1")
+            .attempt(1)
+            .role(role)
+            .requested_driver("claude")
+            .resolved_model("opus")
+            .provider_effort("large")
+            .status(ReviewBatchMemberStatus::Pending)
+            .created_at("1")
+            .updated_at("1")
+            .build()
+    };
+    let pre_merge = resolve_batch_reviewer_spawn(
+        &registry,
+        &make_member(ReviewBatchMemberRole::ClaudeReviewer),
+        Some(&TaskKind::Chore),
+        None,
+    )
+    .unwrap();
+    assert_eq!(pre_merge.persisted_effort_value(), Some("xhigh"));
+    assert_eq!(pre_merge.effort_source, EffortResolutionSource::ReviewProfile);
+
+    let post_merge = resolve_batch_reviewer_spawn(
+        &registry,
+        &make_member(ReviewBatchMemberRole::PostMergeReviewer),
+        Some(&TaskKind::Chore),
+        None,
+    )
+    .unwrap();
+    assert_eq!(post_merge.persisted_effort_value(), Some("high"));
+    assert_eq!(post_merge.effort_source, EffortResolutionSource::PostMergeReviewProfile);
+
+    let supervisor = resolve_batch_reviewer_spawn(
+        &registry,
+        &make_member(ReviewBatchMemberRole::Supervisor),
+        Some(&TaskKind::Chore),
+        None,
+    )
+    .unwrap();
+    assert_eq!(supervisor.persisted_effort_value(), Some("xhigh"));
+    assert_eq!(
+        supervisor.effort_source,
+        EffortResolutionSource::ReviewSupervisorProfile
+    );
+
+    // pr_review_guide profile
+    let guide = resolve_review_guide_spawn_config(&registry, REVIEW_GUIDE_PROFILE).unwrap();
+    assert_eq!(guide.persisted_effort_value(), Some("medium"));
+    assert_eq!(guide.effort_source, EffortResolutionSource::ReviewGuideProfile);
+}

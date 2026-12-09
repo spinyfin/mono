@@ -23,6 +23,8 @@ pub struct BgCoordinatorRecord {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_source: Option<String>,
     pub pane_id: Option<String>,
     pub started_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]

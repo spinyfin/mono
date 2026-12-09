@@ -1689,6 +1689,12 @@ mod floor_tests {
                 .unwrap();
             }),
         ));
+        steps.push((
+            super::super::execution_launch_config::EXECUTION_AND_COORDINATOR_EFFORT_MIGRATION_ID,
+            Box::new(|c| {
+                super::super::execution_launch_config::migrate_execution_and_coordinator_effort(c).unwrap();
+            }),
+        ));
         steps.sort_by_key(|(id, _)| *id);
         for (_, apply) in steps {
             apply(&expected);

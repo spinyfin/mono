@@ -482,6 +482,11 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
+            id: execution_launch_config::EXECUTION_AND_COORDINATOR_EFFORT_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: execution_launch_config::migrate_execution_and_coordinator_effort,
+        },
+        Migration {
             id: execution_bookmarks::HAS_RECOVERY_HEAD_MIGRATION_ID.into(),
             legacy_version: None,
             apply: execution_bookmarks::migrate_has_recovery_head,

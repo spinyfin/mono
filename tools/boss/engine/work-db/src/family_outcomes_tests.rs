@@ -56,13 +56,14 @@ fn sql(db: &WorkDb, statement: &str, params: impl rusqlite::Params) {
 }
 
 fn launch(db: &WorkDb, execution: &WorkExecution, driver: &str, arms: Option<&str>) {
-    db.record_execution_launch(&ExecutionLaunchRecord {
-        execution_id: &execution.id,
-        driver,
-        model: "model",
-        effort_level: None,
-        experiment_arms: arms,
-    })
+    db.record_execution_launch(
+        &ExecutionLaunchRecord::builder()
+            .execution_id(&execution.id)
+            .driver(driver)
+            .model("model")
+            .maybe_experiment_arms(arms)
+            .build(),
+    )
     .unwrap();
 }
 

@@ -1638,6 +1638,44 @@ async fn serve_scoped(
         });
     }
 
+    // Idempotent startup backfill for historical work_executions rows that have
+    // a recorded driver but NULL effort_value and effort_source, reconstructing
+    // only exact durable spawn evidence from `pane_spawned` dispatch events.
+    {
+        let work_db_for_backfill = server_state.work_db.clone();
+        let dispatch_event_root = server_state.dispatch_event_root.clone();
+        boss_task_scope::spawn(async move {
+            match boss_work_db::db_diagnostics::spawn_blocking(move || {
+                super::effort::backfill_execution_effort_from_dispatch_events(
+                    &work_db_for_backfill,
+                    &dispatch_event_root,
+                )
+            })
+            .await
+            {
+                Ok(Ok((0, remaining))) => {
+                    tracing::debug!(
+                        remaining_unknown = remaining,
+                        "execution effort backfill: no historical rows updated",
+                    );
+                }
+                Ok(Ok((updated, remaining))) => {
+                    tracing::info!(
+                        updated,
+                        remaining_unknown = remaining,
+                        "execution effort backfill: reconstructed historical effort values from dispatch events",
+                    );
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(?err, "execution effort backfill: failed; skipping");
+                }
+                Err(err) => {
+                    tracing::warn!(?err, "execution effort backfill: blocking task failed; skipping");
+                }
+            }
+        });
+    }
+
     // Spawn the database backup loop. Fires immediately on boot (startup
     // snapshot) and then every `backup_interval` (default: 1 hour).
     // Uses SQLite's VACUUM INTO for a crash-safe, WAL-compatible copy.

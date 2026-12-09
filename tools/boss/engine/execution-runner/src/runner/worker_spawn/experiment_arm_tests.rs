@@ -553,13 +553,17 @@ async fn ci_fix_standard_tier_v2_retry_after_stop_reverts_to_control_effort() {
         assert_eq!(first.spawn_config.model, "sonnet");
         assert_eq!(first.spawn_config.effort_level, Some(EffortLevel::Medium));
         assert_eq!(first.spawn_config.effort_value, Some("high"));
-        db.record_execution_launch(&ExecutionLaunchRecord {
-            execution_id: &execution.id,
-            driver: &first.spawn_config.driver,
-            model: &first.spawn_config.model,
-            effort_level: first.spawn_config.effort_level,
-            experiment_arms: first.spawn_config.experiment_arms.as_deref(),
-        })
+        db.record_execution_launch(
+            &ExecutionLaunchRecord::builder()
+                .execution_id(&execution.id)
+                .driver(&first.spawn_config.driver)
+                .model(&first.spawn_config.model)
+                .maybe_effort_level(first.spawn_config.effort_level)
+                .maybe_effort_value(first.spawn_config.persisted_effort_value())
+                .effort_source(first.spawn_config.effort_source.as_str())
+                .maybe_experiment_arms(first.spawn_config.experiment_arms.as_deref())
+                .build(),
+        )
         .unwrap();
 
         flags.set(stop_flag, false).unwrap();
@@ -1203,13 +1207,17 @@ async fn terse_worker_output_instructions_arm_assignment_lane_priority_and_kill_
     .unwrap();
     assert_eq!(first.prompt_text.matches(TERSE_RULE).count(), 0);
     assert_eq!(first.spawn_config.worker_output_channel, Some("instructions"));
-    db.record_execution_launch(&ExecutionLaunchRecord {
-        execution_id: &execution.id,
-        driver: &first.spawn_config.driver,
-        model: &first.spawn_config.model,
-        effort_level: first.spawn_config.effort_level,
-        experiment_arms: first.spawn_config.experiment_arms.as_deref(),
-    })
+    db.record_execution_launch(
+        &ExecutionLaunchRecord::builder()
+            .execution_id(&execution.id)
+            .driver(&first.spawn_config.driver)
+            .model(&first.spawn_config.model)
+            .maybe_effort_level(first.spawn_config.effort_level)
+            .maybe_effort_value(first.spawn_config.persisted_effort_value())
+            .effort_source(first.spawn_config.effort_source.as_str())
+            .maybe_experiment_arms(first.spawn_config.experiment_arms.as_deref())
+            .build(),
+    )
     .unwrap();
 
     // Flipping the kill switch off stops a retry cleanly and restores today's prompt.

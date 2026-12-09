@@ -156,13 +156,15 @@ fn new_execution(db: &WorkDb) -> WorkExecution {
 }
 
 fn record(db: &WorkDb, execution_id: &str, arms: Option<&str>) {
-    db.record_execution_launch(&ExecutionLaunchRecord {
-        execution_id,
-        driver: "claude",
-        model: "opus",
-        effort_level: Some(EffortLevel::Small),
-        experiment_arms: arms,
-    })
+    db.record_execution_launch(
+        &ExecutionLaunchRecord::builder()
+            .execution_id(execution_id)
+            .driver("claude")
+            .model("opus")
+            .effort_level(EffortLevel::Small)
+            .maybe_experiment_arms(arms)
+            .build(),
+    )
     .unwrap();
 }
 
@@ -192,13 +194,15 @@ fn allocated_driver_does_not_count_as_a_launch() {
         StoredExperimentArms::NotLaunched
     );
     let updated = db
-        .record_execution_launch(&ExecutionLaunchRecord {
-            execution_id: &execution.id,
-            driver: "grok",
-            model: "grok-code",
-            effort_level: Some(EffortLevel::Small),
-            experiment_arms: Some(TREATED),
-        })
+        .record_execution_launch(
+            &ExecutionLaunchRecord::builder()
+                .execution_id(&execution.id)
+                .driver("grok")
+                .model("grok-code")
+                .effort_level(EffortLevel::Small)
+                .experiment_arms(TREATED)
+                .build(),
+        )
         .unwrap();
     assert_eq!(updated.driver.as_deref(), Some("grok"));
     assert_eq!(updated.model.as_deref(), Some("grok-code"));
@@ -218,13 +222,17 @@ fn first_launch_writes_the_tuple_and_the_arms_together() {
     );
 
     let updated = db
-        .record_execution_launch(&ExecutionLaunchRecord {
-            execution_id: &execution.id,
-            driver: "claude",
-            model: "opus",
-            effort_level: Some(EffortLevel::Small),
-            experiment_arms: Some(TREATED),
-        })
+        .record_execution_launch(
+            &ExecutionLaunchRecord::builder()
+                .execution_id(&execution.id)
+                .driver("claude")
+                .model("opus")
+                .effort_level(EffortLevel::Small)
+                .effort_value("medium")
+                .effort_source("effort_level")
+                .experiment_arms(TREATED)
+                .build(),
+        )
         .unwrap();
     assert_eq!(updated.driver.as_deref(), Some("claude"));
     assert_eq!(updated.model.as_deref(), Some("opus"));
@@ -276,13 +284,15 @@ fn a_later_launch_reuses_the_stored_arms_whatever_it_resolved() {
         r#"{"alpha":"treatment","beta":"control","gamma":"treatment"}"#,
         "{}",
     ] {
-        db.record_execution_launch(&ExecutionLaunchRecord {
-            execution_id: &execution.id,
-            driver: "codex",
-            model: "another-model",
-            effort_level: Some(EffortLevel::Large),
-            experiment_arms: Some(later),
-        })
+        db.record_execution_launch(
+            &ExecutionLaunchRecord::builder()
+                .execution_id(&execution.id)
+                .driver("codex")
+                .model("another-model")
+                .effort_level(EffortLevel::Large)
+                .experiment_arms(later)
+                .build(),
+        )
         .unwrap();
         assert_eq!(
             stored_arms_column(&db, &execution.id).as_deref(),
@@ -352,13 +362,14 @@ fn text_that_is_not_an_arm_set_is_not_stored_but_the_launch_still_is() {
         let (_dir, db) = open_db();
         let execution = new_execution(&db);
         let updated = db
-            .record_execution_launch(&ExecutionLaunchRecord {
-                execution_id: &execution.id,
-                driver: "claude",
-                model: "opus",
-                effort_level: None,
-                experiment_arms: Some(bad),
-            })
+            .record_execution_launch(
+                &ExecutionLaunchRecord::builder()
+                    .execution_id(&execution.id)
+                    .driver("claude")
+                    .model("opus")
+                    .experiment_arms(bad)
+                    .build(),
+            )
             .unwrap();
         assert_eq!(updated.model.as_deref(), Some("opus"), "{bad:?}");
         assert_eq!(stored_arms_column(&db, &execution.id), None, "{bad:?}");
@@ -577,13 +588,14 @@ fn not_applicable_arm_round_trips_and_experiment_family_first_driver_resolves() 
 
     let first = create_ready_chore_execution(&db, &root.id);
     let arms = r#"{"batched_search":"treatment","claude_lean_environment":"not_applicable"}"#;
-    db.record_execution_launch(&ExecutionLaunchRecord {
-        execution_id: &first.id,
-        driver: "grok",
-        model: "grok-code",
-        effort_level: None,
-        experiment_arms: Some(arms),
-    })
+    db.record_execution_launch(
+        &ExecutionLaunchRecord::builder()
+            .execution_id(&first.id)
+            .driver("grok")
+            .model("grok-code")
+            .experiment_arms(arms)
+            .build(),
+    )
     .unwrap();
     assert_eq!(
         db.stored_experiment_arms(&first.id).unwrap(),
@@ -596,16 +608,169 @@ fn not_applicable_arm_round_trips_and_experiment_family_first_driver_resolves() 
 
     // Stopping batched_search leaves claude_lean_environment as not_applicable.
     let stopped = r#"{"batched_search":"stopped","claude_lean_environment":"not_applicable"}"#;
-    db.record_execution_launch(&ExecutionLaunchRecord {
-        execution_id: &first.id,
-        driver: "grok",
-        model: "grok-code",
-        effort_level: None,
-        experiment_arms: Some(stopped),
-    })
+    db.record_execution_launch(
+        &ExecutionLaunchRecord::builder()
+            .execution_id(&first.id)
+            .driver("grok")
+            .model("grok-code")
+            .experiment_arms(stopped)
+            .build(),
+    )
     .unwrap();
     assert_eq!(
         db.stored_experiment_arms(&first.id).unwrap(),
         StoredExperimentArms::Recorded(stopped.to_owned())
+    );
+}
+
+#[test]
+fn launch_persists_effort_value_and_source_including_no_effort_knob() {
+    let (_dir, db) = open_db();
+    let exec_explicit = new_execution(&db);
+    db.record_execution_launch(
+        &ExecutionLaunchRecord::builder()
+            .execution_id(&exec_explicit.id)
+            .driver("claude")
+            .model("sonnet")
+            .effort_level(EffortLevel::Medium)
+            .effort_value("high")
+            .effort_source("effort_level")
+            .build(),
+    )
+    .unwrap();
+    let (val, src): (Option<String>, Option<String>) = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT effort_value, effort_source FROM work_executions WHERE id = ?1",
+            [&exec_explicit.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(val.as_deref(), Some("high"));
+    assert_eq!(src.as_deref(), Some("effort_level"));
+
+    let exec_no_knob = new_execution(&db);
+    db.record_execution_launch(
+        &ExecutionLaunchRecord::builder()
+            .execution_id(&exec_no_knob.id)
+            .driver("kiro")
+            .model("amazon-ergo")
+            .effort_level(EffortLevel::Medium)
+            .effort_source("no_effort_knob")
+            .build(),
+    )
+    .unwrap();
+    let (val, src): (Option<String>, Option<String>) = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT effort_value, effort_source FROM work_executions WHERE id = ?1",
+            [&exec_no_knob.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(val, None);
+    assert_eq!(src.as_deref(), Some("no_effort_knob"));
+    // Neither row should appear in the backfill candidate list.
+    assert!(db.list_executions_for_effort_backfill().unwrap().is_empty());
+}
+
+#[test]
+fn effort_migration_upgrades_tables_and_backfills_review_guide_attempts() {
+    let (dir, db) = open_db();
+    let product = create_test_product(&db);
+    let task = create_test_chore(&db, &product.id, "Guide owner");
+    let conn = db.connect().unwrap();
+    conn.execute_batch(
+        "INSERT INTO pr_review_guide_source_series (id, root_task_id, canonical_pr_url, created_at, updated_at)
+           VALUES ('ser_1', 'task_owner', 'https://github.com/org/repo/pull/1', '100', '100');
+         INSERT INTO pr_review_guide_source_comparisons (id, series_id, observation_sequence, observed_base_sha, merge_base_sha, head_sha, trigger, packet_hash, complete, captured_at)
+           VALUES ('cmp_1', 'ser_1', 1, 'base', 'base', 'head', 'initial', 'ph1', 1, '100'),
+                  ('cmp_2', 'ser_1', 2, 'base', 'base', 'head2', 'initial', 'ph2', 1, '100');",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at, driver, model, effort_level)
+         VALUES ('exec_guide_known', 'cmp_1', 'pr_review_guide', 'completed', 'u', '100', 'codex', 'gpt-6-astra', 'small'),
+                ('exec_guide_missing', 'cmp_2', 'pr_review_guide', 'completed', 'u', '100', 'codex', 'gpt-6-astra', 'small'),
+                ('exec_ordinary', ?1, 'chore_implementation', 'completed', 'u', '100', 'claude', 'sonnet', 'medium')",
+        [&task.id],
+    )
+    .unwrap();
+    conn.execute_batch(
+        "INSERT INTO pr_review_guide_attempts (id, series_id, comparison_id, request_epoch, ordinal, execution_id, status, prompt_version, driver, model, effort_value, created_at)
+           VALUES ('att_1', 'ser_1', 'cmp_1', 1, 1, 'exec_guide_known', 'succeeded', 'v1', 'codex', 'gpt-6-astra', 'medium', '100'),
+                  ('att_2', 'ser_1', 'cmp_2', 1, 1, 'exec_guide_missing', 'succeeded', 'v1', 'codex', 'gpt-6-astra', NULL, '100');",
+    )
+    .unwrap();
+    conn.execute_batch(&format!(
+        "ALTER TABLE work_executions DROP COLUMN effort_value;
+         ALTER TABLE work_executions DROP COLUMN effort_source;
+         ALTER TABLE coordinator_usage_slices DROP COLUMN effort_value;
+         ALTER TABLE coordinator_usage_slices DROP COLUMN effort_source;
+         ALTER TABLE coordinator_usage_capture_state DROP COLUMN effort_value;
+         ALTER TABLE coordinator_usage_capture_state DROP COLUMN effort_source;
+         DELETE FROM schema_migrations WHERE id = '{EXECUTION_AND_COORDINATOR_EFFORT_MIGRATION_ID}';"
+    ))
+    .unwrap();
+    drop(conn);
+    drop(db);
+
+    let upgraded = WorkDb::open(dir.path().join("state.db")).unwrap();
+    let conn = upgraded.connect().unwrap();
+    for (table, column) in [
+        ("work_executions", "effort_value"),
+        ("work_executions", "effort_source"),
+        ("coordinator_usage_slices", "effort_value"),
+        ("coordinator_usage_slices", "effort_source"),
+        ("coordinator_usage_capture_state", "effort_value"),
+        ("coordinator_usage_capture_state", "effort_source"),
+    ] {
+        assert!(
+            crate::schema_init::table_has_column(&conn, table, column).unwrap(),
+            "{table}.{column} must exist after migration"
+        );
+    }
+    drop(conn);
+    let read = |id: &str| -> (Option<String>, Option<String>) {
+        let conn = upgraded.connect().unwrap();
+        conn.query_row(
+            "SELECT effort_value, effort_source FROM work_executions WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        read("exec_guide_known"),
+        (Some("medium".to_owned()), Some("review_guide_profile".to_owned()))
+    );
+    assert_eq!(read("exec_guide_missing"), (None, None));
+    assert_eq!(read("exec_ordinary"), (None, None));
+
+    // Candidates for dispatch-event backfill exclude exec_guide_known and include the NULL rows.
+    let candidates: Vec<String> = upgraded
+        .list_executions_for_effort_backfill()
+        .unwrap()
+        .into_iter()
+        .map(|c| c.execution_id)
+        .collect();
+    assert_eq!(candidates, vec!["exec_guide_missing", "exec_ordinary"]);
+
+    // Backfill is idempotent: second call returns false and does not overwrite.
+    assert!(
+        upgraded
+            .backfill_execution_effort("exec_ordinary", Some("high"), "dispatch_event")
+            .unwrap()
+    );
+    assert!(
+        !upgraded
+            .backfill_execution_effort("exec_ordinary", Some("low"), "effort_level")
+            .unwrap()
+    );
+    assert_eq!(
+        read("exec_ordinary"),
+        (Some("high".to_owned()), Some("dispatch_event".to_owned()))
     );
 }

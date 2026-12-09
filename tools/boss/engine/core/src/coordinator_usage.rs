@@ -464,6 +464,8 @@ struct EmitKey {
     status: String,
     spawn_token: Option<String>,
     launched_model: Option<String>,
+    effort_value: Option<String>,
+    effort_source: Option<String>,
     gap: Option<String>,
     inbound_turns_measured: bool,
     resolved_gatekeeper_ids: Vec<String>,
@@ -781,6 +783,9 @@ impl ClaudeTranscriptCoordinatorUsageSource {
             .map(|r| r.model.trim())
             .filter(|m| !m.is_empty())
             .map(str::to_owned);
+        let (record_effort_value, record_effort_source) = record
+            .map(CoordinatorTmuxRecord::resolved_effort)
+            .unwrap_or((None, None));
 
         let Some(config_dir) = context.resolved_claude_config_dir() else {
             if let Some(rec) = record {
@@ -890,6 +895,11 @@ impl ClaudeTranscriptCoordinatorUsageSource {
             } else {
                 None
             };
+            let (session_effort_value, session_effort_source) = if is_matched_record {
+                (record_effort_value.clone(), record_effort_source.clone())
+            } else {
+                (None, None)
+            };
             if is_active {
                 collection.active_session_ids.push(session_id.to_owned());
             }
@@ -937,6 +947,8 @@ impl ClaudeTranscriptCoordinatorUsageSource {
                 status: status.clone(),
                 spawn_token: spawn_token.clone(),
                 launched_model: session_launched_model.clone(),
+                effort_value: session_effort_value.clone(),
+                effort_source: session_effort_source.clone(),
                 gap: gap.clone(),
                 inbound_turns_measured,
                 resolved_gatekeeper_ids,
@@ -950,6 +962,8 @@ impl ClaudeTranscriptCoordinatorUsageSource {
                         .status(&status)
                         .maybe_spawn_token(spawn_token.as_deref())
                         .maybe_launched_model(session_launched_model.as_deref())
+                        .maybe_effort_value(session_effort_value.as_deref())
+                        .maybe_effort_source(session_effort_source.as_deref())
                         .fallback_ts(fallback_ts)
                         .maybe_gap(gap.as_deref())
                         .maybe_experiment_arms(
@@ -1013,6 +1027,7 @@ fn emit_unmeasured_spawn_placeholder(
     let session_id = format!("{COORDINATOR_UNREADABLE_SPAWN_PREFIX}{}", rec.spawn_token);
     let ts = rec.spawned_at.unwrap_or(now_epoch_s);
     let status = if is_active { "active" } else { "completed" };
+    let (effort_value, effort_source) = rec.resolved_effort();
     if is_active {
         collection.active_session_ids.push(session_id.clone());
     }
@@ -1022,6 +1037,8 @@ fn emit_unmeasured_spawn_placeholder(
             .kind(kind)
             .spawn_token(rec.spawn_token.clone())
             .maybe_experiment_arms(rec.experiment_arms.clone())
+            .maybe_effort_value(effort_value.clone())
+            .maybe_effort_source(effort_source.clone())
             .slices(vec![
                 CoordinatorUsageSlice::builder()
                     .kind(kind)
@@ -1030,6 +1047,8 @@ fn emit_unmeasured_spawn_placeholder(
                     .source(CLAUDE_TRANSCRIPT_SOURCE)
                     .driver(DRIVER_SLUG_CLAUDE)
                     .maybe_launched_model(launched_model.map(str::to_owned))
+                    .maybe_effort_value(effort_value)
+                    .maybe_effort_source(effort_source)
                     .status(status)
                     .bucket_start_epoch_s(hour_bucket(ts))
                     .first_event_at(ts)
@@ -1119,6 +1138,8 @@ struct SnapshotInput<'a> {
     status: &'a str,
     spawn_token: Option<&'a str>,
     launched_model: Option<&'a str>,
+    effort_value: Option<&'a str>,
+    effort_source: Option<&'a str>,
     fallback_ts: i64,
     gap: Option<&'a str>,
     experiment_arms: Option<String>,
@@ -1378,6 +1399,8 @@ fn unmeasured_slice(input: &SnapshotInput<'_>, reason: String) -> CoordinatorUsa
         .source(CLAUDE_TRANSCRIPT_SOURCE)
         .driver(DRIVER_SLUG_CLAUDE)
         .maybe_launched_model(input.launched_model.map(str::to_owned))
+        .maybe_effort_value(input.effort_value.map(str::to_owned))
+        .maybe_effort_source(input.effort_source.map(str::to_owned))
         .status(input.status)
         .bucket_start_epoch_s(hour_bucket(input.fallback_ts))
         .first_event_at(input.fallback_ts)
@@ -1416,6 +1439,8 @@ fn message_fact_slice(input: &SnapshotInput<'_>, msg: &MessageUsageRecord) -> Co
         .source(CLAUDE_TRANSCRIPT_SOURCE)
         .driver(DRIVER_SLUG_CLAUDE)
         .maybe_launched_model(input.launched_model.map(str::to_owned))
+        .maybe_effort_value(input.effort_value.map(str::to_owned))
+        .maybe_effort_source(input.effort_source.map(str::to_owned))
         .status(input.status)
         .bucket_start_epoch_s(bucket_start)
         .first_event_at(msg.timestamp_epoch_s)
@@ -1454,6 +1479,8 @@ fn duration_fact_slice(input: &SnapshotInput<'_>, dur: &DurationRecord) -> Coord
         .source(CLAUDE_TRANSCRIPT_SOURCE)
         .driver(DRIVER_SLUG_CLAUDE)
         .maybe_launched_model(input.launched_model.map(str::to_owned))
+        .maybe_effort_value(input.effort_value.map(str::to_owned))
+        .maybe_effort_source(input.effort_source.map(str::to_owned))
         .status(input.status)
         .bucket_start_epoch_s(bucket_start)
         .first_event_at(dur.timestamp_epoch_s)
@@ -1477,6 +1504,8 @@ fn event_fact_slice(input: &SnapshotInput<'_>, event: &EventRecord) -> Coordinat
         .source(CLAUDE_TRANSCRIPT_SOURCE)
         .driver(DRIVER_SLUG_CLAUDE)
         .maybe_launched_model(input.launched_model.map(str::to_owned))
+        .maybe_effort_value(input.effort_value.map(str::to_owned))
+        .maybe_effort_source(input.effort_source.map(str::to_owned))
         .status(input.status)
         .bucket_start_epoch_s(hour_bucket(event.timestamp_epoch_s))
         .first_event_at(event.timestamp_epoch_s)
@@ -1502,6 +1531,8 @@ fn gatekeeper_fact_slice(
         .source(CLAUDE_TRANSCRIPT_SOURCE)
         .driver(DRIVER_SLUG_CLAUDE)
         .maybe_launched_model(input.launched_model.map(str::to_owned))
+        .maybe_effort_value(input.effort_value.map(str::to_owned))
+        .maybe_effort_source(input.effort_source.map(str::to_owned))
         .status(input.status)
         .bucket_start_epoch_s(hour_bucket(event.resolved_at_epoch_s))
         .first_event_at(event.resolved_at_epoch_s)
@@ -1571,6 +1602,8 @@ fn build_snapshot(
         .kind(input.kind)
         .maybe_spawn_token(input.spawn_token.map(str::to_owned))
         .maybe_launched_model(input.launched_model.map(str::to_owned))
+        .maybe_effort_value(input.effort_value.map(str::to_owned))
+        .maybe_effort_source(input.effort_source.map(str::to_owned))
         .status(input.status)
         .slices(slices)
         .full_replacement(false)
