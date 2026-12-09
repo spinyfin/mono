@@ -307,6 +307,9 @@ pub(crate) fn resolve(task: &Task, review_hold: Option<&TaskRuntime>) -> MergePo
         let action = match reason {
             "dispatch_paused" => "Resume dispatch to let the review start.",
             "driver_quota" => "Wait for provider quota to become available, or select a provider with available quota.",
+            "driver_cli_admission" => {
+                "Wait for the driver's CLI to be admitted again, or select a provider whose CLI is available."
+            }
             _ => "Address this hold or wait for it to clear so the review can start.",
         };
         return status(

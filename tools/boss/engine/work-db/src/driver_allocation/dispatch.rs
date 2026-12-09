@@ -39,15 +39,20 @@ pub(crate) fn refresh_execution_driver_decision_conn(
             Ok(routing) => routing,
             Err(err) => {
                 if let Some(wait) = err.downcast_ref::<DriverAllocationWait>() {
-                    crate::driver_exhaustion::park_allocation(conn, execution_id, wait)?;
-                    record_execution_driver_decision(
-                        conn,
-                        execution_id,
-                        &execution.work_item_id,
-                        &DriverDecision::allocation_wait(wait.split),
-                        &now_string(),
-                        &wait.drivers,
-                    )?;
+                    let parked = crate::driver_exhaustion::park_allocation(conn, execution_id, wait)?;
+                    let decision = DriverDecision::allocation_wait(wait.split);
+                    // A repeated admission wait changes nothing, so it must not
+                    // rewrite the audit row on every evaluation.
+                    if parked || wait.admission.is_none() || previous.as_ref() != Some(&decision) {
+                        record_execution_driver_decision(
+                            conn,
+                            execution_id,
+                            &execution.work_item_id,
+                            &decision,
+                            &now_string(),
+                            &wait.drivers,
+                        )?;
+                    }
                 }
                 if let Some(refused) = err.downcast_ref::<DriverAllocationRefused>() {
                     let failed = DriverDecision::allocation_failed(refused.split_at_decision);
@@ -72,16 +77,17 @@ pub(crate) fn refresh_execution_driver_decision_conn(
             }
         };
     let decision = routing.decision;
-    // Launch deferral parks with source `driver_quota` while keeping the
+    // Launch deferral parks with source `driver_quota` or `driver_cli_admission` while keeping the
     // previous Allocation/pin decision. When the driver returns, refresh
     // produces the same decision; clear the stale wait label before the
     // equality early return so the card is no longer "Waiting for quota".
     conn.execute(
         "UPDATE work_executions SET dispatch_not_before=NULL, dispatch_not_before_source=NULL, dispatch_wait_reason=NULL
-         WHERE id=?1 AND dispatch_not_before_source=?2",
+         WHERE id=?1 AND dispatch_not_before_source IN (?2, ?3)",
         params![
             execution_id,
-            boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_QUOTA
+            boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_QUOTA,
+            boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION
         ],
     )?;
     if previous.as_ref() == Some(&decision) {

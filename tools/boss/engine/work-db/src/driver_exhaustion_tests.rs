@@ -2364,3 +2364,6 @@ fn driver_availability_uses_binding_inherited_deadline_when_agy_outlasts_agy_3p(
 
 #[path = "review_quota_hold_tests.rs"]
 mod review_quota_hold_tests;
+
+#[path = "cli_admission_wait_tests.rs"]
+mod cli_admission_wait_tests;

@@ -234,10 +234,11 @@ impl WorkDb {
                 && allocation_refusal.is_none()
                 && !tx
                     .query_row(
-                        "SELECT dispatch_not_before_source=?2 FROM work_executions WHERE id=?1",
+                        "SELECT dispatch_not_before_source IN (?2, ?3) FROM work_executions WHERE id=?1",
                         params![
                             execution.id,
-                            boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_QUOTA
+                            boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_QUOTA,
+                            boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION
                         ],
                         |row| row.get::<_, Option<bool>>(0),
                     )?

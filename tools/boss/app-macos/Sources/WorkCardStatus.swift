@@ -302,6 +302,7 @@ struct WorkCardStatus: Equatable, Identifiable {
     private static let reviewWaitReasons: Set<String> = [
         "review_reservation",
         "driver_quota",
+        "driver_cli_admission",
         "provider_rate_limit",
         "focus_mode",
         "dispatch_paused",

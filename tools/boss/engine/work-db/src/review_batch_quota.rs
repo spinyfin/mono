@@ -15,12 +15,14 @@ use std::collections::BTreeMap;
 
 use anyhow::Result;
 use boss_engine_driver::HardDriverRefusal;
-use boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_QUOTA;
+use boss_engine_storage_values::dispatch_wait::{
+    DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION, DISPATCH_WAIT_REASON_DRIVER_QUOTA,
+};
 use boss_protocol::{
     ExecutionKind, ExecutionStatus, ReviewBatch, ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase,
     ReviewBatchStatus,
 };
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::driver_exhaustion::{
     DriverAllocationWait, DriverExhaustion, available_drivers_for_review_pool, load_exhaustion,
@@ -77,6 +79,7 @@ impl ReviewBatchQuotaReconcileOutcome {
 pub(crate) fn format_reviewer_driver_park_reason(
     driver_reasons: &BTreeMap<String, String>,
     until_epoch_s: i64,
+    cause: ParkCause,
 ) -> String {
     let fallback = format!(
         "driver unavailable until {}",
@@ -90,11 +93,60 @@ pub(crate) fn format_reviewer_driver_park_reason(
             format!("{driver}: {detail}")
         })
         .collect();
-    format!(
-        "waiting for reviewer driver: {}; quota reset or retry at {}",
-        parts.join("; "),
-        boss_engine_utils::iso8601::format_epoch_iso8601(until_epoch_s)
-    )
+    let until = boss_engine_utils::iso8601::format_epoch_iso8601(until_epoch_s);
+    // An admission-only park deliberately omits the recheck time: it moves
+    // every evaluation, and a changing label would rewrite the batch each pass.
+    let tail = match cause {
+        ParkCause::Quota => format!("; quota reset or retry at {until}"),
+        ParkCause::Admission => ADMISSION_PARK_SUFFIX.to_owned(),
+        ParkCause::Mixed => format!("; quota reset or retry at {until}{ADMISSION_PARK_SUFFIX}"),
+    };
+    format!("waiting for reviewer driver: {}{tail}", parts.join("; "))
+}
+
+/// Why a review batch's members cannot start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParkCause {
+    /// Provider quota or a hard driver refusal.
+    Quota,
+    /// Every held driver's CLI refused admission.
+    Admission,
+    /// Some drivers are held by quota and others by CLI admission.
+    Mixed,
+}
+
+impl ParkCause {
+    /// The persisted wait reason stamped on parked member executions.
+    fn source(self) -> &'static str {
+        match self {
+            Self::Quota => DISPATCH_WAIT_REASON_DRIVER_QUOTA,
+            Self::Admission | Self::Mixed => DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION,
+        }
+    }
+}
+
+/// Suffix appended to a parked batch's reason when CLI admission is part of
+/// the cause. Provider-supplied quota refusal messages appear before the
+/// structured `; <tail>` suffix, so suffix matching cannot be spoofed by free
+/// text in a quota refusal.
+const ADMISSION_PARK_SUFFIX: &str = "; CLI admission pending";
+
+/// The wait code a parked batch's stored reason belongs to. The reason is the
+/// only thing the card queries read, so the cause travels in its structured
+/// suffix.
+pub(crate) fn parked_wait_code(reason: &str) -> &'static str {
+    if reason.ends_with(ADMISSION_PARK_SUFFIX) {
+        DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION
+    } else {
+        DISPATCH_WAIT_REASON_DRIVER_QUOTA
+    }
+}
+
+/// Everything needed to park a batch and stamp its members.
+pub(crate) struct ParkPlan {
+    pub(crate) until: i64,
+    pub(crate) reason: String,
+    pub(crate) cause: ParkCause,
 }
 
 fn batch_reservation_units(batch: &ReviewBatch) -> i64 {
@@ -108,48 +160,128 @@ fn batch_reservation_units(batch: &ReviewBatch) -> i64 {
 fn combine_driver_refusals(
     entries: &BTreeMap<String, DriverExhaustion>,
     waits: &[DriverAllocationWait],
-) -> Option<(i64, String)> {
+) -> Option<ParkPlan> {
     if waits.is_empty() {
         return None;
     }
     let mut driver_reasons = BTreeMap::new();
-    let mut earliest = i64::MAX;
+    let mut quota_until = i64::MAX;
+    let mut retry_until = i64::MAX;
+    let (mut any_quota, mut any_admission) = (false, false);
     for wait in waits {
-        earliest = earliest.min(wait.until_epoch_s);
+        if wait.quota_drivers().is_empty() {
+            retry_until = retry_until.min(wait.until_epoch_s);
+        } else {
+            any_quota = true;
+            quota_until = quota_until.min(wait.until_epoch_s);
+        }
         for driver in &wait.drivers {
-            let reason = entries
-                .get(driver)
-                .map(|entry| entry.effective_refusal_message().to_owned())
-                .unwrap_or_default();
+            let reason = match &wait.admission {
+                Some(hold) if hold.drivers.contains(driver) => {
+                    any_admission = true;
+                    format!("CLI admission refused: {}", hold.refusal)
+                }
+                _ => entries
+                    .get(driver)
+                    .map(|entry| entry.effective_refusal_message().to_owned())
+                    .unwrap_or_default(),
+            };
             driver_reasons.entry(driver.clone()).or_insert(reason);
         }
     }
-    let reason = format_reviewer_driver_park_reason(&driver_reasons, earliest);
-    Some((earliest, reason))
+    let cause = match (any_quota, any_admission) {
+        (true, true) => ParkCause::Mixed,
+        (false, true) => ParkCause::Admission,
+        _ => ParkCause::Quota,
+    };
+    let until = if any_quota { quota_until } else { retry_until };
+    let reason = format_reviewer_driver_park_reason(&driver_reasons, until, cause);
+    Some(ParkPlan { until, reason, cause })
 }
 
-fn stamp_parked_member_executions_in_tx(
+/// Stamp one parked member. Returns whether the row changed; an unchanged
+/// stamp neither writes nor announces anything.
+fn stamp_parked_member_in_tx(
     tx: &Transaction<'_>,
-    execution_ids: &[String],
-    until_epoch_s: i64,
-    reason: &str,
+    exec_id: &str,
+    plan: &ParkPlan,
     pending: &mut PendingEvents,
-) -> Result<()> {
-    let until = until_epoch_s.to_string();
-    for exec_id in execution_ids {
-        tx.execute(
-            "UPDATE work_executions
-             SET dispatch_not_before = ?2,
-                 dispatch_not_before_source = ?3,
-                 dispatch_wait_reason = ?4
-             WHERE id = ?1 AND status = 'ready'",
-            params![exec_id, until, DISPATCH_WAIT_REASON_DRIVER_QUOTA, reason],
-        )?;
-        if let Some(updated) = query_execution(tx, exec_id)? {
-            stage_execution_status_changed(pending, &updated);
-        }
+) -> Result<bool> {
+    let until = plan.until.to_string();
+    let source = plan.cause.source();
+    let current: Option<(Option<String>, Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT dispatch_not_before, dispatch_not_before_source, dispatch_wait_reason
+             FROM work_executions WHERE id = ?1 AND status = 'ready'",
+            [exec_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((current_until, current_source, current_label)) = current else {
+        return Ok(false);
+    };
+    if current_until.as_deref() == Some(until.as_str())
+        && current_source.as_deref() == Some(source)
+        && current_label.as_deref() == Some(plan.reason.as_str())
+    {
+        return Ok(false);
     }
-    Ok(())
+    tx.execute(
+        "UPDATE work_executions
+         SET dispatch_not_before = ?2,
+             dispatch_not_before_source = ?3,
+             dispatch_wait_reason = ?4
+         WHERE id = ?1 AND status = 'ready'",
+        params![exec_id, until, source, plan.reason],
+    )?;
+    if let Some(updated) = query_execution(tx, exec_id)? {
+        stage_execution_status_changed(pending, &updated);
+    }
+    Ok(true)
+}
+
+/// Park `batch` and stamp its blocked members for `waits`. Idempotent: when
+/// the batch and members already carry this park nothing is written, so a
+/// scheduler heartbeat that finds the same wait costs no write and no event.
+/// An admission-only recheck deadline still in the future is kept instead of
+/// rolling forward. Returns the plan when anything changed.
+pub(crate) fn park_batch_for_waits_in_tx(
+    tx: &Transaction<'_>,
+    batch: &ReviewBatch,
+    exec_ids: &[String],
+    waits: &[DriverAllocationWait],
+    pending: &mut PendingEvents,
+) -> Result<Option<ParkPlan>> {
+    let entries = load_exhaustion(tx)?;
+    let Some(mut plan) = combine_driver_refusals(&entries, waits) else {
+        return Ok(None);
+    };
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    if plan.cause == ParkCause::Admission
+        && let Some(existing) = batch.quota_parked_until
+        && existing > now
+        && existing <= plan.until
+    {
+        plan.until = existing;
+    }
+    let mut wrote = false;
+    if batch.quota_parked_reason.as_deref() != Some(plan.reason.as_str())
+        || batch.quota_parked_until != Some(plan.until)
+    {
+        tx.execute(
+            "UPDATE pr_review_batches
+             SET quota_parked_reason = ?2,
+                 quota_parked_until = ?3,
+                 updated_at = ?4
+             WHERE id = ?1 AND status NOT IN ('completed', 'failed')",
+            params![batch.id, plan.reason, plan.until, now_string()],
+        )?;
+        wrote = true;
+    }
+    for exec_id in exec_ids {
+        wrote |= stamp_parked_member_in_tx(tx, exec_id, &plan, pending)?;
+    }
+    Ok(wrote.then_some(plan))
 }
 
 /// Evaluate one live unparked batch (`collecting`/`supervising`): clear any
@@ -211,7 +343,10 @@ fn reconcile_unparked_batch_in_tx(
                 [exec_id],
                 |row| row.get(0),
             )?;
-            let had_quota_hold = not_before_source.as_deref() == Some(DISPATCH_WAIT_REASON_DRIVER_QUOTA);
+            let had_quota_hold = matches!(
+                not_before_source.as_deref(),
+                Some(DISPATCH_WAIT_REASON_DRIVER_QUOTA | DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION)
+            );
             let wait_before = exec.dispatch_wait_reason.clone();
             match super::driver_allocation::dispatch::refresh_execution_driver_decision_conn(tx, exec_id) {
                 Ok(_) => {
@@ -259,29 +394,20 @@ fn reconcile_unparked_batch_in_tx(
         }
     }
 
-    if !in_flight && runnable_pending == 0 && !blocked_waits.is_empty() {
-        let entries = load_exhaustion(tx)?;
-        if let Some((earliest, reason)) = combine_driver_refusals(&entries, &blocked_waits) {
-            let now = now_string();
-            tx.execute(
-                "UPDATE pr_review_batches
-                 SET quota_parked_reason = ?2,
-                     quota_parked_until = ?3,
-                     updated_at = ?4
-                 WHERE id = ?1 AND status NOT IN ('completed', 'failed')",
-                params![batch.id, reason, earliest, now],
-            )?;
-            stamp_parked_member_executions_in_tx(tx, &blocked_exec_ids, earliest, &reason, pending)?;
-            tracing::info!(
-                batch_id = %batch.id,
-                phase = %batch.phase,
-                status = %batch.status,
-                until_epoch_s = earliest,
-                reason = %reason,
-                "parked review batch and released pool reservation while reviewer driver unavailable",
-            );
-            outcome.parked += 1;
-        }
+    if !in_flight
+        && runnable_pending == 0
+        && !blocked_waits.is_empty()
+        && let Some(plan) = park_batch_for_waits_in_tx(tx, batch, &blocked_exec_ids, &blocked_waits, pending)?
+    {
+        tracing::info!(
+            batch_id = %batch.id,
+            phase = %batch.phase,
+            status = %batch.status,
+            until_epoch_s = plan.until,
+            reason = %plan.reason,
+            "parked review batch and released pool reservation while reviewer driver unavailable",
+        );
+        outcome.parked += 1;
     }
 
     Ok(outcome)
@@ -338,22 +464,7 @@ fn try_readmit_parked_batch_in_tx(
     }
 
     if !runnable {
-        let entries = load_exhaustion(tx)?;
-        if let Some((earliest, reason)) = combine_driver_refusals(&entries, &waits)
-            && (batch.quota_parked_reason.as_deref() != Some(reason.as_str())
-                || batch.quota_parked_until != Some(earliest))
-        {
-            let now = now_string();
-            tx.execute(
-                "UPDATE pr_review_batches
-                 SET quota_parked_reason = ?2,
-                     quota_parked_until = ?3,
-                     updated_at = ?4
-                 WHERE id = ?1",
-                params![batch.id, reason, earliest, now],
-            )?;
-            stamp_parked_member_executions_in_tx(tx, &ready_members, earliest, &reason, pending)?;
-        }
+        park_batch_for_waits_in_tx(tx, batch, &ready_members, &waits, pending)?;
         return Ok(false);
     }
 
@@ -399,15 +510,19 @@ fn clear_stale_non_batch_review_quota_holds_in_tx(tx: &Transaction<'_>, pending:
             "SELECT we.id, we.kind
              FROM work_executions we
              WHERE we.status = 'ready'
-               AND we.dispatch_not_before_source = ?1
+               AND we.dispatch_not_before_source IN (?1, ?2)
                AND we.kind IN ('pr_review', 'pr_review_guide')
                AND NOT EXISTS (
                    SELECT 1 FROM pr_review_batch_members m WHERE m.execution_id = we.id
                )",
         )?;
-        stmt.query_map([DISPATCH_WAIT_REASON_DRIVER_QUOTA], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?
+        stmt.query_map(
+            [
+                DISPATCH_WAIT_REASON_DRIVER_QUOTA,
+                DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION,
+            ],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
     let mut unblocked = 0usize;
@@ -424,8 +539,12 @@ fn clear_stale_non_batch_review_quota_holds_in_tx(tx: &Transaction<'_>, pending:
                  SET dispatch_not_before = NULL,
                      dispatch_not_before_source = NULL,
                      dispatch_wait_reason = NULL
-                 WHERE id = ?1 AND status = 'ready' AND dispatch_not_before_source = ?2",
-                params![exec_id, DISPATCH_WAIT_REASON_DRIVER_QUOTA],
+                 WHERE id = ?1 AND status = 'ready' AND dispatch_not_before_source IN (?2, ?3)",
+                params![
+                    exec_id,
+                    DISPATCH_WAIT_REASON_DRIVER_QUOTA,
+                    DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION
+                ],
             )?;
             let _ = super::driver_allocation::dispatch::refresh_execution_driver_decision_conn(tx, &exec_id);
             if let Some(updated) = query_execution(tx, &exec_id)? {
@@ -570,7 +689,7 @@ impl WorkDb {
         let until = record_hard_driver_refusal_in(&tx, driver, execution_id, refusal, now_epoch_s)?;
         let mut driver_reasons = BTreeMap::new();
         driver_reasons.insert(driver.to_owned(), refusal.reason.clone());
-        let label = format_reviewer_driver_park_reason(&driver_reasons, until);
+        let label = format_reviewer_driver_park_reason(&driver_reasons, until, ParkCause::Quota);
         let now = now_string();
 
         tx.execute(
