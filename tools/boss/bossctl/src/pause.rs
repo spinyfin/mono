@@ -9,8 +9,8 @@ use anyhow::{Context, Result, bail};
 use boss_engine::dispatch_events::DispatchEvent;
 use boss_engine::dispatch_reader;
 use boss_protocol::{
-    DRIVER_QUOTA_EXHAUSTED_ISSUE_KIND, DispatchPauseScope, EngineHealthIssue, EngineHealthReport, FrontendEvent,
-    FrontendRequest, SpawnFailureStreak,
+    CoordinatorConfigStatus, CoordinatorsConfigSnapshot, DRIVER_QUOTA_EXHAUSTED_ISSUE_KIND, DispatchPauseScope,
+    EngineHealthIssue, EngineHealthReport, FrontendEvent, FrontendRequest, SpawnFailureStreak,
 };
 
 use super::{PauseArg, PauseSystem, connect, resolve_state_root};
@@ -557,6 +557,94 @@ async fn get_engine_health_raw(socket_path: &Option<String>) -> Result<EngineHea
     }
 }
 
+/// Desired vs. running coordinator configuration fetched from
+/// `GetEnginePoolConfig`. Like [`focus_report`], a failure or an older engine
+/// that omits `coordinators` is reported in place instead of hiding the rest
+/// of `bossctl state`.
+async fn get_coordinators_config_raw(socket_path: &Option<String>) -> Result<Option<CoordinatorsConfigSnapshot>> {
+    let mut client = connect(socket_path).await?;
+    let response = client
+        .send_request(&FrontendRequest::GetEnginePoolConfig)
+        .await
+        .context("sending GetEnginePoolConfig")?;
+    match response {
+        FrontendEvent::EnginePoolConfig { coordinators, .. } => Ok(coordinators),
+        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
+            bail!("engine rejected GetEnginePoolConfig: {message}")
+        }
+        other => bail!("engine returned unexpected response: {other:?}"),
+    }
+}
+
+async fn coordinators_report(socket_path: &Option<String>) -> Result<Option<CoordinatorsConfigSnapshot>, String> {
+    get_coordinators_config_raw(socket_path)
+        .await
+        .map_err(|err| format!("{err:#}"))
+}
+
+pub(super) fn coordinators_report_json(
+    coordinators: &Result<Option<CoordinatorsConfigSnapshot>, String>,
+) -> serde_json::Value {
+    match coordinators {
+        Ok(Some(snapshot)) => serde_json::to_value(snapshot).expect("CoordinatorsConfigSnapshot serializes"),
+        Ok(None) => serde_json::Value::Null,
+        Err(err) => serde_json::json!({ "error": err }),
+    }
+}
+
+fn format_coordinator_lane_line(label: &str, status: &CoordinatorConfigStatus, is_background: bool) -> String {
+    let mut desired = format!("desired={} (effort={})", status.model, status.effort);
+    if let (Some(var), Some(val)) = (&status.env_override_var, &status.env_override_value) {
+        desired.push_str(&format!(" [override: {var}={val}, saved={}]", status.configured_model));
+    }
+
+    let running = if status.running {
+        let model = status.running_model.as_deref().unwrap_or("unknown");
+        let effort = status
+            .running_effort
+            .as_deref()
+            .unwrap_or(if is_background { "unspecified" } else { "default" });
+        let mut text = format!("running={model} (effort={effort})");
+        if is_background {
+            if status.busy && status.restart_pending {
+                text.push_str(" [busy — will rotate when idle]");
+            } else if status.restart_pending {
+                text.push_str(" [rotation pending at idle]");
+            } else if status.busy {
+                text.push_str(" [busy]");
+            }
+        } else if status.restart_pending {
+            text.push_str(" [restart pending — requires confirmation]");
+        }
+        text
+    } else {
+        "running=not running".to_owned()
+    };
+
+    if status.enabled {
+        format!("  {label:<12} {desired} | {running}")
+    } else {
+        format!("  {label:<12} disabled | {desired} | {running}")
+    }
+}
+
+/// Text lines for the coordinators section of `bossctl state`, showing desired
+/// and running model/effort separately for both interactive and background
+/// coordinators.
+pub(super) fn format_coordinators_lines(
+    coordinators: &Result<Option<CoordinatorsConfigSnapshot>, String>,
+) -> Vec<String> {
+    match coordinators {
+        Ok(Some(snapshot)) => vec![
+            "coordinators:".to_owned(),
+            format_coordinator_lane_line("interactive:", &snapshot.interactive, false),
+            format_coordinator_lane_line("background:", &snapshot.background, true),
+        ],
+        Ok(None) => vec!["coordinators: unavailable (engine predates coordinator config snapshot)".to_owned()],
+        Err(err) => vec![format!("coordinators: unavailable ({err})")],
+    }
+}
+
 fn quota_health_issues(report: &EngineHealthReport) -> Vec<EngineHealthIssue> {
     report
         .issues
@@ -610,12 +698,14 @@ pub(super) fn format_spawn_failure_streak_lines(streaks: &[SpawnFailureStreak]) 
     lines
 }
 
-/// The `bossctl state --json` document: pause state plus both alert families,
-/// so a quota notice never hides a spawn alert or the reverse.
+/// The `bossctl state --json` document: pause state, coordinators desired vs.
+/// running config, plus both alert families, so a quota notice never hides a
+/// spawn alert or the reverse.
 pub(super) fn unified_state_json(
     dispatch: serde_json::Value,
     focus: serde_json::Value,
     automation: &AutomationPauseState,
+    coordinators: serde_json::Value,
     spawn_failure_streaks: &[SpawnFailureStreak],
     quota_issues: &[EngineHealthIssue],
 ) -> serde_json::Value {
@@ -627,14 +717,15 @@ pub(super) fn unified_state_json(
             "paused_since_epoch_s": automation.paused_since_epoch_s,
             "reason": automation.reason,
         },
+        "coordinators": coordinators,
         "spawn_failure_streaks": spawn_failure_streaks,
         "quota_issues": quota_issues,
     })
 }
 
 /// Show pause status for every system in the registry in one view, plus
-/// any active pre-start spawn-failure streak alert. Backs both `bossctl
-/// state` and `bossctl pause state`.
+/// coordinator desired/running config and any active pre-start spawn-failure
+/// streak alert. Backs both `bossctl state` and `bossctl pause state`.
 pub(super) async fn unified_state(socket_path: &Option<String>, json: bool) -> Result<()> {
     let dispatch = get_dispatch_state_raw(socket_path).await?;
     let automation = get_automation_state_raw(socket_path).await?;
@@ -642,6 +733,7 @@ pub(super) async fn unified_state(socket_path: &Option<String>, json: bool) -> R
     let spawn_failure_streaks = health.spawn_failure_streaks.clone();
     let quota_issues = quota_health_issues(&health);
     let focus = focus_report(socket_path).await;
+    let coordinators = coordinators_report(socket_path).await;
 
     if json {
         println!(
@@ -650,6 +742,7 @@ pub(super) async fn unified_state(socket_path: &Option<String>, json: bool) -> R
                 dispatch.to_json(),
                 focus_report_json(&focus),
                 &automation,
+                coordinators_report_json(&coordinators),
                 &spawn_failure_streaks,
                 &quota_issues,
             )
@@ -685,6 +778,9 @@ pub(super) async fn unified_state(socket_path: &Option<String>, json: bool) -> R
             && let Some(reason) = &automation.reason
         {
             println!("            reason: {reason}");
+        }
+        for line in format_coordinators_lines(&coordinators) {
+            println!("{line}");
         }
         for line in format_spawn_failure_streak_lines(&spawn_failure_streaks) {
             println!("{line}");

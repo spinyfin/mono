@@ -602,6 +602,18 @@ final class ChatViewModel: ObservableObject {
     /// echoes after every toggle. Empty until the Settings window is
     /// first opened in this session.
     @Published var engineSettings: [EngineSetting] = []
+    /// Registered string/selection settings (coordinator models and efforts),
+    /// sourced from `get_settings` and reconciled on `setting_set`.
+    @Published var engineStringSettings: [EngineStringSetting] = []
+    /// Desired versus running model and effort snapshot for both coordinators.
+    @Published var coordinatorsConfig: CoordinatorsConfigSnapshot?
+    /// Per-key inline validation/transport error from a rejected `set_setting`
+    /// string write. Keyed by setting key so each control renders its own error
+    /// inline without mutating stored settings or triggering a modal alert.
+    @Published var stringSettingErrors: [String: String] = [:]
+    /// Setting keys with an in-flight `set_setting` string write.
+    @Published var pendingStringSettingKeys: Set<String> = []
+    var pendingStringSettingRequests: [String: String] = [:]
 
     /// Persisted off-machine backup configuration, from `get_offsite_backup`
     /// on Settings open and `offsite_backup_settings` after each save. `nil`
@@ -1322,14 +1334,17 @@ final class ChatViewModel: ObservableObject {
     /// Receives the engine's resolved labels for finished panes.
     var executionLabelsHandler: (([ExecutionWorkLabel]) -> Void)?
 
-    /// The model the engine would use for the next coordinator creation.
-    /// Paired with `attachedCoordinatorModel` to make a replacement explicitly
+    /// The model and effort the engine would use for the next interactive
+    /// coordinator creation. Paired with `attachedCoordinatorModel` /
+    /// `attachedCoordinatorEffort` to make a replacement explicitly
     /// destructive instead of silently restarting a live conversation.
     var requestedCoordinatorModel: String?
+    var requestedCoordinatorEffort: String?
     var attachedCoordinatorModel: String?
+    var attachedCoordinatorEffort: String?
     var attachedCoordinatorSpawnToken: String?
     @Published var attachedCoordinatorBackend: CoordinatorBackend = .terminal
-    var declinedCoordinatorRecreateToken: String?
+    var declinedCoordinatorRecreate: DeclinedCoordinatorRecreate?
     @Published var coordinatorModelRecreateConfirmation: CoordinatorModelRecreateConfirmation?
     @Published var coordinatorResetWaiting = false
     @Published var coordinatorResetDeliveryFailed = false

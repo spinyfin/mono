@@ -554,6 +554,7 @@ fn state_keeps_quota_notices_alongside_spawn_alerts_in_text_and_json() {
         serde_json::json!({}),
         serde_json::json!({}),
         &automation,
+        serde_json::Value::Null,
         std::slice::from_ref(&streak),
         std::slice::from_ref(&issue),
     );
@@ -573,6 +574,127 @@ fn state_keeps_quota_notices_alongside_spawn_alerts_in_text_and_json() {
         text.iter()
             .any(|line| line.contains("Quota resets in about 15 minutes")),
         "{text:?}"
+    );
+}
+
+#[test]
+fn format_coordinators_lines_and_json_report_desired_vs_running_accurately() {
+    let snapshot = boss_protocol::CoordinatorsConfigSnapshot {
+        interactive: boss_protocol::CoordinatorConfigStatus::builder()
+            .model("sonnet")
+            .effort("high")
+            .configured_model("fable")
+            .env_override_var("BOSS_COORDINATOR_MODEL")
+            .env_override_value("sonnet")
+            .running(true)
+            .running_model("opus")
+            .running_effort("default")
+            .restart_pending(true)
+            .busy(false)
+            .enabled(true)
+            .build(),
+        background: boss_protocol::CoordinatorConfigStatus::builder()
+            .model("sonnet")
+            .effort("medium")
+            .configured_model("sonnet")
+            .running(true)
+            .running_model("opus")
+            .restart_pending(true)
+            .busy(true)
+            .enabled(true)
+            .build(),
+    };
+
+    let text = pause::format_coordinators_lines(&Ok(Some(snapshot.clone())));
+    assert_eq!(text[0], "coordinators:");
+    assert!(
+        text[1].contains("interactive:")
+            && text[1].contains("desired=sonnet (effort=high)")
+            && text[1].contains("[override: BOSS_COORDINATOR_MODEL=sonnet, saved=fable]")
+            && text[1].contains("running=opus (effort=default)")
+            && text[1].contains("[restart pending — requires confirmation]"),
+        "{}",
+        text[1]
+    );
+    assert!(
+        text[2].contains("background:")
+            && text[2].contains("desired=sonnet (effort=medium)")
+            && text[2].contains("running=opus (effort=unspecified)")
+            && text[2].contains("[busy — will rotate when idle]"),
+        "{}",
+        text[2]
+    );
+
+    let automation = pause::AutomationPauseState {
+        paused: false,
+        paused_since_epoch_s: None,
+        reason: None,
+    };
+    let json = pause::unified_state_json(
+        serde_json::json!({}),
+        serde_json::json!({}),
+        &automation,
+        pause::coordinators_report_json(&Ok(Some(snapshot))),
+        &[],
+        &[],
+    );
+    assert_eq!(json["coordinators"]["interactive"]["model"], "sonnet");
+    assert_eq!(json["coordinators"]["interactive"]["configured_model"], "fable");
+    assert_eq!(
+        json["coordinators"]["interactive"]["env_override_var"],
+        "BOSS_COORDINATOR_MODEL"
+    );
+    assert_eq!(json["coordinators"]["interactive"]["running_model"], "opus");
+    assert_eq!(json["coordinators"]["interactive"]["running_effort"], "default");
+    assert_eq!(json["coordinators"]["interactive"]["restart_pending"], true);
+    assert_eq!(json["coordinators"]["background"]["model"], "sonnet");
+    assert_eq!(json["coordinators"]["background"]["running_model"], "opus");
+    assert_eq!(json["coordinators"]["background"]["busy"], true);
+    assert_eq!(json["coordinators"]["background"]["restart_pending"], true);
+}
+
+#[test]
+fn format_coordinators_lines_handles_disabled_idle_legacy_and_error_states() {
+    let snapshot = boss_protocol::CoordinatorsConfigSnapshot {
+        interactive: boss_protocol::CoordinatorConfigStatus::builder()
+            .model("opus")
+            .effort("default")
+            .configured_model("opus")
+            .running(false)
+            .restart_pending(false)
+            .busy(false)
+            .enabled(true)
+            .build(),
+        background: boss_protocol::CoordinatorConfigStatus::builder()
+            .model("opus")
+            .effort("medium")
+            .configured_model("opus")
+            .running(false)
+            .restart_pending(false)
+            .busy(false)
+            .enabled(false)
+            .build(),
+    };
+    let text = pause::format_coordinators_lines(&Ok(Some(snapshot)));
+    assert!(text[1].contains("running=not running"), "{}", text[1]);
+    assert!(
+        text[2].contains("disabled | desired=opus (effort=medium) | running=not running"),
+        "{}",
+        text[2]
+    );
+
+    let legacy = pause::format_coordinators_lines(&Ok(None));
+    assert_eq!(
+        legacy,
+        vec!["coordinators: unavailable (engine predates coordinator config snapshot)"]
+    );
+    assert_eq!(pause::coordinators_report_json(&Ok(None)), serde_json::Value::Null);
+
+    let err = pause::format_coordinators_lines(&Err("socket closed".to_owned()));
+    assert_eq!(err, vec!["coordinators: unavailable (socket closed)"]);
+    assert_eq!(
+        pause::coordinators_report_json(&Err("socket closed".to_owned())),
+        serde_json::json!({ "error": "socket closed" })
     );
 }
 

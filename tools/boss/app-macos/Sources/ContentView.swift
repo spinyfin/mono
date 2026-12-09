@@ -132,7 +132,7 @@ struct ContentView: View {
             chromeBanners
         }
         .confirmationDialog(
-            "Restart Picard with a new model?",
+            model.coordinatorModelRecreateConfirmation?.dialogTitle ?? "Restart Picard with a new model?",
             isPresented: Binding(
                 get: { model.coordinatorModelRecreateConfirmation != nil },
                 set: { if !$0 { model.cancelCoordinatorModelRecreate() } }
@@ -140,7 +140,7 @@ struct ContentView: View {
             titleVisibility: .visible
         ) {
             if let confirmation = model.coordinatorModelRecreateConfirmation {
-                Button("Restart with \(confirmation.requestedModel)", role: .destructive) {
+                Button(confirmation.confirmButtonTitle, role: .destructive) {
                     model.confirmCoordinatorModelRecreate()
                 }
             }
@@ -149,7 +149,7 @@ struct ContentView: View {
             }
         } message: {
             if let confirmation = model.coordinatorModelRecreateConfirmation {
-                Text("Picard is running \(confirmation.currentModel). Boss will request a fresh handoff first, then replace its session. The full conversation is permanently discarded.")
+                Text(confirmation.dialogMessage)
             }
         }
         // Same confirmed flow as the "Reset Coordinator Session…" control in

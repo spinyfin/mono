@@ -1,0 +1,340 @@
+import XCTest
+@testable import Boss
+
+@MainActor
+final class CoordinatorSettingsTests: XCTestCase {
+    private func sampleStringSettings(
+        interactiveModel: String = "opus",
+        interactiveEffort: String = "default",
+        bgModel: String = "opus",
+        bgEffort: String = "medium"
+    ) -> [EngineStringSetting] {
+        [
+            EngineStringSetting(
+                key: CoordinatorSettingKey.interactiveModel,
+                description: "Interactive model",
+                defaultValue: "opus",
+                value: interactiveModel,
+                allowedValues: ["opus", "sonnet", "fable"],
+                allowsCustom: true
+            ),
+            EngineStringSetting(
+                key: CoordinatorSettingKey.interactiveEffort,
+                description: "Interactive effort",
+                defaultValue: "default",
+                value: interactiveEffort,
+                allowedValues: ["default", "low", "medium", "high", "xhigh", "max"],
+                allowsCustom: false
+            ),
+            EngineStringSetting(
+                key: CoordinatorSettingKey.backgroundModel,
+                description: "Background model",
+                defaultValue: "opus",
+                value: bgModel,
+                allowedValues: ["opus", "sonnet", "fable"],
+                allowsCustom: true
+            ),
+            EngineStringSetting(
+                key: CoordinatorSettingKey.backgroundEffort,
+                description: "Background effort",
+                defaultValue: "medium",
+                value: bgEffort,
+                allowedValues: ["low", "medium", "high", "xhigh", "max"],
+                allowsCustom: false
+            ),
+        ]
+    }
+
+    func testEngineClientDecodesSettingsListSettingSetPoolConfigAndAttachEffort() async {
+        let client = EngineClient(socketPath: "/tmp/unused-coordinator-settings-test.sock")
+        var events: [EngineEvent] = []
+        let expectation = XCTestExpectation(description: "decoded four coordinator settings wire events")
+        client.onEvent = { event in
+            events.append(event)
+            if events.count == 4 {
+                expectation.fulfill()
+            }
+        }
+
+        let settingsListLine = """
+        {"request_id":"req-list","payload":{"type":"settings_list","settings":[{"key":"default_pr_draft_mode","description":"Draft","default_enabled":false,"enabled":false}],"string_settings":[{"key":"coordinator.model","description":"Interactive model","default_value":"opus","value":"sonnet","allowed_values":["opus","sonnet","fable"],"allows_custom":true},{"key":"bg_coordinator.effort","description":"BG effort","default_value":"medium","value":"high","allowed_values":["low","medium","high","xhigh","max"],"allows_custom":false}],"coordinators":{"interactive":{"model":"fable","effort":"high","configured_model":"sonnet","env_override_var":"BOSS_COORDINATOR_MODEL","env_override_value":"fable","running":true,"running_model":"opus","running_effort":"default","restart_pending":true,"busy":false,"enabled":true},"background":{"model":"sonnet","effort":"high","configured_model":"sonnet","running":true,"running_model":"opus","running_effort":"medium","restart_pending":true,"busy":true,"enabled":true}}}}
+        """
+        let settingSetLine = """
+        {"request_id":"req-set","payload":{"type":"setting_set","key":"bg_coordinator.model","enabled":false,"value":"sonnet","coordinators":{"interactive":{"model":"opus","effort":"default","configured_model":"opus","running":false,"restart_pending":false,"busy":false,"enabled":true},"background":{"model":"sonnet","effort":"medium","configured_model":"sonnet","running":true,"running_model":"opus","running_effort":"medium","restart_pending":true,"busy":false,"enabled":true}}}}
+        """
+        let poolConfigLine = """
+        {"request_id":null,"payload":{"type":"engine_pool_config","worker_slots":8,"automation_slots":2,"review_slots":4,"coordinator_model":"sonnet","coordinator_effort":"high","coordinators":{"interactive":{"model":"sonnet","effort":"high","configured_model":"sonnet","running":true,"running_model":"sonnet","running_effort":"high","restart_pending":false,"busy":false,"enabled":true},"background":{"model":"opus","effort":"medium","configured_model":"opus","running":false,"restart_pending":false,"busy":false,"enabled":false}}}}
+        """
+        let attachLine = """
+        {"request_id":null,"payload":{"type":"engine_request","request_id":"req-attach","request":{"kind":"attach_coordinator_pane","session_name":"boss-coordinator","spawn_token":"tok-9","model":"sonnet","effort":"high","tmux_program":"/opt/homebrew/bin/tmux","tmux_socket_path":"/tmp/t.sock","backend":"chat"}}}
+        """
+
+        client.consumeLineForTesting(settingsListLine)
+        client.consumeLineForTesting(settingSetLine)
+        client.consumeLineForTesting(poolConfigLine)
+        client.consumeLineForTesting(attachLine)
+
+        await fulfillment(of: [expectation], timeout: 2.0)
+
+        if case let .settingsList(settings, stringSettings, coordinators) = events[0] {
+            XCTAssertEqual(settings.count, 1)
+            XCTAssertEqual(stringSettings.count, 2)
+            XCTAssertEqual(stringSettings[0].key, CoordinatorSettingKey.interactiveModel)
+            XCTAssertEqual(stringSettings[0].value, "sonnet")
+            XCTAssertEqual(stringSettings[0].allowedValues, ["opus", "sonnet", "fable"])
+            XCTAssertTrue(stringSettings[0].allowsCustom)
+            XCTAssertEqual(stringSettings[1].key, CoordinatorSettingKey.backgroundEffort)
+            XCTAssertFalse(stringSettings[1].allowsCustom)
+            XCTAssertEqual(coordinators?.interactive.envOverrideVar, "BOSS_COORDINATOR_MODEL")
+            XCTAssertEqual(coordinators?.interactive.envOverrideValue, "fable")
+            XCTAssertEqual(coordinators?.interactive.configuredModel, "sonnet")
+            XCTAssertEqual(coordinators?.interactive.model, "fable")
+            XCTAssertEqual(coordinators?.background.busy, true)
+            XCTAssertEqual(coordinators?.background.restartPending, true)
+        } else {
+            XCTFail("expected settingsList, got \(events[0])")
+        }
+
+        if case let .settingSet(key, _, value, coordinators, requestId) = events[1] {
+            XCTAssertEqual(key, CoordinatorSettingKey.backgroundModel)
+            XCTAssertEqual(value, "sonnet")
+            XCTAssertEqual(requestId, "req-set")
+            XCTAssertEqual(coordinators?.background.model, "sonnet")
+            XCTAssertEqual(coordinators?.background.runningModel, "opus")
+        } else {
+            XCTFail("expected settingSet, got \(events[1])")
+        }
+
+        if case let .enginePoolConfig(_, _, _, model, effort, coordinators) = events[2] {
+            XCTAssertEqual(model, "sonnet")
+            XCTAssertEqual(effort, "high")
+            XCTAssertEqual(coordinators?.background.enabled, false)
+        } else {
+            XCTFail("expected enginePoolConfig, got \(events[2])")
+        }
+
+        if case let .engineRequest(_, .attachCoordinatorPane(attach)) = events[3] {
+            XCTAssertEqual(attach.model, "sonnet")
+            XCTAssertEqual(attach.effort, "high")
+            XCTAssertEqual(attach.spawnToken, "tok-9")
+        } else {
+            XCTFail("expected attachCoordinatorPane, got \(events[3])")
+        }
+    }
+
+    func testRejectedStringSettingLeavesStateUnchangedAndReportsInlineError() {
+        let model = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        var sent: [[String: Any]] = []
+        model.outboundRecorder = { sent.append($0) }
+        model.engine.simulateConnectedForTesting = true
+
+        let initialSnapshot = CoordinatorsConfigSnapshot(
+            interactive: CoordinatorConfigStatus(
+                model: "opus", effort: "default", configuredModel: "opus",
+                envOverrideVar: nil, envOverrideValue: nil,
+                running: true, runningModel: "opus", runningEffort: "default",
+                restartPending: false, busy: false, enabled: true
+            ),
+            background: CoordinatorConfigStatus(
+                model: "opus", effort: "medium", configuredModel: "opus",
+                envOverrideVar: nil, envOverrideValue: nil,
+                running: true, runningModel: "opus", runningEffort: "medium",
+                restartPending: false, busy: false, enabled: true
+            )
+        )
+        model.applyEventForTest(.settingsList(
+            settings: [],
+            stringSettings: sampleStringSettings(),
+            coordinators: initialSnapshot
+        ))
+
+        model.setEngineStringSetting(key: CoordinatorSettingKey.backgroundModel, value: "gpt-5")
+
+        // Outbound wire payload sends `value` without `enabled`.
+        XCTAssertEqual(sent.last?["type"] as? String, "set_setting")
+        XCTAssertEqual(sent.last?["key"] as? String, CoordinatorSettingKey.backgroundModel)
+        XCTAssertEqual(sent.last?["value"] as? String, "gpt-5")
+        XCTAssertNil(sent.last?["enabled"])
+
+        // State must NOT mutate optimistically before engine validation.
+        XCTAssertEqual(model.stringSetting(for: CoordinatorSettingKey.backgroundModel)?.value, "opus")
+        XCTAssertTrue(model.pendingStringSettingKeys.contains(CoordinatorSettingKey.backgroundModel))
+        guard let reqID = model.pendingStringSettingRequests.keys.first else {
+            XCTFail("expected pending string setting request ID")
+            return
+        }
+
+        // Correlated work_error records inline error, clears pending, leaves state unchanged,
+        // and does not leak into the generic workErrorMessage banner.
+        let rejection = "invalid value for setting \"bg_coordinator.model\": unsupported Claude coordinator model \"gpt-5\""
+        model.applyEventForTest(.workError(message: rejection, requestId: reqID))
+
+        XCTAssertEqual(model.stringSetting(for: CoordinatorSettingKey.backgroundModel)?.value, "opus")
+        XCTAssertEqual(model.coordinatorsConfig, initialSnapshot)
+        XCTAssertEqual(model.stringSettingErrors[CoordinatorSettingKey.backgroundModel], rejection)
+        XCTAssertFalse(model.pendingStringSettingKeys.contains(CoordinatorSettingKey.backgroundModel))
+        XCTAssertNil(model.workErrorMessage)
+    }
+
+    func testAcceptedStringSettingCommitsValueAndClearsInlineError() {
+        let model = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        model.engine.simulateConnectedForTesting = true
+        model.applyEventForTest(.settingsList(
+            settings: [],
+            stringSettings: sampleStringSettings(),
+            coordinators: nil
+        ))
+        model.stringSettingErrors[CoordinatorSettingKey.backgroundModel] = "prior error"
+
+        model.setEngineStringSetting(key: CoordinatorSettingKey.backgroundModel, value: "claude-sonnet-4-6")
+        let reqID = model.pendingStringSettingRequests.keys.first
+        let updatedSnapshot = CoordinatorsConfigSnapshot(
+            interactive: CoordinatorConfigStatus(
+                model: "opus", effort: "default", configuredModel: "opus",
+                envOverrideVar: nil, envOverrideValue: nil,
+                running: false, runningModel: nil, runningEffort: nil,
+                restartPending: false, busy: false, enabled: true
+            ),
+            background: CoordinatorConfigStatus(
+                model: "claude-sonnet-4-6", effort: "medium", configuredModel: "claude-sonnet-4-6",
+                envOverrideVar: nil, envOverrideValue: nil,
+                running: true, runningModel: "opus", runningEffort: "medium",
+                restartPending: true, busy: true, enabled: true
+            )
+        )
+        model.applyEventForTest(.settingSet(
+            key: CoordinatorSettingKey.backgroundModel,
+            enabled: false,
+            value: "claude-sonnet-4-6",
+            coordinators: updatedSnapshot,
+            requestId: reqID
+        ))
+
+        XCTAssertEqual(model.stringSetting(for: CoordinatorSettingKey.backgroundModel)?.value, "claude-sonnet-4-6")
+        XCTAssertEqual(model.coordinatorsConfig, updatedSnapshot)
+        XCTAssertNil(model.stringSettingErrors[CoordinatorSettingKey.backgroundModel])
+        XCTAssertTrue(model.pendingStringSettingKeys.isEmpty)
+        // Background changes never trigger interactive recreate confirmation.
+        XCTAssertNil(model.coordinatorModelRecreateConfirmation)
+    }
+
+    func testEnvOverridePrecedenceDoesNotTriggerRecreateWhenEffectiveModelMatchesRunning() {
+        let model = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        model.engine.simulateConnectedForTesting = true
+        model.coordinatorPaneAttached(EngineCoordinatorAttachRequest(
+            sessionName: "boss-coordinator", spawnToken: "tok-1", model: "sonnet",
+            tmuxProgram: "/usr/bin/tmux", tmuxSocketPath: "/tmp/boss-test.sock",
+            newerInstalledClaudeVersion: nil, effort: "default"
+        ))
+
+        // BOSS_COORDINATOR_MODEL=sonnet overrides saved setting "fable", so effective desired model
+        // stays "sonnet" (matching the running session).
+        let envOverrideSnapshot = CoordinatorsConfigSnapshot(
+            interactive: CoordinatorConfigStatus(
+                model: "sonnet",
+                effort: "default",
+                configuredModel: "fable",
+                envOverrideVar: "BOSS_COORDINATOR_MODEL",
+                envOverrideValue: "sonnet",
+                running: true,
+                runningModel: "sonnet",
+                runningEffort: "default",
+                restartPending: false,
+                busy: false,
+                enabled: true
+            ),
+            background: CoordinatorConfigStatus(
+                model: "opus", effort: "medium", configuredModel: "opus",
+                envOverrideVar: nil, envOverrideValue: nil,
+                running: false, runningModel: nil, runningEffort: nil,
+                restartPending: false, busy: false, enabled: false
+            )
+        )
+        model.applyEventForTest(.settingsList(
+            settings: [],
+            stringSettings: sampleStringSettings(interactiveModel: "fable"),
+            coordinators: envOverrideSnapshot
+        ))
+
+        XCTAssertNil(model.coordinatorModelRecreateConfirmation)
+        XCTAssertEqual(
+            CoordinatorSettingsPresentation.envOverrideNotice(envOverrideSnapshot.interactive),
+            "Overridden by BOSS_COORDINATOR_MODEL=sonnet. Saved setting (fable) applies when BOSS_COORDINATOR_MODEL is unset."
+        )
+        XCTAssertEqual(
+            CoordinatorSettingsPresentation.desiredSummary(envOverrideSnapshot.interactive),
+            "sonnet · effort: default (env override)"
+        )
+    }
+
+    func testAttachReconcilesInteractiveRunningConfigAndFeatureFlagUpdatesBackgroundEnabled() {
+        let model = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        let before = CoordinatorsConfigSnapshot(
+            interactive: CoordinatorConfigStatus(
+                model: "sonnet", effort: "high", configuredModel: "sonnet",
+                envOverrideVar: nil, envOverrideValue: nil,
+                running: true, runningModel: "opus", runningEffort: "default",
+                restartPending: true, busy: false, enabled: true
+            ),
+            background: CoordinatorConfigStatus(
+                model: "opus", effort: "medium", configuredModel: "opus",
+                envOverrideVar: nil, envOverrideValue: nil,
+                running: false, runningModel: nil, runningEffort: nil,
+                restartPending: false, busy: false, enabled: false
+            )
+        )
+        model.applyCoordinatorsConfigSnapshot(before)
+
+        model.coordinatorPaneAttached(EngineCoordinatorAttachRequest(
+            sessionName: "boss-coordinator", spawnToken: "tok-new", model: "sonnet",
+            tmuxProgram: "/usr/bin/tmux", tmuxSocketPath: "/tmp/boss-test.sock",
+            newerInstalledClaudeVersion: nil, effort: "high"
+        ))
+        XCTAssertEqual(model.coordinatorsConfig?.interactive.running, true)
+        XCTAssertEqual(model.coordinatorsConfig?.interactive.runningModel, "sonnet")
+        XCTAssertEqual(model.coordinatorsConfig?.interactive.runningEffort, "high")
+        XCTAssertEqual(model.coordinatorsConfig?.interactive.restartPending, false)
+        XCTAssertNil(model.coordinatorModelRecreateConfirmation)
+
+        model.applyEventForTest(.featureFlagSet(name: "background_coordinator", enabled: true))
+        XCTAssertEqual(model.coordinatorsConfig?.background.enabled, true)
+    }
+
+    func testPresentationHelpersFormatDefaultsAndBackgroundStatusesHonestly() {
+        XCTAssertEqual(CoordinatorSettingsPresentation.modelOptionLabel("opus", defaultValue: "opus"), "Opus (default)")
+        XCTAssertEqual(CoordinatorSettingsPresentation.modelOptionLabel("sonnet", defaultValue: "opus"), "Sonnet")
+        XCTAssertEqual(CoordinatorSettingsPresentation.effortOptionLabel("default", defaultValue: "default"), "Default (Claude default)")
+        XCTAssertEqual(CoordinatorSettingsPresentation.effortOptionLabel("medium", defaultValue: "medium"), "Medium (default)")
+        XCTAssertEqual(CoordinatorSettingsPresentation.effortOptionLabel("xhigh", defaultValue: "medium"), "Extra High (xhigh)")
+
+        let legacyBusyBg = CoordinatorConfigStatus(
+            model: "sonnet", effort: "medium", configuredModel: "sonnet",
+            envOverrideVar: nil, envOverrideValue: nil,
+            running: true, runningModel: "opus", runningEffort: nil,
+            restartPending: true, busy: true, enabled: true
+        )
+        XCTAssertEqual(
+            CoordinatorSettingsPresentation.runningSummary(legacyBusyBg, lane: .background),
+            "opus · effort: unspecified"
+        )
+        XCTAssertTrue(
+            CoordinatorSettingsPresentation.backgroundStatusNote(legacyBusyBg)
+                .contains("once idle without interrupting active work")
+        )
+
+        let disabledBg = CoordinatorConfigStatus(
+            model: "opus", effort: "medium", configuredModel: "opus",
+            envOverrideVar: nil, envOverrideValue: nil,
+            running: false, runningModel: nil, runningEffort: nil,
+            restartPending: false, busy: false, enabled: false
+        )
+        XCTAssertEqual(
+            CoordinatorSettingsPresentation.runningSummary(disabledBg, lane: .background),
+            "Disabled (not running)"
+        )
+        XCTAssertTrue(
+            CoordinatorSettingsPresentation.backgroundStatusNote(disabledBg)
+                .contains("background_coordinator")
+        )
+    }
+}

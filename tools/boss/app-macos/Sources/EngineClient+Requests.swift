@@ -149,7 +149,7 @@ extension EngineClient {
         sendLine(line)
     }
 
-    /// Set one per-installation setting. Engine persists to
+    /// Set one per-installation boolean setting. Engine persists to
     /// `settings.toml` and replies with `setting_set` once the
     /// in-memory store is updated.
     func sendSetSetting(key: String, enabled: Bool) {
@@ -157,6 +157,19 @@ extension EngineClient {
             "type": "set_setting",
             "key": key,
             "enabled": enabled,
+        ])
+    }
+
+    /// Set one per-installation string/selection setting. Engine validates
+    /// before mutating or persisting `settings.toml` and replies with
+    /// `setting_set` on success or `work_error` (carrying the same request ID)
+    /// on rejection.
+    @discardableResult
+    func sendSetStringSetting(key: String, value: String) -> String? {
+        sendLine([
+            "type": "set_setting",
+            "key": key,
+            "value": value,
         ])
     }
 

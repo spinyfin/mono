@@ -406,6 +406,7 @@ extension DriverSlug {
 private struct WorkerSettingsPane: View {
     @EnvironmentObject private var chatModel: ChatViewModel
     @State private var showCoordinatorResetConfirm = false
+    @State private var pendingInteractiveApplyConfirmation: CoordinatorModelRecreateConfirmation?
 
     private var prSettings: [EngineSetting] {
         chatModel.engineSettings.filter { $0.key == "default_pr_draft_mode" }
@@ -420,6 +421,26 @@ private struct WorkerSettingsPane: View {
             $0.key == "coordinator.direct_developer_mode"
                 || $0.key == "coordinator.auto_upgrade_when_idle"
         }
+    }
+
+    private var interactiveModelSetting: EngineStringSetting? {
+        chatModel.stringSetting(for: CoordinatorSettingKey.interactiveModel)
+    }
+
+    private var interactiveEffortSetting: EngineStringSetting? {
+        chatModel.stringSetting(for: CoordinatorSettingKey.interactiveEffort)
+    }
+
+    private var backgroundModelSetting: EngineStringSetting? {
+        chatModel.stringSetting(for: CoordinatorSettingKey.backgroundModel)
+    }
+
+    private var backgroundEffortSetting: EngineStringSetting? {
+        chatModel.stringSetting(for: CoordinatorSettingKey.backgroundEffort)
+    }
+
+    private var hasBackgroundCoordinatorSection: Bool {
+        backgroundModelSetting != nil || backgroundEffortSetting != nil || chatModel.coordinatorsConfig != nil
     }
 
     var body: some View {
@@ -459,6 +480,46 @@ private struct WorkerSettingsPane: View {
                     }
                 }
                 Section {
+                    if let setting = interactiveModelSetting {
+                        CoordinatorModelPickerRow(
+                            title: "Model",
+                            setting: setting,
+                            isSaving: chatModel.pendingStringSettingKeys.contains(setting.key),
+                            errorMessage: chatModel.stringSettingErrors[setting.key],
+                            envOverrideActive: chatModel.coordinatorsConfig?.interactive.hasEnvOverride ?? false,
+                            onApply: { value in
+                                chatModel.setEngineStringSetting(key: setting.key, value: value)
+                            },
+                            onClearError: {
+                                chatModel.clearStringSettingError(for: setting.key)
+                            }
+                        )
+                    }
+                    if let setting = interactiveEffortSetting {
+                        CoordinatorEffortPickerRow(
+                            title: "Effort",
+                            setting: setting,
+                            isSaving: chatModel.pendingStringSettingKeys.contains(setting.key),
+                            errorMessage: chatModel.stringSettingErrors[setting.key],
+                            onSelect: { value in
+                                chatModel.setEngineStringSetting(key: setting.key, value: value)
+                            }
+                        )
+                    }
+                    if let status = chatModel.coordinatorsConfig?.interactive {
+                        CoordinatorStatusSummaryView(
+                            status: status,
+                            lane: .interactive,
+                            canApplyRestart: chatModel.attachedCoordinatorSpawnToken != nil
+                                && !chatModel.coordinatorResetWaiting
+                                && chatModel.pendingInteractiveConfigConfirmation != nil,
+                            onRequestRestartApply: {
+                                guard let confirmation = chatModel.pendingInteractiveConfigConfirmation else { return }
+                                chatModel.dismissAutoCoordinatorRecreatePrompt()
+                                pendingInteractiveApplyConfirmation = confirmation
+                            }
+                        )
+                    }
                     ForEach(coordinatorSettings) { setting in
                         SettingToggleRow(setting: setting) { enabled in
                             chatModel.setEngineSetting(key: setting.key, enabled: enabled)
@@ -472,14 +533,52 @@ private struct WorkerSettingsPane: View {
                     }
                     .disabled(chatModel.attachedCoordinatorSpawnToken == nil || chatModel.coordinatorResetWaiting)
                 } header: {
-                    Text("Coordinator")
+                    Text("Interactive Coordinator")
                 } footer: {
                     Text(
-                        "Ends the coordinator's current session and starts a fresh one with the " +
-                        "currently installed claude binary and instructions."
+                        "Model and effort changes take effect on the next interactive session and require confirmation before replacing a running session. " +
+                        "Reset ends the current session and starts a fresh one with the currently installed claude binary and instructions."
                     )
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                }
+                if hasBackgroundCoordinatorSection {
+                    Section {
+                        if let setting = backgroundModelSetting {
+                            CoordinatorModelPickerRow(
+                                title: "Model",
+                                setting: setting,
+                                isSaving: chatModel.pendingStringSettingKeys.contains(setting.key),
+                                errorMessage: chatModel.stringSettingErrors[setting.key],
+                                envOverrideActive: false,
+                                onApply: { value in
+                                    chatModel.setEngineStringSetting(key: setting.key, value: value)
+                                },
+                                onClearError: {
+                                    chatModel.clearStringSettingError(for: setting.key)
+                                }
+                            )
+                        }
+                        if let setting = backgroundEffortSetting {
+                            CoordinatorEffortPickerRow(
+                                title: "Effort",
+                                setting: setting,
+                                isSaving: chatModel.pendingStringSettingKeys.contains(setting.key),
+                                errorMessage: chatModel.stringSettingErrors[setting.key],
+                                onSelect: { value in
+                                    chatModel.setEngineStringSetting(key: setting.key, value: value)
+                                }
+                            )
+                        }
+                        if let status = chatModel.coordinatorsConfig?.background {
+                            CoordinatorStatusSummaryView(
+                                status: status,
+                                lane: .background
+                            )
+                        }
+                    } header: {
+                        Text("Background Coordinator")
+                    }
                 }
             }
         }
@@ -496,6 +595,35 @@ private struct WorkerSettingsPane: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(CoordinatorResetCopy.message)
+        }
+        .confirmationDialog(
+            pendingInteractiveApplyConfirmation?.dialogTitle ?? "Restart Picard with new settings?",
+            isPresented: Binding(
+                get: { pendingInteractiveApplyConfirmation != nil },
+                set: { isPresented in
+                    if !isPresented, let confirmation = pendingInteractiveApplyConfirmation {
+                        pendingInteractiveApplyConfirmation = nil
+                        chatModel.declineInteractiveConfigChange(confirmation)
+                    }
+                }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let confirmation = pendingInteractiveApplyConfirmation {
+                Button(confirmation.confirmButtonTitle, role: .destructive) {
+                    pendingInteractiveApplyConfirmation = nil
+                    chatModel.applyConfirmedInteractiveConfigChange()
+                }
+            }
+            Button("Keep current session", role: .cancel) {
+                let confirmation = pendingInteractiveApplyConfirmation
+                pendingInteractiveApplyConfirmation = nil
+                chatModel.declineInteractiveConfigChange(confirmation)
+            }
+        } message: {
+            if let confirmation = pendingInteractiveApplyConfirmation {
+                Text(confirmation.dialogMessage)
+            }
         }
         .modifier(CoordinatorResetStatus(model: chatModel))
     }

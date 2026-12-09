@@ -278,16 +278,33 @@ enum EngineEvent {
     /// This is the single source of truth: the engine's runtime config
     /// drives the app's capacity check so they can never drift out of sync.
     /// `coordinatorModel` is the engine's requested model for coordinator
-    /// creation. A live coordinator with a different model is preserved until
-    /// its destructive replacement is explicitly confirmed.
-    case enginePoolConfig(workerSlots: Int, automationSlots: Int, reviewSlots: Int, coordinatorModel: String)
+    /// creation. A live coordinator with a different model or effort is
+    /// preserved until its destructive replacement is explicitly confirmed.
+    case enginePoolConfig(
+        workerSlots: Int,
+        automationSlots: Int,
+        reviewSlots: Int,
+        coordinatorModel: String,
+        coordinatorEffort: String? = nil,
+        coordinators: CoordinatorsConfigSnapshot? = nil
+    )
     /// Response to `get_settings` — snapshot of every per-installation
     /// setting and its current value. Drives the Settings window.
-    case settingsList(settings: [EngineSetting])
-    /// Echoed result of a `set_setting` toggle: the engine has
-    /// persisted the new value. The Settings window uses this as the
+    case settingsList(
+        settings: [EngineSetting],
+        stringSettings: [EngineStringSetting] = [],
+        coordinators: CoordinatorsConfigSnapshot? = nil
+    )
+    /// Echoed result of a `set_setting` toggle or selection change: the engine
+    /// has persisted the new value. The Settings window uses this as the
     /// "saved" signal.
-    case settingSet(key: String, enabled: Bool)
+    case settingSet(
+        key: String,
+        enabled: Bool,
+        value: String? = nil,
+        coordinators: CoordinatorsConfigSnapshot? = nil,
+        requestId: String? = nil
+    )
     /// Response to `get_offsite_backup` and `set_offsite_backup` — the
     /// persisted `[backup.offsite]` configuration.
     case offsiteBackupSettings(OffsiteBackupSettings, requestId: String? = nil)

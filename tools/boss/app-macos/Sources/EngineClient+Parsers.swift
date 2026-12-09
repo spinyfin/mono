@@ -746,6 +746,71 @@ extension EngineClient {
         )
     }
 
+    func parseEngineStringSetting(_ payload: [String: Any]) -> EngineStringSetting? {
+        guard
+            let key = payload["key"] as? String,
+            !key.isEmpty,
+            let description = payload["description"] as? String,
+            let defaultValue = payload["default_value"] as? String,
+            let value = payload["value"] as? String
+        else {
+            return nil
+        }
+        let allowedValues = payload["allowed_values"] as? [String] ?? []
+        let allowsCustom = (payload["allows_custom"] as? NSNumber)?.boolValue ?? false
+        return EngineStringSetting(
+            key: key,
+            description: description,
+            defaultValue: defaultValue,
+            value: value,
+            allowedValues: allowedValues,
+            allowsCustom: allowsCustom
+        )
+    }
+
+    func parseCoordinatorConfigStatus(_ payload: [String: Any]) -> CoordinatorConfigStatus? {
+        guard
+            let model = payload["model"] as? String,
+            let effort = payload["effort"] as? String
+        else {
+            return nil
+        }
+        let configuredModel = payload["configured_model"] as? String ?? model
+        let envOverrideVar = payload["env_override_var"] as? String
+        let envOverrideValue = payload["env_override_value"] as? String
+        let running = (payload["running"] as? NSNumber)?.boolValue ?? false
+        let runningModel = payload["running_model"] as? String
+        let runningEffort = payload["running_effort"] as? String
+        let restartPending = (payload["restart_pending"] as? NSNumber)?.boolValue ?? false
+        let busy = (payload["busy"] as? NSNumber)?.boolValue ?? false
+        let enabled = (payload["enabled"] as? NSNumber)?.boolValue ?? true
+        return CoordinatorConfigStatus(
+            model: model,
+            effort: effort,
+            configuredModel: configuredModel,
+            envOverrideVar: envOverrideVar,
+            envOverrideValue: envOverrideValue,
+            running: running,
+            runningModel: runningModel,
+            runningEffort: runningEffort,
+            restartPending: restartPending,
+            busy: busy,
+            enabled: enabled
+        )
+    }
+
+    func parseCoordinatorsConfigSnapshot(_ payload: [String: Any]) -> CoordinatorsConfigSnapshot? {
+        guard
+            let rawInteractive = payload["interactive"] as? [String: Any],
+            let interactive = parseCoordinatorConfigStatus(rawInteractive),
+            let rawBackground = payload["background"] as? [String: Any],
+            let background = parseCoordinatorConfigStatus(rawBackground)
+        else {
+            return nil
+        }
+        return CoordinatorsConfigSnapshot(interactive: interactive, background: background)
+    }
+
     func parseEngineMetric(_ payload: [String: Any]) -> EngineMetric? {
         guard
             let name = payload["name"] as? String,
