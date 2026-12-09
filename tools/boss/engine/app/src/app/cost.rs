@@ -1900,74 +1900,6 @@ mod tests {
         assert_eq!(bg_run.run_status, "completed");
         assert_eq!(bg_run.inbound_turns, Some(1));
     }
-}
-
-#[cfg(test)]
-mod run_history_tests {
-    use super::{
-        DEFAULT_RUN_HISTORY_WINDOW_SECS, resolve_run_history_bounds, run_history_fetch_limit, truncate_run_history_rows,
-    };
-
-    #[test]
-    fn windowless_unscoped_query_is_bounded_to_the_last_24h() {
-        let now = 2_000_000_000;
-        let (since, until) = resolve_run_history_bounds(None, None, false, now);
-        assert_eq!(since, Some(now - DEFAULT_RUN_HISTORY_WINDOW_SECS));
-        assert_eq!(until, Some(now));
-    }
-
-    #[test]
-    fn explicit_since_is_left_untouched() {
-        let now = 2_000_000_000;
-        let (since, until) = resolve_run_history_bounds(Some(50), Some(80), false, now);
-        assert_eq!(since, Some(50));
-        assert_eq!(until, Some(80));
-    }
-
-    #[test]
-    fn work_item_scope_does_not_invent_a_window() {
-        let now = 2_000_000_000;
-        let (since, until) = resolve_run_history_bounds(None, None, true, now);
-        assert_eq!(since, None);
-        assert_eq!(until, None);
-    }
-
-    #[test]
-    fn until_only_on_an_unscoped_query_anchors_the_24h_window_to_until() {
-        let now = 2_000_000_000;
-        let older_until = now - 2 * DEFAULT_RUN_HISTORY_WINDOW_SECS;
-        let (since, until) = resolve_run_history_bounds(None, Some(older_until), false, now);
-        assert_eq!(until, Some(older_until));
-        assert_eq!(since, Some(older_until - DEFAULT_RUN_HISTORY_WINDOW_SECS));
-        assert_eq!(until.unwrap() - since.unwrap(), DEFAULT_RUN_HISTORY_WINDOW_SECS);
-    }
-
-    #[test]
-    fn limit_plus_one_marks_truncation_and_keeps_limit_rows() {
-        assert_eq!(run_history_fetch_limit(Some(2)), Some(3));
-        let mut rows = vec!["a", "b", "c"];
-        assert!(truncate_run_history_rows(&mut rows, Some(2)));
-        assert_eq!(rows, vec!["a", "b"]);
-    }
-
-    #[test]
-    fn limit_none_keeps_every_row() {
-        assert_eq!(run_history_fetch_limit(None), None);
-        let mut rows = vec!["a", "b"];
-        assert!(!truncate_run_history_rows(&mut rows, None));
-        assert_eq!(rows, vec!["a", "b"]);
-    }
-
-    #[test]
-    fn limit_zero_returns_no_rows_and_truncated_when_any_matched() {
-        assert_eq!(run_history_fetch_limit(Some(0)), Some(1));
-        let mut rows = vec!["a"];
-        assert!(truncate_run_history_rows(&mut rows, Some(0)));
-        assert!(rows.is_empty());
-        let mut empty: Vec<&str> = Vec::new();
-        assert!(!truncate_run_history_rows(&mut empty, Some(0)));
-    }
-
     fn review_yield_request(since_epoch_s: i64, until_epoch_s: i64, experiment: Option<&str>) -> FrontendRequest {
         FrontendRequest::GetReviewYieldReport(boss_protocol::ReviewYieldRequest {
             since_epoch_s,
@@ -2052,5 +1984,72 @@ mod run_history_tests {
             };
             assert!(message.contains(expected), "{message}");
         }
+    }
+}
+
+#[cfg(test)]
+mod run_history_tests {
+    use super::{
+        DEFAULT_RUN_HISTORY_WINDOW_SECS, resolve_run_history_bounds, run_history_fetch_limit, truncate_run_history_rows,
+    };
+
+    #[test]
+    fn windowless_unscoped_query_is_bounded_to_the_last_24h() {
+        let now = 2_000_000_000;
+        let (since, until) = resolve_run_history_bounds(None, None, false, now);
+        assert_eq!(since, Some(now - DEFAULT_RUN_HISTORY_WINDOW_SECS));
+        assert_eq!(until, Some(now));
+    }
+
+    #[test]
+    fn explicit_since_is_left_untouched() {
+        let now = 2_000_000_000;
+        let (since, until) = resolve_run_history_bounds(Some(50), Some(80), false, now);
+        assert_eq!(since, Some(50));
+        assert_eq!(until, Some(80));
+    }
+
+    #[test]
+    fn work_item_scope_does_not_invent_a_window() {
+        let now = 2_000_000_000;
+        let (since, until) = resolve_run_history_bounds(None, None, true, now);
+        assert_eq!(since, None);
+        assert_eq!(until, None);
+    }
+
+    #[test]
+    fn until_only_on_an_unscoped_query_anchors_the_24h_window_to_until() {
+        let now = 2_000_000_000;
+        let older_until = now - 2 * DEFAULT_RUN_HISTORY_WINDOW_SECS;
+        let (since, until) = resolve_run_history_bounds(None, Some(older_until), false, now);
+        assert_eq!(until, Some(older_until));
+        assert_eq!(since, Some(older_until - DEFAULT_RUN_HISTORY_WINDOW_SECS));
+        assert_eq!(until.unwrap() - since.unwrap(), DEFAULT_RUN_HISTORY_WINDOW_SECS);
+    }
+
+    #[test]
+    fn limit_plus_one_marks_truncation_and_keeps_limit_rows() {
+        assert_eq!(run_history_fetch_limit(Some(2)), Some(3));
+        let mut rows = vec!["a", "b", "c"];
+        assert!(truncate_run_history_rows(&mut rows, Some(2)));
+        assert_eq!(rows, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn limit_none_keeps_every_row() {
+        assert_eq!(run_history_fetch_limit(None), None);
+        let mut rows = vec!["a", "b"];
+        assert!(!truncate_run_history_rows(&mut rows, None));
+        assert_eq!(rows, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn limit_zero_returns_no_rows_and_truncated_when_any_matched() {
+        assert_eq!(run_history_fetch_limit(Some(0)), Some(1));
+        let mut rows = vec!["a"];
+        assert!(truncate_run_history_rows(&mut rows, Some(0)));
+        assert!(rows.is_empty());
+        let mut empty: Vec<&str> = Vec::new();
+        assert!(!truncate_run_history_rows(&mut empty, Some(0)));
     }
 }
