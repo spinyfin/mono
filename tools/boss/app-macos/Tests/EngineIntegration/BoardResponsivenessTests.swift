@@ -14,6 +14,12 @@ final class BoardResponsivenessTests: XCTestCase {
 
     func testInputDuringSnapshotStream() async throws {
         let earlierKey = WorkBoardSectionCollapse.storageKey(sectionID: "done-earlier")
+        let probeKey = "BoardResponsiveness.inputProbe"
+        let priorProbe = BossDefaults.store.object(forKey: probeKey)
+        defer {
+            if let priorProbe { BossDefaults.store.set(priorProbe, forKey: probeKey) }
+            else { BossDefaults.store.removeObject(forKey: probeKey) }
+        }
         let priorEarlier = BossDefaults.store.object(forKey: earlierKey)
         BossDefaults.store.set(true, forKey: earlierKey)
         defer {
@@ -114,6 +120,9 @@ final class BoardResponsivenessTests: XCTestCase {
         // hide queueing delay in the input probe. Every input must be delivered.
         var latencies: [Double] = []
         let producer = BoardLoadProducer(engine: model.engine) { sent in
+            // Persist unrelated UI state while typing: board-style defaults
+            // observation must not introduce a second window invalidation path.
+            BossDefaults.store.set(input.string.count, forKey: probeKey)
             input.insertText("x", replacementRange: NSRange(location: NSNotFound, length: 0))
             host.layoutSubtreeIfNeeded()
             latencies.append(Double(DispatchTime.now().uptimeNanoseconds - sent) / 1_000_000)

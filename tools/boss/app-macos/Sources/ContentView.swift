@@ -48,7 +48,6 @@ private struct WindowContentView: View, @MainActor Equatable {
     }
     @State private var showCoordinatorResetConfirmFromBanner = false
     @Environment(\.openWindow) private var openWindow
-    @AppStorage(KanbanBoardStyle.storageKey, store: BossDefaults.store) private var kanbanBoardStyle: KanbanBoardStyle = .productDefault
 
     private var navigationContent: some View {
         // Work and Agents stay mounted via opacity + hit-testing. Switching
@@ -941,9 +940,21 @@ private struct WindowContentView: View, @MainActor Equatable {
     }
 
     private func workBoard() -> some View {
-        WorkBoardView(model: model, style: kanbanBoardStyle).equatable()
+        StyledWorkBoard(model: model)
     }
 
+}
+
+/// Defaults notifications for board style belong to the board subtree. Keeping
+/// AppStorage here prevents unrelated defaults writes from evaluating window
+/// chrome or the chat host; the equatable board still gates unchanged styles.
+private struct StyledWorkBoard: View {
+    let model: ChatViewModel
+    @AppStorage(KanbanBoardStyle.storageKey, store: BossDefaults.store) private var style: KanbanBoardStyle = .productDefault
+
+    var body: some View {
+        WorkBoardView(model: model, style: style).equatable()
+    }
 }
 
 /// Switches the Work-mode Boss panel body between the native SwiftUI chat
