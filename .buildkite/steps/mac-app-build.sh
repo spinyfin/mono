@@ -59,8 +59,15 @@ if ((assemble_app)); then
   echo "[mac-app-build] assembling Boss.app and the installer payload"
   bazel_verify_only build //tools/boss/app-macos/... //tools/boss/installer/...
 else
-  echo "[mac-app-build] skipping debug Boss.app assembly; running artifact-independent tests"
+  echo "[mac-app-build] skipping debug Boss.app assembly; building artifact-independent targets"
   bazel_verify_only build -- //tools/boss/app-macos/... //tools/boss/installer/... -//tools/boss/app-macos:Boss -//tools/boss/installer:boss_pkg_payload -//tools/boss/installer:boss_pkg_unsigned -//tools/boss/installer:release -//tools/boss/installer:boss_pkg_payload_contains_engine_binary_test -//tools/boss/installer:sign_boss_app_plan_test
+fi
+
+# PRs already ran the suite; merge groups validate combined compilation,
+# including test code, without executing the tests a second time.
+if [[ "${BUILDKITE_GITHUB_EVENT:-}" == "merge_group" ]]; then
+  echo "[mac-app-build] merge group: build passed; skipping test execution"
+  exit 0
 fi
 
 # Run every macOS Swift test target, not just BossTests, so the UpdateCore
