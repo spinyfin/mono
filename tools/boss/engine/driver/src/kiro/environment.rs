@@ -28,9 +28,6 @@ pub const ADMITTED_KIRO_CLI_VERSION: &str = "3.8.1";
 /// verified from `kiro.log`.
 pub const ADMITTED_KAS_VERSION: &str = "0.66.145";
 
-/// Qualified floor `customUserAgent` prefix in `kiro.log` (`userAgent.gate.decided`).
-pub const ADMITTED_USER_AGENT_PREFIX: &str = "KiroCLI/3.8.1 KAS/0.66.145";
-
 /// Override path for the `kiro-cli` executable in tests and local setups.
 pub const KIRO_BIN_ENV: &str = "BOSS_KIRO_BIN";
 

@@ -32,7 +32,7 @@ pub enum KiroPreflightFailureKind {
     RemoteHostNotSupported,
     /// `kiro-cli` executable could not be found or is not an executable regular file.
     BinaryMissing,
-    /// Installed `kiro-cli` or embedded KAS version differs from the single admitted build.
+    /// Installed `kiro-cli` or embedded KAS version has a different major or is below its qualified floor.
     UnsupportedVersion,
     /// Account is not signed in or refresh credentials have expired.
     LoginMissingOrExpired,

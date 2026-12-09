@@ -162,7 +162,7 @@ def write_dump(dump_root: Path, session_id: str, kiro_home: Path, workspace: Pat
 def main():
     args = sys.argv[1:]
     if args == ["--version"]:
-        ver = "9.9.9" if MODE == "wrong_version" else "3.8.1"
+        ver = "9.9.9" if MODE == "wrong_version" else ("3.8.2" if MODE == "newer_version" else "3.8.1")
         print(f"kiro-cli {ver}")
         return 0
 
@@ -234,10 +234,13 @@ def main():
 
     log_dir = kiro_home / "logs" / "20261203T000000-1"
     log_dir.mkdir(parents=True, exist_ok=True)
-    kas_ver = {"wrong_kas": "0.99.0", "kas_prefix": "0.66.1450", "kas_suffix": "0.66.145-preview"}.get(MODE, "0.66.145")
+    kas_ver = {"wrong_kas": "1.0.0", "kas_below_floor": "0.66.144", "kas_suffix": "0.66.145-preview", "newer_version": "0.66.146", "kas_missing": "", "kas_duplicate": "0.66.145 KAS/0.66.146"}.get(MODE, "0.66.145")
+    cli_ver = {"newer_version": "3.8.2", "cli_below_floor": "3.8.0", "cli_other_major": "4.0.0", "cli_malformed": "3.8.x", "cli_missing": "", "cli_duplicate": "3.8.1 KiroCLI/3.8.2"}.get(MODE, "3.8.1")
+    cli_token = "" if MODE == "cli_missing" else f"KiroCLI/{cli_ver}"
+    kas_token = "" if MODE == "kas_missing" else f"KAS/{kas_ver}"
     (log_dir / "kiro.log").write_text(
         json.dumps({"level": "info", "message": f"Initializing persistence at {(kiro_home / 'sessions').resolve() if MODE != 'wrong_home_path' else '/wrong-home/sessions'}"}) + "\n"
-        + json.dumps({"level": "info", "message": f'userAgent.gate.decided {{"customUserAgent":"KiroCLI/3.8.1 KAS/{kas_ver} os/darwin md/appVersion-3.8.1 app/AmazonQ-For-CLI acp-client/kiro-cli"}}'}) + "\n"
+        + json.dumps({"level": "info", "message": f'userAgent.gate.decided {{"customUserAgent":"{cli_token} {kas_token} os/darwin md/appVersion-3.8.1 app/AmazonQ-For-CLI acp-client/kiro-cli"}}'}) + "\n"
     )
     if MODE == "user_config_dir_ignored":
         with (log_dir / "kiro.log").open("a") as log:
@@ -710,13 +713,12 @@ fn preflight_classifies_missing_binary_unsupported_version_login_quota_network_a
         );
     }
     for (cli_ver, kas_ver) in [("3.8.1", "0.66.145"), ("3.8.2", "0.66.146"), ("3.9.0", "0.67.0")] {
-        let line = format!(
-            r#"{{"message":"userAgent.gate.decided {{\"customUserAgent\":\"KiroCLI/{cli_ver} KAS/{kas_ver}\"}}"}}"#
-        );
+        let line =
+            format!(r#"{{"message":"userAgent.gate.decided {{\"customUserAgent\":\"{cli_token} {kas_token}\"}}"}}"#);
         assert_eq!(
             verify_kas_version_in_log(&line).unwrap(),
             Some((cli_ver.into(), kas_ver.into())),
-            "expected KiroCLI/{cli_ver} KAS/{kas_ver} to be admitted"
+            "expected {cli_token} {kas_token} to be admitted"
         );
     }
     for (cli_ver, kas_ver) in [
@@ -730,13 +732,12 @@ fn preflight_classifies_missing_binary_unsupported_version_login_quota_network_a
         ("4.0.0", "0.66.145"),
         ("3.8.x", "0.66.145"),
     ] {
-        let line = format!(
-            r#"{{"message":"userAgent.gate.decided {{\"customUserAgent\":\"KiroCLI/{cli_ver} KAS/{kas_ver}\"}}"}}"#
-        );
+        let line =
+            format!(r#"{{"message":"userAgent.gate.decided {{\"customUserAgent\":\"{cli_token} {kas_token}\"}}"}}"#);
         assert_eq!(
             verify_kas_version_in_log(&line).unwrap_err().kind,
             KiroPreflightFailureKind::UnsupportedVersion,
-            "expected KiroCLI/{cli_ver} KAS/{kas_ver} to be refused"
+            "expected {cli_token} {kas_token} to be refused"
         );
     }
 
@@ -1251,7 +1252,13 @@ fn execute_spawn_plan(plan: &crate::SpawnPlan, cwd: &Path, extra_env: &[(&str, &
 
 #[tokio::test]
 async fn real_entry_point_delivers_brief_only_after_effort_dump_and_held_check_line_and_confirms_session_start() {
-    let fx = KiroTestFixture::new(Some("normal"), true);
+    for mode in ["normal", "newer_version"] {
+        assert_real_entry_point_delivers_brief(mode).await;
+    }
+}
+
+async fn assert_real_entry_point_delivers_brief(mode: &str) {
+    let fx = KiroTestFixture::new(Some(mode), true);
     let driver = KiroDriver::default();
     let run_id = "run-e2e-ok";
     let secret_brief = "PRIVATE_KIRO_BRIEF_SENTINEL_9821";
@@ -1397,7 +1404,15 @@ async fn startup_failures_withhold_brief_through_real_entry_point_and_launcher()
         ("tui_signed_out", "BlockingDialogOnScreen"),
         ("dump_foreign_hook", "unexpected hook resource"),
         ("skip_prompt_hook", "check line started a model turn"),
-        ("kas_prefix", "unsupported Kiro/KAS version"),
+        ("kas_below_floor", "unsupported Kiro/KAS version"),
+        ("wrong_kas", "unsupported Kiro/KAS version"),
+        ("cli_below_floor", "unsupported Kiro/KAS version"),
+        ("cli_other_major", "unsupported Kiro/KAS version"),
+        ("cli_malformed", "unsupported Kiro/KAS version"),
+        ("cli_missing", "unsupported Kiro/KAS version"),
+        ("cli_duplicate", "unsupported Kiro/KAS version"),
+        ("kas_missing", "unsupported Kiro/KAS version"),
+        ("kas_duplicate", "unsupported Kiro/KAS version"),
         ("kas_suffix", "unsupported Kiro/KAS version"),
         ("user_config_dir_ignored", "agent.userConfigDir.ignored"),
         (
