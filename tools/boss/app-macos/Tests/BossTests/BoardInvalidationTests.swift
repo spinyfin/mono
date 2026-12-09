@@ -372,6 +372,11 @@ final class LazyDoneSectionsTests: XCTestCase {
         for bucket in ["last-week", "earlier", "merging"] {
             let defaultExpanded = bucket == "merging"
             let key = WorkBoardSectionCollapse.storageKey(sectionID: "done-\(bucket)")
+            let previous = BossDefaults.store.object(forKey: key)
+            defer {
+                if let previous { BossDefaults.store.set(previous, forKey: key) }
+                else { BossDefaults.store.removeObject(forKey: key) }
+            }
             BossDefaults.store.set(!defaultExpanded, forKey: key)
             model.doneExpansionChanged(sectionID: "done-\(bucket)", expanded: true)
             let expanded = try XCTUnwrap(requests.last?["done_sections"] as? [String: Any])
@@ -698,10 +703,16 @@ final class LazyDoneSectionsTests: XCTestCase {
         model.engine.simulateConnectedForTesting = true
         model.refetchCoalescingPolicy = RefetchCoalescingPolicy(window: .zero, maxWait: .zero)
         let key = WorkBoardSectionCollapse.storageKey(sectionID: "done-merging")
+        let previousCollapse = BossDefaults.store.object(forKey: key)
         BossDefaults.store.set(true, forKey: key) // collapsed (defaultExpanded is true)
         var requests: [[String: Any]] = []
         model.engine.outboundRecorder = { requests.append($0) }
-        defer { model.applyEventForTest(.disconnected); model.engine.outboundRecorder = nil }
+        defer {
+            if let previousCollapse { BossDefaults.store.set(previousCollapse, forKey: key) }
+            else { BossDefaults.store.removeObject(forKey: key) }
+            model.applyEventForTest(.disconnected)
+            model.engine.outboundRecorder = nil
+        }
 
         let client = EngineClient(socketPath: "/tmp/boss-merging-warning-\(UUID().uuidString).sock")
         let initial = expectation(description: "initial collapsed merging")
