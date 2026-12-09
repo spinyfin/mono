@@ -34,7 +34,6 @@ fn golden_input() -> WorkerSetupInput {
         worker_kind: WorkerKind::Standard,
         automation_outcome_proposals_seam_enabled: false,
         run_done_proposals_seam_enabled: false,
-        worker_signal_proposals_seam_enabled: false,
         is_review_supervisor: false,
         is_post_merge_reviewer: false,
         checkout_positioned_on_pr_head: false,
@@ -430,7 +429,6 @@ fn golden_claude_md_standard_worker() {
 fn golden_claude_md_standard_slim_worker() {
     let input = WorkerSetupInput {
         run_done_proposals_seam_enabled: true,
-        worker_signal_proposals_seam_enabled: true,
         slim_worker_brief: true,
         ..golden_input()
     };

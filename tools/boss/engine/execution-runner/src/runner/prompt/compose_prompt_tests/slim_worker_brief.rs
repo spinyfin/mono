@@ -165,7 +165,6 @@ fn render_pair(
         .execution_kind(case.execution.kind.as_str())
         .worker_kind(worker_kind_for_execution(&case.execution.kind))
         .run_done_proposals_seam_enabled(run_done_seam)
-        .worker_signal_proposals_seam_enabled(worker_signal_seam)
         .slim_worker_brief(slim)
         .build();
     let rules = render_claude_md(

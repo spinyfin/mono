@@ -68,19 +68,10 @@ pub(crate) fn related_open_questions_block(questions: &[boss_protocol::OperatorQ
 /// `slim_worker_brief`. Holds the single long form of every question type the
 /// execution kind can use so the brief's done-declaration section only carries
 /// concise pointers.
-pub(crate) fn render_slim_guidance(execution_kind: &str, boss: &str, worker_signal_seam_enabled: bool) -> String {
+pub(crate) fn render_slim_guidance(execution_kind: &str, boss: &str) -> String {
     let supports_multiple_choice = execution_kind_supports_multiple_choice_questions(execution_kind);
     let supports_prerequisites = execution_kind_supports_prerequisite_questions(execution_kind);
     let supports_file_count = execution_kind_supports_file_count_protocol(execution_kind);
-
-    let question_companion = if worker_signal_seam_enabled {
-        format!(
-            " A declaration that carries a question is its own blocker record: do NOT also file \
-             `{boss} propose blocked`, because that raises a separate attention item the answer never clears."
-        )
-    } else {
-        String::new()
-    };
 
     let mut out = format!(
         "\n## Write questions for someone arriving cold\n\
@@ -96,7 +87,8 @@ pub(crate) fn render_slim_guidance(execution_kind: &str, boss: &str, worker_sign
          or use questions to hand back work that is merely hard. The answer authorizes exactly the \
          question; it does not disable or bypass any check beyond what that question asked. One \
          question per run: ask the most blocking decision and disclose any further decisions in the \
-         explanation.{question_companion}\n\
+         explanation. A declaration that carries a question is its own blocker record: do NOT also file \
+         `{boss} propose blocked`, because that raises a separate attention item the answer never clears.\n\
          \n\
          ### Yes/No decision\n\
          \n\

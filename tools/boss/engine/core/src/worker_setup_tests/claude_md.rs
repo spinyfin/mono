@@ -495,27 +495,47 @@ fn claude_md_routes_revision_blocking_prs_to_prerequisite_and_later_work_to_foll
         "worker rules must keep followup-task as the non-blocking path; got:\n{rendered}",
     );
     assert!(
-        rendered.contains("[blocked] reason=\"<specific question>\""),
-        "worker rules, seam off: must steer a blocked guard/policy/decision to the marker; got:\n{rendered}",
+        rendered.contains("propose blocked --reason"),
+        "worker rules must steer a blocked guard/policy/decision to propose blocked; got:\n{rendered}",
     );
     assert!(
-        !rendered.contains("propose blocked --reason"),
-        "worker rules, seam off: must not teach propose blocked; got:\n{rendered}",
+        !rendered.contains("[blocked] reason=\"<specific question>\""),
+        "worker rules must not teach the retired blocked marker; got:\n{rendered}",
     );
 }
 
 #[test]
-fn claude_md_steers_blocked_progress_to_propose_blocked_when_seam_is_on() {
+fn slim_worker_rules_unconditionally_teach_propose_blocked_and_gate_question_guidance_on_run_done_seam() {
     let mut input = sample_input();
-    input.worker_signal_proposals_seam_enabled = true;
-    let rendered = claude_md_for(&input);
+    input.slim_worker_brief = true;
+    input.execution_kind = "revision_implementation".into();
+    let without_run_done = claude_md_for(&input);
     assert!(
-        rendered.contains("propose blocked --reason"),
-        "worker rules, seam on: must steer a blocked guard/policy/decision to propose blocked; got:\n{rendered}",
+        without_run_done.contains("call `\"$BOSS_BIN\" propose blocked --reason \"...\"`"),
+        "slim worker rules must unconditionally point blocked no-changes-needed cases to propose blocked; got:\n{without_run_done}",
     );
     assert!(
-        !rendered.contains("[blocked] reason=\"<specific question>\""),
-        "worker rules, seam on: must not teach the marker as the primary channel; got:\n{rendered}",
+        without_run_done.contains("propose blocked --reason \"<specific question>\""),
+        "slim revision rules must unconditionally teach propose blocked; got:\n{without_run_done}",
+    );
+    assert!(
+        !without_run_done.contains("[blocked] reason="),
+        "slim worker rules must not teach the retired blocked marker; got:\n{without_run_done}",
+    );
+    assert!(
+        !without_run_done.contains("## Write questions for someone arriving cold"),
+        "slim question guidance must remain gated on run_done_proposals_seam_enabled; got:\n{without_run_done}",
+    );
+
+    input.run_done_proposals_seam_enabled = true;
+    let with_run_done = claude_md_for(&input);
+    assert!(
+        with_run_done.contains("## Write questions for someone arriving cold"),
+        "slim question guidance must render when run_done_proposals_seam_enabled is true; got:\n{with_run_done}",
+    );
+    assert!(
+        with_run_done.contains("A declaration that carries a question is its own blocker record: do NOT also file `\"$BOSS_BIN\" propose blocked`"),
+        "slim question guidance must retain the no-double-filing propose blocked sentence; got:\n{with_run_done}",
     );
 }
 
