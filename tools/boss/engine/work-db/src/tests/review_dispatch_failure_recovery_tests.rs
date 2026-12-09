@@ -828,3 +828,32 @@ fn last_attempt_pre_start_failure_fails_a_batch_without_quorum() {
         ReviewBatchStatus::Failed
     );
 }
+
+#[test]
+fn explicitly_requested_skipped_head_recovers_after_dispatch_failure() {
+    for outcome in [REVIEW_GATE_OUTCOME_SKIPPED_NOOP, REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP] {
+        let (_dir, db, root) = open_db_with_pr();
+        let execution = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&root)
+                    .kind(ExecutionKind::ChoreImplementation)
+                    .status(ExecutionStatus::Completed)
+                    .build(),
+            )
+            .unwrap();
+        db.record_settled_review_skip(&execution.id, &root, Some("head"), outcome, None)
+            .unwrap();
+        db.request_pre_merge_review_batch_for_pool(input(&root), 16).unwrap();
+        for generation in 2..=3 {
+            fail_newest_generation(&db, &root);
+            let retried = db
+                .retry_pr_review_after_dispatch_failure(&root, &FakePrStateChecker::always(PrOpenState::Open))
+                .unwrap();
+            assert!(retried.is_some(), "explicit review must survive dispatch failure");
+            let batch = db.review_batches_for_cycle_root(&root).unwrap().remove(0);
+            assert_eq!(batch.generation, generation);
+            assert!(batch.explicit);
+        }
+    }
+}

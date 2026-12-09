@@ -568,15 +568,24 @@ fn abandoned_never_started_among(conn: &Connection, ids: &[&str]) -> Result<Hash
 
 /// Human-cycle holds on a card or owner, and capacity deferrals anywhere in
 /// its review family, including the producing revision. Read both in one batch.
+pub(crate) struct ReviewAttentionHolds {
+    human: HashSet<String>,
+    pub(crate) capacity: HashSet<String>,
+    settle_skips: bool,
+}
+
 pub(crate) fn review_attention_holds_among(
     conn: &Connection,
     ids: &[&str],
     roots: &HashMap<String, String>,
-) -> Result<(HashSet<String>, HashSet<String>)> {
-    let mut human = HashSet::new();
-    let mut capacity = HashSet::new();
+) -> Result<ReviewAttentionHolds> {
+    let mut holds = ReviewAttentionHolds {
+        human: HashSet::new(),
+        capacity: HashSet::new(),
+        settle_skips: true,
+    };
     if ids.is_empty() {
-        return Ok((human, capacity));
+        return Ok(holds);
     }
     let pairs: Vec<_> = ids.iter().map(|id| (*id, roots[*id].as_str())).collect();
     let family = format!(
@@ -588,7 +597,9 @@ pub(crate) fn review_attention_holds_among(
         "{family} SELECT o.card, a.kind, a.title, a.work_item_id IN (o.card, o.id)
          FROM owners o CROSS JOIN family f ON f.root = o.id
          CROSS JOIN work_attention_items a INDEXED BY work_attention_items_work_item_idx ON a.work_item_id = f.id
-         WHERE a.status = 'open' AND a.kind IN ('pr_review_cycle_bound', ?2)"
+         WHERE a.status = 'open' AND a.kind IN ('pr_review_cycle_bound', ?2)
+         UNION ALL SELECT NULL, '', '', {enabled}",
+        enabled = super::review_skip_policy::ENABLED_SQL
     ))?;
     let rows = stmt.query_map(
         params![
@@ -597,7 +608,7 @@ pub(crate) fn review_attention_holds_among(
         ],
         |row| {
             Ok((
-                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, bool>(3)?,
@@ -606,15 +617,19 @@ pub(crate) fn review_attention_holds_among(
     )?;
     for row in rows {
         let (card, kind, title, own) = row?;
+        let Some(card) = card else {
+            holds.settle_skips = own;
+            continue;
+        };
         if kind == "pr_review_cycle_bound" && own {
-            human.insert(card);
+            holds.human.insert(card);
         } else if kind == PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND
             && title == super::review_batches::REVIEW_POOL_SLOT_ATTENTION_TITLE
         {
-            capacity.insert(card);
+            holds.capacity.insert(card);
         }
     }
-    Ok((human, capacity))
+    Ok(holds)
 }
 
 /// The members of `ids` with an open attention item of one of `kinds`.
@@ -885,20 +900,32 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
 
     // The PR owner is the chain root; a human may be asked for on either row.
     let roots = chain_roots(conn, &ids_of(&rest))?;
-    let (human, pool_full) = review_attention_holds_among(conn, &ids_of(&rest), &roots)?;
+    let ReviewAttentionHolds {
+        human,
+        capacity: pool_full,
+        settle_skips,
+    } = review_attention_holds_among(conn, &ids_of(&rest), &roots)?;
 
     let mut owners: Vec<String> = rest.iter().map(|task| roots[&task.id].clone()).collect();
     owners.sort_unstable();
     owners.dedup();
-    // Cycle-bound human attention outranks a live review unless the current
-    // head has a skip: then an explicit start must be visible as the live
-    // reviewer. Skip card labels and skip wait wording stay even when
-    // `review_skip_settlement` is off, so a recorded skip still names why
-    // review was skipped. Fetch skip state only when a human hold exists so
-    // boards without one keep the previous statement cost, and reuse that
-    // map below instead of querying current heads twice.
+    // Fetch skip state only for human holds, avoiding an extra current-head
+    // query on boards without them. Reuse the result for the labels below.
+    if !settle_skips {
+        rest.retain(|task| {
+            if human.contains(&task.id) {
+                name(waits, task, HUMAN_REVIEW);
+                false
+            } else {
+                true
+            }
+        });
+    }
+    if rest.is_empty() {
+        return Ok(());
+    }
     let mut reviews = None;
-    if !human.is_empty() {
+    if settle_skips && !human.is_empty() {
         let skip_reviews = super::review_badge::fetch_current_heads(conn, &owners, ReviewKey::Owner)?;
         rest.retain(|task| {
             let skip = skip_reviews
@@ -1056,9 +1083,9 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
             Some(crate::REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP) => {
                 Some("AI review skipped: cycle limit reached. Start a review explicitly")
             }
-            Some(crate::REVIEW_GATE_OUTCOME_SKIPPED_NOOP) => {
-                Some("AI review skipped: no-op; not verified clean by AI review. Start a review explicitly")
-            }
+            Some(crate::REVIEW_GATE_OUTCOME_SKIPPED_NOOP) => Some(
+                "AI review skipped: no-op; not verified clean. Start a review explicitly for an AI verdict. Merge may proceed if no-op skips link this head to an approved head",
+            ),
             _ => None,
         } {
             name_composed(waits, task, HUMAN_REVIEW, label.to_owned(), true);
@@ -1107,7 +1134,7 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
     let mut merging = Vec::new();
     for task in undecided {
         let state = task.review_required_state.as_deref();
-        if reserved.contains(&task.id) {
+        if reserved.contains(&task.id) || (!settle_skips && pool_full.contains(&task.id)) {
             waits.insert(
                 task.id.clone(),
                 DispatchWait {

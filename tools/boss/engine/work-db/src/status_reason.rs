@@ -1123,13 +1123,13 @@ mod tests {
         {
             let conn = db.connect().unwrap();
             // A revision-filed capacity marker must classify both the root and revision.
-            let (_, held) = super::super::unscheduled_wait::review_attention_holds_among(
+            let holds = super::super::unscheduled_wait::review_attention_holds_among(
                 &conn,
                 &[&full.id, &revision.id, &eligible.id],
                 &chain_roots(&conn, &[&full.id, &revision.id, &eligible.id]).unwrap(),
             )
             .unwrap();
-            assert_eq!(held, HashSet::from([full.id.clone(), revision.id.clone()]));
+            assert_eq!(holds.capacity, HashSet::from([full.id.clone(), revision.id.clone()]));
             conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&revision.id])
                 .unwrap();
         }

@@ -523,18 +523,6 @@ fn badge_presentation(
             "AI review passed for the current PR head. CI, mergeability, or work in progress still prevent readiness."
                 .into(),
         ),
-        AI_REVIEW_STATE_NOT_REVIEWED | AI_REVIEW_STATE_REVIEW_NOT_REQUIRED
-            if skip == Some(REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP) => (
-            "AI review: cycle limit reached".into(),
-            "exclamationmark.circle",
-            "Automatic review stopped at the cycle limit. This head is not cleared by AI review. Start a review explicitly to review this head; no automatic review is queued.".into(),
-        ),
-        AI_REVIEW_STATE_NOT_REVIEWED | AI_REVIEW_STATE_REVIEW_NOT_REQUIRED
-            if skip == Some(REVIEW_GATE_OUTCOME_SKIPPED_NOOP) => (
-            "AI review: not verified clean".into(),
-            "minus.circle",
-            "Review was skipped as a no-op or small change, but clean equivalence was not established. This is not an AI-reviewed-clean verdict. Start a review explicitly for an AI verdict; no automatic review is queued. Merge intent may still treat a chain of no-op skips from the approved head as nothing to review.".into(),
-        ),
         // The head is unreviewed and will stay so: the reviewers could not
         // start and the automatic generations are spent. Distinct from both
         // "No AI review scheduled" and the ordinary "not yet" so the card does
@@ -547,6 +535,18 @@ fn badge_presentation(
                 failed_to_start_explanation(*generation, last_error.as_deref()),
             )
         }
+        AI_REVIEW_STATE_NOT_REVIEWED | AI_REVIEW_STATE_REVIEW_NOT_REQUIRED
+            if skip == Some(REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP) => (
+            "AI review: cycle limit reached".into(),
+            "exclamationmark.circle",
+            "Automatic review stopped at the cycle limit. This head is not cleared by AI review. Start a review explicitly to review this head; no automatic review is queued.".into(),
+        ),
+        AI_REVIEW_STATE_NOT_REVIEWED | AI_REVIEW_STATE_REVIEW_NOT_REQUIRED
+            if skip == Some(REVIEW_GATE_OUTCOME_SKIPPED_NOOP) => (
+            "AI review: not verified clean".into(),
+            "minus.circle",
+            "Review was skipped as a no-op or small change, but clean equivalence was not established. This is not an AI-reviewed-clean verdict. Start a review explicitly for an AI verdict; no automatic review is queued. Merge intent may still treat a chain of no-op skips from the approved head as nothing to review.".into(),
+        ),
         // A card with a PR is never "not required" by kind (that is decided
         // before any history exists), so for it this means the engine has
         // nothing running or scheduled for the head — the head may be
