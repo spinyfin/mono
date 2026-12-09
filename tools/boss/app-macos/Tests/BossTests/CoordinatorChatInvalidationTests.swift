@@ -63,6 +63,9 @@ final class CoordinatorChatInvalidationTests: XCTestCase {
         }
         XCTAssertGreaterThan(probe.nonIdleScrollPhases, phasesBefore, "wheel gesture never left idle")
         if top { XCTAssertFalse(isFollowing(), "scroll setup must release follow latest") }
+        let traversePhases = probe.nonIdleScrollPhases
+        try traverse(scroll, in: host, delta: top ? 600 : -600)
+        settleScroll(host, probe: probe, previousPhases: traversePhases)
         let deadline = Date().addingTimeInterval(15)
         repeat {
             // Keep using real gestures while lazy rows are measured. Repeating
@@ -78,6 +81,16 @@ final class CoordinatorChatInvalidationTests: XCTestCase {
             if atEdge { return }
         } while Date() < deadline
         XCTFail("Wheel gestures did not reach the transcript edge")
+    }
+
+    private func traverse(_ scroll: NSScrollView, in host: NSView, delta: Int32) throws {
+        // Lazy rows change the document height as they are measured. Traverse
+        // them with native wheel steps, as the performance capture does, so
+        // one oversized event cannot stop at an obsolete estimated edge.
+        for _ in 0..<100 {
+            try CoordinatorChatPerformanceFixture.scroll(scroll, delta: delta)
+            settle(host, delay: 0.01)
+        }
     }
 
     private func settleScroll(_ host: NSView, probe: CoordinatorChatRenderProbe, previousPhases: Int) {
