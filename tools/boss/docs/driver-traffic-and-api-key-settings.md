@@ -11,7 +11,9 @@ to 100%. **0% is off** for allocated work: that driver receives none. Any share
 above 0 is eligible in proportion to its share. Work-kind and model
 restrictions can narrow the eligible set further. The split survives
 restarts and applies to new and queued allocations; explicit pins remain
-available for a registered driver at 0%. Kiro is registered with zero default allocation and can run only on the local Mac, including when pinned.
+available for a registered driver at 0%. A kind whose capability gate permits
+only one driver also uses that driver at 0%, provided it can launch and meets
+the model requirements. Kiro is registered with zero default allocation and can run only on the local Mac, including when pinned.
 
 `bossctl dispatch traffic-split` shows and sets the percentages (with `--set grok=10,claude=60,codex=30,agy=0,agy-3p=0` or per-driver `--grok`/`--claude`/`--codex`/`--agy`/`--agy-3p`/`--kiro` flags, plus `--json`). Connected sessions receive the updated split. Allocation snapshots in
 `execution_driver_decisions.split_at_decision` include an `exclusions` array
@@ -38,10 +40,29 @@ allocation is refused because every eligible driver is at 0%.
   surplus to Claude (or to Codex when Claude itself is lowered).** The six
   shares therefore always sum to 100% at every intermediate step, so the
   split is never in a state the engine would reject mid-edit.
-- **Up to five drivers may sit at 0%.** A driver at zero receives no work
-  at all, and every such state is reachable by repeated single-share edits.
+- **Up to five drivers may sit at 0%.** A driver at zero receives no split-selected work,
+  and every such state is reachable by repeated single-share edits.
   Fresh installations start both Antigravity shares at 0%. If every eligible driver is
-  at 0%, allocation fails visibly rather than selecting a driver at zero.
+  at 0%, allocation fails visibly rather than selecting a driver at zero,
+  except for explicit pins and a sole capability-eligible driver.
+
+`conflict_resolution` and `ci_remediation` require command-outcome observation
+and currently permit only Claude. Their `capability` routing decision works
+like a pin: the traffic share cannot starve them, but quota exhaustion still
+holds them. Model restrictions never enable an incapable driver or turn an
+ordinary allocation into a capability pin.
+
+The engine's current merge-conflict and CI-fix producers instead create
+revision tasks (`core/src/conflict_watch.rs`, `merge-poller/src/ci_watch.rs`).
+`work-db/src/dispatch_helpers.rs::reconcile_revision_execution` dispatches these
+as `revision_implementation`, which follows ordinary driver allocation.
+The specialized execution-kind restriction does not apply to those revisions.
+CI retrigger attempts and stranded-attempt recovery in
+`merge-poller/src/ci_watch.rs` still create `ci_remediation` executions
+(`on_ci_failure_detected` for `retrigger`,
+`rescue_stranded_ci_remediation_attempt` for pending attempts with no
+revision task), so the Claude-only capability pin and quota hold still
+apply to that live work. Only `fix` attempts ride `revision_implementation`.
 
 ## Quota exhaustion and effective routing
 
@@ -69,7 +90,10 @@ Settings.
 Expired diagnostic rows still listed for forensics are not treated as
 blocked. Work-kind capabilities and explicit pins can still restrict
 routing further than this global effective split; a pin still reaches a
-driver at 0%.
+driver at 0%. When no eligible driver has quota, the execution stays ready
+with a timed quota hold. Its card shows the driver and quota reset time,
+including for capability-pinned work at 0%; it becomes dispatchable again
+when the hold clears.
 
 ## Enabling, observing, and rolling back `agy-3p`
 

@@ -22,6 +22,45 @@ fn execution(db: &WorkDb, task: &Task) -> WorkExecution {
     db.list_executions(Some(&task.id)).unwrap().remove(0)
 }
 
+#[test]
+fn engine_repair_revisions_use_revision_implementation_without_claude() {
+    for conflict in [true, false] {
+        let (db, root) = setup();
+        db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(0, 0, 100, 0))
+            .unwrap();
+        let now = crate::driver_exhaustion_tests::now();
+        db.record_driver_exhaustion(
+            "claude",
+            "another_execution",
+            &crate::driver_exhaustion_tests::quota(Some(now + 3600)),
+            now,
+        )
+        .unwrap();
+        let mut input = revision_input(&root);
+        input.created_via = Some(format!(
+            "{}test",
+            if conflict {
+                CREATED_VIA_MERGE_CONFLICT_PREFIX
+            } else {
+                CREATED_VIA_CI_FIX_PREFIX
+            }
+        ));
+        input.ci_fix = !conflict;
+        let task = db
+            .create_revision(input, &FakePrStateChecker::always(PrOpenState::Open))
+            .unwrap();
+        let execution = execution(&db, &task);
+        assert_eq!(execution.kind, ExecutionKind::RevisionImplementation);
+        let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+        assert_eq!(decision.reason, crate::REASON_ALLOCATION);
+        assert_eq!(decision.driver.as_deref(), Some("codex"));
+        assert_eq!(
+            db.claim_execution_for_dispatch(&execution.id).unwrap(),
+            DispatchClaimOutcome::Won
+        );
+    }
+}
+
 fn finish(db: &WorkDb, task: &Task) {
     let conn = db.connect().unwrap();
     conn.execute(

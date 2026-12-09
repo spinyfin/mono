@@ -18,7 +18,8 @@
 //! over that subset ([`DriverTrafficSplit::driver_for_bucket_among`]).
 //! Eligibility is the capability gate ∩ `launch_implemented()`. A share of
 //! 0% is off: that driver owns an empty bucket and receives no allocated
-//! work. Explicit pins still route to a driver at 0%. A driver that fails
+//! work. Explicit pins and a sole capability-eligible driver still route
+//! at 0%. A driver that fails
 //! the capability or `launch_implemented()` bit cannot receive allocated
 //! traffic, and widening or narrowing the capability half is a
 //! `KindRequirements` / `CapabilitySet` change that this path picks up with
@@ -118,6 +119,9 @@ pub const REASON_EXPLICIT: &str = "explicit";
 /// Recorded whichever driver it landed on, so "allocated to claude" stays
 /// distinguishable from "allocation never ran".
 pub const REASON_ALLOCATION: &str = "allocation";
+/// The capability gate permits only this driver, independently of shares.
+/// Model/launch restrictions and quota holds still apply.
+pub const REASON_CAPABILITY: &str = "capability";
 /// `execution_driver_decisions.reason`: the execution dispatches on a
 /// pool's fixed driver, which overrides every row and product pin.
 pub const REASON_POOL: &str = "pool";
@@ -194,6 +198,15 @@ pub struct DriverDecision {
 }
 
 impl DriverDecision {
+    fn capability(driver: &str) -> Self {
+        Self {
+            model: None,
+            driver: Some(driver.to_owned()),
+            reason: REASON_CAPABILITY,
+            split_at_decision: None,
+        }
+    }
+
     fn explicit(driver: String) -> Self {
         Self {
             model: None,
@@ -444,6 +457,7 @@ pub(crate) fn driver_decision_from_columns(
     let reason = match reason_raw.as_str() {
         REASON_EXPLICIT => REASON_EXPLICIT,
         REASON_ALLOCATION => REASON_ALLOCATION,
+        REASON_CAPABILITY => REASON_CAPABILITY,
         REASON_POOL => REASON_POOL,
         REASON_LEGACY_PERCENTAGE => REASON_LEGACY_PERCENTAGE,
         REASON_ALLOCATION_FAILED => REASON_ALLOCATION_FAILED,
@@ -596,13 +610,17 @@ pub fn pin_is_honourable(
 /// 5. An honourable pin has already returned. A trimmed, non-empty
 ///    `model_override` restricts candidates through [`eligible_drivers_for`]
 ///    and `AgentDriver::natively_owns_model` before applying the split.
-/// 6. Otherwise, place the work item's own id on the split's bucket line,
+/// 6. If the capability gate permits exactly one driver and it meets the
+///    model/launch requirements, use it even at 0%, like an explicit pin.
+///    Quota exhaustion still parks the execution with a visible wait reason.
+/// 7. Otherwise, place the work item's own id on the split's bucket line,
 ///    renormalised over exactly the drivers eligible for the row's
 ///    [`TaskKind`] ([`eligible_drivers_for`]).
-/// 7. Not a `tasks` row at all — no override.
+/// 8. Not a `tasks` row at all — no override.
 ///
 /// Errors when the kind is unrecognised, no driver is eligible, or eligible
-/// drivers hold no share. Model, reasoning, and `launch_implemented()`
+/// drivers hold no share (except a sole capability-eligible driver).
+/// Model, reasoning, and `launch_implemented()`
 /// restrictions never turn that failure into an engine-default fallback:
 /// zero means zero. The refusal carries the split that produced it so an
 /// `allocation_failed` decision can persist the 0% exclusions.
@@ -724,6 +742,20 @@ pub(crate) fn decide_execution_driver_for_probe(
         .map(str::trim)
         .filter(|model| !model.is_empty());
     let eligible = eligible_drivers_for(&task_kind, &kind, model_override, design_or_investigation_tier);
+    // Inspect the capability gate alone: a model override, tier restriction,
+    // disabled launch, or quota exhaustion must not turn ordinary work into
+    // a pin to a zero-share driver. Never substitute an incapable driver.
+    let capable = boss_engine_driver::DriverRegistry::shared().eligible_drivers_for_kind(
+        &task_kind,
+        Some(&kind),
+        &DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER,
+    );
+    if let [driver] = capable.as_slice()
+        && eligible.contains(driver)
+    {
+        let exhausted = super::driver_exhaustion::available_drivers(conn, &[*driver], probe)?.exhausted;
+        return Ok(ProbeDriverRouting::new(DriverDecision::capability(driver), exhausted));
+    }
     let split = load_driver_traffic_split_conn(conn)?;
     let funded: Vec<_> = eligible
         .iter()
@@ -1365,3 +1397,6 @@ mod tests;
 
 #[cfg(test)]
 mod launch_tests;
+
+#[cfg(test)]
+mod capability_tests;

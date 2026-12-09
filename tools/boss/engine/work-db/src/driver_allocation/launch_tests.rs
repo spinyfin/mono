@@ -132,11 +132,21 @@ fn claim_records_a_failed_decision_when_every_eligible_driver_is_at_zero() {
     db.set_driver_traffic_split(split).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, &product.id, "queued then unfunded kind");
+    // A model restriction to Claude is not a capability pin: zero still
+    // means off for ordinary work, even if only one driver owns the model.
+    db.update_work_item(
+        &chore.id,
+        WorkItemPatch {
+            model_override: Some("opus".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let execution = db
         .create_execution(
             CreateExecutionInput::builder()
                 .work_item_id(&chore.id)
-                .kind(ExecutionKind::ConflictResolution)
+                .kind(ExecutionKind::ChoreImplementation)
                 .status(ExecutionStatus::Ready)
                 .build(),
         )
@@ -237,11 +247,21 @@ fn failed_reallocation_rolls_back_the_claim_and_records_the_failed_decision() {
     let (_dir, db) = open_db();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, &product.id, "disabled eligible driver");
+    // A model restriction to Claude is not a capability pin: zero still
+    // means off for ordinary work, even if only one driver owns the model.
+    db.update_work_item(
+        &chore.id,
+        WorkItemPatch {
+            model_override: Some("opus".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let execution = db
         .create_execution(
             CreateExecutionInput::builder()
                 .work_item_id(&chore.id)
-                .kind(ExecutionKind::ConflictResolution)
+                .kind(ExecutionKind::ChoreImplementation)
                 .status(ExecutionStatus::Ready)
                 .build(),
         )
