@@ -129,12 +129,7 @@ struct OperatorQuestionContent: View {
                 )
             }
 
-            ForEach(question.choiceItems, id: \.id) { item in
-                if let status = item.scopeDeferral {
-                    Text(item.label).font(.caption).bold()
-                    OperatorQuestionScopeDeferralView(status: status, onOpenWorkItem: onOpenWorkItem)
-                }
-            }
+            OperatorQuestionItemDeferrals(items: question.choiceItems, onOpenWorkItem: onOpenWorkItem)
 
             if question.preparing {
                 Text("Preparing a plain-language explanation and recommendation…")
@@ -480,6 +475,21 @@ struct OperatorQuestionFullView: View {
                     .font(.callout)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
+/// Each finding's deferral status on a per-finding question, under its label.
+struct OperatorQuestionItemDeferrals: View {
+    let items: [OperatorChoiceItem]
+    var onOpenWorkItem: ((String) -> Void)? = nil
+
+    var body: some View {
+        ForEach(items, id: \.id) { item in
+            if let status = item.scopeDeferral {
+                Text(item.label).font(.caption).bold()
+                OperatorQuestionScopeDeferralView(status: status, onOpenWorkItem: onOpenWorkItem)
             }
         }
     }

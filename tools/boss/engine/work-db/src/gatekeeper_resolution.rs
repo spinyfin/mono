@@ -4,7 +4,7 @@ use crate::gatekeeper_guard::{ACTOR, GatekeeperBinding, check_autostart, refuse,
 use boss_protocol::{
     Attention, AttentionGroup, GatekeeperActionKind as Kind, GatekeeperDigest, GatekeeperDisposition as Disposition,
     GatekeeperEventDetail, GatekeeperFollowupAction, GatekeeperRefusal as Refusal, GatekeeperResolution,
-    GatekeeperTriggerKind, OperatorAnswerType, OperatorQuestion, OperatorQuestionStatus,
+    GatekeeperTriggerKind, OperatorAnswer, OperatorAnswerType, OperatorQuestion, OperatorQuestionStatus,
 };
 
 /// Result of one background-coordinator follow-up triage action (`accept`,
@@ -69,6 +69,65 @@ fn pending_question(
         params![id, serde_json::to_string(&question)?],
     )?;
     Ok(record)
+}
+
+/// The coordinator's CLI sends one string. On a per-finding card read it as
+/// either one choice (or bulk label) for every finding, or
+/// `C1=<choice>;C2=<choice>`. Anything else is left for `check_answer` to
+/// refuse.
+fn per_finding_answer(answer_type: &OperatorAnswerType, answer: OperatorAnswer) -> OperatorAnswer {
+    let (
+        OperatorAnswerType::PerItemChoice {
+            items,
+            choices,
+            bulk_labels,
+            ..
+        },
+        OperatorAnswer::MultipleChoice { value },
+    ) = (answer_type, &answer)
+    else {
+        return answer;
+    };
+    let for_all = choices.iter().find(|choice| *choice == value).or_else(|| {
+        bulk_labels
+            .iter()
+            .position(|label| label == value)
+            .and_then(|i| choices.get(i))
+    });
+    let selected = match for_all {
+        Some(choice) => items.iter().map(|item| (item.id.clone(), choice.clone())).collect(),
+        None => value
+            .split(';')
+            .filter_map(|part| part.split_once('='))
+            .map(|(id, choice)| (id.trim().to_owned(), choice.trim().to_owned()))
+            .collect::<std::collections::BTreeMap<_, _>>(),
+    };
+    if selected.is_empty() {
+        return answer;
+    }
+    OperatorAnswer::PerItemChoice { choices: selected }
+}
+
+/// Whether `answer` accepts a deferral that no scheduled follow-up tracks.
+fn drops_untracked_work(answer_type: &OperatorAnswerType, answer: &OperatorAnswer) -> bool {
+    let untracked = |status: &boss_protocol::ScopeDeferralStatus| {
+        status.records.is_empty() || !status.untracked_findings.is_empty()
+    };
+    match (answer_type, answer) {
+        (OperatorAnswerType::PerItemChoice { items, .. }, OperatorAnswer::PerItemChoice { choices }) => {
+            items.iter().any(|item| {
+                choices
+                    .get(&item.id)
+                    .is_some_and(|c| crate::finding_confirmation::is_scope_confirm_answer(c))
+                    && item.scope_deferral.as_deref().is_none_or(untracked)
+            })
+        }
+        (_, OperatorAnswer::MultipleChoice { value }) => {
+            crate::finding_confirmation::is_scope_confirm_answer(value)
+                && answer_type.scope_deferral().is_some_and(untracked)
+        }
+        _ => false,
+    }
 }
 
 fn publish_card(conn: &Connection, item: &str, text: &str, now: &str) -> Result<()> {
@@ -655,19 +714,30 @@ impl WorkDb {
                 (disposition, raised_question_id, Kind::ResolveEvent, event.work_item_id.clone())
             } else {
                 match resolution {
-                GatekeeperResolution::Forward { text, mut explanation } => {
+                GatekeeperResolution::Forward { mut text, mut explanation } => {
                     let record = pending_question(tx, event)?;
+                    // A per-finding scope card is engine-owned: it goes to the
+                    // human as built, and the coordinator's reasoning stays in
+                    // the decision summary.
+                    let per_finding = crate::finding_confirmation::is_per_item_scope_decision(&record.question.answer_type);
+                    if per_finding {
+                        text.clone_from(&record.question.text);
+                        explanation.clone_from(&record.question.explanation);
+                    }
                     let mut answer_type = record.question.answer_type.clone();
                     let probe_q = OperatorQuestion {
                         text: text.clone(),
                         explanation: explanation.clone(),
                         answer_type: answer_type.clone(),
                     };
-                    boss_protocol::validate_gatekeeper_card(&probe_q).map_err(|e| refuse(Refusal::InvalidResolution, e))?;
+                    if !per_finding {
+                        boss_protocol::validate_gatekeeper_card(&probe_q).map_err(|e| refuse(Refusal::InvalidResolution, e))?;
+                    }
                     if crate::finding_confirmation::is_scope_confirmation_decision(&probe_q) {
                         let resolved = crate::finding_confirmation::resolve_scope_decision_question(
                             tx,
                             &event.work_item_id,
+                            &event.execution_id,
                             &probe_q,
                         )?;
                         if let Some(deferral) = resolved.answer_type.scope_deferral() {
@@ -760,8 +830,13 @@ impl WorkDb {
                 GatekeeperResolution::Answer { answer: Some(answer) } => {
                     let record = pending_question(tx, event)?;
                     let answer_type = &record.question.answer_type;
+                    let scope_card = crate::finding_confirmation::is_pure_scope_confirmation_decision(&OperatorQuestion {
+                        text: record.question.text.clone(),
+                        explanation: record.question.explanation.clone(),
+                        answer_type: answer_type.clone(),
+                    });
                     if answer_type.file_count_bypass().is_some() || record.complete_item_on_yes
-                        || matches!(answer_type, OperatorAnswerType::PerItemChoice { .. })
+                        || (matches!(answer_type, OperatorAnswerType::PerItemChoice { .. }) && !scope_card)
                         || matches!(answer_type, OperatorAnswerType::MultipleChoice { options, .. } if options.iter().any(|o| o.disposition != boss_protocol::ChoiceDisposition::Resume)) {
                         return Err(refuse(Refusal::HumanOnly, "Bypasses and owner dispositions require the human."));
                     }
@@ -777,13 +852,9 @@ impl WorkDb {
                     {
                         return Err(refuse(Refusal::HumanOnly, "Bound owner actions require the human."));
                     }
+                    let answer = per_finding_answer(answer_type, answer);
                     answer_type.check_answer(&answer).map_err(|e| refuse(Refusal::InvalidResolution, e))?;
-                    if let boss_protocol::OperatorAnswer::MultipleChoice { ref value } = answer
-                        && crate::finding_confirmation::is_scope_confirm_answer(value)
-                        && answer_type
-                            .scope_deferral()
-                            .is_some_and(|d| d.records.is_empty() || !d.untracked_findings.is_empty())
-                    {
+                    if drops_untracked_work(answer_type, &answer) {
                         return Err(refuse(
                             Refusal::HumanOnly,
                             "Dropping work with no follow-up requires the human (reject to fix in this PR, or forward to the human).",

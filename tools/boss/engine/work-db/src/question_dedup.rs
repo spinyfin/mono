@@ -1106,6 +1106,9 @@ pub(super) fn apply_item_answer_in_tx(
         (OperatorAnswer::PerItemChoice { choices }, OperatorAnswerType::PerItemChoice { .. })
             if crate::finding_confirmation::is_per_item_scope_decision(&question.question.answer_type) =>
         {
+            if ctx.is_canonical {
+                crate::finding_confirmation::record_per_item_answer(tx, &question.question.id, choices, ctx.now)?;
+            }
             let outcome = crate::finding_confirmation::apply_per_item_answer_in_tx(
                 pending,
                 tx,

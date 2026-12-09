@@ -196,7 +196,7 @@ pub fn compose_turn_prompt(
         .execution_operator_question(&event.execution_id)
         .ok()
         .flatten()
-        .and_then(|q| q.answer_type.scope_deferral().cloned());
+        .and_then(|q| scope_deferral_metadata(&q.answer_type));
     // Random per delivery, not derived from worker-controlled ids or text.
     let nonce = crate::engine_control::generate_token()[..32].to_owned();
     let mut out = format!("{HEADER}{}\n", event.id);
@@ -329,6 +329,19 @@ pub fn compose_turn_prompt(
 /// apply the same `<` → `&lt;` step after JSON-encoding the payload string.
 fn fence_escape_serialized_json(json: String) -> String {
     json.replace('<', "&lt;")
+}
+
+/// Tracking status for the event metadata: one status for a single-choice
+/// scope card, or one per finding id for a per-finding card.
+fn scope_deferral_metadata(answer_type: &boss_protocol::OperatorAnswerType) -> Option<serde_json::Value> {
+    if let boss_protocol::OperatorAnswerType::PerItemChoice { items, .. } = answer_type {
+        let statuses: serde_json::Map<_, _> = items
+            .iter()
+            .filter_map(|item| Some((item.id.clone(), serde_json::json!(item.scope_deferral.as_ref()?))))
+            .collect();
+        return (!statuses.is_empty()).then(|| statuses.into());
+    }
+    answer_type.scope_deferral().map(|status| serde_json::json!(status))
 }
 
 #[cfg(test)]

@@ -258,7 +258,19 @@ pub(super) fn apply_in_transaction(
         ProposalKind::ReviewOutcomes => anyhow::bail!("review outcomes require verified submission"),
         ProposalKind::ReviewReport => apply_review_report(tx, execution_id, payload_json, proposal_id),
         ProposalKind::FindingDisposition => {
-            super::finding_dispositions::apply_finding_disposition(tx, execution_id, payload_json, proposal_id)
+            let mut decision =
+                super::finding_dispositions::apply_finding_disposition(tx, execution_id, payload_json, proposal_id)?;
+            // A scope disposition files its follow-up now, so the work is
+            // tracked whether or not anyone answers the decision.
+            if let ApplyDecision::Applied(outcome) = &mut decision {
+                let execution = query_execution(tx, execution_id)?.context("execution missing")?;
+                super::finding_confirmation::ensure_scope_followups_in_tx(
+                    tx,
+                    Some(&mut outcome.pending_events),
+                    &execution.work_item_id,
+                )?;
+            }
+            Ok(decision)
         }
         ProposalKind::RunDone => apply_run_done(tx, execution_id, payload_json, proposal_id, ctx),
         ProposalKind::Wait => apply_wait(tx, execution_id, payload_json, proposal_id).map(ApplyDecision::Applied),
@@ -1484,9 +1496,14 @@ fn apply_run_done(
             return Ok(ApplyDecision::Rejected(reason));
         }
         match super::prerequisite_link::resolve_stored_question(tx, asking.as_ref(), &question)? {
-            super::prerequisite_link::ResolvedQuestion::Ready(question) => Some(
-                super::finding_confirmation::resolve_scope_decision_question(tx, &execution.work_item_id, &question)?,
-            ),
+            super::prerequisite_link::ResolvedQuestion::Ready(question) => {
+                Some(super::finding_confirmation::resolve_scope_decision_question(
+                    tx,
+                    &execution.work_item_id,
+                    execution_id,
+                    &question,
+                )?)
+            }
             super::prerequisite_link::ResolvedQuestion::Rejected(reason) => {
                 return Ok(ApplyDecision::Rejected(reason));
             }

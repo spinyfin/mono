@@ -1,6 +1,6 @@
 //! Human-readable rendering of an operator question for `boss task show`.
 
-use boss_protocol::{OperatorAnswerType, OperatorQuestionRecord};
+use boss_protocol::{OperatorAnswerType, OperatorQuestionRecord, ScopeDeferralStatus};
 
 /// The lines `boss task show` prints for one question, answer or withdrawal.
 ///
@@ -74,39 +74,7 @@ pub(crate) fn operator_question_lines(record: &OperatorQuestionRecord) -> Vec<St
     } = &q.answer_type
     {
         if let Some(deferral) = scope_deferral {
-            if deferral.required_by_original_brief {
-                lines.push("  Notice: The original brief required this.".into());
-            }
-            if !deferral.gives_up.is_empty() {
-                lines.push(format!("  Gives up: {}", deferral.gives_up));
-            }
-            if deferral.records.is_empty() {
-                lines.push("  Deferred scope tracking: no follow-up is filed".into());
-            } else {
-                lines.push("  Deferred scope tracking:".into());
-                for rec in &deferral.records {
-                    let id_label = match rec.display_id.as_deref() {
-                        Some(disp) => format!("{disp} ({})", rec.id),
-                        None => rec.id.clone(),
-                    };
-                    let status_suffix = rec.status.as_deref().map(|s| format!(" ({s})")).unwrap_or_default();
-                    let pr_suffix = rec.pr_url.as_deref().map(|url| format!(" [{url}]")).unwrap_or_default();
-                    lines.push(format!(
-                        "    [task] {id_label}{status_suffix}: {}{pr_suffix}",
-                        rec.summary
-                    ));
-                }
-            }
-            lines.push(format!("  Confirm effect: {}", deferral.confirm_effect));
-            if let Some(reject_effect) = deferral.reject_effect.as_deref() {
-                lines.push(format!("  Reject effect: {reject_effect}"));
-            }
-            if !deferral.archived_task_ids.is_empty() {
-                lines.push(format!(
-                    "  Archived follow-up tasks: {}",
-                    deferral.archived_task_ids.join(", ")
-                ));
-            }
+            lines.extend(scope_deferral_lines(deferral, "  "));
         }
         lines.push("  Options:".into());
         if options.len() == choices.len() {
@@ -145,12 +113,6 @@ pub(crate) fn operator_question_lines(record: &OperatorQuestionRecord) -> Vec<St
         }
         lines.push("  Items:".into());
         for item in items {
-            if let Some(status) = &item.scope_deferral {
-                lines.push(format!("    Tracking for {}: {}", item.id, status.confirm_effect));
-                if let Some(effect) = &status.reject_effect {
-                    lines.push(format!("    {effect}"));
-                }
-            }
             if let Some(severity) = item.severity.as_deref().filter(|s| !s.is_empty()) {
                 lines.push(format!("    {} [{severity}] {}", item.id, item.label));
             } else {
@@ -175,6 +137,9 @@ pub(crate) fn operator_question_lines(record: &OperatorQuestionRecord) -> Vec<St
                     .filter(|s| !s.is_empty())
                     .unwrap_or("Source");
                 lines.push(format!("      {label}: {url}"));
+            }
+            if let Some(status) = &item.scope_deferral {
+                lines.extend(scope_deferral_lines(status, "      "));
             }
         }
         lines.push("  Options per item:".into());
@@ -205,6 +170,46 @@ pub(crate) fn operator_question_lines(record: &OperatorQuestionRecord) -> Vec<St
     }
     if let Some(reason) = &record.withdrawn_reason {
         lines.push(format!("  Withdrawn: {reason}"));
+    }
+    lines
+}
+
+/// What a scope decision gives up, what tracks it and what each answer does.
+/// Shared by whole-card and per-finding questions.
+fn scope_deferral_lines(deferral: &ScopeDeferralStatus, indent: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    if deferral.required_by_original_brief {
+        lines.push(format!("{indent}Notice: The original brief required this."));
+    }
+    if !deferral.gives_up.is_empty() {
+        lines.push(format!("{indent}Gives up: {}", deferral.gives_up));
+    }
+    if deferral.records.is_empty() {
+        lines.push(format!("{indent}Deferred scope tracking: no follow-up is filed"));
+    } else {
+        lines.push(format!("{indent}Deferred scope tracking:"));
+        for rec in &deferral.records {
+            let id_label = match rec.display_id.as_deref() {
+                Some(disp) => format!("{disp} ({})", rec.id),
+                None => rec.id.clone(),
+            };
+            let status_suffix = rec.status.as_deref().map(|s| format!(" ({s})")).unwrap_or_default();
+            let pr_suffix = rec.pr_url.as_deref().map(|url| format!(" [{url}]")).unwrap_or_default();
+            lines.push(format!(
+                "{indent}  [task] {id_label}{status_suffix}: {}{pr_suffix}",
+                rec.summary
+            ));
+        }
+    }
+    lines.push(format!("{indent}Confirm effect: {}", deferral.confirm_effect));
+    if let Some(reject_effect) = deferral.reject_effect.as_deref() {
+        lines.push(format!("{indent}Reject effect: {reject_effect}"));
+    }
+    if !deferral.archived_task_ids.is_empty() {
+        lines.push(format!(
+            "{indent}Archived follow-up tasks: {}",
+            deferral.archived_task_ids.join(", ")
+        ));
     }
     lines
 }
@@ -553,5 +558,40 @@ mod tests {
             unrecorded.contains("Confirm effect: Confirm drops this work; nothing will be filed."),
             "{unrecorded}"
         );
+    }
+
+    #[test]
+    fn a_per_item_scope_question_flags_what_the_original_brief_required() {
+        let item = OperatorChoiceItem::builder()
+            .id("C1")
+            .label("Byte-level stall timeout")
+            .scope_deferral(Box::new(
+                boss_protocol::ScopeDeferralStatus::builder()
+                    .claimed_tracking(false)
+                    .required_by_original_brief(true)
+                    .gives_up("Leaves out of this PR: C1 (high).")
+                    .confirm_effect("Accept files a follow-up for this finding that starts once this PR merges.")
+                    .records(vec![])
+                    .build(),
+            ))
+            .build();
+        let rendered = operator_question_lines(&record(
+            OperatorAnswerType::PerItemChoice {
+                items: vec![item],
+                choices: vec!["Accept: leave out of this PR".into(), "Fix in this PR".into()],
+                bulk_labels: Vec::new(),
+                subject: None,
+            },
+            None,
+        ))
+        .join("\n");
+        for expected in [
+            "      Notice: The original brief required this.",
+            "      Gives up: Leaves out of this PR: C1 (high).",
+            "      Deferred scope tracking: no follow-up is filed",
+            "      Confirm effect: Accept files a follow-up",
+        ] {
+            assert!(rendered.contains(expected), "{rendered}");
+        }
     }
 }

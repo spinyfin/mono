@@ -244,6 +244,7 @@ impl WorkDb {
             return Ok(Some(crate::finding_confirmation::resolve_scope_decision_question(
                 &conn,
                 &execution.work_item_id,
+                execution_id,
                 &question,
             )?));
         }

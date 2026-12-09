@@ -10,11 +10,13 @@
 //! scope against brief scope, so the remainder silently died until an
 //! operator happened to notice weeks later.
 //!
-//! Deferred scope is recorded through `boss propose deferred-scope` (applied
-//! by `proposal_apply::apply_deferred_scope`) and owner-accepted scope
-//! dispositions. Both call [`record_deferred_scope_in_tx`] to file a
-//! coordinator-visible attention item and format a durable `[deferred-scope]`
-//! audit line appended to the work item's description.
+//! Deferred scope is declared through `boss propose deferred-scope` (applied
+//! by `proposal_apply::apply_deferred_scope`) or recorded as a review finding's
+//! scope disposition. Each declaration is recorded as an engine-owned follow-up
+//! work item, gated on the originating PR merging (see `create_followup_in_tx`),
+//! so the deferred remainder is scheduled without anyone having to notice it.
+//! A `[deferred-scope]` audit line that defers a review finding names it with
+//! `finding="<id>"`.
 //!
 //! [`detect_deferred_scope_items`] parses those engine-written
 //! `[deferred-scope]` lines back out of stored text (such as work item
@@ -26,9 +28,7 @@
 
 use anyhow::{Context, Result, bail};
 use boss_engine_utils::quoted_field::extract_quoted;
-use boss_protocol::{
-    CREATED_VIA_DEFERRED_SCOPE_PREFIX, CreateAttentionItemInput, CreateChoreInput, Task, TaskKind, WorkAttentionItem,
-};
+use boss_protocol::{CREATED_VIA_DEFERRED_SCOPE_PREFIX, CreateChoreInput, Task, TaskKind, WorkAttentionItem};
 use rusqlite::{Connection, params};
 
 /// `[deferred-scope]` marker prefix.
@@ -43,7 +43,7 @@ pub(crate) fn sanitize_marker_field(raw: &str) -> String {
 }
 
 /// `[deferred-scope] summary="…" reason="…"` line shared by proposal apply
-/// and owner-accepted scope-disposition recording.
+/// and scope-disposition follow-ups.
 pub(crate) fn marker_line(summary: &str, reason: &str) -> String {
     format!(
         "{DEFERRED_SCOPE_MARKER} summary=\"{}\" reason=\"{}\"",
@@ -52,40 +52,21 @@ pub(crate) fn marker_line(summary: &str, reason: &str) -> String {
     )
 }
 
-/// Audit line to append after recording an owner-accepted scope disposition.
-pub(crate) struct RecordedDeferredScope {
-    pub audit_line: String,
+/// [`marker_line`] for the deferral of one review finding. The `finding`
+/// field is what binds the follow-up to that finding.
+pub(crate) fn finding_marker_line(summary: &str, reason: &str, finding_id: &str) -> String {
+    format!(
+        "{} finding=\"{}\"",
+        marker_line(summary, reason),
+        sanitize_marker_field(finding_id)
+    )
 }
 
-/// File a `deferred_scope` attention item (when `execution_id` is present) and
-/// render the matching `[deferred-scope] epoch …` audit line for an
-/// owner-accepted scope disposition that has no existing follow-up.
-pub(crate) fn record_deferred_scope_in_tx(
-    tx: &Connection,
-    execution_id: Option<&str>,
-    title: &str,
-    body_markdown: String,
-    marker_line: String,
-    epoch: i64,
-) -> Result<RecordedDeferredScope> {
-    if let Some(execution_id) = execution_id {
-        let input = CreateAttentionItemInput::builder()
-            .execution_id(execution_id.to_owned())
-            .kind(DEFERRED_SCOPE_ATTENTION_KIND.to_owned())
-            .title(title.to_owned())
-            .body_markdown(body_markdown)
-            .build();
-        crate::workitems::insert_attention_item_row(tx, &input)?;
-    }
-    Ok(RecordedDeferredScope {
-        audit_line: render_audit_line(
-            epoch,
-            &DeferredScopeItem {
-                marker_line,
-                parse_warning: None,
-            },
-        ),
-    })
+/// The review finding named by the first `[deferred-scope]` marker in `text`.
+pub(crate) fn marker_finding_id(text: &str) -> Option<String> {
+    let item = detect_deferred_scope_items(text).into_iter().next()?;
+    let rest = item.marker_line.strip_prefix(DEFERRED_SCOPE_MARKER)?;
+    extract_quoted(rest, "finding").map(str::to_owned)
 }
 
 pub(crate) const MIGRATE_ATTENTIONS_ID: &str = "20261207_0015_migrate_deferred_scope_attentions";
@@ -172,13 +153,6 @@ pub fn render_audit_line(epoch: i64, item: &DeferredScopeItem) -> String {
         .unwrap_or(item.marker_line.as_str())
         .trim();
     format!("\n{DEFERRED_SCOPE_MARKER} epoch {epoch}: {fields}")
-}
-
-/// Parse the originating chain root from a deferred-scope provenance stamp.
-pub(crate) fn deferred_scope_origin_id(created_via: &str) -> Option<&str> {
-    let rest = created_via.strip_prefix(CREATED_VIA_DEFERRED_SCOPE_PREFIX)?;
-    let (origin_id, _provenance) = rest.split_once(':')?;
-    (!origin_id.is_empty()).then_some(origin_id)
 }
 
 /// Immediately create an engine-owned follow-up work item in the same product
@@ -324,6 +298,25 @@ pub(crate) fn execution_has_followup_with_marker(
         |row| row.get(0),
     )?;
     Ok(exists)
+}
+
+/// True when `marker_line` names a review finding that the execution's work
+/// item already has a follow-up for.
+pub(crate) fn finding_already_has_followup(conn: &Connection, execution_id: &str, marker_line: &str) -> Result<bool> {
+    let Some(finding_id) = marker_finding_id(marker_line) else {
+        return Ok(false);
+    };
+    let execution = crate::query_execution(conn, execution_id)?.context("execution missing")?;
+    let source_id = &execution.work_item_id;
+    let root_id = crate::chain_helpers::chain_root(conn, source_id)?;
+    let prefix = format!("{CREATED_VIA_DEFERRED_SCOPE_PREFIX}{root_id}:{source_id}:%");
+    let mut stmt = conn.prepare("SELECT description FROM tasks WHERE deleted_at IS NULL AND created_via LIKE ?1")?;
+    let descriptions = stmt
+        .query_map([prefix], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(descriptions
+        .iter()
+        .any(|description| marker_finding_id(description).as_deref() == Some(finding_id.as_str())))
 }
 
 /// Convert an open `deferred_scope` row in `work_attention_items` into an
