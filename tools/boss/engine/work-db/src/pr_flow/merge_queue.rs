@@ -57,6 +57,24 @@ impl WorkDb {
         Ok(collect_rows(rows)?.into_iter().collect())
     }
 
+    /// Live queue members whose standing request is automatic-origin.
+    /// Restart reconciliation uses the origin index rather than scanning
+    /// decision history.
+    pub fn list_automatic_origin_merge_queue_work_item_ids(&self) -> Result<HashSet<String>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT t.id FROM tasks t
+              JOIN merge_intents mi ON mi.work_item_id = t.id
+             WHERE t.merge_queue_state IS NOT NULL
+               AND t.status NOT IN ('done', 'archived')
+               AND t.deleted_at IS NULL
+               AND mi.status = 'active'
+               AND mi.origin = 'automatic'",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        Ok(collect_rows(rows)?.into_iter().collect())
+    }
+
     /// Overwrite `merge_queue_detail` for one task after a whole-queue
     /// renumbering pass recomputed its canonical position. Guarded by
     /// `merge_queue_state = 'queued'` so a row that exited the queue

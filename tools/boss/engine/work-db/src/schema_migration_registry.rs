@@ -309,6 +309,11 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
+            id: auto_merge_migration::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: auto_merge_migration::migrate,
+        },
+        Migration {
             id: schema_gatekeeper::MIGRATION_ID.into(),
             legacy_version: None,
             apply: schema_gatekeeper::migrate,

@@ -192,6 +192,18 @@ impl WorkDb {
         if matches!(status, "merged" | "closed") {
             crate::merge_intent::end_on_pr_terminal(&tx, work_item_id, pr_url, status == "merged")?;
             crate::merge_blocking::clear_github_queue_departure(&tx, work_item_id, pr_url)?;
+        } else if status == "head_advanced" {
+            crate::merge_intent::end_automatic_origin_in_tx(
+                &tx,
+                work_item_id,
+                pr_url,
+                &crate::merge_intent::MergeIntentEnd {
+                    status: boss_protocol::MERGE_INTENT_INVALIDATED,
+                    reason: boss_protocol::MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION,
+                    detail: Some("Automatic merge ended: the PR head changed. The new head must qualify again.".into()),
+                    decided_head_sha: None,
+                },
+            )?;
         }
         tx.commit()?;
         Ok(rows > 0)
@@ -226,6 +238,17 @@ impl WorkDb {
             return Ok(None);
         }
         crate::merge_conflict_merging::forget_confirmed_for_intents(&tx, work_item_id, "dequeued")?;
+        crate::merge_intent::end_automatic_origin_in_tx(
+            &tx,
+            work_item_id,
+            pr_url,
+            &crate::merge_intent::MergeIntentEnd {
+                status: boss_protocol::MERGE_INTENT_INVALIDATED,
+                reason: boss_protocol::MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE,
+                detail: Some("Automatic merge ended: the PR left the merge queue. It must qualify again.".into()),
+                decided_head_sha: None,
+            },
+        )?;
         let prior_merge_queue_state = tx
             .query_row(
                 "SELECT merge_queue_state FROM tasks WHERE id = ?1 AND deleted_at IS NULL",

@@ -359,11 +359,51 @@ impl WorkDb {
     /// [`WorkDb::record_trunk_merge_intent_state`] *before* retiring —
     /// that method is itself `status = 'active'`-guarded.
     pub fn retire_trunk_merge_intent(&self, id: &str, status: &str) -> Result<bool> {
-        let conn = self.connect()?;
-        let rows = conn.execute(
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let identity: Option<(String, String)> = tx
+            .query_row(
+                "SELECT work_item_id, pr_url FROM trunk_merge_intents WHERE id = ?1 AND status = 'active'",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let rows = tx.execute(
             "UPDATE trunk_merge_intents SET status = ?2 WHERE id = ?1 AND status = 'active'",
             params![id, status],
         )?;
+        if rows > 0
+            && let Some((work_item_id, pr_url)) = identity
+        {
+            if status == "merged" {
+                crate::merge_intent::end_automatic_origin_in_tx(
+                    &tx,
+                    &work_item_id,
+                    &pr_url,
+                    &crate::merge_intent::MergeIntentEnd {
+                        status: boss_protocol::MERGE_INTENT_MERGED,
+                        reason: boss_protocol::MERGE_INTENT_REASON_MERGED,
+                        detail: None,
+                        decided_head_sha: None,
+                    },
+                )?;
+            } else {
+                crate::merge_intent::end_automatic_origin_in_tx(
+                    &tx,
+                    &work_item_id,
+                    &pr_url,
+                    &crate::merge_intent::MergeIntentEnd {
+                        status: boss_protocol::MERGE_INTENT_INVALIDATED,
+                        reason: boss_protocol::MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE,
+                        detail: Some(
+                            "Automatic merge ended: the Trunk queue episode ended. It must qualify again.".into(),
+                        ),
+                        decided_head_sha: None,
+                    },
+                )?;
+            }
+        }
+        tx.commit()?;
         Ok(rows > 0)
     }
 

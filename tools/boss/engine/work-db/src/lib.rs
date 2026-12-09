@@ -761,6 +761,8 @@ mod attention_filing;
 mod attention_reconcile;
 mod attentions;
 mod audit_misc;
+mod auto_merge;
+mod auto_merge_migration;
 mod auto_stop_notice;
 mod automations;
 pub mod bg_coordinator;
@@ -1000,6 +1002,13 @@ pub use audit_misc::ProjectPropertyAuditEntry;
 pub use audit_misc::canonicalize_repo_remote_url;
 pub use audit_misc::canonicalize_worker_branch_prefix;
 pub use audit_misc::*;
+pub use auto_merge::{
+    AUTO_MERGE_MODE_ENFORCE, AUTO_MERGE_MODE_OBSERVE, AUTO_MERGE_SCOPE_PR_VETO, AUTO_MERGE_SCOPE_REPO_HOLD,
+    AUTO_MERGE_STATUS_ACCEPTED, AUTO_MERGE_STATUS_PROPOSED, AUTO_MERGE_VERDICT_ABSTAIN, AUTO_MERGE_VERDICT_DECLINE,
+    AUTO_MERGE_VERDICT_PROPOSE, AcceptAutoMergeInput, AutoMergeAccept, AutoMergeAcceptError, AutoMergeControl,
+    AutoMergeControlSnapshot, AutoMergeCurrent, AutoMergeDecision, AutoMergeLifecycleEvent,
+    RecordAutoMergeDecisionInput,
+};
 pub use automations::AutomationFireRecord;
 pub use board_patch::WorkRuntimePatch;
 pub use boothby::{BoothbyActionContext, BoothbyActionGuard};
@@ -1101,8 +1110,9 @@ pub use mappers::*;
 pub use merge_conflict_merging::human_reason as human_conflict_stop_reason;
 pub use merge_evidence::{MergeEvidence, MergeObservation};
 pub use merge_intent::{
-    MERGE_INTENT_CLAIMED_REASON, MergeIntentCiFixDecline, MergeIntentEnd, MergeIntentRearm, MergeIntentRemediation,
-    MergeIntentReviewClearance, MergeQueueDeparture,
+    MERGE_INTENT_CLAIMED_REASON, MERGE_INTENT_ORIGIN_AUTOMATIC, MERGE_INTENT_ORIGIN_HUMAN, MERGE_INTENT_ORIGIN_UNKNOWN,
+    MergeIntentCiFixDecline, MergeIntentEnd, MergeIntentRearm, MergeIntentRemediation, MergeIntentReviewClearance,
+    MergeQueueDeparture,
 };
 pub use merge_intent_continuation::MergeIntentReviewFixContext;
 pub use output_types::AutomationDedupSuppression;

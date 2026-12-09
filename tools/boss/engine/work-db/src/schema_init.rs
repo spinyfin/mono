@@ -1660,6 +1660,10 @@ mod floor_tests {
             Box::new(|c| super::super::attentions::lifecycle::migrate(c).unwrap()),
         ));
         steps.push((
+            super::super::auto_merge_migration::MIGRATION_ID,
+            Box::new(|c| super::super::auto_merge_migration::migrate(c).unwrap()),
+        ));
+        steps.push((
             super::super::attentions::ANSWER_ACTOR_MIGRATION_ID,
             Box::new(|c| super::super::attentions::migrate_answer_actor(c).unwrap()),
         ));
