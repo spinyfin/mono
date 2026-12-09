@@ -28,6 +28,72 @@ final class NavigatorPerformanceTests: XCTestCase {
     private static let rootsPerProject = 72
     private static let revisionsPerProject = 8
 
+    func testOpenRevisionIndexDropsCompletedRevision() {
+        let root = NavigatorTestFixture.task(project: "alpha")
+        var revision = NavigatorTestFixture.task("revision", project: "alpha", rootID: root.id)
+        revision.parentTaskId = root.id
+        let model = NavigatorTestFixture.model([root, revision])
+        XCTAssertEqual(model.activeRevisions(forParentID: root.id).map(\.id), [revision.id])
+
+        revision.status = "done"
+        model.applyIncrementalTaskUpdate(revision, isChore: false)
+
+        XCTAssertTrue(model.activeRevisions(forParentID: root.id).isEmpty)
+    }
+
+    func testOpenRevisionIndexMovesReparentedRevision() {
+        let root = NavigatorTestFixture.task(project: "alpha")
+        let other = NavigatorTestFixture.task("other", project: "alpha")
+        var revision = NavigatorTestFixture.task("revision", project: "alpha", rootID: root.id)
+        revision.parentTaskId = root.id
+        let model = NavigatorTestFixture.model([root, other, revision])
+        XCTAssertEqual(model.activeRevisions(forParentID: root.id).map(\.id), [revision.id])
+        XCTAssertTrue(model.activeRevisions(forParentID: other.id).isEmpty)
+
+        revision.parentTaskId = other.id
+        model.applyIncrementalTaskUpdate(revision, isChore: false)
+
+        XCTAssertTrue(model.activeRevisions(forParentID: root.id).isEmpty)
+        XCTAssertEqual(model.activeRevisions(forParentID: other.id).map(\.id), [revision.id])
+    }
+
+    func testOpenRevisionIndexFollowsChangedHiddenDoneReference() {
+        let root = NavigatorTestFixture.task(project: "alpha")
+        let other = NavigatorTestFixture.task("other", project: "alpha")
+        var hidden = NavigatorTestFixture.task("hidden", project: "alpha", rootID: root.id)
+        hidden.status = "done"
+        hidden.parentTaskId = root.id
+        var revision = NavigatorTestFixture.task("revision", project: "alpha", rootID: root.id)
+        revision.parentTaskId = hidden.id
+        let model = NavigatorTestFixture.model([root, other, revision])
+        XCTAssertTrue(model.activeRevisions(forParentID: root.id).isEmpty)
+
+        model.applyDoneMetadata(WorkDoneMetadata(references: [hidden]), productID: root.productID)
+        XCTAssertNil(model.task(withID: hidden.id), "The intermediate Done row must stay outside the task index")
+        XCTAssertEqual(model.activeRevisions(forParentID: root.id).map(\.id), [revision.id])
+        XCTAssertTrue(model.activeRevisions(forParentID: other.id).isEmpty)
+
+        hidden.parentTaskId = other.id
+        model.applyDoneMetadata(WorkDoneMetadata(references: [hidden]), productID: root.productID)
+        XCTAssertTrue(model.activeRevisions(forParentID: root.id).isEmpty)
+        XCTAssertEqual(model.activeRevisions(forParentID: other.id).map(\.id), [revision.id])
+
+        model.applyDoneMetadata(WorkDoneMetadata(references: []), productID: root.productID)
+        XCTAssertTrue(model.activeRevisions(forParentID: other.id).isEmpty)
+    }
+
+    func testProjectIndexReturnsRenamedProject() throws {
+        let model = NavigatorTestFixture.model([])
+        var project = try XCTUnwrap(model.project(withID: "alpha"))
+        XCTAssertEqual(model.projectName(for: project.id), "alpha")
+
+        project.name = "Renamed project"
+        model.projectsByProductID[project.productID] = [project]
+
+        XCTAssertEqual(model.project(withID: project.id)?.name, project.name)
+        XCTAssertEqual(model.projectName(for: project.id), project.name)
+    }
+
     private func largeBoard() -> ChatViewModel {
         let model = NavigatorTestFixture.model([])
         let product = NavigatorTestFixture.product
