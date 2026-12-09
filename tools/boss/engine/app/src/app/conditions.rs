@@ -9,6 +9,7 @@
 //! - `driver_credential_failure` — provider authentication / sign-in failures from
 //!   quota probes (`DriverQuotaFailureKind::NotAuthenticated`), hard driver auth
 //!   refusals, or auth-classified pre-start failure streaks.
+//! - `driver_cli_admission_refused` — definite CLI refusals for allocated or pinned drivers.
 //! - `driver_spawn_failure_streak` — non-auth consecutive pre-start spawn failure streaks
 //!   (`PreStartStreakTracker::active_alerts`).
 //! - `ci_infrastructure_failure` — infrastructure-classified CI failures (`verdict = 'infra'`)
@@ -63,7 +64,10 @@ impl ConditionSinceTracker {
     }
 }
 
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
 pub(super) struct ConditionInputs<'a> {
+    pub cli_refusals: &'a BTreeMap<String, String>,
     pub availability: Option<&'a DriverAvailability>,
     pub exhaustion_entries: &'a BTreeMap<String, DriverExhaustion>,
     pub quota_snapshot: &'a DriverQuotaSnapshot,
@@ -101,25 +105,25 @@ pub(super) fn build_current_conditions(server_state: &ServerState) -> Vec<Engine
             Vec::new()
         }
     };
-    let inputs = ConditionInputs {
-        availability: availability.as_ref(),
-        exhaustion_entries: &exhaustion_entries,
-        quota_snapshot: &quota_snapshot,
-        spawn_streaks: &spawn_streaks,
-        active_ci_infra: &active_ci_infra,
+    let cli_refusals = match server_state.work_db.relevant_driver_cli_refusals() {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(?error, "conditions: could not load CLI admission refusals");
+            BTreeMap::new()
+        }
     };
-    let mut conditions = aggregate_conditions(inputs, &ConditionSinceTracker::default(), now_epoch_s);
-    for (driver, reason) in server_state.work_db.driver_cli_refusals().unwrap_or_default() {
-        conditions.push(EngineCondition::builder()
-            .kind(ConditionKind::DriverCliAdmissionRefused)
-            .scope(ConditionScope::Driver(driver))
-            .since_epoch_s(now_epoch_s).last_seen_epoch_s(now_epoch_s)
-            .evidence(reason)
-            .recommended_handling("Install an admitted CLI version or update the admission rule; repair any reported login or host precondition. Admission is rechecked automatically; do not retry refused launches in a loop.")
-            .build());
-    }
-    server_state.condition_since_tracker.resolve_and_prune(&mut conditions);
-    conditions
+    aggregate_conditions(
+        ConditionInputs {
+            cli_refusals: &cli_refusals,
+            availability: availability.as_ref(),
+            exhaustion_entries: &exhaustion_entries,
+            quota_snapshot: &quota_snapshot,
+            spawn_streaks: &spawn_streaks,
+            active_ci_infra: &active_ci_infra,
+        },
+        &server_state.condition_since_tracker,
+        now_epoch_s,
+    )
 }
 
 pub(super) async fn handle_get_conditions(ctx: Dispatch, req: FrontendRequest) {
@@ -164,6 +168,21 @@ pub(super) fn aggregate_conditions(
     now_epoch_s: i64,
 ) -> Vec<EngineCondition> {
     let mut conditions = Vec::new();
+    for (driver, reason) in inputs.cli_refusals {
+        conditions.push(
+            EngineCondition::builder()
+                .kind(ConditionKind::DriverCliAdmissionRefused)
+                .scope(ConditionScope::Driver(driver.clone()))
+                .since_epoch_s(now_epoch_s)
+                .last_seen_epoch_s(now_epoch_s)
+                .evidence(reason.clone())
+                .recommended_handling(format!(
+                    "Repair the reported precondition: {reason}. Admission is rechecked automatically."
+                ))
+                .build(),
+        );
+    }
+
     let mut exhausted_drivers = BTreeSet::new();
     let mut credential_failures: BTreeMap<String, CredentialFailureAccumulator> = BTreeMap::new();
 

@@ -82,7 +82,7 @@ fn owner_command(home: &Path, source: &Path, binary: &Path) -> anyhow::Result<st
     Ok(command)
 }
 
-fn owner_failure(status: std::process::ExitStatus) -> DriverCredentialsUnavailable {
+fn owner_failure(status: std::process::ExitStatus) -> anyhow::Error {
     let detail = match status.code() {
         Some(OWNER_VENDOR) => "vendor refresh failed or timed out",
         Some(OWNER_KEYCHAIN_ITEM) => "host keychain item absent or unreadable",
@@ -92,7 +92,14 @@ fn owner_failure(status: std::process::ExitStatus) -> DriverCredentialsUnavailab
         Some(OWNER_LOCK) => "host credential lock failed or timed out",
         _ => "credential owner could not refresh or seed private token",
     };
-    DriverCredentialsUnavailable::new("agy", format!("{detail} ({status})"))
+    if matches!(
+        status.code(),
+        Some(OWNER_KEYCHAIN_ITEM | OWNER_VALIDATE | OWNER_ALIASED)
+    ) {
+        DriverCredentialsUnavailable::new("agy", format!("{detail} ({status})")).into()
+    } else {
+        anyhow::anyhow!("agy credential observation inconclusive: {detail} ({status})")
+    }
 }
 
 /// Inspect only the bridge, never the contents or items in the keychain.
@@ -121,13 +128,32 @@ pub(super) fn validate_bridge(home: &Path, source: Option<&Path>) -> anyhow::Res
     Ok(())
 }
 
+/// Explicit sign-out responses are refusals; a failed request alone is not.
+pub(super) fn verify_probe_output(output: &std::process::Output, log: &str) -> anyhow::Result<()> {
+    let signed_out = [&output.stdout, &output.stderr].iter().any(|bytes| {
+        let text = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+        [
+            "please sign in to view available models",
+            "unauthenticated",
+            "invalid_grant",
+        ]
+        .iter()
+        .any(|marker| text.contains(marker))
+    });
+    if signed_out {
+        return Err(DriverCredentialsUnavailable::new(
+            "agy",
+            "Sign in with agy on this host; the models probe reported a missing or expired login",
+        )
+        .into());
+    }
+    verify_probe(output.status, log)
+}
+
 /// The CLI's log is the evidence; never include raw probe output in an error.
 pub(super) fn verify_probe(status: std::process::ExitStatus, log: &str) -> anyhow::Result<()> {
     if !status.success() {
-        bail!(DriverCredentialsUnavailable::new(
-            "agy",
-            format!("agy models authentication check failed ({status}); see control/agy-models-probe.log")
-        ));
+        bail!("agy models observation inconclusive ({status}); see control/agy-models-probe.log");
     }
     if !log.lines().any(|line| line.contains(AUTHENTICATED)) {
         bail!(DriverCredentialsUnavailable::new(

@@ -2143,3 +2143,14 @@ fn cli_admission_checks_version_and_login_without_provisioning_a_worker() {
         assert_eq!(refusal.kind, expected);
     }
 }
+
+#[test]
+fn admission_network_failure_is_inconclusive() {
+    let _fixture = KiroTestFixture::new(Some("whoami_network"), true);
+    let error = KiroDriver::default().check_cli_admission().unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<KiroPreflightError>().unwrap().kind,
+        KiroPreflightFailureKind::NetworkFailure
+    );
+    assert!(!crate::is_definite_cli_refusal(&error));
+}

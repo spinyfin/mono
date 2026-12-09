@@ -254,9 +254,23 @@ pub(super) fn check_cli_admission() -> anyhow::Result<()> {
     let host = crate::scoped_home::nonempty_env(AGY_BIN_ENV)
         .map(Ok)
         .unwrap_or_else(find_host_agy)?;
-    verify_agy_binary(&host).with_context(|| format!(
-        "Antigravity CLI admission refused; install a vendor-signed version {MIN_QUALIFIED_AGY_VERSION} or newer, or update the admission rule"
-    ))
+    verify_agy_binary(&host)?;
+    let scratch = tempfile::tempdir()?;
+    let home = scratch.path().join("home");
+    fs::create_dir_all(home.join(".gemini/antigravity-cli"))?;
+    fs::write(
+        home.join(".gemini/antigravity-cli/settings.json"),
+        super::home::render_private_cli_settings_json(scratch.path()),
+    )?;
+    let environment = AgyProcessEnvironment::resolve(
+        &home,
+        &scratch.path().join("agy.log"),
+        &scratch.path().join("settings.json"),
+        host,
+    )?;
+    environment.provision_home_delegates()?;
+    environment.seed_credentials()?;
+    super::home::probe_agy_models(&environment)
 }
 
 fn find_host_agy() -> anyhow::Result<PathBuf> {
@@ -394,27 +408,40 @@ pub(super) fn verify_agy_binary_with(
     if skip_binary_assert() {
         return Ok(());
     }
-    let metadata = fs::metadata(path).with_context(|| {
-        format!(
-            "agy binary {} does not exist; provision a Boss-owned copy or set {AGY_BIN_ENV}",
-            path.display()
-        )
+    let metadata = fs::metadata(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            anyhow::Error::new(AgyNotInstalled(format!(
+                "agy binary {} does not exist; install Antigravity or set {AGY_BIN_ENV}",
+                path.display()
+            )))
+        } else {
+            error.into()
+        }
     })?;
     if !metadata.is_file() {
-        bail!("agy binary {} is not a regular file", path.display());
+        return Err(crate::CliAdmissionRefusal(format!(
+            "agy binary {} is not a regular file; install a qualified CLI",
+            path.display()
+        ))
+        .into());
     }
     if metadata.mode() & 0o111 == 0 {
-        bail!("agy binary {} is not executable", path.display());
+        return Err(crate::CliAdmissionRefusal(format!(
+            "agy binary {} is not executable; install a qualified CLI",
+            path.display()
+        ))
+        .into());
     }
     let identity = binary_identity(path)?;
     signature(path)?;
     let version = read_agy_version(path)?;
     if !version_at_least(&version, MIN_QUALIFIED_AGY_VERSION) {
-        bail!(
-            "agy binary {} reports version {version}, below the qualified minimum {}",
+        return Err(crate::CliAdmissionRefusal(format!(
+            "agy binary {} reports version {version}, below the qualified minimum {}; install a qualified version",
             path.display(),
             MIN_QUALIFIED_AGY_VERSION
-        );
+        ))
+        .into());
     }
     if binary_identity(path)? != identity {
         bail!("agy binary changed during qualification");
@@ -446,11 +473,12 @@ fn verify_codesign_with(
     let requirement = codesign_literal_requirement(&requirement);
     let verified = run(&codesign_verify_args(&requirement))?;
     if !verified.status.success() {
-        bail!(
-            "agy signature verification failed for {}: {}",
+        return Err(crate::CliAdmissionRefusal(format!(
+            "agy signature verification failed for {}: {}; install a vendor-signed CLI",
             path.display(),
             String::from_utf8_lossy(&verified.stderr)
-        );
+        ))
+        .into());
     }
     let output = run(&["-dv", "--verbose=4"])?;
     let details = String::from_utf8_lossy(&output.stderr);
@@ -458,7 +486,11 @@ fn verify_codesign_with(
         || codesign_field(&details, "Identifier") != Some(AGY_CODESIGN_IDENTIFIER)
         || codesign_field(&details, "TeamIdentifier") != Some(AGY_CODESIGN_TEAM)
     {
-        bail!("agy binary {} has wrong vendor identity: {details}", path.display());
+        return Err(crate::CliAdmissionRefusal(format!(
+            "agy binary {} has wrong vendor identity: {details}; install a vendor-signed CLI",
+            path.display()
+        ))
+        .into());
     }
     Ok(())
 }

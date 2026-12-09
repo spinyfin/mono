@@ -2038,6 +2038,39 @@ pub struct SpawnPlan {
     pub command: String,
 }
 
+/// A definite CLI installation or policy refusal, as opposed to a failed observation.
+#[derive(Debug)]
+pub struct CliAdmissionRefusal(pub String);
+impl std::fmt::Display for CliAdmissionRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for CliAdmissionRefusal {}
+
+pub fn is_definite_cli_refusal(error: &anyhow::Error) -> bool {
+    use kiro::classify_error::{KiroPreflightError, KiroPreflightFailureKind};
+    if error
+        .chain()
+        .any(|cause| cause.downcast_ref::<std::io::Error>().is_some())
+    {
+        return false;
+    }
+    error.is::<CliAdmissionRefusal>()
+        || error.is::<DriverCredentialsUnavailable>()
+        || error.is::<agy::AgyNotInstalled>()
+        || error.is::<kiro::environment::KiroNotInstalled>()
+        || error.downcast_ref::<KiroPreflightError>().is_some_and(|e| {
+            matches!(
+                e.kind,
+                KiroPreflightFailureKind::BinaryMissing
+                    | KiroPreflightFailureKind::UnsupportedVersion
+                    | KiroPreflightFailureKind::LoginMissingOrExpired
+                    | KiroPreflightFailureKind::RemoteHostNotSupported
+            )
+        })
+}
+
 /// An agent driver: the abstraction layer between Boss and a coding-agent CLI.
 ///
 /// A driver declares its [`CapabilitySet`] and implements the behavioural

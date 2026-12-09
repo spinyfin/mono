@@ -858,7 +858,7 @@ pub(super) fn probe_agy_models(environment: &AgyProcessEnvironment) -> anyhow::R
         &output,
     )?;
     let log = fs::read_to_string(environment.log_file()).unwrap_or_default();
-    super::credentials::verify_probe(output.status, &log)
+    super::credentials::verify_probe_output(&output, &log)
 }
 
 /// Delete a quota-probe container entirely.

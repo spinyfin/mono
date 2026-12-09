@@ -310,6 +310,10 @@ pub fn build_grok_pane_command_with_options(
 
 #[async_trait]
 impl AgentDriver for GrokDriver {
+    fn check_cli_admission(&self) -> anyhow::Result<()> {
+        preflight::check_cli_admission()
+    }
+
     fn model_api_base_url(&self, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
         Some(env(boss_protocol::GROK_BASE_URL_ENV).unwrap_or_else(|| boss_protocol::GROK_DEFAULT_BASE_URL.into()))
     }

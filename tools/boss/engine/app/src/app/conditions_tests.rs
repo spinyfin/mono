@@ -111,6 +111,7 @@ fn quota_near_limit_and_credential_conditions_retain_since_and_expire() {
     };
     let first = aggregate_conditions(
         ConditionInputs {
+            cli_refusals: &BTreeMap::new(),
             availability: None,
             exhaustion_entries: &empty_map,
             quota_snapshot: &snap1,
@@ -144,6 +145,7 @@ fn quota_near_limit_and_credential_conditions_retain_since_and_expire() {
 
     let later = aggregate_conditions(
         ConditionInputs {
+            cli_refusals: &BTreeMap::new(),
             availability: None,
             exhaustion_entries: &empty_map,
             quota_snapshot: &snap1,
@@ -192,6 +194,7 @@ fn quota_near_limit_and_credential_conditions_retain_since_and_expire() {
     };
     let second = aggregate_conditions(
         ConditionInputs {
+            cli_refusals: &BTreeMap::new(),
             availability: None,
             exhaustion_entries: &empty_map,
             quota_snapshot: &snap2,
@@ -209,6 +212,7 @@ fn quota_near_limit_and_credential_conditions_retain_since_and_expire() {
     // Once the window reset instant passes, the near-limit condition expires.
     let after_reset = aggregate_conditions(
         ConditionInputs {
+            cli_refusals: &BTreeMap::new(),
             availability: None,
             exhaustion_entries: &empty_map,
             quota_snapshot: &snap2,
@@ -445,6 +449,7 @@ async fn auth_refusal_hold_expires_without_suppressing_near_limit() {
     };
     let combined = aggregate_conditions(
         ConditionInputs {
+            cli_refusals: &BTreeMap::new(),
             availability: Some(&availability),
             exhaustion_entries: &entries,
             quota_snapshot: &snapshot,
@@ -523,6 +528,7 @@ fn availability_fingerprint_changes_when_near_limit_window_switches_after_reset(
 
     let before_reset_a = aggregate_conditions(
         ConditionInputs {
+            cli_refusals: &BTreeMap::new(),
             availability: None,
             exhaustion_entries: &empty_map,
             quota_snapshot: &snapshot,
@@ -534,6 +540,7 @@ fn availability_fingerprint_changes_when_near_limit_window_switches_after_reset(
     );
     let before_reset_b = aggregate_conditions(
         ConditionInputs {
+            cli_refusals: &BTreeMap::new(),
             availability: None,
             exhaustion_entries: &empty_map,
             quota_snapshot: &snapshot,
@@ -555,6 +562,7 @@ fn availability_fingerprint_changes_when_near_limit_window_switches_after_reset(
     // same cached observation (same kind, scope, since_epoch_s, last_seen_epoch_s).
     let after_first_reset = aggregate_conditions(
         ConditionInputs {
+            cli_refusals: &BTreeMap::new(),
             availability: None,
             exhaustion_entries: &empty_map,
             quota_snapshot: &snapshot,
@@ -586,27 +594,23 @@ async fn cli_admission_condition_preserves_refusal_and_clears_on_recovery() {
     let refusal = "observed kiro-cli 3.8.2; only kiro-cli 3.8.1 / KAS 0.66.145 is admitted";
     state
         .work_db
-        .record_driver_cli_admission("kiro", Some(refusal))
+        .record_driver_cli_admission("claude", Some(refusal))
         .unwrap();
     let conditions = build_current_conditions(&state);
     let condition = conditions
         .iter()
         .find(|c| c.kind == ConditionKind::DriverCliAdmissionRefused)
         .unwrap();
-    assert_eq!(condition.scope, ConditionScope::Driver("kiro".into()));
+    assert_eq!(condition.scope, ConditionScope::Driver("claude".into()));
     assert_eq!(condition.evidence, refusal);
-    assert!(
-        condition
-            .recommended_handling
-            .contains("Install an admitted CLI version")
-    );
+    assert!(condition.recommended_handling.contains(refusal));
     state.work_db.set_driver_cli_admission_enabled(false).unwrap();
     assert!(
         build_current_conditions(&state)
             .iter()
             .any(|c| c.kind == ConditionKind::DriverCliAdmissionRefused)
     );
-    state.work_db.record_driver_cli_admission("kiro", None).unwrap();
+    state.work_db.record_driver_cli_admission("claude", None).unwrap();
     assert!(
         !build_current_conditions(&state)
             .iter()

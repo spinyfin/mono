@@ -407,27 +407,17 @@ impl AgentDriver for KiroDriver {
     fn check_cli_admission(&self) -> anyhow::Result<()> {
         let scratch = tempfile::tempdir()?;
         let root = scratch.path();
-        let binary = environment::qualify_kiro_binary(root)?;
-        let dirs: Vec<_> = ["home", "kiro", "runtime", "dump", "tmp"]
-            .iter()
-            .map(|name| root.join(name))
-            .collect();
-        for dir in &dirs {
-            std::fs::create_dir_all(dir)?;
-        }
-        let env = environment::KiroProcessEnvironment::resolve(
-            &dirs[0],
-            &dirs[1],
-            &dirs[2],
-            &dirs[3],
-            &dirs[4],
-            binary.executable_path,
-        )?;
-        env.provision_home_delegates()?;
-        let auth = home::resolve_host_kiro_auth_dir();
-        home::provision_credential_bridge(&dirs[0], auth.as_deref())?;
-        home::validate_credential_bridge(&dirs[0], auth.as_deref())?;
-        environment::verify_authenticated_preflight(&env)
+        home::prepare_cli_admission(
+            &home::AdmissionDirectories {
+                process_home: &root.join("home"),
+                kiro_home: &root.join("kiro"),
+                runtime_dir: &root.join("runtime"),
+                dump_dir: &root.join("dump"),
+                tmp_dir: &root.join("tmp"),
+            },
+            None,
+        )
+        .map(|_| ())
     }
 
     fn descriptor(&self) -> &DriverDescriptor {

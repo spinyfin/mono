@@ -504,8 +504,17 @@ pub(crate) fn available_drivers<'a>(
                     .any(|driver| credentials.contains_key(super::driver_credentials::credential_owner(driver))),
             )
             .maybe_admission({
-                let drivers: Vec<String> = drivers.iter().filter(|d| refusals.contains_key(**d)).map(|d| (*d).to_owned()).collect();
-                let refusal = drivers.iter().filter_map(|d| refusals.get(d)).cloned().collect::<Vec<_>>().join("; ");
+                let drivers: Vec<String> = drivers
+                    .iter()
+                    .filter(|d| refusals.contains_key(**d))
+                    .map(|d| (*d).to_owned())
+                    .collect();
+                let refusal = drivers
+                    .iter()
+                    .filter_map(|d| refusals.get(d))
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("; ");
                 (!drivers.is_empty()).then_some(CliAdmissionHold { drivers, refusal })
             })
             .until_epoch_s(
@@ -555,8 +564,17 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
                     .any(|driver| credentials.contains_key(super::driver_credentials::credential_owner(driver))),
             )
             .maybe_admission({
-                let drivers: Vec<String> = drivers.iter().filter(|d| refusals.contains_key(**d)).map(|d| (*d).to_owned()).collect();
-                let refusal = drivers.iter().filter_map(|d| refusals.get(d)).cloned().collect::<Vec<_>>().join("; ");
+                let drivers: Vec<String> = drivers
+                    .iter()
+                    .filter(|d| refusals.contains_key(**d))
+                    .map(|d| (*d).to_owned())
+                    .collect();
+                let refusal = drivers
+                    .iter()
+                    .filter_map(|d| refusals.get(d))
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("; ");
                 (!drivers.is_empty()).then_some(CliAdmissionHold { drivers, refusal })
             })
             .until_epoch_s(

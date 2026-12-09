@@ -83,7 +83,7 @@ fn owner_exit_codes_name_the_failure_stage_without_secrets() {
         (1, "credential owner could not refresh or seed private token"),
     ] {
         let error = owner_failure(std::process::ExitStatus::from_raw(code << 8)).to_string();
-        assert!(error.starts_with(ERROR_PREFIX), "{error}");
+        assert_eq!(error.starts_with(ERROR_PREFIX), matches!(code, 4..=6), "{error}");
         assert!(error.contains(needle), "{error}");
         assert!(!error.contains("secret sentinel"), "{error}");
         assert!(!error.contains("refresh_token"), "{error}");
@@ -162,8 +162,13 @@ fn probe_requires_success_and_authentication_without_echoing_output() {
     let failed = std::process::ExitStatus::from_raw(256);
     let authenticated = format!("{AUTHENTICATED} keyring\n");
     verify_probe(success, &authenticated).unwrap();
-    for (status, log) in [(failed, authenticated.as_str()), (success, "secret sentinel")] {
-        let error = verify_probe(status, log).unwrap_err().context("live posture probe");
+    let transient = verify_probe(failed, &authenticated).unwrap_err();
+    assert!(!crate::is_definite_cli_refusal(&transient));
+    assert!(transient.to_string().contains("inconclusive"));
+    {
+        let error = verify_probe(success, "secret sentinel")
+            .unwrap_err()
+            .context("live posture probe");
         assert!(error.is::<crate::DriverCredentialsUnavailable>());
         let error = format!("{error:#}");
         let error = error.strip_prefix("live posture probe: ").unwrap();
@@ -217,9 +222,17 @@ fn failed_provisioning_keeps_probe_log_and_fallback_metadata_without_echoing_sec
         let workspace = tmp.path().join("workspace");
         fs::create_dir_all(&workspace).unwrap();
         let error = super::super::home::provision_agy_home(&workspace, "brief", &run).unwrap_err();
-        assert!(error.is::<crate::DriverCredentialsUnavailable>());
+        assert_eq!(error.is::<crate::DriverCredentialsUnavailable>(), status == 0);
+        assert_eq!(crate::is_definite_cli_refusal(&error), status == 0);
         let error = format!("{error:#}");
-        assert!(error.contains(ERROR_PREFIX), "{error}");
+        assert!(
+            error.contains(if status == 0 {
+                ERROR_PREFIX
+            } else {
+                "observation inconclusive"
+            }),
+            "{error}"
+        );
         assert!(!error.contains("secret sentinel"));
         let control = homes.join(run).join("control");
         assert_eq!(
@@ -281,4 +294,53 @@ fn concurrent_homes_keep_only_metadata_and_follow_the_same_live_store() {
             });
         }
     });
+}
+
+#[test]
+fn admission_probes_both_agy_variants_in_private_homes_and_recovers() {
+    use crate::AgentDriver;
+    let tmp = tempfile::tempdir().unwrap();
+    let host = tmp.path().join("host");
+    let keychain = host.join(LOGIN_KEYCHAIN_LEAF);
+    fs::create_dir_all(keychain.parent().unwrap()).unwrap();
+    fs::write(&keychain, b"dummy keychain").unwrap();
+    let _home = crate::test_support::home_override(&host);
+    let homes = tmp.path().join("homes");
+    let _fixture = super::super::test_environment::env_for_provision_with_live_probe(&homes);
+    let binary = homes.join("bin/agy");
+    let _binary = super::super::test_environment::EnvGuard::set_with_lock(
+        &[(super::super::AGY_BIN_ENV, binary.to_str().unwrap())],
+        None,
+    );
+    for driver in [
+        super::super::AgyDriver::default(),
+        super::super::AgyDriver::new(super::super::AgyQuotaGroup::ThirdParty),
+    ] {
+        driver.check_cli_admission().unwrap();
+        let healthy = fs::read_to_string(&binary).unwrap();
+        crate::hook_guards::write_executable(
+            &binary,
+            "#!/bin/sh\necho 'Please sign in to view available models' >&2\nexit 1\n",
+        )
+        .unwrap();
+        assert!(crate::is_definite_cli_refusal(
+            &driver.check_cli_admission().unwrap_err()
+        ));
+        crate::hook_guards::write_executable(&binary, "#!/bin/sh\necho 'DNS lookup failed' >&2\nexit 1\n").unwrap();
+        assert!(!crate::is_definite_cli_refusal(
+            &driver.check_cli_admission().unwrap_err()
+        ));
+        crate::hook_guards::write_executable(&binary, &healthy).unwrap();
+        fs::remove_file(&keychain).unwrap();
+        let error = driver.check_cli_admission().unwrap_err();
+        assert!(crate::is_definite_cli_refusal(&error), "{error:#}");
+        fs::write(&keychain, b"dummy keychain").unwrap();
+        driver.check_cli_admission().unwrap();
+    }
+    let starts = super::super::test_environment::fake_agy_starts(&homes);
+    assert_eq!(starts.len(), 4);
+    for start in starts {
+        assert_ne!(start["home"].as_str().unwrap(), host.to_str().unwrap());
+        assert!(!Path::new(start["home"].as_str().unwrap()).exists());
+    }
 }
