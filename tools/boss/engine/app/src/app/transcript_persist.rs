@@ -24,20 +24,10 @@ fn grok_failed_or_cancelled_notification(event: &WorkerEvent) -> bool {
     )
 }
 
-/// Default capture when `ServerStateOverrides::run_cost_capture` is unset.
-/// Production shares one process-wide capture so sweeps and hook ingress
-/// see the same tails. Unit tests default to a fresh instance so a simulated
-/// engine restart does not inherit in-memory tails; a test that needs the
-/// production wiring passes `shared_run_cost_capture()` explicitly.
+/// Shared capture used by hook ingress, lifecycle capture, and sweeps.
+/// Tests can inject an isolated instance through `ServerStateOverrides`.
 pub(super) fn run_cost_capture_for_app() -> Arc<boss_engine_runtime::run_cost::RunCostCapture> {
-    #[cfg(test)]
-    {
-        Arc::new(boss_engine_runtime::run_cost::RunCostCapture::new())
-    }
-    #[cfg(not(test))]
-    {
-        boss_engine_runtime::run_cost::shared_run_cost_capture()
-    }
+    boss_engine_runtime::run_cost::shared_run_cost_capture()
 }
 
 /// Persist the transcript path the hook taught us and fold the transcript

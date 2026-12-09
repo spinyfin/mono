@@ -72,7 +72,9 @@ impl NativeUsage {
                 && let Some(existing) = self.records.get_mut(&key)
             {
                 if existing.origin == NativeRecordOrigin::GrokTurnUsage {
-                    existing.snapshot = merge_grok_turn_usage(&existing.snapshot, &snapshot);
+                    // Usage updates have no verified per-call delta contract.
+                    // Keep the latest snapshot for this turn, even for one call.
+                    existing.snapshot = snapshot;
                 }
                 // `turn_completed` and sidecar rows are the complete turn.
                 return;
@@ -984,58 +986,10 @@ fn grok(value: &Value) -> Option<(String, RunCostSnapshot, NativeRecordOrigin)> 
     Some((format!("grok:{id}"), snapshot, origin))
 }
 
-/// Strict addition: an unknown count on either side keeps the total unknown.
-fn add_known(left: Option<i64>, right: Option<i64>) -> Option<i64> {
-    left.zip(right).map(|(a, b)| a.saturating_add(b))
-}
-
-/// Cache writes are an optional category: absent means "not reported", so a
-/// reported count on either side is kept.
-fn add_optional_category(left: Option<i64>, right: Option<i64>) -> Option<i64> {
-    match (left, right) {
-        (Some(a), Some(b)) => Some(a.saturating_add(b)),
-        (Some(n), None) | (None, Some(n)) => Some(n),
-        (None, None) => None,
-    }
-}
-
 fn snapshot_known_tokens(snapshot: &RunCostSnapshot) -> i64 {
     snapshot
         .input_tokens
         .unwrap_or(0)
         .saturating_add(snapshot.output_tokens.unwrap_or(0))
         .saturating_add(snapshot.cache_read_tokens.unwrap_or(0))
-}
-
-/// Fold a further `turn_usage` row into an open turn.
-///
-/// No recorded Grok transcript carries `turn_usage`, so its semantics are
-/// unverified. A row that reports exactly one model call is treated as a
-/// per-call delta and added (strictly: an unknown required count keeps the
-/// total unknown). Any other row (several calls, or an unknown call count)
-/// could be cumulative within the turn, so the latest row replaces the
-/// accumulation rather than risk double counting.
-fn merge_grok_turn_usage(existing: &RunCostSnapshot, incoming: &RunCostSnapshot) -> RunCostSnapshot {
-    if incoming.rounds != Some(1) {
-        return incoming.clone();
-    }
-    let models: BTreeSet<_> = existing
-        .model
-        .as_deref()
-        .into_iter()
-        .chain(incoming.model.as_deref())
-        .collect();
-    let model_mixed = existing.model_mixed || incoming.model_mixed || models.len() > 1;
-    let model = (models.len() == 1 && !model_mixed).then(|| (*models.first().unwrap()).to_owned());
-    RunCostSnapshot {
-        full_replacement: true,
-        model_mixed,
-        model,
-        input_tokens: add_known(existing.input_tokens, incoming.input_tokens),
-        output_tokens: add_known(existing.output_tokens, incoming.output_tokens),
-        cache_read_tokens: add_known(existing.cache_read_tokens, incoming.cache_read_tokens),
-        cache_creation_tokens: add_optional_category(existing.cache_creation_tokens, incoming.cache_creation_tokens),
-        rounds: add_known(existing.rounds, incoming.rounds),
-        ..Default::default()
-    }
 }

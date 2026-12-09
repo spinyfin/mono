@@ -1385,16 +1385,14 @@ fn fold_once(text: &str) -> RunCostSnapshot {
 }
 
 #[test]
-fn grok_turn_usage_rows_for_one_turn_are_summed_until_turn_completed_replaces() {
-    // Ingest once: `parse` re-folds the same lines to prove replacement keys are
-    // idempotent, which would double a summing `turn_usage` row.
+fn grok_turn_usage_rows_keep_latest_until_turn_completed_replaces() {
     let first = grok_turn_usage("p1", 110, 10, 5, 1);
     let second = grok_turn_usage("p1", 220, 20, 7, 1);
-    let summed = fold_once(&format!("{first}\n{second}\n"));
-    assert_eq!(summed.input_tokens, Some((110 - 10) + (220 - 20)));
-    assert_eq!(summed.cache_read_tokens, Some(10 + 20));
-    assert_eq!(summed.output_tokens, Some(5 + 7));
-    assert_eq!(summed.rounds, Some(2));
+    let latest = fold_once(&format!("{first}\n{second}\n"));
+    assert_eq!(latest.input_tokens, Some(220 - 20));
+    assert_eq!(latest.cache_read_tokens, Some(20));
+    assert_eq!(latest.output_tokens, Some(7));
+    assert_eq!(latest.rounds, Some(1));
 
     let completed = grok_turn(
         "p1",
@@ -1683,15 +1681,26 @@ fn grok_summary_win_keeps_transcript_turns_across_polls_and_unreadable_sidecar()
 #[test]
 fn grok_turn_usage_with_unknown_count_keeps_the_total_unknown() {
     let first = grok_turn_usage("p1", 110, 10, 5, 1);
-    // A second per-call row whose output count is missing.
-    let second = json!({"method":"_x.ai/session/update","params":{"update":{
-        "sessionUpdate":"turn_usage","prompt_id":"p1",
-        "usage":{"inputTokens":220,"cachedReadTokens":20,"modelCalls":1}}}})
-    .to_string();
-    let merged = fold_once(&format!("{first}\n{second}\n"));
-    assert_eq!(merged.output_tokens, None);
-    assert!(merged.usage_unavailable.is_some());
-    assert_eq!(merged.input_tokens, Some((110 - 10) + (220 - 20)));
+    for field in ["inputTokens", "outputTokens", "cachedReadTokens"] {
+        for invalid in [serde_json::Value::Null, json!("invalid"), json!(-1)] {
+            let mut usage = json!({"inputTokens":220,"outputTokens":7,"cachedReadTokens":20,"modelCalls":1});
+            if invalid.is_null() {
+                usage.as_object_mut().unwrap().remove(field);
+            } else {
+                usage[field] = invalid;
+            }
+            let second = json!({"method":"_x.ai/session/update","params":{"update":{
+                "sessionUpdate":"turn_usage","prompt_id":"p1","usage":usage}}});
+            let merged = fold_once(&format!("{first}\n{second}\n"));
+            let total = match field {
+                "inputTokens" => merged.input_tokens,
+                "outputTokens" => merged.output_tokens,
+                _ => merged.cache_read_tokens,
+            };
+            assert_eq!(total, None, "{field}: {second}");
+            assert!(merged.usage_unavailable.is_some(), "{field}: {second}");
+        }
+    }
 }
 
 #[test]
