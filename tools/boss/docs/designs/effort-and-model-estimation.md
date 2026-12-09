@@ -447,3 +447,9 @@ The API reference pricing table includes Hydrogen ($1.50/$7.50), Neon
 regular price rather than the temporary introductory offer. Unspecified cache
 rates remain unknown. Antigravity subscription runs remain unpriced by
 `boss cost --usd`; measured token views retain their Gemini model labels.
+
+### Investigation model policy (2026-12-09)
+
+The dedicated Claude tier for investigation reasoning now uses Opus at `trivial`, `small` and `medium` effort, and Fable at `large` and `max`. Unset effort retains Fable. This default applies to implementation, design, investigation writeup and operator-filed revision executions; explicit model pins and pool overrides still win. Standard reasoning routing and driver traffic allocation are unchanged. Engine-minted revisions pin standard reasoning.
+
+This supersedes the size-independent investigation mapping above. The driver's `design_investigation_model` menu receives reasoning and effort; other drivers keep their existing model mappings. The lower-effort default applies in every `investigation_routing` arm, including control, stopped and unenrolled families. Historical arm records remain readable; the experiment can still reduce `large` Claude effort from `xhigh` to `high`.

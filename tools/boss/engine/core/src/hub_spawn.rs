@@ -868,7 +868,8 @@ mod tests {
         assert_eq!(config.driver, "claude");
         assert_eq!(config.experiment_arms.as_deref(), Some("{}"));
         assert_eq!(config.matched_experiments, Some(Vec::new()));
-        assert_eq!(config.investigation_routing_qualifies, Some(true));
+        assert_eq!(config.model, "opus");
+        assert_eq!(config.investigation_routing_qualifies, Some(false));
     }
 
     #[tokio::test]

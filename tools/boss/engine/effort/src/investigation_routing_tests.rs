@@ -38,10 +38,11 @@ fn qualification_is_arm_independent_and_excludes_unaffected_launches() {
                 let config = resolve(&kind, reasoning, Some(level), treated);
                 assert_eq!(
                     config.investigation_routing_qualifies,
-                    Some(matches!(
-                        level,
-                        EffortLevel::Small | EffortLevel::Medium | EffortLevel::Large
-                    ))
+                    Some(
+                        level == EffortLevel::Large
+                            || (reasoning == ReasoningMode::Standard
+                                && matches!(level, EffortLevel::Small | EffortLevel::Medium))
+                    )
                 );
             }
         }
@@ -80,7 +81,7 @@ fn qualification_is_arm_independent_and_excludes_unaffected_launches() {
 }
 
 #[test]
-fn control_launches_on_the_design_model_at_the_levels_own_effort() {
+fn control_launches_on_the_default_tier_model_at_the_levels_own_effort() {
     for (kind, reasoning) in tiered_runs() {
         for (level, effort) in [
             (EffortLevel::Trivial, "low"),
@@ -90,7 +91,15 @@ fn control_launches_on_the_design_model_at_the_levels_own_effort() {
             (EffortLevel::Max, "max"),
         ] {
             let config = resolve(&kind, reasoning, Some(level), false);
-            assert_eq!(config.model, "fable", "{kind:?} {level:?}");
+            assert_eq!(
+                config.model,
+                if reasoning == ReasoningMode::Standard || matches!(level, EffortLevel::Large | EffortLevel::Max) {
+                    "fable"
+                } else {
+                    "opus"
+                },
+                "{kind:?} {level:?}"
+            );
             assert_eq!(config.model_source, ModelResolutionSource::DesignInvestigationTier);
             assert_eq!(config.effort_value, Some(effort), "{kind:?} {level:?}");
         }
@@ -118,7 +127,14 @@ fn treated_small_and_medium_launch_on_opus_at_the_levels_own_effort() {
         for (level, effort) in [(EffortLevel::Small, "medium"), (EffortLevel::Medium, "high")] {
             let config = resolve(&kind, reasoning, Some(level), true);
             assert_eq!(config.model, "opus", "{kind:?} {level:?}");
-            assert_eq!(config.model_source, ModelResolutionSource::InvestigationRouting);
+            assert_eq!(
+                config.model_source,
+                if reasoning == ReasoningMode::Investigation {
+                    ModelResolutionSource::DesignInvestigationTier
+                } else {
+                    ModelResolutionSource::InvestigationRouting
+                }
+            );
             assert_eq!(
                 config.effort_value,
                 Some(effort),
@@ -139,7 +155,14 @@ fn treated_trivial_max_and_unlevelled_runs_are_not_routed() {
             let treated = resolve(&kind, reasoning, level, true);
             let control = resolve(&kind, reasoning, level, false);
             assert_eq!(treated, control, "{kind:?} {level:?}");
-            assert_eq!(treated.model, "fable");
+            assert_eq!(
+                treated.model,
+                if reasoning == ReasoningMode::Investigation && level == Some(EffortLevel::Trivial) {
+                    "opus"
+                } else {
+                    "fable"
+                }
+            );
             assert_eq!(treated.effort_value, effort);
         }
     }
@@ -262,7 +285,11 @@ fn ci_fix_revisions_are_excluded_from_investigation_routing() {
         let treated = resolve_ci_fix(true);
         let control = resolve_ci_fix(false);
         assert_eq!(treated, control, "{level:?}");
-        assert_eq!(treated.model, "fable", "{level:?}");
+        assert_eq!(
+            treated.model,
+            if level == EffortLevel::Large { "fable" } else { "opus" },
+            "{level:?}"
+        );
         assert_eq!(treated.model_source, ModelResolutionSource::DesignInvestigationTier);
     }
 }
@@ -279,5 +306,52 @@ fn routing_evidence_distinguishes_effort_only_treatment_and_noop() {
         let mut reason = Some("not_evaluated");
         resolve_spawn_config_in_with_evidence(&DriverRegistry::default(), &input, &mut reason).unwrap();
         assert_eq!(reason, expected);
+    }
+}
+
+#[test]
+fn investigation_defaults_and_pins_apply_to_every_row_execution() {
+    for execution in [
+        ExecutionKind::ChoreImplementation,
+        ExecutionKind::TaskImplementation,
+        ExecutionKind::ProductDesign,
+        ExecutionKind::ProjectDesign,
+        ExecutionKind::InvestigationImplementation,
+        ExecutionKind::RevisionImplementation,
+    ] {
+        for level in [
+            None,
+            Some(EffortLevel::Trivial),
+            Some(EffortLevel::Small),
+            Some(EffortLevel::Medium),
+            Some(EffortLevel::Large),
+            Some(EffortLevel::Max),
+        ] {
+            for treated in [false, true] {
+                for pin in [None, Some("fable"), Some("sonnet")] {
+                    let config = resolve_spawn_config(
+                        &SpawnResolutionInput::builder()
+                            .execution_kind(&execution)
+                            .reasoning(ReasoningMode::Investigation)
+                            .maybe_effort_level(level)
+                            .maybe_model_override(pin)
+                            .investigation_routing(treated)
+                            .build(),
+                    )
+                    .unwrap();
+                    let expected = pin.unwrap_or(
+                        if matches!(
+                            level,
+                            Some(EffortLevel::Trivial | EffortLevel::Small | EffortLevel::Medium)
+                        ) {
+                            "opus"
+                        } else {
+                            "fable"
+                        },
+                    );
+                    assert_eq!(config.model, expected, "{execution:?} {level:?} {treated} {pin:?}");
+                }
+            }
+        }
     }
 }

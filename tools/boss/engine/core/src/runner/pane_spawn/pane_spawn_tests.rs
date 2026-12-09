@@ -1144,11 +1144,11 @@ async fn large_standard_row_spawns_sonnet_but_keeps_xhigh_and_the_addendum() {
     );
 }
 
-/// A `small` investigation row gets the dedicated Fable/Astra tier while
+/// A `small` investigation row gets the dedicated Opus/Astra tier while
 /// preserving the driver's effort mapping. The row's work-size estimate
 /// stays honest and selects medium effort independently of the model tier.
 #[tokio::test]
-async fn small_investigation_row_spawns_fable_with_mapped_effort() {
+async fn small_investigation_row_spawns_opus_with_mapped_effort() {
     let workspace = TempDir::new().unwrap();
     let chore_input = CreateChoreInput::builder()
         .product_id(String::new())
@@ -1166,8 +1166,8 @@ async fn small_investigation_row_spawns_fable_with_mapped_effort() {
         "the row still says what it is: a small job",
     );
     assert!(
-        script.contains("--model fable"),
-        "small + investigation must spawn Fable, got: {script:?}",
+        script.contains("--model opus"),
+        "small + investigation must spawn Opus, got: {script:?}",
     );
     assert!(
         script.contains("--effort medium"),

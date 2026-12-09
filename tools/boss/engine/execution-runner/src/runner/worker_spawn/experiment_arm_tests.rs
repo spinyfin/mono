@@ -124,8 +124,8 @@ async fn investigation_routing_reaches_the_launch_only_for_a_treated_family_at_e
     let workspace = tempfile::tempdir().unwrap();
     // (level, treated model, treated effort, control model, control effort)
     let cases = [
-        (EffortLevel::Small, "opus", "medium", "fable", "medium"),
-        (EffortLevel::Medium, "opus", "high", "fable", "high"),
+        (EffortLevel::Small, "opus", "medium", "opus", "medium"),
+        (EffortLevel::Medium, "opus", "high", "opus", "high"),
         (EffortLevel::Large, "fable", "high", "fable", "xhigh"),
     ];
     for (level, treated_model, treated_effort, control_model, control_effort) in cases {
@@ -354,7 +354,11 @@ async fn investigation_routing_does_not_reroute_no_evidence_ci_fix_revisions() {
                 under_treated.model_source, under_control.model_source,
                 "{level:?} {ci_arm:?}"
             );
-            assert_eq!(under_treated.model, "fable", "{level:?} {ci_arm:?}");
+            assert_eq!(
+                under_treated.model,
+                if level == EffortLevel::Large { "fable" } else { "opus" },
+                "{level:?} {ci_arm:?}"
+            );
             assert_eq!(
                 under_treated.model_source,
                 crate::effort::ModelResolutionSource::DesignInvestigationTier,
