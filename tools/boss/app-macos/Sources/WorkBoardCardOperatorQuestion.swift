@@ -1,9 +1,14 @@
 import SwiftUI
 
 // ===========================================================================
-// The inline question on a Doing ▸ Queued card: what a blocked
-// worker asked the user, a "Why?" disclosure with the full detail, and
-// two buttons — Yes / No, or the names the engine gave the two actions — or
+// The inline question on a Doing ▸ Queued card: a short summary of what a
+// blocked worker asked the user — the one-line question and, for a per-item
+// question, each item's headline — plus the answer buttons, with the
+// recommended option marked. Everything longer (the explanation, what each
+// answer does, the recommendation, evidence) is in the full-question sheet the
+// card's "Details" button, or a tap on the question, opens. The sheet carries
+// the same answer controls, so answering there is the same as on the card.
+// Two buttons — Yes / No, or the names the engine gave the two actions — or
 // one button per option for a multiple-choice question. A per-item question
 // shows each item's choices as visible buttons with the chosen one marked.
 //
@@ -52,7 +57,8 @@ struct WorkBoardCardOperatorQuestion: View, @MainActor Equatable {
 
 /// Shared question controls for the kanban card and Navigator Attention slot.
 /// Closures stay outside any Equatable wrapper so a live-status flip does
-/// not rebuild the buttons.
+/// not rebuild the buttons. Shows the compact summary; "Details" (or a tap on
+/// the question) opens the full question in a sheet.
 struct OperatorQuestionBody: View {
     let question: OperatorQuestionPresentation
     var onAnswer: ((OperatorAnswer) -> Void)? = nil
@@ -60,26 +66,61 @@ struct OperatorQuestionBody: View {
     var onOpenWorkItem: ((String) -> Void)? = nil
 
     @State private var showingDetail = false
+    /// Shared with the sheet so a half-made multi-item selection is the same
+    /// selection in both places.
     @State private var itemAnswers = OperatorItemAnswerState()
+
+    var body: some View {
+        OperatorQuestionContent(
+            question: question,
+            style: .summary,
+            itemAnswers: $itemAnswers,
+            onAnswer: onAnswer,
+            onDismiss: onDismiss,
+            onOpenWorkItem: onOpenWorkItem,
+            onShowDetails: { showingDetail = true }
+        )
+        .sheet(isPresented: $showingDetail) {
+            OperatorQuestionFullView(
+                question: question,
+                itemAnswers: $itemAnswers,
+                onAnswer: onAnswer,
+                onDismiss: {
+                    showingDetail = false
+                    onDismiss?()
+                },
+                onOpenWorkItem: onOpenWorkItem,
+                onClose: { showingDetail = false }
+            )
+        }
+    }
+}
+
+/// The question and its answer controls, at one of two levels of detail. The
+/// card uses `.summary`; the question sheet uses `.full`. Both share the answer
+/// buttons, so an answer means the same wherever it is given.
+struct OperatorQuestionContent: View {
+    enum Style { case summary, full }
+
+    let question: OperatorQuestionPresentation
+    let style: Style
+    @Binding var itemAnswers: OperatorItemAnswerState
+    var onAnswer: ((OperatorAnswer) -> Void)? = nil
+    var onDismiss: (() -> Void)? = nil
+    var onOpenWorkItem: ((String) -> Void)? = nil
+    /// Opens the full question. `nil` in `.full`, which already is it.
+    var onShowDetails: (() -> Void)? = nil
+
+    private var isSummary: Bool { style == .summary }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let subject = question.subject {
                 OperatorQuestionSubjectHeader(subject: subject, onOpenWorkItem: onOpenWorkItem)
             }
-            if let explanation = FindingDecisionExplanation(question.explanation, choices: question.choices) {
-                cardQuestionText
-                FindingDecisionContent(explanation: explanation)
-            } else if let explanation = OperatorQuestionExplanation(question.explanation, optionLabels: question.optionLabels, choices: question.choices) {
-                OperatorQuestionDecisionContent(question: question.text, explanation: explanation)
-            } else {
-                // Three lines inline; the whole text is in the tooltip and the
-                // "Why?" popover. Validation caps a question at 500 characters
-                // so the inline rendering is the common case.
-                cardQuestionText
-            }
+            questionBody
 
-            if let provenance = question.provenance {
+            if isSummary, let provenance = question.provenance {
                 Text(provenance.origin.caption)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -106,6 +147,45 @@ struct OperatorQuestionBody: View {
     }
 
     @ViewBuilder
+    private var questionBody: some View {
+        if isSummary {
+            summaryQuestionText
+        } else if let explanation = FindingDecisionExplanation(question.explanation, choices: question.choices) {
+            fullQuestionText
+            FindingDecisionContent(explanation: explanation)
+        } else if let explanation = OperatorQuestionExplanation(question.explanation, optionLabels: question.optionLabels, choices: question.choices) {
+            OperatorQuestionDecisionContent(question: question.text, explanation: explanation)
+        } else {
+            fullQuestionText
+            if !question.explanation.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Why the worker is asking")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .textCase(.uppercase)
+                    OperatorQuestionMarkdown(markdown: question.explanation)
+                }
+            }
+        }
+    }
+
+    /// The option the question's own recommendation points at, for marking.
+    private var recommendedChoice: String? {
+        FindingDecisionExplanation(question.explanation, choices: question.choices)?.choice
+            ?? OperatorQuestionExplanation(question.explanation, optionLabels: question.optionLabels, choices: question.choices)?
+                .recommendedOption(among: question.choices)
+    }
+
+    private var yesNoLabels: (yes: String, no: String) {
+        (question.optionLabels?.yes ?? "Yes", question.optionLabels?.no ?? "No")
+    }
+
+    private var recommendedYesNo: String? {
+        OperatorQuestionExplanation(question.explanation, optionLabels: question.optionLabels, choices: question.choices)?
+            .recommendedOption(among: [yesNoLabels.yes, yesNoLabels.no])
+    }
+
+    @ViewBuilder
     private var answerControls: some View {
         if !question.choiceItems.isEmpty {
             // Every item shows all of its choices as buttons, with the chosen
@@ -117,7 +197,10 @@ struct OperatorQuestionBody: View {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(question.choiceItems, id: \.id) { item in
                     let itemBlock = VStack(alignment: .leading, spacing: 5) {
-                        OperatorQuestionItemRow(item: item, subject: question.subject, choices: question.choices)
+                        OperatorQuestionItemRow(
+                            item: item, subject: question.subject, choices: question.choices,
+                            compact: isSummary, onShowDetails: onShowDetails
+                        )
                         OperatorQuestionItemChoiceButtons(
                             itemID: item.id,
                             choices: question.choices,
@@ -157,7 +240,7 @@ struct OperatorQuestionBody: View {
                     }
                 }
                 HStack(spacing: 8) {
-                    whyButton
+                    detailsButton
                     dismissButton
                     Spacer(minLength: 0)
                     if showsSubmit {
@@ -173,17 +256,21 @@ struct OperatorQuestionBody: View {
             .disabled(question.answerInFlight)
         } else if question.choices.isEmpty {
             HStack(spacing: 8) {
-                whyButton
+                detailsButton
                 dismissButton
                 Spacer(minLength: 0)
                 // No default action on either button: a stray Return must not
                 // authorize a bypass. A question whose answers are distinct
                 // actions shows the engine's names for them; the answer sent
                 // is still the yes/no the position stands for.
-                Button(question.optionLabels?.yes ?? "Yes") { onAnswer?(.yesNo(true)) }
-                    .accessibilityIdentifier("operator-question-yes")
-                Button(question.optionLabels?.no ?? "No") { onAnswer?(.yesNo(false)) }
-                    .accessibilityIdentifier("operator-question-no")
+                Button { onAnswer?(.yesNo(true)) } label: {
+                    FindingRecommendationLabel(choice: yesNoLabels.yes, recommendedChoice: recommendedYesNo, fillsWidth: false)
+                }
+                .accessibilityIdentifier("operator-question-yes")
+                Button { onAnswer?(.yesNo(false)) } label: {
+                    FindingRecommendationLabel(choice: yesNoLabels.no, recommendedChoice: recommendedYesNo, fillsWidth: false)
+                }
+                .accessibilityIdentifier("operator-question-no")
             }
             .controlSize(.small)
             .disabled(question.answerInFlight)
@@ -192,14 +279,14 @@ struct OperatorQuestionBody: View {
             // string the engine records, so the click is the answer.
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
-                    whyButton
+                    detailsButton
                     dismissButton
                 }
                 ForEach(Array(question.choices.enumerated()), id: \.offset) { index, choice in
                     Button {
                         onAnswer?(.multipleChoice(choice))
                     } label: {
-                        FindingRecommendationLabel(choice: choice, recommendedChoice: FindingDecisionExplanation(question.explanation, choices: question.choices)?.choice)
+                        FindingRecommendationLabel(choice: choice, recommendedChoice: recommendedChoice)
                     }
                     .help(choice)
                     .accessibilityIdentifier("operator-question-choice-\(index)")
@@ -210,11 +297,12 @@ struct OperatorQuestionBody: View {
         }
     }
 
-    /// Card-level prompt. When each finding has its own question, this is
-    /// supporting context and the per-finding label is the headline.
-    private var cardQuestionText: some View {
+    /// Card-level prompt: the one-line question with no markdown syntax showing.
+    /// When each finding has its own question, this is supporting context and
+    /// the per-finding label is the headline. Tapping it opens the full question.
+    private var summaryQuestionText: some View {
         let perFinding = !question.choiceItems.isEmpty
-        return Text(question.text)
+        return Text(OperatorQuestionSummaryText.attributed(question.text))
             .font(perFinding ? .caption : .callout.weight(.medium))
             .foregroundStyle(perFinding ? .secondary : .primary)
             .multilineTextAlignment(.leading)
@@ -222,7 +310,15 @@ struct OperatorQuestionBody: View {
             .truncationMode(.tail)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .help(question.text)
+            .contentShape(Rectangle())
+            .onTapGesture { onShowDetails?() }
+            .help(onShowDetails == nil ? OperatorQuestionSummaryText.plain(question.text) : "Open the full question")
+            .accessibilityIdentifier("operator-question-text")
+    }
+
+    private var fullQuestionText: some View {
+        OperatorQuestionMarkdown(markdown: question.text, fontScale: 14.0 / 13.0)
+            .fontWeight(.medium)
             .accessibilityIdentifier("operator-question-text")
     }
 
@@ -232,91 +328,128 @@ struct OperatorQuestionBody: View {
             .accessibilityIdentifier("operator-question-dismiss")
     }
 
-    private var whyButton: some View {
-        Button("Why?") { showingDetail.toggle() }
-            .buttonStyle(.link)
-            .controlSize(.small)
-            .popover(isPresented: $showingDetail, arrowEdge: .bottom) {
-                OperatorQuestionDetailPopover(question: question)
-            }
-            .accessibilityIdentifier("operator-question-why")
+    @ViewBuilder
+    private var detailsButton: some View {
+        if let onShowDetails {
+            Button("Details") { onShowDetails() }
+                .buttonStyle(.link)
+                .controlSize(.small)
+                .help("Open the full question, what each answer does, and the recommendation")
+                .accessibilityIdentifier("operator-question-details")
+        }
     }
 }
 
-/// Plain context and answer meanings precede all technical evidence. Legacy
-/// explanations remain readable in full; details are expandable, never truncated.
-struct OperatorQuestionDetailPopover: View {
+/// The full question: the whole body rendered as markdown, what each answer
+/// does, the recommendation, and the evidence behind them — with the same
+/// answer controls as the card. Shown in a sheet from the card's "Details".
+/// Plain context and answer meanings precede all technical evidence; nothing
+/// is truncated, and technical details stay expandable.
+struct OperatorQuestionFullView: View {
     let question: OperatorQuestionPresentation
+    @Binding var itemAnswers: OperatorItemAnswerState
+    var onAnswer: ((OperatorAnswer) -> Void)? = nil
+    var onDismiss: (() -> Void)? = nil
+    var onOpenWorkItem: ((String) -> Void)? = nil
+    var onClose: (() -> Void)? = nil
     @State private var showingTechnicalDetails = false
     @State private var showingOriginalQuestion = false
 
-    init(question: OperatorQuestionPresentation, detailsExpanded: Bool = false, originalExpanded: Bool = false) {
+    init(
+        question: OperatorQuestionPresentation,
+        itemAnswers: Binding<OperatorItemAnswerState> = .constant(OperatorItemAnswerState()),
+        detailsExpanded: Bool = false,
+        originalExpanded: Bool = false,
+        onAnswer: ((OperatorAnswer) -> Void)? = nil,
+        onDismiss: (() -> Void)? = nil,
+        onOpenWorkItem: ((String) -> Void)? = nil,
+        onClose: (() -> Void)? = nil
+    ) {
         self.question = question
+        _itemAnswers = itemAnswers
+        self.onAnswer = onAnswer
+        self.onDismiss = onDismiss
+        self.onOpenWorkItem = onOpenWorkItem
+        self.onClose = onClose
         _showingTechnicalDetails = State(initialValue: detailsExpanded)
         _showingOriginalQuestion = State(initialValue: originalExpanded)
     }
 
+    static let size = CGSize(width: 560, height: 640)
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                if let explanation = FindingDecisionExplanation(question.explanation, choices: question.choices) {
-                    section("Question", question.text)
-                    FindingDecisionContent(explanation: explanation)
-                } else if let explanation = OperatorQuestionExplanation(question.explanation, optionLabels: question.optionLabels, choices: question.choices) {
-                    OperatorQuestionDecisionContent(question: question.text, explanation: explanation)
-                } else {
-                    section("Question", question.text)
-                    if !question.explanation.isEmpty {
-                        section("Why the worker is asking", question.explanation)
-                    }
+        VStack(spacing: 0) {
+            if let onClose {
+                HStack {
+                    Text("Question")
+                        .font(.headline)
+                    Spacer(minLength: 0)
+                    Button("Done", action: onClose)
+                        .keyboardShortcut(.cancelAction)
+                        .accessibilityIdentifier("operator-question-close")
                 }
-                if let provenance = question.provenance {
-                    section(provenance.origin.caption, provenance.decisionSummary ?? "No coordinator summary recorded.")
-                    if let original = provenance.originalQuestion {
-                        DisclosureGroup("Worker's original question", isExpanded: $showingOriginalQuestion) {
-                            VStack(alignment: .leading, spacing: 10) {
-                                section("Question", original.text)
-                                section("Explanation", original.explanation)
-                                if let summary = original.runSummary {
-                                    section("Run summary", summary)
-                                }
-                            }
-                        }
-                        .accessibilityIdentifier("operator-question-original")
-                    }
-                }
-                DisclosureGroup("Details", isExpanded: $showingTechnicalDetails) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        if let details = OperatorQuestionExplanation(question.explanation, optionLabels: question.optionLabels, choices: question.choices)?.details {
-                            section("Technical details", details)
-                        }
-                        if let proposed = question.prerequisiteTask {
-                            if proposed.existing {
-                                section("Existing task", proposed.name)
-                                if let pullRequest = proposed.pullRequest, !pullRequest.isEmpty {
-                                    section("Pull request", pullRequest)
-                                }
-                            } else {
-                                section("Proposed task", proposed.name)
-                                section("Proposed brief", proposed.brief)
-                            }
-                        }
-                        if let summary = question.runSummary {
-                            section("Run summary", summary)
-                        } else if question.provenance?.origin != .raisedByCoordinator {
-                            section("Run summary", "No run summary recorded.")
-                        }
-                    }
-                }
-                if let asked = Self.askedLabel(question.askedAt) {
-                    section("Asked", asked)
-                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                Divider()
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(12)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    OperatorQuestionContent(
+                        question: question,
+                        style: .full,
+                        itemAnswers: $itemAnswers,
+                        onAnswer: onAnswer,
+                        onDismiss: onDismiss,
+                        onOpenWorkItem: onOpenWorkItem
+                    )
+                    if let provenance = question.provenance {
+                        section(provenance.origin.caption, provenance.decisionSummary ?? "No coordinator summary recorded.")
+                        if let original = provenance.originalQuestion {
+                            DisclosureGroup("Worker's original question", isExpanded: $showingOriginalQuestion) {
+                                VStack(alignment: .leading, spacing: 10) {
+                                    section("Question", original.text)
+                                    section("Explanation", original.explanation)
+                                    if let summary = original.runSummary {
+                                        section("Run summary", summary)
+                                    }
+                                }
+                            }
+                            .accessibilityIdentifier("operator-question-original")
+                        }
+                    }
+                    DisclosureGroup("Details", isExpanded: $showingTechnicalDetails) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            if let details = OperatorQuestionExplanation(question.explanation, optionLabels: question.optionLabels, choices: question.choices)?.details {
+                                section("Technical details", details)
+                            }
+                            if let proposed = question.prerequisiteTask {
+                                if proposed.existing {
+                                    section("Existing task", proposed.name)
+                                    if let pullRequest = proposed.pullRequest, !pullRequest.isEmpty {
+                                        section("Pull request", pullRequest)
+                                    }
+                                } else {
+                                    section("Proposed task", proposed.name)
+                                    section("Proposed brief", proposed.brief)
+                                }
+                            }
+                            if let summary = question.runSummary {
+                                section("Run summary", summary)
+                            } else if question.provenance?.origin != .raisedByCoordinator {
+                                section("Run summary", "No run summary recorded.")
+                            }
+                        }
+                    }
+                    if let asked = Self.askedLabel(question.askedAt) {
+                        section("Asked", asked)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(16)
+            }
         }
-        .frame(width: 340)
-        .frame(maxHeight: 520)
+        .frame(width: Self.size.width)
+        .frame(minHeight: 320, maxHeight: Self.size.height)
     }
 
     static func askedLabel(_ raw: String) -> String? {
@@ -324,6 +457,7 @@ struct OperatorQuestionDetailPopover: View {
         return "\(absolute) (\(AutomationTime.relative(raw, now: Date())))"
     }
 
+    /// Verbatim technical text: evidence and logs are not interpreted as markdown.
     private func section(_ title: String, _ body: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title)

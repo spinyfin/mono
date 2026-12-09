@@ -54,7 +54,7 @@ final class FindingDecisionRenderTests: XCTestCase {
         XCTAssertNotEqual(plain, highlighted, "The recommended button must have a visible highlight and badge")
         let before = try render(WorkBoardCardOperatorQuestion(slice: .init(presentation: BossOperatorQuestionCapture.scopeExampleQuestion(after: false))))
         let after = try render(WorkBoardCardOperatorQuestion(slice: .init(presentation: BossOperatorQuestionCapture.scopeExampleQuestion(after: true))))
-        XCTAssertNotEqual(before, after, "The full five-part explanation must render inline")
+        XCTAssertNotEqual(before, after, "The recommended option must be marked on the card")
     }
 
     func testPreparingNoteKeepsAnswerControls() throws {
@@ -83,7 +83,7 @@ final class FindingDecisionRenderTests: XCTestCase {
             )
             XCTAssertNotNil(
                 findIdentifier("operator-question-text", in: host),
-                "The confirmation headline must stay visible above the five-part explanation"
+                "The confirmation headline must stay visible on the card"
             )
         }
     }
@@ -206,6 +206,98 @@ final class FindingDecisionRenderTests: XCTestCase {
                 "The preparing note must be absent by default when preparing is omitted"
             )
         }
+    }
+
+    // MARK: Card summary and full-question view
+
+    func testSummaryTextNeverShowsMarkdownSyntax() {
+        let raw = "- **Ended-request early return hiding other states (high):** the `retry` path skips cleanup"
+        let plain = OperatorQuestionSummaryText.plain(raw)
+        XCTAssertEqual(plain, "Ended-request early return hiding other states (high): the retry path skips cleanup")
+        for marker in ["**", "`", "- "] {
+            XCTAssertFalse(plain.contains(marker), "summary must not contain \(marker)")
+        }
+        XCTAssertEqual(OperatorQuestionSummaryText.plain("## Heading\n> quoted\n1. first"), "Heading quoted first")
+        XCTAssertEqual(OperatorQuestionSummaryText.plain("Keep this out of the PR?"), "Keep this out of the PR?")
+        let bold = OperatorQuestionSummaryText.attributed("Is **this** done?")
+        XCTAssertTrue(bold.runs.contains { $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true })
+    }
+
+    func testRecommendedOptionIsTheOneTheRecommendationNames() throws {
+        func explanation(_ recommendation: String) throws -> OperatorQuestionExplanation {
+            try XCTUnwrap(OperatorQuestionExplanation(
+                "Context:\nC.\nYes:\nA.\nNo:\nB.\nRecommendation:\n\(recommendation)"
+            ))
+        }
+        XCTAssertEqual(try explanation("I recommend Yes because it avoids duplicates.").recommendedOption(among: ["Yes", "No"]), "Yes")
+        XCTAssertEqual(try explanation("No, keep it blocked.").recommendedOption(among: ["Yes", "No"]), "No")
+        XCTAssertNil(try explanation("Nothing here names an option.").recommendedOption(among: ["Yes", "No"]))
+        XCTAssertNil(try explanation("Yesterday it worked.").recommendedOption(among: ["Yes", "No"]))
+        XCTAssertEqual(
+            try explanation("I recommend Bypass limit because it is one unit.").recommendedOption(among: ["Split", "Bypass limit"]),
+            "Bypass limit"
+        )
+    }
+
+    /// The card shows the question and buttons only: a very long explanation
+    /// must not make it taller.
+    func testCardIgnoresTheLengthOfTheExplanation() {
+        func height(_ presentation: OperatorQuestionPresentation) -> CGFloat {
+            let host = NSHostingView(rootView: WorkBoardCardOperatorQuestion(slice: .init(presentation: presentation)).frame(width: 300))
+            host.frame = NSRect(x: 0, y: 0, width: 300, height: 10)
+            host.layoutSubtreeIfNeeded()
+            return host.fittingSize.height
+        }
+        var short = BossOperatorQuestionCapture.confirmationExampleQuestion(after: false)
+        short.explanation = "A short explanation."
+        var long = short
+        long.explanation = String(repeating: "Another paragraph of explanation. ", count: 80)
+        XCTAssertEqual(height(short), height(long), accuracy: 0.5)
+        var scope = BossOperatorQuestionCapture.scopeExampleQuestion(after: false)
+        scope.choiceItems = scope.choiceItems.map {
+            var item = $0
+            item.detail = "Short."
+            item.evidence = "Short."
+            return item
+        }
+        var longScope = scope
+        longScope.choiceItems = scope.choiceItems.map {
+            var item = $0
+            item.detail = String(repeating: "More detail. ", count: 200)
+            item.evidence = String(repeating: "More evidence. ", count: 200)
+            return item
+        }
+        XCTAssertEqual(height(scope), height(longScope), accuracy: 0.5)
+    }
+
+    func testCardOffersDetailsAndKeepsAnswerControls() {
+        withAccessibilityTree {
+            let host = hosted(
+                WorkBoardCardOperatorQuestion(
+                    slice: .init(presentation: BossOperatorQuestionCapture.confirmationExampleQuestion(after: true))
+                ),
+                size: CGSize(width: 460, height: 600)
+            )
+            XCTAssertNotNil(findIdentifier("operator-question-details", in: host))
+            XCTAssertNotNil(findIdentifier("operator-question-choice-0", in: host))
+        }
+    }
+
+    func testFullViewShowsTheBodyAndTheSameAnswerButtons() throws {
+        let presentation = BossOperatorQuestionCapture.confirmationExampleQuestion(after: true)
+        withAccessibilityTree {
+            let host = hosted(
+                OperatorQuestionFullView(question: presentation, onClose: {}),
+                size: CGSize(width: 560, height: 1200)
+            )
+            XCTAssertNotNil(findIdentifier("operator-question-close", in: host))
+            XCTAssertNotNil(findIdentifier("operator-question-choice-0", in: host),
+                            "answering must be possible from the full-question window")
+            XCTAssertNil(findIdentifier("operator-question-details", in: host))
+        }
+        let summary = try render(WorkBoardCardOperatorQuestion(slice: .init(presentation: presentation)))
+        let full = try render(OperatorQuestionFullView(question: presentation))
+        XCTAssertNotEqual(summary, full)
     }
 
     private func render<V: View>(_ view: V) throws -> Data {

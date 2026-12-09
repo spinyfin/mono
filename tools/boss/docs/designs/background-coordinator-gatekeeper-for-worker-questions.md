@@ -125,7 +125,7 @@ Worker run
    └─────────────┬──────────────────────────────────────┬─────────────────┘
                  ▼                                      ▼
    Kanban Needs Attention / Navigator       Gatekeeper Digest (toolbar + window
-   (rewritten card + "Why?" provenance)     + boss gatekeeper digest CLI)
+   (rewritten card + "Details" provenance)     + boss gatekeeper digest CLI)
 ```
 
 ### 1. Routing, state machine, and fail-open guarantees
@@ -272,7 +272,7 @@ When the background coordinator concludes a decision genuinely requires the huma
 3. **What each button does (`Yes:` / `No:` or per-choice `<Option label>:` lines + `Recommendation:`):** `OperatorQuestionExplanation` is extended so `multiple_choice` cards carry explicit per-button consequence lines alongside binary `Yes:` / `No:` lines, rendered inline above the buttons by `OperatorQuestionDecisionContent`.
 4. **Bound action preservation:** When forwarding a question that already carries validated `--on-answer` bindings or `ChoiceDisposition` values, `forward` may rewrite `text` and `explanation` only; option keys and bound actions stay immutable unless `raise-card` replaces the question on a non-bound item.
 
-`open_operator_questions` projects an optional `provenance` object onto `OperatorQuestion` (`gatekeeper_event_id`, `origin`: `rewritten | raised_by_coordinator | passthrough_unavailable | passthrough_timeout | passthrough_loop_cap`, `decision_summary`, and `original_question`: `{ text, explanation, run_summary }`). Inline on Kanban (`WorkBoardCardOperatorQuestion`) and Navigator (`WorkNavigatorAttention`), the card shows a quiet provenance caption (`Rewritten by coordinator`, `Raised by coordinator`, or `Direct from worker · coordinator unavailable`); inside the `"Why?"` popover (`OperatorQuestionDetailPopover`), a collapsible **"Worker's original question"** disclosure preserves the worker's verbatim text and run summary.
+`open_operator_questions` projects an optional `provenance` object onto `OperatorQuestion` (`gatekeeper_event_id`, `origin`: `rewritten | raised_by_coordinator | passthrough_unavailable | passthrough_timeout | passthrough_loop_cap`, `decision_summary`, and `original_question`: `{ text, explanation, run_summary }`). Inline on Kanban (`WorkBoardCardOperatorQuestion`) and Navigator (`WorkNavigatorAttention`), the card shows a quiet provenance caption (`Rewritten by coordinator`, `Raised by coordinator`, or `Direct from worker · coordinator unavailable`); inside the full-question sheet opened by "Details" (`OperatorQuestionFullView`), a collapsible **"Worker's original question"** disclosure preserves the worker's verbatim text and run summary.
 
 #### Cross-item problems: confirmed on prerequisite chore cards
 

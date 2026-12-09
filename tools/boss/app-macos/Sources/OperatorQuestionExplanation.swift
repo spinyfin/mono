@@ -21,6 +21,25 @@ struct OperatorQuestionExplanation: Equatable {
     }
     var consequences: [Consequence] = []
 
+    /// The option the recommendation names, when it opens with one of `labels`
+    /// ("Yes, to avoid duplicates." / "I recommend Bypass limit because …").
+    /// `nil` when it names none, so the card marks nothing rather than guessing.
+    func recommendedOption(among labels: [String]) -> String? {
+        var text = recommendation.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "**", with: "")
+        for lead in ["I recommend ", "Recommend: ", "Recommended: "] where text.lowercased().hasPrefix(lead.lowercased()) {
+            text = String(text.dropFirst(lead.count))
+        }
+        let lowered = text.lowercased()
+        let matches = labels.filter { label in
+            let needle = label.lowercased()
+            guard !needle.isEmpty, lowered.hasPrefix(needle) else { return false }
+            let next = lowered.dropFirst(needle.count).first
+            return next.map { !$0.isLetter && !$0.isNumber } ?? true
+        }
+        return matches.max { $0.count < $1.count }
+    }
+
     private static let choiceHeadings = ["Context:", "Recommendation:", "Details:"]
 
     /// `optionLabels` are the names the engine sent for a two-path question.

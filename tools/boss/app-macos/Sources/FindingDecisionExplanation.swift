@@ -53,11 +53,11 @@ struct FindingDecisionContent: View {
             ForEach(Array(explanation.parts.enumerated()), id: \.offset) { index, text in
                 VStack(alignment: .leading, spacing: 2) {
                     Text(FindingDecisionExplanation.headings[index]).bold()
-                    Text(text)
+                    OperatorQuestionMarkdown(markdown: text)
                 }
             }
             Text("Recommendation: \(explanation.choice)").bold()
-            Text(explanation.reason)
+            OperatorQuestionMarkdown(markdown: explanation.reason)
             if let details = explanation.details, !details.isEmpty {
                 DisclosureGroup("Technical details") {
                     Text(details).foregroundStyle(.secondary)
@@ -73,17 +73,33 @@ struct FindingDecisionContent: View {
 struct FindingRecommendationLabel: View {
     let choice: String
     let recommendedChoice: String?
+    /// Stretch to the container (a stacked choice button) or hug the label (a
+    /// button in a row).
+    var fillsWidth = true
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(choice)
-            if recommendedChoice == choice {
-                Label("Recommended", systemImage: "star.fill")
-                    .font(.caption.bold()).foregroundStyle(Color.accentColor)
+        if fillsWidth {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(choice)
+                if recommendedChoice == choice {
+                    Label("Recommended", systemImage: "star.fill")
+                        .font(.caption.bold()).foregroundStyle(Color.accentColor)
+                }
+            }
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            // A button in a row: a star marks the recommendation without
+            // making this button taller than its neighbour.
+            HStack(spacing: 3) {
+                if recommendedChoice == choice {
+                    Image(systemName: "star.fill")
+                        .foregroundStyle(Color.accentColor)
+                        .accessibilityLabel("Recommended")
+                }
+                Text(choice)
             }
         }
-        .multilineTextAlignment(.leading)
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

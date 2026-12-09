@@ -69,9 +69,9 @@ final class OperatorQuestionCardRenderTests: XCTestCase {
     func testPopoverRendersRunSummarySeparatelyFromExplanation() throws {
         var question = presentation()
         question.runSummary = "Prepared migration changes and stopped for authorization."
-        let first = try renderView(OperatorQuestionDetailPopover(question: question, detailsExpanded: true), size: CGSize(width: 340, height: 520))
+        let first = try renderView(OperatorQuestionFullView(question: question, detailsExpanded: true), size: CGSize(width: 560, height: 640))
         question.runSummary = "Validated the migration; all checks passed before asking."
-        let second = try renderView(OperatorQuestionDetailPopover(question: question, detailsExpanded: true), size: CGSize(width: 340, height: 520))
+        let second = try renderView(OperatorQuestionFullView(question: question, detailsExpanded: true), size: CGSize(width: 560, height: 640))
         XCTAssertFalse(isUniformlyBlank(first), "The popover must render visible content")
         XCTAssertNotEqual(
             first.representation(using: .png, properties: [:]),
@@ -82,12 +82,12 @@ final class OperatorQuestionCardRenderTests: XCTestCase {
 
     func testPopoverShowsTheProposedPrerequisiteTask() throws {
         var question = presentation()
-        let plain = try renderView(OperatorQuestionDetailPopover(question: question, detailsExpanded: true), size: CGSize(width: 340, height: 520))
+        let plain = try renderView(OperatorQuestionFullView(question: question, detailsExpanded: true), size: CGSize(width: 560, height: 640))
         question.prerequisiteTask = PrerequisiteTaskProposal(
             name: "Fix the retention-cleanup fixture race",
             brief: "The shared fixture races retention cleanup. Fix it on main."
         )
-        let proposed = try renderView(OperatorQuestionDetailPopover(question: question, detailsExpanded: true), size: CGSize(width: 340, height: 520))
+        let proposed = try renderView(OperatorQuestionFullView(question: question, detailsExpanded: true), size: CGSize(width: 560, height: 640))
         XCTAssertFalse(isUniformlyBlank(proposed), "The popover must render visible content")
         XCTAssertNotEqual(
             plain.representation(using: .png, properties: [:]),
@@ -98,13 +98,13 @@ final class OperatorQuestionCardRenderTests: XCTestCase {
 
     func testPopoverCollapsesTechnicalContentByDefault() throws {
         var question = presentation()
-        let plain = try renderView(OperatorQuestionDetailPopover(question: question), size: CGSize(width: 340, height: 520))
+        let plain = try renderView(OperatorQuestionFullView(question: question), size: CGSize(width: 560, height: 640))
         question.runSummary = "Technical run summary that must remain reachable."
         question.prerequisiteTask = PrerequisiteTaskProposal(name: "Prerequisite", brief: "Technical task brief.")
-        let collapsed = try renderView(OperatorQuestionDetailPopover(question: question), size: CGSize(width: 340, height: 520))
+        let collapsed = try renderView(OperatorQuestionFullView(question: question), size: CGSize(width: 560, height: 640))
         let expanded = try renderView(
-            OperatorQuestionDetailPopover(question: question, detailsExpanded: true),
-            size: CGSize(width: 340, height: 520)
+            OperatorQuestionFullView(question: question, detailsExpanded: true),
+            size: CGSize(width: 560, height: 640)
         )
         XCTAssertFalse(isUniformlyBlank(collapsed))
         XCTAssertEqual(plain.representation(using: .png, properties: [:]), collapsed.representation(using: .png, properties: [:]))
@@ -115,20 +115,25 @@ final class OperatorQuestionCardRenderTests: XCTestCase {
         let explanation = "Context:\nEdits can be lost.\nYes:\nResend unsent edits. Small change.\nNo:\nWork stays blocked. Bigger change.\nRecommendation:\nYes, to avoid duplicates.\nDetails:\n"
         let first = presentation(explanation: explanation + "First technical evidence.")
         let second = presentation(explanation: explanation + "Different technical evidence.")
-        let size = CGSize(width: 340, height: 520)
-        let collapsed = try renderView(OperatorQuestionDetailPopover(question: first), size: size)
-        let otherCollapsed = try renderView(OperatorQuestionDetailPopover(question: second), size: size)
-        let expanded = try renderView(OperatorQuestionDetailPopover(question: first, detailsExpanded: true), size: size)
-        let otherExpanded = try renderView(OperatorQuestionDetailPopover(question: second, detailsExpanded: true), size: size)
+        let size = CGSize(width: 560, height: 640)
+        let collapsed = try renderView(OperatorQuestionFullView(question: first), size: size)
+        let otherCollapsed = try renderView(OperatorQuestionFullView(question: second), size: size)
+        let expanded = try renderView(OperatorQuestionFullView(question: first, detailsExpanded: true), size: size)
+        let otherExpanded = try renderView(OperatorQuestionFullView(question: second, detailsExpanded: true), size: size)
         XCTAssertFalse(isUniformlyBlank(collapsed))
         XCTAssertEqual(collapsed.representation(using: .png, properties: [:]), otherCollapsed.representation(using: .png, properties: [:]))
         XCTAssertNotEqual(expanded.representation(using: .png, properties: [:]), otherExpanded.representation(using: .png, properties: [:]))
 
         let changedAnswer = presentation(explanation: explanation.replacingOccurrences(of: "Resend unsent edits.", with: "Ask you to check each edit."))
         XCTAssertNotEqual(
+            try renderView(OperatorQuestionFullView(question: first), size: size).representation(using: .png, properties: [:]),
+            try renderView(OperatorQuestionFullView(question: changedAnswer), size: size).representation(using: .png, properties: [:]),
+            "The full question must display what each answer does before Details is opened"
+        )
+        XCTAssertEqual(
             try render(first).representation(using: .png, properties: [:]),
             try render(changedAnswer).representation(using: .png, properties: [:]),
-            "The card must display the answer meaning before Details is opened"
+            "The card shows only the summary, so the answer meanings must not change it"
         )
     }
 
@@ -155,7 +160,7 @@ final class OperatorQuestionCardRenderTests: XCTestCase {
         XCTAssertNil(OperatorQuestionProvenance.parse(["origin": "future_origin", "gatekeeper_event_id": "event"]))
     }
 
-    func testChoiceConsequencesParseInButtonOrderAndRenderInline() throws {
+    func testChoiceConsequencesParseInButtonOrderAndRenderInFullQuestion() throws {
         let choices = ["Renew token", "Use another host"]
         let text = "Context:\nBuilds are blocked.\nRenew token:\nResume builds on this host.\nUse another host:\nMove waiting builds to the spare.\nRecommendation:\nRenew the token.\nDetails:\nRenew token:\nVerbatim evidence."
         let explanation = try XCTUnwrap(OperatorQuestionExplanation(text, choices: choices))
@@ -169,8 +174,13 @@ final class OperatorQuestionCardRenderTests: XCTestCase {
         first.choices = choices
         var second = presentation(explanation: text.replacingOccurrences(of: "Resume builds on this host.", with: "Resume all waiting builds after renewing credentials."))
         second.choices = choices
-        XCTAssertNotEqual(try render(first).representation(using: .png, properties: [:]),
-                          try render(second).representation(using: .png, properties: [:]))
+        let size = CGSize(width: 560, height: 640)
+        XCTAssertNotEqual(try renderView(OperatorQuestionFullView(question: first), size: size).representation(using: .png, properties: [:]),
+                          try renderView(OperatorQuestionFullView(question: second), size: size).representation(using: .png, properties: [:]),
+                          "The full question must show each answer's consequence")
+        XCTAssertEqual(try render(first).representation(using: .png, properties: [:]),
+                       try render(second).representation(using: .png, properties: [:]),
+                       "The card shows only the summary")
     }
 
     func testProvenanceCaptionAndOriginalDisclosureRenderIndependently() throws {
@@ -182,8 +192,8 @@ final class OperatorQuestionCardRenderTests: XCTestCase {
         var second = first
         second.provenance?.originalQuestion = .init(text: "Different original question", explanation: "Different evidence", runSummary: "Different run")
         func popover(_ question: OperatorQuestionPresentation, expanded: Bool) throws -> Data? {
-            try renderView(OperatorQuestionDetailPopover(question: question, originalExpanded: expanded),
-                           size: CGSize(width: 340, height: 520)).representation(using: .png, properties: [:])
+            try renderView(OperatorQuestionFullView(question: question, originalExpanded: expanded),
+                           size: CGSize(width: 560, height: 640)).representation(using: .png, properties: [:])
         }
         XCTAssertEqual(try popover(first, expanded: false), try popover(second, expanded: false))
         XCTAssertNotEqual(try popover(first, expanded: true), try popover(second, expanded: true))
@@ -283,8 +293,8 @@ final class OperatorQuestionCardRenderTests: XCTestCase {
         guard one > 0 else {
             throw XCTSkip("host did not lay the view out; offscreen SwiftUI sizing unavailable")
         }
-        // Each extra item adds its summary, file and three choice rows.
-        XCTAssertGreaterThan(three, one + 2 * 90, "every item must show its own set of choice buttons")
+        // Each extra item adds its headline and three choice rows.
+        XCTAssertGreaterThan(three, one + 2 * 60, "every item must show its own set of choice buttons")
     }
 
     func testSelectedChoiceIsDrawnDifferentlyFromUnselected() throws {

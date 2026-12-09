@@ -1,14 +1,15 @@
 import SwiftUI
 
-/// Shared by the card and its Why popover so both put the decision first.
+/// The full decision text, shown in the question window. Each section's body
+/// is rendered as markdown; the card shows only the question headline.
 struct OperatorQuestionDecisionContent: View {
     let question: String
     let explanation: OperatorQuestionExplanation
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(explanation.context)
-            Text(question)
+        VStack(alignment: .leading, spacing: 8) {
+            OperatorQuestionMarkdown(markdown: explanation.context)
+            OperatorQuestionMarkdown(markdown: question, fontScale: 13.0 / 13.0)
                 .fontWeight(.medium)
                 .accessibilityIdentifier("operator-question-text")
             if let yes = explanation.yes { labeled(explanation.yesLabel, yes) }
@@ -25,6 +26,9 @@ struct OperatorQuestionDecisionContent: View {
     }
 
     private func labeled(_ label: String, _ text: String) -> some View {
-        Text("\(Text("\(label): ").bold())\(text)")
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label).bold()
+            OperatorQuestionMarkdown(markdown: text)
+        }
     }
 }

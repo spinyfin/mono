@@ -5,7 +5,7 @@ import Foundation
 /// wire). `nil` on `WorkTask` once the question is answered or withdrawn.
 ///
 /// The card renders `text` with labeled decision context from `explanation`;
-/// technical details stay in the "Why?" popover. `askedAt` orders awaiting-answer
+/// technical details stay in the full-question sheet. `askedAt` orders awaiting-answer
 /// cards at the top of the Doing column's Queued section.
 struct OperatorQuestion: Hashable {
     /// How the user answers. Mirrors `OperatorAnswerType`. The yes/no and
@@ -40,7 +40,7 @@ struct OperatorQuestion: Hashable {
     var runSummary: String? = nil
     /// The proposed or existing task, present when `answerType` is
     /// `.createPrerequisiteTask` or `.linkPrerequisiteTask`. The card
-    /// shows it behind "Why?".
+    /// shows it behind "Details".
     var prerequisiteTask: PrerequisiteTaskProposal? = nil
     /// The options of a `.multipleChoice` or `.perItemChoice` question, in
     /// the engine's order; empty for every other answer type.
@@ -85,7 +85,7 @@ struct OperatorQuestion: Hashable {
         else { return nil }
         var prerequisiteTask: PrerequisiteTaskProposal? = nil
         if answerType == .createPrerequisiteTask {
-            // A proposal with nothing to show behind "Why?" cannot be
+            // A proposal with nothing to show behind "Details" cannot be
             // displayed; fall back to the plain blocked card.
             guard let name = answerTypeDict["name"] as? String,
                   let brief = answerTypeDict["brief"] as? String
@@ -314,7 +314,7 @@ enum OperatorAnswer: Equatable {
 struct OperatorQuestionPresentation: Equatable {
     let questionID: String
     let text: String
-    let explanation: String
+    var explanation: String
     let askedAt: String
     /// `true` while an answer for this question is awaiting the engine's
     /// reply; both buttons are disabled so a double click cannot send twice.
