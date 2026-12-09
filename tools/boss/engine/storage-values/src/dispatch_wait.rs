@@ -80,8 +80,8 @@ pub const DISPATCH_WAIT_REASON_NOT_BEFORE: &str = "not_before";
 
 /// Provider quota reset gates dispatch without consuming a retry.
 pub const DISPATCH_WAIT_REASON_DRIVER_QUOTA: &str = "driver_quota";
-/// A driver's CLI refused admission (an unsupported or unusable CLI build), so
-/// every driver the item may use is held. Independent of
+/// A driver's CLI refused to admit a launch (sign-in, policy, or version
+/// refusal), so every driver the item may use is held. Independent of
 /// [`DISPATCH_WAIT_REASON_DRIVER_QUOTA`]: it clears when the CLI is admitted
 /// again, not at a quota reset time.
 pub const DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION: &str = "driver_cli_admission";

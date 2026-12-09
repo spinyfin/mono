@@ -344,6 +344,19 @@ fn runtime_dispatch_hold_is_rendered_in_the_engine_status() {
     quota_runtime.dispatch_wait_label = Some("Provider quota exhausted".into());
     let quota = resolve(&tasks[0], Some(&quota_runtime));
     assert!(quota.detail.contains("Wait for provider quota"));
+    let mut admission_runtime = runtime.clone();
+    admission_runtime.dispatch_wait_reason = Some("driver_cli_admission".into());
+    admission_runtime.dispatch_wait_label = Some("Waiting for claude CLI admission: sign-in required".into());
+    let admission = resolve(&tasks[0], Some(&admission_runtime));
+    assert_eq!(admission.summary, "Merge: AI review has not started");
+    assert!(admission.detail.contains("sign-in required"), "{}", admission.detail);
+    assert!(
+        admission
+            .detail
+            .contains("Wait for the driver's CLI to be admitted again"),
+        "{}",
+        admission.detail
+    );
 }
 
 #[test]

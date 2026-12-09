@@ -855,7 +855,9 @@ pub(crate) fn park_allocation(conn: &Connection, id: &str, wait: &DriverAllocati
     if wait.deadline_rolls()
         && current_source.as_deref() == Some(source)
         && let Some(existing) = current_until.as_deref()
-        && existing.parse::<i64>().is_ok_and(|e| e > now)
+        && existing
+            .parse::<i64>()
+            .is_ok_and(|e| e > now && e <= wait.until_epoch_s)
     {
         until = existing.to_owned();
     }

@@ -97,11 +97,11 @@ pub(crate) fn format_reviewer_driver_park_reason(
     // An admission-only park deliberately omits the recheck time: it moves
     // every evaluation, and a changing label would rewrite the batch each pass.
     let tail = match cause {
-        ParkCause::Quota => format!("quota reset or retry at {until}"),
-        ParkCause::Admission => "CLI admission pending".to_owned(),
-        ParkCause::Mixed => format!("quota reset or retry at {until}; CLI admission pending"),
+        ParkCause::Quota => format!("; quota reset or retry at {until}"),
+        ParkCause::Admission => ADMISSION_PARK_SUFFIX.to_owned(),
+        ParkCause::Mixed => format!("; quota reset or retry at {until}{ADMISSION_PARK_SUFFIX}"),
     };
-    format!("waiting for reviewer driver: {}; {tail}", parts.join("; "))
+    format!("waiting for reviewer driver: {}{tail}", parts.join("; "))
 }
 
 /// Why a review batch's members cannot start.
@@ -125,13 +125,17 @@ impl ParkCause {
     }
 }
 
-/// Marker the park reason carries when CLI admission is part of the cause.
-const ADMISSION_PARK_MARKER: &str = "CLI admission";
+/// Suffix appended to a parked batch's reason when CLI admission is part of
+/// the cause. Provider-supplied quota refusal messages appear before the
+/// structured `; <tail>` suffix, so suffix matching cannot be spoofed by free
+/// text in a quota refusal.
+const ADMISSION_PARK_SUFFIX: &str = "; CLI admission pending";
 
 /// The wait code a parked batch's stored reason belongs to. The reason is the
-/// only thing the card queries read, so the cause travels in its text.
+/// only thing the card queries read, so the cause travels in its structured
+/// suffix.
 pub(crate) fn parked_wait_code(reason: &str) -> &'static str {
-    if reason.contains(ADMISSION_PARK_MARKER) {
+    if reason.ends_with(ADMISSION_PARK_SUFFIX) {
         DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION
     } else {
         DISPATCH_WAIT_REASON_DRIVER_QUOTA
@@ -252,9 +256,11 @@ pub(crate) fn park_batch_for_waits_in_tx(
     let Some(mut plan) = combine_driver_refusals(&entries, waits) else {
         return Ok(None);
     };
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
     if plan.cause == ParkCause::Admission
         && let Some(existing) = batch.quota_parked_until
-        && existing > boss_engine_utils::epoch_time::now_epoch_secs()
+        && existing > now
+        && existing <= plan.until
     {
         plan.until = existing;
     }
