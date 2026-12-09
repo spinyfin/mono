@@ -305,19 +305,6 @@ struct Dispatch {
 
 pub use isolation::{LEGACY_PID_PATH, LEGACY_SOCKET_PATH, default_pid_path, default_socket_path};
 
-/// Shared HTTP client for the GitHub OAuth device flow. Installs the rustls
-/// ring crypto provider lazily (the first TLS handshake panics otherwise,
-/// mirroring `live_status::http_client`) and applies a per-request timeout —
-/// the device-flow poll loop manages its own cadence, so this only bounds an
-/// individual round-trip, never the overall flow.
-fn github_oauth_http_client() -> reqwest::Client {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .expect("reqwest::Client build should not fail with default config")
-}
-
 /// Milliseconds since the Unix epoch, used to seed [`ServerState::boot_id`].
 /// Saturates rather than panics on a clock set before 1970 — an id
 /// collision on a broken clock is not this function's problem to solve.
@@ -1824,7 +1811,7 @@ impl ServerState {
         // Backed by the OS keychain; the forwarder spawned in `serve` restores
         // any persisted token at boot and pushes state transitions to the app.
         let (github_auth_controller, _github_auth_rx) = GitHubAuthController::with_store(
-            DeviceFlow::production(github_oauth_http_client()),
+            DeviceFlow::production(github_auth::github_oauth_http_client()),
             Arc::new(KeychainTokenStore::new()),
         );
         let github_auth_for_state = Arc::new(github_auth_controller);

@@ -494,11 +494,11 @@ final class CoordinatorChatFollowTests: XCTestCase {
                               styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         window.contentView = host
         defer { window.contentView = nil }
-        settle(host, legacyScrollers: true)
+        settleRenderedTranscript(host)
         let scroll = try XCTUnwrap(CoordinatorChatFollowFixture.findScroll(in: host))
         for width: CGFloat in [560, 420, 640, 520] {
             window.setContentSize(NSSize(width: width, height: 700))
-            settle(host, legacyScrollers: true)
+            settleRenderedTranscript(host)
             assertAtBottom(scroll)
             if selectBeforeStreaming {
                 XCTAssertNoThrow(try BossMarkdownLayoutCapture.selectText(in: window), "Visible table at width \(width)")
@@ -514,7 +514,7 @@ final class CoordinatorChatFollowTests: XCTestCase {
             )))
             if index > 0 { reply += delta }
             window.setContentSize(NSSize(width: index.isMultiple(of: 2) ? 560 : 520, height: 700))
-            settle(host, legacyScrollers: true)
+            settleRenderedTranscript(host)
         }
         model.apply(CoordinatorChatTopicEvent(generation: "fixture-gen-1", update: .item(
             CoordinatorChatItem(id: "streamed-table", seq: 112, updatedSeq: 112, tsMs: 0,
@@ -522,16 +522,35 @@ final class CoordinatorChatFollowTests: XCTestCase {
                     role: .coordinator, text: reply, clientMessageId: nil, messageId: nil, sender: nil
                 )))
         )))
-        settle(host, legacyScrollers: true)
+        settleRenderedTranscript(host)
         assertAtBottom(scroll)
         XCTAssertNoThrow(try BossMarkdownLayoutCapture.selectText(in: window), "Visible table after streaming")
         let settledOffset = scroll.documentVisibleRect.origin
         let settledSize = scroll.documentView?.frame.size
         for _ in 0..<3 {
-            settle(host, legacyScrollers: true)
+            settleRenderedTranscript(host)
             XCTAssertEqual(scroll.documentVisibleRect.origin, settledOffset)
             XCTAssertEqual(scroll.documentView?.frame.size, settledSize)
         }
+    }
+
+    private func settleRenderedTranscript(_ host: NSView) {
+        // Resizing a long lazy transcript takes several layout and queued
+        // follow passes. Wait for stable geometry before checking the edge.
+        let deadline = Date().addingTimeInterval(5)
+        var previous: NSRect?
+        var stableTurns = 0
+        settle(host, legacyScrollers: true)
+        repeat {
+            settle(host, legacyScrollers: true, delay: 0.02)
+            host.layoutSubtreeIfNeeded()
+            let scroll = CoordinatorChatFollowFixture.findScroll(in: host)
+            let geometry = NSRect(origin: scroll?.documentVisibleRect.origin ?? .zero,
+                                  size: scroll?.documentView?.frame.size ?? .zero)
+            stableTurns = geometry == previous ? stableTurns + 1 : 0
+            previous = geometry
+        } while stableTurns < 3 && Date() < deadline
+        XCTAssertEqual(stableTurns, 3, "Rendered transcript layout did not settle")
     }
 
     private func checkHostedPanel(scrollUp: Bool) throws {
@@ -636,10 +655,10 @@ final class CoordinatorChatFollowTests: XCTestCase {
         XCTAssertLessThanOrEqual(probe.panelEvaluations, 4)
     }
 
-    private func settle(_ host: NSView, legacyScrollers: Bool = false) {
+    private func settle(_ host: NSView, legacyScrollers: Bool = false, delay: TimeInterval = 0.15) {
         host.layoutSubtreeIfNeeded()
         if legacyScrollers { setLegacyScrollers(in: host) }
-        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        RunLoop.current.run(until: Date().addingTimeInterval(delay))
         host.layoutSubtreeIfNeeded()
     }
 
