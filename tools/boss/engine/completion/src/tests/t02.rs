@@ -1322,17 +1322,23 @@ async fn deferred_scope_proposal_records_audit_line_and_attention_item() {
         other => panic!("expected chore, got {other:?}"),
     }
 
-    let items = db.list_attention_items(&execution_id).unwrap();
-    let item = items
-        .iter()
-        .find(|i| i.kind == crate::work::deferred_scope::DEFERRED_SCOPE_ATTENTION_KIND)
-        .expect("a deferred_scope attention item must be filed");
-    assert_eq!(item.status, "open");
     assert!(
-        item.body_markdown.contains("notifications wiring"),
-        "attention body must carry the deferred summary; got: {}",
-        item.body_markdown,
+        db.list_attention_items(&execution_id)
+            .unwrap()
+            .iter()
+            .all(|i| i.kind != crate::work::deferred_scope::DEFERRED_SCOPE_ATTENTION_KIND),
+        "a declared deferral files a follow-up task, not a deferred_scope attention"
     );
+    let followups: i64 = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM tasks WHERE created_via LIKE 'deferred-scope:%'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
+    assert_eq!(followups, 1, "the declared deferral must create one follow-up task");
 }
 
 #[tokio::test]
@@ -1377,14 +1383,18 @@ async fn repeated_stops_do_not_duplicate_the_deferred_scope_record() {
     handler.on_stop(&execution_id).await;
     handler.on_stop(&execution_id).await;
 
-    let items = db.list_attention_items(&execution_id).unwrap();
+    let followups: i64 = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM tasks WHERE created_via LIKE 'deferred-scope:%'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
     assert_eq!(
-        items
-            .iter()
-            .filter(|i| i.kind == crate::work::deferred_scope::DEFERRED_SCOPE_ATTENTION_KIND)
-            .count(),
-        1,
-        "the same proposal must only ever file one attention item; got {items:?}",
+        followups, 1,
+        "the same proposal must only ever create one follow-up task"
     );
     match db.get_work_item(&chore_id).unwrap() {
         WorkItem::Chore(t) => assert_eq!(

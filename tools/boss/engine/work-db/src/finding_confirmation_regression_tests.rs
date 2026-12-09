@@ -1,19 +1,17 @@
-use super::tests::{
-    decision, dispose, high_deferred_scope, medium_findings, reject, run_done, run_done_with_key, triggered,
-};
+use super::tests::{decision, dispose, high_deferred_scope, medium_findings, run_done, run_done_with_key, triggered};
 use super::*;
 use crate::WorkItem;
-use crate::finding_dispositions::tests::{fixture_for_review, fixture_with_revision};
+use crate::finding_dispositions::tests::fixture_for_review;
 use boss_pr_review::{
     RegressionCheck, ReviewFinding, ReviewFindingCategory, ReviewFindingConfidence, ReviewFindingResolution,
     ReviewResult,
 };
 use boss_protocol::{
     FindingDispositionProposalPayload, OperatorAnswer, OperatorAnswerType, OperatorChoiceOption, OperatorQuestion,
-    OperatorQuestionView, ProposalKind, RunDoneOutcome, RunDoneProposalPayload,
+    OperatorQuestionView, ProposalKind, RunDoneOutcome,
 };
 
-fn resume_execution(db: &WorkDb, task: &str) -> String {
+pub(super) fn resume_execution(db: &WorkDb, task: &str) -> String {
     let id = next_id("exec");
     let conn = db.connect().unwrap();
     conn.execute("UPDATE tasks SET status = 'active' WHERE id = ?1", [task])
@@ -28,14 +26,14 @@ fn resume_execution(db: &WorkDb, task: &str) -> String {
 }
 
 /// Every follow-up the engine or a worker filed on the chain of `task`.
-fn followups(db: &WorkDb, task: &str) -> Vec<Task> {
+pub(super) fn followups(db: &WorkDb, task: &str) -> Vec<Task> {
     let conn = db.connect().unwrap();
     let (root, _) = chain_task_ids(&conn, task).unwrap();
     chain_followups(&conn, &root).unwrap()
 }
 
 /// Leave the recorded scope dispositions with nothing scheduled to do the work.
-fn drop_scope_followups(db: &WorkDb) {
+pub(super) fn drop_scope_followups(db: &WorkDb) {
     db.connect()
         .unwrap()
         .execute(
@@ -45,7 +43,7 @@ fn drop_scope_followups(db: &WorkDb) {
         .unwrap();
 }
 
-fn dispose_citing(db: &WorkDb, task: &str, execution: &str, finding_id: &str, cited: &str) {
+pub(super) fn dispose_citing(db: &WorkDb, task: &str, execution: &str, finding_id: &str, cited: &str) {
     let payload = serde_json::to_string(&FindingDispositionProposalPayload {
         finding_id: finding_id.into(),
         disposition: FindingDisposition::ScopeDisposition,
@@ -1036,8 +1034,10 @@ fn mixed_all_accept_distinguishes_deferred_scope_from_confirmed_rejections() {
     let deferred = db
         .list_open_deferred_scope_attentions_for_product(&task_row.product_id)
         .unwrap();
-    assert_eq!(deferred.len(), 1, "only the accepted scope finding is deferred");
-    assert!(deferred[0].item.title.contains("f_1"));
+    assert!(
+        deferred.is_empty(),
+        "accepted scope is tracked as a follow-up task, not a deferred-scope attention"
+    );
 }
 
 #[test]
@@ -1147,7 +1147,7 @@ fn every_confirmation_kind_names_the_work_in_plain_words() {
     }
 }
 
-fn scope_review_for_pr(pr_url: &str) -> boss_pr_review::ReviewResult {
+pub(super) fn scope_review_for_pr(pr_url: &str) -> boss_pr_review::ReviewResult {
     boss_pr_review::ReviewResult {
         pr_url: pr_url.into(),
         head_sha: "cafebabe".into(),
@@ -1298,10 +1298,10 @@ fn disposition_question_with_recorded_deferral_links_gated_autostart_followup_an
     assert_eq!(deferral.records.len(), 1);
     assert_eq!(deferral.records[0].id, followup_id);
     assert_eq!(deferral.records[0].work_item_id, followup_id);
-    assert!(deferral.gives_up.contains("Confirm leaves out of this PR: C1 (high)"));
+    assert!(deferral.gives_up.contains("Leaves out of this PR: C1 (high)"));
     assert!(
         deferral.confirm_effect.contains("gated on PR merge, autostart on")
-            && deferral.confirm_effect.contains("Confirm leaves it scheduled"),
+            && deferral.confirm_effect.contains("leaves it scheduled"),
         "unexpected confirm_effect: {}",
         deferral.confirm_effect
     );
@@ -1309,7 +1309,7 @@ fn disposition_question_with_recorded_deferral_links_gated_autostart_followup_an
         deferral
             .reject_effect
             .as_deref()
-            .is_some_and(|r| r.contains("Reject archives")),
+            .is_some_and(|r| r.contains("archives")),
         "unexpected reject_effect: {:?}",
         deferral.reject_effect
     );
@@ -1421,9 +1421,9 @@ fn disposition_question_with_only_claimed_deferral_shows_no_followup_filed_and_c
     assert!(deferral.claimed_tracking);
     assert_eq!(
         deferral.confirm_effect,
-        "Confirm drops this work; nothing will be filed."
+        "Choosing \"Leave it out of this PR\" drops this work; nothing will be filed."
     );
-    assert!(deferral.gives_up.contains("Confirm leaves out of this PR: C1 (high)"));
+    assert!(deferral.gives_up.contains("Leaves out of this PR: C1 (high)"));
     assert!(
         !stored
             .explanation
@@ -1515,7 +1515,7 @@ fn staged_followup_task_proposal_is_not_valid_deferred_scope_tracking() {
     assert!(deferral.claimed_tracking);
     assert_eq!(
         deferral.confirm_effect,
-        "Confirm drops this work; nothing will be filed."
+        "Choosing \"Leave it out of this PR\" drops this work; nothing will be filed."
     );
     assert!(
         stored.explanation.contains("waits for batch acceptance"),
@@ -1686,7 +1686,7 @@ fn assert_scope_gatekeeper_requires_human_without_followup(brief_required: bool)
     );
     assert_eq!(
         deferral.confirm_effect,
-        "Confirm drops this work; nothing will be filed."
+        "Choosing \"Confirm\" drops this work; nothing will be filed."
     );
 
     db.record_worker_awaiting_operator_answer(&execution_id, "awaiting gatekeeper", &resolved_q)
@@ -1724,7 +1724,7 @@ fn assert_scope_gatekeeper_requires_human_without_followup(brief_required: bool)
             "Try confirming dropped brief work",
             boss_protocol::GatekeeperResolution::Answer {
                 answer: Some(OperatorAnswer::MultipleChoice {
-                    value: LEGACY_CONFIRM_SCOPE.into(),
+                    value: CONFIRM_SCOPE.into(),
                 }),
             },
         )
@@ -1732,7 +1732,12 @@ fn assert_scope_gatekeeper_requires_human_without_followup(brief_required: bool)
     let gk_err = refused
         .downcast_ref::<crate::gatekeeper_guard::GatekeeperError>()
         .expect("must be GatekeeperError");
-    assert_eq!(gk_err.reason, boss_protocol::GatekeeperRefusal::HumanOnly);
+    assert_eq!(
+        gk_err.reason,
+        boss_protocol::GatekeeperRefusal::HumanOnly,
+        "{}",
+        gk_err.message
+    );
 
     // Gatekeeper CAN autonomously Reject so the revision implements the required deliverable, recording its reasoning.
     let detail = db
@@ -1741,7 +1746,7 @@ fn assert_scope_gatekeeper_requires_human_without_followup(brief_required: bool)
             "Original brief explicitly required byte-level stall timeout; fix in this PR.",
             boss_protocol::GatekeeperResolution::Answer {
                 answer: Some(OperatorAnswer::MultipleChoice {
-                    value: LEGACY_REJECT_SCOPE.into(),
+                    value: REJECT_SCOPE.into(),
                 }),
             },
         )
@@ -1857,8 +1862,8 @@ fn negated_disclosure_is_not_treated_as_tracking_claim_and_gatekeeper_forward_re
 
     let bad_forward = format!(
         "Context:\nA follow-up task has been filed separately for the stall timeout.\n\
-         {LEGACY_CONFIRM_SCOPE}:\nDrops it from this PR.\n\
-         {LEGACY_REJECT_SCOPE}:\nImplements it in this PR.\n\
+         {CONFIRM_SCOPE}:\nDrops it from this PR.\n\
+         {REJECT_SCOPE}:\nImplements it in this PR.\n\
          Recommendation:\nReject."
     );
     let err = db
@@ -1875,8 +1880,8 @@ fn negated_disclosure_is_not_treated_as_tracking_claim_and_gatekeeper_forward_re
 
     let clean_forward = format!(
         "Context:\nNo follow-up is filed for the byte-level stall timeout.\n\
-         {LEGACY_CONFIRM_SCOPE}:\nConfirm drops this work; nothing will be filed.\n\
-         {LEGACY_REJECT_SCOPE}:\nResumes the revision to implement the stall timeout in this PR.\n\
+         {CONFIRM_SCOPE}:\nLeave it out drops this work; nothing will be filed.\n\
+         {REJECT_SCOPE}:\nResumes the revision to implement the stall timeout in this PR.\n\
          Recommendation:\nReject so the required timeout lands in this PR."
     );
     db.resolve_gatekeeper_event(
@@ -1901,7 +1906,7 @@ fn negated_disclosure_is_not_treated_as_tracking_claim_and_gatekeeper_forward_re
     );
     assert_eq!(
         forwarded.question.answer_type.scope_deferral().unwrap().confirm_effect,
-        "Confirm drops this work; nothing will be filed."
+        "Choosing \"Leave it out of this PR\" drops this work; nothing will be filed."
     );
 }
 
@@ -1917,7 +1922,7 @@ fn file_finding_record(db: &WorkDb, execution: &str, provenance: &str, finding_i
     .unwrap()
 }
 
-fn file_scope_record(db: &WorkDb, execution: &str, provenance: &str) -> Task {
+pub(super) fn file_scope_record(db: &WorkDb, execution: &str, provenance: &str) -> Task {
     crate::deferred_scope::create_followup_in_tx(
         &db.connect().unwrap(),
         None,
@@ -2794,476 +2799,4 @@ fn two_finding_scope_decision_mixed_and_all_accept_answers() {
         assert_eq!(rec, "No recommendation.");
         assert_eq!(choice, None);
     }
-}
-
-#[test]
-fn one_line_summary_skips_abbreviations_and_lowercase_continuations() {
-    assert_eq!(
-        one_line_finding_summary("Handle the empty case, e.g. when the list is empty.").as_deref(),
-        Some("Handle the empty case, e.g. when the list is empty.")
-    );
-    assert_eq!(
-        one_line_finding_summary("Do the first thing. Then do the second.").as_deref(),
-        Some("Do the first thing.")
-    );
-    assert_eq!(
-        one_line_finding_summary("Retry failed items. Then log.").as_deref(),
-        Some("Retry failed items.")
-    );
-    assert_eq!(
-        one_line_finding_summary("Covers two systems. Also X.").as_deref(),
-        Some("Covers two systems.")
-    );
-    assert_eq!(
-        one_line_finding_summary("See Dr. Smith for details. Next sentence.").as_deref(),
-        Some("See Dr. Smith for details.")
-    );
-}
-
-#[test]
-fn source_link_ignores_worker_evidence_and_foreign_prs() {
-    let (url, label) = source_link_for_finding(
-        &["No comment URL in the finding body."],
-        Some("https://github.com/spinyfin/mono/pull/4315"),
-        Some(4315),
-    );
-    assert_eq!(url.as_deref(), Some("https://github.com/spinyfin/mono/pull/4315"));
-    assert_eq!(label.as_deref(), Some("PR #4315"));
-
-    let (url, label) = source_link_for_finding(
-        &["See https://github.com/other/repo/pull/9#discussion_r1."],
-        Some("https://github.com/spinyfin/mono/pull/4315"),
-        Some(4315),
-    );
-    assert_eq!(url.as_deref(), Some("https://github.com/spinyfin/mono/pull/4315"));
-    assert_eq!(label.as_deref(), Some("PR #4315"));
-}
-
-#[test]
-fn high_deferred_scope_finding_without_the_structured_field_still_gates_an_already_handled_rejection() {
-    let (db, revision_id, execution_id, _) = fixture_for_review("unstructured", &high_deferred_scope(false));
-
-    let refused = dispose(
-        &db,
-        &revision_id,
-        &execution_id,
-        "C1",
-        FindingDisposition::ScopeDisposition,
-    )
-    .expect_err("a finding that does not ask for a resolution cannot be dismissed as one");
-    assert!(refused.contains("does not ask for a scope disposition"), "{refused}");
-    assert!(
-        db.list_finding_dispositions_for_work_item(&revision_id)
-            .unwrap()
-            .is_empty()
-    );
-
-    dispose(
-        &db,
-        &revision_id,
-        &execution_id,
-        "C1",
-        FindingDisposition::AlreadyHandled,
-    )
-    .unwrap();
-    assert_eq!(triggered(&db, &revision_id), vec![("C1".into(), true)]);
-    let refusal = run_done(&db, &revision_id, &execution_id, RunDoneOutcome::Delivered, None)
-        .expect_err("a rejected high finding still needs the owner");
-    assert!(
-        refusal.contains(CONFIRM_REJECTIONS) && refusal.contains(OVERTURN_REJECTIONS),
-        "{refusal}"
-    );
-}
-
-#[test]
-fn rejected_premise_on_a_high_finding_still_gates_even_when_it_asked_for_a_disposition() {
-    let (db, revision_id, execution_id, _) = fixture_for_review("premise", &high_deferred_scope(true));
-    dispose(
-        &db,
-        &revision_id,
-        &execution_id,
-        "C1",
-        FindingDisposition::RejectedPremise,
-    )
-    .unwrap();
-
-    assert_eq!(triggered(&db, &revision_id), vec![("C1".into(), true)]);
-    run_done(&db, &revision_id, &execution_id, RunDoneOutcome::Delivered, None)
-        .expect_err("disputing a high finding is a rejection and needs the owner");
-    run_done(
-        &db,
-        &revision_id,
-        &execution_id,
-        RunDoneOutcome::Blocked,
-        Some(decision()),
-    )
-    .expect("the confirm/overturn decision is still accepted");
-}
-
-#[test]
-fn resolutions_do_not_count_toward_the_majority_threshold() {
-    let (db, revision_id, execution_id, _) = fixture_for_review("majority-resolved", &medium_findings(3));
-    // `medium_findings` carries no structured request, so reject the one
-    // finding and show a recorded resolution row cannot add to the count.
-    reject(&db, &revision_id, &execution_id, "f_1");
-    {
-        let conn = db.connect().unwrap();
-        conn.execute(
-            "INSERT INTO pr_review_finding_dispositions
-                 (id, proposal_id, work_item_id, review_round, finding_id, severity,
-                  disposition, evidence, triggered_confirmation, created_at, updated_at)
-             VALUES ('fdp_r', 'prop_r', ?1, 0, 'f_2', 'medium', 'scope_disposition',
-                     'src/lib.rs:1', 0, '1', '1')",
-            [&revision_id],
-        )
-        .unwrap();
-        evaluate_trigger(&conn, &revision_id, 3, &ReviewFindingSeverity::Medium).unwrap();
-    }
-    let mut rows = triggered(&db, &revision_id);
-    rows.sort();
-    assert_eq!(
-        rows,
-        vec![("f_1".into(), false), ("f_2".into(), false)],
-        "one rejection of three is not a majority, and the resolution is not a rejection"
-    );
-}
-
-#[test]
-fn rejecting_half_or_fewer_of_the_findings_is_recorded_without_asking() {
-    let (db, revision_id, execution_id, _) = fixture_for_review("half", &medium_findings(4));
-    reject(&db, &revision_id, &execution_id, "f_1");
-    reject(&db, &revision_id, &execution_id, "f_2");
-
-    assert_eq!(
-        triggered(&db, &revision_id),
-        vec![("f_1".into(), false), ("f_2".into(), false)],
-        "two of four is exactly half, not more than half"
-    );
-    run_done(&db, &revision_id, &execution_id, RunDoneOutcome::Delivered, None)
-        .expect("a revision that owes no decision can finish");
-}
-
-#[test]
-fn rejecting_more_than_half_marks_every_rejection_and_blocks_finishing_until_asked() {
-    let (db, revision_id, execution_id, _) = fixture_for_review("majority", &medium_findings(3));
-    reject(&db, &revision_id, &execution_id, "f_1");
-    assert_eq!(triggered(&db, &revision_id), vec![("f_1".into(), false)]);
-    reject(&db, &revision_id, &execution_id, "f_2");
-    assert_eq!(
-        triggered(&db, &revision_id),
-        vec![("f_1".into(), true), ("f_2".into(), true)],
-        "crossing the threshold marks the earlier rejection too: one decision covers them all"
-    );
-
-    for outcome in [RunDoneOutcome::Delivered, RunDoneOutcome::NoChangesNeeded] {
-        let refusal = run_done(&db, &revision_id, &execution_id, outcome, None)
-            .expect_err("a revision owing a decision cannot finish");
-        assert!(
-            refusal.contains(CONFIRM_REJECTIONS) && refusal.contains(OVERTURN_REJECTIONS),
-            "{refusal}"
-        );
-        assert!(refusal.contains("--outcome blocked"), "{refusal}");
-    }
-    run_done(
-        &db,
-        &revision_id,
-        &execution_id,
-        RunDoneOutcome::Blocked,
-        Some(decision()),
-    )
-    .expect("declaring blocked with the decision is the way out");
-
-    let rows = db.list_finding_dispositions_for_work_item(&revision_id).unwrap();
-    let question_id = db.list_operator_questions(&revision_id).unwrap()[0].question.id.clone();
-    assert!(
-        rows.iter()
-            .all(|row| row.confirmation_question_id.as_deref() == Some(question_id.as_str())),
-        "the question must be linked to every rejection it covers: {rows:?}"
-    );
-}
-
-#[test]
-fn rejecting_a_high_severity_finding_needs_the_owner_even_when_it_is_the_only_one() {
-    let (db, revision_id, execution_id, _) = fixture_with_revision("high");
-    reject(&db, &revision_id, &execution_id, "f_2");
-    assert_eq!(
-        triggered(&db, &revision_id),
-        vec![("f_2".into(), false)],
-        "a medium finding is one of two: half, not more"
-    );
-    reject(&db, &revision_id, &execution_id, "f_1");
-    assert_eq!(
-        triggered(&db, &revision_id),
-        vec![("f_2".into(), true), ("f_1".into(), true)]
-    );
-}
-
-fn stall_timeout_review() -> ReviewResult {
-    let mut review = scope_review_for_pr("https://github.com/org/repo/pull/90");
-    review.findings[0].title = "Missing stall timeout".into();
-    review
-}
-
-#[test]
-fn scope_disposition_files_a_gated_followup_before_any_answer() {
-    let (db, revision, execution, _) = fixture_for_review("eager-followup", &stall_timeout_review());
-    dispose(&db, &revision, &execution, "C1", FindingDisposition::ScopeDisposition).unwrap();
-
-    let filed = followups(&db, &revision);
-    assert_eq!(filed.len(), 1);
-    assert!(is_scheduled_followup(&filed[0]), "{filed:?}");
-    assert!(filed[0].name.contains("Missing stall timeout"), "{}", filed[0].name);
-    assert!(filed[0].description.contains("Track the remaining 159 procedures"));
-    assert!(
-        db.list_open_deferred_scope_attentions_for_product(&filed[0].product_id)
-            .unwrap()
-            .is_empty()
-    );
-}
-
-#[test]
-fn followup_naming_its_finding_is_linked_whatever_its_wording() {
-    let (db, revision, execution, _) = fixture_for_review("marker-link", &stall_timeout_review());
-    let declared = declare_scope(&db, &revision, &execution, Some("C1"), "remaining groups");
-    dispose(&db, &revision, &execution, "C1", FindingDisposition::ScopeDisposition).unwrap();
-
-    let filed = followups(&db, &revision);
-    assert_eq!(filed.len(), 1, "the declared follow-up is not duplicated: {filed:?}");
-    assert_eq!(filed[0].id, declared);
-}
-
-#[test]
-fn declaring_a_finding_after_its_disposition_reuses_the_engine_followup() {
-    let (db, revision, execution, _) = fixture_for_review("declare-after", &stall_timeout_review());
-    dispose(&db, &revision, &execution, "C1", FindingDisposition::ScopeDisposition).unwrap();
-    let engine_filed = followups(&db, &revision).remove(0);
-
-    let declared = declare_scope(&db, &revision, &execution, Some("C1"), "remaining groups");
-
-    assert_eq!(declared, engine_filed.id);
-    assert_eq!(followups(&db, &revision).len(), 1);
-}
-
-/// `boss propose deferred-scope`, returning the follow-up it applied to.
-fn declare_scope(db: &WorkDb, task: &str, execution: &str, finding: Option<&str>, summary: &str) -> String {
-    let payload = serde_json::to_string(&boss_protocol::DeferredScopeProposalPayload {
-        finding: finding.map(str::to_owned),
-        summary: summary.into(),
-        reason: "Split review".into(),
-    })
-    .unwrap();
-    db.submit_worker_proposal(SubmitWorkerProposalInput {
-        execution_id: execution,
-        work_item_id: task,
-        kind: boss_protocol::ProposalKind::DeferredScope,
-        payload_json: &payload,
-        idempotency_key: summary,
-    })
-    .unwrap()
-    .expect("deferred_scope proposal must apply")
-    .proposal
-    .applied_ref
-    .expect("deferred_scope proposal produces a follow-up")
-}
-
-#[test]
-fn followup_cited_from_an_earlier_run_is_reused() {
-    let (db, revision, execution, _) = fixture_for_review("cited-earlier-run", &stall_timeout_review());
-    let earlier = file_scope_record(&db, &execution, "earlier");
-    let current = resume_execution(&db, &revision);
-    dispose_citing(&db, &revision, &current, "C1", &earlier.id);
-
-    let filed = followups(&db, &revision);
-    assert_eq!(filed.len(), 1, "{filed:?}");
-    assert_eq!(filed[0].id, earlier.id);
-}
-
-#[test]
-fn per_finding_scope_card_goes_to_the_coordinator_through_propose_done() {
-    for tracked in [true, false] {
-        let (db, revision, execution, _) = fixture_for_review("per-item-routing", &stall_timeout_review());
-        db.set_bg_coordinator_available(true).unwrap();
-        dispose(&db, &revision, &execution, "C1", FindingDisposition::ScopeDisposition).unwrap();
-        if !tracked {
-            drop_scope_followups(&db);
-        }
-        let question = OperatorQuestion {
-            text: "Leave finding C1 (high) out of this PR?".into(),
-            answer_type: OperatorAnswerType::multiple_choice(vec![
-                OperatorChoiceOption::resume(SCOPE_ACCEPT),
-                OperatorChoiceOption::resume(SCOPE_FIX),
-            ]),
-            explanation: "Context:\nScope disposition owed.".into(),
-        };
-        let payload = serde_json::to_string(&RunDoneProposalPayload {
-            outcome: RunDoneOutcome::Blocked,
-            summary: "A scope decision is owed.".into(),
-            question: Some(question.clone()),
-            queue_ci_evidence: None,
-            superseded_by: None,
-        })
-        .unwrap();
-        db.submit_worker_proposal_with_apply_flags(
-            SubmitWorkerProposalInput {
-                execution_id: &execution,
-                work_item_id: &revision,
-                kind: ProposalKind::RunDone,
-                payload_json: &payload,
-                idempotency_key: "done-blocked",
-            },
-            crate::ProposalApplyFlags::default().with_background_coordinator(true),
-        )
-        .unwrap()
-        .unwrap();
-        db.record_worker_awaiting_operator_answer(&execution, "needs a decision", &question)
-            .unwrap();
-        let card = db.list_operator_questions(&revision).unwrap().remove(0);
-        assert_eq!(card.status, boss_protocol::OperatorQuestionStatus::PendingGatekeeper);
-        assert!(matches!(
-            card.question.answer_type,
-            OperatorAnswerType::PerItemChoice { .. }
-        ));
-
-        let event = db.get_active_gatekeeper_event_for_item(&revision).unwrap().unwrap();
-        db.mark_gatekeeper_event_evaluating(&event.id, Some("spawn-tok"))
-            .unwrap();
-        let binding = crate::gatekeeper_guard::GatekeeperBinding {
-            event_id: event.id,
-            spawn_token: "spawn-tok".into(),
-        };
-        let accepted = db.resolve_gatekeeper_event(
-            &binding,
-            "The follow-up covers it.",
-            boss_protocol::GatekeeperResolution::Answer {
-                answer: Some(OperatorAnswer::MultipleChoice {
-                    value: format!("C1={SCOPE_ACCEPT}"),
-                }),
-            },
-        );
-        if tracked {
-            accepted.unwrap();
-            let row = &db.list_finding_dispositions_for_work_item(&revision).unwrap()[0];
-            assert_eq!(row.owner_answer.as_deref(), Some(ANSWER_CONFIRMED));
-        } else {
-            let refused = accepted.expect_err("untracked work cannot be dropped without the owner");
-            let refusal = refused
-                .downcast_ref::<crate::gatekeeper_guard::GatekeeperError>()
-                .expect("must be GatekeeperError");
-            assert_eq!(refusal.reason, boss_protocol::GatekeeperRefusal::HumanOnly);
-        }
-    }
-}
-
-#[test]
-fn legacy_labelled_card_from_a_non_revision_run_links_that_runs_followup() {
-    let (_dir, db) = crate::test_support::open_db();
-    let product = crate::test_support::create_test_product(&db);
-    let chore = crate::test_support::create_test_chore(&db, product.id, "Split parser work");
-    let execution = crate::test_support::create_ready_chore_execution(&db, &chore.id).id;
-    db.connect()
-        .unwrap()
-        .execute(
-            "UPDATE work_executions SET status = 'running' WHERE id = ?1",
-            [&execution],
-        )
-        .unwrap();
-    let filed = declare_scope(&db, &chore.id, &execution, None, "Remaining parser groups");
-    let question = OperatorQuestion {
-        text: "Leave the remaining parser groups for later?".into(),
-        answer_type: OperatorAnswerType::multiple_choice(vec![
-            OperatorChoiceOption::resume(LEGACY_CONFIRM_SCOPE),
-            OperatorChoiceOption::resume(LEGACY_REJECT_SCOPE),
-        ]),
-        explanation: "Context:\nThe parser work is split in two.".into(),
-    };
-    run_done(
-        &db,
-        &chore.id,
-        &execution,
-        RunDoneOutcome::Blocked,
-        Some(question.clone()),
-    )
-    .unwrap();
-
-    let card = db.list_operator_questions(&chore.id).unwrap().remove(0);
-    assert_eq!(card.question.explanation, question.explanation);
-    let deferral = card.question.answer_type.scope_deferral().unwrap();
-    assert_eq!(deferral.records.len(), 1, "{deferral:?}");
-    assert_eq!(deferral.records[0].id, filed);
-}
-
-#[test]
-fn nonparkable_task_keeps_existing_question() {
-    let (db, task, execution, _) = fixture_with_revision("nonparkable");
-    reject(&db, &task, &execution, "f_1");
-    run_done_with_key(
-        &db,
-        &task,
-        &execution,
-        RunDoneOutcome::Blocked,
-        Some(decision()),
-        "confirm",
-    )
-    .unwrap();
-    let conn = db.connect().unwrap();
-    conn.execute(
-        "UPDATE pr_review_finding_dispositions SET confirmation_question_id = NULL WHERE work_item_id = ?1",
-        [&task],
-    )
-    .unwrap();
-    conn.execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&task])
-        .unwrap();
-    // Model an existing open decision on a non-parkable task.
-    conn.execute(
-        "UPDATE operator_questions SET status = 'open', withdrawn_reason = NULL WHERE work_item_id = ?1",
-        [&task],
-    )
-    .unwrap();
-
-    assert!(
-        raise_engine_decision_in_tx(&conn, &execution, "engine:test", None)
-            .unwrap()
-            .is_none()
-    );
-    drop(conn);
-    assert_eq!(
-        db.list_operator_questions(&task).unwrap()[0].status,
-        boss_protocol::OperatorQuestionStatus::Open
-    );
-}
-
-#[test]
-fn mark_execution_redundant_beside_live_worker_does_not_raise_decision() {
-    let (db, revision_id, live_id, _) = fixture_with_revision("redundant-sibling");
-    reject(&db, &revision_id, &live_id, "f_1");
-
-    let sibling = next_id("exec");
-    {
-        let conn = db.connect().unwrap();
-        conn.execute(
-            "INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at)
-             VALUES (?1, ?2, 'revision_implementation', 'ready', 'https://github.com/org/repo', ?3)",
-            params![&sibling, &revision_id, now_string()],
-        )
-        .unwrap();
-    }
-    db.mark_execution_redundant(&sibling).unwrap();
-
-    let WorkItem::Task(task) = db.get_work_item(&revision_id).unwrap() else {
-        panic!("expected revision task");
-    };
-    assert_eq!(task.status, TaskStatus::Active);
-    assert!(
-        task.blocked_reason.is_none(),
-        "redundant duplicate must not park the live revision: {:?}",
-        task.blocked_reason
-    );
-    assert!(
-        db.list_operator_questions(&revision_id).unwrap().is_empty(),
-        "redundant duplicate must not open a decision under the live worker"
-    );
-
-    run_done(&db, &revision_id, &live_id, RunDoneOutcome::Blocked, Some(decision()))
-        .expect("the live worker's blocked-with-decision declaration must succeed");
-    assert_eq!(db.list_operator_questions(&revision_id).unwrap().len(), 1);
 }
