@@ -51,11 +51,12 @@ async fn experiment_comparison_rpc_at_scale() {
         let elapsed = start.elapsed();
         eprintln!("COMPARISON RPC {label}: {elapsed:?}, {} bytes", encoded.len());
         // The unfixed fallback query takes ~94 s on this fixture; see
-        // `family_outcomes_scale_tests` for the measured fixed timings.
+        // `family_outcomes_scale_tests` for the measured fixed timings. End to end the
+        // RPC measured ~0.07 s (7d) and ~1.3 s (all-time) on an unloaded machine.
         let budget = if since.is_some() {
             Duration::from_secs(3)
         } else {
-            Duration::from_secs(8)
+            Duration::from_secs(4)
         };
         assert!(elapsed < budget, "{label}: {elapsed:?}");
     }

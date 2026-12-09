@@ -149,7 +149,7 @@ fn comparison_at_scale() {
         let budget = if since.is_some() {
             Duration::from_secs(3)
         } else {
-            Duration::from_secs(8)
+            Duration::from_secs(4)
         };
         assert!(start.elapsed() < budget, "{label} comparison exceeded the scale budget");
     }
