@@ -253,17 +253,18 @@ final class CoordinatorChatFollowTests: XCTestCase {
         follow.phaseChanged(.idle, geometry: geometry(17_327, height: 19_135, viewport: 720))
         XCTAssertTrue(follow.shouldFollowLayout)
 
-        // When unpinned at the top, scrolling down past the real document
-        // height repins once the inflated lazy height estimate collapses,
-        // including when AppKit reports the pre-collapse live scroll before
-        // SwiftUI delivers the interacting phase callback after layout.
+        // When unpinned at the top, a collapse of the inflated lazy height
+        // estimate does not re-establish following, including when AppKit
+        // reports the pre-collapse live scroll before SwiftUI delivers the
+        // interacting phase callback after layout. Only reaching the bottom
+        // repins.
         follow.phaseChanged(.interacting, geometry: geometry(0, height: 120_752, viewport: 720))
         follow.phaseChanged(.idle, geometry: geometry(0, height: 120_752, viewport: 720))
         XCTAssertFalse(follow.isFollowing)
         follow.nativeLiveScrolled(geometry(99_919, height: 120_752, viewport: 720))
         follow.phaseChanged(.interacting, geometry: geometry(17_327, height: 19_135, viewport: 720))
         follow.phaseChanged(.idle, geometry: geometry(17_327, height: 19_135, viewport: 720))
-        XCTAssertTrue(follow.shouldFollowLayout)
+        XCTAssertFalse(follow.shouldFollowLayout)
     }
 
     func testInformationalNoticeCanBeSelectedAndCopied() throws {
