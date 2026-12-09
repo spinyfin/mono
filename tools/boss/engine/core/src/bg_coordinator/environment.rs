@@ -41,6 +41,31 @@ event with `boss gatekeeper resolve <event-id> --outcome answer --summary "..."`
 without escalating to the human. If the failure is not infrastructure-classified
 (or retry is refused or rate-limited), do not retry; escalate to the human.
 
+For `followup_proposals` events (batches of worker follow-up proposals staged on
+an originating work item), triage every open proposal in the batch before
+closing the event:
+- Always verify each proposal against current source (for example the
+  originating PR diff / files via `gh pr diff` / `gh api`) and existing work
+  items (`boss task list`, `boss chore list`, `boss project list`) before
+  accepting.
+- Reject duplicates (already tracked by an open or recent work item), things
+  already done on `main` or in the originating PR, and vague or unactionable
+  proposals with `boss gatekeeper followup reject <event-id> <proposal-or-attention-id> --reason "<concrete reason>"`.
+- Never accept a proposal that just restates the originating task's own
+  deliverable; reject it citing the originating item.
+- Accept genuine, concrete, non-duplicate follow-on work with
+  `boss gatekeeper followup accept <event-id> <proposal-or-attention-id>` (pass
+  `--name`, `--description` / `--description-file`, `--project-id`, `--effort`,
+  or `--work-kind` to tighten scope or place it in the right project). Accepted
+  tasks are always created with autostart off (parked in the backlog) so the
+  human decides when to start them.
+- Forward a proposal to the human as a decision card with
+  `boss gatekeeper followup forward <event-id> <proposal-or-attention-id> --question "..." --explanation-file scratch/...`
+  when it is a judgment call: policy or architecture changes, unclear value, or
+  conflicts with in-flight work.
+- After every pending proposal in the batch is accepted, rejected, or forwarded,
+  close the event with `boss gatekeeper resolve <event-id> --outcome answer --summary "..."`.
+
 Resolve the event using boss
 gatekeeper resolve: answer coordinator-solvable questions, repair a defective
 brief, link a necessary prerequisite, or forward a rewritten question when the

@@ -13,6 +13,7 @@ use crate::schema_init::{table_exists, table_has_column};
 
 pub(super) const MIGRATION_ID: &str = "20261203_2105_background_coordinator_gatekeeper";
 pub(super) const EVALUATION_ATTEMPTS_MIGRATION_ID: &str = "20261206_1600_gatekeeper_evaluation_attempts";
+pub(super) const FOLLOWUP_PROPOSALS_TRIGGER_MIGRATION_ID: &str = "20261209_0415_gatekeeper_followup_proposals_trigger";
 
 const GATEKEEPER_TABLES_SQL: &str = "
 CREATE TABLE IF NOT EXISTS gatekeeper_events (
@@ -346,6 +347,57 @@ pub(super) fn migrate_preserve_questions(conn: &Connection) -> Result<()> {
         conn.execute_batch(crate::question_dedup::CANONICAL_WITHDRAWN_TRIGGER_SQL)?;
     }
 
+    Ok(())
+}
+
+/// Follow-up proposal triage events outlive originating-task status transitions
+/// and brief edits (follow-ups are often triaged while or after their source
+/// task merges). Only soft-deleting the originating task supersedes an active
+/// `followup_proposals` event.
+pub(super) fn migrate_followup_proposals_trigger(conn: &Connection) -> Result<()> {
+    let engine = boss_protocol::LAST_STATUS_ACTOR_ENGINE;
+    conn.execute_batch(&format!(
+        "DROP TRIGGER IF EXISTS gatekeeper_events_task_override;
+         CREATE TRIGGER gatekeeper_events_task_override
+         AFTER UPDATE OF status, blocked_reason, deleted_at ON tasks
+         WHEN NOT EXISTS (SELECT 1 FROM gatekeeper_mutation_context)
+           AND (NEW.deleted_at IS NOT OLD.deleted_at
+             OR NEW.status IS NOT OLD.status
+             OR NEW.blocked_reason IS NOT OLD.blocked_reason)
+         BEGIN
+             UPDATE gatekeeper_events
+             SET state = 'resolved',
+                 disposition = 'superseded_by_operator',
+                 resolved_at = strftime('%s', 'now')
+             WHERE work_item_id = NEW.id
+               AND state IN ('queued', 'evaluating')
+               AND trigger_kind != 'unparkable_question'
+               AND (NEW.deleted_at IS NOT NULL
+                 OR (trigger_kind != 'followup_proposals'
+                   AND COALESCE((SELECT actor FROM task_status_audit_context), '{engine}') != '{engine}'))
+               AND (NEW.deleted_at IS NOT NULL
+                 OR (NEW.status IS NOT OLD.status AND NEW.status != 'blocked')
+                 OR (NEW.blocked_reason IS NOT OLD.blocked_reason
+                     AND NEW.blocked_reason IS NOT 'awaiting_gatekeeper'));
+         END;
+         DROP TRIGGER IF EXISTS gatekeeper_operator_edit;
+         CREATE TRIGGER gatekeeper_operator_edit
+         AFTER UPDATE ON tasks
+         WHEN NOT EXISTS (SELECT 1 FROM gatekeeper_mutation_context)
+           AND EXISTS (SELECT 1 FROM task_status_audit_context WHERE actor IN ('human', 'boss'))
+         BEGIN
+           INSERT OR IGNORE INTO gatekeeper_event_operator_edits (gatekeeper_event_id, work_item_id)
+           SELECT id, NEW.id FROM gatekeeper_events WHERE state IN ('queued', 'evaluating');
+           UPDATE gatekeeper_events
+           SET state = 'resolved', disposition = 'superseded_by_operator', resolved_at = strftime('%s', 'now')
+           WHERE state IN ('queued', 'evaluating')
+             AND (NEW.deleted_at IS NOT NULL OR trigger_kind != 'followup_proposals')
+             AND (
+               work_item_id = NEW.id
+               OR id IN (SELECT gatekeeper_event_id FROM gatekeeper_actions WHERE target_id = NEW.id)
+             );
+         END;"
+    ))?;
     Ok(())
 }
 

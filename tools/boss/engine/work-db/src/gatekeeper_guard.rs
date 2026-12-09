@@ -145,9 +145,17 @@ impl WorkDb {
         }
         check_active_turn(&event, binding)?;
         let task = query_task(&tx, &event.work_item_id)?;
-        if task.as_ref().is_none_or(|task| {
-            task.deleted_at.is_some() || task_description_sha256(&task.description) != event.task_description_sha256
-        }) {
+        let snapshot_stale = match event.trigger_kind {
+            // Follow-up triage outlives edits to the originating task's brief
+            // or status; only soft-deletion of the originating item invalidates it.
+            boss_protocol::GatekeeperTriggerKind::FollowupProposals => {
+                task.as_ref().is_none_or(|task| task.deleted_at.is_some())
+            }
+            _ => task.as_ref().is_none_or(|task| {
+                task.deleted_at.is_some() || task_description_sha256(&task.description) != event.task_description_sha256
+            }),
+        };
+        if snapshot_stale {
             tx.execute("UPDATE gatekeeper_events SET state = 'resolved', disposition = 'superseded_by_operator', resolved_at = ?2 WHERE id = ?1", params![event.id, now_string()])?;
             tx.commit()?;
             return Err(refuse(
@@ -192,7 +200,25 @@ impl WorkDb {
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
         let prior_count: i64 = tx.query_row("SELECT COUNT(*) FROM gatekeeper_actions WHERE gatekeeper_event_id = ?1 AND action_kind IN ('create_followup', 'create_prerequisite', 'create_revision')", [&event.id], |row| row.get(0))?;
-        if prior_count + created.len() as i64 > 1 {
+        let is_followup_triage = event.trigger_kind == boss_protocol::GatekeeperTriggerKind::FollowupProposals
+            && matches!(
+                kind,
+                GatekeeperActionKind::CreateFollowup | GatekeeperActionKind::RaiseCard
+            );
+        if is_followup_triage {
+            if created.len() > 1 {
+                return Err(refuse(
+                    GatekeeperRefusal::CreationLimit,
+                    "A follow-up triage action may create at most one work item.",
+                ));
+            }
+            if created.iter().any(|(_, autostart)| *autostart) {
+                return Err(refuse(
+                    GatekeeperRefusal::Scope,
+                    "Follow-up tasks created by automatic triage must have autostart off.",
+                ));
+            }
+        } else if prior_count + created.len() as i64 > 1 {
             return Err(refuse(
                 GatekeeperRefusal::CreationLimit,
                 "An event may create at most one work item, including items created by answers.",
@@ -208,6 +234,7 @@ impl WorkDb {
                     GatekeeperActionKind::CreateFollowup
                         | GatekeeperActionKind::CreatePrerequisite
                         | GatekeeperActionKind::CreateRevision
+                        | GatekeeperActionKind::RaiseCard
                 )
             {
                 record_gatekeeper_action_in_tx(

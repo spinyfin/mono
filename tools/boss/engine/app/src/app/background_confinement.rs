@@ -54,6 +54,20 @@ impl ServerState {
                     use_instead: None,
                 });
             }
+            if matches!(request, R::TriageFollowupProposal { .. })
+                && !self
+                    .feature_flags
+                    .is_enabled(boss_feature_flags::BG_COORDINATOR_FOLLOWUP_TRIAGE_FLAG)
+            {
+                return Some(WorkerTierDenial {
+                    verb: variant_name(request),
+                    reason: WorkerTierDenialReason::HumanOnly,
+                    message:
+                        "Background coordinator follow-up triage is disabled (`bg_coordinator_followup_triage` is off)."
+                            .to_owned(),
+                    use_instead: None,
+                });
+            }
             if background_read(request) {
                 return None;
             }

@@ -75,7 +75,7 @@ def permitted(payload, root):
             "chore": {"show", "list", "create", "update", "depend", "move", "park", "unpark", "comment"},
             "project": {"show", "list", "deps", "plan-runs"},
             "product": {"show", "list"},
-            "gatekeeper": {"show", "resolve", "digest", "notes"},
+            "gatekeeper": {"show", "resolve", "digest", "notes", "followup"},
             "coordinator": {"conversation"},
             "guidance": {"show"}, "handoff": {"show"},
             "pr": {"status", "body"}, "report": {"stuck", "findings"},

@@ -230,6 +230,7 @@ pub(crate) fn consecutive_autonomous_resolutions_in_tx(conn: &Connection, work_i
     let mut stmt = conn.prepare(
         "SELECT disposition FROM gatekeeper_events
          WHERE work_item_id IN (SELECT value FROM json_each(?1))
+           AND trigger_kind != 'followup_proposals'
            AND state IN ('resolved', 'passthrough')
            AND CAST(COALESCE(resolved_at, created_at) AS INTEGER) > ?2
          ORDER BY CAST(created_at AS INTEGER) DESC, id DESC",
@@ -1279,6 +1280,182 @@ pub(crate) fn ingress_live_signal_in_tx(
     })
 }
 
+/// Build the structured `original_payload_json` for a `followup_proposals`
+/// batch event from the originating task and all currently `open` members of
+/// `group`.
+pub(crate) fn followup_batch_payload_json(group: &AttentionGroup, origin: &Task, open_members: &[Attention]) -> String {
+    let proposals: Vec<serde_json::Value> = open_members
+        .iter()
+        .map(|m| {
+            serde_json::json!({
+                "attention_id": m.id,
+                "proposal_id": m.source_proposal_id,
+                "proposed_name": m.proposed_name,
+                "proposed_description": m.proposed_description,
+                "proposed_effort": m.proposed_effort,
+                "proposed_work_kind": m.proposed_work_kind,
+                "rationale": m.rationale,
+                "score": m.score,
+                "linked_work_item_id": m.linked_work_item_id,
+                "created_at": m.created_at,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "group_id": group.id,
+        "group_short_id": group.short_id,
+        "origin_task_id": origin.id,
+        "origin_task_short_id": origin.short_id,
+        "origin_project_id": origin.project_id,
+        "proposals": proposals,
+    })
+    .to_string()
+}
+
+/// Route a pending batch of open follow-up proposals on `group_id` into
+/// `gatekeeper_events` (`trigger_kind = 'followup_proposals'`) when
+/// `background_coordinator` and `bg_coordinator_followup_triage` are enabled.
+///
+/// Uses one event per originating work item's pending batch:
+/// - If a `queued` `followup_proposals` event already exists for the
+///   originating task, coalesces the freshly updated batch into its
+///   `original_payload_json` so all proposals submitted before evaluation
+///   starts are triaged in one turn.
+/// - If another active event (or an `evaluating` `followup_proposals` event)
+///   already occupies the work item's active slot, returns `AlreadyActive`;
+///   the supervisor's pending-followup sweep picks up any still-open members
+///   once that slot frees.
+/// - Does not park the originating task (`tasks.status` and `blocked_reason`
+///   are untouched) and does not count against the worker-question ping-pong
+///   loop cap.
+pub(crate) fn ingress_followup_proposals_in_tx(
+    conn: &Connection,
+    group_id: &str,
+    execution_id_hint: Option<&str>,
+) -> Result<GatekeeperIngressOutcome> {
+    let Some(group) = crate::attentions::load_attention_group_in_tx(conn, group_id)? else {
+        return Ok(GatekeeperIngressOutcome::TaskMissing);
+    };
+    if group.kind != "followup" || matches!(group.state.as_str(), "actioned" | "dismissed") {
+        return Ok(GatekeeperIngressOutcome::TaskMissing);
+    }
+    let open_members: Vec<Attention> = crate::attentions::load_group_members_in_tx(conn, &group.id)?
+        .into_iter()
+        .filter(|m| m.answer_state == "open")
+        .collect();
+    if open_members.is_empty() {
+        return Ok(GatekeeperIngressOutcome::TaskMissing);
+    }
+    let Some(origin_id) = group
+        .association_task_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| group.source_task_id.as_deref().filter(|s| !s.is_empty()))
+    else {
+        return Ok(GatekeeperIngressOutcome::TaskMissing);
+    };
+    let Some(task) = query_task(conn, origin_id)?.filter(|t| t.deleted_at.is_none()) else {
+        return Ok(GatekeeperIngressOutcome::TaskMissing);
+    };
+    let payload_json = followup_batch_payload_json(&group, &task, &open_members);
+
+    if let Some(active) = conn
+        .query_row(
+            &format!("{GATEKEEPER_EVENT_SELECT} WHERE work_item_id = ?1 AND state IN ('queued', 'evaluating') LIMIT 1"),
+            [&task.id],
+            map_gatekeeper_event,
+        )
+        .optional()?
+    {
+        if active.trigger_kind == GatekeeperTriggerKind::FollowupProposals
+            && active.state == GatekeeperEventState::Queued
+        {
+            conn.execute(
+                "UPDATE gatekeeper_events SET original_payload_json = ?2 WHERE id = ?1 AND state = 'queued'",
+                params![active.id, payload_json],
+            )?;
+            return Ok(GatekeeperIngressOutcome::Queued {
+                event_id: active.id,
+                operator_question_id: None,
+            });
+        }
+        return Ok(GatekeeperIngressOutcome::AlreadyActive);
+    }
+
+    let execution_id = execution_id_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| group.source_run_id.clone().filter(|s| !s.is_empty()))
+        .or_else(|| {
+            conn.query_row(
+                "SELECT id FROM work_executions WHERE work_item_id = ?1 ORDER BY CAST(created_at AS INTEGER) DESC, id DESC LIMIT 1",
+                [&task.id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        })
+        .unwrap_or_default();
+
+    let now_epoch = boss_engine_utils::epoch_time::now_epoch_secs();
+    let now = now_epoch.to_string();
+    let desc_sha = task_description_sha256(&task.description);
+    let event_id = next_id("gk");
+
+    let cap_disposition = if crate::bg_coordinator::unavailable(conn)? {
+        Some(GatekeeperDisposition::PassthroughUnavailable)
+    } else if count_item_events_in_window_in_tx(conn, &task.id, now_epoch, GATEKEEPER_STORM_WINDOW_SECS)?
+        >= MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR
+    {
+        Some(GatekeeperDisposition::PassthroughRateLimit)
+    } else {
+        None
+    };
+
+    if let Some(disposition) = cap_disposition {
+        let event = GatekeeperEvent::builder()
+            .id(event_id.clone())
+            .work_item_id(task.id.clone())
+            .product_id(task.product_id.clone())
+            .execution_id(execution_id)
+            .trigger_kind(GatekeeperTriggerKind::FollowupProposals)
+            .original_payload_json(payload_json)
+            .task_snapshot_updated_at(task.updated_at.clone())
+            .task_description_sha256(desc_sha)
+            .state(GatekeeperEventState::Passthrough)
+            .disposition(disposition)
+            .created_at(now.clone())
+            .resolved_at(now)
+            .build();
+        insert_gatekeeper_event_row(conn, &event)?;
+        return Ok(GatekeeperIngressOutcome::Passthrough {
+            event_id,
+            disposition,
+            operator_question_id: None,
+        });
+    }
+
+    let event = GatekeeperEvent::builder()
+        .id(event_id.clone())
+        .work_item_id(task.id.clone())
+        .product_id(task.product_id.clone())
+        .execution_id(execution_id)
+        .trigger_kind(GatekeeperTriggerKind::FollowupProposals)
+        .original_payload_json(payload_json)
+        .task_snapshot_updated_at(task.updated_at.clone())
+        .task_description_sha256(desc_sha)
+        .state(GatekeeperEventState::Queued)
+        .created_at(now)
+        .build();
+    insert_gatekeeper_event_row(conn, &event)?;
+    Ok(GatekeeperIngressOutcome::Queued {
+        event_id,
+        operator_question_id: None,
+    })
+}
+
 /// Atomically promote one active (`queued` / `evaluating`) gatekeeper event to
 /// `passthrough` inside an existing `Immediate` transaction.
 ///
@@ -1405,6 +1582,10 @@ fn promote_gatekeeper_event_passthrough_in_tx(
         }
         GatekeeperTriggerKind::LiveBlocked | GatekeeperTriggerKind::EffortEscalation => {
             // The `work_attention_items` row pausing auto-nudges is already filed.
+        }
+        GatekeeperTriggerKind::FollowupProposals => {
+            // The pending proposals remain `open` in the originating task's
+            // `followup` attention group for human review.
         }
     }
 
@@ -1852,6 +2033,117 @@ impl WorkDb {
                 GatekeeperDisposition::PassthroughUnavailable,
                 &now,
                 Some("background coordinator unavailable"),
+            )? {
+                promoted.push(summary);
+            }
+        }
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(promoted)
+    }
+
+    /// Enqueue `followup_proposals` gatekeeper events for any open `followup`
+    /// attention groups that still have untriaged `open` members not yet
+    /// covered by a non-superseded `followup_proposals` event (for example,
+    /// batches staged before `bg_coordinator_followup_triage` was enabled,
+    /// batches from `reconcile_task_followups`, or proposals submitted while
+    /// another gatekeeper event occupied the originating item).
+    pub fn enqueue_pending_followup_batches(&self) -> Result<Vec<String>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let candidate_groups: Vec<(String, Option<String>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT g.id, COALESCE(g.association_task_id, g.source_task_id)
+                 FROM attention_groups g
+                 WHERE g.kind = 'followup'
+                   AND g.state IN ('open', 'partially_answered')
+                   AND EXISTS (
+                       SELECT 1 FROM attentions a
+                       WHERE a.group_id = g.id AND a.answer_state = 'open'
+                   )
+                 ORDER BY CAST(g.created_at AS INTEGER) ASC, g.id ASC",
+            )?;
+            collect_rows(stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?)?
+        };
+        let mut enqueued = Vec::new();
+        for (group_id, origin_id) in candidate_groups {
+            let Some(origin_id) = origin_id.filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let open_ids: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM attentions WHERE group_id = ?1 AND answer_state = 'open' ORDER BY ordinal ASC, id ASC",
+                )?;
+                collect_rows(stmt.query_map([&group_id], |row| row.get(0))?)?
+            };
+            if open_ids.is_empty() {
+                continue;
+            }
+            // Skip batches whose entire set of still-open members was already
+            // covered by a prior `followup_proposals` event (unless that event
+            // was superseded by a newer event, in which case it never got to
+            // triage the follow-ups).
+            let prior_payloads: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT original_payload_json FROM gatekeeper_events
+                     WHERE work_item_id = ?1
+                       AND trigger_kind = 'followup_proposals'
+                       AND COALESCE(disposition, '') != 'superseded_by_newer_event'",
+                )?;
+                collect_rows(stmt.query_map([&origin_id], |row| row.get(0))?)?
+            };
+            let all_covered = open_ids.iter().all(|atn_id| {
+                prior_payloads.iter().any(|raw| {
+                    serde_json::from_str::<serde_json::Value>(raw)
+                        .ok()
+                        .and_then(|v| v.get("proposals").and_then(serde_json::Value::as_array).cloned())
+                        .is_some_and(|arr| {
+                            arr.iter()
+                                .any(|p| p.get("attention_id").and_then(serde_json::Value::as_str) == Some(atn_id))
+                        })
+                })
+            });
+            if all_covered {
+                continue;
+            }
+            if let GatekeeperIngressOutcome::Queued { event_id, .. } =
+                ingress_followup_proposals_in_tx(&tx, &group_id, None)?
+            {
+                enqueued.push(event_id);
+            }
+        }
+        tx.commit()?;
+        Ok(enqueued)
+    }
+
+    /// Atomically promote every active `followup_proposals` event to
+    /// `passthrough_unavailable` (used when `bg_coordinator_followup_triage`
+    /// is disabled at runtime while `background_coordinator` stays on).
+    pub fn promote_active_followup_gatekeeper_events_unavailable(&self) -> Result<Vec<GatekeeperPromotionSummary>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let active_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM gatekeeper_events
+                 WHERE state IN ('queued', 'evaluating')
+                   AND trigger_kind = 'followup_proposals'
+                 ORDER BY CAST(created_at AS INTEGER) ASC, id ASC",
+            )?;
+            collect_rows(stmt.query_map([], |row| row.get(0))?)?
+        };
+        if active_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = now_string();
+        let mut pending = PendingEvents::new();
+        let mut promoted = Vec::with_capacity(active_ids.len());
+        for event_id in active_ids {
+            if let Some(summary) = promote_gatekeeper_event_passthrough_in_tx(
+                &tx,
+                &mut pending,
+                &event_id,
+                GatekeeperDisposition::PassthroughUnavailable,
+                &now,
+                Some("bg_coordinator_followup_triage disabled"),
             )? {
                 promoted.push(summary);
             }

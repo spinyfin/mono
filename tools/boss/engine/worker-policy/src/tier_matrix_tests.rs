@@ -244,6 +244,7 @@ fn seed(variant: &str) -> serde_json::Value {
     match variant {
         "AnswerOperatorQuestion" => json!({"type": tag, "answer": {"kind": "yes_no", "value": true}}),
         "ResolveGatekeeperEvent" => json!({"type": tag, "resolution": {"outcome": "answer"}}),
+        "TriageFollowupProposal" => json!({"type": tag, "action": {"action": "reject", "reason": "duplicate"}}),
         // `input` is flattened into the request, so its fields sit at the root.
         "CreateAutomation" => json!({
             "type": tag, "product_id": "p", "name": "n", "standing_instruction": "s",

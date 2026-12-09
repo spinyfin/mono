@@ -66,6 +66,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
             on_heap(|| gatekeeper::handle(ctx, r))
         }
         r @ (FrontendRequest::ResolveGatekeeperEvent { .. }
+        | FrontendRequest::TriageFollowupProposal { .. }
         | FrontendRequest::GetGatekeeperDigest { .. }
         | FrontendRequest::GetGatekeeperEvent { .. }
         | FrontendRequest::WriteGatekeeperNotes { .. }) => on_heap(|| gatekeeper::handle(ctx, r)),

@@ -1631,6 +1631,10 @@ mod floor_tests {
             super::super::schema_gatekeeper_withdrawal::MIGRATION_ID,
             Box::new(|c| super::super::schema_gatekeeper_withdrawal::migrate(c).unwrap()),
         ));
+        steps.push((
+            super::super::schema_gatekeeper::FOLLOWUP_PROPOSALS_TRIGGER_MIGRATION_ID,
+            Box::new(|c| super::super::schema_gatekeeper::migrate_followup_proposals_trigger(c).unwrap()),
+        ));
         steps.sort_by_key(|(id, _)| *id);
         for (_, apply) in steps {
             apply(&expected);

@@ -484,6 +484,14 @@ pub const AUTOMATIC_REVISION_PREFIXES: &[&str] = &[
     CREATED_VIA_CI_FIX_PREFIX,
     CREATED_VIA_PR_REVIEW_PREFIX,
 ];
+/// Prefix for tasks/chores created when the unattended background coordinator
+/// automatically accepts a worker follow-up proposal:
+/// `bg_coordinator:followup_proposal:<proposal_or_attention_id>`.
+pub const CREATED_VIA_BG_FOLLOWUP_PROPOSAL_PREFIX: &str = "bg_coordinator:followup_proposal:";
+/// Prefix for decision-card items raised when the unattended background
+/// coordinator forwards a worker follow-up proposal to the human for a
+/// judgment call: `bg_coordinator:followup_card:<proposal_or_attention_id>`.
+pub const CREATED_VIA_BG_FOLLOWUP_CARD_PREFIX: &str = "bg_coordinator:followup_card:";
 /// Prefix for the chore produced by graduating an idea to a chore
 /// (`FrontendRequest::GraduateIdea`): `idea-graduation:<ideas.id>`. The
 /// idea id is the back-pointer; graduating to a project has no equivalent
@@ -520,6 +528,8 @@ pub fn is_known_created_via(value: &str) -> bool {
         || value.starts_with(CREATED_VIA_BOOTHBY_PREFIX)
         || value.starts_with(CREATED_VIA_IDEA_GRADUATION_PREFIX)
         || value.starts_with(CREATED_VIA_PROGRESSION_PREFIX)
+        || value.starts_with(CREATED_VIA_BG_FOLLOWUP_PROPOSAL_PREFIX)
+        || value.starts_with(CREATED_VIA_BG_FOLLOWUP_CARD_PREFIX)
         || value.starts_with("pr-comment:")
 }
 

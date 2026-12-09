@@ -1183,6 +1183,7 @@ fn describe_followup_override(
     effective_name: &str,
     override_: &FollowupMemberOverride,
     origin: &Task,
+    actor_label: &str,
 ) -> Option<String> {
     let mut changes = Vec::new();
     if let Some(name) = override_.name.as_deref().filter(|s| !s.is_empty())
@@ -1216,20 +1217,389 @@ fn describe_followup_override(
     if changes.is_empty() {
         None
     } else {
-        Some(format!("human edited before creation: {}", changes.join(", ")))
+        Some(format!("{actor_label} edited before creation: {}", changes.join(", ")))
     }
 }
 
 /// Unfinished source work item an actioned follow-up must wait for before
 /// dispatching; `pr_url` is set when the item has an open (or unknown-state)
 /// PR.
-struct UnfinishedSource {
-    prerequisite_task_id: String,
-    product_id: String,
-    task_name: String,
+pub(crate) struct UnfinishedSource {
+    pub(crate) prerequisite_task_id: String,
+    pub(crate) product_id: String,
+    pub(crate) task_name: String,
     /// `None` when the source item has no PR yet but is not finished either.
-    pr_url: Option<String>,
-    can_block_same_product: bool,
+    pub(crate) pr_url: Option<String>,
+    pub(crate) can_block_same_product: bool,
+}
+
+/// Caller mode for [`create_followup_task_for_member_in_tx`]. Both the human
+/// batch-accept gesture (`action_followup_group`) and background-coordinator
+/// follow-up triage call the exact same creation helper, differing only in
+/// duplicate enforcement, autostart policy, `created_via` provenance, and
+/// `worker_proposals` decision attribution.
+pub(crate) enum FollowupAcceptMode<'a> {
+    Human,
+    BackgroundCoordinator { reason: Option<&'a str> },
+    BackgroundCoordinatorForwardCard,
+}
+
+/// Load a group's members in display order within an open transaction.
+pub(crate) fn load_group_members_in_tx(conn: &Connection, group_id: &str) -> Result<Vec<Attention>> {
+    members_in_tx(conn, group_id)
+}
+
+/// Load an attention group by id within an open transaction.
+pub(crate) fn load_attention_group_in_tx(conn: &Connection, group_id: &str) -> Result<Option<AttentionGroup>> {
+    query_attention_group(conn, group_id)
+}
+
+/// Resolve whether `origin` is unfinished and should gate same-product
+/// follow-ups. Exposed crate-wide so background-coordinator triage shares the
+/// exact gating logic used by human batch-accept.
+pub(crate) fn resolve_unfinished_source_in_tx(
+    conn: &Connection,
+    origin: &Task,
+    pr_checker: &dyn PrStateChecker,
+) -> Result<Option<UnfinishedSource>> {
+    resolve_unfinished_source(conn, origin, pr_checker)
+}
+
+fn origin_provenance_in_tx(conn: &Connection, origin: &Task) -> Result<(Option<i64>, Option<i64>)> {
+    let pr_owner = if origin.kind == TaskKind::Revision {
+        let root_id = chain_root(conn, &origin.id)?;
+        match query_task(conn, &root_id)? {
+            Some(root) => root,
+            None => origin.clone(),
+        }
+    } else {
+        origin.clone()
+    };
+    let origin_short_id = pr_owner.short_id.or(origin.short_id);
+    let origin_pr_number = pr_owner
+        .pr_url
+        .as_deref()
+        .and_then(boss_github::pr_url::pr_number_from_url)
+        .map(|n| n as i64);
+    Ok((origin_short_id, origin_pr_number))
+}
+
+/// Check whether an active (non-deleted, non-archived) work item in `product_id`
+/// already duplicates `member` — either via an existing `linked_work_item_id`
+/// or an exact case-insensitive trimmed title match. Used by automated
+/// background-coordinator triage alongside `insert_*`'s recent-duplicate guard.
+fn find_duplicate_followup_target_in_tx(
+    conn: &Connection,
+    product_id: &str,
+    effective_name: &str,
+    linked_work_item_id: Option<&str>,
+) -> Result<Option<(String, Option<i64>)>> {
+    if let Some(linked_id) = linked_work_item_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let resolved = resolve_friendly_work_item_id(conn, linked_id)?.unwrap_or_else(|| linked_id.to_owned());
+        if let Some(existing) = query_task(conn, &resolved)?
+            && existing.deleted_at.is_none()
+            && existing.status != TaskStatus::Archived
+        {
+            return Ok(Some((existing.id, existing.short_id)));
+        }
+    }
+    let row: Option<(String, Option<i64>)> = conn
+        .query_row(
+            "SELECT id, short_id
+             FROM tasks
+             WHERE product_id = ?1
+               AND LOWER(TRIM(name)) = LOWER(TRIM(?2))
+               AND deleted_at IS NULL
+               AND status != 'archived'
+             ORDER BY CAST(created_at AS INTEGER) DESC, id DESC
+             LIMIT 1",
+            params![product_id, effective_name],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    Ok(row)
+}
+
+/// Shared single-member task/chore creation path for follow-up proposals.
+/// Called by both [`action_followup_group`] (human batch-accept) and
+/// [`WorkDb::triage_followup_proposal`] (background coordinator accept and
+/// forward-as-card).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_followup_task_for_member_in_tx(
+    conn: &Connection,
+    origin: &Task,
+    unfinished_source: Option<&UnfinishedSource>,
+    m: &Attention,
+    override_: &FollowupMemberOverride,
+    mode: FollowupAcceptMode<'_>,
+    actor: &str,
+    provenance: Option<&str>,
+) -> Result<(Task, String)> {
+    let name = override_
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| m.proposed_name.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .with_context(|| format!("accepted followup {} has no proposed_name and no override name", m.id))?
+        .to_owned();
+    let mut description = override_.description.clone().or_else(|| m.proposed_description.clone());
+    let effort = parse_effort(override_.effort.as_deref().or(m.proposed_effort.as_deref()));
+    let work_kind = override_.work_kind.as_deref().or(m.proposed_work_kind.as_deref());
+
+    // Re-parenting: an explicit override product wins outright; an
+    // explicit override project must belong to the effective product.
+    // Without an override, both default to the originating task's own.
+    let product_id = override_
+        .product_id
+        .clone()
+        .unwrap_or_else(|| origin.product_id.clone());
+    let project_id = match override_.project_id.clone() {
+        Some(project_id) => {
+            let project = query_project(conn, &project_id)?
+                .with_context(|| format!("re-parent target project {project_id} does not exist"))?;
+            if project.product_id != product_id {
+                bail!(
+                    "re-parent target project {project_id} belongs to product {}, not {product_id}",
+                    project.product_id
+                );
+            }
+            Some(project_id)
+        }
+        // Re-parenting to a different product with no explicit project
+        // files a product-level chore there, mirroring the no-override
+        // "task has no project" case below — unless the caller explicitly
+        // asked for a `task`, in which case silently downgrading to a
+        // chore would contradict their gesture; refuse instead.
+        None if override_.product_id.is_some() => {
+            if work_kind == Some("task") {
+                bail!("re-parenting to product {product_id} as a task requires an explicit project_id");
+            }
+            None
+        }
+        None => origin.project_id.clone(),
+    };
+
+    let (origin_task_short_id, origin_pr_number) = origin_provenance_in_tx(conn, origin)?;
+
+    if matches!(mode, FollowupAcceptMode::BackgroundCoordinator { .. })
+        && let Some((existing_id, existing_short_id)) =
+            find_duplicate_followup_target_in_tx(conn, &product_id, &name, m.linked_work_item_id.as_deref())?
+    {
+        let label = existing_short_id
+            .map(|n| format!("T{n} ({existing_id})"))
+            .unwrap_or(existing_id);
+        bail!("duplicate follow-up proposal: work item {label} already exists with title {name:?}");
+    }
+
+    let mut depends_on = Vec::new();
+    let mut autostart = matches!(mode, FollowupAcceptMode::Human);
+    if !matches!(mode, FollowupAcceptMode::BackgroundCoordinatorForwardCard)
+        && let Some(source) = unfinished_source
+    {
+        if product_id == source.product_id {
+            if source.can_block_same_product {
+                depends_on.push(source.prerequisite_task_id.clone());
+            }
+        } else {
+            autostart = false;
+            let note = format_cross_product_wait_note(&source.task_name, source.pr_url.as_deref());
+            description = Some(append_description_note(description, &note));
+        }
+    }
+
+    let proposal_key = m.source_proposal_id.as_deref().unwrap_or(&m.id);
+    let created_via = match mode {
+        FollowupAcceptMode::Human => CREATED_VIA_ATTENTION.to_owned(),
+        FollowupAcceptMode::BackgroundCoordinator { .. } => {
+            let proposal_label = m
+                .source_proposal_id
+                .as_deref()
+                .map(|id| format!("proposal {id}"))
+                .unwrap_or_else(|| format!("attention {}", m.id));
+            let origin_label = origin_task_short_id
+                .map(|n| format!("T{n}"))
+                .unwrap_or_else(|| origin.id.clone());
+            let provenance_note = format!(
+                "_Automatically accepted from worker follow-up {proposal_label} (origin: {origin_label}) \
+                 by the background coordinator; created with autostart off._"
+            );
+            description = Some(append_description_note(description, &provenance_note));
+            format!(
+                "{}{proposal_key}",
+                boss_protocol::CREATED_VIA_BG_FOLLOWUP_PROPOSAL_PREFIX
+            )
+        }
+        FollowupAcceptMode::BackgroundCoordinatorForwardCard => {
+            format!("{}{proposal_key}", boss_protocol::CREATED_VIA_BG_FOLLOWUP_CARD_PREFIX)
+        }
+    };
+
+    let force_duplicate = matches!(
+        mode,
+        FollowupAcceptMode::Human | FollowupAcceptMode::BackgroundCoordinatorForwardCard
+    );
+
+    // Honor an explicit chore kind from the proposal or override.
+    let as_chore = work_kind == Some("chore") || project_id.is_none();
+
+    let mut created = if as_chore {
+        insert_chore_in_tx_as_actor_with_provenance(
+            conn,
+            CreateChoreInput::builder()
+                .product_id(product_id.clone())
+                .name(name.as_str())
+                .maybe_description(description)
+                .maybe_effort_level(effort)
+                .autostart(autostart)
+                .depends_on(depends_on)
+                .created_via(created_via)
+                .maybe_origin_task_short_id(origin_task_short_id)
+                .maybe_origin_pr_number(origin_pr_number)
+                .force_duplicate(force_duplicate)
+                .build(),
+            actor,
+            provenance,
+        )?
+    } else {
+        let project_id = project_id
+            .clone()
+            .expect("project_id is present when as_chore is false");
+        let task = insert_task_in_tx_as_actor_with_provenance(
+            conn,
+            CreateTaskInput::builder()
+                .product_id(product_id.clone())
+                .project_id(project_id)
+                .name(name.as_str())
+                .maybe_description(description)
+                .maybe_effort_level(effort)
+                .autostart(autostart)
+                .depends_on(depends_on)
+                .created_via(created_via)
+                .force_duplicate(force_duplicate)
+                .build(),
+            actor,
+            provenance,
+        )?;
+        if origin_task_short_id.is_some() || origin_pr_number.is_some() {
+            conn.execute(
+                "UPDATE tasks SET origin_task_short_id = ?2, origin_pr_number = ?3 WHERE id = ?1",
+                params![task.id, origin_task_short_id, origin_pr_number],
+            )?;
+            query_task(conn, &task.id)?
+                .with_context(|| format!("missing followup task after provenance stamp: {}", task.id))?
+        } else {
+            task
+        }
+    };
+
+    let decision_reason = match mode {
+        FollowupAcceptMode::Human => {
+            let reason = describe_followup_override(m, &name, override_, origin, "human")
+                .unwrap_or_else(|| "accepted as proposed".to_owned());
+            mark_followup_proposal_decided_in_tx(
+                conn,
+                m.source_proposal_id.as_deref(),
+                Some(created.id.as_str()),
+                &reason,
+                boss_protocol::ProposalDecider::Human,
+            )?;
+            reason
+        }
+        FollowupAcceptMode::BackgroundCoordinator { reason: note } => {
+            let mut reason = describe_followup_override(m, &name, override_, origin, "background coordinator")
+                .unwrap_or_else(|| "accepted by background coordinator (autostart off)".to_owned());
+            if let Some(note) = note.map(str::trim).filter(|s| !s.is_empty()) {
+                reason.push_str(&format!("; {note}"));
+            }
+            mark_followup_proposal_decided_in_tx(
+                conn,
+                m.source_proposal_id.as_deref(),
+                Some(created.id.as_str()),
+                &reason,
+                boss_protocol::ProposalDecider::Coordinator,
+            )?;
+            reason
+        }
+        FollowupAcceptMode::BackgroundCoordinatorForwardCard => {
+            // Leave `worker_proposals` in `proposed` until the human answers the card.
+            let _ = &mut created;
+            "forwarded to human as decision card".to_owned()
+        }
+    };
+
+    Ok((created, decision_reason))
+}
+
+/// Reconcile a `followup` attention group's state and `produced_artifact_ref`
+/// after the background coordinator accepts, rejects, or forwards one member.
+/// Preserves per-member `worker_proposals` decisions (never overwrites an
+/// already-recorded rejection reason or a forwarded proposal waiting on a human
+/// card).
+pub(crate) fn sync_followup_group_after_triage_in_tx(
+    conn: &Connection,
+    group_id: &str,
+    newly_created_task: Option<&Task>,
+    dismissed_reason_hint: Option<&str>,
+    now: &str,
+) -> Result<AttentionGroup> {
+    let group = query_attention_group(conn, group_id)?.with_context(|| format!("missing followup group {group_id}"))?;
+    let mut created_refs: Vec<serde_json::Value> = group
+        .produced_artifact_ref
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|val| val.get("tasks").and_then(serde_json::Value::as_array).cloned())
+        .unwrap_or_default();
+    if let Some(task) = newly_created_task {
+        created_refs.push(serde_json::json!({
+            "task_id": task.id,
+            "short_id": task.short_id,
+            "kind": task.kind,
+        }));
+    }
+    let artifact_ref = if created_refs.is_empty() {
+        None
+    } else {
+        Some(serde_json::json!({ "tasks": created_refs }).to_string())
+    };
+    let members = members_in_tx(conn, group_id)?;
+    let open_count = members.iter().filter(|m| m.answer_state == "open").count();
+    if open_count > 0 {
+        conn.execute(
+            "UPDATE attention_groups
+             SET state = 'partially_answered',
+                 produced_artifact_kind = CASE WHEN ?2 IS NOT NULL THEN 'tasks' ELSE produced_artifact_kind END,
+                 produced_artifact_ref = COALESCE(?2, produced_artifact_ref)
+             WHERE id = ?1 AND state NOT IN ('actioned', 'dismissed')",
+            params![group_id, artifact_ref],
+        )?;
+    } else if members.iter().any(|m| m.answer_state == "answered") {
+        let reference = artifact_ref.unwrap_or_else(|| r#"{"tasks":[]}"#.to_owned());
+        conn.execute(
+            "UPDATE attention_groups
+             SET state = 'actioned',
+                 produced_artifact_kind = 'tasks',
+                 produced_artifact_ref = ?2,
+                 actioned_at = COALESCE(actioned_at, ?3)
+             WHERE id = ?1 AND state NOT IN ('actioned', 'dismissed')",
+            params![group_id, reference, now],
+        )?;
+    } else {
+        let reason = dismissed_reason_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| lifecycle::resolved_members_reason(&members));
+        conn.execute(
+            "UPDATE attention_groups
+             SET state = 'dismissed',
+                 dismissed_at = COALESCE(dismissed_at, ?2),
+                 dismissed_reason = COALESCE(dismissed_reason, ?3)
+             WHERE id = ?1 AND state NOT IN ('actioned', 'dismissed')",
+            params![group_id, now, reason],
+        )?;
+    }
+    query_attention_group(conn, group_id)?
+        .with_context(|| format!("missing followup group after triage sync: {group_id}"))
 }
 
 /// Inspect the originating work item (walking to the chain root when it is a
@@ -1384,122 +1754,21 @@ fn action_followup_group(
     let mut created_refs = Vec::with_capacity(accepted.len());
     for m in accepted {
         let override_ = overrides.get(&m.id).unwrap_or(&empty_override);
-
-        let name = override_
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| m.proposed_name.as_deref().map(str::trim).filter(|s| !s.is_empty()))
-            .with_context(|| format!("accepted followup {} has no proposed_name and no override name", m.id))?
-            .to_owned();
-        let mut description = override_.description.clone().or_else(|| m.proposed_description.clone());
-        let effort = parse_effort(override_.effort.as_deref().or(m.proposed_effort.as_deref()));
-        let work_kind = override_.work_kind.as_deref().or(m.proposed_work_kind.as_deref());
-
-        // Re-parenting: an explicit override product wins outright; an
-        // explicit override project must belong to the effective product.
-        // Without an override, both default to the originating task's own.
-        let product_id = override_
-            .product_id
-            .clone()
-            .unwrap_or_else(|| origin.product_id.clone());
-        let project_id = match override_.project_id.clone() {
-            Some(project_id) => {
-                let project = query_project(conn, &project_id)?
-                    .with_context(|| format!("re-parent target project {project_id} does not exist"))?;
-                if project.product_id != product_id {
-                    bail!(
-                        "re-parent target project {project_id} belongs to product {}, not {product_id}",
-                        project.product_id
-                    );
-                }
-                Some(project_id)
-            }
-            // Re-parenting to a different product with no explicit project
-            // files a product-level chore there, mirroring the no-override
-            // "task has no project" case below — unless the human explicitly
-            // asked for a `task`, in which case silently downgrading to a
-            // chore would contradict their gesture; refuse instead.
-            None if override_.product_id.is_some() => {
-                if work_kind == Some("task") {
-                    bail!("re-parenting to product {product_id} as a task requires an explicit project_id");
-                }
-                None
-            }
-            None => origin.project_id.clone(),
-        };
-
-        let mut depends_on = Vec::new();
-        let mut autostart = true;
-        if let Some(source) = &unfinished_source {
-            if product_id == source.product_id {
-                if source.can_block_same_product {
-                    depends_on.push(source.prerequisite_task_id.clone());
-                }
-            } else {
-                autostart = false;
-                let note = format_cross_product_wait_note(&source.task_name, source.pr_url.as_deref());
-                description = Some(append_description_note(description, &note));
-            }
-        }
-
-        // Honor an explicit chore kind from the proposal or human override.
-        // Actioning is an explicit human gesture, so allow duplicates.
-        let as_chore = work_kind == Some("chore") || project_id.is_none();
-
-        let created = if as_chore {
-            insert_chore_in_tx_as_actor_with_provenance(
-                conn,
-                CreateChoreInput::builder()
-                    .product_id(product_id.clone())
-                    .name(name.as_str())
-                    .maybe_description(description)
-                    .maybe_effort_level(effort)
-                    .autostart(autostart)
-                    .depends_on(depends_on)
-                    .created_via(CREATED_VIA_ATTENTION)
-                    .force_duplicate(true)
-                    .build(),
-                actor,
-                provenance,
-            )?
-        } else {
-            let project_id = project_id
-                .clone()
-                .expect("project_id is present when as_chore is false");
-            insert_task_in_tx_as_actor_with_provenance(
-                conn,
-                CreateTaskInput::builder()
-                    .product_id(product_id.clone())
-                    .project_id(project_id)
-                    .name(name.as_str())
-                    .maybe_description(description)
-                    .maybe_effort_level(effort)
-                    .autostart(autostart)
-                    .depends_on(depends_on)
-                    .created_via(CREATED_VIA_ATTENTION)
-                    .force_duplicate(true)
-                    .build(),
-                actor,
-                provenance,
-            )?
-        };
+        let (created, _decision_reason) = create_followup_task_for_member_in_tx(
+            conn,
+            &origin,
+            unfinished_source.as_ref(),
+            m,
+            override_,
+            FollowupAcceptMode::Human,
+            actor,
+            provenance,
+        )?;
         created_refs.push(serde_json::json!({
             "task_id": created.id,
             "short_id": created.short_id,
             "kind": created.kind,
         }));
-
-        let decision_reason = describe_followup_override(m, &name, override_, &origin)
-            .unwrap_or_else(|| "accepted as proposed".to_owned());
-        mark_followup_proposal_decided_in_tx(
-            conn,
-            m.source_proposal_id.as_deref(),
-            Some(created.id.as_str()),
-            &decision_reason,
-            boss_protocol::ProposalDecider::Human,
-        )?;
         created_ids.push(created.id);
     }
 
