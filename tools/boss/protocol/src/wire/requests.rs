@@ -5,21 +5,17 @@ use super::*;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FrontendRequest {
-    /// Engine-side abandon for a non-terminal `ci_remediations`
-    /// attempt. Distinct from `MarkCiRemediationFailed` (the
-    /// worker-facing "I gave up" surface) in that the caller is
-    /// explicitly stepping away (manual override). Idempotent on rows
-    /// already terminal — returns [`FrontendEvent::WorkError`].
+    /// Engine-side abandon for a non-terminal `ci_remediations` attempt. Distinct from `MarkCiRemediationFailed`
+    /// (the worker-facing "I gave up" surface) in that the caller is explicitly stepping away (manual override).
+    /// Idempotent on rows already terminal — returns [`FrontendEvent::WorkError`].
     AbandonCiRemediation {
         attempt_id: String,
         reason: String,
     },
 
-    /// Engine-side abandon: flip a non-terminal attempt to `abandoned`
-    /// with the supplied reason. Distinct from `mark-failed` in that the
-    /// caller is explicitly stepping away (PR closed, parent merged
-    /// externally, manual override) rather than declaring the worker
-    /// gave up. Idempotent; rows already terminal yield a WorkError.
+    /// Engine-side abandon: flip a non-terminal attempt to `abandoned` with the supplied reason. Distinct from
+    /// `mark-failed` in that the caller is explicitly stepping away (PR closed, parent merged externally, manual
+    /// override) rather than declaring the worker gave up. Idempotent; rows already terminal yield a WorkError.
     AbandonConflictResolution {
         attempt_id: String,
         reason: String,
@@ -30,10 +26,9 @@ pub enum FrontendRequest {
         id: String,
     },
 
-    /// Action an open/partially-answered attention group — produce the
-    /// downstream artifact (one revision, one design task, or a batch
-    /// of new tasks) and transition the group to `actioned`. Replies
-    /// with [`FrontendEvent::AttentionGroupActioned`].
+    /// Action an open/partially-answered attention group — produce the downstream artifact (one revision, one design
+    /// task, or a batch of new tasks) and transition the group to `actioned`. Replies with
+    /// [`FrontendEvent::AttentionGroupActioned`].
     ActionAttentionGroup {
         /// Group id (`atg_…`) or `A<n>` short id.
         id: String,
@@ -52,23 +47,19 @@ pub enum FrontendRequest {
         member_overrides: HashMap<String, FollowupMemberOverride>,
     },
 
-    /// Declare a `blocks` edge from `dependent` to `prerequisite`.
-    /// Idempotent: re-adding an existing edge is a no-op. Cycles are
-    /// rejected at the engine before insert.
+    /// Declare a `blocks` edge from `dependent` to `prerequisite`. Idempotent: re-adding an existing edge is a
+    /// no-op. Cycles are rejected at the engine before insert.
     AddDependency {
         #[serde(flatten)]
         input: AddDependencyInput,
     },
 
-    /// Register a new remote SSH host. The engine stores the row, then
-    /// pushes the `boss-remote-run` wrapper, verifies `cube` is invocable
-    /// over non-interactive SSH, and runs capability discovery against the
-    /// host — the same `host_provisioning` sequence `bossctl hosts add`
-    /// drives. Discovered capabilities are persisted with `source =
-    /// "auto"`. On success replies with [`FrontendEvent::HostResult`]. On
-    /// failure replies with [`FrontendEvent::Error`] with a human-readable
-    /// message. The host row is created before provisioning; if any step
-    /// fails the host is left disabled (same policy as the CLI).
+    /// Register a new remote SSH host. The engine stores the row, then pushes the `boss-remote-run` wrapper, verifies
+    /// `cube` is invocable over non-interactive SSH, and runs capability discovery against the host — the same
+    /// `host_provisioning` sequence `bossctl hosts add` drives. Discovered capabilities are persisted with `source =
+    /// "auto"`. On success replies with [`FrontendEvent::HostResult`]. On failure replies with [`FrontendEvent::Error`]
+    /// with a human-readable message. The host row is created before provisioning; if any step fails the host is left
+    /// disabled (same policy as the CLI).
     AddHost {
         id: String,
         ssh_target: String,
@@ -78,16 +69,15 @@ pub enum FrontendRequest {
         tags: Vec<String>,
     },
 
-    /// Add one user-defined capability tag to a registered host.
-    /// Replies with [`FrontendEvent::HostUpdated`] on success.
+    /// Add one user-defined capability tag to a registered host. Replies with [`FrontendEvent::HostUpdated`] on
+    /// success.
     AddHostTag {
         host_id: String,
         tag: String,
     },
 
-    /// Record the human's answer for one attention member (`atn_…`).
-    /// Replies with [`FrontendEvent::AttentionGroupUpdated`] carrying
-    /// the group's updated state.
+    /// Record the human's answer for one attention member (`atn_…`). Replies with
+    /// [`FrontendEvent::AttentionGroupUpdated`] carrying the group's updated state.
     AnswerAttention {
         /// The individual attention id (`atn_…`).
         id: String,
@@ -923,6 +913,9 @@ pub enum FrontendRequest {
         #[serde(default)]
         refresh: bool,
     },
+
+    /// Read the pre-merge reviewer pair. Replies with [`FrontendEvent::ReviewDriversResult`].
+    GetReviewDrivers,
 
     /// One immutable review-guide version's full Markdown content, by id.
     /// Fetched only when a viewer actually opens the guide — board/task
@@ -2665,9 +2658,14 @@ pub enum FrontendRequest {
         input: SetProjectDesignDocInput,
     },
 
-    /// Set one per-installation setting: `enabled` for booleans, `value`
-    /// for strings. `settings.toml` is written atomically before the
-    /// [`FrontendEvent::SettingSet`] reply confirms the persisted value.
+    /// Persist two distinct registered review-capable drivers for newly dispatched pre-merge batches. Batches
+    /// already collecting keep their persisted members. Replies with [`FrontendEvent::ReviewDriversResult`].
+    SetReviewDrivers {
+        drivers: ReviewDrivers,
+    },
+
+    /// Set one per-installation setting: `enabled` for booleans, `value` for strings. `settings.toml` is
+    /// written atomically before the [`FrontendEvent::SettingSet`] reply confirms the persisted value.
     SetSetting {
         key: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

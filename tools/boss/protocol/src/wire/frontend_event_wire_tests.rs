@@ -1870,6 +1870,14 @@ fn tag_cases() -> Vec<TagCase> {
             expected_tag: "live_workspace_terminal_ready",
         },
         TagCase {
+            label: "ReviewDriversResult",
+            event: FrontendEvent::ReviewDriversResult {
+                current: ReviewDrivers::default(),
+                eligible: vec!["agy".into(), "claude".into(), "codex".into()],
+            },
+            expected_tag: "review_drivers_result",
+        },
+        TagCase {
             label: "ReviewGuideSummary",
             event: FrontendEvent::ReviewGuideSummary {
                 summary: Some(
@@ -2425,6 +2433,7 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::CommentsResolved { .. }
         | FrontendEvent::CommentsReviseDocResult { .. }
         | FrontendEvent::AnswerAgentRunsList { .. }
+        | FrontendEvent::ReviewDriversResult { .. }
         | FrontendEvent::ReviewGuideSummary { .. }
         | FrontendEvent::ReviewGuideContent { .. }
         | FrontendEvent::ReviewGuideRetryQueued { .. }

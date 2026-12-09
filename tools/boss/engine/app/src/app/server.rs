@@ -2904,8 +2904,10 @@ async fn serve_scoped(
                 let peer_pid_value = peer_pid(&stream).ok();
                 let server_state = server_state.clone();
                 boss_task_scope::spawn(async move {
-                    if let Err(err) =
-                        handle_frontend_connection(stream, server_state, peer_pid_value).await
+                    if let Err(err) = boss_engine_utils::heap_future::on_heap(|| {
+                        handle_frontend_connection(stream, server_state, peer_pid_value)
+                    })
+                    .await
                     {
                         tracing::error!(?err, "frontend connection failed");
                     }

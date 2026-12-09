@@ -9,9 +9,17 @@ pub(super) async fn dispatch_request(ctx: Dispatch, request: FrontendRequest, bu
         session_id: ctx.session_id.clone(),
         background: String::new(),
     };
-    attribution.scope(dispatch_attributed(ctx, request, bulk_read)).await;
+    // Build the attributed future off this frame. `dispatch_attributed`'s first
+    // poll still contains the per-verb match; constructing that future inline
+    // here would put a copy of it on every connection's stack.
+    attribution
+        .scope(boss_engine_utils::heap_future::on_heap(|| {
+            dispatch_attributed(ctx, request, bulk_read)
+        }))
+        .await;
 }
 
+#[inline(never)]
 async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_read: bool) {
     if read_admission::read_lane(&request) != read_admission::ReadLane::Ordered
         && !matches!(request, FrontendRequest::GetWorkTree { .. })
@@ -196,6 +204,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
             on_heap(|| design_docs::handle_get_product_design_doc(ctx, r))
         }
         r @ FrontendRequest::GetPrStatus { .. } => on_heap(|| pr_status::handle_get_pr_status(ctx, r)),
+        r @ FrontendRequest::GetReviewDrivers => on_heap(|| engine_meta::handle_get_review_drivers(ctx, r)),
         r @ FrontendRequest::GetReviewGuideContent { .. } => {
             on_heap(|| review_guide::handle_get_review_guide_content(ctx, r))
         }
@@ -418,6 +427,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
             on_heap(|| coordinator_handoff::handle_set_coordinator_handoff(ctx, r))
         }
         r @ FrontendRequest::SetProjectDesignDoc { .. } => on_heap(|| projects::handle_set_project_design_doc(ctx, r)),
+        r @ FrontendRequest::SetReviewDrivers { .. } => on_heap(|| engine_meta::handle_set_review_drivers(ctx, r)),
         r @ FrontendRequest::SetSetting { .. } => on_heap(|| engine_meta::handle_set_setting(ctx, r)),
         r @ FrontendRequest::SetTaskDocPointer { .. } => on_heap(|| work_items::handle_set_task_doc_pointer(ctx, r)),
         r @ FrontendRequest::Shutdown { .. } => on_heap(|| sessions::handle_shutdown(ctx, r)),

@@ -503,6 +503,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         | R::GetDriverTrafficSplit
         | R::GetHost { .. }
         | R::GetOffsiteBackup
+        | R::GetReviewDrivers
         | R::GetReviewGuideContent { .. }
         | R::GetReviewGuideSummary { .. }
         | R::GetSelectedProduct
@@ -559,6 +560,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         | R::SetDispatchPaused { .. }
         | R::SetDriverTrafficSplit { .. }
         | R::SetFeatureFlag { .. }
+        | R::SetReviewDrivers { .. }
         | R::SetHostEnabled { .. }
         | R::SetLiveStatusEnabled { .. }
         | R::SetOffsiteBackup { .. }
