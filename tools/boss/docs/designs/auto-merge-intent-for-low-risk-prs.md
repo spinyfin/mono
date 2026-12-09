@@ -2,7 +2,7 @@
 
 - Date: 2026-12-08
 - Status: proposed; initial criteria and implementation boundaries await design review
-- Amendment (2026-12-08): the backend study selected a required per-head authorization gate for both GitHub and Trunk; see [Selected backend enforcement](#selected-backend-enforcement) and the [backend head contract investigation](../investigations/auto-merge-backend-head-contract.md). Four breakdown entries were added and the gate's repository-administration cost awaits owner review
+- Amendment (2026-12-08): the selected next step is isolated live probes of the simpler head-bound submission route; see [Selected next step: live backend probes](#selected-next-step-live-backend-probes) and the [backend head contract investigation](../investigations/auto-merge-backend-head-contract.md). The per-head authorization gate is a contingency, not part of the active implementation breakdown
 - Project: Auto merge intent for low-risk PRs
 - Source baseline: `9697ee79` on `main`; source references below describe that revision
 - Related contracts: [merge intent](../merge-intent.md), [attention lifecycle](../attention-lifecycle.md), [coordinator guidance](../coordinator-product-guidance.md)
@@ -143,22 +143,29 @@ The current human intent and a proposed automatic intent are equivalent only in 
 - Gate every continuation: clean-probe settlement, deferred-check resumption, conflict continuation, GitHub re-arm after disarm races, and Trunk eviction resubmission. An `origin=automatic` row must never reach a human-intent continuation as a default case. Missing origin on legacy rows means legacy human/unknown provenance, never retroactive auto approval.
 - A new human Merge request supersedes automatic authorization and records human origin. It does not silently erase the PR's veto against future automatic decisions.
 
-**Backend prerequisite, before submission implementation:** compare and select the concrete enforcement available for the configured backend: (a) an atomic expected-head submission plus a queue that invalidates on replacement heads, or (b) a backend-required per-head authorization gate. Read official contracts and exercise submit/push/cancel/ejection races on an isolated test repository through the real adapters. This study chooses between mechanisms; it is not a demonstration that an assumed mechanism works. Record request-time races, force-push back to a previously accepted SHA, base advances, restart, and external pushes, not only cooperative engine pushes.
+**Backend prerequisite, before submission implementation:** test the simpler route first: an atomic expected-head submission, backend eviction or refusal when the PR head changes, and engine-side cancel on push. Exercise submit/push/cancel/ejection races on isolated repositories through the candidate backend APIs and the adapters that would use them. Record request-time races, force-push back to a previously accepted SHA, base advances, restart, and external pushes, not only cooperative engine pushes.
 
-Choose (a) when the backend proves the complete property; it best preserves existing practice. Otherwise select (b), record the required repository administration and implementation footprint, and amend this design and breakdown before submission work begins. Do not invent a supported expected-head field on Trunk, silently fall back to unpinned GitHub auto-merge, or switch merge mechanisms to escape a required queue. Without this evidence the backend is unavailable for automatic arming, with a concrete diagnostic. This is a v1 prerequisite, not a deferred promise to close a known race after rollout.
+#### Selected next step: live backend probes
 
-#### Selected backend enforcement
+Run the [probe ledger](../investigations/auto-merge-backend-head-contract.md#9-probe-ledger-still-owed) before adding an authorization gate. The hypothesis is that Boss can submit a merge bound to the reviewed head through GitHub `enqueuePullRequest` / merge with `expectedHeadOid` (also probe the documented asynchronous merge endpoint), or a Trunk equivalent if one exists. The backend must evict or refuse a submission whose head changes; the engine also cancels promptly on an observed push. Engine observation alone cannot establish the property while the engine is down or between polls.
 
-The [backend head contract investigation](../investigations/auto-merge-backend-head-contract.md) selected **(b), a backend-required per-head authorization gate, for both backends**. Native binding fails on the documented contracts. Trunk's submit and cancel calls name a PR only, and a push keeps the entry and waits for the new commit. GitHub checks the expected head when the request is made; the armed auto-merge has no head and survives pushes by accounts with write access, and `gh pr merge --disable-auto` does nothing to a PR already in the merge queue. Each backend keeps its existing merge mechanism; the gate is added in front of it.
+For **each backend**, the probes must establish whether a head-bound submit exists, whether a push after submission evicts the entry, rebuilds it on the new head, or merges the old/new head, and whether cancellation takes effect reliably. Include checks-pending, queued, testing and landing windows; record the submitted, observed and actually merged heads. A queue that silently rebuilds and merges a replacement head does not satisfy the hypothesis.
 
-- **Authorization:** the engine posts a dedicated commit status (proposed context `boss/merge-authorization`) on the exact authorized head inside the recorded submission attempt. The protected branch requires that context, pinned to a dedicated GitHub App whose key only the engine holds, because workers share the engine's GitHub token and any account with write access can set a status.
-- **Revocation:** every invalidation first overwrites the status on the previously authorized commit, then cancels on the backend. The overwrite is a durable obligation that holds writers and continuations until GitHub confirms it. A status persists on a commit, so this is what makes a force-push back to an earlier head safe.
-- **GitHub merge queue:** required checks also apply to merge-group commits. The engine reports the context there only after verifying that the group commit is the authorized head applied to the group's parent, and removes an entry with `dequeuePullRequest` or by failing that context.
-- **Trunk:** the PR-head status is sufficient because Trunk lands through GitHub's merge API. The engine also compares Trunk's reported head with the authorized head, and the queue's required statuses are set explicitly so Trunk does not wait for the authorization context on its test branches.
-- **Every merge on a gated branch needs the status,** not only automatic ones: a required check cannot be conditional. A merge a person requests through Boss receives the same engine-issued authorization for the head that person approved. A merge performed directly on GitHub needs that authorization or an admin bypass. **This changes existing practice and awaits owner review.**
-- **Repository administration** (owner actions, none applied): create and install the app; add the pinned required context on each protected branch; turn on `enforce_admins` for `spinyfin/mono` or accept that bypass in writing; keep Trunk off any bypass list for the rule holding the context; do not use Trunk's direct-to-queue path on a gated branch.
+The investigation identifies shortcomings in the **existing adapters**, including persistent GitHub auto-merge and PR-only Trunk submission. Those findings do not prove the candidate route. **Native head binding has not been proven by live probes, and neither backend is supported for automatic arming.** Keep that diagnostic until the relevant backend's evidence establishes the exact-head property. Do not invent a Trunk expected-head field, fall back to unpinned GitHub auto-merge, or change merge mechanisms to escape a required queue.
 
-No live submit/push/cancel probe has run: no isolated repository carries either mechanism, and creating one is an owner action. The choice rests on documented contracts and does not need those probes; support does. **Both backends remain unavailable for automatic arming** until the gate is built, the settings above are applied, and the investigation's probe ledger passes on dedicated repositories. The engine must report that state as a concrete diagnostic, never as a supported backend.
+#### Contingency: per-head authorization gate only if probes require it
+
+The gate is acceptable in principle, but is not the selected plan. Only if live probes show that the simpler route cannot hold the exact-head property on a backend should its gate be designed in detail and broken into implementation rows. Potential units are the engine-issued status crate, GitHub merge-queue binding, and Trunk enforcement for the affected backend; none is an active task or admission dependency now.
+
+Any such design must meet these owner requirements:
+
+- **Approve by default:** the engine posts success on every head except heads of PRs with an open automatic merge intent for a different head. Ordinary human merges must not need a separate Boss approval.
+- **Shadow before requiring:** post the status without making it required until measurements show zero missing or late statuses on merged PRs; record the observation window and timing evidence before enabling the rule.
+- **One-step break-glass:** document the exact action to disable the required rule or use admin bypass, and keep admin bypass available. Do not require removing that escape hatch as a prerequisite.
+- **Recovery and visibility:** reconcile current heads and open intents on restart, and alert when an otherwise green PR is missing the status.
+- **Kill switch:** disabling automatic merging reverts the status policy to approve-everything, alongside cancelling automatic merge submissions; it must not leave ordinary PRs blocked by stale denial statuses.
+
+A later gate design must prove its own head and queue mapping, status timing, and recovery behavior under these requirements. No gate implementation or repository protection change is authorized by selecting the probe work.
 
 ### Durable state and audit
 
@@ -222,7 +229,7 @@ Before enforce mode, exercise the genuine isolated-engine → coordinator → CL
 ## Risks / open questions
 
 - **Owner review of criteria:** 8 files / 200 lines, the four allowed categories, `trivial`/`small`, exclusion of repaired chains, and default-off activation are concrete recommendations. They trade coverage for a narrower initial risk surface; the observation report must show how many useful PRs they admit. No numeric confidence score is proposed as an override.
-- **Backend contract:** neither backend binds a submission to a head, so a required per-head authorization gate is selected (see [Selected backend enforcement](#selected-backend-enforcement)). Its open costs are for owner review: the gate applies to every merge on the branch, it needs a dedicated GitHub App and branch-protection changes, and its GitHub merge-group mapping is unproven until the live probes run. If that mapping cannot be made sound, GitHub's native queue stays unavailable for automatic arming; it is not replaced by an unpinned path.
+- **Backend contract:** the simpler head-bound route is unproven on both backends. The selected next step is live submit/push/cancel probing, including downtime, rather than assuming either the existing adapters or a gate provide the property. A backend that fails those probes remains unavailable while the contingency is designed and validated; an unpinned path is not a fallback.
 - **Correlated agent mistakes:** background coordination and review may share a model family. The coordinator is an extra risk judgment, not an independent proof; strict deterministic bounds and owner-visible reasons remain essential. Separate-agent topology by itself does not establish independent reasoning.
 - **Content disguised as harmless:** test helpers, comments inside strings, security instructions in docs, and misleading dashboard labels can be dangerous in allowed paths. The rubric must decline uncertain classifications; the observation review should actively include these counterexamples.
 - **Distributed cancellation:** owner veto and kill-switch changes cannot roll back a backend merge already committed. The UI must distinguish locally revoked authority from confirmed external cancellation; retries must not erase that distinction.
@@ -231,20 +238,20 @@ Before enforce mode, exercise the genuine isolated-engine → coordinator → CL
 
 ## Proposed implementation task breakdown
 
-Breakdown size: 13 entries (13 in-scope, 0 deferred) — backend-contract discovery, a policy evaluator, durable decision storage, live backend probes, the per-head authorization status, its GitHub merge-queue and Trunk bindings, engine admission, coordinator proposals, owner controls, the app card, outcome reporting, and genuine end-to-end acceptance are separate reviewable capabilities.
+Breakdown size: 10 active entries — backend-contract discovery, a policy evaluator, durable decision storage, live backend probes, engine admission, coordinator proposals, owner controls, the app card, outcome reporting, and genuine end-to-end acceptance are separate reviewable capabilities. The contingency gate has no implementation rows unless probe evidence requires it.
 
 Estimates include tests, build plumbing, and docs, with a ceiling of 25 planned files and 1,500 changed lines per entry, leaving margin under the repository's enforced 30-file limit ([BOSS_COORDINATOR.md:33](../../../../BOSS_COORDINATOR.md#L33), [CHECKS.yaml:73](../../../../CHECKS.yaml#L73)). One new RPC/event normally costs 12–15 files; extending existing gatekeeper resolution and work-item refresh avoids inventing extra verbs. New files below are marked `(new)`; no generated deletions are planned. A first-party crate changes `Cargo.lock` through hermetic Cargo; `MODULE.bazel.lock` is counted conservatively but should remain byte-identical without new third-party facts.
 
-The first three entries can run in parallel: their substantive changes are disjoint. The live-probe entry follows the backend study and needs the owner-provisioned repositories. The authorization status follows decision storage; its GitHub merge-queue and Trunk bindings follow it and the probes, and can run in parallel because they share only additive edits. Engine admission waits for the policy evaluator, decision storage, and both bindings. Coordinator integration and owner controls are ordered because both substantially edit gatekeeper/admission and protocol integration. After owner controls, the app and reporting entries can run in parallel: the former uses Swift consumers and the latter Rust reporting files. Acceptance follows both. Later entries must forward-port earlier shared-surface changes preservingly. No implementation tasks are started by this design PR.
+The first three entries can run in parallel: their substantive changes are disjoint. The live-probe entry follows the backend study and needs the owner-provisioned repositories. Engine admission waits for the policy evaluator, decision storage, and the live-probe entry. If a backend fails the exact-head probes, amend the contingency and its breakdown before releasing admission for that backend; no gate work is scheduled speculatively. Coordinator integration and owner controls are ordered because both substantially edit gatekeeper/admission and protocol integration. After owner controls, the app and reporting entries can run in parallel: the former uses Swift consumers and the latter Rust reporting files. Acceptance follows both. Later entries must forward-port earlier shared-surface changes preservingly. No implementation tasks are started by this design PR.
 
 ### Establish merge-backend head and cancellation guarantees
 
-Scope: Inspect authoritative backend contracts and run isolated submit/push/cancel/eviction probes through the existing adapters, choosing native head binding or a required per-head authorization gate before automatic submission is implemented. Compare both against the same exact-head property. If native support cannot satisfy it, update this design with the selected gate and its honest PR-sized implementation entries before releasing dependent submission work; do not mark an unsafe backend supported or quietly narrow the feature to a different merge mechanism.
+Scope: Inspect authoritative backend contracts and the existing adapters, separating documented behavior from unobserved behavior. Identify candidate head-bound submission and cancellation APIs for the isolated live-probe entry. Record the simpler route as the hypothesis to test, with the authorization gate only a contingency if those probes show it is necessary; do not mark an unproven backend supported or quietly change the merge mechanism.
 
 **Major deliverables:**
 
 1. A contract/evidence matrix for configured GitHub and Trunk mechanisms, including external pushes, force-push reuse, cancellation races, and restart.
-2. A recorded enforcement choice, configuration prerequisites, and design amendment if the chosen mechanism requires additional implementation.
+2. Candidate head-bound routes, isolated-repository prerequisites, and a probe ledger that determines whether a backend needs the contingency.
 
 **Likely changed files:**
 
@@ -322,12 +329,13 @@ Scope: in-scope
 
 ### Provision isolated merge-backend repositories and record live probe evidence
 
-Scope: Run the probe ledger from the backend head contract investigation against real backends that carry no production work. The owner first creates a dedicated public organization repository with a merge-queue ruleset, a dedicated repository with a Trunk queue reachable with the stored token, and a test installation of the authorization app; this entry cannot start without them. Record each probe's PR, commits, calls and resulting timeline, including failures. If the asynchronous merge endpoint or the merge-group mapping behaves differently from the documented contract, amend the GitHub binding entry before it starts. Do not probe `spinyfin/mono` or `brianduff/flunge`.
+Scope: Run the probe ledger from the backend head contract investigation against real backends that carry no production work. The owner first provisions a dedicated public organization repository with a merge-queue ruleset, a dedicated repository with a Trunk queue reachable with the stored token, and a sanctioned way to create and push scratch PRs. No authorization app or required authorization status is needed to test the simpler route. Record each probe's PR, commits, calls and resulting timeline, including failures. Do not probe `spinyfin/mono` or `brianduff/flunge`.
 
 **Major deliverables:**
 
 1. A runbook for the probe repositories: required settings, how an isolated engine reaches them, and how to reset them.
-2. A dated probe ledger covering push into a live queue entry, cancellation, the asynchronous merge endpoint, the gate on PR heads and merge groups, Trunk push and revocation races, and restart.
+2. A dated ledger for each backend answering whether head-bound submit exists, whether a push after submission evicts, rebuilds, or merges the old/new head, and whether cancel takes effect reliably, including request races, force-push reuse, base advance and restart.
+3. A conclusion per backend on the simpler route. If it cannot hold the exact-head property, amend the contingency with the detailed gate design and appropriately sized implementation rows before dependent admission work starts for that backend. An inconclusive probe leaves support unproven.
 
 **Likely changed files:**
 
@@ -343,114 +351,9 @@ Dependencies: Establish merge-backend head and cancellation guarantees
 
 Scope: in-scope
 
-### Add the engine-issued per-head merge authorization status
-
-Scope: Introduce a leaf crate that stores the authorization app's credential outside worker reach and writes commit statuses with it, reusing the app-token signing in `tools/boss/github` and the keychain pattern in `tools/boss/trunk_auth`. Add durable authorization and revocation records with a revocation obligation that holds writers and continuations until GitHub confirms the overwrite, and reconcile them against live PR heads on restart. Discover whether a protected branch requires the pinned context from its branch protection; when it does, issue the authorization for human-requested merges as well, and when it does not, report the backend as unavailable for automatic arming. This entry ships no automatic submission.
-
-**Major deliverables:**
-
-1. Credential setup and status commands, the status writer, and the durable authorize/revoke lifecycle with restart reconciliation.
-2. Gate discovery with a concrete diagnostic, and authorization of human-requested merges on gated branches, with tests for stale heads, revocation failure, and force-push back to a revoked commit.
-
-**Likely changed files:**
-
-- `tools/boss/merge_authorization/Cargo.toml` (new)
-- `tools/boss/merge_authorization/BUILD.bazel` (new)
-- `tools/boss/merge_authorization/src/lib.rs` (new)
-- `tools/boss/merge_authorization/src/credential.rs` (new)
-- `tools/boss/merge_authorization/src/status.rs` (new)
-- `Cargo.toml`
-- `Cargo.lock`
-- `tools/boss/github/src/lib.rs`
-- `tools/boss/engine/work-db/src/merge_authorization.rs` (new)
-- `tools/boss/engine/work-db/src/schema_migration_registry.rs`
-- `tools/boss/engine/work-db/src/lib.rs`
-- `tools/boss/engine/core/src/merge_authorization.rs` (new)
-- `tools/boss/engine/core/src/merge_authorization_tests.rs` (new)
-- `tools/boss/engine/core/src/lib.rs`
-- `tools/boss/engine/core/Cargo.toml`
-- `tools/boss/engine/core/BUILD.bazel`
-- `tools/boss/engine/core/src/merge_when_ready.rs`
-- `tools/boss/engine/app/src/app/review.rs`
-- `tools/boss/engine/merge-poller/src/disarm_drain.rs`
-- `tools/boss/cli/src/commands.rs`
-- `tools/boss/docs/merge-intent.md`
-
-Estimated size: ~21 files / ~1,450 changed lines
-
-Effort hint: large
-
-Dependencies: Establish merge-backend head and cancellation guarantees; Persist automatic decisions, controls, and intent provenance
-
-Scope: in-scope
-
-### Bind GitHub merge-queue entries to the authorized head
-
-Scope: Make the authorization hold through GitHub's native merge queue. Read each entry's merge-group commit, verify that it is the authorized head applied to the group's parent, and only then report the authorization context on it; fail that context when authorization is revoked. Add a real removal path with GraphQL `dequeuePullRequest`, because `gh pr merge --disable-auto` exits successfully without acting on a queued PR, and stop recording such a disarm as complete. Confirm removal from observed queue state. Follow the probe ledger's findings; if the mapping cannot be verified soundly, leave this backend unavailable with its diagnostic and report that result.
-
-**Major deliverables:**
-
-1. Merge-group verification and status reporting within the queue's check timeout, with denial tests for a replaced head and a mismatched group.
-2. Queue removal that is confirmed against GitHub, covering the existing human-requested disarm path as well as automatic revocation.
-
-**Likely changed files:**
-
-- `tools/boss/github/src/gh_runner.rs`
-- `tools/boss/github/src/merge_queue_entry.rs` (new)
-- `tools/boss/github/src/compare.rs`
-- `tools/boss/engine/core/src/merge_authorization.rs`
-- `tools/boss/engine/core/src/merge_authorization_tests.rs`
-- `tools/boss/engine/core/src/merge_when_ready.rs`
-- `tools/boss/engine/core/src/merge_orchestration.rs`
-- `tools/boss/engine/merge-poller/src/merge_group_authorization.rs` (new)
-- `tools/boss/engine/merge-poller/src/tests/merge_group_authorization_tests.rs` (new)
-- `tools/boss/engine/merge-poller/src/lib.rs`
-- `tools/boss/engine/merge-poller/src/merge_queue.rs`
-- `tools/boss/engine/merge-poller/src/probe.rs`
-- `tools/boss/engine/merge-poller/src/disarm_drain.rs`
-- `tools/boss/engine/core/src/merge_poller_integration_tests/merge_intent.rs`
-- `tools/boss/docs/merge-intent.md`
-
-Estimated size: ~15 files / ~1,250 changed lines
-
-Effort hint: large
-
-Dependencies: Provision isolated merge-backend repositories and record live probe evidence; Add the engine-issued per-head merge authorization status
-
-Scope: in-scope
-
-### Enforce the authorization gate on Trunk submissions
-
-Scope: Issue the authorization before every Trunk submission and resubmission, and compare the head Trunk reports with the authorized head on each observation. A mismatch, or an entry returned to not-ready by a push, revokes the authorization and cancels the entry; it does not wait for Trunk's timeout. Treat GitHub's refusal at landing as the expected result of a revoked authorization, not as a failure to remediate. Document the Trunk settings the gate depends on and report the ones the engine cannot read as owner-confirmed prerequisites.
-
-**Major deliverables:**
-
-1. Authorized submission, observed-head comparison, and revoke-then-cancel handling in the Trunk adapter, with tests for external push, resubmission after eviction, and cancel failure.
-2. Updated Trunk enforcement runbook covering explicit required statuses, bypass lists, direct-to-queue, and alternate submission paths.
-
-**Likely changed files:**
-
-- `tools/boss/engine/app/src/app/review.rs`
-- `tools/boss/engine/merge-poller/src/trunk_queue_poller.rs`
-- `tools/boss/engine/merge-poller/src/trunk_merge.rs`
-- `tools/boss/engine/merge-poller/src/trunk_queue_adopt.rs`
-- `tools/boss/engine/merge-poller/src/ci_watch.rs`
-- `tools/boss/engine/merge-poller/src/trunk_queue_poller/tests/authorization.rs` (new)
-- `tools/boss/engine/core/src/merge_authorization.rs`
-- `tools/boss/docs/runbooks/trunk-enforcement.md`
-- `tools/boss/docs/merge-intent.md`
-
-Estimated size: ~9 files / ~750 changed lines
-
-Effort hint: medium
-
-Dependencies: Provision isolated merge-backend repositories and record live probe evidence; Add the engine-issued per-head merge authorization status
-
-Scope: in-scope
-
 ### Enforce automatic admission and revocation in the engine
 
-Scope: Integrate policy loading, immutable evidence capture, observation-driven eligibility, automatic-origin admission, and the live kill switch into the existing merge service. Exercise real read-only observation before proposals are enabled, and validate acceptance through engine tests. All submission/continuation paths use the backend contract established earlier; human requests retain their existing behavior. Complete cancellation and writer exclusion in this capability, not as a later safety patch.
+Scope: Integrate policy loading, immutable evidence capture, observation-driven eligibility, automatic-origin admission, and the live kill switch into the existing merge service. Exercise real read-only observation before proposals are enabled, and validate acceptance through engine tests. All submission/continuation paths use the head-bound route established by the live probes, with engine-side cancel on push and observed confirmation of queue removal; human requests retain their existing intent semantics. Include the confirmed GitHub dequeue path rather than treating `gh pr merge --disable-auto` as queue removal. Complete cancellation and writer exclusion in this capability, not as a later safety patch. Re-estimate adapter changes from the probe results before implementation; a backend without a proven route remains unavailable.
 
 **Major deliverables:**
 
@@ -459,6 +362,8 @@ Scope: Integrate policy loading, immutable evidence capture, observation-driven 
 
 **Likely changed files:**
 
+- `tools/boss/github/src/gh_runner.rs`
+- `tools/boss/engine/core/src/merge_when_ready.rs`
 - `tools/boss/engine/core/src/auto_merge.rs` (new)
 - `tools/boss/engine/core/src/auto_merge_tests.rs` (new)
 - `tools/boss/engine/core/src/coordinator_guidance.rs`
@@ -480,11 +385,11 @@ Scope: Integrate policy loading, immutable evidence capture, observation-driven 
 - `tools/boss/engine/work-db/src/merge_intent_continuation.rs`
 - `tools/boss/engine/core/src/merge_poller_integration_tests/merge_intent.rs`
 
-Estimated size: ~20 files / ~1,450 changed lines
+Estimated size: ~22 files / ~1,450 changed lines
 
 Effort hint: large
 
-Dependencies: Establish merge-backend head and cancellation guarantees; Add the versioned eligibility policy and evaluator; Persist automatic decisions, controls, and intent provenance; Bind GitHub merge-queue entries to the authorized head; Enforce the authorization gate on Trunk submissions
+Dependencies: Provision isolated merge-backend repositories and record live probe evidence; Add the versioned eligibility policy and evaluator; Persist automatic decisions, controls, and intent provenance
 
 Scope: in-scope
 

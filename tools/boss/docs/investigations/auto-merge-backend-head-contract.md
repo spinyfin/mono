@@ -7,23 +7,23 @@
 - **Related:** [automatic merge intent design](../designs/auto-merge-intent-for-low-risk-prs.md) (mono#4465), [merge intent](../merge-intent.md), [merge-queue CI verification](../runbooks/merge-queue-ci-verification.md), [Trunk pre-enforcement validation](../runbooks/trunk-merge-queue-pre-enforcement-validation.md), [mono GitHub-to-Trunk investigation](mono-merge-queue-github-to-trunk-2026-10-14.md).
 - **Evidence labels:** **[verified]** means read at the cited source line, quoted from the vendor's official documentation, or returned by a live read-only query on the date above. **[inference]** is a conclusion drawn from verified facts. **[unobserved]** marks behaviour that only a live mutation probe can settle; none was run (see [Method and limits](#2-method-and-limits)).
 
-The design requires one property of any backend that carries an automatic merge: the merge applies the reviewed PR contribution and nothing pushed later. This investigation reads the GitHub and Trunk contracts, the two Boss adapters, and three months of production queue history against that property, and records which enforcement the feature must use.
+The design requires one property of any backend that carries an automatic merge: the merge applies the reviewed PR contribution and nothing pushed later. This investigation reads the GitHub and Trunk contracts, the two Boss adapters, and three months of production queue history against that property, and identifies the simpler head-bound route to test before choosing any additional enforcement.
 
-## Verdict
+## Selected next step
 
-- **Neither configured mechanism binds a submission to a head.** Trunk's submit and cancel calls carry a PR number only, and Trunk documents that a push keeps the entry and waits for the new commit. GitHub checks the expected head once, when the request is made; the armed auto-merge that results has no head, survives pushes by any account with write access, and cannot be withdrawn by the engine once the PR is in the merge queue.
-- **Selected enforcement: a backend-required per-head authorization gate** (the design's option b). The engine writes a dedicated commit status on the exact authorized head; the protected branch requires that status. A head the engine did not authorize is then unmergeable on GitHub's side, for both backends, including while the engine is down.
-- **Both backends stay unavailable for automatic arming** until the gate is implemented, the repository settings in [section 8](#8-configuration-prerequisites) are applied, and the probe ledger in [section 9](#9-probe-ledger-still-owed) passes on dedicated repositories. Neither backend is marked supported by this document.
-- **Live submit/push/cancel/eviction probes were not run.** No isolated repository carries either mechanism, and creating one is an owner action. The choice does not depend on them: the native mechanisms fail on their documented contracts. The gate's queue interactions do depend on them, which is why they gate support rather than the choice.
+- **Run the isolated live probes first.** Test the hypothesis that Boss can submit against a specific head through GitHub `enqueuePullRequest` / merge with `expectedHeadOid`, or a Trunk equivalent if one exists, and rely on the backend evicting or refusing the submission after a push. Engine-side cancel on push complements that backend property.
+- **The existing adapters have gaps.** GitHub's persistent auto-merge path and Trunk's documented PR-only submission do not establish that property. This evidence motivates probing candidate APIs; it does not establish that all native head-bound routes fail.
+- **A per-head authorization gate is a contingency.** Only if the probes show the simpler route cannot hold the exact-head property on a backend should its gate be designed in detail and split into implementation rows, under the requirements in [section 8](#8-contingency-per-head-authorization-gate).
+- **Native head binding has not been proven by live probes.** No controlled submit/push/cancel/eviction probes were run. Neither GitHub nor Trunk is marked supported for automatic arming. The ledger in [section 9](#9-probe-ledger-still-owed) remains unobserved, rather than evidence for either implementation choice.
 
 ## 1. The property and the two candidates
 
 The design's invariant: _an automatically authorized merge must apply the reviewed PR contribution, not an arbitrary later contribution._ A branch name, PR number, label or standing-intent row is not a substitute.
 
-Two mechanisms can provide it:
+Test candidate (a) first; consider (b) only if live probes show (a) cannot provide it:
 
-- **(a) Native head binding.** The submission names an expected head atomically, and the backend invalidates the submission when the head is replaced. Cancellation addresses that submission.
-- **(b) A per-head authorization gate.** The backend refuses to merge any head that lacks an authorization only the engine can issue, whatever submitted it.
+- **(a) Native head binding plus engine cancellation.** The submission names an expected head atomically, and the backend evicts or refuses it when the head is replaced. The engine also cancels on an observed push and confirms the removal.
+- **(b) Contingency authorization gate.** If needed, design an engine-issued status that approves by default and denies heads that differ from an open automatic intent, with the operational safeguards in section 8.
 
 Both are judged against the same scenarios: a head change between decision and submission, an external push after submission, a force-push back to a previously authorized commit, a base advance, a cancellation that races the merge, a queue eviction, and an engine restart.
 
@@ -63,12 +63,12 @@ The engine, the owner and every worker session act on GitHub as the same account
 
 ## 4. Contract evidence: GitHub
 
-### 4.1 The expected head is checked once
+### 4.1 Expected-head inputs and the existing adapter
 
 - The Direct adapter runs `gh pr merge --squash --match-head-commit <sha> [--auto]` **[verified, merge_when_ready.rs]**. `gh` sends that value as `expectedHeadOid` **[verified, gh 2.92.0 `pkg/cmd/pr/merge/merge.go:294`]**.
 - On a branch that requires a merge queue, `gh` always uses `enablePullRequestAutoMerge`; it never calls `enqueuePullRequest` **[verified, `merge.go:298-304`, `487`]**.
 - GitHub describes the field on `MergePullRequestInput` as "OID that the pull request head ref must match to allow merge; if omitted, no check is performed", and on the auto-merge and enqueue inputs as "The expected head OID of the pull request" **[verified, live schema]**. The REST equivalent returns 409 "if sha was provided and pull request head did not match" ([merge a pull request](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request)).
-- This closes the race between the engine's decision and the request. Nothing in the contract extends it past the request.
+- These inputs check the head at submission. Whether the candidate enqueue or merge path also prevents a later head from landing is **[unobserved]** and must be probed separately from the existing persistent auto-merge path.
 
 ### 4.2 An armed auto-merge has no head
 
@@ -97,7 +97,7 @@ The engine, the owner and every worker session act on GitHub as the same account
 
 `PUT /repos/{owner}/{repo}/pulls/{n}/merge-async` accepts `sha` and `merge_action: merge_queue`, and documents: "if the PR is pushed in between the merge being requested and being executed, the merge will be cancelled" ([pulls reference](https://docs.github.com/en/rest/pulls/pulls)). That is the only documented binding that outlives the request.
 
-It is not selected. The adapter does not use it, its behaviour for an entry already in the queue is not stated, cancellation remains PR-scoped, and none of it has been observed. It is probe 3 in section 9 and may later simplify the GitHub side of the gate.
+Include this endpoint in the simpler-route probes alongside GraphQL `enqueuePullRequest` and merge with `expectedHeadOid`. The adapter does not use it, its behaviour for an entry already in the queue is not stated, cancellation remains PR-scoped, and none of it has been observed. Probe 3 in section 9 tests whether its documented binding holds without an authorization gate.
 
 ## 5. Contract evidence: Trunk
 
@@ -107,94 +107,76 @@ It is not selected. The adapter does not use it, its behaviour for an entry alre
 - **The adapter never compares heads.** Trunk reports the head it indexed (`prSha`), but no engine code reads it **[verified by search]**. The Trunk path's "approved head" is whatever the merge poller last stored.
 - **Trunk lands through GitHub's merge API and is subject to branch protection.** "Trunk doesn't admit a submitted PR for testing until GitHub considers it ready to merge." A refusal at landing surfaces as `GITHUB_API_BRANCH_PROTECTION_UNMET`. Classic required status checks "cannot be bypassed by any GitHub App" ([configure branch protection](https://docs.trunk.io/merge-queue/getting-started/configure-branch-protection)) **[verified]**.
 - **Documented exceptions bypass protection.** Direct-to-queue submissions merge through Trunk Sudo, "bypassing branch protection", where the rule type allows it.
-- **Trunk waits on branch-protection checks while testing.** "By default, Trunk waits on the same required status checks defined in your branch protection rules while testing a PR in the queue", overridable in the Trunk UI or `merge.required_statuses` **[verified]**. This matters for the gate (section 8).
+- **Trunk waits on branch-protection checks while testing.** "By default, Trunk waits on the same required status checks defined in your branch protection rules while testing a PR in the queue", overridable in the Trunk UI or `merge.required_statuses` **[verified]**. This would matter if the contingency gate is needed (section 8).
 
-Native binding on Trunk fails on the documented contract. No probe can change that result.
+The documented submit route does not provide native head binding. The Trunk probes must verify the observed push/cancel behavior and determine whether a head-bound equivalent exists; do not infer an unsupported expected-head field. If no such route exists or replacement heads can merge, that evidence triggers contingency design for Trunk only.
 
-## 6. Evidence matrix
+## 6. Evidence matrix for the existing adapters
 
-Each cell says whether the mechanism upholds the property in that scenario. "Engine-dependent" means the outcome relies on the engine noticing and acting in time, which is not a backend guarantee.
+These findings describe the inspected adapters, not the candidate head-bound routes. "Engine-dependent" means the outcome relies on the engine noticing and acting in time, which is not a backend guarantee. The candidate routes remain unobserved until section 9 is run.
 
-| Scenario                                             | GitHub, existing adapter                                                                           | Trunk, existing adapter                                                                          | Per-head authorization gate (both backends)                                                                                                    |
-| ---------------------------------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| Head changes between decision and submission         | **Holds.** `expectedHeadOid` rejects the request **[verified contract]**.                          | **Fails.** No head in the request; Trunk takes the current head **[verified contract]**.         | **Holds.** The new head has no authorization; GitHub reports it unmergeable **[inference from documented protection]**.                        |
-| External push after submission, checks still pending | **Fails.** Auto-merge stays armed for write-access pushes **[verified contract and mono#4072]**.   | **Fails.** Entry returns to `notReady` and proceeds on the new head **[verified contract]**.     | **Holds.** The new head never becomes ready, so it is neither enqueued nor admitted **[inference; probes 4 and 6]**.                           |
-| External push while the entry is queued or testing   | **Unknown.** Undocumented and absent from production **[unobserved]**.                             | **Fails.** Same as above; a push during landing gives `PR_UPDATED_AT_MERGE_TIME` **[verified]**. | **Holds on Trunk** at GitHub's merge API **[inference]**. **Open on GitHub's queue** until the merge-group mapping is proven **[probe 5]**.    |
-| Force-push back to a previously authorized commit    | **Engine-dependent.** Nothing on the backend remembers a head.                                     | **Engine-dependent.**                                                                            | **Holds if revocation was written.** A status persists on a commit, so revoking must overwrite it; that write is a durable obligation.         |
-| Base advances                                        | **Holds.** The queue rebuilds and retests the same head.                                           | **Holds.** Same.                                                                                 | **Holds.** Authorization is keyed by commit and unaffected.                                                                                    |
-| Cancellation racing the merge                        | **Fails when queued.** `--disable-auto` is a no-op; no dequeue path exists **[verified source]**.  | **Engine-dependent.** Cancel is a separate call by PR number and can fail or lag.                | **Improves.** Revoking the status blocks landing even if the cancel call fails; a merge already committed still wins **[inference; probe 7]**. |
-| Eviction, then a repair                              | **Fails.** Workers re-enqueue or re-arm new heads with the shared token (CI-verification runbook). | **Fails.** The poller resubmits by PR number.                                                    | **Holds.** A repaired head needs a new authorization; the unchanged head keeps its own.                                                        |
-| Engine restart or downtime                           | **Fails.** An armed request or queued entry proceeds unattended on whatever head is current.       | **Fails.** Same.                                                                                 | **Holds.** No unauthorized head is mergeable while the engine is away.                                                                         |
+| Scenario                                       | GitHub, existing adapter                                                                  | Trunk, existing adapter                                                                                               |
+| ---------------------------------------------- | ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| Head changes between decision and submission   | `expectedHeadOid` rejects a mismatch **[verified contract]**.                             | No head in the submit request **[verified contract]**.                                                                |
+| External push after submission, checks pending | Persistent auto-merge survives write-access pushes **[verified contract and mono#4072]**. | Entry returns to `notReady` for the new head **[verified contract]**.                                                 |
+| Push while queued or testing                   | Eviction, rebuild and old/new-head merge behavior **[unobserved]**.                       | New head is tested; a push during landing gives `PR_UPDATED_AT_MERGE_TIME` **[verified contract, not a live probe]**. |
+| Force-push back to an earlier accepted commit  | Cancellation and reuse remain **engine-dependent**.                                       | Cancellation and reuse remain **engine-dependent**.                                                                   |
+| Base advances                                  | Queue rebuilds and retests the PR contribution **[documented]**.                          | Queue rebuilds and retests the PR contribution **[documented]**.                                                      |
+| Cancellation racing merge                      | Existing `--disable-auto` is a queued-entry no-op **[verified source, unobserved live]**. | Separate cancel by PR number may fail or lag; reliability **[unobserved]**.                                           |
+| Eviction followed by repair                    | Existing paths can re-arm new heads with the shared token **[verified source]**.          | Poller resubmits by PR number **[verified source]**.                                                                  |
+| Engine downtime with a replacement head        | Persistent auto-merge may proceed; queued-entry behavior **[unobserved]**.                | Documented route proceeds on the new head; controlled downtime test **[unobserved]**.                                 |
 
-## 7. Enforcement choice
+## 7. Selected experiment: head-bound submission and cancel on push
 
-### 7.1 Decision
+Start with the isolated-repository ledger below. For GitHub, test `enqueuePullRequest` and merge with `expectedHeadOid`, plus the asynchronous endpoint's `sha` binding. Keep the required queue in place: a route that bypasses it is not a solution. For Trunk, establish whether an equivalent head-bound submission is available and test the documented PR-only path as a baseline.
 
-**Option (b), a backend-required per-head authorization gate, for both backends.** Option (a) cannot be shown to hold on either: Trunk contradicts it in its documentation, and GitHub's existing adapter path loses the binding as soon as the request is accepted. The gate is the only mechanism whose guarantee follows from documented contracts on both backends and does not depend on the engine being awake.
+For each backend, answer three questions with calls and timelines: **is submission head-bound; does a later push evict, rebuild, or merge the old/new head; and does cancellation take effect reliably?** Observe both the backend alone and the engine's cancel-on-push behavior. Pausing the engine after submission distinguishes backend protection from a successful polling race.
 
-Both backends keep their existing merge mechanism. The gate is added in front of it; nothing is switched to a different way of merging.
+A backend qualifies only if submission rejects a stale expected head, replacement heads cannot inherit the submission, and cancellation is confirmed in backend state. A successful cancel response alone is not proof. A new head must need new qualification and a new submission; silently rebuilding and merging it fails the exact-head property. Record if the old head lands during a push or cancellation race, including whether the merge had already committed before cancellation. Base advances must preserve the reviewed PR contribution.
 
-### 7.2 The gate
+A passing probe selects the simpler route for that backend. A failing probe triggers detailed contingency design for that backend; an inconclusive probe leaves it unproven. Neither outcome permits automatic arming before implementation and acceptance evidence are complete. A successful result on one backend says nothing about the other.
 
-- **Authorization is a commit status.** The engine posts a dedicated context (proposed name `boss/merge-authorization`) with state `success` on the exact authorized head, immediately before the external submission and inside the same recorded attempt. GitHub's rule is: "Required checks must pass on the latest commit SHA. Checks from earlier commits don't satisfy the requirement."
-- **The protected branch requires that context**, in a rule with no bypass for the engine's own identity.
-- **Revocation overwrites it.** Any invalidation (head move, veto, kill switch, policy change, writer acquisition) first posts a non-success state on the previously authorized commit, then cancels on the backend. The write is a durable obligation, like today's disarm obligation: until GitHub confirms it, writers and continuations are held and the card says so.
-- **The issuer should be a dedicated GitHub App.** GitHub documents that "Any person or integration with write permissions to a repository can set the state of any status check in the repository", and workers share the engine's token. Pinning the required context to an app whose key only the engine holds is what makes the status an authorization and not a convention. The `tools/boss/github` crate already signs app tokens; the existing issue-filing app is unsuitable because its credentials are embedded at build time into the CLI that workers also run.
-- **GitHub's merge queue needs a second write.** Queue checks are "coupled" to PR checks, so the context must also be reported on each merge-group commit within the check timeout (60 minutes on mono). The engine may post it there only after verifying that the group commit is the authorized head applied to the group's parent. This is the largest new piece of work and the least proven.
-- **GitHub's queue needs a real removal path.** Cancellation uses GraphQL `dequeuePullRequest`, or fails the authorization on the merge-group commit, which is a documented removal reason. `gh pr merge --disable-auto` cannot do it.
-- **Trunk needs only the PR-head write**, plus a comparison of Trunk's reported `prSha` with the authorized head so that a mismatch revokes and cancels promptly and is not left to time out.
+## 8. Contingency: per-head authorization gate
 
-### 7.3 Alternatives not chosen
+**Not the selected plan and not an active implementation breakdown.** Only if section 9 shows the simpler route cannot hold the exact-head property on a backend should a gate be designed in detail and split into rows. Potential units are an engine-issued status crate, GitHub merge-queue binding, and Trunk enforcement for the affected backend. File lists, estimates, and admission dependencies will be specified only if the evidence makes that work necessary.
 
-- **Tighter engine observation** (cancel on every observed head move). Useful as a fast path and kept, but it is cooperative: it loses to an external push that lands between polls and does nothing while the engine is down.
-- **GitHub's asynchronous merge endpoint.** Promising for one backend only, unproven, and leaves cancellation PR-scoped (section 4.5).
-- **A required approving review from an app, with stale-review dismissal.** It also binds approval to a head, but it changes the review regime for every PR, dismissal is diff-based and has documented exceptions, and its interaction with either queue is unknown.
-- **Waiting for mono to move to Trunk.** The move would remove the merge-group work for mono, and the owner may prefer that order. It does not change the choice: Trunk needs the gate as well.
+The owner requirements for any later design are:
 
-## 8. Configuration prerequisites
+- **Approve by default.** Post success on every head except heads of PRs with an open automatic merge intent for a different head. Human merges, including merges outside Boss, must not need a separate Boss approval.
+- **Shadow period.** Post the status but do not require it until missing or late statuses on merged PRs are measured at zero. Record the observation window, merged-PR count and timing evidence; an unmeasured absence of failures is insufficient.
+- **One-step break-glass.** Document how to disable the rule or use admin bypass in one step, and keep admin bypass available. Enforcing this gate for administrators is not a prerequisite; automated paths must not use that escape hatch.
+- **Restart reconciliation and alerting.** Reconcile live heads and open automatic intents after restart, repair missing or stale statuses, and alert on otherwise green PRs missing the status.
+- **Kill switch means approve-everything.** When automatic merging is disabled, cancel automatic submissions and revert the status policy to success for every head, including clearing stale denials. Ordinary merges must not depend on restoring automation.
 
-These are owner actions on repository and vendor settings. None has been applied.
+A later design must reconcile these requirements with exact-head enforcement, including status timing on a new head, force-push reuse, PRs sharing a commit, GitHub merge-group mapping, Trunk admission and landing checks, and recovery during downtime. It must establish issuer identity and repository settings using existing credential/transport infrastructure where possible. No new app, required context, or branch-protection change is a prerequisite for the selected simpler-route probes.
 
-| Where              | Required change                                                                                                                                                                                                                    |
-| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Both repositories  | Create and install a dedicated GitHub App with commit-status write only. Its private key is stored by the engine and never placed in a worker's environment.                                                                       |
-| Both repositories  | Add the authorization context to the branch's required status checks, pinned to that app as the expected source.                                                                                                                   |
-| `spinyfin/mono`    | Turn on `enforce_admins`, or accept in writing that the shared account can merge past the gate. Today it is off.                                                                                                                   |
-| `spinyfin/mono`    | Keep the merge-queue ruleset free of bypass actors (it is today).                                                                                                                                                                  |
-| `brianduff/flunge` | Keep the context in classic protection, which no app can bypass, and keep `enforce_admins` on. Do not add Trunk to a bypass list for the rule that holds it.                                                                       |
-| Trunk queue        | Set the queue's required statuses explicitly so Trunk does not wait for the authorization context on its test branches. Flunge has no `.trunk/trunk.yaml`, so it currently inherits the list from branch protection.               |
-| Trunk queue        | Do not use direct-to-queue or Trunk Sudo for a protected branch that carries automatic merges. Consider disabling comment, label and extension submission (`areCommandsEnabled`, `areLabelCommandsEnabled`, `isExtensionEnabled`). |
-
-**The gate applies to every PR on the branch, not only automatic ones.** A required check cannot be conditional. A merge requested by a person through Boss must therefore receive the same engine-issued authorization for the head that person approved, and a merge performed directly on GitHub needs either that authorization or an admin bypass. This is the main cost of the choice and is called out for owner review in the design amendment.
+If the contingency is triggered, its own validation must cover required-status timing and issuer protection, GitHub group mapping and removal, Trunk push/revocation races and test-branch statuses, shadow measurements, restart alerts, break-glass and the approve-everything kill switch. Those are conditional validation obligations, not probes to run before testing native binding.
 
 ## 9. Probe ledger still owed
 
-These run on dedicated repositories before either backend is marked supported. Each records the PR, the commits, the calls and the timeline that resulted.
+**All entries are unobserved: no live mutation probe has run.** Use dedicated repositories with no production work. Each run records repository settings/API version, PR, original and replacement commits, submission/cancel payloads and responses, queue identity and state, timestamps, checks, final merged head/contribution, and cleanup. Repeat races at controlled checkpoints and report counts and every outcome, not only successful examples. No authorization gate is installed for these probes.
 
-1. **GitHub, push into a live queue entry.** Enqueue a PR, force-push it while queued and while its checks run. Record whether GitHub evicts, rebuilds or merges the earlier group.
-2. **GitHub, cancellation.** Call `dequeuePullRequest` on a queued entry and `gh pr merge --disable-auto` on the same state; confirm the second is the no-op the source predicts.
-3. **GitHub, asynchronous merge endpoint.** Submit with `sha` and `merge_action: merge_queue`, push before and after enqueue, and record what "cancelled" means in each case.
-4. **Gate on a PR head.** With the context required and app-pinned: an unauthorized head cannot be enqueued or armed into merging; a status from a user token does not satisfy the pin; revoking on a queued PR's head has the recorded effect.
-5. **Gate on a merge group.** Post the context on a merge-group commit from the app; confirm the group merges only with it, fails at the timeout without it, and is removed when it is failed.
-6. **Trunk, push after submission with the gate.** Confirm the entry sits at `notReady` on an unauthorized head and never tests or lands it; record the not-ready timeout behaviour.
-7. **Trunk, revocation racing landing.** Revoke after tests pass and before landing; confirm GitHub refuses and Trunk reports the protection failure.
-8. **Trunk, required statuses.** Confirm the queue does not wait for the authorization context on its test branch once required statuses are set explicitly.
-9. **Restart.** Stop the engine with an entry queued on each backend, push a new head, and confirm nothing merges until the engine returns and reconciles.
+1. **GitHub, head-bound submit.** Exercise `enqueuePullRequest` and merge with `expectedHeadOid` on a queue-required branch. Try both matching and stale heads and a push between decision and request. Record acceptance/rejection and the selected queue entry; do not substitute persistent auto-merge for either candidate.
+2. **GitHub, push after submission.** Push and force-push with write access while checks are pending, while queued, while group checks run, and near landing. For each API, record whether the entry is evicted, rebuilt on the new head, or merges the old/new head. Start with engine cancellation paused, then repeat with cancel on push enabled.
+3. **GitHub, asynchronous merge endpoint.** Submit with `sha` and `merge_action: merge_queue`, push before and after enqueue, and record what "cancelled" means and which head, if any, merges. Include an already-queued PR.
+4. **GitHub, cancellation reliability.** Call `dequeuePullRequest` on a queued entry and compare `gh pr merge --disable-auto` in the same state. Observe actual removal and whether any merge or automatic re-entry follows; repeat during testing and near landing. Test pending auto-merge disarm separately and distinguish a merge committed before cancel from ineffective cancellation.
+5. **Trunk, head-bound submit availability.** Check the current supported API for an expected-head equivalent, if any, and record the precise contract. Exercise matching/stale-head requests if available; otherwise explicitly record its absence and the PR-only baseline. Never invent an accepted field.
+6. **Trunk, push after submission.** Submit, push/force-push before readiness, during testing, and near landing. Record eviction, return to `notReady`, rebuild, and the old/new head actually merged. Compare backend behavior with engine cancellation paused and cancel on push enabled; a replacement head landing is a failed hypothesis.
+7. **Trunk, cancellation reliability.** Cancel at each queue stage, including after tests pass and near landing. Record response, observed removal latency, subsequent state and final merge result; a successful response without removal is not success. Include resubmission so a late PR-scoped cancel cannot silently target a newer attempt.
+8. **Both backends, reuse and base advance.** Force-push back to an earlier accepted SHA after invalidation, exercise eviction/resubmission, and advance the base. Verify that replacement heads require fresh qualification/submission and that base rebuilds preserve only the reviewed PR contribution.
+9. **Both backends, restart.** Pause the engine with a submitted request or queued entry, push a new head, and record the backend's result before restart. Restart and observe reconciliation and cancellation. A replacement head must not merge while the engine is absent; reconciliation alone cannot establish backend protection.
 
 ## 10. Residual risks
 
-- **Authorization is keyed by commit only.** Two PRs with the same head commit share it, and it does not name a base branch. Both cases merge the reviewed commit; the engine still revokes on a base change it observes.
-- **A merge already committed cannot be recalled.** The gate narrows the cancellation race; it does not remove it.
-- **An admin bypass defeats any required check.** On mono that is one setting away today.
-- **The merge-group mapping is unproven.** If it cannot be made sound and cheap, GitHub's native queue stays unavailable for automatic arming, with that diagnostic, until probe 3 or a Trunk cutover offers another route.
-- **Trunk's entry-identity documentation disagrees with itself** between v1 ("gets a new one") and v2 ("reuses it") on resubmission. The gate does not rely on entry identity.
+- **Native binding is unproven.** A request-time comparison alone does not establish protection after submission, and the existing auto-merge path is not evidence for direct enqueue behavior.
+- **Polling can lose a race.** Cancel on push complements backend refusal/eviction; it cannot protect an unattended queue by itself.
+- **A merge already committed cannot be recalled.** Probe timelines must distinguish that case from cancellation that reported success without taking effect.
+- **Cancellation is PR-scoped in the inspected APIs.** Serialize attempts and probe delayed cancel/resubmit races before claiming reliable withdrawal.
+- **Trunk's entry-identity documentation differs** between v1 and v2 on resubmission. Capture the version and observed identity rather than assuming either contract.
+- **A gate has its own unproven interactions.** If needed, its approve-by-default policy, status timing and queue mapping require separate design and evidence; it is not a proven fallback today.
 
-## 11. Follow-up code changes
+## 11. Implementation boundary
 
-Not part of this document. The first is independent of automatic merging; the rest are recorded as entries in the design's breakdown.
+The active next step is provisioning isolated probe repositories and running section 9. The design's admission entry depends on that evidence and includes the proven head-bound submission path, engine-side cancel on push, and confirmation of queue removal. The source finding that `gh pr merge --disable-auto` reports success without withdrawing a queued entry must be addressed by that cancellation path, including its existing human-intent use.
 
-- **Existing defect:** the engine reports a disarm as complete when the PR is in GitHub's merge queue, because `gh pr merge --disable-auto` exits 0 without acting. Human-requested merges are affected today.
-- Provision the dedicated repositories and run the probe ledger.
-- Add the engine-owned authorization status, its revocation obligation, and the "gate not configured" diagnostic.
-- Bind GitHub merge-queue entries to the authorized head and add a real dequeue path.
-- Enforce the gate on Trunk submissions and compare Trunk's observed head.
+The engine-issued status crate, GitHub gate binding and Trunk gate enforcement are only possible contingency work under section 8. Do not schedule or implement them until probe evidence requires a gate for the affected backend. This investigation and design amendment change no runtime behavior or repository settings.
