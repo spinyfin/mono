@@ -174,3 +174,29 @@ fn leaf_and_disposition_substrings_in_ordinary_prose_are_allowed() {
         }
     }
 }
+
+#[test]
+fn per_item_card_keeps_only_the_models_recommendation() {
+    let mut original = question();
+    let OperatorAnswerType::PerItemChoice { items, .. } = &mut original.answer_type else {
+        unreachable!()
+    };
+    items[0].recommendation = Some("No recommendation.".into());
+    items[0].recommended_choice = Some("In scope: add to a revision".into());
+    let result = apply(&original, output(), &json!({})).unwrap();
+    let OperatorAnswerType::PerItemChoice { items, .. } = result.answer_type else {
+        unreachable!()
+    };
+    assert_eq!(items[0].recommended_choice.as_deref(), Some("Out of scope: drop"));
+    assert_eq!(
+        items[0].recommendation.as_deref(),
+        Some("A temporary ordering difference does not justify a migration of live data.")
+    );
+    assert!(
+        items[0]
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("Recommendation:\nOut of scope: drop\nA temporary ordering difference")
+    );
+}

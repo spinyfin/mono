@@ -159,6 +159,10 @@ fn apply(original: &OperatorQuestion, output: Value, context: &Value) -> Result<
             item.label = entry.title.clone();
             item.file = None;
             item.detail = Some(entry.render(&details));
+            // The rewritten detail carries the single recommendation; keep the
+            // item's own recommendation fields in step with it.
+            item.recommended_choice = Some(entry.choice.clone());
+            item.recommendation = Some(entry.reason.trim().to_owned());
         }
     } else {
         let entry = &entries[0];

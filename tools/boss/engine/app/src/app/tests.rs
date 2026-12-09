@@ -592,7 +592,7 @@ mod finding_decision_loop {
             ..Default::default()
         });
         let original = seed_confirmation(&state.work_db, true);
-        super::super::finding_decision::prepare(&state).await.unwrap();
+        super::super::finding_decision::prepare(&state, true).await.unwrap();
         assert!(model.resolves.load(Ordering::SeqCst) >= 1);
         assert_eq!(stored_question(&state.work_db), original);
         assert_eq!(finished(&state.work_db), 1);
@@ -611,7 +611,7 @@ mod finding_decision_loop {
             ..Default::default()
         });
         let original = seed_confirmation(&state.work_db, false);
-        super::super::finding_decision::prepare(&state).await.unwrap();
+        super::super::finding_decision::prepare(&state, true).await.unwrap();
         assert!(
             model.resolves.load(Ordering::SeqCst) >= 1,
             "missing PR title/description must not skip the model"

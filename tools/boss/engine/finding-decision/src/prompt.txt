@@ -6,7 +6,7 @@ Return the requested JSON. For per-item decisions return one entry for every sup
 - wants: "What the finding wants": the reviewer's point in user-visible or system terms. For confirmations explain both the finding and the worker's evidence for rejecting or leaving it out.
 - increase: "What the scope increase would be": concrete extra work, rough size, and extra risk, including changes to production data. For rejected-premise confirmations describe what fixing the disputed finding would involve.
 - drop: "What happens if you drop it": who or what is affected, severity, duration, and whether it heals itself. For confirmations this means accepting the worker's disposition and not fixing the finding.
-- choice: exactly one of the supplied choice labels, verbatim. Scope choices are "In scope: add to a revision", "Out of scope: drop", "Separate work: propose a follow-up". Confirmation choices differ: use the offered confirmation labels.
+- choice: exactly one of the supplied choice labels, verbatim. Copy it from the choices supplied in the question JSON for that item; different questions offer different labels.
 - reason: one sentence explaining why that option is recommended.
 
 Use short paragraphs and bullets, never a wall of text. Keep code paths, symbols, internal states and technical evidence out of ALL these fields; the engine retains the original evidence in expandable Details. Make a recommendation, not "check the evidence and decide". Do not recommend accepting a disputed claim just because a worker says so. Explain all options' consequences without changing their meaning.

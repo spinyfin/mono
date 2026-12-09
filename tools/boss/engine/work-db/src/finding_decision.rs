@@ -95,7 +95,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
 }
 
 fn now_epoch() -> i64 {
-    now_string().parse().unwrap_or(0)
+    boss_engine_utils::epoch_time::now_epoch_secs()
 }
 
 #[derive(bon::Builder)]
@@ -110,11 +110,35 @@ pub struct PendingDecision {
     pub context: serde_json::Value,
 }
 
-/// Discover both new questions and open questions from an older engine.
-/// The card keeps its current wording; restart resumes unfinished rows.
+/// `prepare_finding_decisions` also discovers open questions from an older
+/// engine (run once at startup); the card keeps its current wording and restart
+/// resumes unfinished rows.
 impl WorkDb {
     pub fn prepare_finding_decisions(&self) -> Result<Vec<PendingDecision>> {
+        self.collect_finding_decisions(true)
+    }
+
+    /// Steady-state pass: only rows already queued and unfinished. Takes no
+    /// write lock when nothing is queued, so an idle loop stays read-only.
+    pub fn prepare_queued_finding_decisions(&self) -> Result<Vec<PendingDecision>> {
+        self.collect_finding_decisions(false)
+    }
+
+    fn collect_finding_decisions(&self, discover: bool) -> Result<Vec<PendingDecision>> {
         let mut conn = self.connect()?;
+        if !discover {
+            let queued: bool = conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM finding_decision_explanations d
+                    JOIN operator_questions q ON q.id = d.question_id
+                    WHERE d.finished = 0 AND q.status = 'open')",
+                [],
+                |r| r.get(0),
+            )?;
+            if !queued {
+                return Ok(Vec::new());
+            }
+        }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let created_via_prefix = super::review_scope_gate::CREATED_VIA_PREFIX;
         let candidates = {
@@ -126,12 +150,14 @@ impl WorkDb {
                    AND COALESCE(d.finished, 0) = 0
                    AND (
                      d.question_id IS NOT NULL
-                     OR t.created_via LIKE ?1
-                     OR json_extract(q.question_json, '$.answer_type.kind') = 'multiple_choice'
+                     OR (?2 AND (
+                       t.created_via LIKE ?1
+                       OR json_extract(q.question_json, '$.answer_type.kind') IN ('multiple_choice', 'per_item_choice')
+                     ))
                    )
                  ORDER BY q.created_at, q.id",
             )?;
-            stmt.query_map([format!("{created_via_prefix}%")], |r| {
+            stmt.query_map(params![format!("{created_via_prefix}%"), discover], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
