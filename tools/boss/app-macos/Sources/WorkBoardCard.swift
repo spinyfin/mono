@@ -157,6 +157,7 @@ struct WorkBoardCardItem: View {
         let parkedProjectID = task.isParkedViaProject ? task.parkedVia.map { String($0.dropFirst("project:".count)) } : nil
         let mergeActions = WorkMergeActionHandlers(
             workItemID: task.id,
+            startReview: task.prURL.map { url in { model.engine.sendStartPrReview(prURL: url) } },
             requestMerge: onMergeWhenReady,
             willConfirmMergeRequest: { model.presentInitialMergeConfirmation(for: task.id) },
             openRevision: task.hasInProgressRevision ? revealActiveRevision : nil,

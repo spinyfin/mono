@@ -736,6 +736,11 @@ pub(crate) fn compute_task_runtime_with_walk(
         .maybe_execution_id(execution_id)
         .maybe_current_run_id(current_run_id)
         .maybe_dispatch_retry_at(dispatch_retry_at)
+        .maybe_next_actor(
+            wait.reason
+                .as_deref()
+                .map(boss_engine_storage_values::dispatch_wait::actor_for_wait_reason),
+        )
         .maybe_dispatch_wait_reason(wait.reason)
         .maybe_dispatch_wait_label(wait.label)
         .maybe_dispatch_wait_since(dispatch_wait_since)

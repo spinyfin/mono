@@ -122,7 +122,7 @@ final class WorkCardStatusTests: XCTestCase {
         var order: [String] = []
         func note(_ name: String) -> () -> Void { { order.append(name) } }
         let handlers = WorkMergeActionHandlers(
-            requestMerge: note("request_merge"), openRevision: note("open_revision"),
+            startReview: note("start_review"), requestMerge: note("request_merge"), openRevision: note("open_revision"),
             readReviewFindings: note("read_review_findings"), unpark: note("unpark"),
             unparkProject: note("unpark_project"), resumeDispatch: note("resume_dispatch")
         ).preceded(by: note("dismiss"))

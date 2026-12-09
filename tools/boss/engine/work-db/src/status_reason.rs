@@ -689,12 +689,24 @@ fn summarize_open_revisions(
         runtimes
             .get(rev.id.as_str())
             .and_then(|rt| rt.execution_status.as_ref())
-            .is_some_and(|st| matches!(st, ExecutionStatus::Running | ExecutionStatus::WaitingHuman))
+            .is_some_and(|st| matches!(st, ExecutionStatus::Running))
     });
+    if unblocked.iter().any(|rev| {
+        runtimes
+            .get(rev.id.as_str())
+            .is_some_and(|rt| rt.execution_status == Some(ExecutionStatus::WaitingHuman))
+    }) {
+        return StatusReasonSummary::builder()
+            .tone("attention")
+            .summary("Revision needs your answer")
+            .next_actor(boss_protocol::NEXT_ACTOR_HUMAN)
+            .build();
+    }
     if any_running {
         return StatusReasonSummary::builder()
             .tone("progress")
             .summary("running")
+            .next_actor(boss_protocol::NEXT_ACTOR_BOSS)
             .build();
     }
 
@@ -707,6 +719,7 @@ fn summarize_open_revisions(
                 return StatusReasonSummary::builder()
                     .tone("progress")
                     .summary("queued for dispatch")
+                    .next_actor(boss_protocol::NEXT_ACTOR_BOSS)
                     .build();
             }
             if reason == DISPATCH_WAIT_REASON_WAITING_DEPENDENCY
@@ -728,6 +741,8 @@ fn summarize_open_revisions(
                 return StatusReasonSummary::builder()
                     .tone("pending")
                     .summary("waiting — reason unknown")
+                    .next_actor(boss_protocol::NEXT_ACTOR_HUMAN)
+                    .dispatch_wait_reason(reason)
                     .maybe_detail(rt.dispatch_wait_label.clone())
                     .reason_unknown(true)
                     .build();
@@ -763,6 +778,8 @@ fn summarize_open_revisions(
             return StatusReasonSummary::builder()
                 .tone(tone)
                 .summary(label)
+                .next_actor(boss_engine_storage_values::dispatch_wait::actor_for_wait_reason(reason))
+                .dispatch_wait_reason(reason)
                 .maybe_detail(detail)
                 .blockers(blockers)
                 .wait_chain(rt.wait_chain.clone())
@@ -772,8 +789,9 @@ fn summarize_open_revisions(
     }
 
     StatusReasonSummary::builder()
-        .tone("progress")
-        .summary("queued or running")
+        .tone("attention")
+        .summary("Open the revision to start or resume it")
+        .next_actor(boss_protocol::NEXT_ACTOR_HUMAN)
         .build()
 }
 

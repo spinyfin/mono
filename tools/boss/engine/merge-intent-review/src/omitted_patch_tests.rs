@@ -3,10 +3,10 @@
 //!
 //! The fixture is modelled on a real comparison: 23 changed files on the
 //! approved head, one of them a `modified` source file with 181 additions and
-//! 183 deletions across 36 hunks whose JSON entry had no `patch` key, while
+//! 183 deletions across 36 hunks whose JSON entry has no `patch` key, while
 //! every other file carried its patch inline and the unified diff media type
-//! returned the whole section. The gate used to answer "no complete text patch
-//! for <file>" and hand the merge to a human.
+//! returns the whole section. The gate recovers the omitted source patch
+//! from that section instead of reporting "no complete text patch".
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -156,10 +156,9 @@ fn patch_of<'a>(diff: &'a source::PrDiff, path: &str) -> &'a source::FilePatch {
     diff.files.iter().find(|file| file.path == path).unwrap()
 }
 
-/// The dead end this crate used to produce: with generated-lockfile
-/// verification on or off, the large file's patch is recovered from each
-/// head's own unified diff, and an unchanged contribution is recognised as
-/// unchanged without asking a person or a model.
+/// With generated-lockfile verification on or off, each head's omitted
+/// source patch is recovered from its own unified diff, and an unchanged
+/// contribution is recognised as unchanged after rebasing.
 #[tokio::test]
 async fn stacked_rebase_onto_a_new_base_recovers_the_omitted_source_patch() {
     for flag_enabled in [true, false] {

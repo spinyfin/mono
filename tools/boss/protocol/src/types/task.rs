@@ -74,7 +74,7 @@ pub struct MergePopoverStatus {
     pub detail: String,
     /// Presentation tone: neutral, progress, pending (needs action), attention, or good.
     pub tone: String,
-    /// Who moves the merge forward from here: one of the `MERGE_NEXT_ACTOR_*`
+    /// Who moves the merge forward from here: one of the `NEXT_ACTOR_*`
     /// values. Absent only when no step is pending on this card: the merge is
     /// finished, the status lives on another card, or no merge was requested
     /// and the item is not yet in review to take a request.
@@ -90,6 +90,8 @@ pub struct MergePopoverStatus {
     pub action: Option<String>,
 }
 
+/// Admit an AI review of the current pull request head.
+pub const MERGE_POPOVER_ACTION_START_REVIEW: &str = "start_review";
 /// Request the merge (again) from the card (`MergePopoverStatus::action`).
 pub const MERGE_POPOVER_ACTION_REQUEST_MERGE: &str = "request_merge";
 /// Open the pull request to inspect or fix it on GitHub.
@@ -106,6 +108,7 @@ pub const MERGE_POPOVER_ACTION_UNPARK_PROJECT: &str = "unpark_project";
 pub const MERGE_POPOVER_ACTION_RESUME_DISPATCH: &str = "resume_dispatch";
 /// Every step a merge status can offer. Clients map each to a control.
 pub const MERGE_POPOVER_ACTIONS: &[&str] = &[
+    MERGE_POPOVER_ACTION_START_REVIEW,
     MERGE_POPOVER_ACTION_REQUEST_MERGE,
     MERGE_POPOVER_ACTION_OPEN_PULL_REQUEST,
     MERGE_POPOVER_ACTION_OPEN_REVISION,
@@ -132,10 +135,6 @@ pub const MERGE_BLOCKING_KIND_MERGE_BLOCKED: &str = "merge_blocked";
 /// An ended/paused merge request where Boss is actively working on the next
 /// step (e.g. a findings revision or re-review is queued/running).
 pub const MERGE_BLOCKING_KIND_MERGE_PAUSED: &str = "merge_paused";
-
-pub const MERGE_NEXT_ACTOR_BOSS: &str = NEXT_ACTOR_BOSS;
-pub const MERGE_NEXT_ACTOR_HUMAN: &str = NEXT_ACTOR_HUMAN;
-pub const MERGE_NEXT_ACTOR_EXTERNAL: &str = NEXT_ACTOR_EXTERNAL;
 
 /// `tasks.blocked_reason` stamped when worker recovery gave up and parked the
 /// item for a person.
@@ -1736,6 +1735,9 @@ pub struct AutoStopNotice {
 #[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct TaskRuntime {
+    /// Shared next actor for the current dispatch wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_actor: Option<String>,
     pub work_item_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_run_id: Option<String>,
@@ -1936,6 +1938,12 @@ pub struct StatusReasonSummary {
     #[serde(default, skip_serializing_if = "is_false")]
     #[builder(default)]
     pub reason_unknown: bool,
+    /// Shared next actor for this wait, projected by the engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_actor: Option<String>,
+    /// Dispatch reason behind an open revision summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_wait_reason: Option<String>,
 }
 
 /// Input to the `SetTaskDocPointer` RPC: point a work item at its

@@ -353,6 +353,33 @@ pub fn review_reservation_wait_label(pool_full: bool) -> String {
     }
 }
 
+/// Shared next-actor projection for card and merge waits. Unknown reasons
+/// remain owned by Boss until the engine can classify them more precisely.
+pub fn actor_for_wait_reason(reason: &str) -> &'static str {
+    use boss_protocol::{NEXT_ACTOR_BOSS, NEXT_ACTOR_EXTERNAL, NEXT_ACTOR_HUMAN};
+    match reason {
+        DISPATCH_WAIT_REASON_DISPATCH_PAUSED
+        | DISPATCH_WAIT_REASON_AUTOMATION_PAUSED
+        | DISPATCH_WAIT_REASON_FOCUS_MODE
+        | DISPATCH_WAIT_REASON_AUTOSTART_OFF
+        | DISPATCH_WAIT_REASON_HUMAN_DRIVEN
+        | DISPATCH_WAIT_REASON_DEFERRED
+        | DISPATCH_WAIT_REASON_PARKED
+        | DISPATCH_WAIT_REASON_REPO_UNRESOLVED
+        | DISPATCH_WAIT_REASON_RUN_ENDED
+        | DISPATCH_WAIT_REASON_HUMAN_REVIEW
+        | DISPATCH_WAIT_REASON_DELIBERATE_PARK
+        | DISPATCH_WAIT_REASON_DISPATCH_FAILED
+        | DISPATCH_WAIT_REASON_WORKSPACE_POSITIONING_REFUSED
+        | DISPATCH_WAIT_REASON_RECOVERY_ATTENTION => NEXT_ACTOR_HUMAN,
+        DISPATCH_WAIT_REASON_NOT_BEFORE
+        | DISPATCH_WAIT_REASON_HOST_LEASE_PARK
+        | DISPATCH_WAIT_REASON_DRIVER_QUOTA
+        | DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT => NEXT_ACTOR_EXTERNAL,
+        _ => NEXT_ACTOR_BOSS,
+    }
+}
+
 /// The phrase for a wait code, or `None` when `reason` is not a known code.
 pub fn dispatch_wait_code_label(reason: &str) -> Option<&'static str> {
     DISPATCH_WAIT_REASON_CODES

@@ -4,6 +4,7 @@ import Foundation
 /// values are the engine's `MERGE_POPOVER_ACTION_*` strings; a work-db test
 /// reads this file so the two lists cannot drift.
 enum WorkMergePopoverAction: String, CaseIterable {
+    case startReview = "start_review"
     case requestMerge = "request_merge"
     case openPullRequest = "open_pull_request"
     case openRevision = "open_revision"
@@ -16,6 +17,7 @@ enum WorkMergePopoverAction: String, CaseIterable {
     /// the popover already carries, so that step adds no second control.
     var buttonTitle: String? {
         switch self {
+        case .startReview: "Start AI review"
         case .requestMerge: "Request merge"
         case .openPullRequest: nil
         case .openRevision: "Show revisions"
@@ -32,6 +34,8 @@ enum WorkMergePopoverAction: String, CaseIterable {
 struct WorkMergeActionHandlers {
     /// Work item named in the merge-request diagnostics log.
     var workItemID: String? = nil
+    /// Admits current-head AI review through the explicit review path.
+    var startReview: (() -> Void)? = nil
     /// Sends the merge request, after the person confirms it.
     var requestMerge: (() -> Void)? = nil
     /// Records that the confirmation is on screen, before it is answered.
@@ -44,6 +48,7 @@ struct WorkMergeActionHandlers {
 
     func handler(for action: WorkMergePopoverAction) -> (() -> Void)? {
         switch action {
+        case .startReview: startReview
         case .requestMerge: requestMerge
         case .openPullRequest: nil
         case .openRevision: openRevision
@@ -61,6 +66,7 @@ struct WorkMergeActionHandlers {
         }
         return Self(
             workItemID: workItemID,
+            startReview: wrap(startReview),
             requestMerge: wrap(requestMerge),
             willConfirmMergeRequest: willConfirmMergeRequest,
             openRevision: wrap(openRevision),

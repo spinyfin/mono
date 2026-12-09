@@ -286,7 +286,7 @@ fn merge_review_preserves_full_finding_and_removes_presentation_prefixes() {
     assert_eq!(
         result.detail,
         format!(
-            "{}\nCompare the conflict-fix commits with the approved changes. Accept the fix and request the merge, or request a revision.",
+            "Boss could not confirm that the automatic fix kept the changes you approved.\n{}\nReview these changes, then request the merge again.",
             finding.trim()
         )
     );

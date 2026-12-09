@@ -435,6 +435,12 @@ enum BossCardStatusCapture {
             tone: "progress", nextActor: "external",
             nextStep: "Waiting on required checks. Nothing is needed from you."
         )
+        var needsReview = baseTask(id: "mp-10", name: "Conflict fixed; AI review needed", number: 4341)
+        needsReview.mergePopoverStatus = WorkMergePopoverStatus(
+            summary: "Merge: review needed",
+            detail: "Boss fixed the merge conflict. Start AI review of the latest changes before merging.",
+            tone: "attention", nextActor: "human", nextStep: "Waiting on you.", action: "start_review"
+        )
         return [
             ("0. In GitHub merge queue", WorkCardSnapshot.build(task: queued, context: defaultContext)),
             ("1. Findings addressed by R1 (clean head)", WorkCardSnapshot.build(task: addressed, context: addressedContext)),
@@ -450,6 +456,7 @@ enum BossCardStatusCapture {
             ("9. Waiting on you: request offered (and confirming)", WorkCardSnapshot.build(task: uncomparable, context: defaultContext)),
             ("10. Waiting on Boss", WorkCardSnapshot.build(task: revising, context: defaultContext)),
             ("11. Waiting on required checks", WorkCardSnapshot.build(task: checks, context: defaultContext)),
+            ("12. Unreviewed conflict fix: start AI review", WorkCardSnapshot.build(task: needsReview, context: defaultContext)),
         ]
     }
 
@@ -462,7 +469,7 @@ enum BossCardStatusCapture {
             return heading == (blockerState == "resolved" ? "Blocker resolved" : "Blocker still present")
         }
         let captureHeight: CGFloat = blockerState == nil ? 2700 : 430
-        let mergeActions = WorkMergeActionHandlers(requestMerge: {})
+        let mergeActions = WorkMergeActionHandlers(startReview: {}, requestMerge: {})
         let view = VStack(alignment: .leading, spacing: 18) {
             Text("Kanban card & Merge status popover review states").font(.title2.bold())
             ForEach(Array(items.enumerated()), id: \.offset) { index, pair in

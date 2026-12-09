@@ -255,7 +255,7 @@ fn assert_someone_acts_next(task: &Task, hold: Option<&TaskRuntime>, status: &Me
                 context()
             );
         }
-        Some(MERGE_NEXT_ACTOR_BOSS) => {
+        Some(NEXT_ACTOR_BOSS) => {
             assert!(
                 status
                     .next_step
@@ -277,7 +277,7 @@ fn assert_someone_acts_next(task: &Task, hold: Option<&TaskRuntime>, status: &Me
                 context()
             );
         }
-        Some(MERGE_NEXT_ACTOR_EXTERNAL) => {
+        Some(NEXT_ACTOR_EXTERNAL) => {
             let step = status.next_step.as_deref().unwrap_or_default();
             assert!(
                 step.starts_with("Waiting on ")
@@ -293,7 +293,7 @@ fn assert_someone_acts_next(task: &Task, hold: Option<&TaskRuntime>, status: &Me
                 context()
             );
         }
-        Some(MERGE_NEXT_ACTOR_HUMAN) => {
+        Some(NEXT_ACTOR_HUMAN) => {
             assert_eq!(status.next_step.as_deref(), Some("Waiting on you."), "{}", context());
             assert_ne!(
                 status.tone,
@@ -308,6 +308,7 @@ fn assert_someone_acts_next(task: &Task, hold: Option<&TaskRuntime>, status: &Me
             assert!(MERGE_POPOVER_ACTIONS.contains(&action), "unknown step: {}", context());
             // Each step has to be one this card can perform right now.
             let performable = match action {
+                MERGE_POPOVER_ACTION_START_REVIEW => task.pr_url.is_some(),
                 MERGE_POPOVER_ACTION_REQUEST_MERGE => can_request_merge(task),
                 MERGE_POPOVER_ACTION_OPEN_PULL_REQUEST => task.pr_url.as_deref().is_some_and(|url| !url.is_empty()),
                 MERGE_POPOVER_ACTION_OPEN_REVISION => task.has_in_progress_revision,
@@ -719,9 +720,9 @@ fn no_card_state_leaves_a_blocked_merge_with_nobody_to_act() {
         actors,
         BTreeSet::from([
             None,
-            Some(MERGE_NEXT_ACTOR_BOSS.to_owned()),
-            Some(MERGE_NEXT_ACTOR_EXTERNAL.to_owned()),
-            Some(MERGE_NEXT_ACTOR_HUMAN.to_owned()),
+            Some(NEXT_ACTOR_BOSS.to_owned()),
+            Some(NEXT_ACTOR_EXTERNAL.to_owned()),
+            Some(NEXT_ACTOR_HUMAN.to_owned()),
         ])
     );
     assert_eq!(
@@ -804,7 +805,7 @@ fn an_uncomparable_fix_waits_on_the_person_and_offers_the_merge_request() {
          GitHub did not provide the full change to packages/contracts/src/lesson-plan.ts, so Boss could not compare it.\n\
          Review these changes, then request the merge again."
     );
-    assert_eq!(popover.next_actor.as_deref(), Some(MERGE_NEXT_ACTOR_HUMAN));
+    assert_eq!(popover.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
     assert_eq!(popover.next_step.as_deref(), Some("Waiting on you."));
     assert_eq!(popover.action.as_deref(), Some(MERGE_POPOVER_ACTION_REQUEST_MERGE));
     assert_someone_acts_next(&task, None, &popover);
@@ -832,7 +833,7 @@ fn a_change_beyond_the_automatic_fixes_waits_on_the_person_and_offers_the_merge_
         popover.detail,
         "The pull request changed beyond what automatic fixes account for.\nReview these changes, then request the merge again."
     );
-    assert_eq!(popover.next_actor.as_deref(), Some(MERGE_NEXT_ACTOR_HUMAN));
+    assert_eq!(popover.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
     assert_eq!(popover.action.as_deref(), Some(MERGE_POPOVER_ACTION_REQUEST_MERGE));
     assert_someone_acts_next(&task, None, &popover);
 }
@@ -865,7 +866,7 @@ fn a_request_ended_by_review_findings_offers_the_merge_request_once_the_fixes_la
         popover.detail,
         "The merge request ended because the automatic review asked for changes.\nReview the updated pull request, then request the merge again."
     );
-    assert_eq!(popover.next_actor.as_deref(), Some(MERGE_NEXT_ACTOR_HUMAN));
+    assert_eq!(popover.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
     assert_eq!(popover.action.as_deref(), Some(MERGE_POPOVER_ACTION_REQUEST_MERGE));
     assert_someone_acts_next(&task, None, &popover);
 
@@ -873,34 +874,68 @@ fn a_request_ended_by_review_findings_offers_the_merge_request_once_the_fixes_la
     task.has_in_progress_revision = true;
     task.ai_review_state = Some("reviewed_with_findings".into());
     let working = through_the_gate(&mut task, &signals, None);
-    assert_eq!(working.next_actor.as_deref(), Some(MERGE_NEXT_ACTOR_BOSS));
+    assert_eq!(working.next_actor.as_deref(), Some(NEXT_ACTOR_BOSS));
     assert_eq!(working.action, None);
     assert_someone_acts_next(&task, None, &working);
 }
 
-/// A conflict fix nobody has reviewed asked for "a review" to be requested,
-/// which no control does. The step that exists is the merge request.
+/// An unreviewed conflict fix offers explicit current-head AI review,
+/// including when a merge request is already active.
 #[test]
-fn an_unreviewed_conflict_fix_offers_the_merge_request_rather_than_an_unavailable_review() {
-    let mut task = card();
-    task.pr_mergeable_state = Some("mergeable".into());
-    task.ci_required_state = Some("success".into());
-    task.ai_review_state = Some("not_reviewed".into());
-    let signals = MergeBlockingSignals::builder()
-        .has_finished_conflict_resolution(true)
-        .has_github_conflict_eviction(true)
-        .build();
-    let popover = through_the_gate(&mut task, &signals, None);
+fn an_unreviewed_conflict_fix_offers_explicit_ai_review() {
+    for requested in [false, true] {
+        let mut task = card();
+        task.pr_mergeable_state = Some("mergeable".into());
+        task.ci_required_state = Some("success".into());
+        task.ai_review_state = Some("not_reviewed".into());
+        if requested {
+            task.merge_intent = Some(ended_intent(MERGE_INTENT_ACTIVE, None, None, None));
+        }
+        let signals = MergeBlockingSignals::builder()
+            .has_finished_conflict_resolution(true)
+            .has_github_conflict_eviction(true)
+            .build();
+        let popover = through_the_gate(&mut task, &signals, None);
+        assert_eq!(popover.action.as_deref(), Some(MERGE_POPOVER_ACTION_START_REVIEW));
+        assert_someone_acts_next(&task, None, &popover);
+        // The explicit admission path creates a review batch; the projected
+        // review state then advances this same card to waiting on Boss.
+        task.ai_review_state = Some("review_queued".into());
+        task.merge_intent = Some(ended_intent(MERGE_INTENT_ACTIVE, None, None, None));
+        let queued = through_the_gate(&mut task, &signals, None);
+        assert_eq!(queued.next_actor.as_deref(), Some(NEXT_ACTOR_BOSS));
+        assert_eq!(queued.action, None);
+    }
+}
 
-    let gate = task.merge_blocking_state.as_ref().unwrap();
-    assert_eq!(gate.status_line, "Merge blocked: review needed");
-    assert_eq!(popover.summary, "Merge: review needed");
+#[test]
+fn focus_hold_offers_explicit_review_and_future_holds_remain_owned_by_boss() {
+    let mut task = card();
+    task.merge_intent = Some(ended_intent(MERGE_INTENT_ACTIVE, None, None, None));
+    task.ai_review_state = Some("not_reviewed".into());
+    let hold = TaskRuntime::builder()
+        .work_item_id(&task.id)
+        .dispatch_wait_reason(DISPATCH_WAIT_REASON_FOCUS_MODE)
+        .dispatch_wait_label("Review held outside the focus set")
+        .build();
+    let result = resolve(&task, Some(&hold));
+    assert_eq!(result.action.as_deref(), Some(MERGE_POPOVER_ACTION_START_REVIEW));
     assert_eq!(
-        popover.detail,
-        "Boss fixed the merge conflict, and nobody has reviewed the result.\nReview the pull request, then request the merge again."
+        result.next_actor.as_deref(),
+        Some(actor_for_wait_reason(DISPATCH_WAIT_REASON_FOCUS_MODE))
     );
-    assert_eq!(popover.action.as_deref(), Some(MERGE_POPOVER_ACTION_REQUEST_MERGE));
-    assert_someone_acts_next(&task, None, &popover);
+    let (next, _, _) = review_hold_next("a_future_hold");
+    assert!(matches!(next, MergeStep::Boss));
+    for (reason, _) in DISPATCH_WAIT_REASON_CODES {
+        let (next, _, _) = review_hold_next(reason);
+        let actor = match next {
+            MergeStep::Boss => NEXT_ACTOR_BOSS,
+            MergeStep::External(_) => NEXT_ACTOR_EXTERNAL,
+            MergeStep::Human(_) => NEXT_ACTOR_HUMAN,
+            MergeStep::Nobody => panic!("a hold must have an owner"),
+        };
+        assert_eq!(actor, actor_for_wait_reason(reason), "{reason}");
+    }
 }
 
 /// A card that cannot take a merge request is never offered one: the step
@@ -923,7 +958,7 @@ fn a_card_that_cannot_take_a_merge_request_is_sent_to_the_pull_request() {
         ));
         let signals = MergeBlockingSignals::builder().pr_head_sha(HEAD_A).build();
         let popover = through_the_gate(&mut task, &signals, None);
-        assert_eq!(popover.next_actor.as_deref(), Some(MERGE_NEXT_ACTOR_HUMAN));
+        assert_eq!(popover.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
         assert_eq!(
             popover.action.as_deref(),
             Some(MERGE_POPOVER_ACTION_OPEN_PULL_REQUEST),
@@ -944,7 +979,7 @@ fn a_conflict_block_on_a_clean_pull_request_waits_on_boss() {
     let signals = MergeBlockingSignals::builder().build();
     let popover = through_the_gate(&mut task, &signals, None);
     assert_eq!(popover.summary, "Merge: conflict cleared");
-    assert_eq!(popover.next_actor.as_deref(), Some(MERGE_NEXT_ACTOR_BOSS));
+    assert_eq!(popover.next_actor.as_deref(), Some(NEXT_ACTOR_BOSS));
     assert_eq!(popover.action, None);
     assert_someone_acts_next(&task, None, &popover);
 
@@ -1026,7 +1061,7 @@ fn a_request_stopped_by_spent_ci_repairs_sends_the_person_to_the_failing_checks(
             format!("{cause}\nFix the failing checks, then request the merge again."),
             "{reason}"
         );
-        assert_eq!(stopped.next_actor.as_deref(), Some(MERGE_NEXT_ACTOR_HUMAN), "{reason}");
+        assert_eq!(stopped.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN), "{reason}");
         assert_eq!(
             stopped.action.as_deref(),
             Some(MERGE_POPOVER_ACTION_OPEN_PULL_REQUEST),
@@ -1042,7 +1077,7 @@ fn a_request_stopped_by_spent_ci_repairs_sends_the_person_to_the_failing_checks(
         assert!(task.merge_intent.is_none(), "{reason}: the stop stays on the card");
         assert!(task.merge_blocking_state.is_none(), "{reason}: the gate still blocks");
         assert_eq!(moved_on.summary, "Merge: no conflicts", "{reason}");
-        assert_eq!(moved_on.next_actor.as_deref(), Some(MERGE_NEXT_ACTOR_HUMAN), "{reason}");
+        assert_eq!(moved_on.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN), "{reason}");
         assert_eq!(
             moved_on.action.as_deref(),
             Some(MERGE_POPOVER_ACTION_REQUEST_MERGE),
