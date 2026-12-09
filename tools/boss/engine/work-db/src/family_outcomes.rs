@@ -69,9 +69,10 @@ pub(crate) fn migrate_first_green_at(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// A launched execution, as the launch record itself defines one: a driver or a
-/// model was recorded. `e` is the `work_executions` alias.
-const LAUNCHED: &str = "(e.driver IS NOT NULL OR e.model IS NOT NULL)";
+/// A launched execution, as the launch record itself defines one: a model was
+/// recorded at the first successful spawn. Driver may already be set from
+/// allocation before that launch. `e` is the `work_executions` alias.
+const LAUNCHED: &str = "(e.model IS NOT NULL AND e.model != '')";
 
 /// Keep a launched execution (alias `e`) that started at or before the family's
 /// merge. `o` is the `pr_family_outcomes` alias. Open families have no cutoff.

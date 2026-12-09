@@ -917,6 +917,13 @@ impl WorkDb {
                 branch_naming_json,
             ],
         )?;
+        record_allocated_driver_at_insert(
+            &conn,
+            &id,
+            automation_id,
+            boss_protocol::ExecutionKind::AutomationTriage,
+            &now,
+        )?;
         query_execution(&conn, &id)?.with_context(|| format!("missing automation triage execution after insert: {id}"))
     }
 

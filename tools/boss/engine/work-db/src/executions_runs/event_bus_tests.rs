@@ -24,7 +24,15 @@ fn launch_config_is_frozen_per_execution_without_backfilling_unrecorded_rows() {
     let (_dir, db) = open_db();
     let execution = ready_execution(&db);
 
-    assert_eq!(execution.driver, None, "newly queued work has not launched yet");
+    assert_eq!(
+        execution.model, None,
+        "newly queued work has not launched yet; driver may already be allocated"
+    );
+    assert_eq!(
+        execution.driver.as_deref(),
+        Some("claude"),
+        "default split allocates the engine default driver at insert"
+    );
     let recorded = db
         .record_execution_launch_config(&execution.id, "codex", "gpt-5.5-codex", Some(EffortLevel::Large))
         .unwrap();

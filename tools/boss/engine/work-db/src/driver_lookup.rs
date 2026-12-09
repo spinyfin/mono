@@ -515,21 +515,28 @@ impl WorkDb {
         boss_engine_effort::resolve_driver(None, product_default_driver.as_deref())
     }
 
-    /// The driver actually recorded as launching this execution's worker
-    /// (`work_executions.driver`, frozen once by
-    /// [`Self::record_execution_launch_config`]), as opposed to
+    /// The driver frozen onto this execution at spawn
+    /// (`work_executions.driver` together with a non-empty `model`).
+    /// Distinct from the allocator's stamp on `work_executions.driver`,
+    /// which is written as soon as a driver is picked so a pre-start
+    /// failure still lists under `--driver`, and from
     /// [`Self::get_execution_driver_slug`]'s live-pin resolution.
     ///
     /// A pin change (`tasks.driver` / `products.default_driver`) applied
     /// after a worker has already launched must not retroactively change
     /// which process the engine expects to see in that worker's PTY — the
-    /// pane-input boundary needs "which driver actually launched this run",
-    /// not "which driver would be chosen if dispatched right now". Returns
-    /// `Ok(None)` when the execution row is missing or has not launched a
-    /// worker yet (`driver` unset).
+    /// pane-input boundary needs "which driver this run launched with",
+    /// not "which driver would be chosen if dispatched right now".
+    /// Returns `Ok(None)` when the execution row is missing, no driver
+    /// has been allocated, or spawn has not yet written the launch tuple.
     pub fn launched_driver_slug(&self, execution_id: &str) -> Result<Option<String>> {
         let conn = self.connect()?;
-        Ok(query_execution(&conn, execution_id)?.and_then(|execution| execution.driver))
+        Ok(query_execution(&conn, execution_id)?.and_then(|execution| {
+            if execution.model.as_deref().is_none_or(str::is_empty) {
+                return None;
+            }
+            execution.driver.filter(|driver| !driver.is_empty())
+        }))
     }
 
     /// `products.default_driver` for the product owning the document

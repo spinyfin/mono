@@ -519,15 +519,19 @@ fn triggers_version_each_input_write_once() {
     let item = board.chore("A");
     assert_eq!(board.epoch(&item), 0, "no input written yet");
     let exec = board.execution(&item, ExecutionStatus::Ready);
-    assert_eq!(board.epoch(&item), 1);
+    assert_eq!(
+        board.epoch(&item),
+        2,
+        "insert plus the allocated-driver stamp each version once"
+    );
     board.sql("UPDATE work_executions SET status = 'running' WHERE id = ?1", &[&exec]);
-    assert_eq!(board.epoch(&item), 2);
-    let run = board.run(&exec);
     assert_eq!(board.epoch(&item), 3);
-    board.sql("UPDATE work_runs SET status = 'completed' WHERE id = ?1", &[&run]);
+    let run = board.run(&exec);
     assert_eq!(board.epoch(&item), 4);
-    board.sql("DELETE FROM work_runs WHERE id = ?1", &[&run]);
+    board.sql("UPDATE work_runs SET status = 'completed' WHERE id = ?1", &[&run]);
     assert_eq!(board.epoch(&item), 5);
+    board.sql("DELETE FROM work_runs WHERE id = ?1", &[&run]);
+    assert_eq!(board.epoch(&item), 6);
 }
 
 #[test]

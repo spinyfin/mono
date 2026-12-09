@@ -1754,6 +1754,84 @@ async fn cube_lease_failure_raises_attention_item_and_dispatch_event() {
     assert!(!stages.contains(&"pane_spawned"));
 }
 
+/// A workspace-provisioning failure must still list under the driver the
+/// allocator already chose. `work_executions.driver` used to stay NULL until
+/// a successful spawn, so `boss execution list --driver kiro` hid the run.
+#[tokio::test]
+async fn provisioning_failure_lists_the_execution_under_its_allocated_driver() {
+    let dir = tempdir().unwrap();
+    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    for cap in ["driver=kiro", "drivers-probed=true", "os=macos"] {
+        crate::test_support::insert_host_capability(&db, "local", cap, "auto");
+    }
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, product.id.clone(), "Kiro admission");
+    db.update_work_item(
+        &chore.id,
+        WorkItemPatch {
+            driver: Some("kiro".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.reconcile_product_executions(&product.id).unwrap();
+
+    let coordinator = Arc::new(
+        ExecutionCoordinator::new(
+            db.clone(),
+            WorkerPool::new(1),
+            Arc::new(FakeCubeClient {
+                fail_lease: true,
+                ..FakeCubeClient::default()
+            }),
+            Arc::new(FakeExecutionRunner::default()),
+        )
+        .with_pre_start_retry_delays(vec![]),
+    );
+    let execution_id = db.list_executions(Some(&chore.id)).unwrap()[0].id.clone();
+    assert_eq!(
+        db.get_execution(&execution_id).unwrap().driver.as_deref(),
+        Some("kiro"),
+        "the allocated driver must be on the execution before provisioning"
+    );
+    coordinator.kick();
+    wait_for_execution_status(db.as_ref(), &execution_id, ExecutionStatus::Failed).await;
+
+    let listed = db
+        .query_executions(
+            &boss_protocol::ExecutionQuery::builder()
+                .driver(vec!["kiro".into()])
+                .build(),
+        )
+        .unwrap();
+    let row = listed
+        .rows
+        .iter()
+        .find(|row| row.id == execution_id)
+        .unwrap_or_else(|| panic!("failed provisioning must list under --driver kiro; got {listed:#?}"));
+    assert_eq!(row.status, "failed");
+    assert_eq!(row.driver.as_deref(), Some("kiro"));
+    assert!(
+        row.last_error
+            .as_deref()
+            .is_some_and(|text| text.contains("cube workspace lease failed")),
+        "listed row must carry the provisioning error; got {row:#?}",
+    );
+    let grouped = db
+        .query_executions(
+            &boss_protocol::ExecutionQuery::builder()
+                .group_by(vec![boss_protocol::ExecutionQueryDimension::Driver])
+                .build(),
+        )
+        .unwrap();
+    assert!(
+        grouped.groups.iter().any(|group| {
+            group.keys.get("driver").and_then(|value| value.as_deref()) == Some("kiro") && group.count >= 1
+        }),
+        "--group-by driver must include the allocated kiro failure; got {grouped:#?}",
+    );
+}
+
 /// The anaplian failure-mode A produced an opaque `reason: "cube_error"`
 /// even though the engine held the real cause (cube granted the lease,
 /// then a setup step exited non-zero). Pin that a typed `CubeCliError`
@@ -2234,15 +2312,13 @@ async fn lease_failure_retries_clean_scratch_even_with_old_preference() {
 /// The invariant behind the "executions fail seconds after start with
 /// `driver` unresolved" report.
 ///
-/// `work_executions.driver` / `.model` are stamped by
-/// `record_execution_launch_config`, which the coordinator calls only on
-/// the successful-spawn arm. So EVERY spawn abort terminalizes with those
-/// columns NULL, whatever the driver resolution actually decided — the
-/// null driver is a symptom of aborting before the stamp, never evidence
-/// that resolution failed. That is fine only as long as the abort's cause
-/// is recorded and surfaced somewhere the operator can reach; a two-second
-/// terminal failure with no diagnosable reason is a defect in its own
-/// right.
+/// `work_executions.driver` is copied from the allocator as soon as it
+/// picks a driver; `model` is frozen by `record_execution_launch_config`
+/// only on the successful-spawn arm. A spawn abort therefore terminalizes
+/// with the allocated driver and a NULL model. That is fine only as long
+/// as the abort's cause is recorded and surfaced somewhere the operator
+/// can reach; a two-second terminal failure with no diagnosable reason is
+/// a defect in its own right.
 ///
 /// Both abort shapes are covered, because they are bookkept differently:
 /// a genuine spawn failure increments `pre_start_failure_count`, while a
@@ -2285,11 +2361,35 @@ async fn a_spawn_abort_never_terminalizes_driverless_without_a_recorded_reason()
 
         let execution = db.get_execution(&execution_id).unwrap();
         assert!(
-            execution.driver.is_none() && execution.model.is_none(),
-            "{label}: a spawn abort must not stamp a launch config it never launched with; \
-             got driver={:?} model={:?}",
-            execution.driver,
+            execution.model.is_none(),
+            "{label}: a spawn abort must not freeze a launch model it never launched with; \
+             got model={:?}",
             execution.model,
+        );
+        assert_eq!(
+            execution.driver.as_deref(),
+            Some("claude"),
+            "{label}: allocation must stamp the chosen driver before spawn so a pre-start \
+             failure is still listed under that driver; got {:?}",
+            execution.driver,
+        );
+        let listed = db
+            .query_executions(
+                &boss_protocol::ExecutionQuery::builder()
+                    .driver(vec!["claude".into()])
+                    .status(vec!["failed".into()])
+                    .build(),
+            )
+            .unwrap();
+        let row = listed
+            .rows
+            .iter()
+            .find(|row| row.id == execution_id)
+            .unwrap_or_else(|| panic!("{label}: failed spawn must list under --driver claude; got {listed:#?}"));
+        assert_eq!(row.status, "failed");
+        assert!(
+            row.last_error.as_deref().is_some_and(|text| !text.trim().is_empty()),
+            "{label}: listed row must carry the spawn error; got {row:#?}",
         );
 
         // Recorded: the terminal run row carries the abort's own error
@@ -2298,7 +2398,7 @@ async fn a_spawn_abort_never_terminalizes_driverless_without_a_recorded_reason()
         assert!(
             runs.iter()
                 .any(|run| run.error_text.as_deref().is_some_and(|text| !text.trim().is_empty())),
-            "{label}: a driverless terminal failure must record its cause on the run row; got {runs:#?}",
+            "{label}: a pre-start terminal failure must record its cause on the run row; got {runs:#?}",
         );
 
         // Surfaced: the operator-visible attention item is what turns that
@@ -2306,7 +2406,7 @@ async fn a_spawn_abort_never_terminalizes_driverless_without_a_recorded_reason()
         let attention_items = db.list_attention_items(&execution_id).unwrap();
         assert!(
             attention_items.iter().any(|item| item.kind == "pane_spawn_failed"),
-            "{label}: a driverless terminal failure must surface a pane_spawn_failed attention \
+            "{label}: a pre-start terminal failure must surface a pane_spawn_failed attention \
              item; got {attention_items:#?}",
         );
     }

@@ -147,9 +147,11 @@ fn apply_stopped_keys(
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Persist the resolved worker launch configuration exactly once per
-    /// execution. This is deliberately stamped after the runner successfully
-    /// launches the worker, not inferred later from current routing/model
-    /// policy, so execution history remains an honest record of what ran.
+    /// execution. Driver is also written when allocation picks it (see
+    /// `record_execution_driver_decision`), so a pre-start failure is still
+    /// attributed to that driver. Model, effort, and experiment arms freeze
+    /// here after the runner successfully launches the worker, and are not
+    /// inferred later from current routing/model policy.
     ///
     /// Records the launch tuple without experiment arms, leaving
     /// `experiment_arms` NULL (not recorded). Convenience wrapper over
@@ -207,7 +209,11 @@ impl WorkDb {
                AND cache_creation_tokens IS NULL AND cache_read_tokens IS NULL",
             params![execution_id, record.model],
         )?;
-        if existing.driver.is_some() || existing.model.is_some() {
+        // `model` is the launch marker: allocation may already have written
+        // `driver` so pre-start failures list under that driver. A later
+        // launch of an already-launched execution leaves the tuple as the
+        // first successful launch wrote it.
+        if existing.model.as_deref().is_some_and(|model| !model.is_empty()) {
             if let Some(incoming) = arms.as_ref() {
                 stop_recorded_experiment_arms(&tx, execution_id, incoming)?;
             }
@@ -246,16 +252,18 @@ impl WorkDb {
     /// What the launch record holds for `execution_id`'s experiment arms.
     pub fn stored_experiment_arms(&self, execution_id: &str) -> Result<StoredExperimentArms> {
         let conn = self.connect()?;
-        let (driver, model, arms): (Option<String>, Option<String>, Option<String>) = conn
+        let (model, arms): (Option<String>, Option<String>) = conn
             .query_row(
-                "SELECT driver, model, experiment_arms FROM work_executions WHERE id = ?1",
+                "SELECT model, experiment_arms FROM work_executions WHERE id = ?1",
                 [execution_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?
             .with_context(|| format!("execution {execution_id} not found reading its experiment arms"))?;
-        // The same test the writer uses to tell a first launch from a later one.
-        Ok(match (driver.is_some() || model.is_some(), arms) {
+        // The same test the writer uses to tell a first launch from a later
+        // one. An allocated driver with no model is not a launch.
+        let launched = model.as_deref().is_some_and(|model| !model.is_empty());
+        Ok(match (launched, arms) {
             (false, _) => StoredExperimentArms::NotLaunched,
             (true, None) => StoredExperimentArms::Unrecorded,
             (true, Some(text)) => StoredExperimentArms::Recorded(text),
@@ -293,6 +301,7 @@ impl WorkDb {
             "{} SELECT e.driver
              FROM work_executions e
              WHERE e.driver IS NOT NULL AND e.driver != ''
+               AND e.model IS NOT NULL AND e.model != ''
                AND (
                    e.work_item_id IN (SELECT task_id FROM roots)
                    OR (e.kind = 'pr_review_guide' AND e.owner_task_id IN (SELECT task_id FROM roots))

@@ -482,6 +482,13 @@ fn guide_recovery_does_not_replace_an_unknown_attempt_driver_with_live_policy() 
         .unwrap();
     db.record_pr_review_guide_attempt_spawn_config(&attempt.id, "removed-driver", "retired-model", "high")
         .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET driver = NULL WHERE id = ?1",
+            [&execution.id],
+        )
+        .unwrap();
     let driver = crate::driver_transcript::driver_for_spawned_execution(&db, &execution.id);
     assert!(driver.is_none());
     assert_eq!(

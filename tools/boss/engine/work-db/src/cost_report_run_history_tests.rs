@@ -27,6 +27,11 @@ fn run_records_resolves_missing_drivers_before_filtering_and_limiting() {
         .unwrap();
     conn.execute("UPDATE work_runs SET created_at = '200' WHERE id = ?1", [&other_run])
         .unwrap();
+    conn.execute(
+        "UPDATE work_executions SET driver = NULL WHERE id IN (?1, ?2)",
+        params![&fallback.id, &other.id],
+    )
+    .unwrap();
     let launch_driver: Option<String> = conn
         .query_row(
             "SELECT driver FROM work_executions WHERE id = ?1",

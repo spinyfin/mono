@@ -243,7 +243,16 @@ pub fn unstamped_codex_guide(db: &WorkDb) -> crate::work::WorkExecution {
         .unwrap();
     let execution = db.get_execution(&execution.id).unwrap();
     assert!(execution.model.is_none());
-    assert!(db.launched_driver_slug(&execution.id).unwrap().is_none());
+    assert_eq!(
+        execution.driver.as_deref(),
+        Some("codex"),
+        "review guides record the pool driver at allocation, before the launch tuple"
+    );
+    assert_eq!(
+        db.launched_driver_slug(&execution.id).unwrap(),
+        None,
+        "allocation is not a launch: spawn identity stays unset until model is written"
+    );
     execution
 }
 

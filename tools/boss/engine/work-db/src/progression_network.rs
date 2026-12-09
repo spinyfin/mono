@@ -162,8 +162,10 @@ pub struct NetworkFailureEvidence {
     /// The workspace that run built in, when it recorded one: where the Bazel
     /// configuration the failed build used can be read.
     pub workspace_path: Option<String>,
-    /// `work_executions.driver` of that execution: which agent runtime ran it,
-    /// and so which model API a failure that names no host was talking to.
+    /// `work_executions.driver` of a launched execution (`model` set): which
+    /// agent runtime ran it, and so which model API a failure that names no
+    /// host was talking to. Allocated-but-unlaunched rows keep this empty;
+    /// they never talked to a model API.
     pub driver: Option<String>,
     /// Everything recorded about why it failed: the execution's error, the
     /// item's block and dispatch-failure detail, and what the worker declared.
@@ -442,7 +444,7 @@ impl WorkDb {
                     CAST(COALESCE(x.finished_at, x.created_at, '0') AS INTEGER),
                     CAST(COALESCE(NULLIF(t.dispatch_failed_at, ''), '0') AS INTEGER),
                     NULLIF(x.workspace_path, ''),
-                    NULLIF(x.driver, '')
+                    CASE WHEN x.model IS NOT NULL AND x.model != '' THEN NULLIF(x.driver, '') END
              FROM progression_candidates c
              JOIN tasks t ON t.id = c.work_item_id
              LEFT JOIN work_executions x ON x.id = (

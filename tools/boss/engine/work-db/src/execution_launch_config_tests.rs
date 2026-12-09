@@ -178,6 +178,37 @@ fn stored_arms_column(db: &WorkDb, execution_id: &str) -> Option<String> {
 }
 
 #[test]
+fn allocated_driver_does_not_count_as_a_launch() {
+    let (_dir, db) = open_db();
+    let execution = new_execution(&db);
+    assert_eq!(execution.driver.as_deref(), Some("claude"));
+    assert_eq!(
+        db.launched_driver_slug(&execution.id).unwrap(),
+        None,
+        "allocation is not a launch"
+    );
+    assert_eq!(
+        db.stored_experiment_arms(&execution.id).unwrap(),
+        StoredExperimentArms::NotLaunched
+    );
+    let updated = db
+        .record_execution_launch(&ExecutionLaunchRecord {
+            execution_id: &execution.id,
+            driver: "grok",
+            model: "grok-code",
+            effort_level: Some(EffortLevel::Small),
+            experiment_arms: Some(TREATED),
+        })
+        .unwrap();
+    assert_eq!(updated.driver.as_deref(), Some("grok"));
+    assert_eq!(updated.model.as_deref(), Some("grok-code"));
+    assert_eq!(
+        db.stored_experiment_arms(&execution.id).unwrap(),
+        StoredExperimentArms::Recorded(TREATED.to_owned())
+    );
+}
+
+#[test]
 fn first_launch_writes_the_tuple_and_the_arms_together() {
     let (_dir, db) = open_db();
     let execution = new_execution(&db);

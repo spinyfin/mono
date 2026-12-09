@@ -87,7 +87,8 @@ pub fn driver_for_execution(work_db: &WorkDb, execution_id: &str) -> Option<Arc<
 }
 
 /// The driver frozen onto `execution_id` at spawn
-/// ([`WorkDb::launched_driver_slug`] / `work_executions.driver`).
+/// ([`WorkDb::launched_driver_slug`]: `work_executions.driver` with a
+/// non-empty `model`). An allocated-but-unlaunched row is not a spawn.
 ///
 /// Re-adoption and tmux session adoption must use this rather than
 /// [`driver_for_execution`]: the latter re-derives from the current worker
@@ -708,10 +709,20 @@ mod tests {
                 .build()],
         )
         .unwrap();
+        db.refresh_execution_driver_decision(&execution.id).unwrap();
         let (_, run) = db
             .start_execution_run(&execution.id, "review-1", "mono", "lease-1", "ws-1", "/tmp/ws-1")
             .unwrap();
-        assert!(db.launched_driver_slug(&execution.id).unwrap().is_none());
+        assert_eq!(
+            db.get_execution(&execution.id).unwrap().driver.as_deref(),
+            Some("codex"),
+            "revalidation after the batch bind stamps the member's requested driver"
+        );
+        assert_eq!(
+            db.launched_driver_slug(&execution.id).unwrap(),
+            None,
+            "batch bind is not a launch: spawn identity stays unset until model is written"
+        );
 
         let live = driver_for_execution(&db, &execution.id).expect("live resolution");
         assert_eq!(live.descriptor().name, "codex");

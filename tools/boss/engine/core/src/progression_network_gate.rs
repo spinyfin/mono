@@ -2100,7 +2100,7 @@ mod tests {
             "API Error: Can't reach the API server (ENOTFOUND)",
         );
         fx.sql(
-            "UPDATE work_executions SET driver = 'claude' WHERE work_item_id = ?1",
+            "UPDATE work_executions SET driver = 'claude', model = 'claude-opus-4-7' WHERE work_item_id = ?1",
             [&item],
         );
 
@@ -2123,7 +2123,7 @@ mod tests {
         fx.prober.set_down(&["https://llm-gateway.corp.example:443"]);
         let item = fx.failed("Gateway down", "API Error: Can't reach the API server (ENOTFOUND)");
         fx.sql(
-            "UPDATE work_executions SET driver = 'claude' WHERE work_item_id = ?1",
+            "UPDATE work_executions SET driver = 'claude', model = 'claude-opus-4-7' WHERE work_item_id = ?1",
             [&item],
         );
 
@@ -2149,7 +2149,7 @@ mod tests {
             "API Error: Can't reach the API server (ECONNREFUSED http://localhost:4000)",
         );
         fx.sql(
-            "UPDATE work_executions SET driver = 'claude' WHERE work_item_id = ?1",
+            "UPDATE work_executions SET driver = 'claude', model = 'claude-opus-4-7' WHERE work_item_id = ?1",
             [&item],
         );
 
@@ -2683,7 +2683,7 @@ mod tests {
                 "Revision for https://github.com/acme/repo/pull/12: API Error: Can't reach the API server (ENOTFOUND)",
             );
             fx.sql(
-                "UPDATE work_executions SET driver = ?1 WHERE work_item_id = ?2",
+                "UPDATE work_executions SET driver = ?1, model = 'launched-model' WHERE work_item_id = ?2",
                 rusqlite::params![slug, item],
             );
             let url = registry.get(slug).unwrap().model_api_base_url(&|_| None);

@@ -42,6 +42,11 @@ fn zero_share_reallocates_queued_work_and_records_the_exclusion() {
             .as_deref(),
         Some("agy")
     );
+    assert_eq!(
+        db.get_execution(&execution.id).unwrap().driver.as_deref(),
+        Some("agy"),
+        "allocation copies the chosen driver onto the execution before spawn"
+    );
 
     split = DriverTrafficSplit::new(54, 16, 30, 0);
     db.set_driver_traffic_split(split).unwrap();
@@ -54,6 +59,11 @@ fn zero_share_reallocates_queued_work_and_records_the_exclusion() {
     ));
     let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
     assert_ne!(decision.driver.as_deref(), Some("agy"));
+    assert_eq!(
+        db.get_execution(&execution.id).unwrap().driver,
+        decision.driver,
+        "revalidation before launch updates the execution's allocated driver"
+    );
     let snapshot = decision_snapshot(&db, &execution.id);
     assert_eq!(
         snapshot["exclusions"],
