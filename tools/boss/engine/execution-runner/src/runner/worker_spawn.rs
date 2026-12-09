@@ -647,15 +647,39 @@ pub fn render_batch_supervisor_prompt(
 /// models; the launch record carries the model that actually ran.
 ///
 /// Post-merge reviewers always run at `medium` effort rather than the batch's
-/// persisted ordinary policy.
+/// persisted ordinary policy. When `post_merge_review_sonnet` is true (treated
+/// arm of `post_merge_review_sonnet`), a Claude post-merge reviewer resolves to
+/// the driver's Balanced review tier (Sonnet) instead of its persisted Strong
+/// tier (Opus). Supervisors, pre-merge reviewers, and non-Claude members are
+/// unaffected.
 ///
 /// `codex_review_model` is present only for a treated Codex Light/Standard
 /// pre-merge leaf. It overrides the model without changing persisted effort.
+#[cfg(test)]
 fn resolve_batch_reviewer_spawn(
     registry: &crate::driver::DriverRegistry,
     member: &ReviewBatchMember,
     work_item_kind: Option<&TaskKind>,
+    post_merge_review_sonnet: bool,
     codex_review_model: Option<&str>,
+) -> anyhow::Result<SpawnConfig> {
+    resolve_batch_reviewer_spawn_with_evidence(
+        registry,
+        member,
+        work_item_kind,
+        post_merge_review_sonnet,
+        codex_review_model,
+        &mut Default::default(),
+    )
+}
+
+fn resolve_batch_reviewer_spawn_with_evidence(
+    registry: &crate::driver::DriverRegistry,
+    member: &ReviewBatchMember,
+    work_item_kind: Option<&TaskKind>,
+    post_merge_review_sonnet: bool,
+    codex_review_model: Option<&str>,
+    applications: &mut crate::work::TreatmentApplications,
 ) -> anyhow::Result<SpawnConfig> {
     let effort = member.provider_effort.parse::<EffortLevel>().map_err(|error| {
         anyhow::anyhow!(
@@ -663,13 +687,35 @@ fn resolve_batch_reviewer_spawn(
             member.provider_effort
         )
     })?;
-    let effort = if member.role == ReviewBatchMemberRole::PostMergeReviewer {
-        EffortLevel::Medium
+    let is_post_merge = member.role == ReviewBatchMemberRole::PostMergeReviewer;
+    let effort = if is_post_merge { EffortLevel::Medium } else { effort };
+    let is_claude = member.requested_driver == boss_protocol::DRIVER_SLUG_CLAUDE;
+    let post_merge_sonnet_reason = if !is_post_merge {
+        "review_role"
+    } else if !is_claude {
+        "driver"
     } else {
-        effort
+        "not_treated"
     };
+    application::decision(
+        applications,
+        crate::feature_flags::POST_MERGE_REVIEW_SONNET_EXPERIMENT,
+        false,
+        None,
+        post_merge_sonnet_reason,
+    );
     let model = codex_review_model.unwrap_or_else(|| match registry.get(member.requested_driver.as_str()) {
         Some(driver) if member.role == ReviewBatchMemberRole::Supervisor => {
+            (driver.descriptor().model_menu.review_model_for_tier)(ReviewModelTier::Balanced)
+        }
+        Some(driver) if post_merge_review_sonnet && is_post_merge && is_claude => {
+            application::decision(
+                applications,
+                crate::feature_flags::POST_MERGE_REVIEW_SONNET_EXPERIMENT,
+                true,
+                Some("model"),
+                "",
+            );
             (driver.descriptor().model_menu.review_model_for_tier)(ReviewModelTier::Balanced)
         }
         _ => member.resolved_model.as_str(),
@@ -1243,6 +1289,8 @@ pub async fn compose_worker_spawn(
     let ci_fix_standard_tier_v2 = experiment_arms.is_treated(crate::feature_flags::CI_FIX_STANDARD_TIER_V2_EXPERIMENT);
     let ci_fix_detailed_brief = experiment_arms.is_treated(crate::feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT);
     let investigation_routing = experiment_arms.is_treated(crate::feature_flags::INVESTIGATION_ROUTING_EXPERIMENT);
+    let post_merge_review_sonnet =
+        experiment_arms.is_treated(crate::feature_flags::POST_MERGE_REVIEW_SONNET_EXPERIMENT);
     let slim_worker_brief = experiment_arms.is_treated(crate::feature_flags::SLIM_WORKER_BRIEF_EXPERIMENT);
     // Load the PR template for editorial-rules prompt injection. Uses
     // `WorkItem::product_id()` (total over every variant) rather than a
@@ -1847,11 +1895,13 @@ pub async fn compose_worker_spawn(
         config
     } else {
         match batch_member.as_ref() {
-            Some(member) => resolve_batch_reviewer_spawn(
+            Some(member) => resolve_batch_reviewer_spawn_with_evidence(
                 &registry,
                 member,
                 work_item_kind,
+                post_merge_review_sonnet,
                 codex_review_sol::model_override(work_db, member)?,
+                &mut applications,
             )?,
             None => resolve_main_pool_spawn_config(
                 &registry,

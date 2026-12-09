@@ -54,6 +54,7 @@ struct WorkerExperiments: Hashable {
         case "investigation_routing": return "investigation routing"
         case "min_review_changed_lines": return "minimum review size"
         case "post_merge_review_slim": return "slim post-merge review"
+        case "post_merge_review_sonnet": return "Sonnet post-merge review"
         case "review_guide_when_ready": return "review guide when ready"
         case "revision_gate_bar": return "revision gate bar"
         case "supervisor_standard_tier": return "supervisor standard tier"

@@ -780,3 +780,86 @@ fn per_driver_affected_stage_run_deltas_and_pricing_gate_are_printed() {
         "claude affected-stage cost should remain comparable:\n{text}"
     );
 }
+
+#[test]
+fn post_merge_review_sonnet_readout_prints_stage_cost_findings_and_followup_dispositions() {
+    let mut report = experiment_report(Some("post_merge_review_sonnet"), true);
+    report.experiments = vec![
+        boss_protocol::ExperimentListEntry::builder()
+            .key("post_merge_review_sonnet")
+            .state("split")
+            .lane("post_merge_review")
+            .splits(true)
+            .primary_stage("post_merge_review")
+            .build(),
+    ];
+    report.outcomes.primary_stage = Some("post_merge_review".to_owned());
+    report.outcomes.comparable = true;
+    report.outcomes.not_comparable_reason = None;
+    let arm = &mut report.outcomes.arms[0].outcomes;
+    arm.post_merge_reviews = 10;
+    arm.post_merge_findings = 15;
+    arm.post_merge_findings_per_review = Some(1.5);
+    arm.post_merge_followups = 6;
+    arm.post_merge_followups_per_merged_pr = Some(1.5);
+    arm.post_merge_followups_confirmed = 3;
+    arm.post_merge_followups_rejected = 2;
+    arm.post_merge_followups_confirmed_per_merged_pr = Some(0.75);
+    arm.post_merge_followups_rejected_per_merged_pr = Some(0.50);
+    arm.affected_stage_runs = Some(
+        boss_protocol::AffectedStageRunStats::builder()
+            .stage("post_merge_review")
+            .runs(10)
+            .runs_measured(10)
+            .runs_unmeasured(0)
+            .mean_tokens_per_run(800_000.0)
+            .median_tokens_per_run(750_000.0)
+            .runs_per_qualifying_family(1.0)
+            .runs_priced(10)
+            .runs_unpriced(0)
+            .mean_estimated_usd_per_run(0.95)
+            .median_estimated_usd_per_run(0.90)
+            .build(),
+    );
+    report.outcomes.deltas = Some(
+        boss_protocol::ExperimentOutcomeDeltas::builder()
+            .post_merge_followups_per_merged_pr(-0.10)
+            .post_merge_findings_per_review(-0.25)
+            .post_merge_followups_confirmed_per_merged_pr(-0.05)
+            .post_merge_followups_rejected_per_merged_pr(0.10)
+            .affected_stage_runs(
+                boss_protocol::AffectedStageRunDeltas::builder()
+                    .mean_estimated_usd_per_run(-1.65)
+                    .median_estimated_usd_per_run(-1.60)
+                    .mean_tokens_per_run(-50_000.0)
+                    .median_tokens_per_run(-40_000.0)
+                    .runs_per_qualifying_family(0.0)
+                    .build(),
+            )
+            .build(),
+    );
+
+    let text = experiment_outcome_lines(&report, &resolve_display_tz(true)).join("\n");
+    assert!(
+        text.contains("post_merge_review_sonnet  split  (lane post_merge_review, splits)"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "affected stage post_merge_review runs: 10; estimated cost/run $0.95 (median $0.90); mean tokens/run 800,000; median tokens/run 750,000; runs/qualifying family 1.00"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "post-merge review quality: 10 reviews, 15 findings (1.50/review); follow-ups 6 (3 confirmed [0.75/merged PR], 2 rejected [0.50/merged PR], 1 open)"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "Post-merge review quality (treatment - control): findings/review -0.25; confirmed follow-ups/merged PR -0.05; rejected follow-ups/merged PR +0.10"
+        ),
+        "{text}"
+    );
+}

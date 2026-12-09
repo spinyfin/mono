@@ -296,8 +296,20 @@ pub struct FamilyOutcomeRecord {
     /// Informative accepted verdicts counted by the same cutoff as findings.
     #[builder(default)]
     pub accepted_reviews: u64,
+    /// Informative post-merge review verdicts recorded for this family.
+    #[builder(default)]
+    pub post_merge_reviews: u64,
+    /// Findings reported by informative post-merge review verdicts for this family.
+    #[builder(default)]
+    pub post_merge_findings: u64,
     /// Follow-up tasks minted by post-merge reviews.
     pub followups: u64,
+    /// Post-merge follow-up tasks confirmed real (merged or accepted as done).
+    #[builder(default)]
+    pub post_merge_followups_confirmed: u64,
+    /// Post-merge follow-up tasks rejected (archived or closed `no_changes_needed` without a PR).
+    #[builder(default)]
+    pub post_merge_followups_rejected: u64,
     /// Every recorded run of the family up to the merge (or up to now for an
     /// open family when reading an experiment). Empty for an open family when
     /// no experiment is selected.

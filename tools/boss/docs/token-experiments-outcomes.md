@@ -36,6 +36,7 @@ Unless a section specifies stage- or run-level evidence at a decision, figures b
 | `ci_fix_detailed_brief`            | `off`                            | None                                                       | Ships inert; no family has recorded an arm.                                                                                     |
 | `investigation_routing`            | `off`                            | None                                                       | Never enabled; no family has recorded an arm.                                                                                   |
 | `post_merge_review_slim`           | Retired (permanent)              | Adopted and made permanent, 2026-12-03                     | Tokens per review about −32% mean / −33% median; quality monitored after adoption.                                              |
+| `post_merge_review_sonnet`         | `off`                            | None                                                       | Runs Claude post-merge review members on Sonnet instead of Opus at `medium` effort; ships inert.                                |
 | `review_guide_when_ready`          | Retired (permanent)              | Adopted and made permanent, 2026-12-03                     | Review-guide stage tokens per merged family about −43% mean / −29% median.                                                      |
 | `blocking_waits`                   | `off` (paused)                   | Paused, no outcome called, 2026-12-03                      | Sparse Claude traffic; median execution duration is not reported.                                                               |
 | `revision_gate_bar`                | Not in the running build         | None                                                       | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                                        |
@@ -302,6 +303,16 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 - **Status:** retired. The control path, the flags and the registry entry are gone. `boss cost experiment post_merge_review_slim` still reads the arms recorded while it ran.
 - **Outcome at the decision** (2026-12-03 about 14:00 CST): tokens per post-merge review about −32% mean and −33% median, from 6 treatment versus 10 control reviews (Opus at `medium` versus `large` effort). Post-merge follow-ups per merged PR were 0.00 versus 0.09.
 - **Decision:** **Adopted, on for all**, 2026-12-03 (about 14:00 CST), by the repo owner. Consistent large savings in the experiment's own stage and low quality risk supported adoption. The 40-reviews-per-arm guardrail is converted to post-adoption monitoring, with family-level quality monitored rather than gating adoption.
+
+<a id="post_merge_review_sonnet"></a>
+
+### `post_merge_review_sonnet`
+
+- **Lane:** `post_merge_review` (free since `post_merge_review_slim` retired).
+- **What it is:** Claude post-merge review members run on Sonnet instead of Opus, keeping `medium` effort, embedded diff, and every other setting unchanged; supervisors, pre-merge reviews, and non-Claude members are unaffected. Approved by the repo owner on 2026-12-09; see [`token-experiments.md`](token-experiments.md#post_merge_review_sonnet).
+- **Status:** `off`; ships inert. The repo owner can enable `post_merge_review_sonnet` in Feature Flags or with `bossctl flags set post_merge_review_sonnet on` (with `token_experiments` on); `post_merge_review_sonnet_ab_split` defaults on for a half-and-half split.
+- **Outcome so far:** none. Read with `boss cost experiment post_merge_review_sonnet`. Stop early after 40 reviews per arm if confirmed post-merge findings per merged PR fall below 0.67× control or rejected/false findings exceed 1.5× control.
+- **Decision:** none.
 
 ### `blocking_waits` (paused 2026-12-03)
 
