@@ -10,6 +10,7 @@
 
 use super::*;
 
+use boss_protocol::FrontendRequestEnvelope;
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::Arc;

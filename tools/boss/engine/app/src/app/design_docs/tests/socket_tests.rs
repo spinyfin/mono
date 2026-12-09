@@ -1,5 +1,6 @@
 use super::*;
 use crate::app::read_admission::ReadAdmission;
+use boss_protocol::FrontendRequestEnvelope;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
