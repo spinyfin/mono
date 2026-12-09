@@ -797,7 +797,7 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
         return InfraTriageOutcome::HandledByInfraRetry;
     }
 
-    // Trigger (`ci_fair_test_judgement`): when a budget-consuming CI-fix
+    // `ci_fair_test_judgement`: when a budget-consuming CI-fix
     // attempt pushed `head_sha` and the follow-up build failed unclearly (with
     // no concrete code failure and no in-flight auto-retry), ask the background
     // coordinator whether to refund the preceding attempt before `ci_watch`
