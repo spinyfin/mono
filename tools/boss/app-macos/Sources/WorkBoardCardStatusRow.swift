@@ -270,6 +270,9 @@ struct WorkCardStatusDetail: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             popoverHeader
+            if let review = status.repairReview {
+                MergeRepairReviewContent(review: review, explanation: status.detail)
+            }
             if let findingSummary = status.findingSummary, !findingSummary.isEmpty {
                 MergeGateFindingText(findingSummary, textStyle: .callout)
                     .fixedSize(horizontal: false, vertical: true)
@@ -295,7 +298,7 @@ struct WorkCardStatusDetail: View {
             } else if case .failed(let message) = status.workerCheck {
                 Text(message).font(.caption).foregroundStyle(.secondary)
             }
-            let showsDetailText = !status.detail.isEmpty && status.detail != status.summary
+            let showsDetailText = status.repairReview == nil && !status.detail.isEmpty && status.detail != status.summary
             if status.workerCheck != .checking && (status.shaComparison != nil || showsDetailText) {
                 VStack(alignment: .leading, spacing: 2) {
                     if let shaComparison = status.shaComparison {

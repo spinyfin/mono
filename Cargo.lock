@@ -1150,6 +1150,7 @@ dependencies = [
  "boss-engine-unified-patch",
  "boss-engine-utility-model",
  "boss-github",
+ "boss-protocol",
  "serde",
  "serde_json",
  "tempfile",

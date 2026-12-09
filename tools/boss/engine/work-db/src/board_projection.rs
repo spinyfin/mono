@@ -82,7 +82,7 @@ impl WorkDb {
                         .iter()
                         .map(|r| (r.work_item_id.as_str(), r))
                         .collect();
-                    crate::merge_popover::attach(&mut tree.tasks, &mut tree.chores, &runtimes);
+                    crate::merge_popover::attach(&conn, &mut tree.tasks, &mut tree.chores, &runtimes);
                     return Ok((tree, Refresh::Incremental(count)));
                 }
                 Err(reason) => reason,

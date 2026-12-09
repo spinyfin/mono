@@ -64,6 +64,8 @@ pub struct AiReviewBadge {
 /// appending historical queue, conflict, or review diagnostics.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MergePopoverStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_review: Option<super::MergeRepairReview>,
     pub summary: String,
     pub detail: String,
     /// Presentation tone: neutral, progress, attention, or good.

@@ -146,12 +146,38 @@ pub async fn structured_call<T: DeserializeOwned>(
     spec: &StructuredCall,
     config: &CallConfig,
 ) -> StructuredCallOutcome<T> {
+    structured_call_impl(api_key, spec, config, false).await
+}
+
+/// Retain rejected model output for a separate diagnostic detail view.
+/// Callers must not display `InvalidOutput` as a compact user-facing summary.
+pub async fn structured_call_with_diagnostics<T: DeserializeOwned>(
+    api_key: Option<&str>,
+    spec: &StructuredCall,
+    config: &CallConfig,
+) -> StructuredCallOutcome<T> {
+    structured_call_impl(api_key, spec, config, true).await
+}
+
+async fn structured_call_impl<T: DeserializeOwned>(
+    api_key: Option<&str>,
+    spec: &StructuredCall,
+    config: &CallConfig,
+    retain_output: bool,
+) -> StructuredCallOutcome<T> {
     let Some(api_key) = api_key else {
         return StructuredCallOutcome::NoApiKey;
     };
     let request = build_request(spec);
     match claude_client::send_messages(api_key, &request, config).await {
-        Ok(response) => output_from_response(&response, &spec.tool_name),
+        Ok(response) => {
+            let outcome = output_from_response(&response, &spec.tool_name);
+            if retain_output {
+                with_raw_output(outcome, &response)
+            } else {
+                outcome
+            }
+        }
         Err(err) => outcome_from_error(err),
     }
 }
@@ -168,6 +194,24 @@ fn output_from_response<T: DeserializeOwned>(response: &MessagesResponse, tool_n
         Err(err) => {
             StructuredCallOutcome::InvalidOutput(format!("tool input did not match the expected schema: {err}"))
         }
+    }
+}
+
+fn with_raw_output<T>(outcome: StructuredCallOutcome<T>, response: &MessagesResponse) -> StructuredCallOutcome<T> {
+    match outcome {
+        StructuredCallOutcome::InvalidOutput(error) => {
+            let raw: Vec<Value> = response
+                .content
+                .iter()
+                .map(|block| {
+                    json!({
+                        "type": block.block_type, "text": block.text, "name": block.name, "input": block.input,
+                    })
+                })
+                .collect();
+            StructuredCallOutcome::InvalidOutput(format!("{error}\nUnvalidated model output: {}", json!(raw)))
+        }
+        other => other,
     }
 }
 
@@ -304,6 +348,22 @@ mod tests {
             output_from_response::<Emitted>(&response, "emit"),
             StructuredCallOutcome::InvalidOutput(_),
         ));
+    }
+
+    #[test]
+    fn diagnostic_output_preserves_prose_and_partial_tool_input() {
+        for content in [
+            json!([{ "type": "text", "text": "The AFTER patch changed behavior." }]),
+            json!([{ "type": "tool_use", "name": "emit", "input": { "n": 7 } }]),
+        ] {
+            let response: MessagesResponse = serde_json::from_value(json!({"content": content})).unwrap();
+            let result = with_raw_output(output_from_response::<Emitted>(&response, "emit"), &response);
+            let StructuredCallOutcome::InvalidOutput(detail) = result else {
+                panic!("invalid reply")
+            };
+            assert!(detail.contains("Unvalidated model output"));
+            assert!(detail.contains("The AFTER patch changed behavior.") || detail.contains("\"n\":7"));
+        }
     }
 
     #[tokio::test]

@@ -11,6 +11,7 @@ boss-deterministic-resolvers = { path = "../deterministic-resolvers" }
 boss-engine-structured-call = { path = "../structured-call" }
 boss-engine-unified-patch = { path = "../unified-patch" }
 boss-engine-utility-model = { path = "../utility-model" }
+boss-protocol = { path = "../../protocol" }
 boss-github = { path = "../../github" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

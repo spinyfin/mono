@@ -176,7 +176,8 @@ fn revision_with_parent_pr_receives_engine_status() {
     let mut task = card();
     task.revision_parent_pr_url = task.pr_url.take();
     let mut tasks = vec![task];
-    attach(&mut tasks, &mut [], &HashMap::new());
+    let db = crate::WorkDb::open_in_memory().unwrap();
+    attach(&db.connect().unwrap(), &mut tasks, &mut [], &HashMap::new());
     let result = tasks[0].merge_popover_status.as_ref().unwrap();
     assert_eq!(result.summary, "Merge: see parent card");
     assert!(result.detail.contains("Open the parent card"));
@@ -283,11 +284,11 @@ fn merge_review_preserves_full_finding_and_removes_presentation_prefixes() {
     assert_eq!(result.summary, "Merge: review needed");
     assert_eq!(
         result.detail,
-        format!(
-            "{}\nReview these changes, then request the merge again.",
-            finding.trim()
-        )
+        "The conflict fix needs your review before merging.\nReview these changes, then request the merge again."
     );
+    let review = result.repair_review.as_ref().unwrap();
+    assert!(review.items.is_empty());
+    assert_eq!(review.detail, finding.trim());
     assert!(!result.detail.contains("Review before merging"));
     block(
         &mut task,
@@ -334,7 +335,8 @@ fn runtime_dispatch_hold_is_rendered_in_the_engine_status() {
         .build();
     let runtimes = HashMap::from([("card", &runtime)]);
     let mut tasks = vec![task];
-    attach(&mut tasks, &mut [], &runtimes);
+    let db = crate::WorkDb::open_in_memory().unwrap();
+    attach(&db.connect().unwrap(), &mut tasks, &mut [], &runtimes);
     let result = tasks[0].merge_popover_status.as_ref().unwrap();
     assert_eq!(result.summary, "Merge: AI review has not started");
     assert!(result.detail.contains("Dispatch is paused"));
@@ -626,4 +628,115 @@ fn stale_ended_intent_covered_by_newer_clean_review_falls_through_to_current_sta
             "status={status} should stay visible while newer head is unreviewed"
         );
     }
+}
+
+#[test]
+fn persisted_review_payload_is_bound_to_the_reviewed_head() {
+    let db = crate::WorkDb::open_in_memory().unwrap();
+    let mut task = card();
+    intent(&mut task, "needs_review", Some("Review before merging: raw model text"));
+    task.merge_intent.as_mut().unwrap().decided_head_sha = Some("repaired".into());
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "INSERT INTO merge_intents(id, work_item_id, pr_url, status, decided_head_sha, created_at)
+        VALUES ('request', 'card', 'https://github.com/example/repo/pull/42', 'active', 'repaired', '1')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    db.claim_merge_repair_review("request", "repaired").unwrap();
+    let review = boss_protocol::MergeRepairReview {
+        summary: "The conflict fix changed behavior in 20 files and needs your review before merging.".into(),
+        items: (0..20)
+            .map(|i| boss_protocol::MergeRepairReviewItem {
+                file: format!("src/feature_{i}.rs"),
+                description: "Allows previously rejected requests".into(),
+            })
+            .collect(),
+        detail: "é".repeat(4000),
+    };
+    db.end_merge_intent_after_structured_review("request", "repaired", &review)
+        .unwrap();
+    let stored: String = db
+        .connect()
+        .unwrap()
+        .query_row("SELECT detail FROM merge_intents WHERE id = ?1", ["request"], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(stored, format!("Review before merging: {}", review.summary));
+    assert!(!stored.contains(&"é".repeat(400)));
+    let mut tasks = vec![task];
+    attach(&db.connect().unwrap(), &mut tasks, &mut [], &HashMap::new());
+    let payload = serde_json::to_value(tasks[0].merge_popover_status.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        payload["detail"],
+        format!(
+            "{}\nReview these changes, then request the merge again.",
+            review.summary
+        )
+    );
+    assert_eq!(payload["repair_review"]["items"].as_array().unwrap().len(), 20);
+    assert_eq!(payload["repair_review"]["items"][0]["file"], "src/feature_0.rs");
+    assert_eq!(payload["repair_review"]["detail"], review.detail);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE merge_intents SET decided_head_sha = 'newer' WHERE id = 'request'",
+            [],
+        )
+        .unwrap();
+    db.claim_merge_repair_review("request", "newer").unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE merge_intent_review_attempts SET detail = ?1 WHERE intent_id = 'request' AND head_sha = 'newer'",
+            [serde_json::to_string(&review).unwrap()],
+        )
+        .unwrap();
+    attach(&db.connect().unwrap(), &mut tasks, &mut [], &HashMap::new());
+    assert!(
+        tasks[0]
+            .merge_popover_status
+            .as_ref()
+            .unwrap()
+            .repair_review
+            .as_ref()
+            .unwrap()
+            .items
+            .is_empty()
+    );
+}
+
+#[test]
+fn unclassified_review_does_not_claim_a_conflict_fix() {
+    let mut task = card();
+    let detail = "The branch changed outside the automatic repair.";
+    intent(&mut task, "needs_review", Some(detail));
+    let result = resolve(&task, None);
+    assert_eq!(
+        result.detail,
+        "The latest changes need your review before merging.\nReview these changes, then request the merge again."
+    );
+    assert_eq!(result.repair_review.unwrap().detail, detail);
+}
+
+#[test]
+fn unspecified_review_again_cause_is_neutral_and_actionable() {
+    let mut task = card();
+    intent(
+        &mut task,
+        "needs_review",
+        Some("Review before merging again: an automatic CI fix changed the PR"),
+    );
+    let result = resolve(&task, None);
+    assert_eq!(
+        result.repair_review.unwrap().summary,
+        "The latest changes need your review before merging."
+    );
+    assert!(
+        result
+            .detail
+            .contains("Review these changes, then request the merge again.")
+    );
 }
