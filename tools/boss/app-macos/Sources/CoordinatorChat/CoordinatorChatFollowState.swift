@@ -3,6 +3,12 @@ import SwiftUI
 
 /// Keep scroll intent separate from distance to the bottom: streamed text,
 /// row measurement and composer resizing can all change that distance.
+///
+/// Baselines: `nonUserBaseline` is the last resting sample outside a user
+/// gesture and is authoritative until a user phase starts (then it becomes
+/// `geometry`). `geometry` is the previous sample during a gesture.
+/// `liveScrollGeometry` is the newest unconfirmed sample seen before SwiftUI
+/// delivers the phase, replayed once when the phase arrives.
 @MainActor
 @Observable
 final class CoordinatorChatFollowState {
@@ -41,7 +47,11 @@ final class CoordinatorChatFollowState {
     }
 
     func setNativeLiveScrolling(_ active: Bool) {
+        let wasActive = isNativeLiveScrolling
         isNativeLiveScrolling = active
+        // Growth that arrived during the gesture was dropped; catch up if the
+        // user ended it still pinned.
+        if wasActive, !active, shouldFollowLayout { layoutChanged?() }
     }
 
     func phaseChanged(_ phase: ScrollPhase, geometry next: CoordinatorChatScrollGeometry) {
@@ -127,17 +137,25 @@ final class CoordinatorChatFollowState {
         guard let previous = geometry,
               previous.hasSameViewport(as: next),
               previous.offsetY != next.offsetY else { return }
-        if next.contentSize.height < previous.contentSize.height,
+        applyUserMovement(from: previous, to: next)
+    }
+
+    /// Single rule for a user-driven sample that is not at the bottom. A lazy
+    /// height collapse only preserves intent that was already pinned; it never
+    /// re-establishes it. Only upward movement that increases distance from
+    /// the bottom unpins, even when contentSize changes in the same sample.
+    private func applyUserMovement(
+        from previous: CoordinatorChatScrollGeometry,
+        to next: CoordinatorChatScrollGeometry
+    ) {
+        if isFollowing,
+           next.contentSize.height < previous.contentSize.height,
            next.distanceFromBottom < previous.distanceFromBottom,
            previous.offsetY >= next.bottomOffset - 20
         {
-            setFollowing(true)
+            sawPrePhaseClipJump = false
             return
         }
-        // A layout change is never a request to stop following. Only upward
-        // movement that increases distance from the bottom during a user
-        // scroll can unpin, including momentum, even when lazy row measurement
-        // updates contentSize in the same sample.
         if next.offsetY < previous.offsetY,
            next.distanceFromBottom > previous.distanceFromBottom,
            next.offsetY < previous.bottomOffset - 20
@@ -160,20 +178,7 @@ final class CoordinatorChatFollowState {
         guard let previous = reference,
               previous.hasSameViewport(as: next),
               previous.offsetY != next.offsetY else { return }
-        if next.contentSize.height < previous.contentSize.height,
-           next.distanceFromBottom < previous.distanceFromBottom,
-           previous.offsetY >= next.bottomOffset - 20
-        {
-            sawPrePhaseClipJump = false
-            setFollowing(true)
-            return
-        }
-        if next.offsetY < previous.offsetY,
-           next.distanceFromBottom > previous.distanceFromBottom,
-           next.offsetY < previous.bottomOffset - 20
-        {
-            setFollowing(false)
-        }
+        applyUserMovement(from: previous, to: next)
     }
 
     private func setFollowing(_ value: Bool) {
@@ -218,6 +223,10 @@ final class CoordinatorChatFollowState {
         let scroll = pendingScroll
         pendingScroll = nil
         guard shouldFollowLayout else { return }
+        // The catch-up supersedes any pre-phase clip sample recorded before it
+        // committed, so a later phase cannot replay it as a user movement.
+        liveScrollGeometry = nil
+        sawPrePhaseClipJump = false
         scroll?()
     }
 }

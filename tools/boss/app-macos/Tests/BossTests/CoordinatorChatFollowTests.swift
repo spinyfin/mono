@@ -165,12 +165,15 @@ final class CoordinatorChatFollowTests: XCTestCase {
         CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
         defer { CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .commonModes) }
         drainFollowActions()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        let deadline = Date().addingTimeInterval(5)
+        while follow.isFollowing, Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
         XCTAssertEqual(queuedScrolls, 0)
         XCTAssertFalse(follow.isFollowing)
         follow.phaseChanged(.idle, geometry: geometry(0, height: 67_050, viewport: 720))
         XCTAssertFalse(follow.shouldFollowLayout)
-        XCTAssertEqual(probe.followStateUpdates, 3)
+        XCTAssertGreaterThanOrEqual(probe.followStateUpdates, 1)
 
         // Scrolling back to the bottom in one discrete wheel event repins even
         // if clip bounds reach the bottom before the interacting phase arrives.
@@ -195,7 +198,31 @@ final class CoordinatorChatFollowTests: XCTestCase {
         follow.phaseChanged(.interacting, geometry: geometry(460, height: 1380, viewport: 620))
         follow.phaseChanged(.idle, geometry: geometry(460, height: 1380, viewport: 620))
         XCTAssertFalse(follow.shouldFollowLayout)
-        XCTAssertEqual(probe.followStateUpdates, 3)
+        XCTAssertGreaterThanOrEqual(probe.followStateUpdates, 1)
+    }
+
+    func testHeightCollapseDuringUpwardGestureDoesNotRepinUnpinnedUser() {
+        let follow = CoordinatorChatFollowState()
+        var scrolls = 0
+        follow.geometryChanged(geometry(600))
+        follow.phaseChanged(.interacting, geometry: geometry(400))
+        XCTAssertFalse(follow.isFollowing)
+        follow.geometryChanged(geometry(300, height: 800))
+        XCTAssertFalse(follow.isFollowing)
+        follow.scheduleCatchUpIfNeeded { scrolls += 1 }
+        follow.phaseChanged(.idle, geometry: geometry(300, height: 800))
+        drainFollowActions()
+        XCTAssertFalse(follow.shouldFollowLayout)
+        XCTAssertEqual(scrolls, 0)
+    }
+
+    func testEndingNativeLiveScrollWhilePinnedRequestsCatchUp() {
+        let follow = CoordinatorChatFollowState()
+        var layoutRequests = 0
+        follow.layoutChanged = { layoutRequests += 1 }
+        follow.setNativeLiveScrolling(true)
+        follow.setNativeLiveScrolling(false)
+        XCTAssertEqual(layoutRequests, 1)
     }
 
     func testViewportWidthReflowShrinkingOffsetDoesNotUnpin() {

@@ -16,7 +16,6 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
     let sendVersion: UInt64
 
     func body(content: Content) -> some View {
-        let _ = (follow.renderProbe = renderProbe)
         content
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             .scrollPosition($position)
@@ -33,11 +32,13 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                     }
                     requestTarget()
                 }
+                follow.renderProbe = renderProbe
                 renderProbe?.isFollowing = { follow.isFollowing }
                 renderProbe?.scrollToEdge = { position.scrollTo(edge: $0) }
             }
             .onDisappear {
                 follow.layoutChanged = nil
+                follow.renderProbe = nil
                 renderProbe?.isFollowing = nil
                 renderProbe?.scrollToEdge = nil
             }
@@ -77,6 +78,8 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
             if followsMeasuredEdge {
                 position.scrollTo(edge: .bottom)
             } else {
+                // ScrollPosition dedups equal targets; alternate the anchor so
+                // every catch-up request is a distinct value and is not lost.
                 alternateBottomAnchor.toggle()
                 position.scrollTo(
                     id: bottomTarget,
