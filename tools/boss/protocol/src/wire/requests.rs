@@ -2934,13 +2934,11 @@ pub enum FrontendRequest {
         patch: AutomationPatch,
     },
 
-    /// Change the dispatch focus set (focus mode is on while it is non-empty).
-    /// Targets are project or product ids, short ids, or product slugs; an
-    /// unresolvable target rejects the whole request and changes nothing.
-    /// `Clear` takes no targets. Persisted so it survives an engine restart,
-    /// and kicks the scheduler so rows that just came into scope (or out of
-    /// a cleared focus) dispatch immediately. Replies with
-    /// [`FrontendEvent::DispatchFocusResult`] or [`FrontendEvent::WorkError`].
+    /// Persist the dispatch focus set and immediately reschedule eligible work.
+    /// Non-empty sets enable focus mode; `Clear` takes no targets.
+    /// Targets accept project/product ids, short ids, or product slugs; any
+    /// unresolved target rejects the entire request without changes.
+    /// Replies with [`FrontendEvent::DispatchFocusResult`] or [`FrontendEvent::WorkError`].
     UpdateDispatchFocus {
         action: DispatchFocusAction,
         #[serde(default)]
