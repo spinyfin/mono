@@ -179,7 +179,7 @@ pub async fn probe_run(
                 eprintln!(
                     "warning: probe {probe_id} is not yet settled (state={}); another delivery \
                      path holds it or the write is still in flight. This is not a confirmed loss \
-                     — do not re-issue until probe-status shows a terminal state.",
+                     — check probe-status and its safe_to_reissue verdict before sending again.",
                     state.as_str(),
                 );
                 return Ok(());
@@ -295,10 +295,47 @@ fn probe_status_json(
         "state": state.as_str(),
         "urgent": urgent,
         "delivered": state.is_delivered(),
+        "safe_to_reissue": state.is_safe_to_reissue(),
         "detail": detail,
         "submitted": submitted,
         "resumed": resumed.map(boss_protocol::ProbeResumeEvidence::as_str),
     })
+}
+
+fn probe_status_warning(probe_id: &str, state: ProbeDeliveryState) -> Option<String> {
+    match state {
+        ProbeDeliveryState::InterruptFailed => Some(format!(
+            "warning: probe {probe_id} was never delivered (state=interrupt_failed): the engine \
+             interrupted the worker's turn to deliver it, the turn never ended within the driver's \
+             declared attempt budget, and nothing was written into the pane. Re-issuing is safe — \
+             nothing landed — but it will hit the same wall unless the worker's state has changed; \
+             prefer a channel that survives the run (edit the work item's description)."
+        )),
+        ProbeDeliveryState::Unconfirmed => Some(format!(
+            "warning: probe {probe_id} is unconfirmed: the write reached the pane but the engine could \
+             not prove the worker took it. It may still have landed — check the worker's transcript \
+             before re-issuing, since a second copy would repeat the instruction."
+        )),
+        ProbeDeliveryState::Dropped | ProbeDeliveryState::Abandoned => Some(format!(
+            "warning: probe {probe_id} was never delivered (state={}): the engine gave up on it before \
+             the text reached a live worker. Nothing landed, so re-issuing against a live run is safe.",
+            state.as_str(),
+        )),
+        ProbeDeliveryState::Orphaned => Some(format!(
+            "warning: probe {probe_id} is orphaned (state=orphaned): the write reached the pane but \
+             nothing was left to act on it — the worker's recorded process had already exited, or its \
+             run was torn down before it answered. It most likely went unread, but neither verdict is \
+             conclusive — check the worker's transcript before re-issuing, since a reply that does \
+             arrive still corrects the record to `replied`."
+        )),
+        ProbeDeliveryState::Undeliverable => Some(format!(
+            "warning: probe {probe_id} is undeliverable (state=undeliverable): delivery exceeded its \
+             deadline without confirmed model receipt. Text may already have reached the pane or CLI \
+             input queue and could still arrive later, so re-issuing is not guaranteed safe — check \
+             the worker's transcript before sending again."
+        )),
+        _ => None,
+    }
 }
 
 /// Read the delivery state the engine recorded for `probe_id`.
@@ -306,8 +343,9 @@ fn probe_status_json(
 /// The exit code answers "did the read work?", not "did the probe land?": any
 /// state the engine could report exits 0, and only an unreadable or unknown
 /// probe id exits non-zero. The delivery judgement travels in the `delivered`
-/// field (`--json`) or the printed `state=`, so a consumer gets one predicate
-/// per question instead of an exit code that means both.
+/// and `safe_to_reissue` fields (`--json`) or the printed `state=` /
+/// `safe_to_reissue=` lines, so a consumer gets one predicate per question
+/// instead of an exit code that means both.
 ///
 /// `dropped` and `abandoned` also get a stderr line, and that one IS a
 /// redelivery cue: the engine gave up before the text ever reached a live
@@ -318,10 +356,13 @@ fn probe_status_json(
 /// it, or the run's pane was released before the worker produced the boundary
 /// its reply would have arrived on. Neither is conclusive — a reply that does
 /// arrive still corrects the record to `Replied` — so `orphaned` gets its own,
-/// more cautious stderr line instead of the safe-to-reissue one. These states
-/// exist so that a probe the engine stopped trying to deliver stops reporting
-/// `queued` — `queued` is a live promise, and a probe stuck on it against a
-/// finished run was the bug.
+/// more cautious stderr line instead of the safe-to-reissue one.
+/// `undeliverable` is terminal because the delivery deadline elapsed without
+/// confirmed model receipt, and likewise warns that text may already have
+/// reached the pane or CLI input queue, so re-issuing is not guaranteed safe
+/// without inspecting the transcript first. These states exist so that a probe
+/// the engine stopped trying to deliver stops reporting `queued` — `queued` is
+/// a live promise, and a probe stuck on it against a finished run was the bug.
 ///
 /// `unconfirmed` still gets an explanatory line on stderr: the engine wrote
 /// the text but could not prove the worker took it. That is deliberately
@@ -357,7 +398,11 @@ pub async fn probe_status(socket_path: &Option<String>, json: bool, probe_id: St
                 );
             } else {
                 let urgency = if urgent { " urgent" } else { "" };
-                println!("{returned}:{urgency} run={run_id} state={}", state.as_str());
+                println!(
+                    "{returned}:{urgency} run={run_id} state={} safe_to_reissue={}",
+                    state.as_str(),
+                    state.is_safe_to_reissue(),
+                );
                 if let Some(detail) = detail.as_deref() {
                     println!("  {detail}");
                 }
@@ -369,40 +414,11 @@ pub async fn probe_status(socket_path: &Option<String>, json: bool, probe_id: St
                 }
             }
             // The read succeeded, so this exits 0 whatever the state is —
-            // `delivered` / `state=` carry the judgement. Unconfirmed still
-            // warrants a warning, on stderr so it does not corrupt `--json`
-            // stdout.
-            if state == boss_protocol::ProbeDeliveryState::InterruptFailed {
-                eprintln!(
-                    "warning: probe {returned} was never delivered (state=interrupt_failed): the engine \
-                     interrupted the worker's turn to deliver it, the turn never ended within the driver's \
-                     declared attempt budget, and nothing was written into the pane. Re-issuing is safe — \
-                     nothing landed — but it will hit the same wall unless the worker's state has changed; \
-                     prefer a channel that survives the run (edit the work item's description).",
-                );
-            } else if state == boss_protocol::ProbeDeliveryState::Unconfirmed {
-                eprintln!(
-                    "warning: probe {returned} is unconfirmed: the write reached the pane but the engine could \
-                     not prove the worker took it. It may still have landed — check the worker's transcript \
-                     before re-issuing, since a second copy would repeat the instruction."
-                );
-            } else if matches!(
-                state,
-                boss_protocol::ProbeDeliveryState::Dropped | boss_protocol::ProbeDeliveryState::Abandoned
-            ) {
-                eprintln!(
-                    "warning: probe {returned} was never delivered (state={}): the engine gave up on it before \
-                     the text reached a live worker. Nothing landed, so re-issuing against a live run is safe.",
-                    state.as_str(),
-                );
-            } else if state == boss_protocol::ProbeDeliveryState::Orphaned {
-                eprintln!(
-                    "warning: probe {returned} is orphaned (state=orphaned): the write reached the pane but \
-                     nothing was left to act on it — the worker's recorded process had already exited, or its \
-                     run was torn down before it answered. It most likely went unread, but neither verdict is \
-                     conclusive — check the worker's transcript before re-issuing, since a reply that does \
-                     arrive still corrects the record to `replied`.",
-                );
+            // `delivered` / `state=` carry the judgement. Terminal/unproven
+            // states still warrant a warning, on stderr so it does not corrupt
+            // `--json` stdout.
+            if let Some(warning) = probe_status_warning(&returned, state) {
+                eprintln!("{warning}");
             }
             Ok(())
         }
@@ -432,10 +448,46 @@ mod tests {
         assert_eq!(json["submitted"], true);
         assert_eq!(json["resumed"], "confirmed");
         assert_eq!(json["delivered"], true);
+        assert_eq!(json["safe_to_reissue"], false);
 
         let plain = probe_status_json("probe-4", "run-1", ProbeDeliveryState::Queued, false, None, None, None);
         assert!(plain["submitted"].is_null());
         assert!(plain["resumed"].is_null());
+        assert_eq!(plain["safe_to_reissue"], false);
+
+        let safe = probe_status_json(
+            "probe-5",
+            "run-1",
+            ProbeDeliveryState::InterruptFailed,
+            false,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(safe["safe_to_reissue"], true);
+
+        let expired = probe_status_json(
+            "probe-6",
+            "run-1",
+            ProbeDeliveryState::Undeliverable,
+            false,
+            Some("deadline exceeded"),
+            None,
+            None,
+        );
+        assert_eq!(expired["delivered"], false);
+        assert_eq!(expired["safe_to_reissue"], false);
+    }
+
+    #[test]
+    fn probe_status_warning_covers_undeliverable_and_advises_checking_transcript() {
+        let warning = probe_status_warning("probe-9", ProbeDeliveryState::Undeliverable)
+            .expect("undeliverable must emit a stderr warning");
+        assert!(warning.contains("probe-9"));
+        assert!(warning.contains("state=undeliverable"));
+        assert!(warning.contains("not guaranteed safe"));
+        assert!(warning.contains("transcript"));
+        assert!(probe_status_warning("probe-9", ProbeDeliveryState::Consumed).is_none());
     }
 
     #[test]
@@ -446,7 +498,7 @@ mod tests {
         );
         assert_eq!(
             interrupting_status(ProbeDeliveryState::Buffered).as_json_status(),
-            "delivered"
+            "in_progress"
         );
         assert_eq!(
             interrupting_status(ProbeDeliveryState::Replied).as_json_status(),

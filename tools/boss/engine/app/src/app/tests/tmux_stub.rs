@@ -127,6 +127,7 @@ enum CaptureBehavior {
     Fixed(&'static str),
     EchoLastPaste,
     Paused(Arc<ProbePause>),
+    PausedKey(Arc<ProbePause>),
 }
 
 #[derive(Clone, Copy)]
@@ -221,6 +222,11 @@ impl RecordingPaneRunner {
 
     pub(crate) fn pause_capture(mut self, pause: Arc<ProbePause>) -> Self {
         self.state.capture = CaptureBehavior::Paused(pause);
+        self
+    }
+
+    pub(crate) fn pause_interrupt(mut self, pause: Arc<ProbePause>) -> Self {
+        self.state.capture = CaptureBehavior::PausedKey(pause);
         self
     }
 
@@ -400,7 +406,9 @@ impl RecordingPaneRunner {
                 CaptureBehavior::AfterInterrupt(text) => {
                     Self::success(if self.escape_presses() > 0 { text } else { "" })
                 }
-                CaptureBehavior::Empty | CaptureBehavior::Paused(_) => Self::success(""),
+                CaptureBehavior::Empty | CaptureBehavior::Paused(_) | CaptureBehavior::PausedKey(_) => {
+                    Self::success("")
+                }
                 CaptureBehavior::Fixed(text) => Self::success(*text),
                 CaptureBehavior::EchoLastPaste => Self::success(self.try_last_paste().unwrap_or_default()),
             };
@@ -419,6 +427,12 @@ impl CommandRunner for RecordingPaneRunner {
         self.started.notify_one();
         if recorded.iter().any(|arg| arg == "capture-pane")
             && let CaptureBehavior::Paused(pause) = &self.state.capture
+        {
+            pause.entered.notify_one();
+            pause.resume.notified().await;
+        }
+        if recorded.last().is_some_and(|key| key == "Escape")
+            && let CaptureBehavior::PausedKey(pause) = &self.state.capture
         {
             pause.entered.notify_one();
             pause.resume.notified().await;

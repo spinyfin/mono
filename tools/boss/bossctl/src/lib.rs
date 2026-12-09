@@ -147,12 +147,17 @@ enum Command {
     /// prompt), `buffered` (written into a mid-turn agent's composer; it
     /// submits at the end of the turn), `unconfirmed` (written but unproven;
     /// also warns on stderr), `replied` (the worker answered),
-    /// `interrupt_failed` (the engine tried to interrupt the worker's turn to
-    /// deliver it, the turn never ended, and nothing was written). Any state
-    /// the engine can report exits 0 — read `delivered` (or `state=`) for the
-    /// delivery judgement; a non-zero exit means the id could not be read.
-    /// Probe ids live in the running engine process and are not retained
-    /// across a restart.
+    /// `dropped` (discarded before writing), `abandoned` (the run ended
+    /// before delivery), `orphaned` (written, but the worker exited or was
+    /// torn down before replying), `interrupt_failed` (the engine tried to
+    /// interrupt the worker's turn to deliver it, the turn never ended, and
+    /// nothing was written), `undeliverable` (delivery exceeded its deadline
+    /// without confirmed model receipt; text may already have reached the
+    /// pane or CLI queue, so check the transcript before re-issuing). Any
+    /// state the engine can report exits 0 — read `delivered` (or `state=`)
+    /// and `safe_to_reissue` for the delivery judgement; a non-zero exit
+    /// means the id could not be read. Probe ids live in the running engine
+    /// process and are not retained across a restart.
     ProbeStatus {
         /// Probe id from `bossctl probe`, e.g. `probe-4`.
         probe_id: String,

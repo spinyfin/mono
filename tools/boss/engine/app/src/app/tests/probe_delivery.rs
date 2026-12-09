@@ -328,6 +328,9 @@ async fn a_second_probe_waits_for_the_first_probes_reply_cycle() {
     assert!(server_state.has_pending_probe(&run_id));
     assert!(server_state.has_in_flight_probe(&run_id));
 
+    // Submission evidence precedes the reply boundary; the old turn alone
+    // cannot acknowledge a message still waiting in the input queue.
+    dispatch_live_worker_state(&server_state, &prompt_submitted(&run_id, &text)).await;
     // The turn boundary takes the first probe's reply, freeing the slot.
     let stop = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
         WorkerEvent::Stop {
@@ -1257,8 +1260,8 @@ async fn stop_drain_requeues_after_a_failed_pane_write() {
 /// Regression test for the hole where `requeue_probe_front` pushed
 /// unconditionally, leaving a probe reading `queued` forever against a dead
 /// run.
-#[test]
-fn release_probe_reservation_abandons_instead_of_requeuing_against_a_released_run() {
+#[tokio::test]
+async fn release_probe_reservation_abandons_instead_of_requeuing_against_a_released_run() {
     let (server_state, _dir) = test_server_state();
     let run_id = "run-released-mid-flight";
     server_state.worker_registry.register_run_slot(run_id, 7);

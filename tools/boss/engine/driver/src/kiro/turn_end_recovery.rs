@@ -151,6 +151,13 @@ impl BoundaryControl for KiroControl {
         })
     }
 
+    fn abort_interrupt(&self) -> anyhow::Result<()> {
+        pending_input::update(&home::control_dir_for_run(&self.0)?, |state| {
+            state.interrupting = false;
+            Ok(())
+        })
+    }
+
     fn interrupt_settled(&self) -> anyhow::Result<bool> {
         pending_input::inspect(&home::control_dir_for_run(&self.0)?, |state| {
             ensure!(

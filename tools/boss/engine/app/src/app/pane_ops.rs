@@ -75,6 +75,8 @@ pub enum SendInputError {
 /// from tmux transport failures.
 #[derive(Debug, thiserror::Error)]
 pub enum InterruptPaneError {
+    #[error("delivery deadline too close to send an interrupt safely")]
+    DeadlineExceeded,
     #[error("no worker pane mapped for that run id")]
     UnknownRun,
     #[error("tmux pane delivery failed: {0:#}")]
@@ -231,6 +233,7 @@ struct PaneInterruptSink<'a> {
     state: &'a ServerState,
     run_id: &'a str,
     slot_id: u8,
+    budget: Option<&'a super::probe_interrupt::InterruptBudget<'a>>,
 }
 
 #[async_trait::async_trait]
@@ -239,7 +242,7 @@ impl boss_engine_driver::InterruptKeySink for PaneInterruptSink<'_> {
 
     async fn send_interrupt_key(&mut self, key: &'static str) -> Result<(), Self::Error> {
         self.state
-            .send_interrupt_key(self.run_id, self.slot_id, key)
+            .send_interrupt_key(self.run_id, self.slot_id, key, self.budget)
             .await
             .map(|_| ())
     }
@@ -338,9 +341,21 @@ impl ServerState {
         }
         let posture = self.pane_input_posture_for_run(run_id, slot_id);
         if posture == PaneInputPosture::MidTurnBuffered {
-            let probe_id = self.queue_probe(run_id.to_owned(), text, false);
+            let probe_id = self.queue_probe_inner(
+                run_id.to_owned(),
+                text,
+                false,
+                false,
+                super::probes::ProbeOrigin::Requested,
+                true,
+            );
             let delivery = super::probe_interrupt::deliver_probe_interrupting(self, run_id, &probe_id).await;
-            if delivery.state.is_delivered() && delivery.state != boss_protocol::ProbeDeliveryState::Buffered {
+            if delivery.state.is_delivered()
+                || (delivery.state == ProbeDeliveryState::Injected
+                    && self
+                        .probe_record(&probe_id)
+                        .is_some_and(|record| record.submitted == Some(true)))
+            {
                 return Ok((slot_id, Some(probe_id)));
             }
             return Err(SendInputError::NudgeDelivery {
@@ -488,8 +503,19 @@ impl ServerState {
         run_id: &str,
         control: &dyn boss_engine_driver::BoundaryControl,
     ) -> Result<(u8, u8), InterruptPaneError> {
-        let result = self.interrupt_native_generation(run_id, control).await;
+        self.interrupt_at_native_boundary_with_budget(run_id, control, None)
+            .await
+    }
+
+    pub(super) async fn interrupt_at_native_boundary_with_budget(
+        &self,
+        run_id: &str,
+        control: &dyn boss_engine_driver::BoundaryControl,
+        budget: Option<&super::probe_interrupt::InterruptBudget<'_>>,
+    ) -> Result<(u8, u8), InterruptPaneError> {
+        let result = self.interrupt_native_generation(run_id, control, budget).await;
         if let Err(error) = &result
+            && !matches!(error, InterruptPaneError::DeadlineExceeded)
             && self.worker_registry.slot_for_run(run_id).is_some()
         {
             self.fail_native_control(run_id, &format!("Kiro native interrupt failed: {error}"))
@@ -502,6 +528,7 @@ impl ServerState {
         &self,
         run_id: &str,
         control: &dyn boss_engine_driver::BoundaryControl,
+        budget: Option<&super::probe_interrupt::InterruptBudget<'_>>,
     ) -> Result<(u8, u8), InterruptPaneError> {
         let slot = self
             .worker_registry
@@ -512,11 +539,6 @@ impl ServerState {
             .interrupt_plan()
             .ok_or_else(|| InterruptPaneError::Boundary(anyhow::anyhow!("driver has no interrupt plan")))?;
         control.begin_interrupt().map_err(InterruptPaneError::Boundary)?;
-        self.drain_pending_probes(
-            run_id,
-            ProbeDeliveryState::Dropped,
-            "discarded by native turn cancellation",
-        );
         for attempt in 0..=plan.max_attempts {
             if control.interrupt_settled().map_err(InterruptPaneError::Boundary)? {
                 self.drain_pending_probes(
@@ -531,7 +553,18 @@ impl ServerState {
                 break;
             }
             let generation = control.interrupt_generation().map_err(InterruptPaneError::Boundary)?;
-            self.deliver_interrupt_gesture(run_id, Some(&plan)).await?;
+            self.deliver_interrupt_gesture_with_budget(run_id, Some(&plan), budget)
+                .await?;
+            // Drain only after the first key has been permitted and sent. A
+            // refused pre-key budget check aborts the interrupt and the turn
+            // continues, so queued probes must still be waiting.
+            if attempt == 0 {
+                self.drain_pending_probes(
+                    run_id,
+                    ProbeDeliveryState::Dropped,
+                    "discarded by native turn cancellation",
+                );
+            }
             let deadline = tokio::time::Instant::now() + plan.confirm_window;
             while tokio::time::Instant::now() < deadline {
                 if self.worker_registry.slot_for_run(run_id) != Some(slot) {
@@ -643,6 +676,15 @@ impl ServerState {
         run_id: &str,
         plan: Option<&boss_engine_driver::InterruptPlan>,
     ) -> Result<u8, InterruptPaneError> {
+        self.deliver_interrupt_gesture_with_budget(run_id, plan, None).await
+    }
+
+    pub(super) async fn deliver_interrupt_gesture_with_budget(
+        &self,
+        run_id: &str,
+        plan: Option<&boss_engine_driver::InterruptPlan>,
+        budget: Option<&super::probe_interrupt::InterruptBudget<'_>>,
+    ) -> Result<u8, InterruptPaneError> {
         let Some(slot_id) = self.worker_registry.slot_for_run(run_id) else {
             return Err(InterruptPaneError::UnknownRun);
         };
@@ -659,6 +701,7 @@ impl ServerState {
                 state: self,
                 run_id,
                 slot_id,
+                budget,
             },
         )
         .await?;
@@ -684,7 +727,13 @@ impl ServerState {
 
     /// One keypress into the run's pane via tmux `send-keys <key>`.
     /// Local workers without a tmux session identity fail closed.
-    async fn send_interrupt_key(&self, run_id: &str, slot_id: u8, key: &str) -> Result<u8, InterruptPaneError> {
+    async fn send_interrupt_key(
+        &self,
+        run_id: &str,
+        slot_id: u8,
+        key: &str,
+        budget: Option<&super::probe_interrupt::InterruptBudget<'_>>,
+    ) -> Result<u8, InterruptPaneError> {
         let Some(pane) = self.worker_registry.pane_for_run(run_id) else {
             return Err(InterruptPaneError::UnknownRun);
         };
@@ -697,7 +746,15 @@ impl ServerState {
             .tmux_for_pane_delivery(run_id)
             .and_then(|tmux| self.guard_pane_input(run_id, tmux))
             .map_err(InterruptPaneError::Tmux)?;
-        let result = tmux.send_key(&session_name, key).await;
+        let result = tmux
+            .send_key_if(&session_name, key, || {
+                budget.is_none_or(|budget| budget.permit_key(self))
+            })
+            .await;
+        if matches!(result, Ok(false)) {
+            return Err(InterruptPaneError::DeadlineExceeded);
+        }
+        let result = result.map(|_| ());
         self.settle_pane_input_failure(run_id, &result).await;
         result.map(|_| slot_id).map_err(InterruptPaneError::Tmux)
     }

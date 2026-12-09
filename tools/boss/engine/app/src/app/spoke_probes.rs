@@ -26,9 +26,19 @@ pub(super) async fn dispatch(state: &Arc<ServerState>, run: &str) -> Option<Prob
         return Some(ProbeDispatchOutcome::RacedToEmpty);
     };
     state.set_probe_lifecycle(&probe.probe_id, ProbeDeliveryState::Injected);
-    let outcome = adapter
-        .deliver_worker_input(run, WorkerInputKind::Probe, &probe.text)
-        .await;
+    let outcome = match tokio::time::timeout_at(
+        probe.deadline,
+        adapter.deliver_worker_input(run, WorkerInputKind::Probe, &probe.text),
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            return Some(ProbeDispatchOutcome::Dispatched(
+                state.expire_probe_after_operation(run, &probe.probe_id).await,
+            ));
+        }
+    };
     if let Ok(outcome) = &outcome {
         state.settle_spoke_dialog_failure(run, outcome).await;
         if let ControlOutcome::Rejected { reason, .. } = outcome

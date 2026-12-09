@@ -473,8 +473,8 @@ async fn a_returned_notice_merges_with_the_one_queued_meanwhile() {
 
 /// Queue A→B, claim it, queue B→A while claimed, release: the edits cancel
 /// out, the queue is empty, and both records are Dropped — not "requeued".
-#[test]
-fn cancelling_edits_on_release_withdraws_both_notices() {
+#[tokio::test]
+async fn cancelling_edits_on_release_withdraws_both_notices() {
     let (server, _dir) = test_server_state();
     let run_id = register_working_worker_with_driver(&server, SLOT, Some("grok"));
     install_live_tmux_delivery(&server, &run_id, SLOT, "boss-6");
@@ -499,8 +499,8 @@ fn cancelling_edits_on_release_withdraws_both_notices() {
 /// notice on its own: the claim is still held until the merge finishes. A
 /// second declined write then cancels against the merged notice, not against
 /// a stale older one queued behind it.
-#[test]
-fn releasing_a_claim_merges_before_a_dispatcher_can_claim_the_waiting_notice() {
+#[tokio::test]
+async fn releasing_a_claim_merges_before_a_dispatcher_can_claim_the_waiting_notice() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let (server, _dir) = test_server_state();

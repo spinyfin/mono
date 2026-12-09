@@ -453,6 +453,21 @@ On 1.5.5, the first invocation of a one-line prompt in an empty workspace with n
 9. **Every hook payload carries the whole prompt.** A 50 KB brief is 51 KB per event through the forwarder.
 10. **The version moved during the study.** A pin in a design document does not hold a self-updating binary still.
 
+## Queued input during Escape
+
+The Escape experiments above cancelled an active turn without a queued message.
+They do not establish whether Escape drops, preserves, or immediately runs agy's
+input queue. No additional live measurement accompanies the probe delivery change: the
+validation environment prohibits interactive stdin-driven agent sessions. The recorded queue and cancellation measurements must not be combined
+into a claim that Escape discards queued input.
+
+The engine therefore settles an interrupted buffered notice as `Unconfirmed`,
+with the interrupting probe recorded as its displacer. It does not claim the
+notice was dropped or received. Its pane harness covers a surviving notice
+starting before the urgent prompt: the notice's prompt does not confirm the
+urgent write, which still requires evidence matching its own text. This is a
+conservative simulation, not a measurement of agy's queue.
+
 ## Limits of this study
 
 - Not the Boss app and not a Boss dispatch. See [What was not exercised](#what-was-not-exercised).

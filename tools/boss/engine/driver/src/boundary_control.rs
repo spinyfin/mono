@@ -21,6 +21,9 @@ pub trait BoundaryControl: Send + Sync {
         self.input_ready()
     }
     fn begin_interrupt(&self) -> anyhow::Result<()>;
+    /// Reopen the admission fence when cancellation is refused before any key
+    /// reaches the transport; the active generation continues unchanged.
+    fn abort_interrupt(&self) -> anyhow::Result<()>;
     fn interrupt_settled(&self) -> anyhow::Result<bool>;
     /// The active native generation, so cancellation can follow an already
     /// admitted queued turn without waiting for the previous attempt's deadline.
