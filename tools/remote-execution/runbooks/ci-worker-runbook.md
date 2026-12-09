@@ -1481,3 +1481,64 @@ These are one-off fixes for the existing fleet, found in the 2026-12-09 audit; r
   ```
 
   Port 9100 must be held by `prometheus-node-exporter`, and the Prometheus `node` target for zoologist must be `up`.
+
+- [ ] Reclaim orphaned worker storage on headcrash {#o11 who=laptop hosts=headcrash}
+
+  Why: the read-only check on 2026-12-09 at 11:38 PST found `/mnt/ssd` 99% full (590G, 7.1G free), with apparently orphaned `content` (82G) and `content.exec` (13G) beside the active `v1.8` store.
+
+  From the laptop, connect to headcrash with a login that can use `sudo`. Confirm the running worker uses `~/nativelink/worker.json5` (inspect `systemctl --user show nativelink-worker.service -p ExecStart` and its process command line), then check the config and unit files:
+
+  ```sh
+  grep -nE "nativelink-linux-worker|content" ~/nativelink/worker.json5
+  systemctl --user cat nativelink-worker.service
+  sudo grep -RFn -e /mnt/ssd/nativelink-linux-worker/content /etc/systemd/system /usr/lib/systemd/system ~/.config/systemd/user
+  sudo lsof +D /mnt/ssd/nativelink-linux-worker/content
+  sudo lsof +D /mnt/ssd/nativelink-linux-worker/content.exec
+  ```
+
+  Proceed only after confirming the active config points exclusively at `/mnt/ssd/nativelink-linux-worker/v1.8`, no unit references either old directory, and neither `lsof` scan finds open files. Investigate scan errors rather than treating them as no matches. Then remove only the two old directories with `sudo rm -rf -- /mnt/ssd/nativelink-linux-worker/content /mnt/ssd/nativelink-linux-worker/content.exec`. Verify reclaimed space:
+
+  ```sh
+  df -h /mnt/ssd
+  ```
+
+- [ ] Investigate hub CAS disk stalls on headcrash {#o12 who=laptop hosts=headcrash}
+
+  Why: the same check identified `nvme1` (Samsung 990 Pro 4TB, ext4 `/mnt/cache`, hub CAS) as saturated during stalls: 190–340 MB/s reads, 200–310 MB/s writes, queue depth about 140 and write latency 45–85 ms, unexpectedly slow despite clean temperatures and SMART.
+
+  Investigate without changing CAS size or worker slots. Compare the selected I/O scheduler (`mq-deadline` versus `none`), filesystem/drive fullness (96% at the check), whether periodic TRIM actually runs, and ext4 journal/commit mount options:
+
+  ```sh
+  cat /sys/block/nvme1n1/queue/scheduler
+  df -h /mnt/cache
+  systemctl status fstrim.timer --no-pager
+  sudo journalctl -u fstrim.service -n 30 --no-pager
+  findmnt -no SOURCE,FSTYPE,OPTIONS /mnt/cache
+  sudo tune2fs -l /dev/nvme1n1
+  ```
+
+  Confirm the device with `findmnt` before using `tune2fs` (use the reported ext4 partition if applicable). Record findings, any change made and the reason; these observations do not establish a cause. Verify during comparable load with the command below, comparing throughput, queue depth and write latency against the stall measurements:
+
+  ```sh
+  iostat -xz 5 nvme1n1
+  ```
+
+- [ ] Investigate swap traffic on the headcrash boot drive {#o13 who=laptop hosts=headcrash}
+
+  Why: `/swap.img` (8G) and `/swap2.img` (24G) on the root-volume boot drive averaged about 9 MB/s out and 5.5 MB/s in (19/13 MB/s during stalls), despite 11–26 GB RAM available; swapping tmpfs pages is an unproven hypothesis.
+
+  Check what is swapped before choosing a change: `vm.swappiness` was 60, and `/tmp` and `/dev/shm` are each 30G tmpfs. Use `smem` if installed, or inspect per-process `VmSwap` below; process totals alone do not identify all swapped tmpfs pages.
+
+  ```sh
+  swapon --show
+  sysctl vm.swappiness
+  sudo grep -H VmSwap /proc/[0-9]*/status
+  df -h /tmp /dev/shm
+  grep -E "^(MemAvailable|Shmem|SwapTotal|SwapFree):" /proc/meminfo
+  ```
+
+  Record the findings and decide whether to lower `vm.swappiness` (for example to 10, persisted in a file under `/etc/sysctl.d/` and applied with `sudo sysctl --system`) and whether swap should remain on the boot drive. Record any change made; do not assume tmpfs is the cause. Verify swap I/O drops under comparable load, using `si`/`so` from the command below (ignore its first, since-boot sample), or the rate of `node_vmstat_pswpout` for headcrash in Prometheus:
+
+  ```sh
+  vmstat 5
+  ```
