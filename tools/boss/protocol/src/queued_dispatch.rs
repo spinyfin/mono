@@ -9,7 +9,7 @@ pub enum DispatchPool {
     Review,
     Automation,
     /// Administrative `progression` agents: their own small pool, invisible to
-    /// the interactive cap and to Lower Decks spillover.
+    /// the interactive cap and to interactive spill-page overflow.
     Progression,
 }
 

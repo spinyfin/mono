@@ -10,8 +10,7 @@
 //! # The priority order
 //!
 //! There are three dispatch pools (see [`crate::coordinator`]): the
-//! interactive/main pool (main indexes 1..=32, paged into "Bridge Crew" 1..=8,
-//! "Lower Decks" 9..=16 and two further decks; legacy slots 1..=16 and
+//! interactive/main pool (main indexes 1..=32; legacy slots 1..=16 and
 //! 45..=60), the automation pool (`auto-worker-N`, slots 17..=24), and the
 //! review pool (`review-N`, slots 25..=40). Automation
 //! work routinely exceeds its 8 slots while interactive slots sit idle.
@@ -19,7 +18,7 @@
 //! This module implements two interlocking rules:
 //!
 //! 1. **Spillover.** When the automation pool is full, an automation
-//!    execution may claim a free slot on any page after Bridge Crew — but strictly below
+//!    execution may claim a free slot on any interactive page after page 0 — but strictly below
 //!    ALL mainline work. Any ready mainline item beats any ready
 //!    automation item for a non-automation slot regardless of arrival
 //!    order. Automation only ever takes interactive capacity that no
@@ -34,15 +33,16 @@
 //! The resulting order is: **mainline > review > spilled automation**,
 //! with preemption as a last resort available to mainline alone.
 //!
-//! # Why spillover never targets Bridge Crew
+//! # Why spillover never targets page 0
 //!
-//! Restricting spill to pages after the first keeps all 8 Bridge Crew slots permanently
-//! available to mainline. Without that restriction a burst of automation
-//! could occupy low-numbered slots between drain passes, and the next
-//! mainline arrival would have to preempt to run at all. Confining spill
-//! to the later pages means preemption stays genuinely rare: it fires only
-//! once mainline itself has filled all of Bridge Crew *and* whatever part
-//! of the later pages automation left alone.
+//! Restricting spill to pages after the first keeps the first page of
+//! interactive slots permanently available to mainline. Without that
+//! restriction a burst of automation could occupy low-numbered slots
+//! between drain passes, and the next mainline arrival would have to
+//! preempt to run at all. Confining spill to the later pages means
+//! preemption stays genuinely rare: it fires only once mainline itself has
+//! filled page 0 *and* whatever part of the later pages automation left
+//! alone.
 
 pub(crate) use boss_execution_contracts::SlotView;
 
@@ -143,8 +143,8 @@ mod tests {
             .collect()
     }
 
-    /// A 16-slot pool: `bridge_busy` of Bridge Crew and `decks_busy` of
-    /// Lower Decks occupied, filled from the low index of each page.
+    /// A 16-slot pool: `bridge_busy` of page 0 and `decks_busy` of
+    /// page 1 occupied, filled from the low index of each page.
     fn paged(bridge_busy: usize, decks_busy: usize) -> Vec<SlotView> {
         let flags: Vec<bool> = (0..16)
             .map(|i| {
@@ -169,9 +169,9 @@ mod tests {
 
     #[test]
     fn interactive_pool_full_only_when_both_pages_are_occupied() {
-        assert!(!interactive_pool_is_full(&paged(8, 0)), "Lower Decks still free");
-        assert!(!interactive_pool_is_full(&paged(0, 8)), "Bridge Crew still free");
-        assert!(!interactive_pool_is_full(&paged(8, 7)), "one Lower Decks slot free");
+        assert!(!interactive_pool_is_full(&paged(8, 0)), "page 1 still free");
+        assert!(!interactive_pool_is_full(&paged(0, 8)), "page 0 still free");
+        assert!(!interactive_pool_is_full(&paged(8, 7)), "one page-1 slot free");
         assert!(interactive_pool_is_full(&paged(8, 8)), "both pages full");
     }
 

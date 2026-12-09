@@ -9,7 +9,7 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
              `progression_sweep` reads the `progression_candidates` view every \
              `progression.sweep_interval` and mints one `progression` execution per candidate, oldest stuck \
              first, into the progression pool (`progression.pool_size` slots, invisible to the interactive \
-             cap and to Lower Decks spillover, held by both the operator and the breaker pause). A \
+             cap and to interactive spill-page overflow, held by both the operator and the breaker pause). A \
              progression agent never writes to a repository; it diagnoses, then creates work for coding \
              agents or asks the owner one question. DEFAULT OFF, and inert until the progression worker \
              kind lands: until then a minted row is held `ready` with wait reason `progression_unavailable` \

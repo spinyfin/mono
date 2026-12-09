@@ -1163,3 +1163,19 @@ fn traffic_split_help_uses_shared_third_party_driver_label() {
     assert!(third_party_help.contains(boss_protocol::DRIVER_LABEL_AGY_3P), "{help}");
     assert!(!third_party_help.contains("Claude/GPT"), "{help}");
 }
+
+#[test]
+fn dispatch_concurrency_help_uses_current_pool_layout() {
+    let error = Cli::try_parse_from(["bossctl", "dispatch", "concurrency", "--help"])
+        .expect_err("--help should display help without dispatching");
+    assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+    let help = error.to_string();
+    assert!(help.contains("32-slot interactive pool"), "{help}");
+    assert!(help.contains("slots 1–16 and 45–60"), "{help}");
+    assert!(help.contains("review pool (slots 25–40)"), "{help}");
+    assert!(!help.contains("Bridge Crew"), "{help}");
+    assert!(!help.contains("Lower Decks"), "{help}");
+    assert!(!help.contains("Deck 3"), "{help}");
+    assert!(!help.contains("Deck 4"), "{help}");
+    assert!(!help.contains("main workers 9-32"), "{help}");
+}

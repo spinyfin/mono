@@ -930,8 +930,8 @@ impl ExecutionCoordinator {
     ///    automation row that misses its full automation pool is instead
     ///    collected as a *spill candidate*.
     /// 2. **Spillover.** Each spill candidate tries to claim a free
-    ///    spill-page slot (any interactive page after Bridge Crew; never
-    ///    Bridge Crew — see [`WorkerPool::claim_worker_spill`]).
+    ///    spill-page slot (any interactive page after page 0; never
+    ///    page 0 — see [`WorkerPool::claim_worker_spill`]).
     ///
     /// The pass boundary is the whole point: by the time any automation
     /// row can touch an interactive slot, every ready mainline row in the
@@ -2084,8 +2084,11 @@ impl ExecutionCoordinator {
                 execution_id = %execution.id,
                 work_item_id = %execution.work_item_id,
                 worker_id = %worker_id,
-                page = slot_id_from_worker_id(&worker_id).and_then(worker_page_label).as_deref().unwrap_or("unknown"),
-                "automation spilled onto interactive spill page after Bridge Crew — automation pool full, no mainline work wanted this slot"
+                pool = slot_id_from_worker_id(&worker_id)
+                    .and_then(worker_pool_display_label)
+                    .unwrap_or("unknown"),
+                slot = slot_id_from_worker_id(&worker_id),
+                "automation spilled onto an interactive spill-page slot — automation pool full, no mainline work wanted this slot"
             );
             let admission = Self::drain_row_admission(
                 Self::forced_admissible(operator_forced_ids.contains(&execution.id), pause.as_ref()),

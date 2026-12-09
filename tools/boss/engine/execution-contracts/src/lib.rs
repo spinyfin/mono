@@ -1,6 +1,9 @@
 //! Shared execution service contracts and worker-pool state.
 //! Concrete host operations remain in the host executor and upper adapters.
 
+mod worker_labels;
+pub use worker_labels::{worker_page_label, worker_pool_display_label};
+
 mod lease_release;
 pub use lease_release::{KeepReason, LeaseReleaseDecision, LeaseReleaseOutcome, PaneStatus, TerminalCause};
 mod host_selection;
@@ -361,18 +364,17 @@ impl AutomationPreemptor for NoopAutomationPreemptor {
 /// pages) instead of hard-coding a flat pane count.
 pub const WORKER_PAGE_SIZE: usize = 8;
 
-/// Number of interactive-worker pages. Page 0 is "Bridge Crew" (the original
-/// 8 slots); page 1 is "Lower Decks"; later pages are "Deck 3", "Deck 4".
-/// Every page after the first is a strict spillover page the dispatcher only
-/// claims into once every lower page is occupied. Bumping this is the single
+/// Number of interactive-worker pages. Page 0 is the home page the
+/// dispatcher fills first; later pages are strict spillover pages claimed
+/// only once every lower page is occupied. Bumping this is the single
 /// knob that adds another page of capacity — but a main index above 16 needs
 /// a legacy slot in the codec (`boss_protocol::worker_identity`), so growing
 /// past 4 pages also needs a new slot range there.
 ///
-/// Every page after Bridge Crew is also where automation may spill when the
-/// automation pool is full, and where a mainline item can reclaim a slot from
-/// by preempting such a spill — Bridge Crew is never touched by either
-/// mechanism. See `boss_engine::dispatch_spillover`.
+/// Every page after the first is also where automation may spill when the
+/// automation pool is full, and where a mainline item can reclaim a slot by
+/// preempting such a spill — page 0 is never touched by either mechanism.
+/// See `boss_engine::dispatch_spillover`.
 pub const WORKER_PAGE_COUNT: usize = 4;
 
 /// Hard cap on the interactive/main worker pool. The runtime config can
@@ -672,8 +674,8 @@ pub struct WorkerPoolOccupancy {
 ///
 /// Selection enforces **strict spillover across pages**: the candidate set is
 /// restricted to the *lowest page* (a contiguous [`WORKER_PAGE_SIZE`] block of
-/// slot indices) that still has a free slot, so a Lower Decks slot (page 1) is
-/// only ever chosen once every Bridge Crew slot (page 0) is occupied. Within
+/// slot indices) that still has a free slot, so a page-1 slot is only ever
+/// chosen once every page-0 slot is occupied. Within
 /// that page, workspace affinity wins if an idle slot last ran the preferred
 /// workspace; otherwise the lowest free index is chosen. Selection is fully
 /// deterministic — no RNG — so the engine and app never disagree about which
@@ -691,7 +693,7 @@ fn select_claim_index(workers: &[WorkerSlot], preferred_workspace_id: Option<&st
     let target_page = lowest_free / WORKER_PAGE_SIZE;
 
     // Affinity is honored only within the lowest non-full page, so it can
-    // never jump the dispatch ahead into Lower Decks while Bridge Crew is free.
+    // never jump the dispatch ahead into a later page while page 0 is free.
     let affinity_idx = preferred_workspace_id.and_then(|target| {
         free.iter().copied().find(|&idx| {
             idx / WORKER_PAGE_SIZE == target_page && workers[idx].last_workspace_id.as_deref() == Some(target)
@@ -801,9 +803,9 @@ impl WorkerPool {
     /// page-aware (see [`select_claim_index`]): the lowest free slot in the
     /// lowest non-full page is chosen, with workspace affinity preferred within
     /// that page. For the interactive pool this yields **strict spillover** —
-    /// a Lower Decks slot (page 1) is claimed only once every Bridge Crew slot
-    /// (page 0) is occupied — and the choice is reproducible, so the engine and
-    /// app never disagree about which slot a dispatch lands on.
+    /// a page-1 slot is claimed only once every page-0 slot is occupied — and
+    /// the choice is reproducible, so the engine and app never disagree about
+    /// which slot a dispatch lands on.
     pub async fn claim_worker(&self, execution_id: &str, preferred_workspace_id: Option<&str>) -> Option<String> {
         let mut inner = self.inner.lock().await;
         let (chosen_idx, selection) = select_claim_index(&inner.workers, preferred_workspace_id)?;
@@ -833,20 +835,20 @@ impl WorkerPool {
             .collect()
     }
 
-    /// Claim a spill-page slot (any page after Bridge Crew: Lower Decks and
-    /// the decks above it) for an automation execution spilling out of a
-    /// full automation pool. Returns `None` when no such page has a free
-    /// slot, or when the live-worker count is already at or above
-    /// `max_concurrent_interactive_workers` — a spilled claim that has a
-    /// workspace counts toward that cap exactly like a mainline claim
-    /// does (see `MAX_CONCURRENT_INTERACTIVE_WORKERS`'s doc), so it must
-    /// be gated the same way. Lease-pending slots are excluded. The
-    /// working count and the claim happen under the same lock hold, so
-    /// the cap check can never race against a concurrent `mark_working`.
+    /// Claim a spill-page slot (any interactive page after page 0) for an
+    /// automation execution spilling out of a full automation pool. Returns
+    /// `None` when no such page has a free slot, or when the live-worker
+    /// count is already at or above `max_concurrent_interactive_workers` —
+    /// a spilled claim that has a workspace counts toward that cap exactly
+    /// like a mainline claim does (see
+    /// `MAX_CONCURRENT_INTERACTIVE_WORKERS`'s doc), so it must be gated the
+    /// same way. Lease-pending slots are excluded. The working count and
+    /// the claim happen under the same lock hold, so the cap check can
+    /// never race against a concurrent `mark_working`.
     ///
     /// Unlike [`Self::claim_worker`], this never considers page 0: a
-    /// spilling automation may not take a Bridge Crew slot even when
-    /// Bridge Crew is entirely idle, so mainline always retains its 8
+    /// spilling automation may not take a home-page slot even when page 0
+    /// is entirely idle, so mainline always retains its first page of
     /// slots (see `boss_engine::dispatch_spillover` for why). Selection and
     /// the occupancy test happen under one lock hold, so two concurrent
     /// spills can never land on the same slot.
@@ -1166,32 +1168,6 @@ pub fn worker_id_for_slot(slot_id: u8) -> String {
     try_worker_id_for_slot(slot_id).expect("invalid legacy worker slot")
 }
 
-/// Human-readable page label for an interactive/main-pool `slot_id`, or
-/// `None` for slots outside the interactive pool (automation, review,
-/// progression, or remote virtual slots). Page 0 is "Bridge Crew", page 1 is
-/// "Lower Decks"; further pages are `Deck N` (so slots 45..=60, main indexes
-/// 17..=32, label as "Deck 3" and "Deck 4"). Recorded into `dispatch.jsonl`
-/// details at claim/spawn time so a failure on a Lower Decks slot is
-/// distinguishable from a Bridge Crew one in `bossctl dispatch diagnose`.
-pub fn worker_page_label(slot_id: u8) -> Option<String> {
-    use boss_protocol::DispatchPool;
-    use boss_protocol::worker_identity::{WorkerSlotIdentity, WorkerSlotPool};
-
-    let identity = WorkerSlotIdentity::from_legacy_slot(slot_id)?;
-    if identity.pool != WorkerSlotPool::Local(DispatchPool::Main) {
-        return None;
-    }
-    let index = identity.index.get() as usize;
-    if index > MAX_WORKER_POOL_SIZE {
-        return None;
-    }
-    Some(match (index - 1) / WORKER_PAGE_SIZE {
-        0 => "Bridge Crew".to_owned(),
-        1 => "Lower Decks".to_owned(),
-        n => format!("Deck {}", n + 1),
-    })
-}
-
 /// Tiny abstraction so the coordinator can bump the shared work-revision
 /// counter without depending on `ServerState`.
 pub trait RevisionSource: Send + Sync {
@@ -1440,7 +1416,7 @@ pub struct SetConcurrencyCapOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlotView {
     /// Zero-based index into the pool's slot vector. `index / page_size`
-    /// is the page: 0 = Bridge Crew, 1 = Lower Decks, 2.. = further decks.
+    /// is the page: 0 is the home page, 1.. are spill pages.
     pub index: usize,
     /// `true` when some execution currently holds this slot.
     pub occupied: bool,
@@ -1454,10 +1430,10 @@ pub struct SlotView {
 ///
 /// Deliberately *not* the same function as the mainline
 /// `select_claim_index` above: that one implements strict spillover for
-/// mainline (lowest free slot in the lowest non-full page, so Bridge Crew
+/// mainline (lowest free slot in the lowest non-full page, so page 0
 /// fills first). This one is the mirror image — it considers every page
 /// after the first and nothing else, so a spilling automation can never take
-/// a Bridge Crew slot even when Bridge Crew is completely idle.
+/// a page-0 slot even when page 0 is completely idle.
 ///
 /// Across the spill pages, workspace affinity wins if an idle slot last ran
 /// the preferred workspace; otherwise the lowest free spill index is chosen. Fully deterministic — no RNG — matching `select_claim_index`
@@ -1467,7 +1443,7 @@ pub fn select_spill_claim_index(
     preferred_workspace_id: Option<&str>,
     page_size: usize,
 ) -> Option<usize> {
-    // Every page after page 0 (Bridge Crew) is a spill page. A pool with
+    // Every page after page 0 is a spill page. A pool with
     // fewer than `page_size` slots has none, so `free` comes back empty and
     // we return `None`.
     let free: Vec<usize> = slots
@@ -2188,8 +2164,8 @@ mod tests {
             .collect()
     }
 
-    /// A 16-slot pool: `bridge_busy` of Bridge Crew and `decks_busy` of
-    /// Lower Decks occupied, filled from the low index of each page.
+    /// A 16-slot pool: `bridge_busy` of page 0 and `decks_busy` of
+    /// page 1 occupied, filled from the low index of each page.
     fn paged(bridge_busy: usize, decks_busy: usize) -> Vec<SlotView> {
         let flags: Vec<bool> = (0..16)
             .map(|i| {
@@ -2243,8 +2219,7 @@ mod tests {
     /// numbering systems.
     #[test]
     fn worker_id_and_slot_id_round_trip() {
-        // Covers the full interactive pool — Bridge Crew (1..=8), Lower
-        // Decks (9..=16) and the two upper decks (17..=32). Indexes 1..=16 map
+        // Covers the full 32-slot interactive pool. Indexes 1..=16 map
         // to the same legacy slot; 17..=32 map to slots 45..=60.
         for index in 1u8..=MAX_WORKER_POOL_SIZE as u8 {
             let slot = if index <= LOWER_MAIN_SLOTS { index } else { index + 28 };
@@ -2390,38 +2365,6 @@ mod tests {
         assert_eq!(
             worker_id_for_slot(review_ceiling as u8),
             format!("review-{MAX_REVIEW_POOL_SIZE}")
-        );
-    }
-
-    #[test]
-    fn worker_page_label_partitions_interactive_pool_only() {
-        // Bridge Crew is page 0 (slots 1..=8), Lower Decks is page 1
-        // (slots 9..=16), and main indexes 17..=24 / 25..=32 (slots 45..=52 /
-        // 53..=60) are "Deck 3" / "Deck 4". Non-interactive slots
-        // (automation/review/progression/remote) have no page label.
-        for slot in 1u8..=WORKER_PAGE_SIZE as u8 {
-            assert_eq!(worker_page_label(slot).as_deref(), Some("Bridge Crew"), "slot {slot}");
-        }
-        for slot in (WORKER_PAGE_SIZE as u8 + 1)..=LOWER_MAIN_SLOTS {
-            assert_eq!(worker_page_label(slot).as_deref(), Some("Lower Decks"), "slot {slot}");
-        }
-        for slot in 45u8..=52 {
-            assert_eq!(worker_page_label(slot).as_deref(), Some("Deck 3"), "slot {slot}");
-        }
-        for slot in 53u8..=60 {
-            assert_eq!(worker_page_label(slot).as_deref(), Some("Deck 4"), "slot {slot}");
-        }
-        assert_eq!(worker_page_label(0), None);
-        assert_eq!(worker_page_label(61), None, "unallocated slot has no page");
-        assert_eq!(
-            worker_page_label(LOWER_MAIN_SLOTS + 1),
-            None,
-            "first automation slot has no page"
-        );
-        assert_eq!(
-            worker_page_label(boss_protocol::REMOTE_SLOT_BASE),
-            None,
-            "remote virtual slot has no page"
         );
     }
 

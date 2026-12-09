@@ -269,7 +269,7 @@ final class GhosttyTerminalHostSurfaceFailureDiagnosticTests: XCTestCase {
 final class WorkersWorkspaceModelFocusTests: XCTestCase {
     func testFocusUnknownSlotReturnsUnknownSlot() {
         let model = WorkersWorkspaceModel()
-        // Interactive grid is 1...16 (Bridge Crew + Lower Decks); 99 has no slot at all.
+        // Interactive slots are 1...16 and 45...60; 99 has no slot at all.
         let result = model.focusWorkerPane(runId: "unknown")
         guard case .failure(.unknownSlot) = result else {
             XCTFail("expected .unknownSlot for nonexistent slot, got \(result)")

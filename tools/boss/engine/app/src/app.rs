@@ -2040,7 +2040,7 @@ impl ServerState {
             // `work_executions.pr_head_before`.
             execution_coordinator_inner.set_execution_started_hook(completion_handler_for_coordinator.clone());
             // Wire automation preemption: when mainline work is ready and
-            // every Bridge Crew and Lower Decks slot is occupied, the
+            // every interactive slot is occupied, the
             // dispatcher reclaims a slot from a spilled automation run
             // through the completion handler's `force_release` — the same
             // pane-reap + cube-lease-release teardown `bossctl agents

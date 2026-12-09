@@ -214,11 +214,12 @@ pub struct WorkerPoolEntry {
     pub claims: Vec<WorkerPoolClaimEntry>,
     /// The live interactive-pool concurrency cap (see
     /// `bossctl dispatch concurrency`), set only on the `"main"` pool entry.
-    /// `capacity` is the physical 16-slot pool size; this is the separate,
-    /// operator-settable ceiling `drain_ready_queue` actually enforces —
-    /// without it, a reader sees `capacity: 16` with no way to tell dispatch
-    /// is being held at a lower live-worker count. `None` for the
-    /// `"automation"` and `"review"` entries, which are not gated by this cap.
+    /// `capacity` is the physical 32-slot interactive pool size; this is the
+    /// separate, operator-settable ceiling `drain_ready_queue` actually
+    /// enforces — without it, a reader sees `capacity: 32` with no way to
+    /// tell dispatch is being held at a lower live-worker count. `None` for
+    /// the `"automation"` and `"review"` entries, which are not gated by this
+    /// cap.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effective_cap: Option<usize>,
 }
@@ -243,8 +244,8 @@ pub struct WorkerPoolClaimEntry {
     pub live: bool,
     /// Set when this claim is work that **spilled** out of its own pool
     /// into another pool's slot, naming the pool it belongs to
-    /// (currently only `"automation"`, spilling into a Lower Decks slot
-    /// of the main pool when the automation pool is full).
+    /// (currently only `"automation"`, spilling into an interactive
+    /// spill-page slot of the main pool when the automation pool is full).
     ///
     /// `None` for the overwhelming majority of claims: work occupying a
     /// slot of its own pool. Present so per-pool diagnostics stay

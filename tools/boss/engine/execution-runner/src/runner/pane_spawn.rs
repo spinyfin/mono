@@ -1646,7 +1646,7 @@ impl ExecutionRunner for PaneSpawnRunner {
                 .unwrap_or(false);
 
         // Attributed pool (not physical slot occupancy): automation that
-        // spilled into Lower Decks still reports `"automation"`. Matches
+        // spilled into an interactive spill-page slot still reports `"automation"`. Matches
         // `ExecutionCoordinator::attributed_pool_label`.
         let has_source_automation = matches!(
             self.work_db.source_automation_id_for_work_item(&execution.work_item_id),

@@ -73,7 +73,7 @@ pub use prompt_acceptance::turn_evidence_kind;
 /// item they are bound to), PR reviews and review guides always report
 /// `"review"`, automation triage and other automation-sourced work report
 /// `"automation"`, everything else reports `"main"`. Independent of which physical slot the run
-/// occupies (automation can spill into a main-pool spill-page slot after Bridge Crew).
+/// occupies (automation can spill into a main-pool spill-page slot).
 ///
 /// Used at spawn registration to stamp [`LiveWorkerState::pool`] so
 /// `bossctl agents list` can render pool without joining the execution

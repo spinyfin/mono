@@ -1,6 +1,6 @@
 //! Pool routing and admission for `progression` executions: the administrative
 //! agents that unstick a work item. They run in their own small pool, are
-//! invisible to the interactive concurrency cap and to Lower Decks spillover,
+//! invisible to the interactive concurrency cap and to interactive spill-page overflow,
 //! honour both pause origins, and cannot spawn until the engine has a
 //! progression worker kind.
 
@@ -208,7 +208,7 @@ async fn nothing_spills_into_or_out_of_the_progression_pool() {
     sleep(NOTHING_HAPPENS_WINDOW).await;
 
     // One slot, so the older candidate runs and the younger one waits its turn
-    // as a queued `ready` row, not on a free Lower Decks slot.
+    // as a queued `ready` row, not on a free interactive spill-page slot.
     let waiting = f.db.get_execution(&younger.id).unwrap();
     assert_eq!(waiting.status, ExecutionStatus::Ready);
     assert_eq!(waiting.dispatch_wait_reason.as_deref(), Some("pool_exhausted"));

@@ -27,7 +27,7 @@
 //!   sweep neither filters nor second-guesses either.
 //! - **It does not spawn anything.** Minting a row only queues it. The dispatcher
 //!   routes it to the progression pool (`progression.pool_size` slots, invisible
-//!   to the interactive cap and to Lower Decks spillover) and holds it behind both
+//!   to the interactive cap and to interactive spill-page overflow) and holds it behind both
 //!   the operator and the breaker pause. Until the engine has a progression
 //!   worker kind, the dispatcher holds every such row `ready` and none can spawn.
 //! - **It does not cap itself.** When more items are stuck than the pool can

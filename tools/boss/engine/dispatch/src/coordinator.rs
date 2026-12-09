@@ -178,11 +178,11 @@ pub use boss_execution_contracts::{
 /// automation at the cap — a preemption is a trade (one live worker for
 /// another), so it can reclaim a slot from spilled automation without ever
 /// pushing the live count past the cap. The interactive pool has 32 slots
-/// across four pages (Bridge Crew, Lower Decks, Deck 3, Deck 4); the
+/// across four pages of 8 (legacy slots 1..=16 and 45..=60); the
 /// 2026-07-15 full-fleet saturation experiment (22 live workers, load
 /// average ~152) pushed individual task times past an hour and broke pane
-/// spawn acks, which is why dispatch defaults to one page's worth — the
-/// Bridge Crew size — even though all 32 slots exist.
+/// spawn acks, which is why dispatch defaults to one page's worth (8)
+/// even though all 32 slots exist.
 ///
 /// The live cap is settable at runtime via
 /// [`ExecutionCoordinator::set_max_concurrent_interactive_workers`]
@@ -459,7 +459,7 @@ pub use boss_execution_contracts::{CubeClient, RebaseOutcome};
 pub use boss_execution_contracts::{
     PoolDispatchPolicy, WorkerClaim, WorkerPool, WorkerPoolOccupancy, kind_always_dispatches_on_pool_driver,
     pool_dispatch_policy_for_worker_id, pool_driver_slug_for_execution_kind, slot_id_from_worker_id,
-    worker_id_for_slot, worker_page_label,
+    worker_id_for_slot, worker_page_label, worker_pool_display_label,
 };
 
 /// If `err` is (transitively) a `SlotBusy` app-error from the spawn
