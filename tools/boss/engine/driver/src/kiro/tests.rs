@@ -713,12 +713,13 @@ fn preflight_classifies_missing_binary_unsupported_version_login_quota_network_a
         );
     }
     for (cli_ver, kas_ver) in [("3.8.1", "0.66.145"), ("3.8.2", "0.66.146"), ("3.9.0", "0.67.0")] {
-        let line =
-            format!(r#"{{"message":"userAgent.gate.decided {{\"customUserAgent\":\"{cli_token} {kas_token}\"}}"}}"#);
+        let line = format!(
+            r#"{{"message":"userAgent.gate.decided {{\"customUserAgent\":\"KiroCLI/{cli_ver} KAS/{kas_ver}\"}}"}}"#
+        );
         assert_eq!(
             verify_kas_version_in_log(&line).unwrap(),
             Some((cli_ver.into(), kas_ver.into())),
-            "expected {cli_token} {kas_token} to be admitted"
+            "expected KiroCLI/{cli_ver} KAS/{kas_ver} to be admitted"
         );
     }
     for (cli_ver, kas_ver) in [
@@ -732,12 +733,13 @@ fn preflight_classifies_missing_binary_unsupported_version_login_quota_network_a
         ("4.0.0", "0.66.145"),
         ("3.8.x", "0.66.145"),
     ] {
-        let line =
-            format!(r#"{{"message":"userAgent.gate.decided {{\"customUserAgent\":\"{cli_token} {kas_token}\"}}"}}"#);
+        let line = format!(
+            r#"{{"message":"userAgent.gate.decided {{\"customUserAgent\":\"KiroCLI/{cli_ver} KAS/{kas_ver}\"}}"}}"#
+        );
         assert_eq!(
             verify_kas_version_in_log(&line).unwrap_err().kind,
             KiroPreflightFailureKind::UnsupportedVersion,
-            "expected {cli_token} {kas_token} to be refused"
+            "expected KiroCLI/{cli_ver} KAS/{kas_ver} to be refused"
         );
     }
 
