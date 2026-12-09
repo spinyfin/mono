@@ -638,9 +638,7 @@ private struct BossCompactCodeBlockView: View {
     private var resolvedRawText: String? {
         if let rawText { return rawText }
         guard !fencedSources.isEmpty else { return nil }
-        guard let parsed = CoordinatorChatCodeBlockProxyText.parsed(from: configuration.codeBlock) else {
-            return nil
-        }
+        let parsed = CoordinatorChatCodeBlockProxyText.parsed(from: configuration.codeBlock)
         return CoordinatorChatMarkdownSegments.resolvedRawCode(
             parsedCode: parsed.text,
             sourceStartLine: parsed.startLine,
@@ -700,6 +698,7 @@ private struct BossCompactCodeBlockView: View {
         .onDisappear {
             resetTask?.cancel()
             resetTask = nil
+            copied = false
         }
         .textual.blockSpacing(.init(top: 0, bottom: 16))
         .proseMeasureClamped()
@@ -707,7 +706,9 @@ private struct BossCompactCodeBlockView: View {
 
     private func performCopy() {
         guard let text = resolvedRawText else { return }
-        CoordinatorChatCodeBlockCopy.copy(text, to: copyPasteboardBox?.pasteboard ?? .general)
+        guard CoordinatorChatCodeBlockCopy.copy(text, to: copyPasteboardBox?.pasteboard ?? .general) else {
+            return
+        }
         copied = true
         resetTask?.cancel()
         resetTask = Task {
@@ -806,25 +807,19 @@ extension StructuredText.CodeBlockStyle where Self == BossCodeBlockStyle {
     static func boss(editorial: Bool) -> Self { .init(editorial: editorial) }
 }
 
-/// Reads the parsed code string Textual stores on `CodeBlockProxy`. The proxy
-/// does not expose that text, so Copy matches against `Mirror` of the stored
-/// `AttributedSubstring`. Source positions, when present, bind the block to
-/// its originating fence.
+/// Reads the parsed code string and source line from `CodeBlockProxy.content`
+/// (exposed by the Textual patch). Source positions, when present, bind the
+/// block to its originating fence.
 enum CoordinatorChatCodeBlockProxyText {
-    struct Parsed {
+    struct Parsed: Equatable {
         let text: String
         let startLine: Int?
     }
 
-    static func parsed(from proxy: StructuredText.CodeBlockProxy) -> Parsed? {
-        let mirror = Mirror(reflecting: proxy)
-        for child in mirror.children {
-            if let substring = child.value as? AttributedSubstring {
-                let startLine = substring.runs.compactMap(\.markdownSourcePosition).first?.startLine
-                return Parsed(text: String(substring.characters), startLine: startLine)
-            }
-        }
-        return nil
+    static func parsed(from proxy: StructuredText.CodeBlockProxy) -> Parsed {
+        let substring = proxy.content
+        let startLine = substring.runs.compactMap(\.markdownSourcePosition).first?.startLine
+        return Parsed(text: String(substring.characters), startLine: startLine)
     }
 }
 

@@ -238,10 +238,10 @@ struct CoordinatorChatMarkdownBlockView: View, @MainActor Equatable {
 
     var body: some View {
         let segments = CoordinatorChatMarkdownSegments.split(markdown)
-        let definitions = CoordinatorChatMarkdownSegments.linkReferenceDefinitions(in: markdown)
         if segments.count == 1 {
-            segmentView(segments[0], definitions: definitions)
+            segmentView(segments[0], definitions: "")
         } else {
+            let definitions = CoordinatorChatMarkdownSegments.linkReferenceDefinitions(in: markdown)
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
                     segmentView(segment, definitions: definitions)
@@ -262,18 +262,27 @@ struct CoordinatorChatMarkdownBlockView: View, @MainActor Equatable {
                 definitions: definitions
             )
             let nested = CoordinatorChatMarkdownSegments.fencedSources(in: rendered)
-            StructuredText(
-                rendered,
-                parser: AttributedStringMarkdownParser(
-                    baseURL: nil,
-                    options: .init(appliesSourcePositionAttributes: true)
+            if nested.isEmpty {
+                StructuredText(markdown: rendered)
+                    .environment(\.codeBlockCopyEnabled, false)
+                    .environment(\.codeBlockFencedSources, [])
+                    .bossMarkdown()
+                    .textual.textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                StructuredText(
+                    rendered,
+                    parser: AttributedStringMarkdownParser(
+                        baseURL: nil,
+                        options: .init(appliesSourcePositionAttributes: true)
+                    )
                 )
-            )
-                .environment(\.codeBlockCopyEnabled, !nested.isEmpty)
-                .environment(\.codeBlockFencedSources, nested)
-                .bossMarkdown()
-                .textual.textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                    .environment(\.codeBlockCopyEnabled, true)
+                    .environment(\.codeBlockFencedSources, nested)
+                    .bossMarkdown()
+                    .textual.textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
         case .codeBlock(let block):
             StructuredText(markdown: block.fenceMarkdown)
                 .environment(\.codeBlockCopyEnabled, true)

@@ -212,9 +212,17 @@ final class CoordinatorChatLinksTests: XCTestCase {
         )
         XCTAssertEqual(CoordinatorChatMarkdownFence.opening("- ```sh")?.char, "`")
         XCTAssertEqual(CoordinatorChatMarkdownFence.opening("1. ```sh")?.char, "`")
-        XCTAssertEqual(CoordinatorChatMarkdownFence.parseOpening("- ```sh")?.contentIndent, 2)
-        XCTAssertEqual(CoordinatorChatMarkdownFence.parseOpening("1. ```sh")?.contentIndent, 3)
-        XCTAssertEqual(CoordinatorChatMarkdownFence.parseOpening("    ```sh")?.contentIndent, 4)
-        XCTAssertEqual(CoordinatorChatMarkdownFence.parseOpening("    - ```sh")?.contentIndent, 6)
+        XCTAssertEqual(CoordinatorChatMarkdownFence.parseOpening("- ```sh")?.containers, [.indent(2)])
+        XCTAssertEqual(CoordinatorChatMarkdownFence.parseOpening("1. ```sh")?.containers, [.indent(3)])
+        XCTAssertEqual(CoordinatorChatMarkdownFence.parseOpening("    ```sh")?.containers, [.indent(4)])
+        XCTAssertEqual(CoordinatorChatMarkdownFence.parseOpening("    - ```sh")?.containers, [.indent(6)])
+
+        XCTAssertEqual(CoordinatorChatMarkdownFence.listMarkerWidth("- item"), 2)
+        XCTAssertEqual(CoordinatorChatMarkdownFence.listMarkerWidth("10. item"), 4)
+        XCTAssertNil(CoordinatorChatMarkdownFence.listMarkerWidth("plain"))
+        XCTAssertTrue(CoordinatorChatMarkdownFence.startsListItem("  * bullet"))
+        XCTAssertFalse(CoordinatorChatMarkdownFence.startsListItem("not a list"))
+        XCTAssertTrue(CoordinatorChatMarkdownFence.isLinkReferenceDefinition("   [ref]: https://example.com"))
+        XCTAssertFalse(CoordinatorChatMarkdownFence.isLinkReferenceDefinition("    [ref]: https://example.com"))
     }
 }

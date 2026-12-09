@@ -21,22 +21,27 @@ enum CoordinatorChatMarkdownFence {
         /// source order. Content lines replay this stack so a quote nested
         /// in a list keeps the list's continuation indent.
         let containers: [ContainerStrip]
+        /// Containers introduced on the opening line itself (quote markers and
+        /// list-marker prefixes, excluding optional 0–3 space fence indent).
+        let lineRequiredContainers: [ContainerStrip]
 
-        /// Blockquote markers on the opening line.
-        var quoteDepth: Int {
-            containers.reduce(0) { count, item in
-                if case .quote = item { return count + 1 }
-                return count
+        /// Add enclosing list content columns at their respective quote depths.
+        func requiredContainers(listIndents: [Int: [Int]]) -> [ContainerStrip] {
+            var required = lineRequiredContainers
+            var insertion = 0
+            var depth = 0
+            while true {
+                let width = listIndents[depth]?.last ?? 0
+                if width > 0 {
+                    if insertion == required.count || required[insertion] == .quote {
+                        required.insert(.indent(width), at: insertion)
+                    }
+                }
+                guard let quote = required[insertion...].firstIndex(of: .quote) else { break }
+                insertion = quote + 1
+                depth += 1
             }
-        }
-
-        /// Sum of indent widths. Tests and top-level split use this when the
-        /// opening line has no quotes.
-        var contentIndent: Int {
-            containers.reduce(0) { count, item in
-                if case .indent(let width) = item { return count + width }
-                return count
-            }
+            return required
         }
     }
 
@@ -44,7 +49,78 @@ enum CoordinatorChatMarkdownFence {
     /// indented inside a quote is still recognised. List markers are left in
     /// place so a content line like `- ``` ` cannot close a fence.
     static func stripBlockPrefix(_ line: Substring) -> Substring {
-        stripQuoteAndIndentPrefix(line)
+        var idx = line.startIndex
+        while idx < line.endIndex {
+            let ch = line[idx]
+            if ch == " " || ch == "\t" || ch == ">" {
+                idx = line.index(after: idx)
+            } else {
+                break
+            }
+        }
+        return line[idx...]
+    }
+
+    /// Content column of a list marker, including CommonMark's 1–4 columns
+    /// of padding. Wider padding contributes one column and leaves code indent.
+    static func listMarkerWidth(_ content: Substring, column: Int = 0) -> Int? {
+        listMarker(content, column: column)?.width
+    }
+
+    private static func listMarker(
+        _ content: Substring, column: Int
+    ) -> (width: Int, characters: Int)? {
+        guard let first = content.first else { return nil }
+        let markerLength: Int
+        if first == "-" || first == "*" || first == "+" {
+            markerLength = 1
+        } else {
+            let digits = content.prefix(while: { $0.isASCII && $0.isNumber })
+            guard (1...9).contains(digits.count) else { return nil }
+            let delimiter = content.dropFirst(digits.count).first
+            guard delimiter == "." || delimiter == ")" else { return nil }
+            markerLength = digits.count + 1
+        }
+        let after = content.dropFirst(markerLength)
+        guard after.first == " " || after.first == "\t" else { return nil }
+        var width = markerLength
+        var characters = markerLength
+        for ch in after {
+            guard ch == " " || ch == "\t" else { break }
+            width += ch == "\t" ? 4 - ((column + width) % 4) : 1
+            characters += 1
+        }
+        if width - markerLength > 4 || after.allSatisfy({ $0 == " " || $0 == "\t" }) {
+            return (markerLength + 1, markerLength + 1)
+        }
+        return (width, characters)
+    }
+
+    /// True when the line opens a bullet or ordered list item.
+    static func startsListItem(_ line: Substring) -> Bool {
+        listMarkerWidth(line.drop(while: { $0 == " " })) != nil
+    }
+
+    /// True when the line starts with a CommonMark link-reference label (`[label]:`).
+    static func isLinkReferenceDefinition(_ line: Substring) -> Bool {
+        var idx = line.startIndex
+        var leadingSpaces = 0
+        while idx < line.endIndex, line[idx] == " ", leadingSpaces < 3 {
+            leadingSpaces += 1
+            idx = line.index(after: idx)
+        }
+        guard idx < line.endIndex, line[idx] == "[" else { return false }
+        idx = line.index(after: idx)
+        guard idx < line.endIndex else { return false }
+        while idx < line.endIndex {
+            if line[idx] == "]" {
+                let after = line.index(after: idx)
+                return after < line.endIndex && line[after] == ":"
+            }
+            if line[idx] == "[" { return false }
+            idx = line.index(after: idx)
+        }
+        return false
     }
 
     /// Opening fence: three or more backticks or tildes after quote, list, and
@@ -58,6 +134,7 @@ enum CoordinatorChatMarkdownFence {
     static func parseOpening(_ line: Substring) -> Opening? {
         var rest = line
         var containers: [ContainerStrip] = []
+        var lineRequiredContainers: [ContainerStrip] = []
         var pendingIndent = 0
 
         // Walk quote and list containers, then the remaining indent before the
@@ -78,6 +155,7 @@ enum CoordinatorChatMarkdownFence {
                 rest = rest.dropFirst()
                 if rest.first == " " || rest.first == "\t" { rest = rest.dropFirst() }
                 containers.append(.quote)
+                lineRequiredContainers.append(.quote)
                 continue
             }
             if first == "`" || first == "~" {
@@ -86,8 +164,11 @@ enum CoordinatorChatMarkdownFence {
                 }
                 break
             }
-            if let markerWidth = skipListMarker(&rest) {
-                containers.append(.indent(pendingIndent + markerWidth))
+            if let marker = listMarker(rest, column: pendingIndent) {
+                rest = rest.dropFirst(marker.characters)
+                let listIndent = ContainerStrip.indent(pendingIndent + marker.width)
+                containers.append(listIndent)
+                lineRequiredContainers.append(listIndent)
                 pendingIndent = 0
                 continue
             }
@@ -105,13 +186,18 @@ enum CoordinatorChatMarkdownFence {
         if ch == "`", rest[idx...].contains("`") {
             return nil
         }
-        return Opening(char: ch, length: count, containers: containers)
+        return Opening(
+            char: ch,
+            length: count,
+            containers: containers,
+            lineRequiredContainers: lineRequiredContainers
+        )
     }
 
     /// Closing fence: at least `minLength` of the opening character, then only
     /// spaces or tabs. Quote prefixes are stripped; list markers are not.
     static func isClosing(_ line: Substring, char: Character, minLength: Int) -> Bool {
-        let content = stripQuoteAndIndentPrefix(line)
+        let content = stripBlockPrefix(line)
         var idx = content.startIndex
         var count = 0
         while idx < content.endIndex, content[idx] == char {
@@ -120,6 +206,38 @@ enum CoordinatorChatMarkdownFence {
         }
         guard count >= minLength else { return false }
         return content[idx...].allSatisfy { $0 == " " || $0 == "\t" }
+    }
+
+    /// True when `line` still carries all required enclosing containers.
+    ///
+    /// Every `.quote` container requires a `>` marker (even on blank lines);
+    /// every `.indent` container requires at least that indentation on
+    /// non-blank lines.
+    static func continuesContainers(
+        _ line: Substring,
+        containers: [ContainerStrip]
+    ) -> Bool {
+        var rest = line
+        for container in containers {
+            switch container {
+            case .quote:
+                _ = skipUpToThreeSpaces(&rest)
+                guard rest.first == ">" else { return false }
+                rest = rest.dropFirst()
+                if rest.first == " " || rest.first == "\t" { rest = rest.dropFirst() }
+            case .indent(let width):
+                if rest.allSatisfy({ $0 == " " || $0 == "\t" }) {
+                    continue
+                }
+                var consumed = 0
+                while consumed < width, let ch = rest.first, ch == " " || ch == "\t" {
+                    rest = rest.dropFirst()
+                    consumed += (ch == "\t") ? (4 - (consumed % 4)) : 1
+                }
+                guard consumed >= width else { return false }
+            }
+        }
+        return true
     }
 
     /// Replay the opening line's container stack: list continuation indent,
@@ -138,27 +256,14 @@ enum CoordinatorChatMarkdownFence {
                 rest = rest.dropFirst()
                 if rest.first == " " { rest = rest.dropFirst() }
             case .indent(let width):
-                var remaining = width
-                while remaining > 0, rest.first == " " || rest.first == "\t" {
+                var consumed = 0
+                while consumed < width, rest.first == " " || rest.first == "\t" {
+                    consumed += rest.first == "\t" ? 4 - (consumed % 4) : 1
                     rest = rest.dropFirst()
-                    remaining -= 1
                 }
             }
         }
         return rest
-    }
-
-    private static func stripQuoteAndIndentPrefix(_ line: Substring) -> Substring {
-        var idx = line.startIndex
-        while idx < line.endIndex {
-            let ch = line[idx]
-            if ch == " " || ch == "\t" || ch == ">" {
-                idx = line.index(after: idx)
-            } else {
-                break
-            }
-        }
-        return line[idx...]
     }
 
     private static func skipUpToThreeSpaces(_ rest: inout Substring) -> Int {
@@ -171,30 +276,67 @@ enum CoordinatorChatMarkdownFence {
     }
 
     private static func skipSpacesAndTabs(_ rest: inout Substring) -> Int {
+        let width = leadingIndentWidth(rest)
+        rest = rest.drop(while: { $0 == " " || $0 == "\t" })
+        return width
+    }
+
+    /// Width of the leading spaces and tabs, expanding tabs to 4-column stops.
+    static func leadingIndentWidth(_ line: Substring) -> Int {
         var count = 0
-        while rest.first == " " || rest.first == "\t" {
-            rest = rest.dropFirst()
-            count += 1
+        for ch in line {
+            if ch == " " {
+                count += 1
+            } else if ch == "\t" {
+                count += 4 - (count % 4)
+            } else {
+                break
+            }
         }
         return count
     }
 
-    /// Width of a consumed list marker including the following space, or `nil`.
-    private static func skipListMarker(_ rest: inout Substring) -> Int? {
-        guard let first = rest.first else { return nil }
-        if first == "-" || first == "*" || first == "+" {
-            let after = rest.dropFirst()
-            guard after.first == " " || after.first == "\t" else { return nil }
-            rest = after.dropFirst()
-            return 2
+    /// CommonMark ATX heading: 0–3 spaces, 1–6 `#`, then end of line or whitespace.
+    static func isATXHeading(_ line: Substring) -> Bool {
+        var idx = line.startIndex
+        var spaces = 0
+        while idx < line.endIndex, line[idx] == " ", spaces < 4 {
+            spaces += 1
+            idx = line.index(after: idx)
         }
-        let digits = rest.prefix(while: { $0.isASCII && $0.isNumber })
-        guard (1...9).contains(digits.count) else { return nil }
-        var after = rest.dropFirst(digits.count)
-        guard let delimiter = after.first, delimiter == "." || delimiter == ")" else { return nil }
-        after = after.dropFirst()
-        guard after.first == " " || after.first == "\t" else { return nil }
-        rest = after.dropFirst()
-        return digits.count + 2
+        guard spaces < 4 else { return false }
+        var hashes = 0
+        while idx < line.endIndex, line[idx] == "#", hashes < 7 {
+            hashes += 1
+            idx = line.index(after: idx)
+        }
+        guard (1...6).contains(hashes) else { return false }
+        if idx == line.endIndex { return true }
+        return line[idx] == " " || line[idx] == "\t"
+    }
+
+    /// CommonMark thematic break: 0–3 spaces, then three or more of `*`, `-`,
+    /// or `_` with only spaces or tabs between them.
+    static func isThematicBreak(_ line: Substring) -> Bool {
+        var idx = line.startIndex
+        var spaces = 0
+        while idx < line.endIndex, line[idx] == " ", spaces < 4 {
+            spaces += 1
+            idx = line.index(after: idx)
+        }
+        guard idx < line.endIndex else { return false }
+        let marker = line[idx]
+        guard marker == "*" || marker == "-" || marker == "_" else { return false }
+        var count = 0
+        while idx < line.endIndex {
+            let ch = line[idx]
+            if ch == marker {
+                count += 1
+            } else if ch != " " && ch != "\t" {
+                return false
+            }
+            idx = line.index(after: idx)
+        }
+        return count >= 3
     }
 }

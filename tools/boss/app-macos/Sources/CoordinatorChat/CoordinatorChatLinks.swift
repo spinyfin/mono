@@ -173,13 +173,14 @@ enum CoordinatorChatLinks {
                     continue
                 }
                 inIndentedCode = false
-                if !indented { inList = startsListItem(trimmedCR) }
+                if !indented { inList = CoordinatorChatMarkdownFence.startsListItem(trimmedCR) }
+                let isLinkDef = CoordinatorChatMarkdownFence.isLinkReferenceDefinition(trimmedCR)
                 previousLineWasParagraph = !inList
-                    && !isATXHeading(trimmedCR)
-                    && !isThematicBreak(trimmedCR)
-                    && !isLinkReferenceDefinition(trimmedCR)
+                    && !CoordinatorChatMarkdownFence.isATXHeading(trimmedCR)
+                    && !CoordinatorChatMarkdownFence.isThematicBreak(trimmedCR)
+                    && !isLinkDef
 
-                if isLinkReferenceDefinition(trimmedCR) {
+                if isLinkDef {
                     emit(markdown[idx..<nextLineStart])
                     idx = nextLineStart
                     atLineStart = true
@@ -518,86 +519,5 @@ enum CoordinatorChatLinks {
     /// part of an indented code block.
     private static func hasCodeIndent(_ line: Substring) -> Bool {
         line.hasPrefix("\t") || line.hasPrefix("    ")
-    }
-
-    /// CommonMark ATX heading: 0–3 spaces, 1–6 `#`, then end of line or whitespace.
-    private static func isATXHeading(_ line: Substring) -> Bool {
-        var idx = line.startIndex
-        var spaces = 0
-        while idx < line.endIndex, line[idx] == " ", spaces < 4 {
-            spaces += 1
-            idx = line.index(after: idx)
-        }
-        guard spaces < 4 else { return false }
-        var hashes = 0
-        while idx < line.endIndex, line[idx] == "#", hashes < 7 {
-            hashes += 1
-            idx = line.index(after: idx)
-        }
-        guard (1...6).contains(hashes) else { return false }
-        if idx == line.endIndex { return true }
-        return line[idx] == " " || line[idx] == "\t"
-    }
-
-    /// CommonMark thematic break: 0–3 spaces, then three or more of `*`, `-`,
-    /// or `_` with only spaces or tabs between them.
-    private static func isThematicBreak(_ line: Substring) -> Bool {
-        var idx = line.startIndex
-        var spaces = 0
-        while idx < line.endIndex, line[idx] == " ", spaces < 4 {
-            spaces += 1
-            idx = line.index(after: idx)
-        }
-        guard idx < line.endIndex else { return false }
-        let marker = line[idx]
-        guard marker == "*" || marker == "-" || marker == "_" else { return false }
-        var count = 0
-        while idx < line.endIndex {
-            let ch = line[idx]
-            if ch == marker {
-                count += 1
-            } else if ch != " " && ch != "\t" {
-                return false
-            }
-            idx = line.index(after: idx)
-        }
-        return count >= 3
-    }
-
-    /// True when the line opens a bullet or ordered list item.
-    private static func startsListItem(_ line: Substring) -> Bool {
-        let content = line.drop(while: { $0 == " " })
-        guard let first = content.first else { return false }
-        if first == "-" || first == "*" || first == "+" {
-            let rest = content.dropFirst()
-            return rest.first == " " || rest.first == "\t"
-        }
-        let digits = content.prefix(while: { $0.isASCII && $0.isNumber })
-        guard (1...9).contains(digits.count) else { return false }
-        let rest = content.dropFirst(digits.count)
-        guard let delimiter = rest.first, delimiter == "." || delimiter == ")" else { return false }
-        let after = rest.dropFirst().first
-        return after == " " || after == "\t"
-    }
-
-    private static func isLinkReferenceDefinition(_ line: Substring) -> Bool {
-        var idx = line.startIndex
-        var leadingSpaces = 0
-        while idx < line.endIndex, line[idx] == " ", leadingSpaces < 3 {
-            leadingSpaces += 1
-            idx = line.index(after: idx)
-        }
-        guard idx < line.endIndex, line[idx] == "[" else { return false }
-        idx = line.index(after: idx)
-        guard idx < line.endIndex else { return false }
-        while idx < line.endIndex {
-            if line[idx] == "]" {
-                let after = line.index(after: idx)
-                return after < line.endIndex && line[after] == ":"
-            }
-            if line[idx] == "[" { return false }
-            idx = line.index(after: idx)
-        }
-        return false
     }
 }

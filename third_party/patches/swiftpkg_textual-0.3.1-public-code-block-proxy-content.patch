@@ -1,0 +1,11 @@
+--- a/Sources/Textual/StructuredText/Style/CodeBlockProxy.swift
++++ b/Sources/Textual/StructuredText/Style/CodeBlockProxy.swift
+@@ -4,7 +4,7 @@
+ extension StructuredText {
+   /// A proxy for a rendered code block that custom code block styles can use.
+   public struct CodeBlockProxy {
+-    private let content: AttributedSubstring
++    public let content: AttributedSubstring
+ 
+     internal init(_ content: AttributedSubstring) {
+       self.content = content

@@ -41,7 +41,7 @@ final class CoordinatorChatCodeBlockCopyTests: XCTestCase {
         let pasteboard = NSPasteboard.withUniqueName()
         defer { pasteboard.releaseGlobally() }
 
-        CoordinatorChatCodeBlockCopy.copy(block.rawCode, to: pasteboard)
+        XCTAssertTrue(CoordinatorChatCodeBlockCopy.copy(block.rawCode, to: pasteboard))
         XCTAssertEqual(pasteboard.string(forType: .string), expectedSource)
         assertPlainStringPasteboard(pasteboard)
     }
@@ -200,7 +200,7 @@ final class CoordinatorChatCodeBlockCopyTests: XCTestCase {
 
         let pasteboard = NSPasteboard.withUniqueName()
         defer { pasteboard.releaseGlobally() }
-        CoordinatorChatCodeBlockCopy.copy(block.rawCode, to: pasteboard)
+        XCTAssertTrue(CoordinatorChatCodeBlockCopy.copy(block.rawCode, to: pasteboard))
         XCTAssertEqual(pasteboard.string(forType: .string), expectedSource)
         assertPlainStringPasteboard(pasteboard)
     }
@@ -387,13 +387,141 @@ final class CoordinatorChatCodeBlockCopyTests: XCTestCase {
             ["echo hi"]
         )
         XCTAssertEqual(
-            CoordinatorChatMarkdownFence.parseOpening("10. > ```sh")?.quoteDepth,
-            1
+            CoordinatorChatMarkdownFence.parseOpening("10. > ```sh")?.containers,
+            [.indent(4), .quote]
         )
+    }
+
+    func testFencedSourcesIgnoresDocumentLevelIndentedCodeLookingLikeFence() {
+        let markdown = "Example:\n\n    ```sh\n    echo hi\n    ```"
+        XCTAssertTrue(CoordinatorChatMarkdownSegments.fencedSources(in: markdown).isEmpty)
+
+        let overIndentedInList = "- item\n      ```sh\n      echo hi\n      ```"
+        XCTAssertTrue(CoordinatorChatMarkdownSegments.fencedSources(in: overIndentedInList).isEmpty)
+    }
+
+    func testFencedSourcesClosesImplicitlyWhenContainerEnds() {
+        let quoteImplicitClose = "> ```sh\n> cmd\nplain prose..."
+        let quoteSources = CoordinatorChatMarkdownSegments.fencedSources(in: quoteImplicitClose)
+        XCTAssertEqual(quoteSources, [
+            CoordinatorChatFencedSource(rawCode: "cmd", openingLine: 1, closingLine: 2),
+        ])
+
+        let quoteBlankLineBreak = "> ```sh\n> cmd\n\n> next"
         XCTAssertEqual(
-            CoordinatorChatMarkdownFence.parseOpening("10. > ```sh")?.contentIndent,
-            4
+            CoordinatorChatMarkdownSegments.fencedSources(in: quoteBlankLineBreak),
+            [CoordinatorChatFencedSource(rawCode: "cmd", openingLine: 1, closingLine: 2)]
         )
+
+        let listImplicitClose = "- item\n  ```sh\n  cmd\nplain prose..."
+        XCTAssertEqual(
+            CoordinatorChatMarkdownSegments.fencedSources(in: listImplicitClose),
+            [CoordinatorChatFencedSource(rawCode: "cmd", openingLine: 2, closingLine: 3)]
+        )
+
+        let listMarkerImplicitClose = "- ```sh\n  cmd\nplain prose..."
+        XCTAssertEqual(
+            CoordinatorChatMarkdownSegments.fencedSources(in: listMarkerImplicitClose),
+            [CoordinatorChatFencedSource(rawCode: "cmd", openingLine: 1, closingLine: 2)]
+        )
+
+        let listWithBlankLineStaysOpen = "- item\n  ```sh\n  one\n\n  two\n  ```"
+        XCTAssertEqual(
+            CoordinatorChatMarkdownSegments.fencedSources(in: listWithBlankLineStaysOpen).map(\.rawCode),
+            ["one\n\ntwo"]
+        )
+
+        let quoteThenTopLevelFence = "> ```sh\n> first\n```sh\nsecond\n```"
+        XCTAssertEqual(
+            CoordinatorChatMarkdownSegments.fencedSources(in: quoteThenTopLevelFence),
+            [
+                CoordinatorChatFencedSource(rawCode: "first", openingLine: 1, closingLine: 2),
+                CoordinatorChatFencedSource(rawCode: "second", openingLine: 3, closingLine: 5),
+            ]
+        )
+    }
+
+    @MainActor
+    func testIndentedFenceSyntaxDoesNotBindCopyButtonAndImplicitQuoteCloseCopiesOnlyCode() {
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+
+        let indentedFence = "Example:\n\n    ```sh\n    echo hi\n    ```"
+        let hostedIndented = hostedMarkdown(indentedFence, pasteboard: pasteboard)
+        XCTAssertTrue(
+            findCopyButtons(in: hostedIndented.hosting).isEmpty,
+            dumpViewTree(hostedIndented.hosting)
+        )
+        hostedIndented.window.orderOut(nil)
+
+        let implicitQuote = "> ```sh\n> cmd\nplain prose..."
+        let hostedQuote = hostedMarkdown(implicitQuote, pasteboard: pasteboard)
+        let quoteButtons = findCopyButtons(in: hostedQuote.hosting)
+        XCTAssertEqual(quoteButtons.count, 1, dumpViewTree(hostedQuote.hosting))
+        clickCopy(quoteButtons[0])
+        XCTAssertEqual(pasteboard.string(forType: .string), "cmd")
+        hostedQuote.window.orderOut(nil)
+    }
+
+    func testQuotedAndPaddedListFenceSources() {
+        let examples: [(String, String)] = [
+            ("> - item\n>   ```sh\n>   cmd\n> prose", "cmd"),
+            ("-    item\n      ```sh\n      cmd\n      ```", "cmd"),
+            ("10.    item\n        ```sh\n        cmd\n        ```", "cmd"),
+            ("-\titem\n    ```sh\n    cmd\n    ```", "cmd"),
+            ("- Run this:\nthen check.\n\n    ```sh\n    make\n    ```", "make"),
+            ("-    item\n     ```sh\n     cmd\n  after", "cmd"),
+            ("- item\n\n> ```sh\n> cmd\n> ```", "cmd"),
+            ("- item\n> ```sh\n> cmd\n> ```", "cmd"),
+            ("- item\n  > ```sh\n  > cmd\n  > ```", "cmd"),
+            ("> - item\n>\n> > ```sh\n> > cmd\n> > ```", "cmd"),
+            ("> - Run this:\nthen check.\n>\n>     ```sh\n>     make\n>     ```", "make"),
+        ]
+        for (markdown, expected) in examples {
+            XCTAssertEqual(
+                CoordinatorChatMarkdownSegments.fencedSources(in: markdown).map(\.rawCode),
+                [expected], markdown
+            )
+        }
+        XCTAssertTrue(CoordinatorChatMarkdownSegments.fencedSources(
+            in: ">     ```sh\n>     echo hi\n>     ```"
+        ).isEmpty)
+        for rule in ["***", "---"] {
+            XCTAssertTrue(CoordinatorChatMarkdownSegments.fencedSources(
+                in: "- item\n\(rule)\n\n    ```sh\n    echo hi\n    ```"
+            ).isEmpty, rule)
+        }
+    }
+
+    @MainActor
+    func testQuotedAndPaddedListCopyButtons() {
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let examples: [(String, String?)] = [
+            ("> - item\n>   ```sh\n>   cmd\n> prose", "cmd"),
+            (">     ```sh\n>     echo hi\n>     ```", nil),
+            ("- item\n***\n\n    ```sh\n    echo hi\n    ```", nil),
+            ("-    item\n      ```sh\n      cmd\n      ```", "cmd"),
+            ("10.    item\n        ```sh\n        cmd\n        ```", "cmd"),
+            ("-\titem\n    ```sh\n    cmd\n    ```", "cmd"),
+            ("- Run this:\nthen check.\n\n    ```sh\n    make\n    ```", "make"),
+            ("-    item\n     ```sh\n     cmd\n  after", "cmd"),
+            ("- item\n\n> ```sh\n> cmd\n> ```", "cmd"),
+            ("- item\n> ```sh\n> cmd\n> ```", "cmd"),
+            ("- item\n  > ```sh\n  > cmd\n  > ```", "cmd"),
+            ("> - item\n>\n> > ```sh\n> > cmd\n> > ```", "cmd"),
+            ("> - Run this:\nthen check.\n>\n>     ```sh\n>     make\n>     ```", "make"),
+        ]
+        for (markdown, expected) in examples {
+            let hosted = hostedMarkdown(markdown, pasteboard: pasteboard)
+            defer { hosted.window.orderOut(nil) }
+            let buttons = findCopyButtons(in: hosted.hosting)
+            XCTAssertEqual(buttons.count, expected == nil ? 0 : 1, markdown)
+            if let expected, let button = buttons.first {
+                clickCopy(button)
+                XCTAssertEqual(pasteboard.string(forType: .string), expected, markdown)
+            }
+        }
     }
 
     func testQuoteThenListFenceExtractsPayload() {
@@ -401,6 +529,24 @@ final class CoordinatorChatCodeBlockCopyTests: XCTestCase {
         XCTAssertEqual(
             CoordinatorChatMarkdownSegments.fencedSources(in: markdown).map(\.rawCode),
             ["echo nested"]
+        )
+    }
+
+    func testSpacedThematicBreakDoesNotOpenListItemForIndentedFence() {
+        for rule in ["* * *", "- - -"] {
+            let markdown = "\(rule)\n\n    ```sh\n    echo hi\n    ```"
+            XCTAssertTrue(
+                CoordinatorChatMarkdownSegments.fencedSources(in: markdown).isEmpty,
+                "markdown: \(markdown)"
+            )
+        }
+    }
+
+    func testHashNumberLineIsParagraphContinuationNotHeading() {
+        let markdown = "- Run this:\n#123 tracks this\n\n    ```sh\n    echo hi\n    ```"
+        XCTAssertEqual(
+            CoordinatorChatMarkdownSegments.fencedSources(in: markdown).map(\.rawCode),
+            ["echo hi"]
         )
     }
 

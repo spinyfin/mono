@@ -6,7 +6,8 @@ import Foundation
 /// `dev.spinyfin.bossmacapp`). An isolated capture instance
 /// (`BossEnginePaths.isIsolatedInstance`) uses a dedicated suite so
 /// window frames, filters, and panel widths do not bleed into the
-/// operator's live app.
+/// operator's live app. XCTest processes each use a unique suite so
+/// persisted fixture values cannot leak between shards or repeated runs.
 ///
 /// `@AppStorage` call sites pass `store: BossDefaults.store`. Direct
 /// `UserDefaults` readers/writers use the same accessor.
@@ -24,6 +25,12 @@ enum BossDefaults {
     /// signal (env var, immutable for the process lifetime) and is the
     /// same pattern AppKit itself uses for `.standard`.
     nonisolated(unsafe) static let store: UserDefaults = {
+        // Preferences are served outside the test sandbox by cfprefsd. A
+        // unique suite keeps shards and repeated runs out of each other’s
+        // fixed board keys, even when their HOME directories differ.
+        if BossEnginePaths.isRunningInTestContext {
+            return UserDefaults(suiteName: "dev.spinyfin.bossmacapp.tests.\(UUID().uuidString)")!
+        }
         if BossEnginePaths.isIsolatedInstance {
             return UserDefaults(suiteName: captureSuiteName) ?? .standard
         }

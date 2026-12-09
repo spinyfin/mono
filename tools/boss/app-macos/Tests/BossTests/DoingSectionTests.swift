@@ -45,6 +45,16 @@ final class DoingSectionTests: XCTestCase {
         withExtendedLifetime(subscription) {}
     }
 
+    func testPreferencesAreIsolatedFromStandardAndCaptureDomains() throws {
+        let key = "test-preference-\(UUID().uuidString)"
+        let capture = try XCTUnwrap(UserDefaults(suiteName: BossDefaults.captureSuiteName))
+        defer { BossDefaults.store.removeObject(forKey: key) }
+        BossDefaults.store.set(true, forKey: key)
+        XCTAssertTrue(BossDefaults.store.bool(forKey: key))
+        XCTAssertNil(UserDefaults.standard.object(forKey: key))
+        XCTAssertNil(capture.object(forKey: key))
+    }
+
     func testCollapsePreferenceUsesTheExistingPersistentKey() {
         let id = "doing-coding"
         let key = WorkBoardSectionCollapse.storageKey(sectionID: id)

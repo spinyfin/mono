@@ -40,9 +40,11 @@ struct CoordinatorChatFencedSource: Equatable, Sendable {
 enum CoordinatorChatCodeBlockCopy {
     /// Writes `text` to `pasteboard` as plain `.string` only, clearing any
     /// prior contents so no rich-text or syntax-highlight attributes leak.
-    static func copy(_ text: String, to pasteboard: NSPasteboard = .general) {
+    /// Returns `true` when the pasteboard accepted the write.
+    @discardableResult
+    static func copy(_ text: String, to pasteboard: NSPasteboard = .general) -> Bool {
         pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
+        return pasteboard.setString(text, forType: .string)
     }
 }
 
@@ -79,7 +81,7 @@ enum CoordinatorChatMarkdownSegments {
             }
 
             let isBlank = line.allSatisfy { $0 == " " || $0 == "\t" }
-            if startsListItem(line) {
+            if CoordinatorChatMarkdownFence.startsListItem(line) {
                 inList = true
             } else if !isBlank, leadingSpaceCount(line) == 0 {
                 inList = false
@@ -131,15 +133,33 @@ enum CoordinatorChatMarkdownSegments {
         var scanned: [CoordinatorChatFencedSource] = []
         var open: (
             opening: CoordinatorChatMarkdownFence.Opening,
+            requiredContainers: [CoordinatorChatMarkdownFence.ContainerStrip],
             rawStart: String.Index,
             openingLine: Int
         )?
+        var listIndents: [Int: [Int]] = [:]
+        var paragraphDepths: Set<Int> = []
         var lineNumber = 0
 
         forEachLine(in: markdown) { line, lineStart, nextLineStart in
             lineNumber += 1
             if let current = open {
-                if CoordinatorChatMarkdownFence.isClosing(
+                if !CoordinatorChatMarkdownFence.continuesContainers(
+                    line,
+                    containers: current.requiredContainers
+                ) {
+                    scanned.append(CoordinatorChatFencedSource(
+                        rawCode: sliceRawCode(
+                            in: markdown,
+                            from: current.rawStart,
+                            beforeClosingLineAt: lineStart,
+                            containers: current.opening.containers
+                        ),
+                        openingLine: current.openingLine,
+                        closingLine: max(lineNumber - 1, current.openingLine)
+                    ))
+                    open = nil
+                } else if CoordinatorChatMarkdownFence.isClosing(
                     line,
                     char: current.opening.char,
                     minLength: current.opening.length
@@ -155,12 +175,65 @@ enum CoordinatorChatMarkdownSegments {
                         closingLine: lineNumber
                     ))
                     open = nil
+                    return
+                } else {
+                    return
                 }
-                return
             }
 
-            if let parsed = CoordinatorChatMarkdownFence.parseOpening(line) {
-                open = (parsed, nextLineStart, lineNumber)
+            // Inspect list indentation after quote prefixes, with an independent
+            // list stack at each quote depth. An outer list may precede a quote.
+            var content = line
+            var depth = 0
+            while true {
+                let leading = CoordinatorChatMarkdownFence.leadingIndentWidth(content)
+                let active = listIndents[depth]?.last ?? 0
+                let trimmed = content.drop(while: { $0 == " " || $0 == "\t" })
+                guard leading <= active + 3, trimmed.first == ">" else { break }
+                // A quote marker left of a list item's content column ends it.
+                if var stack = listIndents[depth] {
+                    while let top = stack.last, leading < top { stack.removeLast() }
+                    listIndents[depth] = stack
+                }
+                content = trimmed.dropFirst()
+                if content.first == " " || content.first == "\t" { content = content.dropFirst() }
+                depth += 1
+            }
+            let isBlank = content.allSatisfy { $0 == " " || $0 == "\t" }
+            let leading = CoordinatorChatMarkdownFence.leadingIndentWidth(content)
+            let trimmed = content.drop(while: { $0 == " " || $0 == "\t" })
+            let isBreak = CoordinatorChatMarkdownFence.isThematicBreak(trimmed)
+            let marker = isBreak ? nil : CoordinatorChatMarkdownFence.listMarkerWidth(trimmed, column: leading)
+            let isParagraph = !isBlank && marker == nil
+                && CoordinatorChatMarkdownFence.parseOpening(content) == nil
+                && !CoordinatorChatMarkdownFence.isATXHeading(trimmed) && !trimmed.hasPrefix(">")
+                && !isBreak
+            // A shallower-quote paragraph line continues a deeper open paragraph lazily.
+            if isParagraph, paragraphDepths.contains(where: { $0 > depth }) { return }
+            listIndents = listIndents.filter { $0.key <= depth }
+            paragraphDepths = paragraphDepths.filter { $0 <= depth }
+            let lazyContinuation = paragraphDepths.contains(depth) && isParagraph
+            var indents = listIndents[depth] ?? []
+            if !isBlank && !lazyContinuation {
+                while let top = indents.last, leading < top { indents.removeLast() }
+            }
+            let activeListIndent = indents.last ?? 0
+            if !isBlank, leading <= activeListIndent + 3, let marker {
+                indents.append(leading + marker)
+            }
+            listIndents[depth] = indents
+            if isParagraph || marker != nil {
+                paragraphDepths.insert(depth)
+            } else {
+                paragraphDepths.remove(depth)
+            }
+            if leading <= activeListIndent + 3,
+               let parsed = CoordinatorChatMarkdownFence.parseOpening(line) {
+                var enclosing = listIndents
+                // Markers introduced on this line are already in the parsed prefix.
+                enclosing[depth] = indents.filter { $0 <= activeListIndent }
+                open = (parsed, parsed.requiredContainers(listIndents: enclosing), nextLineStart, lineNumber)
+                paragraphDepths.remove(depth)
             }
         }
 
@@ -252,7 +325,7 @@ enum CoordinatorChatMarkdownSegments {
                 index += 1
                 continue
             }
-            if isLinkReferenceDefinition(line) {
+            if CoordinatorChatMarkdownFence.isLinkReferenceDefinition(line) {
                 var trial = String(line)
                 var lastSilent: String?
                 var lastSilentIndex = index
@@ -413,42 +486,6 @@ enum CoordinatorChatMarkdownSegments {
             idx = line.index(after: idx)
         }
         return idx < line.endIndex && line[idx] == ">"
-    }
-
-    private static func startsListItem(_ line: Substring) -> Bool {
-        let content = line.drop(while: { $0 == " " })
-        guard let first = content.first else { return false }
-        if first == "-" || first == "*" || first == "+" {
-            let rest = content.dropFirst()
-            return rest.first == " " || rest.first == "\t"
-        }
-        let digits = content.prefix(while: { $0.isASCII && $0.isNumber })
-        guard (1...9).contains(digits.count) else { return false }
-        let rest = content.dropFirst(digits.count)
-        guard let delimiter = rest.first, delimiter == "." || delimiter == ")" else { return false }
-        let after = rest.dropFirst().first
-        return after == " " || after == "\t"
-    }
-
-    private static func isLinkReferenceDefinition(_ line: Substring) -> Bool {
-        var idx = line.startIndex
-        var leadingSpaces = 0
-        while idx < line.endIndex, line[idx] == " ", leadingSpaces < 3 {
-            leadingSpaces += 1
-            idx = line.index(after: idx)
-        }
-        guard idx < line.endIndex, line[idx] == "[" else { return false }
-        idx = line.index(after: idx)
-        guard idx < line.endIndex else { return false }
-        while idx < line.endIndex {
-            if line[idx] == "]" {
-                let after = line.index(after: idx)
-                return after < line.endIndex && line[after] == ":"
-            }
-            if line[idx] == "[" { return false }
-            idx = line.index(after: idx)
-        }
-        return false
     }
 
     /// A real CommonMark reference definition contributes no rendered characters.
