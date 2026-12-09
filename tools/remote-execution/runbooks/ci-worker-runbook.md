@@ -104,7 +104,7 @@ The front matter above defines the host classes and the host list. Every step is
   - `claude`: can be run over SSH by an agent once the setup sudo rule from B4 is in place.
 - `hosts`: a host name, a class, or an os from the front matter, comma-separated; omitted means every host.
 
-The step's details follow as indented paragraphs and code blocks. `<host>` in a command is the machine's short name.
+The step's details follow as indented paragraphs and code blocks. `<host>` in a command is the machine's short name. Replace other `<...>` placeholders before running a block. Unless labelled Laptop, commands run in the named host's login shell; Linux shell blocks use Bash. Follow document order, not numeric id order: moved steps retain their ids and tick state. The [dependency audit](ci-worker-order-audit.md) lists every step for each host class. Commands configure a new, idle host; maintenance must follow the stated stop/drain preconditions. GUI and BIOS actions remain manual.
 
 ## Fleet at a glance
 
@@ -163,6 +163,22 @@ Common to every Linux host:
 
 ### macOS
 
+- [ ] Prepare the laptop and the existing fleet access {#a0 who=laptop}
+
+  On the laptop, have Homebrew, `ssh`, `ssh-copy-id`, `gh`, the Buildkite CLI `bk`, `jq`, Python 3, and Bazel available. Sign in to GitHub and Buildkite with access to the mono pipeline, artifacts, agent tokens and secrets. Keep a main checkout of mono on the laptop. The public HTTPS bootstrap checkout needs no host GitHub credential. The hub must already serve `rbe.local` on the wired LAN and `rbe.dubh.org` on the tailnet; this is worker onboarding, not hub creation.
+
+  ```sh
+  for tool in ssh ssh-copy-id gh bk jq python3 bazel; do command -v "$tool" || exit 1; done
+  test -f ~/.ssh/home_id_ed25519 && test -f ~/.ssh/home_id_ed25519.pub
+  ssh-add ~/.ssh/home_id_ed25519
+  gh auth status
+  bk api /organizations/flunge | jq '{slug, name}'
+  ssh anaplian 'hostname; test -d /Applications/Xcode-27.2.0.app'
+  ssh headcrash 'hostname'
+  ```
+
+  Source-host copies below run from this laptop (or from an explicitly forwarded `ssh -A` session), never with an assumed private key on the new host. Use a reachable source other than the host being onboarded; for Linux Beszel use empiricist while diziet is offline. Keep credentials on the laptop and transfer only the required artifact or public key.
+
 - [ ] Run Setup Assistant with these answers {#a1 who=at-mac hosts=mac}
   - No Migration Assistant, no restore.
   - Apple Account: **Set Up Later**. No account signed in keeps iCloud, Photos and their indexing daemons idle.
@@ -175,7 +191,7 @@ Common to every Linux host:
 
 - [ ] Plug in the external build disk, if this Mac gets one {#a3 who=at-mac hosts=mac}
 
-  A Mac with an internal disk under about 450 GB needs an external SSD for the CI output bases (section F4; `disk-budget.md`, "Close the shortfalls"). Use a USB/Thunderbolt SSD of at least 200 GB.
+  Every M4 mini in this fleet uses an external SSD for `/Volumes/ssd`. A Mac with an internal disk under about 450 GB also needs external storage for the CI output bases (section F4; `disk-budget.md`, "Close the shortfalls"). Use a USB/Thunderbolt SSD of at least 200 GB.
 
 - [ ] Name the machine {#a4 who=at-mac hosts=mac}
 
@@ -193,10 +209,6 @@ Common to every Linux host:
 
 ### Linux
 
-- [ ] Record the firmware version {#a7 who=claude hosts=linux}
-
-  `cat /sys/class/dmi/id/product_name /sys/class/dmi/id/bios_version`, once the OS is up. Boards of one model should ideally run one BIOS, but no update is required for this runbook: zoologist runs `PATGL357.0058` and diziet `PATGL357.0051` (its power setting is reachable on 0051, further down the same page). headcrash runs `GPT.4xx.SERM2.V105`, empiricist `HPT.2xx.SERMP.V035`.
-
 - [ ] Set power-on after AC loss {#a8 who=at-mac hosts=linux}
 
   The setting cannot be read or changed from the OS and no host has a management controller; after the 2026-08-23 power cut the Linux hosts stayed off for ten days because of it. Choose **Power On** (or **S0 State**), never **Last State**.
@@ -208,35 +220,97 @@ Common to every Linux host:
 
   Set on zoologist and diziet on 2026-12-07. Not yet confirmed on headcrash or empiricist: the option was not found on headcrash's newer firmware.
 
-- [ ] Shrink the integrated GPU's reserved memory (AMD Beelink only) {#a9 who=at-mac hosts=linux}
+- [ ] Shrink the integrated GPU's reserved memory (AMD Beelink only) {#a9 who=at-mac hosts=beelink-ser}
 
   The Beelink SER ships reserving 32 GB of RAM for the iGPU, which a headless server never uses. Advanced › AMD CBS › NBIO Common Options › GFX Configuration › **UMA Frame Buffer Size** → 512M (anything from 512M to 2G is fine). On headcrash this raised usable memory from about 30 to about 61 GiB (2026-12-08); the memory budgets in J and the repo's `memory.conf` assume it. On empiricist it would recover a few GiB more and has not been done. While in setup, check that Secure Boot does not block the install (guess: may need to be off on a new Beelink; diziet and zoologist boot with it on).
 
 - [ ] Install Ubuntu Server 26.04 LTS {#a10 who=at-mac hosts=linux}
 
-  No desktop, OpenSSH server on, account `bduff`, LVM on the boot disk. Install wired on the built-in port if possible (see C12).
+  No desktop, tick **Install OpenSSH server**, choose server name `<host>` and account `bduff` (with sudo), and use LVM on the boot disk. Install wired on the built-in port if possible. If installation used Wi-Fi or a removable network adapter, complete A13 at the console before leaving the machine. The worker and Buildkite agents in sections I and J must never run over Wi-Fi.
+
+- [ ] Enable Linux mDNS before SSH setup {#a12 who=at-mac hosts=linux}
+
+  At the new machine's console, with working Internet access:
+
+  ```sh
+  sudo hostnamectl set-hostname <host>
+  sudo apt-get update
+  sudo apt-get install -y avahi-daemon libnss-mdns
+  sudo systemctl enable --now avahi-daemon
+  hostnamectl --static
+  systemctl is-active ssh avahi-daemon
+  ```
+
+  From the laptop on the same LAN, confirm the returned address belongs to this machine before B1:
+
+  ```sh
+  dscacheutil -q host -a name <host>.local
+  ping -c1 <host>.local
+  ```
+
+- [ ] Give the built-in network port an IPv4 address {#c12 who=at-mac hosts=linux}
+
+  Do this at the console while the installer connection still works. Replace the interface and MAC placeholders using `ip -br link`; configure the built-in wired port before removing Wi-Fi or a USB adapter. `netplan set` replaces an existing value as well as adding a missing one. Removing Wi-Fi configuration is deliberate on these dedicated workers. If there are other definitions matching this same Ethernet MAC, resolve them at the console before applying.
+
+  ```sh
+  ip -br link
+  IFACE='<wired-interface>'
+  MAC='<wired-MAC-address>'
+  sudo netplan set "network.ethernets.$IFACE.match.macaddress=$MAC"
+  sudo netplan set "network.ethernets.$IFACE.dhcp4=true"
+  sudo netplan set 'network.wifis=null'
+  sudo netplan generate && sudo netplan apply
+  for link in /sys/class/net/*; do
+    if [ -d "$link/wireless" ]; then sudo ip link set "${link##*/}" down; fi
+  done
+  sudo netplan get
+  ip -br -4 addr
+  ip -4 route show default
+  ```
+
+  Expect the wired port to have a `192.168.4.x/22` address and carry the default route. Disconnect any temporary adapter only after this succeeds.
 
 - [ ] Note the second disk {#a11 who=at-mac hosts=linux}
 
   If the machine has a second NVMe/SATA SSD, it becomes `/mnt/ssd` (F6). Do not use a USB disk for anything the worker or the hub writes.
 
+- [ ] Establish wired Ethernet before handing off the console {#a13 who=at-mac hosts=linux}
+
+  Connect the built-in Ethernet port to the hub's LAN. If the installer used Wi-Fi or a USB adapter, complete C12 at the console, then disconnect Wi-Fi/the temporary adapter and repeat A12's laptop resolution check. Do not unplug the only working connection while depending on SSH to fix it. C11 later verifies this setup remotely.
+
+  ```sh
+  ip -br link
+  ip -4 route show default
+  ip -br -4 addr
+  ```
+
+  The default route must use wired Ethernet, with a `192.168.4.x/22` address on the hub's LAN, before B and before any I/J services start.
+
 ## B. SSH access and hand-off
 
 - [ ] Add the host to your SSH config {#b1 who=laptop}
 
-  Same key as the other hosts. `HostName %h.local` reaches it over the LAN until Tailscale is up; L4 removes that line.
+  Linux requires A10 (OpenSSH and hostname), A12 (Avahi) and C12/A13 (wired reachability); macOS requires A4–A6. Keep this managed entry first so it wins over wildcard defaults. On the laptop, choose `bduff` for Linux or `brianduff` for macOS. L4 changes only this host's managed entry.
 
   ```sh
-  cat >> ~/.ssh/config <<'EOF'
-
-  # CI host, by LAN name until it has joined the tailnet
-  Host <host>
-    HostName %h.local
-    User brianduff          # bduff on Linux
-    IdentityFile /Users/brianduff/.ssh/home_id_ed25519
-    AddKeysToAgent yes
-    UseKeychain yes
-  EOF
+  HOST='<host>' LOGIN='bduff' python3 - <<'PY'
+  import os
+  from pathlib import Path
+  host, user = os.environ['HOST'], os.environ['LOGIN']
+  assert user in ('bduff', 'brianduff') and '<' not in host
+  directory = Path.home() / '.ssh/config.d'
+  directory.mkdir(parents=True, exist_ok=True)
+  entry = directory / ('ci-' + host)
+  entry.write_text(f'Host {host}\n  HostName {host}.local\n  User {user}\n  IdentityFile ~/.ssh/home_id_ed25519\n  AddKeysToAgent yes\n  UseKeychain yes\n')
+  entry.chmod(0o600)
+  config = Path.home() / '.ssh/config'
+  include = 'Include ~/.ssh/config.d/ci-*'
+  lines = config.read_text().splitlines() if config.exists() else []
+  config.write_text(include + '\n' + '\n'.join(line for line in lines if line.strip() != include) + '\n')
+  config.chmod(0o600)
+  print(entry.read_text())
+  PY
+  ssh -G <host> | grep -E '^(hostname|user|identityfile) '
   ```
 
 - [ ] Install your public key {#b2 who=laptop}
@@ -257,14 +331,12 @@ Common to every Linux host:
 
 - [ ] Allow sudo without a password, for the duration of setup {#b4 who=laptop}
 
-  This is what lets the `who=claude` steps be done over SSH; L3 removes it. Without it every `sudo` command below is yours, over `ssh -t`. Use `bduff` instead of `brianduff` on Linux.
+  From the laptop, use `bduff` on Linux or `brianduff` on macOS. An interactive SSH session supplies the account password; the final check must return `SUDO_OK` before any `who=claude` step. L3 removes this temporary grant.
 
   ```sh
-  ssh -t <host> 'echo "brianduff ALL=(ALL) NOPASSWD: ALL" | sudo tee /etc/sudoers.d/ci-bootstrap >/dev/null && sudo chmod 440 /etc/sudoers.d/ci-bootstrap && sudo visudo -cf /etc/sudoers.d/ci-bootstrap'
+  ssh -t <host> 'LOGIN=$(id -un); printf "%s ALL=(ALL) NOPASSWD: ALL\n" "$LOGIN" | sudo tee /etc/sudoers.d/ci-bootstrap >/dev/null && sudo chmod 440 /etc/sudoers.d/ci-bootstrap && sudo visudo -cf /etc/sudoers.d/ci-bootstrap'
   ssh <host> 'sudo -n true && echo SUDO_OK'
   ```
-
-  Expect `parsed OK`, then `SUDO_OK`. **Hand-off point:** from here every `who=claude` step can be done for you.
 
 - [ ] Fix the hostname and the SSH shell path (macOS) {#b5 who=claude hosts=mac}
 
@@ -301,7 +373,13 @@ Common to every Linux host:
 
 - [ ] Turn FileVault off if it is on {#c3 who=laptop hosts=mac}
 
-  `ssh -t <host> 'sudo fdesetup disable'`, then wait for `fdesetup status` to print `FileVault is Off.`
+  If FileVault is on, disable it in an interactive SSH session, then wait for decryption to finish before C4. Repeating the check when off makes no change.
+
+  ```sh
+  ssh -t <host> 'if ! fdesetup status | grep -q "FileVault is Off"; then sudo fdesetup disable; fi; fdesetup status'
+  ```
+
+  Do not advance until the output is `FileVault is Off.`
 
 - [ ] Enable automatic login {#c4 who=screen-sharing hosts=mac}
 
@@ -341,9 +419,20 @@ Common to every Linux host:
   sudo defaults write /Library/Preferences/com.apple.commerce AutoUpdate -bool false
   ```
 
+  ```sh
+  defaults read /Library/Preferences/com.apple.SoftwareUpdate AutomaticallyInstallMacOSUpdates
+  defaults read /Library/Preferences/com.apple.SoftwareUpdate AutomaticDownload
+  defaults read /Library/Preferences/com.apple.commerce AutoUpdate
+  ```
+
 - [ ] Turn Spotlight indexing off {#c8 who=claude hosts=mac}
 
-  `sudo mdutil -a -i off; mdutil -a -s`. Later steps also drop `.metadata_never_index` markers in build directories. (Spotlight on an external volume is turned off per volume in F.)
+  ```sh
+  sudo mdutil -a -i off
+  mdutil -a -s
+  ```
+
+  F adds per-volume markers after storage setup.
 
 - [ ] Quiet the rest {#c9 who=claude hosts=mac}
 
@@ -351,6 +440,12 @@ Common to every Linux host:
   sudo defaults write /Library/Preferences/com.apple.TimeMachine DoNotOfferNewDisksForBackup -bool true
   sudo defaults write "/Library/Application Support/CrashReporter/DiagnosticMessagesHistory.plist" AutoSubmit -bool false
   sudo systemsetup -settimezone America/Chicago
+  ```
+
+  ```sh
+  defaults read /Library/Preferences/com.apple.TimeMachine DoNotOfferNewDisksForBackup
+  defaults read '/Library/Application Support/CrashReporter/DiagnosticMessagesHistory.plist' AutoSubmit
+  sudo systemsetup -gettimezone
   ```
 
 - [ ] Solid-colour wallpaper, no screen saver {#c10 who=claude hosts=mac}
@@ -368,6 +463,16 @@ Common to every Linux host:
 
 ### Linux
 
+- [ ] Record the firmware version {#a7 who=claude hosts=linux}
+
+  After B4, record the firmware from the installed OS:
+
+  ```sh
+  cat /sys/class/dmi/id/product_name /sys/class/dmi/id/bios_version
+  ```
+
+  Boards of one model should ideally run one BIOS, but no update is required for this runbook: zoologist runs `PATGL357.0058` and diziet `PATGL357.0051` (its power setting is reachable on 0051, further down the same page). headcrash runs `GPT.4xx.SERM2.V105`, empiricist `HPT.2xx.SERMP.V035`.
+
 - [ ] Record what the machine is {#c11 who=claude hosts=linux}
 
   The board model gives the BIOS menu path for A8.
@@ -380,10 +485,6 @@ Common to every Linux host:
   ```
 
   On an AMD Beelink, `free -g` reporting about 32 GB less than installed means A9 has not been done.
-
-- [ ] Give the built-in network port an IPv4 address {#c12 who=claude hosts=linux}
-
-  The Ubuntu installer configures DHCP only on the port used during installation; on headcrash that was a USB adapter, and after it was unplugged the built-in `eno1` had no IPv4 address. Make `/etc/netplan/00-installer-config.yaml` name the built-in port (match by MAC address) with `dhcp4: true`, then `sudo netplan generate && sudo netplan apply`. Expect a `192.168.4.x/22` address on the built-in port.
 
 - [ ] Update and install the base packages {#c13 who=claude hosts=linux}
 
@@ -407,6 +508,11 @@ Common to every Linux host:
   sudo locale-gen en_US.UTF-8 && sudo update-locale LANG=en_US.UTF-8
   ```
 
+  ```sh
+  hostnamectl --static; timedatectl show -p Timezone
+  cat /etc/default/locale
+  ```
+
 - [ ] Never sleep, suspend or hibernate {#c15 who=claude hosts=linux}
 
   ```sh
@@ -414,6 +520,11 @@ Common to every Linux host:
   sudo mkdir -p /etc/systemd/logind.conf.d
   printf '[Login]\nHandleLidSwitch=ignore\nHandleLidSwitchExternalPower=ignore\nHandleSuspendKey=ignore\nHandleHibernateKey=ignore\nIdleAction=ignore\n' | sudo tee /etc/systemd/logind.conf.d/50-never-sleep.conf >/dev/null
   sudo systemctl kill -s HUP systemd-logind
+  ```
+
+  ```sh
+  systemctl is-enabled sleep.target suspend.target hibernate.target hybrid-sleep.target
+  cat /etc/systemd/logind.conf.d/50-never-sleep.conf
   ```
 
 - [ ] Security updates without surprise restarts {#c16 who=claude hosts=linux}
@@ -426,9 +537,38 @@ Common to every Linux host:
     printf '$nrconf{override_rc}{qr(^buildkite-agent)} = 0;\n$nrconf{override_rc}{qr(^user@)} = 0;\n' | sudo tee /etc/needrestart/conf.d/50-ci.conf >/dev/null; fi
   ```
 
+  ```sh
+  cat /etc/apt/apt.conf.d/52-ci-no-auto-reboot
+  if [ -d /etc/needrestart ]; then cat /etc/needrestart/conf.d/50-ci.conf; fi
+  ```
+
 - [ ] Answer as `<host>.local` on IPv4 only {#c17 who=claude hosts=linux}
 
-  Set `use-ipv6=no` and `publish-aaaa-on-ipv4=no` in `/etc/avahi/avahi-daemon.conf`, then `sudo systemctl restart avahi-daemon`.
+  Keep Avahi on IPv4. This updates active or commented values in their correct sections and adds missing sections/keys; running it again produces the same configuration.
+
+  ```sh
+  sudo python3 - <<'PY'
+  from pathlib import Path
+  import re
+  p = Path('/etc/avahi/avahi-daemon.conf')
+  lines = p.read_text().splitlines()
+  for section, key in [('server', 'use-ipv6'), ('publish', 'publish-aaaa-on-ipv4')]:
+      header = '[' + section + ']'
+      matches = [i for i, line in enumerate(lines) if line.strip() == header]
+      assert len(matches) <= 1, 'Duplicate section: ' + section
+      if not matches:
+          lines.extend(['', header])
+          matches = [len(lines) - 1]
+      start = matches[0] + 1
+      stop = next((i for i in range(start, len(lines)) if lines[i].lstrip().startswith('[')), len(lines))
+      kept = [line for line in lines[start:stop] if not re.match(r'\s*[#;]?\s*' + key + r'\s*=', line)]
+      lines[start:stop] = [key + '=no'] + kept
+  p.write_text('\n'.join(lines) + '\n')
+  PY
+  sudo systemctl restart avahi-daemon
+  grep -E '^(use-ipv6|publish-aaaa-on-ipv4)=' /etc/avahi/avahi-daemon.conf
+  systemctl is-active avahi-daemon
+  ```
 
 - [ ] Firewall {#c18 who=claude hosts=linux}
 
@@ -442,9 +582,27 @@ Common to every Linux host:
   sudo ufw --force enable
   ```
 
+  ```sh
+  sudo ufw status verbose
+  ```
+
 - [ ] Swap {#c19 who=claude hosts=linux}
 
-  A worker host needs swap for action peaks (headcrash: `/swap.img` 8G plus `/swap2.img` 24G; the other workers have the installer's single file). Use the idempotent `add_swap` snippet in `tools/remote-execution/README.md`, "The hub unit and the host's memory".
+  Retain the installer's swap. If more is needed for action peaks, choose the additional GiB below (headcrash uses 24 GiB in `/swap2.img`). This creates only a missing file, preserves active swap, and adds one fstab entry. Check disk headroom first.
+
+  ```sh
+  df -h /; swapon --show
+  EXTRA_GIB='<additional-GiB>'
+  case "$EXTRA_GIB" in ''|*[!0-9]*) echo 'Set EXTRA_GIB first'; exit 1;; esac
+  if [ ! -e /swap2.img ]; then
+    sudo fallocate -l "${EXTRA_GIB}G" /swap2.img && sudo chmod 600 /swap2.img && sudo mkswap /swap2.img || exit 1
+  fi
+  sudo blkid /swap2.img | grep 'TYPE="swap"' || exit 1
+  if ! swapon --show=NAME --noheadings | grep -qx /swap2.img; then sudo swapon /swap2.img; fi
+  grep -qE '^/swap2\.img[[:space:]]' /etc/fstab || printf '/swap2.img none swap sw 0 0\n' | sudo tee -a /etc/fstab
+  swapon --show
+  grep '^/swap2.img ' /etc/fstab
+  ```
 
 ## D. Packages and tools
 
@@ -456,7 +614,14 @@ Common to every Linux host:
 
   ```sh
   NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-  echo 'eval "$(/opt/homebrew/bin/brew shellenv zsh)"' >> ~/.zprofile
+  touch ~/.zprofile
+  grep -qxF 'eval "$(/opt/homebrew/bin/brew shellenv zsh)"' ~/.zprofile || printf '%s\n' 'eval "$(/opt/homebrew/bin/brew shellenv zsh)"' >> ~/.zprofile
+  grep 'brew shellenv' ~/.zprofile
+  ```
+
+  ```sh
+  mkdir -p ~/Library/LaunchAgents
+  ls -ld ~/Library/LaunchAgents
   ```
 
 - [ ] Install the fleet packages {#d2 who=claude hosts=mac}
@@ -478,7 +643,29 @@ Common to every Linux host:
 
 - [ ] Show the hostname in the menu bar {#d4 who=claude hosts=mac}
 
-  SwiftBar with a one-line plugin, started by the LaunchAgent `local.swiftbar`, so a Screen Sharing window says which machine it is. Install with `brew install --cask swiftbar`, clear quarantine (`xattr -dr com.apple.quarantine /Applications/SwiftBar.app`), write `~/Library/Application Support/SwiftBar/Plugins/hostname.1h.sh` printing `scutil --get LocalHostName`, set `com.ameba.SwiftBar PluginDirectory` and `SUEnableAutomaticChecks false`, and bootstrap `~/Library/LaunchAgents/local.swiftbar.plist` (`/usr/bin/open -a /Applications/SwiftBar.app`, `RunAtLoad`, `LimitLoadToSessionType Aqua`). Copy the plist from any fleet Mac.
+  SwiftBar shows the hostname in a Screen Sharing window. Run on the new Mac after Homebrew; create its plugin and LaunchAgent without needing a source plist.
+
+  ```sh
+  brew list --cask swiftbar >/dev/null 2>&1 || brew install --cask swiftbar
+  xattr -dr com.apple.quarantine /Applications/SwiftBar.app
+  PLUGIN="$HOME/Library/Application Support/SwiftBar/Plugins"
+  mkdir -p "$PLUGIN" ~/Library/LaunchAgents
+  printf '#!/bin/sh\n/usr/sbin/scutil --get LocalHostName\n' > "$PLUGIN/hostname.1h.sh"
+  chmod 755 "$PLUGIN/hostname.1h.sh"
+  defaults write com.ameba.SwiftBar PluginDirectory -string "$PLUGIN"
+  defaults write com.ameba.SwiftBar SUEnableAutomaticChecks -bool false
+  python3 - <<'PY'
+  import plistlib
+  from pathlib import Path
+  p = Path.home() / 'Library/LaunchAgents/local.swiftbar.plist'
+  p.write_bytes(plistlib.dumps(dict(Label='local.swiftbar', ProgramArguments=['/usr/bin/open', '-a', '/Applications/SwiftBar.app'], RunAtLoad=True, LimitLoadToSessionType='Aqua')))
+  PY
+  plutil -lint ~/Library/LaunchAgents/local.swiftbar.plist
+  launchctl print gui/$(id -u)/local.swiftbar >/dev/null 2>&1 || launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.swiftbar.plist
+  defaults read com.ameba.SwiftBar PluginDirectory
+  defaults read com.ameba.SwiftBar SUEnableAutomaticChecks
+  "$PLUGIN/hostname.1h.sh"
+  ```
 
 - [ ] Check out the remote-execution files {#d5 who=claude hosts=mac}
 
@@ -491,6 +678,23 @@ Common to every Linux host:
 
 ### Linux
 
+- [ ] Install buildkite-agent 3.127.1 and hold it {#i8 who=claude hosts=linux}
+
+  ```sh
+  sudo systemctl mask buildkite-agent.service
+  curl -fsSL https://keys.openpgp.org/vks/v1/by-fingerprint/32A37959C2FA5C3C99EFBC32A79206696452D198 | sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/buildkite-agent-archive-keyring.gpg
+  echo "deb [signed-by=/usr/share/keyrings/buildkite-agent-archive-keyring.gpg] https://apt.buildkite.com/buildkite-agent stable main" | sudo tee /etc/apt/sources.list.d/buildkite-agent.list
+  sudo apt-get update && sudo apt-get install -y buildkite-agent=3.127.1-12577 && sudo apt-mark hold buildkite-agent
+  ```
+
+  The mask prevents package installation or a reboot from starting an unconfigured agent. I12 removes it after all prerequisites and gates are ready.
+
+  ```sh
+  id buildkite-agent
+  systemctl is-enabled buildkite-agent.service   # expected: masked
+  apt-mark showhold | grep -x buildkite-agent
+  ```
+
 - [ ] Allow unprivileged user namespaces {#d6 who=claude hosts=linux}
 
   Ubuntu blocks them through AppArmor; without them Bazel's `linux-sandbox` is silently never registered on the agent, and the worker's bubblewrap sandbox cannot start. Check as the agent user and as `bduff`.
@@ -498,16 +702,67 @@ Common to every Linux host:
   ```sh
   echo 'kernel.apparmor_restrict_unprivileged_userns = 0' | sudo tee /etc/sysctl.d/60-bazel-linux-sandbox.conf
   sudo sysctl --system >/dev/null
-  unshare -Urm true && echo SANDBOX_OK
+  unshare -Urm true && echo BDUFF_SANDBOX_OK
+  sudo -u buildkite-agent -H unshare -Urm true && echo AGENT_SANDBOX_OK
   ```
 
 - [ ] Install bazelisk as `bazel`, and the tools release jobs call {#d7 who=claude hosts=linux}
 
-  Bazelisk 1.29.0 `.deb` from its GitHub release (`ln -s bazelisk /usr/bin/bazel` if missing), `gh` from cli.github.com's apt repository, Node 26 (NodeSource), and the Azure CLI (flunge's deploy step).
+  Install Bazelisk 1.29.0, GitHub CLI, Node 26 and Azure CLI. Run as `bduff` with setup sudo. Repository keys and source files are replaced rather than appended.
+
+  ```sh
+  curl -fL https://github.com/bazelbuild/bazelisk/releases/download/v1.29.0/bazelisk-amd64.deb -o /tmp/bazelisk-amd64.deb
+  sudo apt-get install -y /tmp/bazelisk-amd64.deb
+  test -e /usr/bin/bazel || sudo ln -s bazelisk /usr/bin/bazel
+  sudo install -d -m 755 /etc/apt/keyrings
+  curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg >/dev/null
+  sudo chmod 644 /etc/apt/keyrings/githubcli-archive-keyring.gpg
+  printf 'deb [arch=amd64 signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main\n' | sudo tee /etc/apt/sources.list.d/github-cli.list
+  curl -fsSL https://deb.nodesource.com/setup_26.x -o /tmp/nodesource-setup.sh
+  sudo bash /tmp/nodesource-setup.sh
+  sudo apt-get update && sudo apt-get install -y gh nodejs
+  curl -fsSL https://aka.ms/InstallAzureCLIDeb -o /tmp/azure-cli-install.sh
+  sudo bash /tmp/azure-cli-install.sh
+  bazelisk --version; gh --version; node --version; az version
+  ```
 
 - [ ] Match the host tools the workers have {#d8 who=claude hosts=linux}
 
-  A Linux CI step's tests run on the workers with the host tools as the agent resolved them (`_RUNTIME_TOOLS` in `tools/test-sandbox/repositories.bzl`), so every agent and worker must resolve them to the same paths. On 2026-11-19 `awk` was the one that differed (headcrash's agent resolved `gawk`, the workers had only `mawk`). Compare `readlink -f /usr/bin/awk` (and the rest of `_RUNTIME_TOOLS`) across all Linux hosts and make them agree. Since then the workers have `gawk` (diziet got it on 2026-12-08), and empiricist and zoologist resolve `awk` to `/usr/bin/gawk` while headcrash's agent was pinned to `mawk`. Install both on every Linux host so either resolved path exists everywhere: `sudo apt-get install -y gawk mawk`. If a tool path changes on an agent after a build, delete `/mnt/ssd/bazel/output_base` (the host-tool snapshot is cached there).
+  Tests use the host tool paths resolved by the agent (`_RUNTIME_TOOLS` in `tools/test-sandbox/repositories.bzl`). Ensure both historical awk paths exist before any build creates a tool snapshot. Do not delete or bypass Bazel caches to mask a differing tool path; correct the tool installation and undeclared inputs if a stale snapshot is found.
+
+  ```sh
+  sudo apt-get install -y gawk mawk
+  readlink -f /usr/bin/awk
+  ls -l /usr/bin/gawk /usr/bin/mawk
+  ```
+
+  From the laptop, compare the resolved paths on the reachable Linux fleet before starting jobs:
+
+  ```sh
+  for peer in headcrash empiricist zoologist <host>; do
+    ssh "$peer" 'hostname; readlink -f /usr/bin/awk; ls -l /usr/bin/gawk /usr/bin/mawk'
+  done
+  ```
+
+  Include diziet after O3 restores it. Compare other `_RUNTIME_TOOLS` the same way if a path differs.
+
+- [ ] Prepare the Linux checkout and disk tools {#d9 who=claude hosts=linux}
+
+  As `bduff`, create the public main checkout used by I11, J12–J14 and K10. In later commands `<checkout>` means `/home/bduff/mono-re`; refresh it before maintenance. Disk partitioning in F6 requires `parted` and `lvm2`; O11/O12 need `lsof` and `iostat` (`sysstat`). These are not guaranteed by the base package list.
+
+  ```sh
+  sudo apt-get install -y parted lvm2 lsof sysstat
+  test -d ~/mono-re/.git || git clone --depth 1 --branch main https://github.com/spinyfin/mono.git ~/mono-re
+  git -C ~/mono-re pull --ff-only
+  git -C ~/mono-re log -1 --format='%h %s'
+  command -v parted; command -v lvcreate
+  ```
+
+  Prepare the agent-owned main checkout used by J16 as well; do not depend on the agent being able to traverse bduff's home. GitHub is public over HTTPS, so this does not require H5–H8 yet.
+
+  ```sh
+  sudo -u buildkite-agent -H bash -c 'test -d ~/mono-gate/.git || git clone --depth 1 --branch main https://github.com/spinyfin/mono.git ~/mono-gate; git -C ~/mono-gate pull --ff-only; git -C ~/mono-gate log -1 --format="%h %s"'
+  ```
 
 ## E. Tailscale
 
@@ -535,11 +790,21 @@ The fleet runs the Homebrew daemon, not the Mac app, so the tunnel is up before 
 
 - [ ] Install `tailscaled` {#e5 who=claude hosts=linux}
 
-  `curl -fsSL https://tailscale.com/install.sh | sh`.
+  ```sh
+  command -v tailscale >/dev/null || { curl -fsSL https://tailscale.com/install.sh -o /tmp/tailscale-install.sh && sh /tmp/tailscale-install.sh; }
+  tailscale version
+  systemctl is-active tailscaled
+  ```
 
 - [ ] Join the tailnet {#e6 who=browser hosts=linux}
 
-  `sudo tailscale up --hostname=<host> --operator=bduff`, then approve the URL.
+  Run on the host, then approve the printed URL in the laptop browser. Repeating with the same options retains the joined node.
+
+  ```sh
+  sudo tailscale up --hostname=<host> --operator=bduff
+  tailscale ip -4
+  tailscale status
+  ```
 
 ### Both
 
@@ -577,7 +842,21 @@ CI hard-codes `/Volumes/ssd/bazel/{disk_cache,repo_cache}` and `/private/var/tmp
 | Internal disk < 450 GB, no external SSD (M6 minis)       | APFS volume in the internal container, 40 GB quota  | external disk `/Volumes/build-storage/ci-output-bases`, symlinked      | F1, F4 |
 | External SSD for the caches (anaplian, skaffen, zakalwe) | the external SSD, named `ssd`                       | internal, or on the SSD where the internal disk is too small (zakalwe) | F3, F4 |
 
-- [ ] Create the internal volume named `ssd` {#f1 who=claude hosts=mac}
+- [ ] An external SSD must mount with no user logged in, and must not be in `/etc/fstab` {#f3 who=laptop hosts=m6-mini,m4-mini}
+
+  (needs your password). An external volume that mounts at login belongs to the login session; on skaffen a `configd` restart briefly left no logged-in user and macOS unmounted `/Volumes/ssd`, and every job then failed with `/Volumes/ssd (Permission denied)`. A volume listed in `/etc/fstab` does not get its mount point recreated after a restart (skaffen and zakalwe came back without the SSD on 2026-11-22).
+
+  ```sh
+  sudo defaults write /Library/Preferences/SystemConfiguration/autodiskmount AutomountDisksWithoutUserLogin -bool true
+  sudo touch /etc/fstab
+  sudo sed -i '' -e '\|/Volumes/ssd|d' -e '\|/Volumes/build-storage|d' /etc/fstab
+  defaults read /Library/Preferences/SystemConfiguration/autodiskmount AutomountDisksWithoutUserLogin
+  cat /etc/fstab
+  ```
+
+  Applies to every external disk: `/Volumes/ssd` and `/Volumes/build-storage`. After any restart check `mount | grep /Volumes/` before trusting the host.
+
+- [ ] Create the internal volume named `ssd` {#f1 who=claude hosts=mac-studio,m6-mini}
 
   CI sizes its disk cache to a share of whatever volume it finds, and `df` reports the quota as the volume size.
 
@@ -585,12 +864,83 @@ CI hard-codes `/Volumes/ssd/bazel/{disk_cache,repo_cache}` and `/private/var/tmp
   DISK=$(diskutil info -plist / | plutil -extract ParentWholeDisk raw -)
   GB=$(( $(diskutil info -plist / | plutil -extract APFSContainerSize raw -) / 1000000000 ))
   Q=40; [ "$GB" -ge 450 ] && Q=100
-  sudo diskutil apfs addVolume $DISK APFS ssd -quota "$Q"g
+  mount | grep -q ' on /Volumes/ssd (' || sudo diskutil apfs addVolume $DISK APFS ssd -quota "$Q"g
   sudo chown brianduff:staff /Volumes/ssd
   sudo mdutil -i off /Volumes/ssd
   ```
 
   Expect a 37Gi volume (`Capacity Quota: 40000000000 B`) on a 228 GB mini, 93Gi on a larger disk.
+
+  ```sh
+  diskutil info /Volumes/ssd | grep -E 'Volume Name|Capacity Quota|File System Personality'
+  ```
+
+- [ ] Prepare the external `ssd` cache volume {#f9 who=laptop hosts=m4-mini}
+
+  On the Mac over `ssh -t`, inspect `diskutil list external physical` and select the dedicated cache disk. **Erasing a disk destroys its contents:** only use an empty/new disk verified by identifier and capacity. An existing correctly mounted `ssd` is retained. Never create an internal `ssd` volume on these hosts (F1 is for Studios and M6 minis).
+
+  ```sh
+  diskutil list external physical
+  diskutil info /Volumes/ssd
+  ```
+
+  If the dedicated disk has no filesystem yet, replace `/dev/diskN` below with that verified disk. The mount check makes a second run retain the volume.
+
+  ```sh
+  if ! mount | grep -q ' on /Volumes/ssd ('; then
+    diskutil eraseDisk APFS ssd GPT /dev/diskN || exit 1
+  fi
+  sudo chown brianduff:staff /Volumes/ssd
+  sudo mdutil -i off /Volumes/ssd
+  diskutil info /Volumes/ssd | grep -E 'Device Identifier|Volume Name|File System Personality|Disk Size'
+  ```
+
+- [ ] Format the external build disk and move the CI output bases onto it {#f4 who=laptop hosts=m6-mini,zakalwe}
+
+  Needed on any Mac whose internal disk cannot carry the output bases within the headroom target (the three M6 minis did this in December 2026; zakalwe uses `/Volumes/ssd/bazel/ci-output-bases`). The disk must be **case-insensitive APFS**: a case-sensitive output base breaks `mac-app-build` xctest bundle loading.
+
+  ```sh
+  BUILD_VOLUME=/Volumes/build-storage
+  [ "$(scutil --get LocalHostName)" != zakalwe ] || BUILD_VOLUME=/Volumes/ssd
+  diskutil list external physical          # find the disk identifier
+  # M6 only, verified empty disk; retain an existing mounted build-storage volume.
+  if [ "$BUILD_VOLUME" = /Volumes/build-storage ] && ! mount | grep -q ' on /Volumes/build-storage ('; then
+    diskutil eraseDisk APFS build-storage GPT /dev/diskN || exit 1
+  fi
+  diskutil info "$BUILD_VOLUME" | grep Personality   # must read plain APFS
+  sudo mdutil -i off "$BUILD_VOLUME"
+  ```
+
+  On a new host with no output bases yet, create the target and the symlink directly:
+
+  ```sh
+  BUILD_VOLUME=/Volumes/build-storage
+  [ "$(scutil --get LocalHostName)" != zakalwe ] || BUILD_VOLUME=/Volumes/ssd
+  mount | grep -q " on $BUILD_VOLUME (" || { echo "Expected build volume is not mounted"; exit 1; }
+  sudo mkdir -p "$BUILD_VOLUME/ci-output-bases" && sudo chown brianduff:staff "$BUILD_VOLUME/ci-output-bases"
+  if [ ! -L /private/var/tmp/bazel_darwin_ci_output_base ]; then
+    if [ -d /private/var/tmp/bazel_darwin_ci_output_base ]; then
+      rmdir /private/var/tmp/bazel_darwin_ci_output_base || exit 1
+    fi
+    ln -s "$BUILD_VOLUME/ci-output-bases" /private/var/tmp/bazel_darwin_ci_output_base
+  fi
+  chown -h brianduff:staff /private/var/tmp/bazel_darwin_ci_output_base
+  stat -f '%u %Su' /private/var/tmp/bazel_darwin_ci_output_base   # must be 501 brianduff
+  touch "$BUILD_VOLUME/.metadata_never_index"
+  ```
+
+  The symlink itself must be owned by `brianduff`. One made with `sudo ln -s` is owned by root, and every Bazel job then fails with `error: 13 Permission denied` (2026-12-08); repair with `sudo chown -h brianduff:staff /private/var/tmp/bazel_darwin_ci_output_base`.
+
+  On a host that already has output bases, follow the copy-and-verify migration in `disk-budget.md`, "Close the shortfalls", with every Bazel server stopped. Compare with `rsync -rlptDnciO --delete` (itemized, no owner/group), as that document does; a plain `diff -qr` follows dangling Bazel convenience symlinks and exits 2 (`diff -qr --no-dereference` was used by hand on the first hosts). Output bases contain read-only files: `chmod -R u+w` the old copy before deleting it. Before resuming agents, run the local `//tools/boss/app-macos/...` test gate from that document. A disconnected disk must stop builds; do not recreate the mount point on the internal disk.
+
+  F2 runs after this step: its `.metadata_never_index` file would otherwise make `rmdir` fail. The commands select the existing F9 `/Volumes/ssd` on zakalwe and never erase or rename that cache disk.
+
+  ```sh
+  readlink /private/var/tmp/bazel_darwin_ci_output_base
+  df -h /private/var/tmp/bazel_darwin_ci_output_base
+  ```
+
+  The link must point to the target selected above; an already-existing link to a different disk is not success.
 
 - [ ] Create the cache directories and index markers {#f2 who=claude hosts=mac}
 
@@ -600,43 +950,6 @@ CI hard-codes `/Volumes/ssd/bazel/{disk_cache,repo_cache}` and `/private/var/tmp
   touch /Volumes/ssd/.metadata_never_index ~/Library/Caches/bazel/.metadata_never_index /private/var/tmp/bazel_darwin_ci_output_base/.metadata_never_index
   ```
 
-- [ ] An external SSD must mount with no user logged in, and must not be in `/etc/fstab` {#f3 who=laptop hosts=mac}
-
-  (needs your password). An external volume that mounts at login belongs to the login session; on skaffen a `configd` restart briefly left no logged-in user and macOS unmounted `/Volumes/ssd`, and every job then failed with `/Volumes/ssd (Permission denied)`. A volume listed in `/etc/fstab` does not get its mount point recreated after a restart (skaffen and zakalwe came back without the SSD on 2026-11-22).
-
-  ```sh
-  sudo defaults write /Library/Preferences/SystemConfiguration/autodiskmount AutomountDisksWithoutUserLogin -bool true
-  sudo sed -i '' '\|/Volumes/ssd|d' /etc/fstab
-  ```
-
-  Applies to every external disk: `/Volumes/ssd` and `/Volumes/build-storage`. After any restart check `mount | grep /Volumes/` before trusting the host.
-
-- [ ] Format the external build disk and move the CI output bases onto it {#f4 who=laptop hosts=mac}
-
-  Needed on any Mac whose internal disk cannot carry the output bases within the headroom target (the three M6 minis did this in December 2026; zakalwe uses `/Volumes/ssd/bazel/ci-output-bases`). The disk must be **case-insensitive APFS**: a case-sensitive output base breaks `mac-app-build` xctest bundle loading.
-
-  ```sh
-  diskutil list external physical          # find the disk identifier
-  diskutil eraseDisk APFS build-storage GPT /dev/diskN   # APFS, not APFSX (case-sensitive)
-  diskutil info /Volumes/build-storage | grep Personality   # must read plain APFS
-  sudo mdutil -i off /Volumes/build-storage
-  ```
-
-  On a new host with no output bases yet, create the target and the symlink directly:
-
-  ```sh
-  sudo mkdir -p /Volumes/build-storage/ci-output-bases && sudo chown brianduff:staff /Volumes/build-storage/ci-output-bases
-  rmdir /private/var/tmp/bazel_darwin_ci_output_base 2>/dev/null || true
-  ln -s /Volumes/build-storage/ci-output-bases /private/var/tmp/bazel_darwin_ci_output_base
-  chown -h brianduff:staff /private/var/tmp/bazel_darwin_ci_output_base
-  stat -f '%u %Su' /private/var/tmp/bazel_darwin_ci_output_base   # must be 501 brianduff
-  touch /Volumes/build-storage/.metadata_never_index
-  ```
-
-  The symlink itself must be owned by `brianduff`. One made with `sudo ln -s` is owned by root, and every Bazel job then fails with `error: 13 Permission denied` (2026-12-08); repair with `sudo chown -h brianduff:staff /private/var/tmp/bazel_darwin_ci_output_base`.
-
-  On a host that already has output bases, follow the copy-and-verify migration in `disk-budget.md`, "Close the shortfalls", with every Bazel server stopped. Compare with `rsync -rlptDnciO --delete` (itemized, no owner/group), as that document does; a plain `diff -qr` follows dangling Bazel convenience symlinks and exits 2 (`diff -qr --no-dereference` was used by hand on the first hosts). Output bases contain read-only files: `chmod -R u+w` the old copy before deleting it. Before resuming agents, run the local `//tools/boss/app-macos/...` test gate from that document. A disconnected disk must stop builds; do not recreate the mount point on the internal disk.
-
 - [ ] Watch for privacy prompts on the external disk {#f5 who=screen-sharing hosts=mac}
 
   A removable-volume privacy prompt that nobody answers blocks filesystem calls in the kernel while SSH still answers. On the three Macs with `/Volumes/build-storage`, prompts naming `nativelink` appeared after the output bases moved (2026-12-09), and are suspected in git-fetch stalls there; zakalwe's `/Volumes/ssd` has not prompted. Keep Screen Sharing open through the first jobs and answer **Allow** for the process named. How to pre-grant this durably is still open (see J5 and I7).
@@ -645,30 +958,109 @@ CI hard-codes `/Volumes/ssd/bazel/{disk_cache,repo_cache}` and `/private/var/tmp
 
 - [ ] `/mnt/ssd` for the agent's Bazel directories {#f6 who=claude hosts=linux}
 
-  `.ci.linux.startup.bazelrc` and `.ci.bazelrc` hard-code `/mnt/ssd/bazel`. On a second internal SSD: one GPT partition, ext4 with no root reservation. Without a second disk (headcrash), a logical volume on the boot disk. Always `nofail`, so a missing disk cannot drop an unattended boot into an emergency shell.
+  I8 has created `buildkite-agent`. Choose a second internal SSD or an LVM volume on the boot disk. Use ext4 with no root reservation and `nofail`; do not put worker writes on USB. Inspect the device and capacity first. Formatting is only for a verified empty partition/LV; an existing filesystem must be retained.
 
   ```sh
-  # Second disk (DISK=/dev/disk/by-id/..., checked empty with wipefs -n and smartctl -H first)
-  sudo parted -s $DISK mklabel gpt mkpart ssd ext4 1MiB 100%
-  sudo udevadm settle; sudo mkfs.ext4 -L ssd -m 0 $DISK-part1
-  # or, on the boot disk's volume group: sudo lvcreate -y -L 600G -n ssd ubuntu-vg; sudo mkfs.ext4 -q -L ssd /dev/ubuntu-vg/ssd
+  lsblk -o NAME,SIZE,TYPE,TRAN,FSTYPE,LABEL,MOUNTPOINT,MODEL
+  sudo pvs; sudo vgs; sudo lvs
+  ```
+
+  For a new empty second disk, replace the persistent by-id path. A repeat run detects the existing partition and does not repartition it:
+
+  ```sh
+  DISK='/dev/disk/by-id/<verified-empty-internal-disk>'
+  sudo wipefs -n "$DISK"; sudo smartctl -H "$DISK"
+  if [ ! -b "$DISK-part1" ]; then
+    test -z "$(sudo wipefs -n --noheadings -o TYPE "$DISK")" || { echo 'Disk has signatures; inspect it'; exit 1; }
+    sudo parted -s "$DISK" mklabel gpt mkpart ssd ext4 1MiB 100%
+    sudo udevadm settle
+  fi
+  ```
+
+  Alternatively, with enough free space in the boot disk's volume group, create the LV once (choose its GiB size before running):
+
+  ```sh
+  sudo lvs /dev/ubuntu-vg/ssd >/dev/null 2>&1 || sudo lvcreate -y -L <GiB>G -n ssd ubuntu-vg
+  sudo lvs /dev/ubuntu-vg/ssd
+  ```
+
+  For either choice, set `PART` to the verified partition or LV. This refuses to reformat an existing non-ext4 filesystem and replaces this mount's fstab entry instead of appending duplicates:
+
+  ```sh
+  PART='<absolute-partition-or-LV-path>'
+  TYPE=$(sudo blkid -s TYPE -o value "$PART")
+  if [ -z "$TYPE" ]; then
+    test -z "$(sudo wipefs -n --noheadings -o TYPE "$PART")" || exit 1
+    sudo mkfs.ext4 -L ssd -m 0 "$PART" || exit 1
+  elif [ "$TYPE" != ext4 ]; then
+    echo 'Existing non-ext4 filesystem: inspect before proceeding'; exit 1
+  fi
+  UUID=$(sudo blkid -s UUID -o value "$PART")
   sudo mkdir -p /mnt/ssd
-  echo "UUID=$(sudo blkid -s UUID -o value <partition-or-lv>) /mnt/ssd ext4 defaults,nofail 0 2" | sudo tee -a /etc/fstab
-  sudo systemctl daemon-reload && sudo mount /mnt/ssd
-  sudo mkdir -p /mnt/ssd/bazel && sudo chown buildkite-agent:buildkite-agent /mnt/ssd/bazel   # after I8 creates the user
+  UUID="$UUID" sudo --preserve-env=UUID python3 - <<'PY'
+  import os
+  from pathlib import Path
+  uuid = os.environ['UUID']
+  assert uuid
+  p = Path('/etc/fstab')
+  lines = [line for line in p.read_text().splitlines() if line.lstrip().startswith('#') or len(line.split()) < 2 or line.split()[1] != '/mnt/ssd']
+  p.write_text('\n'.join(lines + [f'UUID={uuid} /mnt/ssd ext4 defaults,nofail 0 2']) + '\n')
+  PY
+  sudo systemctl daemon-reload
+  mountpoint -q /mnt/ssd || sudo mount /mnt/ssd
+  test "$(findmnt -n -o UUID /mnt/ssd)" = "$UUID" || { echo 'Wrong mounted filesystem'; exit 1; }
+  sudo install -d -o buildkite-agent -g buildkite-agent /mnt/ssd/bazel
+  findmnt /mnt/ssd
+  ls -ld /mnt/ssd/bazel
   ```
 
 - [ ] A directory for the worker's store {#f7 who=claude hosts=linux}
 
-  The worker runs as `bduff`, so its store must be somewhere `bduff` can write. On the older workers it is `~/nativelink/worker-v1.8` on the boot disk; on headcrash it is `/mnt/ssd/nativelink-linux-worker/v1.8`. A store with a 150 GB cap takes about twice that on disk (executable copies are not counted). Pick the disk with room and record the path; it goes into `hosts.json` (J).
+  The worker runs as `bduff`. Choose a disk with room for roughly twice the content cap (executable copies are not counted). Use the F6 SSD path below, or replace it with `/home/bduff/nativelink/worker-v1.8` for an adequately sized boot disk. Record this same absolute path in J13.
 
   ```sh
-  sudo install -d -o bduff -g bduff /mnt/ssd/nativelink-linux-worker
+  DATA='/mnt/ssd/nativelink-linux-worker/v1.8'
+  mountpoint -q /mnt/ssd || exit 1
+  sudo install -d -o bduff -g bduff "$DATA"
+  sudo -u bduff test -w "$DATA" && echo WORKER_STORE_WRITABLE
+  ls -ld "$DATA"
+  df -h "$DATA"
   ```
+
+  For a boot-disk path, omit the `/mnt/ssd` mount check; do not create an SSD mount-point directory on the boot filesystem when the expected disk is absent.
 
 - [ ] Move the Buildkite agent's cache off `/` {#f8 who=claude hosts=linux}
 
-  When the root filesystem is small: on headcrash `/var/lib/buildkite-agent/.cache` reached 28 GB within hours on a 98 GB root and is now a symlink to `/mnt/ssd/buildkite-agent-home/cache`.
+  On a small root filesystem, put the agent cache on F6's mounted SSD before the agent starts. I8 has created its home and kept the service masked. This preserves an existing cache; a repeat run verifies the symlink. Do not run while any agent/Bazel process uses the cache.
+
+  ```sh
+  mountpoint -q /mnt/ssd || exit 1
+  sudo python3 - <<'PY'
+  from pathlib import Path
+  import os, pwd, shutil
+  user = pwd.getpwnam('buildkite-agent')
+  source = Path(user.pw_dir) / '.cache'
+  target = Path('/mnt/ssd/buildkite-agent-home/cache')
+  if source.is_symlink():
+      assert source.resolve() == target, 'unexpected cache symlink'
+  else:
+      assert not target.exists(), 'existing target: inspect before migrating'
+      target.parent.mkdir(parents=True, exist_ok=True)
+      if source.exists():
+          shutil.copytree(source, target, symlinks=True)
+          source.rename(source.with_name('.cache.before-ssd'))
+      else:
+          target.mkdir()
+      shutil.chown(target.parent, user=user.pw_uid, group=user.pw_gid)
+      for path in [target, *target.rglob('*')]:
+          os.chown(path, user.pw_uid, user.pw_gid, follow_symlinks=False)
+      source.symlink_to(target)
+  print(source, '->', source.resolve())
+  PY
+  sudo -u buildkite-agent test -w /mnt/ssd/buildkite-agent-home/cache && echo CACHE_WRITABLE
+  ```
+
+  Keep `.cache.before-ssd` until the smoke build succeeds; its presence is intentional recovery space, not an active cache.
 
 ## G. Xcode (macOS)
 
@@ -702,7 +1094,12 @@ Copied from a fleet Mac rather than downloaded: identical bundles at the exact p
 
 - [ ] Install the iOS 26.5 simulator runtime {#g3 who=claude hosts=mac}
 
-  `env DEVELOPER_DIR=/Applications/Xcode-26.5.0.app/Contents/Developer xcodebuild -downloadPlatform iOS` (23F77, about 8 GB). Skip on a 228 GB Mac unless a pipeline needs it: on zakalwe a simulator runtime was one of the consumers that filled the disk.
+  Skip on a 228 GB Mac unless a pipeline needs the runtime. With the selected Xcode from G2, download the iOS runtime (23F77, about 8 GB) and list installed runtimes:
+
+  ```sh
+  env DEVELOPER_DIR=/Applications/Xcode-26.5.0.app/Contents/Developer xcodebuild -downloadPlatform iOS
+  env DEVELOPER_DIR=/Applications/Xcode-26.5.0.app/Contents/Developer xcrun simctl list runtimes
+  ```
 
 ## H. GitHub access
 
@@ -713,7 +1110,7 @@ Buildkite checks out over SSH as you, and release steps push tags with the same 
 - [ ] Generate the host key {#h1 who=claude hosts=mac}
 
   ```sh
-  ssh-keygen -t ed25519 -N '' -C "brianduff@<host>" -f ~/.ssh/id_ed25519
+  test -f ~/.ssh/id_ed25519 || ssh-keygen -t ed25519 -N '' -C "brianduff@<host>" -f ~/.ssh/id_ed25519
   ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts
   ```
 
@@ -740,23 +1137,37 @@ Buildkite checks out over SSH as you, and release steps push tags with the same 
 
 - [ ] Generate the agent's key {#h5 who=claude hosts=linux}
 
-  As `buildkite-agent` (after I8):
+  As `buildkite-agent` (created by I8, now in section D):
 
   ```sh
-  sudo -u buildkite-agent -H bash -c 'mkdir -p -m 700 ~/.ssh && ssh-keygen -q -t ed25519 -N "" -C "buildkite-agent@<host>" -f ~/.ssh/id_ed25519 && ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts 2>/dev/null; cat ~/.ssh/id_ed25519.pub'
+  sudo -u buildkite-agent -H bash -c 'mkdir -p -m 700 ~/.ssh && { test -f ~/.ssh/id_ed25519 || ssh-keygen -q -t ed25519 -N "" -C "buildkite-agent@<host>" -f ~/.ssh/id_ed25519; } && ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts 2>/dev/null; cat ~/.ssh/id_ed25519.pub'
   ```
 
 - [ ] Add it to your GitHub account {#h6 who=laptop hosts=linux}
 
-  `ssh <host> 'sudo cat /var/lib/buildkite-agent/.ssh/id_ed25519.pub' | gh ssh-key add - --title "<host> buildkite-agent"`.
+  From the laptop with GitHub key-management access, add the H5 public key if it is not already registered. Repeating with the same key makes no change.
+
+  ```sh
+  ssh <host> 'sudo cat /var/lib/buildkite-agent/.ssh/id_ed25519.pub' > /tmp/ci-agent-key.pub
+  KEY=$(awk '{print $2}' /tmp/ci-agent-key.pub)
+  gh api --paginate /user/keys --jq '.[].key' | awk '{print $2}' | grep -qxF "$KEY" || gh ssh-key add /tmp/ci-agent-key.pub --title '<host> buildkite-agent'
+  ssh-keygen -lf /tmp/ci-agent-key.pub
+  ```
 
 - [ ] Verify {#h7 who=claude hosts=linux}
 
-  `sudo -u buildkite-agent -H git ls-remote git@github.com:spinyfin/mono.git HEAD`.
+  ```sh
+  sudo -u buildkite-agent -H git ls-remote git@github.com:spinyfin/mono.git HEAD
+  ```
 
 - [ ] Sign `gh` in as the agent user {#h8 who=laptop hosts=linux}
 
-  (works over SSH on Linux: the token is a file): `ssh -t <host> 'sudo -u buildkite-agent -H gh auth login -h github.com -p ssh --skip-ssh-key -w'`.
+  From the laptop, sign in as the agent only if it has no valid login. Linux stores the token in the agent's home; it does not need a GUI keychain.
+
+  ```sh
+  ssh -t <host> 'sudo -u buildkite-agent -H gh auth status || sudo -u buildkite-agent -H gh auth login -h github.com -p ssh --skip-ssh-key -w'
+  ssh <host> 'sudo -u buildkite-agent -H gh auth status'
+  ```
 
 ## I. Buildkite agents
 
@@ -774,7 +1185,16 @@ Start every new host's `bazel-any` agents on `queue=bazel-any-test`, smoke-test,
 
 - [ ] Create an agent token for `<host>` {#i1 who=laptop hosts=mac}
 
-  Written to `~/.buildkite-agent-token` on the host as above.
+  In Buildkite's Agents › Default cluster › Agent Tokens UI, obtain the per-host token (description `<host> (Mac OS)` or `<host> (Linux)`). On the laptop, paste it at the hidden prompt; do not print it. Repeating this replaces only the staging file. I2/I10 consumes it.
+
+  ```sh
+  python3 - <<'PY'
+  import getpass, subprocess
+  token = getpass.getpass('Buildkite token for <host>: ')
+  assert token and '\n' not in token
+  subprocess.run(['ssh', '<host>', 'umask 077; cat > ~/.buildkite-agent-token; test -s ~/.buildkite-agent-token && echo TOKEN_STAGED'], input=token + '\n', text=True, check=True)
+  PY
+  ```
 
 - [ ] Write the two agent configs {#i2 who=claude hosts=mac}
 
@@ -782,23 +1202,30 @@ Start every new host's `bazel-any` agents on `queue=bazel-any-test`, smoke-test,
 
   ```sh
   D=/opt/homebrew/etc/buildkite-agent
-  T=$(cat ~/.buildkite-agent-token)
+  if [ -s ~/.buildkite-agent-token ]; then T=$(cat ~/.buildkite-agent-token); else T=$(sed -n 's/^token="\(.*\)"$/\1/p' /opt/homebrew/etc/buildkite-agent/buildkite-agent.cfg); fi
+  [ -n "$T" ] || { echo "Complete I1 first"; exit 1; }
   mkdir -p $D/hooks /opt/homebrew/var/buildkite-agent/builds /opt/homebrew/var/buildkite-agent/plugins /opt/homebrew/var/log
   touch /opt/homebrew/var/buildkite-agent/builds/.metadata_never_index
   cat > $D/buildkite-agent.cfg <<EOF
   token="$T"
   name="<host>-%spawn"
-  spawn=2
+  spawn=$(case "$(sysctl -n hw.model)" in Mac17,14) echo 4;; *) echo 2;; esac)
   tags="queue=macos-arm64,os=darwin,arch=arm64"
   build-path="/opt/homebrew/var/buildkite-agent/builds"
   hooks-path="/opt/homebrew/etc/buildkite-agent/hooks"
   plugins-path="/opt/homebrew/var/buildkite-agent/plugins"
   EOF
-  sed -e 's/%spawn"/%spawn-any"/' -e 's/queue=macos-arm64/queue=bazel-any-test/' $D/buildkite-agent.cfg > $D/buildkite-agent-bazel-any.cfg
-  chmod 600 $D/*.cfg; rm ~/.buildkite-agent-token
+  sed -e 's/%spawn"/%spawn-any"/' -e 's/^spawn=.*/spawn=2/' -e 's/queue=macos-arm64/queue=bazel-any-test/' $D/buildkite-agent.cfg > $D/buildkite-agent-bazel-any.cfg
+  chmod 600 $D/*.cfg; rm -f ~/.buildkite-agent-token
   ```
 
-  On a Mac Studio set `spawn=4` in `buildkite-agent.cfg`.
+  The command sets four macOS agents on Mac Studios and two elsewhere; the test queue always has two. Verify without printing the token:
+
+  ```sh
+  grep -E '^(name|spawn|tags)=' /opt/homebrew/etc/buildkite-agent/*.cfg
+  ```
+
+  Repeat configuration only while the agent is stopped; it deliberately returns the new agent to the test queue. Do not run with shell tracing enabled: the token must remain secret.
 
 - [ ] Write the environment hook {#i3 who=claude hosts=mac}
 
@@ -817,62 +1244,57 @@ Start every new host's `bazel-any` agents on `queue=bazel-any-test`, smoke-test,
 
   The `pre-checkout` and `pre-command` hooks are installed by the volume probe (K5).
 
+  ```sh
+  cat /opt/homebrew/etc/buildkite-agent/hooks/environment
+  ```
+
 - [ ] Write the two LaunchAgents {#i4 who=claude hosts=mac}
 
-  `~/Library/LaunchAgents/homebrew.mxcl.buildkite-agent@3.plist` and `…@3-bazel-any.plist`, each running `/opt/homebrew/bin/buildkite-agent start --config /opt/homebrew/etc/buildkite-agent/buildkite-agent[-bazel-any].cfg`, with `PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`, `ProcessType Interactive`, `RunAtLoad`, `KeepAlive {SuccessfulExit false}`, logs in `/opt/homebrew/var/log/buildkite-agent[-bazel-any].log`. Copy from a fleet Mac and `plutil -lint`. Do not run `brew services start buildkite-agent@3`; it rewrites the first plist. Both load at the next login whatever step you are on: if the Mac restarts before I6, `launchctl bootout` the jobs that should not run yet.
-
-- [ ] Smoke-test on `bazel-any-test` {#i5 who=claude hosts=mac}
-
-  Create the build through the API (`bk build create` waits for a terminal and hangs in an agent session).
+  Stage two LaunchAgents outside `~/Library/LaunchAgents`, so a reboot cannot start CI before J, K and M finish. I5/I6 install and load them later. Do not use `brew services start buildkite-agent@3`, which rewrites the first plist.
 
   ```sh
-  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/homebrew.mxcl.buildkite-agent@3-bazel-any.plist
-  # Laptop
-  bk api -X POST /pipelines/mono/builds -d '{"commit":"HEAD","branch":"main","message":"smoke: <host>","env":{"BUILDKITE_ANY_QUEUE":"bazel-any-test"}}' | jq -r '[.number,.state,.web_url] | @tsv'
+  python3 - <<'PY'
+  from pathlib import Path
+  import plistlib
+  stage = Path.home() / 'buildkite-staged'
+  stage.mkdir(exist_ok=True)
+  for suffix in ('', '-bazel-any'):
+      label = 'homebrew.mxcl.buildkite-agent@3' + suffix
+      job = dict(Label=label, ProgramArguments=['/opt/homebrew/bin/buildkite-agent', 'start', '--config', '/opt/homebrew/etc/buildkite-agent/buildkite-agent' + suffix + '.cfg'], EnvironmentVariables={'PATH': '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'}, ProcessType='Interactive', RunAtLoad=True, KeepAlive={'SuccessfulExit': False}, StandardOutPath='/opt/homebrew/var/log/buildkite-agent' + suffix + '.log', StandardErrorPath='/opt/homebrew/var/log/buildkite-agent' + suffix + '.log')
+      path = stage / (label + '.plist')
+      path.write_bytes(plistlib.dumps(job))
+      print(path, job['ProgramArguments'])
+  PY
+  plutil -lint ~/buildkite-staged/*.plist
   ```
-
-  Expect `bazel-build-test` and `checks` green on `<host>-N-any` with no "building locally" annotation. Keep Screen Sharing open on the first job: answer any privacy prompt naming `buildkite-agent` (I7).
-
-- [ ] Go live on both queues {#i6 who=claude hosts=mac}
-
-  While the test agents are idle:
-
-  ```sh
-  sed -i '' 's/queue=bazel-any-test/queue=bazel-any/' /opt/homebrew/etc/buildkite-agent/buildkite-agent-bazel-any.cfg
-  launchctl kickstart -k gui/$(id -u)/homebrew.mxcl.buildkite-agent@3-bazel-any
-  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/homebrew.mxcl.buildkite-agent@3.plist
-  ```
-
-  The first `mac-app-build` on `<host>-1`/`-2` is the only check the `macos-arm64` agents get; watch it.
-
-- [ ] Full Disk Access for `buildkite-agent`, only if a prompt names it {#i7 who=screen-sharing hosts=mac}
-
-  Not part of the baseline. On 2026-12-08 Full Disk Access was granted to `buildkite-agent` while chasing job failures on the external-disk Macs; the real cause turned out to be the root-owned output-base symlink (F4), so the grant is probably unnecessary. If a privacy prompt does name `buildkite-agent`: System Settings › Privacy & Security › **Full Disk Access** › **+**, ⌘⇧G, the path the prompt names. The grant is tied to the versioned Homebrew Cellar path (`/opt/homebrew/Cellar/buildkite-agent@3/<version>/bin/buildkite-agent`), so it stops applying after `brew upgrade buildkite-agent@3` (N3). Full Disk Access has not reliably prevented removable-volume prompts on its own (README, "Mac worker volume stalls"); the volume probe (K5) is the safety net.
 
 ### Linux
 
-- [ ] Install buildkite-agent 3.127.1 and hold it {#i8 who=claude hosts=linux}
-
-  ```sh
-  curl -fsSL https://keys.openpgp.org/vks/v1/by-fingerprint/32A37959C2FA5C3C99EFBC32A79206696452D198 | sudo gpg --dearmor -o /usr/share/keyrings/buildkite-agent-archive-keyring.gpg
-  echo "deb [signed-by=/usr/share/keyrings/buildkite-agent-archive-keyring.gpg] https://apt.buildkite.com/buildkite-agent stable main" | sudo tee /etc/apt/sources.list.d/buildkite-agent.list
-  sudo apt-get update && sudo apt-get install -y buildkite-agent=3.127.1-12577 && sudo apt-mark hold buildkite-agent
-  ```
-
 - [ ] Create an agent token {#i9 who=laptop hosts=linux}
 
-  As above, description `<host> (Linux)`.
-
-- [ ] Write the agent config and environment hook {#i10 who=claude hosts=linux}
-
-  `spawn` by RAM (a rustc can peak at 2–3 GB).
+  In Buildkite's Agents › Default cluster › Agent Tokens UI, obtain the per-host token (description `<host> (Mac OS)` or `<host> (Linux)`). On the laptop, paste it at the hidden prompt; do not print it. Repeating this replaces only the staging file. I2/I10 consumes it.
 
   ```sh
-  T=$(cat ~/.buildkite-agent-token)
+  python3 - <<'PY'
+  import getpass, subprocess
+  token = getpass.getpass('Buildkite token for <host>: ')
+  assert token and '\n' not in token
+  subprocess.run(['ssh', '<host>', 'umask 077; cat > ~/.buildkite-agent-token; test -s ~/.buildkite-agent-token && echo TOKEN_STAGED'], input=token + '\n', text=True, check=True)
+  PY
+  ```
+
+- [ ] Write the agent config and environment hook {#i10 who=laptop hosts=linux}
+
+  Replace `<agent-count>` with 1 or 2 from the I table, sized by RAM (a rustc can peak at 2–3 GB).
+
+  ```sh
+  sudo install -d -o buildkite-agent -g buildkite-agent /etc/buildkite-agent/hooks /var/lib/buildkite-agent/builds /var/lib/buildkite-agent/plugins
+  if [ -s ~/.buildkite-agent-token ]; then T=$(cat ~/.buildkite-agent-token); else T=$(sudo sed -n 's/^token="\(.*\)"$/\1/p' /etc/buildkite-agent/buildkite-agent.cfg); fi
+  [ -n "$T" ] || { echo "Complete I9 first"; exit 1; }
   sudo tee /etc/buildkite-agent/buildkite-agent.cfg >/dev/null <<EOF
   token="$T"
   name="<host>-%spawn"
-  spawn=2
+  spawn=<agent-count>
   tags="queue=bazel-any-test,os=linux,arch=amd64"
   tags-from-host=false
   build-path="/var/lib/buildkite-agent/builds"
@@ -886,35 +1308,52 @@ Start every new host's `bazel-any` agents on `queue=bazel-any-test`, smoke-test,
   EOF
   sudo chown buildkite-agent:buildkite-agent /etc/buildkite-agent/buildkite-agent.cfg /etc/buildkite-agent/hooks/environment
   sudo chmod 600 /etc/buildkite-agent/buildkite-agent.cfg; sudo chmod 755 /etc/buildkite-agent/hooks/environment
-  rm ~/.buildkite-agent-token
+  rm -f ~/.buildkite-agent-token
   ```
 
   Use `arch=amd64` (empiricist's agents historically registered the typo `arg=amd64`).
 
+  Before the first Linux smoke build, copy the existing active fleet's sandbox map from a reachable agent if that gate is enabled there. Run from the laptop (the source host may require its sudo password); this prints only the map, never a token. J15 adds the new worker after its reporter is healthy.
+
+  ```sh
+  ssh -t empiricist "sudo grep '^export CI_LINUX_SANDBOX_STATUS_URLS=' /etc/buildkite-agent/hooks/environment"
+  ```
+
+  If the source has no map, do not enable the gate for an incomplete subset of the fleet: retain the unset state until every active reporter is installed and verified as described in `.buildkite/linux-agents-runbook.md`. If it has a map, on the new host replace the placeholder with that complete JSON map:
+
+  ```sh
+  MAP='<active-worker-JSON-map>' sudo --preserve-env=MAP python3 - <<'PY'
+  import json, os, shlex
+  from pathlib import Path
+  value = json.loads(os.environ['MAP'])
+  assert isinstance(value, dict) and value
+  p = Path('/etc/buildkite-agent/hooks/environment')
+  lines = [x for x in p.read_text().splitlines() if not x.lstrip('# ').startswith(('export CI_LINUX_SANDBOX_STATUS_URLS=', 'CI_LINUX_SANDBOX_STATUS_URLS='))]
+  line = 'export CI_LINUX_SANDBOX_STATUS_URLS=' + shlex.quote(json.dumps(value, sort_keys=True))
+  p.write_text('\n'.join(lines + [line]) + '\n')
+  print(line)
+  PY
+  ```
+
+  ```sh
+  sudo grep -E '^(name|spawn|tags)=' /etc/buildkite-agent/buildkite-agent.cfg
+  ```
+
+  Repeat configuration only while the agent is stopped; it deliberately returns the new agent to the test queue. Do not run with shell tracing enabled: the token must remain secret.
+
 - [ ] Limit the agent's resources on a host that also runs a worker {#i11 who=claude hosts=linux}
 
-  A system drop-in keeps CI jobs from starving the worker (and, on headcrash, the hub). headcrash's is in the repo (`nativelink/headcrash-worker/host/buildkite-agent.service.d/50-coordinator.conf`: `MemoryHigh=16G`, `MemoryMax=20G`, `Nice=10`, `CPUWeight=20`, `IOWeight=20`). Use absolute limits sized so agent + worker + OS fit in RAM; percentages overcommit when summed.
+  Choose absolute limits so agent + worker + OS fit in RAM (headcrash uses 16G/20G; do not copy those limits to a NUC). The following writes only the coordinator drop-in, including commented or missing settings, without editing the repository template.
 
   ```sh
+  HIGH='<agent-soft-GiB>' MAX='<agent-hard-GiB>'
+  case "$HIGH:$MAX" in *[!0-9:]*|:*) echo 'Set both GiB values first'; exit 1;; esac
+  [ "$HIGH" -gt 0 ] && [ "$MAX" -ge "$HIGH" ] || exit 1
   sudo mkdir -p /etc/systemd/system/buildkite-agent.service.d
-  sudo install -m 644 <checkout>/tools/remote-execution/nativelink/headcrash-worker/host/buildkite-agent.service.d/50-coordinator.conf /etc/systemd/system/buildkite-agent.service.d/   # then edit the limits for this host
+  printf '[Service]\nMemoryHigh=%sG\nMemoryMax=%sG\nNice=10\nCPUWeight=20\nIOWeight=20\n' "$HIGH" "$MAX" | sudo tee /etc/systemd/system/buildkite-agent.service.d/50-coordinator.conf
   sudo systemctl daemon-reload
+  systemctl show buildkite-agent -p MemoryHigh -p MemoryMax -p Nice -p CPUWeight -p IOWeight
   ```
-
-- [ ] Start at boot and smoke-test {#i12 who=claude hosts=linux}
-
-  `buildkite-agent.service` is a system unit: it starts at boot with nobody logged in, and must stay that way (no lingering for `buildkite-agent`).
-
-  ```sh
-  sudo systemctl enable --now buildkite-agent
-  systemctl is-enabled buildkite-agent; systemctl is-active buildkite-agent
-  ```
-
-  Then the same API smoke build as I5 on `bazel-any-test`.
-
-- [ ] Go live {#i13 who=claude hosts=linux}
-
-  `sudo sed -i 's/queue=bazel-any-test/queue=bazel-any/' /etc/buildkite-agent/buildkite-agent.cfg && sudo systemctl restart buildkite-agent` while idle.
 
 ## J. NativeLink remote-execution worker
 
@@ -931,17 +1370,17 @@ Slots: start at the value for the host's class and raise only after a day of rea
 
 ### macOS
 
-- [ ] Fetch the signed worker from the latest release {#j1 who=claude hosts=mac}
+- [ ] Fetch the signed worker from the latest release {#j1 who=laptop hosts=mac}
 
-  Release artifacts are `nativelink-artifacts/<build>-<commit>/darwin-arm64.tar.gz` (+ `.sha256`) on the mono build that ran the "Roll out NativeLink" block (find it in Buildkite, or start one with `bk build create -p mono -b main -e NATIVELINK_RELEASE=1`). Do not copy a binary from another Mac by hand: the installer verifies the Developer ID signature and team. Stage on the internal disk and check the digest:
+  On the laptop, use the Buildkite build's Artifacts tab to download `nativelink-artifacts/<build>-<commit>/darwin-arm64.tar.gz` and its `.sha256` from an approved release build. This browser download uses laptop credentials; no `bk` installation or token is needed on the new Mac. Keep the original basenames together in `~/Downloads/nativelink-release`. Then:
 
   ```sh
-  mkdir -p ~/nativelink-stage && cd ~/nativelink-stage
-  # download darwin-arm64.tar.gz and its .sha256 from the release build (bk artifacts download ...), then
-  shasum -a 256 -c darwin-arm64.tar.gz.sha256 && tar -xzf darwin-arm64.tar.gz
+  ssh <host> 'mkdir -p ~/nativelink-download'
+  scp ~/Downloads/nativelink-release/darwin-arm64.tar.gz ~/Downloads/nativelink-release/darwin-arm64.tar.gz.sha256 <host>:nativelink-download/
+  ssh <host> 'cd ~/nativelink-download && shasum -a 256 -c darwin-arm64.tar.gz.sha256 && python3 ~/mono-re/tools/remote-execution/nativelink/release/bundle.py unpack darwin-arm64.tar.gz "$(cut -d " " -f1 darwin-arm64.tar.gz.sha256)" ~/nativelink-stage && cat ~/nativelink-stage/manifest.json'
   ```
 
-  (Guess: the exact `bk artifacts download` invocation and bundle layout were not exercised for a fresh host; the fleet received the signed binary through the rollout itself.)
+  The bundle unpacker checks every manifest entry and rejects a different release at an existing destination. Use a new staging directory for a different release. J2 verifies the Developer ID signature before installation.
 
 - [ ] Install the worker binary with the verifying installer {#j2 who=claude hosts=mac}
 
@@ -963,20 +1402,35 @@ Slots: start at the value for the host's class and raise only after a day of rea
 
 - [ ] Install the worker config and plist with this host's values {#j3 who=claude hosts=mac}
 
-  `worker-macos.json5` and `action-env.sh` are the same on every Mac; the plist carries what differs. The hub is `rbe.local` (worker traffic stays on the LAN, off Tailscale).
+  Run on the Mac. Choose slots and store cap from the J table and the writable data path from F. This parses the plist before replacing string values: a global text replacement of `WORKER_NAME` would also corrupt the `NL_WORKER_NAME` key. Save the same settings for the inventory PR in J8. Use only for initial setup while the worker is stopped; later changes go through N2.
 
   ```sh
-  RE=~/mono-re/tools/remote-execution/nativelink
-  cd ~/nativelink
-  install -m 644 $RE/worker-macos.json5 . && install -m 755 $RE/action-env.sh .
-  touch xcode-strict .metadata_never_index
-  P=~/Library/LaunchAgents/com.brianduff.nativelink.plist
-  sed -e "s#USER_HOME#$HOME#g" -e "s#WORKER_NAME#<host>#g" -e "s#HUB_HOST#rbe.local#g" $RE/com.brianduff.nativelink.plist > $P
-  /usr/libexec/PlistBuddy -c "Set :EnvironmentVariables:NL_WORKER_SLOTS <slots>" -c "Set :EnvironmentVariables:NL_WORKER_STORE_MAX_BYTES 40000000000" $P
-  plutil -lint $P && plutil -p $P | grep NL_
+  HOST='<host>' SLOTS='<slots>' CAP='<store-cap-bytes>' DATA='<absolute-worker-data-path>' python3 - <<'PY'
+  import json, os, plistlib, shutil
+  from pathlib import Path
+  home = Path.home()
+  source = home / 'mono-re/tools/remote-execution/nativelink'
+  dest = home / 'nativelink'
+  host = dict(name=os.environ['HOST'], platform='darwin-arm64', user='brianduff', home=str(home), hub_host='rbe.local', slots=int(os.environ['SLOTS']), store_cap=int(os.environ['CAP']), data=os.environ['DATA'], log_max_bytes=33554432, log_backups=8)
+  assert host['slots'] > 0 and host['store_cap'] > 0 and Path(host['data']).is_absolute()
+  def values(value):
+      if isinstance(value, dict): return {key: values(item) for key, item in value.items()}
+      if isinstance(value, list): return [values(item) for item in value]
+      return value.replace('USER_HOME', str(home)) if isinstance(value, str) else value
+  job = values(plistlib.loads((source / 'com.brianduff.nativelink.plist').read_bytes()))
+  job['EnvironmentVariables'].update(NL_WORKER_NAME=host['name'], NL_HUB_CLIENT_ADDRESS='rbe.local:50051', NL_HUB_WORKER_ADDRESS='rbe.local:50061', NL_WORKER_HOME=str(dest), NL_WORKER_DATA=host['data'], NL_WORKER_SLOTS=str(host['slots']), NL_WORKER_STORE_MAX_BYTES=str(host['store_cap']))
+  dest.mkdir(exist_ok=True)
+  Path(host['data']).mkdir(parents=True, exist_ok=True)
+  for name in ('worker-macos.json5', 'action-env.sh'):
+      shutil.copy2(source / name, dest / name)
+  (dest / 'action-env.sh').chmod(0o755)
+  for name in ('xcode-strict', '.metadata_never_index'): (dest / name).touch()
+  (home / 'Library/LaunchAgents/com.brianduff.nativelink.plist').write_bytes(plistlib.dumps(job))
+  (dest / 'bootstrap-host.json').write_text(json.dumps(host, indent=2) + '\n')
+  print(json.dumps(job['EnvironmentVariables'], indent=2))
+  PY
+  plutil -lint ~/Library/LaunchAgents/com.brianduff.nativelink.plist
   ```
-
-  Expect `NL_WORKER_NAME <host>`, `rbe.local:50051`/`:50061`, `NL_WORKER_DATA /Users/brianduff/nativelink/v1.8`, the slots and `40000000000`. Keep the store on the internal disk unless the disk is too small; a store on an external disk needs the extra grant in J5.
 
 - [ ] Check the Xcode wrapper before any action runs {#j4 who=claude hosts=mac}
 
@@ -1003,6 +1457,15 @@ Slots: start at the value for the host's class and raise only after a day of rea
 
   3. **Removable volumes / Full Disk Access**, only if the store (`NL_WORKER_DATA`) or a cache is on an external disk: Full Disk Access › **+** › `/Users/brianduff/nativelink/nativelink`. On the Macs with `/Volumes/build-storage`, macOS has also shown removable-volume prompts naming `nativelink` although its store is internal (guess: actions run as its children and touch the output bases); answer **Allow** and check Files and Folders › nativelink › Removable Volumes. A durable pre-grant for this case is not yet worked out. Never grant Full Disk Access to a shell or interpreter.
 
+  The command portion of Developer Tools setup, on the Mac:
+
+  ```sh
+  sudo spctl developer-mode enable-terminal
+  codesign -dv ~/nativelink/nativelink 2>&1 | grep -E '^Identifier|TeamIdentifier'
+  ```
+
+  The privacy switches still require the GUI. On a fresh host, keep that GUI open into J6 to answer the first-start Local Network prompt; the successful J6 connection is the completion check for that grant.
+
 - [ ] Start the worker {#j6 who=claude hosts=mac}
 
   At a moment with nothing running in the `mono` pipelines (it takes real actions as soon as it registers):
@@ -1015,12 +1478,12 @@ Slots: start at the value for the host's class and raise only after a day of rea
 
   Expect a `Worker registered` line, then `0`.
 
-- [ ] Gate: a build on `<host>` alone {#j7 who=claude hosts=mac}
+- [ ] Gate: a build on `<host>` alone {#j7 who=laptop hosts=mac}
 
-  From a mono checkout of main on the laptop. `worker-host` is part of each action's cache key, so these actions really execute there.
+  From a mono checkout of main on the laptop. `worker-host` selects this worker for actions that execute. Preserve Bazel's caches; a cached result does not establish new runtime evidence. Inspect the execution summary and worker log alongside the result.
 
   ```sh
-  bazel test //tools/test-sandbox/... --nocache_test_results --remote_default_exec_properties=worker-host=<host> 2>&1 | tail -6
+  bazel test //tools/test-sandbox/... --remote_default_exec_properties=worker-host=<host> 2>&1 | tail -6
   bazel build //tools/boss/engine/core:engine --remote_default_exec_properties=worker-host=<host> 2>&1 | tail -4
   # On <host>
   grep -acE 'Library not loaded|executable-variant copy failed|clonefile unavailable for executables|not installed here' ~/Library/Logs/nativelink/nativelink.log
@@ -1028,21 +1491,6 @@ Slots: start at the value for the host's class and raise only after a day of rea
   ```
 
   Expect both to pass remotely, `0` from the grep, and no `syspolicyd`/`XprotectService` near the top.
-
-- [ ] Add the host to the release inventory {#j8 who=laptop hosts=mac}
-
-  (a PR to mono). Add an object to `tools/remote-execution/nativelink/release/hosts.json` with `name`, `platform: darwin-arm64`, `user`, `home`, `hub_host: rbe.local`, the live `slots`, `store_cap`, `data`, and `log_max_bytes`/`log_backups` as the other Macs. Authorize the deploy key (`NATIVELINK_DEPLOY_SSH_KEY`'s public half) in `~/.ssh/authorized_keys`, add the host's verified SSH host key to the `NATIVELINK_DEPLOY_KNOWN_HOSTS` Buildkite secret (never from an unverified `ssh-keyscan`), and allow remote forwarding of loopback ports 19781/19782. The same PR adds the host to Prometheus (K6). Run `bazel test //tools/remote-execution:release_test //tools/remote-execution/prometheus:prometheus_test`.
-
-- [ ] Tell the hub to expect this worker {#j9 who=claude hosts=mac}
-
-  On headcrash. The health check and the connected-workers alert compare against `NL_HEALTH_EXPECTED_WORKERS` in `~/nativelink-macos-hub/hub.env` (12 on 2026-12-09: eight Macs, four Linux workers). Raise it by one, then restart the slots exporter (it reads `hub.env` at start; the hub itself is not touched):
-
-  ```sh
-  cd ~/nativelink-macos-hub && cp -p hub.env hub.env.bak-$(date +%Y%m%d-%H%M)
-  sed -i 's/^NL_HEALTH_EXPECTED_WORKERS=.*/NL_HEALTH_EXPECTED_WORKERS=<new count>/' hub.env
-  export XDG_RUNTIME_DIR=/run/user/$(id -u); systemctl --user restart nativelink-worker-slots-exporter.service
-  set -a; . ./hub.env; set +a; ./hub-health.sh --journal-unit nativelink-macos-hub.service
-  ```
 
 ### Linux
 
@@ -1055,16 +1503,49 @@ Slots: start at the value for the host's class and raise only after a day of rea
   loginctl show-user bduff -p Linger
   ```
 
-- [ ] Fetch the Linux worker binary {#j11 who=claude hosts=linux}
+- [ ] Fetch the Linux worker binary {#j11 who=laptop hosts=linux}
 
-  `linux-x86_64.tar.gz` (+ `.sha256`) from the same release build as J1, built on Ubuntu 26.04 x86_64 against the host libc. Install as `~/nativelink/nativelink` and check `nativelink 1.8.6+stale-entry`. Do not use the upstream musl release tarball for a worker: it cannot resolve `.local` names and never registers. A new libc baseline needs its own builder.
+  On the laptop, download `linux-x86_64.tar.gz` and its `.sha256` from an approved release build's Artifacts tab into `~/Downloads/nativelink-release`. It must be the Ubuntu 26.04 x86_64 build; the upstream musl binary cannot resolve `.local` names. This uses laptop Buildkite credentials, not a missing CLI/token on the new host.
+
+  ```sh
+  ssh <host> 'mkdir -p ~/nativelink-download ~/nativelink'
+  scp ~/Downloads/nativelink-release/linux-x86_64.tar.gz ~/Downloads/nativelink-release/linux-x86_64.tar.gz.sha256 <host>:nativelink-download/
+  ssh <host> 'cd ~/nativelink-download && sha256sum -c linux-x86_64.tar.gz.sha256 && python3 ~/mono-re/tools/remote-execution/nativelink/release/bundle.py unpack linux-x86_64.tar.gz "$(cut -d " " -f1 linux-x86_64.tar.gz.sha256)" ~/nativelink-stage'
+  ssh <host> 'install -m 755 ~/nativelink-stage/nativelink ~/nativelink/nativelink && ~/nativelink/nativelink --version'
+  ```
+
+  Expect `nativelink 1.8.6+stale-entry`. Repeating the same bootstrap release is safe while the worker is stopped. Once inventoried, use N1 instead of copying a binary.
+
+- [ ] Write `worker.json5` for this host {#j13 who=claude hosts=linux}
+
+  As `bduff`, choose the F7 path, slots and cap. Use the repository renderer so the sandbox, Linux routing and compression match release behavior. This overwrites only the initial config and saves its inventory record. After J17, use N2 for changes.
+
+  ```sh
+  HOST='<host>' SLOTS='<slots>' CAP='150000000000' DATA='<absolute-worker-data-path>' python3 - <<'PY'
+  import json, os, sys
+  from pathlib import Path
+  home = Path.home()
+  source = home / 'mono-re/tools/remote-execution/nativelink'
+  sys.path.insert(0, str(source / 'release'))
+  import config
+  name = os.environ['HOST']
+  host = dict(name=name, platform='linux-x86_64', user='bduff', home=str(home), hub_host='127.0.0.1' if name == 'headcrash' else 'rbe.local', remote_cache_compression=name != 'headcrash', slots=int(os.environ['SLOTS']), store_cap=int(os.environ['CAP']), data=os.environ['DATA'])
+  assert host['slots'] > 0 and host['store_cap'] > 0 and Path(host['data']).is_absolute()
+  Path(host['data']).mkdir(parents=True, exist_ok=True)
+  dest = home / 'nativelink'
+  dest.mkdir(exist_ok=True)
+  (dest / 'worker.json5').write_bytes(config.render(host, source)['worker.json5'])
+  (dest / 'bootstrap-host.json').write_text(json.dumps(host, indent=2) + '\n')
+  print((dest / 'worker.json5').read_text())
+  PY
+  ```
 
 - [ ] Install the action sandbox and its sync units {#j12 who=claude hosts=linux}
 
   The worker runs every action through `~/nativelink/action-sandbox.sh` (bubblewrap); `ci-remote-linux` sends tests to any Linux worker on the strength of it. A worker without it must never register with the hub. The script must be identical to `tools/test-sandbox/linux_remote_action_sandbox.sh` on main (it carries the `bwrap --chdir` fix of December 2026). Install the sync timer and status reporter from a main checkout, as `.buildkite/linux-agents-runbook.md`, "Automatic Linux sandbox sync and drift reporting", describes:
 
   ```sh
-  checkout=<absolute path to a main checkout>; private_ip=<this host's LAN IPv4>
+  checkout="$HOME/mono-re"; private_ip='<LAN-IPv4>'
   install -d -m 755 "$HOME/nativelink" "$HOME/.config/systemd/user"
   install -m 755 "$checkout/tools/remote-execution/nativelink/sandbox-sync.py" "$checkout/tools/remote-execution/nativelink/sandbox-status.py" "$HOME/nativelink/"
   install -m 644 "$checkout"/tools/remote-execution/nativelink/nativelink-sandbox-{sync.service,sync.timer,status.service} "$HOME/.config/systemd/user/"
@@ -1078,9 +1559,16 @@ Slots: start at the value for the host's class and raise only after a day of rea
 
   Manual fallback: `install -m 755 "$checkout/tools/test-sandbox/linux_remote_action_sandbox.sh" ~/nativelink/action-sandbox.sh`. (As of 2026-12-09 the sync units are not installed on any Linux worker, so the copies are maintained by hand: the `bwrap --chdir` fix was installed on zoologist, empiricist and headcrash on 2026-12-01, and is unconfirmed on diziet. Installing the units is the intended state.)
 
-- [ ] Write `worker.json5` for this host {#j13 who=claude hosts=linux}
+  For the manual recovery fallback, with the sync timer stopped, install only the verified main copy and show the result:
 
-  Start from `nativelink/headcrash-worker/worker.json5` and make the same substitutions `release/config.py` makes: store path (`/mnt/ssd/nativelink-linux-worker/v1.8` → this host's data path), `headcrash` → `<host>` (worker name and `worker-host`), `max_inflight_tasks` and `cpu_count` → slots, `max_bytes`, and `127.0.0.1` → `rbe.local`. Keep `OSFamily: linux`, the `entrypoint` and `additional_environment`. This first copy is the only hand copy; afterwards the rollout renders it from `hosts.json`.
+  ```sh
+  systemctl --user stop nativelink-sandbox-sync.timer
+  install -m 755 ~/mono-re/tools/test-sandbox/linux_remote_action_sandbox.sh ~/nativelink/action-sandbox.sh
+  sha256sum ~/mono-re/tools/test-sandbox/linux_remote_action_sandbox.sh ~/nativelink/action-sandbox.sh
+  systemctl --user start nativelink-sandbox-sync.timer
+  ```
+
+  Complete J16 after recovery; identical hashes do not substitute for the behavior gate.
 
 - [ ] Install the user unit and a memory cap {#j14 who=claude hosts=linux}
 
@@ -1095,22 +1583,57 @@ Slots: start at the value for the host's class and raise only after a day of rea
   systemctl --user daemon-reload
   ```
 
-- [ ] Add the host to every Linux agent's sandbox map, then start the worker {#j15 who=claude hosts=linux}
+  ```sh
+  systemctl --user show nativelink-worker -p MemoryHigh -p MemoryMax -p OOMScoreAdjust
+  systemctl --user cat nativelink-worker
+  ```
 
-  Add `"<host>":"http://<private ip>:9787/sandbox"` to `CI_LINUX_SANDBOX_STATUS_URLS` in `/etc/buildkite-agent/hooks/environment` on every Linux agent (when that variable is in use), then:
+- [ ] Add the host to every Linux agent's sandbox map, then start the worker {#j15 who=laptop hosts=linux}
+
+  J12's reporter must answer before adding this host to the active sandbox map. From the laptop, open `ssh -t <agent-host>` on **each** Linux agent, including the new one; existing hosts need their sudo password after L3. In each session, run this with the new worker's LAN address. It preserves every other map entry. An absent/commented map remains unset until the fleet-wide gate setup is complete; this does not silently enable a partial map.
+
+  ```sh
+  HOST='<host>' URL='http://<private-ip>:9787/sandbox' sudo --preserve-env=HOST,URL python3 - <<'PY'
+  import json, os, shlex, urllib.request
+  from pathlib import Path
+  host, url = os.environ['HOST'], os.environ['URL']
+  with urllib.request.urlopen(url, timeout=10) as response: status = json.load(response)
+  assert status['host'] == host and status['executable'], status
+  p = Path('/etc/buildkite-agent/hooks/environment')
+  lines = p.read_text().splitlines()
+  values, kept = {}, []
+  for line in lines:
+      plain = line.strip().removeprefix('export ').strip()
+      if plain.startswith('CI_LINUX_SANDBOX_STATUS_URLS='):
+          values.update(json.loads(shlex.split(plain.split('=', 1)[1])[0]))
+      elif not line.lstrip('# ').startswith(('export CI_LINUX_SANDBOX_STATUS_URLS=', 'CI_LINUX_SANDBOX_STATUS_URLS=')):
+          kept.append(line)
+  if not values:
+      print('Sandbox map is unset; retain existing gate state until the full fleet is ready')
+      raise SystemExit(0)
+  values[host] = url
+  setting = 'export CI_LINUX_SANDBOX_STATUS_URLS=' + shlex.quote(json.dumps(values, sort_keys=True))
+  p.write_text('\n'.join(kept + [setting]) + '\n')
+  print(setting)
+  PY
+  ```
+
+  Then on the new worker, as `bduff`:
 
   ```sh
   systemctl --user enable --now nativelink-worker.service
   journalctl --user -u nativelink-worker -n 20 --no-pager | grep 'Worker registered with scheduler'
   ```
 
-- [ ] Gate: run the per-worker sandbox gate {#j16 who=claude hosts=linux}
+- [ ] Gate: run the per-worker sandbox gate {#j16 who=laptop hosts=linux}
 
-  From `tools/test-sandbox/README.md`, "Remote execution on Linux workers", pinned with `--remote_default_exec_properties=worker-host=<host>` together with the `ci-remote-linux` flags (`OSFamily=linux` must stay).
+  From the laptop, run the gate using D9's Linux main checkout and D7's Bazel on the new host. Run as `buildkite-agent`, whose SSD paths and GitHub credentials are ready. This preserves `OSFamily=linux` and adds the worker selector; it never disables Bazel caches.
 
-- [ ] Add the host to `release/hosts.json` and raise `NL_HEALTH_EXPECTED_WORKERS` {#j17 who=laptop hosts=linux}
+  ```sh
+  ssh -t <host> 'sudo -u buildkite-agent -H bash -c '\''cd /var/lib/buildkite-agent/mono-gate && bazel --bazelrc=.ci.bazelrc test --config=ci-linux --config=ci-remote-linux --remote_executor=grpc://rbe.local:50051 --remote_cache=grpc://rbe.local:50051 --remote_default_exec_properties=worker-host=<host> //tools/test-sandbox/...'\'''
+  ```
 
-  As J8 and J9, with `platform: linux-x86_64`, `user: bduff`, `hub_host: rbe.local`, `remote_cache_compression: true`.
+  D9 prepares this separate agent-owned checkout because Ubuntu may deny traversal of bduff's home. Expect the sandbox guards and network opt-in tests to pass. Read the execution summary: remote execution is live evidence; a cached result remains valid but does not prove a new execution. J12's sandbox self-test and J15's reporter/registration checks remain required. Do not bypass a cache to manufacture evidence.
 
 ## K. Monitoring
 
@@ -1135,11 +1658,32 @@ Every step here binds to the Tailscale address: check `tailscale ip -4` prints a
   ssh anaplian 'cat ~/Library/LaunchAgents/dev.dubh.beszel-agent.plist' | ssh <host> 'cat > ~/Library/LaunchAgents/dev.dubh.beszel-agent.plist'
   # On <host>
   mkdir -p /opt/homebrew/var/lib/beszel-agent /opt/homebrew/var/log
-  /usr/libexec/PlistBuddy -c "Set :EnvironmentVariables:LISTEN $(tailscale ip -4):45876" ~/Library/LaunchAgents/dev.dubh.beszel-agent.plist
-  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.dubh.beszel-agent.plist
+  plutil -lint ~/Library/LaunchAgents/dev.dubh.beszel-agent.plist
   ```
 
-  If a Mac has an external build disk, add it to the plist's `EXTRA_FILESYSTEMS` so Beszel charts it.
+  The next block sets `EXTRA_FILESYSTEMS` before loading the agent so Beszel charts the build disks.
+
+  Before loading the plist, set its filesystem list from the mounted disks (an empty value is correct when there are no external build filesystems). Re-run this block after storage changes:
+
+  ```sh
+  python3 - <<'PY'
+  from pathlib import Path
+  import os, plistlib, subprocess
+  p = Path.home() / 'Library/LaunchAgents/dev.dubh.beszel-agent.plist'
+  job = plistlib.loads(p.read_bytes())
+  env = job.setdefault('EnvironmentVariables', {})
+  address = subprocess.check_output(['tailscale', 'ip', '-4'], text=True).strip()
+  assert address.startswith('100.') and '\n' not in address
+  env['LISTEN'] = address + ':45876'
+  env['EXTRA_FILESYSTEMS'] = ','.join(path + '__' + Path(path).name for path in ('/Volumes/ssd', '/Volumes/build-storage') if os.path.ismount(path))
+  p.write_bytes(plistlib.dumps(job))
+  print(env['LISTEN'], env['EXTRA_FILESYSTEMS'])
+  PY
+  plutil -lint ~/Library/LaunchAgents/dev.dubh.beszel-agent.plist
+  launchctl bootout gui/$(id -u)/dev.dubh.beszel-agent 2>/dev/null || true
+  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.dubh.beszel-agent.plist
+  launchctl print gui/$(id -u)/dev.dubh.beszel-agent | grep -E 'state =|pid ='
+  ```
 
 - [ ] Add the host to Beszel {#k2 who=browser hosts=mac}
 
@@ -1172,17 +1716,133 @@ Every step here binds to the Tailscale address: check `tailscale ip -4` prints a
   After I4 and J3 (it reads the worker's data directory from its plist and the cache paths from `.ci.bazelrc`). It installs a probe on 9111 that checks those paths every ten seconds, and `pre-checkout`/`pre-command` hooks that refuse a job when a path has stalled or the probe is unreachable. Pass every agent repository's `.ci.bazelrc`; rerun whenever those paths or `NL_WORKER_DATA` change.
 
   ```sh
+  test -f ~/mono-re/.ci.bazelrc || { echo "Missing root .ci.bazelrc in D5 checkout"; exit 1; }
   /usr/bin/python3 ~/mono-re/tools/remote-execution/nativelink/install-volume-probe.py \
     --worker-plist ~/Library/LaunchAgents/com.brianduff.nativelink.plist \
     --bazelrc ~/mono-re/.ci.bazelrc --listen-address "$(tailscale ip -4)"
   curl --max-time 8 -fsS -X POST http://127.0.0.1:9111/check; echo
   ```
 
-  Note `~/mono-re` is a sparse checkout of `tools/remote-execution`; add `.ci.bazelrc` to it (`git -C ~/mono-re sparse-checkout add /.ci.bazelrc`) or pass an agent checkout's copy. If jobs on the host fail at once with a volume message, read `~/Library/Logs/nativelink-volume/probe.log` and the README section "Mac worker volume stalls".
+  D5's cone-mode sparse checkout includes top-level files, including `.ci.bazelrc`; the check above verifies it before installing hooks. For another agent repository, pass its `.ci.bazelrc` with another `--bazelrc` argument. If jobs on the host fail at once with a volume message, read `~/Library/Logs/nativelink-volume/probe.log` and the README section "Mac worker volume stalls".
+
+- [ ] Add the host to the release inventory {#j8 who=laptop hosts=mac}
+
+  After the worker gate and exporters are healthy, prepare the inventory and Prometheus changes in **one** PR. Do not publish the inventory alone: validation requires matching monitoring entries. Run from the laptop main checkout, using the bootstrap record saved on the host by J3 (Mac) or J13 (Linux):
+
+  ```sh
+  scp <host>:nativelink/bootstrap-host.json /tmp/ci-bootstrap-host.json
+  REPO='<absolute-mono-checkout>' python3 - <<'PY'
+  import json, os
+  from pathlib import Path
+  root = Path(os.environ['REPO'])
+  path = root / 'tools/remote-execution/nativelink/release/hosts.json'
+  doc = json.loads(path.read_text())
+  host = json.loads(Path('/tmp/ci-bootstrap-host.json').read_text())
+  matches = [i for i, entry in enumerate(doc['hosts']) if entry['name'] == host['name']]
+  assert len(matches) <= 1
+  if matches:
+      assert doc['hosts'][matches[0]] == host, 'Already inventoried with different values: use N2'
+  else:
+      doc['hosts'].append(host)
+      path.write_text(json.dumps(doc, indent=2) + '\n')
+  print(json.dumps(host, indent=2))
+  PY
+  ```
+
+  Authorize the existing deploy public key on the new host. On the laptop, use the public half of `NATIVELINK_DEPLOY_SSH_KEY` from the credential store (never generate a replacement):
+
+  ```sh
+  ssh-copy-id -i <absolute-deploy-public-key-file> <host>
+  ssh <host> 'ssh-keygen -lf ~/.ssh/authorized_keys'
+  ```
+
+  Check the effective server forwarding policy in an interactive SSH session on the new host. Defaults normally allow it; only if forwarding is disabled, install the following per-user rule, using `brianduff` on macOS or `bduff` on Linux:
+
+  ```sh
+  LOGIN='<login-user>'
+  sudo /usr/sbin/sshd -T -C "user=$LOGIN,host=<host>,addr=<laptop-LAN-IP>" | grep -E '^(allowtcpforwarding|permitlisten) '
+  ```
+
+  If needed, this repeatable override permits the two loopback listeners for the worker login:
+
+  ```sh
+  LOGIN='<login-user>'
+  printf 'Match User %s\n  AllowTcpForwarding yes\n  PermitListen 127.0.0.1:19781 127.0.0.1:19782\nMatch all\n' "$LOGIN" | sudo tee /etc/ssh/sshd_config.d/00-nativelink-forward.conf
+  sudo /usr/sbin/sshd -t || exit 1
+  if [ "$(uname -s)" = Linux ]; then sudo systemctl reload ssh; fi
+  sudo /usr/sbin/sshd -T -C "user=$LOGIN,host=<host>,addr=<laptop-LAN-IP>" | grep -E '^(allowtcpforwarding|permitlisten) '
+  ```
+
+  On macOS, Remote Login starts sshd for new connections, so reconnect for the new policy. Confirm the effective output allows both listeners; an earlier overriding rule must be resolved before deployment. In the Buildkite secrets UI, update `NATIVELINK_DEPLOY_KNOWN_HOSTS` with the independently verified host-key entry, retaining the other hosts. Read the fingerprint at the host console (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`); never trust an unverified network scan. The UI operation is intentionally human because it edits a secret. Finish K6 (Mac) or K11 (Linux) before publishing this PR.
 
 - [ ] Add the host to Prometheus {#k6 who=laptop hosts=mac}
 
-  (a PR to mono, together with J8). In `tools/remote-execution/prometheus/prometheus.yml` add the host's Tailscale IPv4 to the `node` job (`:9100`, labels `instance: <host>`, `platform: macos`, `pool: macos`, `worker_id: <host>`), to `nativelink-volume` (`:9111`) and to `fseventsd` (`:9112`) with `instance: <host>`. `validate.py` requires the inventory to match `release/hosts.json`. Run `bazel test //tools/remote-execution/prometheus:prometheus_test`; after merge Buildkite publishes the config to headcrash. Do this after K3–K5 so no target exists before its exporter (the volume and fseventsd rules alert on missing data).
+  After the exporters are responding, update the same laptop checkout as the inventory step. Set the Tailscale IPv4 printed by E; for headcrash's existing hub node exporter retain `127.0.0.1`. This edits only this host's static entries, preserving other hosts and comments. Run it twice to confirm the second diff is unchanged.
+
+  ```sh
+  REPO='<absolute-mono-checkout>' HOST='<host>' IP='<Tailscale-IPv4>' PLATFORM='<macos-or-linux>' python3 - <<'PY'
+  import ipaddress, json, os, re, sys
+  from pathlib import Path
+  root = Path(os.environ['REPO'])
+  host, address, platform = (os.environ[k] for k in ('HOST', 'IP', 'PLATFORM'))
+  assert re.fullmatch(r'[a-z][a-z0-9-]*', host) and platform in ('macos', 'linux')
+  ipaddress.IPv4Address(address)
+  directory = root / 'tools/remote-execution/prometheus'
+  sys.path.insert(0, str(directory))
+  import validate
+  path = directory / 'prometheus.yml'
+  text = path.read_text()
+  jobs = [('node', 9100)] + ([('nativelink-volume', 9111), ('fseventsd', 9112)] if platform == 'macos' else [])
+  for job, port in jobs:
+      start = re.search(r'(?m)^  - job_name: ' + re.escape(job) + r'\s*$', text)
+      assert start, job
+      next_job = re.search(r'(?m)^  - job_name:', text[start.end():])
+      stop = start.end() + next_job.start() if next_job else len(text)
+      block = text[start.start():stop]
+      # Each static entry begins at six spaces; leave comments and unrelated entries intact.
+      pattern = re.compile(r'(?m)^      - targets:.*\n(?:        [^\n]*\n)*')
+      def keep(match):
+          entry = validate.parse_yaml('static_configs:\n' + match[0])['static_configs'][0]
+          return '' if entry.get('labels', {}).get('instance') == host else match[0]
+      block = pattern.sub(keep, block)
+      labels = dict(instance=host)
+      if job == 'node': labels.update(platform=platform, pool=platform, worker_id=host)
+      target = ('127.0.0.1' if host == 'headcrash' and job == 'node' else address) + ':' + str(port)
+      entry = '      - targets: [' + json.dumps(target) + ']\n        labels: { ' + ', '.join(k + ': ' + v for k, v in labels.items()) + ' }\n'
+      # Insert immediately after static_configs so trailing comments keep their meaning.
+      assert block.count('    static_configs:\n') == 1
+      block = block.replace('    static_configs:\n', '    static_configs:\n' + entry, 1)
+      text = text[:start.start()] + block + text[stop:]
+      print(job, target, labels)
+  validate.parse_yaml(text)
+  path.write_text(text)
+  PY
+  bazel test //tools/remote-execution:release_test //tools/remote-execution/prometheus:prometheus_test
+  ```
+
+  Publish the combined inventory/monitoring PR after validation. After merge, Buildkite publishes Prometheus; never copy this YAML directly to the hub.
+
+- [ ] Tell the hub to expect this worker {#j9 who=laptop hosts=mac}
+
+  On headcrash as the existing hub service owner, use the **total** desired worker count after the inventory PR merges. Reapplying the total is safe; adding one each time is not. Do not restart the hub.
+
+  ```sh
+  COUNT='<total-inventoried-workers>' python3 - <<'PY'
+  import os, re
+  from pathlib import Path
+  count = int(os.environ['COUNT'])
+  assert count > 0
+  p = Path.home() / 'nativelink-macos-hub/hub.env'
+  lines = [line for line in p.read_text().splitlines() if not re.match(r'\s*#?\s*(export\s+)?NL_HEALTH_EXPECTED_WORKERS=', line)]
+  setting = f'NL_HEALTH_EXPECTED_WORKERS={count}'
+  p.write_text('\n'.join(lines + [setting]) + '\n')
+  print(setting)
+  PY
+  export XDG_RUNTIME_DIR=/run/user/$(id -u)
+  systemctl --user restart nativelink-worker-slots-exporter.service
+  set -a; . ~/nativelink-macos-hub/hub.env; set +a
+  ~/nativelink-macos-hub/hub-health.sh --journal-unit nativelink-macos-hub.service
+  ```
 
 - [ ] Confirm the targets are up {#k7 who=claude hosts=mac}
 
@@ -1196,13 +1856,18 @@ Every step here binds to the Tailscale address: check `tailscale ip -4` prints a
 
   ```sh
   # Laptop
-  ssh -n diziet 'tar -C / -cf - opt/beszel-agent/beszel-agent etc/systemd/system/beszel-agent.service etc/systemd/system/beszel-agent-update.service etc/systemd/system/beszel-agent-update.timer' | ssh <host> 'sudo tar -C / -xf - --no-same-owner'
+  ssh -n empiricist 'tar -C / -cf - opt/beszel-agent/beszel-agent etc/systemd/system/beszel-agent.service etc/systemd/system/beszel-agent-update.service etc/systemd/system/beszel-agent-update.timer' | ssh <host> 'sudo tar -C / -xf - --no-same-owner'
   # On <host>
   id beszel >/dev/null 2>&1 || sudo useradd --system --home-dir /nonexistent --shell /bin/false beszel
   sudo chown -R beszel:beszel /opt/beszel-agent
   sudo mkdir -p /etc/systemd/system/beszel-agent.service.d
   printf '[Unit]\nAfter=tailscaled.service\n\n[Service]\nEnvironment="LISTEN=%s:45876"\nEnvironment="EXTRA_FILESYSTEMS=/mnt/ssd__ssd"\n' "$(tailscale ip -4)" | sudo tee /etc/systemd/system/beszel-agent.service.d/override.conf
   sudo systemctl daemon-reload && sudo systemctl enable --now beszel-agent beszel-agent-update.timer
+  ```
+
+  ```sh
+  systemctl is-active beszel-agent beszel-agent-update.timer
+  sudo systemctl show beszel-agent -p Environment
   ```
 
 - [ ] Add the host to Beszel {#k9 who=browser hosts=linux}
@@ -1214,67 +1879,148 @@ Every step here binds to the Tailscale address: check `tailscale ip -4` prints a
   As a system unit bound to the Tailscale address, with a drop-in that waits for Tailscale and keeps retrying:
 
   ```sh
+  if systemctl --user cat node-exporter.service >/dev/null 2>&1; then
+    systemctl --user disable --now node-exporter.service
+  fi
   sudo bash <checkout>/tools/remote-execution/node_exporter/setup-ubuntu.sh --mode worker
   curl -fsS "http://$(tailscale ip -4 | head -n1):9100/metrics" | head -n 5
   ```
 
   (The older Linux workers still run a user unit `node-exporter.service` on 9100; disable it before running the script on them, as `prometheus/README.md` describes.)
 
+- [ ] Add the host to `release/hosts.json` and raise `NL_HEALTH_EXPECTED_WORKERS` {#j17 who=laptop hosts=linux}
+
+  After the worker gate and exporters are healthy, prepare the inventory and Prometheus changes in **one** PR. Do not publish the inventory alone: validation requires matching monitoring entries. Run from the laptop main checkout, using the bootstrap record saved on the host by J3 (Mac) or J13 (Linux):
+
+  ```sh
+  scp <host>:nativelink/bootstrap-host.json /tmp/ci-bootstrap-host.json
+  REPO='<absolute-mono-checkout>' python3 - <<'PY'
+  import json, os
+  from pathlib import Path
+  root = Path(os.environ['REPO'])
+  path = root / 'tools/remote-execution/nativelink/release/hosts.json'
+  doc = json.loads(path.read_text())
+  host = json.loads(Path('/tmp/ci-bootstrap-host.json').read_text())
+  matches = [i for i, entry in enumerate(doc['hosts']) if entry['name'] == host['name']]
+  assert len(matches) <= 1
+  if matches:
+      assert doc['hosts'][matches[0]] == host, 'Already inventoried with different values: use N2'
+  else:
+      doc['hosts'].append(host)
+      path.write_text(json.dumps(doc, indent=2) + '\n')
+  print(json.dumps(host, indent=2))
+  PY
+  ```
+
+  Authorize the existing deploy public key on the new host. On the laptop, use the public half of `NATIVELINK_DEPLOY_SSH_KEY` from the credential store (never generate a replacement):
+
+  ```sh
+  ssh-copy-id -i <absolute-deploy-public-key-file> <host>
+  ssh <host> 'ssh-keygen -lf ~/.ssh/authorized_keys'
+  ```
+
+  Check the effective server forwarding policy in an interactive SSH session on the new host. Defaults normally allow it; only if forwarding is disabled, install the following per-user rule, using `brianduff` on macOS or `bduff` on Linux:
+
+  ```sh
+  LOGIN='<login-user>'
+  sudo /usr/sbin/sshd -T -C "user=$LOGIN,host=<host>,addr=<laptop-LAN-IP>" | grep -E '^(allowtcpforwarding|permitlisten) '
+  ```
+
+  If needed, this repeatable override permits the two loopback listeners for the worker login:
+
+  ```sh
+  LOGIN='<login-user>'
+  printf 'Match User %s\n  AllowTcpForwarding yes\n  PermitListen 127.0.0.1:19781 127.0.0.1:19782\nMatch all\n' "$LOGIN" | sudo tee /etc/ssh/sshd_config.d/00-nativelink-forward.conf
+  sudo /usr/sbin/sshd -t || exit 1
+  if [ "$(uname -s)" = Linux ]; then sudo systemctl reload ssh; fi
+  sudo /usr/sbin/sshd -T -C "user=$LOGIN,host=<host>,addr=<laptop-LAN-IP>" | grep -E '^(allowtcpforwarding|permitlisten) '
+  ```
+
+  On macOS, Remote Login starts sshd for new connections, so reconnect for the new policy. Confirm the effective output allows both listeners; an earlier overriding rule must be resolved before deployment. In the Buildkite secrets UI, update `NATIVELINK_DEPLOY_KNOWN_HOSTS` with the independently verified host-key entry, retaining the other hosts. Read the fingerprint at the host console (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`); never trust an unverified network scan. The UI operation is intentionally human because it edits a secret. Finish K6 (Mac) or K11 (Linux) before publishing this PR.
+
+  After K11 merges and publishes monitoring, run the hub-count commands shown in K11; do not increment a count blindly on a repeat run.
+
 - [ ] Add the host to Prometheus {#k11 who=laptop hosts=linux}
 
-  `node` job entry with `platform: linux`, in the same PR as J17.
-
-## L. Prove it, then lock it down
-
-- [ ] Reboot and check that everything comes back unattended {#l1 who=claude}
-
-  When the agents are idle. Wait two minutes.
+  After the exporters are responding, update the same laptop checkout as the inventory step. Set the Tailscale IPv4 printed by E; for headcrash's existing hub node exporter retain `127.0.0.1`. This edits only this host's static entries, preserving other hosts and comments. Run it twice to confirm the second diff is unchanged.
 
   ```sh
-  # macOS
-  ssh <host> 'stat -f %Su /dev/console; uptime; launchctl list | grep -E "buildkite|nativelink|beszel|node_exporter|fseventsd"; sudo launchctl print system/com.brianduff.fseventsd-watchdog | grep "state ="; tailscale status | head -1; mount | grep /Volumes/; pmset -g | grep -E " sleep|autorestart"; grep -a "Worker registered with scheduler" ~/Library/Logs/nativelink/nativelink.log | tail -1 | cut -c1-60'
-  # Linux
-  ssh <host> 'export XDG_RUNTIME_DIR=/run/user/$(id -u); uptime; findmnt -no SOURCE,FSTYPE /mnt/ssd; systemctl is-active buildkite-agent beszel-agent tailscaled ufw prometheus-node-exporter | tr "\n" " "; systemctl --user is-active nativelink-worker nativelink-sandbox-status | tr "\n" " "; loginctl show-user bduff -p Linger; systemctl --failed --no-legend | wc -l'
-  bk agent list --per-page 100 | jq -r '.[] | select(.name|startswith("<host>")) | [.name,.connection_state] | @tsv'
+  REPO='<absolute-mono-checkout>' HOST='<host>' IP='<Tailscale-IPv4>' PLATFORM='<macos-or-linux>' python3 - <<'PY'
+  import ipaddress, json, os, re, sys
+  from pathlib import Path
+  root = Path(os.environ['REPO'])
+  host, address, platform = (os.environ[k] for k in ('HOST', 'IP', 'PLATFORM'))
+  assert re.fullmatch(r'[a-z][a-z0-9-]*', host) and platform in ('macos', 'linux')
+  ipaddress.IPv4Address(address)
+  directory = root / 'tools/remote-execution/prometheus'
+  sys.path.insert(0, str(directory))
+  import validate
+  path = directory / 'prometheus.yml'
+  text = path.read_text()
+  jobs = [('node', 9100)] + ([('nativelink-volume', 9111), ('fseventsd', 9112)] if platform == 'macos' else [])
+  for job, port in jobs:
+      start = re.search(r'(?m)^  - job_name: ' + re.escape(job) + r'\s*$', text)
+      assert start, job
+      next_job = re.search(r'(?m)^  - job_name:', text[start.end():])
+      stop = start.end() + next_job.start() if next_job else len(text)
+      block = text[start.start():stop]
+      # Each static entry begins at six spaces; leave comments and unrelated entries intact.
+      pattern = re.compile(r'(?m)^      - targets:.*\n(?:        [^\n]*\n)*')
+      def keep(match):
+          entry = validate.parse_yaml('static_configs:\n' + match[0])['static_configs'][0]
+          return '' if entry.get('labels', {}).get('instance') == host else match[0]
+      block = pattern.sub(keep, block)
+      labels = dict(instance=host)
+      if job == 'node': labels.update(platform=platform, pool=platform, worker_id=host)
+      target = ('127.0.0.1' if host == 'headcrash' and job == 'node' else address) + ':' + str(port)
+      entry = '      - targets: [' + json.dumps(target) + ']\n        labels: { ' + ', '.join(k + ': ' + v for k, v in labels.items()) + ' }\n'
+      # Insert immediately after static_configs so trailing comments keep their meaning.
+      assert block.count('    static_configs:\n') == 1
+      block = block.replace('    static_configs:\n', '    static_configs:\n' + entry, 1)
+      text = text[:start.start()] + block + text[stop:]
+      print(job, target, labels)
+  validate.parse_yaml(text)
+  path.write_text(text)
+  PY
+  bazel test //tools/remote-execution:release_test //tools/remote-execution/prometheus:prometheus_test
   ```
 
-  macOS: console owner `brianduff`, eight launchd jobs with a PID (two Buildkite, the worker, the volume probe, Beszel, node_exporter, the fseventsd monitor, SwiftBar's launcher), the watchdog running, external disks mounted, `sleep 0`, a `Worker registered` line stamped after the restart (this is what proves the Local Network grant), and every agent connected. Linux: everything active with nobody logged in, `Linger=yes`, no failed units.
+  Publish the combined inventory/monitoring PR after validation. After merge, Buildkite publishes Prometheus; never copy this YAML directly to the hub.
 
-- [ ] Make SSH key-only {#l2 who=claude}
-
-  (optional; needs sudo, so before L3):
+  On headcrash as the existing hub service owner, use the **total** desired worker count after the inventory PR merges. Reapplying the total is safe; adding one each time is not. Do not restart the hub.
 
   ```sh
-  printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\n' | sudo tee /etc/ssh/sshd_config.d/200-key-only.conf
-  sudo sshd -t && echo CONFIG_OK
+  COUNT='<total-inventoried-workers>' python3 - <<'PY'
+  import os, re
+  from pathlib import Path
+  count = int(os.environ['COUNT'])
+  assert count > 0
+  p = Path.home() / 'nativelink-macos-hub/hub.env'
+  lines = [line for line in p.read_text().splitlines() if not re.match(r'\s*#?\s*(export\s+)?NL_HEALTH_EXPECTED_WORKERS=', line)]
+  setting = f'NL_HEALTH_EXPECTED_WORKERS={count}'
+  p.write_text('\n'.join(lines + [setting]) + '\n')
+  print(setting)
+  PY
+  export XDG_RUNTIME_DIR=/run/user/$(id -u)
+  systemctl --user restart nativelink-worker-slots-exporter.service
+  set -a; . ~/nativelink-macos-hub/hub.env; set +a
+  ~/nativelink-macos-hub/hub-health.sh --journal-unit nativelink-macos-hub.service
   ```
-
-- [ ] Remove the setup sudo rule {#l3 who=claude}
-
-  (As of 2026-12-09 headcrash still has its `ci-bootstrap` rule.)
-
-  ```sh
-  sudo rm /etc/sudoers.d/ci-bootstrap
-  sudo -k; sudo -n true 2>/dev/null || echo "sudo asks for a password again"
-  ```
-
-- [ ] Point SSH at the Tailscale name {#l4 who=laptop}
-
-  Remove the `HostName %h.local` line for `<host>` from `~/.ssh/config`, then `ssh <host> hostname`.
 
 ## M. Signing certificate for flunge (macOS)
 
 flunge's iOS jobs sign with `Apple Distribution: Brian Duff (6ZYE3S7J62)` from the `brianduff` login keychain (the Buildkite agents run as that user). Copy the existing identity to a new host; do not create a new certificate (Apple limits how many a team can have). It expires on **2027-02-23**; every Mac will need the replacement then. The private key travels as a password-protected `.p12`: get it from the laptop's existing export (`~/Desktop/flunge-dist.p12`, SHA-1 `E0ACF045589D85F8ADE020B771E08BBF89EB9C97`) or export it again from a fleet Mac's Keychain Access over Screen Sharing (login keychain › My Certificates › Export…). The `.p12` password is yours; never store it on a host or in a document. Check a `.p12` before use: `openssl pkcs12 -legacy -in FILE -nokeys -clcerts | openssl x509 -noout -subject -fingerprint -sha1 -enddate`.
 
-- [ ] Copy the export and Apple's intermediate to the host {#m1 who=claude hosts=mac}
+- [ ] Copy the export and Apple's intermediate to the host {#m1 who=laptop hosts=mac}
 
   ```sh
   # Laptop
   ssh <host> 'umask 077; cat > ~/apple-distribution.p12' < ~/Desktop/flunge-dist.p12
   # On <host>: Apple WWDR G3 intermediate (a fresh host lacks it; codesign then fails "unable to build chain to self-signed root")
-  curl -fsSO https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer
-  openssl x509 -inform DER -in AppleWWDRCAG3.cer -noout -subject -fingerprint -sha256
-  security import AppleWWDRCAG3.cer -k ~/Library/Keychains/login.keychain-db; rm AppleWWDRCAG3.cer
+  curl -fsS https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer -o ~/AppleWWDRCAG3.cer
+  openssl x509 -inform DER -in ~/AppleWWDRCAG3.cer -noout -subject -fingerprint -sha256
+  # M2 imports this after unlocking the login keychain.
+  ls -l ~/AppleWWDRCAG3.cer
   ```
 
   Expect `OU=G3` and fingerprint `DC:F2:18:78:C7:7F:41:98:E4:B4:61:4F:03:D6:96:D8:9C:66:C6:60:08:D4:24:4E:1B:99:16:1A:AC:91:60:1F`.
@@ -1292,6 +2038,7 @@ flunge's iOS jobs sign with `Apple Distribution: Brian Duff (6ZYE3S7J62)` from t
   read -s "P12PW?p12 password: " </dev/tty; echo
   read -s "LOGINPW?login password: " </dev/tty; echo
   security unlock-keychain -p "$LOGINPW" $K || { echo "Login password not accepted. Nothing changed."; exit 1; }
+  security find-certificate -a -Z $K | grep -q DCF21878C77F4198E4B4614F03D696D89C66C66008D4244E1B99161AAC91601F || security import ~/AppleWWDRCAG3.cer -k $K || exit 1
   security import $F -k $K -P "$P12PW" -T /usr/bin/codesign -T /usr/bin/security || { echo "Import failed. $F kept."; exit 1; }
   security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$LOGINPW" $K >/dev/null || { echo "Authorising codesign failed. $F kept."; exit 1; }
   unset P12PW LOGINPW
@@ -1339,7 +2086,7 @@ flunge's iOS jobs sign with `Apple Distribution: Brian Duff (6ZYE3S7J62)` from t
   rm -f /tmp/cstest /tmp/cstest.sh /tmp/cstest.out /tmp/local.cstest.plist
   ```
 
-  Expect `codesign rc=0` and `TeamIdentifier=6ZYE3S7J62`. `rc=142` means it waited on a prompt: do M4. `CSSMERR_TP_NOT_TRUSTED` means Apple's WWDR intermediate is missing: redo the second block of M1.
+  Expect `codesign rc=0` and `TeamIdentifier=6ZYE3S7J62`. `rc=142` means it waited on a prompt: do M4. `CSSMERR_TP_NOT_TRUSTED` means Apple's WWDR intermediate is missing: repeat M1/M2 so the intermediate is imported into the unlocked keychain.
 
 - [ ] Re-authorise the key after every Xcode update {#m4 who=laptop hosts=mac}
 
@@ -1352,7 +2099,153 @@ flunge's iOS jobs sign with `Apple Distribution: Brian Duff (6ZYE3S7J62)` from t
   security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$LOGINPW" $K >/dev/null; unset LOGINPW
   ```
 
+  ```sh
+  security find-identity -v -p codesigning
+  ```
+
+  Repeat M3 for the GUI-session signing result.
+
+## I (continued). Start the prepared agents
+
+Complete J and K, and M on Macs, before loading either agent queue. Keep Screen Sharing open for the first Mac jobs.
+
+- [ ] Full Disk Access for `buildkite-agent`, only if a prompt names it {#i7 who=screen-sharing hosts=mac}
+
+  Not part of the baseline. On 2026-12-08 Full Disk Access was granted to `buildkite-agent` while chasing job failures on the external-disk Macs; the real cause turned out to be the root-owned output-base symlink (F4), so the grant is probably unnecessary. If a privacy prompt does name `buildkite-agent`: System Settings › Privacy & Security › **Full Disk Access** › **+**, ⌘⇧G, the path the prompt names. The grant is tied to the versioned Homebrew Cellar path (`/opt/homebrew/Cellar/buildkite-agent@3/<version>/bin/buildkite-agent`), so it stops applying after `brew upgrade buildkite-agent@3` (N3). Full Disk Access has not reliably prevented removable-volume prompts on its own (README, "Mac worker volume stalls"); the volume probe (K5) is the safety net.
+
+- [ ] Smoke-test on `bazel-any-test` {#i5 who=laptop hosts=mac}
+
+  Create the build through the API (`bk build create` waits for a terminal and hangs in an agent session).
+
+  ```sh
+  install -m 644 ~/buildkite-staged/homebrew.mxcl.buildkite-agent@3-bazel-any.plist ~/Library/LaunchAgents/
+  launchctl print gui/$(id -u)/homebrew.mxcl.buildkite-agent@3-bazel-any >/dev/null 2>&1 || launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/homebrew.mxcl.buildkite-agent@3-bazel-any.plist
+  # Laptop
+  bk api -X POST /pipelines/mono/builds -d '{"commit":"HEAD","branch":"main","message":"smoke: <host>","env":{"BUILDKITE_ANY_QUEUE":"bazel-any-test"}}' | jq -r '[.number,.state,.web_url] | @tsv'
+  ```
+
+  Expect `bazel-build-test` and `checks` green on `<host>-N-any` with no "building locally" annotation. Keep Screen Sharing open on the first job: answer any privacy prompt naming `buildkite-agent` (I7).
+
+- [ ] Go live on both queues {#i6 who=claude hosts=mac}
+
+  While the test agents are idle:
+
+  ```sh
+  sed -i '' 's/queue=bazel-any-test/queue=bazel-any/' /opt/homebrew/etc/buildkite-agent/buildkite-agent-bazel-any.cfg
+  launchctl kickstart -k gui/$(id -u)/homebrew.mxcl.buildkite-agent@3-bazel-any
+  install -m 644 ~/buildkite-staged/homebrew.mxcl.buildkite-agent@3.plist ~/Library/LaunchAgents/
+  launchctl print gui/$(id -u)/homebrew.mxcl.buildkite-agent@3 >/dev/null 2>&1 || launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/homebrew.mxcl.buildkite-agent@3.plist
+  ```
+
+  The first `mac-app-build` on `<host>-1`/`-2` is the only check the `macos-arm64` agents get; watch it.
+
+  ```sh
+  grep -E '^(spawn|tags)=' /opt/homebrew/etc/buildkite-agent/*.cfg
+  launchctl list | grep buildkite
+  ```
+
+- [ ] Start at boot and smoke-test {#i12 who=laptop hosts=linux}
+
+  `buildkite-agent.service` is a system unit: it starts at boot with nobody logged in, and must stay that way (no lingering for `buildkite-agent`).
+
+  ```sh
+  sudo systemctl unmask buildkite-agent.service
+  sudo systemctl enable --now buildkite-agent
+  systemctl is-enabled buildkite-agent; systemctl is-active buildkite-agent
+  ```
+
+  The smoke build uses `bazel-any-test`, with the existing fleet gate state from I10/J15 (and its complete map when enabled).
+
+  From the laptop with A0's Buildkite credentials, create and inspect the smoke build:
+
+  ```sh
+  bk api -X POST /pipelines/mono/builds -d '{"commit":"HEAD","branch":"main","message":"smoke: <host>","env":{"BUILDKITE_ANY_QUEUE":"bazel-any-test"}}' | jq -r '[.number,.state,.web_url] | @tsv'
+  ```
+
+  Confirm `bazel-build-test` and `checks` are green on this host's test agent before I13.
+
+- [ ] Go live {#i13 who=claude hosts=linux}
+
+  After I12's smoke build is green, while the agent is idle:
+
+  ```sh
+  sudo sed -i 's/queue=bazel-any-test/queue=bazel-any/' /etc/buildkite-agent/buildkite-agent.cfg
+  sudo systemctl restart buildkite-agent
+  sudo grep -E '^(name|spawn|tags)=' /etc/buildkite-agent/buildkite-agent.cfg
+  systemctl is-active buildkite-agent
+  ```
+
+## L. Prove it, then lock it down
+
+- [ ] Reboot and check that everything comes back unattended {#l1 who=claude}
+
+  When the agents are idle, initiate the restart from the laptop (SSH may disconnect). Wait for the machine to return, then run the checks:
+
+  ```sh
+  ssh <host> 'sudo shutdown -r now'
+  ```
+
+  ```sh
+  # macOS
+  ssh <host> 'stat -f %Su /dev/console; uptime; launchctl list | grep -E "buildkite|nativelink|beszel|node_exporter|fseventsd"; sudo launchctl print system/com.brianduff.fseventsd-watchdog | grep "state ="; tailscale status | head -1; mount | grep /Volumes/; pmset -g | grep -E " sleep|autorestart"; grep -a "Worker registered with scheduler" ~/Library/Logs/nativelink/nativelink.log | tail -1 | cut -c1-60'
+  # Linux
+  ssh <host> 'export XDG_RUNTIME_DIR=/run/user/$(id -u); uptime; findmnt -no SOURCE,FSTYPE /mnt/ssd; systemctl is-active buildkite-agent beszel-agent tailscaled ufw prometheus-node-exporter | tr "\n" " "; systemctl --user is-active nativelink-worker nativelink-sandbox-status | tr "\n" " "; loginctl show-user bduff -p Linger; systemctl --failed --no-legend | wc -l'
+  bk agent list --per-page 100 | jq -r '.[] | select(.name|startswith("<host>")) | [.name,.connection_state] | @tsv'
+  ```
+
+  macOS: console owner `brianduff`, eight launchd jobs with a PID (two Buildkite, the worker, the volume probe, Beszel, node_exporter, the fseventsd monitor, SwiftBar's launcher), the watchdog running, external disks mounted, `sleep 0`, a `Worker registered` line stamped after the restart (this is what proves the Local Network grant), and every agent connected. Linux: everything active with nobody logged in, `Linger=yes`, no failed units.
+
+- [ ] Make SSH key-only {#l2 who=claude}
+
+  Optional, before L3. Write the early drop-in so later distro defaults cannot re-enable passwords. Validate and inspect the effective settings before closing the current session; confirm a second key-based login still works.
+
+  ```sh
+  printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\n' | sudo tee /etc/ssh/sshd_config.d/00-ci-key-only.conf
+  sudo /usr/sbin/sshd -t || exit 1
+  if [ "$(uname -s)" = Linux ]; then sudo systemctl reload ssh; fi
+  sudo /usr/sbin/sshd -T | grep -E '^(passwordauthentication|kbdinteractiveauthentication) '
+  ```
+
+  Both values must be `no`. From the laptop:
+
+  ```sh
+  ssh -o BatchMode=yes <host> 'hostname; id -un'
+  ```
+
+- [ ] Remove the setup sudo rule {#l3 who=claude}
+
+  (As of 2026-12-09 headcrash still has its `ci-bootstrap` rule.)
+
+  ```sh
+  sudo rm -f /etc/sudoers.d/ci-bootstrap
+  sudo -k; sudo -n true 2>/dev/null || echo "sudo asks for a password again"
+  ```
+
+  If `sudo -n true` still succeeds, inspect the remaining sudo rules interactively; do not tick this step while another unrestricted setup grant remains.
+
+- [ ] Point SSH at the Tailscale name {#l4 who=laptop}
+
+  After E has joined the tailnet and L1 passed, update B1's managed entry on the laptop. This changes only this host's `HostName`, even on a repeat run. Verify the effective name and connectivity before considering the switch complete.
+
+  ```sh
+  HOST='<host>' python3 - <<'PY'
+  import os, re
+  from pathlib import Path
+  host = os.environ['HOST']
+  p = Path.home() / '.ssh/config.d' / ('ci-' + host)
+  text = p.read_text()
+  text, count = re.subn(r'(?mi)^\s*#?\s*HostName\s+.*$', '  HostName ' + host + '.taildbc1e.ts.net', text)
+  assert count == 1, 'Expected B1 managed entry'
+  p.write_text(text)
+  print(text)
+  PY
+  ssh -G <host> | grep '^hostname '
+  ssh -o BatchMode=yes <host> hostname
+  ```
+
 ## N. Keeping hosts current
+
+After L3, root changes require a human over `ssh -t`. For `who=claude` maintenance, first repeat B3/B4 and finish with L3; the initial setup sudo grant is no longer present.
 
 - [ ] Upgrade workers only through the release pipeline {#n1 who=browser}
 
@@ -1360,7 +2253,24 @@ flunge's iOS jobs sign with `Apple Distribution: Brian Duff (6ZYE3S7J62)` from t
 
 - [ ] Change slots or store caps through `hosts.json` {#n2 who=laptop}
 
-  A `hosts.json` PR, then a gated rollout. On Linux, install the matching `memory.conf` and `daemon-reload` before approving a slot increase.
+  From a laptop main checkout, prepare a PR changing only the desired host's capacity. Preserve its other fields and record the prior slot count. On Linux, run J14's memory-cap commands interactively with sudo before approving any slot increase. The gated N1 rollout applies the inventory after merge; never edit the running worker's plist/config to change capacity.
+
+  ```sh
+  REPO='<absolute-mono-checkout>' HOST='<host>' SLOTS='<slots>' CAP='<store-cap-bytes>' python3 - <<'PY'
+  import json, os
+  from pathlib import Path
+  p = Path(os.environ['REPO']) / 'tools/remote-execution/nativelink/release/hosts.json'
+  doc = json.loads(p.read_text())
+  host, = [h for h in doc['hosts'] if h['name'] == os.environ['HOST']]
+  slots, cap = int(os.environ['SLOTS']), int(os.environ['CAP'])
+  assert slots > 0 and cap > 0
+  if host['slots'] != slots: host['previous_slots'] = host['slots']
+  host.update(slots=slots, store_cap=cap)
+  p.write_text(json.dumps(doc, indent=2) + '\n')
+  print(json.dumps(host, indent=2))
+  PY
+  bazel test //tools/remote-execution:release_test
+  ```
 
 - [ ] Re-grant Full Disk Access after `brew upgrade buildkite-agent@3` {#n3 who=screen-sharing hosts=mac}
 
@@ -1372,21 +2282,26 @@ flunge's iOS jobs sign with `Apple Distribution: Brian Duff (6ZYE3S7J62)` from t
 
 - [ ] Check external disks after a Mac restarts {#n5 who=claude hosts=mac}
 
-  `mount | grep /Volumes/` before trusting the host (F3).
+  ```sh
+  mount | grep /Volumes/
+  diskutil info /Volumes/ssd | grep -E 'Volume Name|Mount Point'
+  ```
+
+  On hosts with external output bases, also verify F4's symlink resolves to the mounted target before trusting the host.
 
 - [ ] After a power cut, power on any Linux host that did not come back {#n6 who=at-mac hosts=linux}
 
   Every Mac should be back within minutes (`autorestart`, auto-login). A Linux host that is not on the tailnet did not power on: press its button, then check its firmware setting (A8).
 
-- [ ] Change the hub only by the README's procedure {#n7 who=claude hosts=headcrash}
+- [ ] Change the hub only by the README's procedure {#n7 who=laptop hosts=headcrash}
 
   Config, binary and units on headcrash follow `tools/remote-execution/README.md`, "Installing or updating hub files" and "Updating the hub's binary". A hub restart fails every remote action in flight on both operating systems.
 
 ## O. Open remediation (current hosts)
 
-These are one-off fixes for the existing fleet, found in the 2026-12-09 audit; remove a step from this section once it is fixed on every host it lists.
+These are one-off fixes for the existing fleet, found in the 2026-12-09 audit; remove a step from this section once it is fixed on every host it lists. These hosts have already passed L3: root changes are `who=laptop`, in an interactive `ssh -t <host>` session with the account password. For an agent to perform any `who=claude` maintenance, first repeat B3/B4 for that host and remove the temporary rule with L3 when finished. Source files require D5 (Mac) or D9 (Linux). O3 restores diziet before O7; do not use diziet as a copy source until then.
 
-- [ ] Install the fseventsd watchdog on gravitas {#o1 who=claude hosts=gravitas}
+- [ ] Install the fseventsd watchdog on gravitas {#o1 who=laptop hosts=gravitas}
 
   Why: its installer was run without `sudo`, so the root LaunchDaemon and the `CI_MACOS_REQUIRE_FSEVENTSD_WATCHDOG=1` line in the Buildkite agent hook are missing. Run K4 with `sudo`, then verify:
 
@@ -1396,7 +2311,7 @@ These are one-off fixes for the existing fleet, found in the 2026-12-09 audit; r
   grep -x 'export CI_MACOS_REQUIRE_FSEVENTSD_WATCHDOG=1' /opt/homebrew/etc/buildkite-agent/hooks/environment
   ```
 
-- [ ] Install the fseventsd watchdog on killingtime {#o2 who=claude hosts=killingtime}
+- [ ] Install the fseventsd watchdog on killingtime {#o2 who=laptop hosts=killingtime}
 
   Why: same as O1 (installer run without `sudo`; LaunchDaemon and hook line missing). Run K4 with `sudo`, then verify:
 
@@ -1462,18 +2377,7 @@ These are one-off fixes for the existing fleet, found in the 2026-12-09 audit; r
   curl --fail "http://<private ip>:9787/sandbox"
   ```
 
-- [ ] Remove the leftover setup sudo rule on headcrash {#o8 who=claude hosts=headcrash}
-
-  Why: the temporary `ci-bootstrap` rule from setup is still present, leaving passwordless root for the login user. Do L3, then verify:
-
-  ```sh
-  ls /etc/sudoers.d
-  sudo -l -U brianduff
-  ```
-
-  `ci-bootstrap` must not be listed and `sudo -l` must show no `NOPASSWD: ALL`.
-
-- [ ] Move node_exporter to the system unit on empiricist {#o9 who=claude hosts=empiricist}
+- [ ] Move node_exporter to the system unit on empiricist {#o9 who=laptop hosts=empiricist}
 
   Why: it runs as a user unit `node-exporter.service` instead of the system `prometheus-node-exporter.service` the Ubuntu setup script installs. Disable the user unit first, then run K10 (the commands are in `prometheus/README.md`):
 
@@ -1487,7 +2391,7 @@ These are one-off fixes for the existing fleet, found in the 2026-12-09 audit; r
 
   Port 9100 must be held by `prometheus-node-exporter`, and the Prometheus `node` target for empiricist must be `up`.
 
-- [ ] Move node_exporter to the system unit on zoologist {#o10 who=claude hosts=zoologist}
+- [ ] Move node_exporter to the system unit on zoologist {#o10 who=laptop hosts=zoologist}
 
   Why: as O9. Disable the user unit, run K10, verify:
 
@@ -1518,6 +2422,7 @@ These are one-off fixes for the existing fleet, found in the 2026-12-09 audit; r
   Proceed only after confirming the active config points exclusively at `/mnt/ssd/nativelink-linux-worker/v1.8`, no unit references either old directory, and neither `lsof` scan finds open files. Investigate scan errors rather than treating them as no matches. Then remove only the two old directories with `sudo rm -rf -- /mnt/ssd/nativelink-linux-worker/content /mnt/ssd/nativelink-linux-worker/content.exec`. Verify reclaimed space:
 
   ```sh
+  sudo rm -rf -- /mnt/ssd/nativelink-linux-worker/content /mnt/ssd/nativelink-linux-worker/content.exec
   df -h /mnt/ssd
   ```
 
@@ -1561,3 +2466,23 @@ These are one-off fixes for the existing fleet, found in the 2026-12-09 audit; r
   ```sh
   vmstat 5
   ```
+
+  Only if the investigation supports lowering swappiness, apply the chosen value (10 here). This does not relocate or delete swap:
+
+  ```sh
+  printf 'vm.swappiness = 10\n' | sudo tee /etc/sysctl.d/90-ci-swappiness.conf
+  sudo sysctl --system
+  sysctl vm.swappiness
+  swapon --show
+  ```
+
+- [ ] Remove the leftover setup sudo rule on headcrash {#o8 who=laptop hosts=headcrash}
+
+  Why: the temporary `ci-bootstrap` rule from setup is still present, leaving passwordless root for the login user. After the other headcrash remediation, run L3 in an interactive `ssh -t headcrash` session, then verify:
+
+  ```sh
+  ls /etc/sudoers.d
+  sudo -l -U bduff
+  ```
+
+  `ci-bootstrap` must not be listed and `sudo -l` must show no `NOPASSWD: ALL`.
