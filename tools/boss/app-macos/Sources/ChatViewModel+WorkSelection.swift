@@ -236,7 +236,11 @@ extension ChatViewModel {
             navigator.retainedTask = nil
             if navigator.mode == .navigator { selectionHistory.rememberRoot(nil, scope: navigatorScopeKey) }
         }
-        if let taskID, let task = task(withID: taskID) { selectedWorkProductID = task.productID }
+        // Assigning the product drops every derived work cache, so only do it
+        // when the card actually belongs to another one.
+        if let taskID, let task = task(withID: taskID), task.productID != selectedWorkProductID {
+            selectedWorkProductID = task.productID
+        }
         selectedWorkCardID = taskID
     }
 

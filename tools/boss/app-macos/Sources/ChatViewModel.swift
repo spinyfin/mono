@@ -40,7 +40,10 @@ final class ChatViewModel: ObservableObject {
         products.filter { $0.status != "archived" }
     }
     @Published var projectsByProductID: [String: [WorkProject]] = [:] {
-        didSet { notePublishedWorkInputChanged() }
+        didSet {
+            cachedProjectsByID = nil
+            notePublishedWorkInputChanged()
+        }
     }
     @Published var tasksByProjectID: [String: [WorkTask]] = [:] {
         didSet { notePublishedWorkInputChanged() }
@@ -1390,7 +1393,9 @@ final class ChatViewModel: ObservableObject {
     /// `nil` whenever a published input changes (see `invalidateWorkCache`).
     /// Keeps engine pushes that don't touch the work tree (e.g.
     /// `worker.live_states`) from re-walking the projects/tasks/chores trees.
-    var cachedNavigatorSections: [NavigatorSectionRows]?
+    var cachedNavigatorSnapshot: NavigatorSnapshot?
+    /// Survives invalidation so an unchanged rederivation keeps its revision.
+    var lastNavigatorSnapshot: NavigatorSnapshot?
     var cachedNavigatorCompatibility: (message: String?, computed: Bool)?
     var cachedSidebarCounts: WorkSidebarCounts?
     var cachedParkedProjects: [String: WorkProject]?
@@ -1425,6 +1430,11 @@ final class ChatViewModel: ObservableObject {
     /// measured main-thread hot leaf during hover-while-scroll jank.
     /// Rebuilt lazily, same pattern as `cachedGatingPrereqs`.
     var cachedInReviewRevisionsByParentID: [String: [WorkTask]]?
+    /// Backing storage for `activeRevisions(forParentID:)`, which every
+    /// mounted card asks on every refresh.
+    var cachedOpenRevisionsByChainRootID: [String: [WorkTask]]?
+    /// Backing storage for `project(withID:)`.
+    var cachedProjectsByID: [String: WorkProject]?
     var cachedDoneRevisionsByParentID: [String: [WorkTask]]?
     /// Backing storage for `workBoardRepoMode` (ChatViewModel+BoardHelpers).
     /// `nil` means "invalidated — rebuild on next read". `WorkBoardRepoMode.compute`
@@ -1475,7 +1485,7 @@ final class ChatViewModel: ObservableObject {
         if keys.contains(.boardLayout) {
             cachedSidebarCounts = nil
             cachedParkedProjects = nil
-            cachedNavigatorSections = nil
+            cachedNavigatorSnapshot = nil
             cachedNavigatorCompatibility = nil
             cachedVisibleItems = nil
             cachedItemsByColumn.removeAll(keepingCapacity: true)
@@ -1493,6 +1503,7 @@ final class ChatViewModel: ObservableObject {
             cachedGatingPrereqs = nil
         }
         if keys.contains(.revisions) {
+            cachedOpenRevisionsByChainRootID = nil
             cachedInReviewRevisionsByParentID = nil
             cachedDoneRevisionsByParentID = nil
         }

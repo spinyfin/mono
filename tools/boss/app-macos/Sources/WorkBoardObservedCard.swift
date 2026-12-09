@@ -30,6 +30,10 @@ final class WorkCardRenderState: ObservableObject {
     private var lastWorkerCheck: LiveWorkerStateStore.CheckState?
     private var lastAttached: [WorkerLiveState] = []
     private var style: KanbanBoardStyle
+    /// Set once a hidden card has rendered its hidden state (no selection, so
+    /// no popover). It then waits for the board to come back, which
+    /// republishes every card.
+    private var settledWhileHidden = false
 
     init(model: ChatViewModel, id: String, column: WorkBoardColumnKey, style: KanbanBoardStyle) {
         self.style = style
@@ -47,6 +51,10 @@ final class WorkCardRenderState: ObservableObject {
 
     private func refresh(model: ChatViewModel, id: String, column: WorkBoardColumnKey, liveOnly: Bool) {
         if liveOnly && column != .doing && column != .review { return }
+        let isHidden = model.navigator.mode != .kanban
+        if isHidden && settledWhileHidden { return }
+        if !liveOnly { settledWhileHidden = isHidden }
+        NavigatorWorkCounters.shared.record(.cardRefresh)
         guard let task = model.task(withID: id) else {
             if value != nil { value = nil }
             return

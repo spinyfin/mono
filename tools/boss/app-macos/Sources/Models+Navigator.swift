@@ -126,6 +126,11 @@ struct NavigatorRow: Identifiable, Equatable {
     let projection: NavigatorRoot
     let matchingAskID: String?
     var id: String { task.id }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        NavigatorWorkCounters.shared.record(.rowComparison)
+        return lhs.task == rhs.task && lhs.projection == rhs.projection && lhs.matchingAskID == rhs.matchingAskID
+    }
 }
 
 struct NavigatorSectionRows: Identifiable, Equatable {
@@ -133,6 +138,20 @@ struct NavigatorSectionRows: Identifiable, Equatable {
     let rows: [NavigatorRow]
     let total: Int
     var id: NavigatorSection { section }
+}
+
+/// The navigator list as last derived from the work tree. `revision` changes
+/// exactly when `sections` or `projectNames` do, so holders compare it instead
+/// of the rows: every row carries a whole `WorkTask`.
+struct NavigatorSnapshot: Equatable {
+    let revision: Int
+    let sections: [NavigatorSectionRows]
+    /// Row id → project name; empty when the scope is a single project.
+    let projectNames: [String: String]
+    /// Ids of the rows in `sections`, whether or not their section is expanded.
+    let rowIDs: Set<String>
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.revision == rhs.revision }
 }
 
 /// Original brief vs the current revision ask. Identity is the document's

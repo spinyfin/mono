@@ -15,9 +15,15 @@ extension ChatViewModel {
     }
 
     func navigatorIncludes(_ task: WorkTask) -> Bool {
+        navigatorIncludes(task, visibleProjectIDs: visibleSelectedProjectFilterIDs)
+    }
+
+    /// `visibleSelectedProjectFilterIDs` sorts the product's projects, so a
+    /// pass over many tasks resolves it once and hands it in.
+    private func navigatorIncludes(_ task: WorkTask, visibleProjectIDs: Set<String>) -> Bool {
         task.productID == selectedWorkProductID
             && (!filterToChoresOnly || task.projectID == nil)
-            && (visibleSelectedProjectFilterIDs.isEmpty || task.projectID.map(visibleSelectedProjectFilterIDs.contains) == true)
+            && (visibleProjectIDs.isEmpty || task.projectID.map(visibleProjectIDs.contains) == true)
     }
 
     var navigatorCompatibilityMessage: String? {
@@ -45,10 +51,42 @@ extension ChatViewModel {
         return nil
     }
 
-    var navigatorSections: [NavigatorSectionRows] {
-        if let cachedNavigatorSections { return cachedNavigatorSections }
+    var navigatorSections: [NavigatorSectionRows] { navigatorSnapshot.sections }
+
+    var navigatorSnapshot: NavigatorSnapshot {
+        if let cachedNavigatorSnapshot { return cachedNavigatorSnapshot }
+        NavigatorWorkCounters.shared.record(.sectionDerivation)
+        let visibleProjectIDs = visibleSelectedProjectFilterIDs
+        let sections = deriveNavigatorSections(visibleProjectIDs: visibleProjectIDs)
+        var projectNames: [String: String] = [:]
+        if visibleProjectIDs.count != 1 {
+            for section in sections {
+                for row in section.rows {
+                    if let name = projectName(for: row.task.projectID) { projectNames[row.id] = name }
+                }
+            }
+        }
+        // Keep the previous revision (and buffers) when an invalidation left
+        // the list as it was, so the view does not re-render for it.
+        let snapshot: NavigatorSnapshot
+        if let last = lastNavigatorSnapshot, last.sections == sections, last.projectNames == projectNames {
+            snapshot = last
+        } else {
+            snapshot = NavigatorSnapshot(
+                revision: (lastNavigatorSnapshot?.revision ?? 0) + 1,
+                sections: sections, projectNames: projectNames,
+                rowIDs: Set(sections.lazy.flatMap(\.rows).map(\.id)))
+        }
+        cachedNavigatorSnapshot = snapshot
+        lastNavigatorSnapshot = snapshot
+        return snapshot
+    }
+
+    private func deriveNavigatorSections(visibleProjectIDs: Set<String>) -> [NavigatorSectionRows] {
         let tasks = navigatorTasks
-        let roots = tasks.filter { navigatorIncludes($0) && $0.deletedAt == nil && $0.status != "archived" }
+        let roots = tasks.filter {
+            navigatorIncludes($0, visibleProjectIDs: visibleProjectIDs) && $0.deletedAt == nil && $0.status != "archived"
+        }
             .compactMap { task -> NavigatorRow? in
                 guard let projection = task.navigator, projection.version == 1,
                       projection.rootTaskId == task.id, let root = projection.root else { return nil }
@@ -65,7 +103,7 @@ extension ChatViewModel {
                 || task.description.localizedCaseInsensitiveContains(query)
         }.sorted { $0.id < $1.id }
         let asksByRoot = Dictionary(grouping: matchingAsks, by: { $0.navigator?.rootTaskId ?? $0.id })
-        let sections = NavigatorSection.allCases.map { section in
+        return NavigatorSection.allCases.map { section in
             let all = roots.filter { $0.projection.displaySection == section }
             let shown = all.compactMap { row -> NavigatorRow? in
                 guard let query else { return row }
@@ -76,8 +114,6 @@ extension ChatViewModel {
             }
             return NavigatorSectionRows(section: section, rows: shown, total: all.count)
         }
-        cachedNavigatorSections = sections
-        return sections
     }
 
     var navigatorCollapsed: Set<NavigatorSection> {
@@ -85,7 +121,8 @@ extension ChatViewModel {
     }
 
     var navigatorVisibleRows: [NavigatorRow] {
-        navigatorSections.filter { !navigatorCollapsed.contains($0.section) }.flatMap(\.rows)
+        let collapsed = navigatorCollapsed
+        return navigatorSections.filter { !collapsed.contains($0.section) }.flatMap(\.rows)
     }
 
     var navigatorSelectedTask: WorkTask? {
@@ -97,7 +134,7 @@ extension ChatViewModel {
         guard task(withID: id) != nil, selected.deletedAt == nil, selected.status != "archived" else {
             return "This task was archived or removed. Showing the last available detail."
         }
-        if !navigatorSections.flatMap(\.rows).contains(where: { $0.id == id }) {
+        if !navigatorSnapshot.rowIDs.contains(id) {
             return "This task is hidden by the current search."
         }
         if let root = selected.navigator?.root {

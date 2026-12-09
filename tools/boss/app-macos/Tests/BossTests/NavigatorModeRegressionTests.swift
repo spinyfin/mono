@@ -130,11 +130,11 @@ final class NavigatorModeRegressionTests: XCTestCase {
     func testNavigatorCacheInvalidatesForSearchAndSnapshot() {
         let model = NavigatorTestFixture.model([NavigatorTestFixture.task()])
         XCTAssertEqual(model.navigatorSections[1].rows.count, 1)
-        XCTAssertNotNil(model.cachedNavigatorSections)
+        XCTAssertNotNil(model.cachedNavigatorSnapshot)
         XCTAssertNil(model.navigatorCompatibilityMessage)
         XCTAssertNotNil(model.cachedNavigatorCompatibility)
         model.workSearchText = "no match"
-        XCTAssertNil(model.cachedNavigatorSections)
+        XCTAssertNil(model.cachedNavigatorSnapshot)
         XCTAssertTrue(model.navigatorSections[1].rows.isEmpty)
         model.workSearchText = ""
         NavigatorTestFixture.snapshot(model, [NavigatorTestFixture.task(section: "landed")])

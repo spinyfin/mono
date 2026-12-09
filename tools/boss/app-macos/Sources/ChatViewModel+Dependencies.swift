@@ -24,6 +24,7 @@ extension ChatViewModel {
     /// - `productLevelTasksByProductID`: product-level investigations and any
     ///   other product-level kind (issue #886).
     func rebuildTaskIndex() {
+        NavigatorWorkCounters.shared.record(.taskIndexBuild)
         var index: [String: WorkTask] = [:]
         for tasks in tasksByProjectID.values {
             for task in tasks where index[task.id] == nil { index[task.id] = task }
@@ -38,7 +39,6 @@ extension ChatViewModel {
             for task in tasks where index[task.id] == nil { index[task.id] = task }
         }
         taskIndexByID = index
-        cachedDeferredWorkIndex = DeferredWorkIndex(tasks: index, dependencies: dependenciesByProductID)
     }
 
     /// Resolve the human-readable label for the rows currently gating
@@ -180,19 +180,19 @@ extension ChatViewModel {
     /// the hover highlight and the click resolver below, which MUST agree on
     /// membership.
     func activeRevisions(forParentID taskID: String) -> [WorkTask] {
-        let matches: (WorkTask) -> Bool = { [self] candidate in
-            candidate.kind == "revision"
-                && candidate.canStillChangePR
-                && revisionChainRootID(for: candidate.id) == taskID
+        if let cachedOpenRevisionsByChainRootID { return cachedOpenRevisionsByChainRootID[taskID] ?? [] }
+        var index: [String: [WorkTask]] = [:]
+        func collect(_ tasks: [WorkTask]) {
+            NavigatorWorkCounters.shared.record(.revisionScanStep, tasks.count)
+            for candidate in tasks where candidate.kind == "revision" && candidate.canStillChangePR {
+                guard let rootID = revisionChainRootID(for: candidate.id) else { continue }
+                index[rootID, default: []].append(candidate)
+            }
         }
-        var candidates: [WorkTask] = []
-        for tasks in tasksByProjectID.values {
-            candidates.append(contentsOf: tasks.filter(matches))
-        }
-        for revisions in productLevelRevisionsByProductID.values {
-            candidates.append(contentsOf: revisions.filter(matches))
-        }
-        return candidates
+        for tasks in tasksByProjectID.values { collect(tasks) }
+        for revisions in productLevelRevisionsByProductID.values { collect(revisions) }
+        cachedOpenRevisionsByChainRootID = index
+        return index[taskID] ?? []
     }
 
     /// Called when the pointer enters or leaves an "In revision" badge on a

@@ -279,12 +279,14 @@ extension ChatViewModel {
     /// affordance) can resolve a section's `projectID` to a full
     /// `WorkProject` without re-walking the projects map itself.
     func project(withID id: String) -> WorkProject? {
+        if let cachedProjectsByID { return cachedProjectsByID[id] }
+        var index: [String: WorkProject] = [:]
         for projects in projectsByProductID.values {
-            if let project = projects.first(where: { $0.id == id }) {
-                return project
-            }
+            NavigatorWorkCounters.shared.record(.projectScanStep, projects.count)
+            for project in projects where index[project.id] == nil { index[project.id] = project }
         }
-        return nil
+        cachedProjectsByID = index
+        return index[id]
     }
 
     func task(withID id: String) -> WorkTask? {

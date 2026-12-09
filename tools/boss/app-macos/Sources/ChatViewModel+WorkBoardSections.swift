@@ -403,7 +403,8 @@ extension ChatViewModel {
         if referencesChanged {
             doneReferencesByProductID[productID] = Dictionary(metadata.references.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
         }
-        invalidateWorkCache(referencesChanged ? [.boardLayout, .dependencies] : .boardLayout)
+        // The references also resolve revision chains through hidden Done rows.
+        invalidateWorkCache(referencesChanged ? [.boardLayout, .dependencies, .revisions] : .boardLayout)
     }
 
     func doneExpansionChanged(sectionID: String, expanded: Bool) {
