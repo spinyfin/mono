@@ -161,12 +161,12 @@ fn install_one_lifecycle_trigger(conn: &Connection, spec: &LifecycleTriggerSpec,
     let origin = if spec.table == "merge_intents" {
         "NEW.origin"
     } else {
-        "(SELECT origin FROM merge_intents WHERE work_item_id = NEW.work_item_id AND pr_url = NEW.pr_url ORDER BY CAST(created_at AS INTEGER) DESC LIMIT 1)"
+        "(SELECT origin FROM merge_intents WHERE work_item_id = NEW.work_item_id AND pr_url = NEW.pr_url ORDER BY (status = 'active') DESC, CAST(created_at AS INTEGER) DESC, rowid DESC LIMIT 1)"
     };
     let decision_id = if spec.table == "merge_intents" {
         "NEW.decision_id"
     } else {
-        "(SELECT decision_id FROM merge_intents WHERE work_item_id = NEW.work_item_id AND pr_url = NEW.pr_url ORDER BY CAST(created_at AS INTEGER) DESC LIMIT 1)"
+        "(SELECT decision_id FROM merge_intents WHERE work_item_id = NEW.work_item_id AND pr_url = NEW.pr_url ORDER BY (status = 'active') DESC, CAST(created_at AS INTEGER) DESC, rowid DESC LIMIT 1)"
     };
     let payload = if with_provenance {
         format!(

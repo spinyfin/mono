@@ -868,6 +868,11 @@ pub(crate) fn record_merge_intent_in_tx(
     )
 }
 
+pub(crate) enum AutomaticMergeIntentOutcome {
+    Recorded(Box<MergeIntent>),
+    HumanStands(String),
+}
+
 /// Record an automatic-origin request linked to an accepted decision.
 /// A standing human or unknown request is left in place; the caller must
 /// not replace it.
@@ -877,7 +882,7 @@ pub(crate) fn record_automatic_merge_intent_in_tx(
     pr_url: &str,
     approved_head_sha: Option<&str>,
     decision_id: &str,
-) -> Result<MergeIntent> {
+) -> Result<AutomaticMergeIntentOutcome> {
     let standing: Option<(String, String)> = tx
         .query_row(
             &format!(
@@ -891,7 +896,7 @@ pub(crate) fn record_automatic_merge_intent_in_tx(
     if let Some((intent_id, origin)) = standing
         && origin != MERGE_INTENT_ORIGIN_AUTOMATIC
     {
-        anyhow::bail!("human merge request stands:{intent_id}");
+        return Ok(AutomaticMergeIntentOutcome::HumanStands(intent_id));
     }
     record_merge_intent_with_origin_in_tx(
         tx,
@@ -901,6 +906,7 @@ pub(crate) fn record_automatic_merge_intent_in_tx(
         MERGE_INTENT_ORIGIN_AUTOMATIC,
         Some(decision_id),
     )
+    .map(|intent| AutomaticMergeIntentOutcome::Recorded(Box::new(intent)))
 }
 
 fn record_merge_intent_with_origin_in_tx(

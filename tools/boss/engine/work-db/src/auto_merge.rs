@@ -2,7 +2,8 @@
 //! acceptance. Standing merge requests keep a separate origin; this module
 //! never submits to GitHub or Trunk.
 use super::*;
-use crate::merge_intent::record_automatic_merge_intent_in_tx;
+use crate::auto_merge_migration::ACTIVE_STATUSES_SQL;
+use crate::merge_intent::{AutomaticMergeIntentOutcome, record_automatic_merge_intent_in_tx};
 use boss_github::pr_url::{canonical_pr_url, repo_from_pr_url_lenient};
 use boss_protocol::{MERGE_INTENT_INVALIDATED, MERGE_INTENT_REASON_NO_DECISION, MergeIntent};
 
@@ -414,12 +415,15 @@ fn write_control(
     active: bool,
     actor: &str,
     reason: Option<&str>,
-) -> Result<AutoMergeControl> {
+) -> Result<Option<AutoMergeControl>> {
     let current = query_control(conn, scope_kind, scope_key)?;
     if let Some(row) = current.as_ref()
         && row.active == active
     {
-        return Ok(row.clone());
+        return Ok(Some(row.clone()));
+    }
+    if current.is_none() && !active {
+        return Ok(None);
     }
     let generation = control_generation(current.as_ref()) + 1;
     let now = now_string();
@@ -450,7 +454,7 @@ fn write_control(
         ],
     )?;
     bump_control_epoch(conn)?;
-    query_control(conn, scope_kind, scope_key)?.context("auto-merge control vanished after write")
+    query_control(conn, scope_kind, scope_key)
 }
 
 fn invalidate_current_for_pr(
@@ -500,6 +504,26 @@ fn invalidate_current_for_pr(
     Ok(true)
 }
 
+fn task_is_admissible(conn: &Connection, decision: &AutoMergeDecision) -> Result<bool> {
+    let facts: Option<(Option<String>, bool)> = conn.query_row(
+        "SELECT pr_url, status = 'in_review' AND parked_at IS NULL AND deleted_at IS NULL
+            AND COALESCE(review_required_state, '') != 'changes_requested'
+            AND NOT EXISTS (SELECT 1 FROM tasks r WHERE r.parent_task_id = tasks.id AND r.kind = 'revision'
+                AND (r.status NOT IN ('done', 'archived') OR CAST(r.created_at AS INTEGER) > CAST(?2 AS INTEGER)
+                    OR CAST(r.updated_at AS INTEGER) > CAST(?2 AS INTEGER)))
+            AND NOT EXISTS (SELECT 1 FROM work_executions e WHERE e.work_item_id = tasks.id AND e.kind NOT IN ('pr_review', 'pr_review_guide', 'progression')
+                AND (e.status NOT IN ('completed', 'failed', 'abandoned', 'cancelled', 'orphaned')
+                    OR CAST(e.created_at AS INTEGER) > CAST(?2 AS INTEGER)
+                    OR CAST(e.finished_at AS INTEGER) > CAST(?2 AS INTEGER)))
+         FROM tasks WHERE id = ?1",
+        params![decision.work_item_id, decision.assessed_at],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    Ok(facts.is_some_and(|(url, admissible)| {
+        admissible && url.as_deref().and_then(canonical_pr_url).as_deref() == Some(decision.pr_url.as_str())
+    }))
+}
+
 fn observation_facts(conn: &Connection, work_item_id: &str) -> Result<(Option<String>, i64)> {
     conn.query_row(
         "SELECT NULLIF(pr_head_sha, ''), COALESCE(pr_head_observation_generation, 0)
@@ -536,13 +560,13 @@ impl WorkDb {
     /// Indexed active/current rows, so a restart scan does not read history.
     pub fn list_current_auto_merge(&self) -> Result<Vec<AutoMergeCurrent>> {
         let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT pr_url, decision_id, work_item_id, status, evidence_generation, policy_digest,
                     head_sha, intent_id, updated_at
              FROM auto_merge_current
-             WHERE status IN ('proposed', 'accepted', 'armed')
-             ORDER BY updated_at",
-        )?;
+             WHERE status IN ({ACTIVE_STATUSES_SQL})
+             ORDER BY updated_at"
+        ))?;
         let rows = stmt.query_map([], map_current)?;
         collect_rows(rows)
     }
@@ -578,10 +602,11 @@ impl WorkDb {
             actor,
             reason,
             AUTO_MERGE_STATUS_VETOED,
-        )
+        )?
+        .context("active veto missing after write")
     }
 
-    pub fn clear_auto_merge_pr_veto(&self, pr_url: &str, actor: &str) -> Result<AutoMergeControl> {
+    pub fn clear_auto_merge_pr_veto(&self, pr_url: &str, actor: &str) -> Result<Option<AutoMergeControl>> {
         self.write_pr_control(
             pr_url,
             AUTO_MERGE_SCOPE_PR_VETO,
@@ -598,10 +623,11 @@ impl WorkDb {
         actor: &str,
         reason: Option<&str>,
     ) -> Result<AutoMergeControl> {
-        self.write_repo_control(pr_url, true, actor, reason)
+        self.write_repo_control(pr_url, true, actor, reason)?
+            .context("active hold missing after write")
     }
 
-    pub fn clear_auto_merge_repo_hold(&self, pr_url: &str, actor: &str) -> Result<AutoMergeControl> {
+    pub fn clear_auto_merge_repo_hold(&self, pr_url: &str, actor: &str) -> Result<Option<AutoMergeControl>> {
         self.write_repo_control(pr_url, false, actor, None)
     }
 
@@ -631,7 +657,7 @@ impl WorkDb {
         actor: &str,
         reason: Option<&str>,
         event: &str,
-    ) -> Result<AutoMergeControl> {
+    ) -> Result<Option<AutoMergeControl>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let canonical = canonicalize_pr(pr_url)?;
@@ -655,16 +681,16 @@ impl WorkDb {
         active: bool,
         actor: &str,
         reason: Option<&str>,
-    ) -> Result<AutoMergeControl> {
+    ) -> Result<Option<AutoMergeControl>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let repo = repo_scope_key(pr_url)?;
         let control = write_control(&tx, AUTO_MERGE_SCOPE_REPO_HOLD, &repo, active, actor, reason)?;
         if active {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare(&format!(
                 "SELECT pr_url FROM auto_merge_current
-                 WHERE status IN ('proposed', 'accepted', 'armed')",
-            )?;
+                 WHERE status IN ({ACTIVE_STATUSES_SQL})"
+            ))?;
             let urls: Vec<String> = stmt.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
             drop(stmt);
             for url in urls {
@@ -684,20 +710,19 @@ impl WorkDb {
     }
 }
 
+#[work_db_boundary::instrument]
 impl WorkDb {
     /// Atomically accept a proposable decision when every compared generation
     /// still matches, and record an automatic-origin standing request.
+    /// Storage failures are returned by the outer result; admission verdicts by the inner result.
     pub fn accept_auto_merge_decision(
         &self,
         input: AcceptAutoMergeInput,
-    ) -> std::result::Result<AutoMergeAccept, AutoMergeAcceptError> {
-        let mut conn = self.connect().map_err(|_| AutoMergeAcceptError::UnknownDecision)?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|_| AutoMergeAcceptError::UnknownDecision)?;
+    ) -> Result<std::result::Result<AutoMergeAccept, AutoMergeAcceptError>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let accepted = accept_auto_merge_decision_in_tx(&tx, input)?;
-        tx.commit()
-            .map_err(|_| AutoMergeAcceptError::Stale { field: "transaction" })?;
+        tx.commit()?;
         Ok(accepted)
     }
 }
@@ -789,83 +814,82 @@ fn record_auto_merge_decision_in_tx(tx: &Connection, input: RecordAutoMergeDecis
 fn accept_auto_merge_decision_in_tx(
     tx: &Connection,
     input: AcceptAutoMergeInput,
-) -> Result<AutoMergeAccept, AutoMergeAcceptError> {
-    let decision = query_decision(tx, &input.decision_id)
-        .ok()
-        .flatten()
-        .ok_or(AutoMergeAcceptError::UnknownDecision)?;
-    if decision.verdict != AUTO_MERGE_VERDICT_PROPOSE {
-        return Err(AutoMergeAcceptError::NotProposable {
-            verdict: decision.verdict,
-        });
+) -> Result<std::result::Result<AutoMergeAccept, AutoMergeAcceptError>> {
+    let decision = query_decision(tx, &input.decision_id)?;
+    let Some(decision) = decision else {
+        return Ok(Err(AutoMergeAcceptError::UnknownDecision));
+    };
+    if decision.verdict != AUTO_MERGE_VERDICT_PROPOSE || decision.mode != AUTO_MERGE_MODE_ENFORCE {
+        return Ok(Err(AutoMergeAcceptError::NotProposable {
+            verdict: format!("{} in {} mode", decision.verdict, decision.mode),
+        }));
     }
-    let current = query_current(tx, &decision.pr_url)
-        .ok()
-        .flatten()
-        .ok_or(AutoMergeAcceptError::UnknownDecision)?;
+    let current = query_current(tx, &decision.pr_url)?;
+    let Some(current) = current else {
+        return Ok(Err(AutoMergeAcceptError::UnknownDecision));
+    };
     if current.decision_id != decision.id {
-        return Err(AutoMergeAcceptError::AlreadyInvalid { status: current.status });
-    }
-    if current.status == AUTO_MERGE_STATUS_ACCEPTED
-        && let Some(intent_id) = current.intent_id.as_deref()
-        && let Ok(Some(intent)) = crate::merge_intent::query_intent_by_id(tx, intent_id)
-        && intent.is_active()
-    {
-        return Ok(AutoMergeAccept { intent, reused: true });
+        return Ok(Err(AutoMergeAcceptError::AlreadyInvalid { status: current.status }));
     }
     if !matches!(
         current.status.as_str(),
         AUTO_MERGE_STATUS_PROPOSED | AUTO_MERGE_STATUS_ACCEPTED
     ) {
-        return Err(AutoMergeAcceptError::AlreadyInvalid { status: current.status });
+        return Ok(Err(AutoMergeAcceptError::AlreadyInvalid { status: current.status }));
     }
     if decision.policy_digest != input.expected_policy_digest {
-        return Err(AutoMergeAcceptError::Stale { field: "policy_digest" });
+        return Ok(Err(AutoMergeAcceptError::Stale { field: "policy_digest" }));
     }
     if decision.head_sha != input.expected_head_sha {
-        return Err(AutoMergeAcceptError::Stale { field: "head_sha" });
+        return Ok(Err(AutoMergeAcceptError::Stale { field: "head_sha" }));
     }
     if decision.evidence_generation != input.expected_evidence_generation {
-        return Err(AutoMergeAcceptError::Stale {
+        return Ok(Err(AutoMergeAcceptError::Stale {
             field: "evidence_generation",
-        });
+        }));
     }
-    let (head, generation) =
-        observation_facts(tx, &decision.work_item_id).map_err(|_| AutoMergeAcceptError::Stale {
-            field: "evidence_generation",
-        })?;
+    if !task_is_admissible(tx, &decision)? {
+        return Ok(Err(AutoMergeAcceptError::Stale { field: "task_state" }));
+    }
+    let (head, generation) = observation_facts(tx, &decision.work_item_id)?;
     if head.as_deref() != Some(input.expected_head_sha.as_str()) {
-        return Err(AutoMergeAcceptError::Stale { field: "head_sha" });
+        return Ok(Err(AutoMergeAcceptError::Stale { field: "head_sha" }));
     }
     if generation != input.expected_evidence_generation {
-        return Err(AutoMergeAcceptError::Stale {
+        return Ok(Err(AutoMergeAcceptError::Stale {
             field: "evidence_generation",
-        });
+        }));
     }
-    let snapshot =
-        snapshot_for_pr(tx, &decision.pr_url).map_err(|_| AutoMergeAcceptError::Stale { field: "control_epoch" })?;
+    let snapshot = snapshot_for_pr(tx, &decision.pr_url)?;
     if snapshot.control_epoch != input.expected_control_epoch {
-        return Err(AutoMergeAcceptError::Stale { field: "control_epoch" });
+        return Ok(Err(AutoMergeAcceptError::Stale { field: "control_epoch" }));
     }
     if snapshot.veto_generation != input.expected_veto_generation {
-        return Err(AutoMergeAcceptError::Stale {
+        return Ok(Err(AutoMergeAcceptError::Stale {
             field: "veto_generation",
-        });
+        }));
     }
     if snapshot.hold_generation != input.expected_hold_generation {
-        return Err(AutoMergeAcceptError::Stale {
+        return Ok(Err(AutoMergeAcceptError::Stale {
             field: "hold_generation",
-        });
+        }));
     }
     if let Some(veto) = snapshot.veto.as_ref().filter(|row| row.active) {
-        return Err(AutoMergeAcceptError::Vetoed {
+        return Ok(Err(AutoMergeAcceptError::Vetoed {
             generation: veto.generation,
-        });
+        }));
     }
     if let Some(hold) = snapshot.hold.as_ref().filter(|row| row.active) {
-        return Err(AutoMergeAcceptError::RepositoryHold {
+        return Ok(Err(AutoMergeAcceptError::RepositoryHold {
             generation: hold.generation,
-        });
+        }));
+    }
+    if current.status == AUTO_MERGE_STATUS_ACCEPTED
+        && let Some(intent_id) = current.intent_id.as_deref()
+        && let Some(intent) = crate::merge_intent::query_intent_by_id(tx, intent_id)?
+        && intent.is_active()
+    {
+        return Ok(Ok(AutoMergeAccept { intent, reused: true }));
     }
     let intent = record_automatic_merge_intent_in_tx(
         tx,
@@ -873,17 +897,13 @@ fn accept_auto_merge_decision_in_tx(
         &decision.pr_url,
         Some(&decision.head_sha),
         &decision.id,
-    )
-    .map_err(|err| {
-        let message = err.to_string();
-        if let Some(intent_id) = message.strip_prefix("human merge request stands:") {
-            AutoMergeAcceptError::HumanIntentStands {
-                intent_id: intent_id.to_owned(),
-            }
-        } else {
-            AutoMergeAcceptError::Stale { field: "intent" }
+    )?;
+    let intent = match intent {
+        AutomaticMergeIntentOutcome::Recorded(intent) => *intent,
+        AutomaticMergeIntentOutcome::HumanStands(intent_id) => {
+            return Ok(Err(AutoMergeAcceptError::HumanIntentStands { intent_id }));
         }
-    })?;
+    };
     append_lifecycle(
         tx,
         &decision.id,
@@ -891,17 +911,15 @@ fn accept_auto_merge_decision_in_tx(
         decision.reason.as_deref(),
         Some(&intent.id),
         None,
-    )
-    .map_err(|_| AutoMergeAcceptError::Stale { field: "lifecycle" })?;
+    )?;
     upsert_current(
         tx,
         &decision.pr_url,
         &decision,
         AUTO_MERGE_STATUS_ACCEPTED,
         Some(&intent.id),
-    )
-    .map_err(|_| AutoMergeAcceptError::Stale { field: "current" })?;
-    Ok(AutoMergeAccept { intent, reused: false })
+    )?;
+    Ok(Ok(AutoMergeAccept { intent, reused: false }))
 }
 
 #[cfg(test)]

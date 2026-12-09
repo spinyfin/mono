@@ -96,7 +96,7 @@ impl Fixture {
 
     fn accept(&self) -> AutoMergeAccept {
         let (input, _) = self.snapshot();
-        self.db.accept_auto_merge_decision(input).unwrap()
+        self.db.accept_auto_merge_decision(input).unwrap().unwrap()
     }
 
     fn origin(&self, intent_id: &str) -> String {
@@ -289,8 +289,13 @@ fn accept_is_compare_and_swap_against_head_and_generations() {
         .unwrap()
         .execute("UPDATE tasks SET pr_head_sha = 'head-2' WHERE id = ?1", [&f.task])
         .unwrap();
-    let err = f.db.accept_auto_merge_decision(input.clone()).unwrap_err();
-    assert_eq!(err, AutoMergeAcceptError::Stale { field: "head_sha" });
+    let err = f.db.accept_auto_merge_decision(input.clone()).unwrap().unwrap_err();
+    assert_eq!(
+        err,
+        AutoMergeAcceptError::AlreadyInvalid {
+            status: AUTO_MERGE_STATUS_INVALIDATED.into()
+        }
+    );
     assert!(f.active_intent().is_none());
 
     let f = fixture();
@@ -298,7 +303,7 @@ fn accept_is_compare_and_swap_against_head_and_generations() {
     (input, _) = f.snapshot();
     input.expected_evidence_generation += 1;
     assert_eq!(
-        f.db.accept_auto_merge_decision(input).unwrap_err(),
+        f.db.accept_auto_merge_decision(input).unwrap().unwrap_err(),
         AutoMergeAcceptError::Stale {
             field: "evidence_generation"
         }
@@ -365,7 +370,7 @@ fn failed_accept_rolls_back_the_standing_request() {
     let (mut input, _) = f.snapshot();
     input.expected_control_epoch += 1;
     assert!(matches!(
-        f.db.accept_auto_merge_decision(input).unwrap_err(),
+        f.db.accept_auto_merge_decision(input).unwrap().unwrap_err(),
         AutoMergeAcceptError::Stale { field: "control_epoch" }
     ));
     assert!(f.active_intent().is_none());
@@ -390,14 +395,43 @@ fn two_connections_serialize_accept_against_a_veto() {
     let path = f.db.path().to_path_buf();
     let writer = WorkDb::open(path.clone()).unwrap();
     let competitor = WorkDb::open(path).unwrap();
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let _ = writer.accept_auto_merge_decision(input.clone());
-        });
+    let outcome = std::thread::scope(|scope| {
+        let accept = scope.spawn(|| writer.accept_auto_merge_decision(input.clone()).unwrap());
         scope.spawn(|| {
             competitor.set_auto_merge_pr_veto(PR, "owner", Some("stop")).unwrap();
         });
+        accept.join().unwrap()
     });
+    let count: i64 =
+        f.db.connect()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM merge_intents", [], |row| row.get(0))
+            .unwrap();
+    match outcome {
+        Ok(accepted) => {
+            assert_eq!(count, 1);
+            assert!(
+                !crate::merge_intent::query_intent_by_id(&f.db.connect().unwrap(), &accepted.intent.id)
+                    .unwrap()
+                    .unwrap()
+                    .is_active()
+            );
+        }
+        Err(
+            AutoMergeAcceptError::Stale {
+                field: "control_epoch" | "veto_generation",
+            }
+            | AutoMergeAcceptError::Vetoed { .. },
+        ) => assert_eq!(count, 0),
+        Err(AutoMergeAcceptError::AlreadyInvalid { status }) if status == AUTO_MERGE_STATUS_VETOED => {
+            assert_eq!(count, 0)
+        }
+        other => panic!("unexpected acceptance outcome: {other:?}"),
+    }
+    assert_eq!(
+        f.db.current_auto_merge(PR).unwrap().unwrap().status,
+        AUTO_MERGE_STATUS_VETOED
+    );
     let snapshot = f.db.auto_merge_controls_for_pr(PR).unwrap();
     assert!(snapshot.veto.as_ref().is_some_and(|row| row.active));
     assert!(f.active_intent().is_none());
@@ -521,7 +555,7 @@ fn control_epoch_increments_on_active_change_and_repo_hold_blocks_accept() {
     f.propose();
     let (input, _) = f.snapshot();
     assert!(matches!(
-        f.db.accept_auto_merge_decision(input).unwrap_err(),
+        f.db.accept_auto_merge_decision(input).unwrap().unwrap_err(),
         AutoMergeAcceptError::RepositoryHold { .. }
     ));
 
@@ -546,7 +580,7 @@ fn human_intent_blocks_automatic_accept_and_audit_records_origin() {
     f.propose();
     let (input, _) = f.snapshot();
     assert_eq!(
-        f.db.accept_auto_merge_decision(input).unwrap_err(),
+        f.db.accept_auto_merge_decision(input).unwrap().unwrap_err(),
         AutoMergeAcceptError::HumanIntentStands {
             intent_id: human.id.clone()
         }
@@ -600,7 +634,7 @@ fn decline_is_not_proposable_and_unknown_decision_is_rejected() {
     f.record(AUTO_MERGE_VERDICT_DECLINE, HEAD, f.generation());
     let (input, _) = f.snapshot();
     assert!(matches!(
-        f.db.accept_auto_merge_decision(input).unwrap_err(),
+        f.db.accept_auto_merge_decision(input).unwrap().unwrap_err(),
         AutoMergeAcceptError::NotProposable { .. }
     ));
     assert_eq!(
@@ -615,6 +649,7 @@ fn decline_is_not_proposable_and_unknown_decision_is_rejected() {
                 .expected_control_epoch(0)
                 .build()
         )
+        .unwrap()
         .unwrap_err(),
         AutoMergeAcceptError::UnknownDecision
     );
@@ -653,4 +688,231 @@ fn queue_scan_lists_only_automatic_origin_members() {
     let automatic = f.db.list_automatic_origin_merge_queue_work_item_ids().unwrap();
     assert!(automatic.contains(&f.task));
     assert!(!automatic.contains(&human_task.id));
+}
+
+#[test]
+fn proposed_decisions_end_at_shared_task_and_revision_seams() {
+    for update in [
+        "status = 'todo'",
+        "status = 'done'",
+        "status = 'archived'",
+        "pr_url = 'https://github.com/example/repo/pull/43'",
+        "parked_at = '1'",
+        "deleted_at = '1'",
+        "review_required_state = 'changes_requested'",
+        "pr_head_sha = 'head-2'",
+    ] {
+        let f = fixture();
+        let decision = f.propose();
+        let (input, _) = f.snapshot();
+        f.db.connect()
+            .unwrap()
+            .execute(&format!("UPDATE tasks SET {update} WHERE id = ?1"), [&f.task])
+            .unwrap();
+        assert!(
+            matches!(
+                f.db.accept_auto_merge_decision(input).unwrap(),
+                Err(AutoMergeAcceptError::AlreadyInvalid { .. })
+            ),
+            "{update}"
+        );
+        assert!(f.db.list_current_auto_merge().unwrap().is_empty());
+        assert_eq!(
+            f.db.auto_merge_lifecycle(&decision.id)
+                .unwrap()
+                .iter()
+                .filter(|e| e.event == "invalidated")
+                .count(),
+            1
+        );
+        assert!(f.active_intent().is_none());
+    }
+    let f = fixture();
+    let decision = f.propose();
+    let (input, _) = f.snapshot();
+    f.insert_revision("human");
+    assert!(matches!(
+        f.db.accept_auto_merge_decision(input).unwrap(),
+        Err(AutoMergeAcceptError::AlreadyInvalid { .. })
+    ));
+    assert!(f.db.list_current_auto_merge().unwrap().is_empty());
+    assert_eq!(
+        f.db.auto_merge_lifecycle(&decision.id).unwrap().last().unwrap().event,
+        "invalidated"
+    );
+}
+
+#[test]
+fn accept_checks_live_state_even_when_assessment_is_recorded_after_the_change() {
+    for update in [
+        "status = 'todo'",
+        "parked_at = '1'",
+        "deleted_at = '1'",
+        "review_required_state = 'changes_requested'",
+        "pr_url = 'https://github.com/example/repo/pull/43'",
+    ] {
+        let f = fixture();
+        f.db.connect()
+            .unwrap()
+            .execute(&format!("UPDATE tasks SET {update} WHERE id = ?1"), [&f.task])
+            .unwrap();
+        f.propose();
+        assert!(
+            matches!(
+                f.db.accept_auto_merge_decision(f.snapshot().0).unwrap(),
+                Err(AutoMergeAcceptError::Stale { field: "task_state" })
+            ),
+            "{update}"
+        );
+        assert!(f.active_intent().is_none());
+    }
+    let f = fixture();
+    f.insert_revision("human");
+    f.propose();
+    assert!(matches!(
+        f.db.accept_auto_merge_decision(f.snapshot().0).unwrap(),
+        Err(AutoMergeAcceptError::Stale { field: "task_state" })
+    ));
+}
+
+#[test]
+fn observe_proposals_cannot_write_an_intent_or_accept_event() {
+    let f = fixture();
+    let decision =
+        f.db.record_auto_merge_decision(
+            RecordAutoMergeDecisionInput::builder()
+                .work_item_id(&f.task)
+                .pr_url(PR)
+                .head_sha(HEAD)
+                .policy_version("1")
+                .policy_digest(POLICY)
+                .policy_bytes("{}")
+                .criterion_results_json("[]")
+                .verdict(AUTO_MERGE_VERDICT_PROPOSE)
+                .mode(AUTO_MERGE_MODE_OBSERVE)
+                .evidence_generation(f.generation())
+                .build(),
+        )
+        .unwrap();
+    assert!(matches!(
+        f.db.accept_auto_merge_decision(f.snapshot().0).unwrap(),
+        Err(AutoMergeAcceptError::NotProposable { .. })
+    ));
+    assert!(f.active_intent().is_none());
+    assert!(
+        !f.db
+            .auto_merge_lifecycle(&decision.id)
+            .unwrap()
+            .iter()
+            .any(|e| e.event == "accepted")
+    );
+}
+
+#[test]
+fn reused_acceptance_still_compares_policy_and_live_evidence() {
+    let f = fixture();
+    f.propose();
+    f.accept();
+    let (mut input, _) = f.snapshot();
+    input.expected_policy_digest = "different-policy".into();
+    assert_eq!(
+        f.db.accept_auto_merge_decision(input).unwrap().unwrap_err(),
+        AutoMergeAcceptError::Stale { field: "policy_digest" }
+    );
+    let (input, _) = f.snapshot();
+    f.db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET ci_required_state = 'passed' WHERE id = ?1", [&f.task])
+        .unwrap();
+    assert_eq!(
+        f.db.accept_auto_merge_decision(input).unwrap().unwrap_err(),
+        AutoMergeAcceptError::Stale {
+            field: "evidence_generation"
+        }
+    );
+}
+
+#[test]
+fn storage_failures_are_errors_and_roll_back_acceptance() {
+    let f = fixture();
+    f.propose();
+    f.db.connect().unwrap().execute_batch("CREATE TRIGGER fail_accept BEFORE INSERT ON auto_merge_decision_lifecycle WHEN NEW.event = 'accepted' BEGIN SELECT RAISE(ABORT, 'injected lifecycle failure'); END;").unwrap();
+    let error = f.db.accept_auto_merge_decision(f.snapshot().0).unwrap_err();
+    assert!(error.to_string().contains("injected lifecycle failure"));
+    assert!(f.active_intent().is_none());
+    assert_eq!(
+        f.db.current_auto_merge(PR).unwrap().unwrap().status,
+        AUTO_MERGE_STATUS_PROPOSED
+    );
+    let (input, _) = f.snapshot();
+    f.db.connect()
+        .unwrap()
+        .execute_batch("DROP TABLE auto_merge_control_epoch;")
+        .unwrap();
+    assert!(f.db.accept_auto_merge_decision(input).is_err());
+}
+
+#[test]
+fn clearing_absent_controls_is_a_no_op_for_all_snapshots() {
+    let f = fixture();
+    f.propose();
+    let (input, before) = f.snapshot();
+    assert!(f.db.clear_auto_merge_pr_veto(PR, "owner").unwrap().is_none());
+    assert!(f.db.clear_auto_merge_repo_hold(PR, "owner").unwrap().is_none());
+    assert_eq!(f.db.auto_merge_controls_for_pr(PR).unwrap(), before);
+    assert!(f.db.accept_auto_merge_decision(input).unwrap().is_ok());
+}
+
+#[test]
+fn queue_audit_prefers_replacement_human_intent_on_timestamp_tie() {
+    let f = fixture();
+    f.propose();
+    f.accept();
+    f.db.record_merge_intent(&f.task, PR, Some(HEAD)).unwrap();
+    f.db.connect()
+        .unwrap()
+        .execute("UPDATE merge_intents SET created_at = '100'", [])
+        .unwrap();
+    f.db.record_github_merge_intent(
+        GithubMergeIntentInsertInput::builder()
+            .work_item_id(&f.task)
+            .pr_url(PR)
+            .head_sha(HEAD)
+            .build(),
+        "{}",
+    )
+    .unwrap();
+    let mut events = Vec::new();
+    f.db.emit_merge_intent_audit(|event| {
+        events.push(event.clone());
+        Ok(())
+    })
+    .unwrap();
+    let queued = events.iter().find(|e| e["event"] == "enqueued").unwrap();
+    assert_eq!(queued["origin"], "human");
+    assert!(queued["decision_id"].is_null());
+}
+
+#[test]
+fn writers_invalidate_proposals_and_prevent_new_acceptance_until_finished() {
+    let f = fixture();
+    f.propose();
+    let (input, _) = f.snapshot();
+    f.db.connect().unwrap().execute("INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at) VALUES ('writer', ?1, 'chore_implementation', 'running', 'repo', '1')", [&f.task]).unwrap();
+    assert!(matches!(
+        f.db.accept_auto_merge_decision(input).unwrap(),
+        Err(AutoMergeAcceptError::AlreadyInvalid { .. })
+    ));
+    assert!(f.db.list_current_auto_merge().unwrap().is_empty());
+    // Use a fresh evidence generation to record another assessment during the writer.
+    f.db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET ci_required_state = 'passed' WHERE id = ?1", [&f.task])
+        .unwrap();
+    f.propose();
+    assert_eq!(
+        f.db.accept_auto_merge_decision(f.snapshot().0).unwrap().unwrap_err(),
+        AutoMergeAcceptError::Stale { field: "task_state" }
+    );
+    assert!(f.active_intent().is_none());
 }

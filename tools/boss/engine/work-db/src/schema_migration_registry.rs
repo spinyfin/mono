@@ -314,6 +314,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: auto_merge_migration::migrate,
         },
         Migration {
+            id: "20261209_0145_auto_merge_decision_guards".into(),
+            legacy_version: None,
+            apply: auto_merge_migration::migrate_decision_guards,
+        },
+        Migration {
             id: schema_gatekeeper::MIGRATION_ID.into(),
             legacy_version: None,
             apply: schema_gatekeeper::migrate,
