@@ -1656,15 +1656,13 @@ pub async fn compose_worker_spawn(
                 None => None,
             };
             let prompt = match report_destination.as_ref() {
-                Some((ReviewBatchMemberRole::Supervisor, _, destination)) => {
-                    render_batch_supervisor_prompt(
-                        work_db,
-                        &cycle_root_id,
-                        &review_brief,
-                        destination,
-                        &reviewer_repo_slug,
-                    )?
-                }
+                Some((ReviewBatchMemberRole::Supervisor, _, destination)) => render_batch_supervisor_prompt(
+                    work_db,
+                    &cycle_root_id,
+                    &review_brief,
+                    destination,
+                    &reviewer_repo_slug,
+                )?,
                 Some((ReviewBatchMemberRole::PostMergeReviewer, _, destination)) => {
                     crate::pr_review::render_post_merge_reviewer_initial_prompt(
                         &review_brief,
