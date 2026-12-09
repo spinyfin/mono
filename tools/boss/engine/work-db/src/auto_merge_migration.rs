@@ -4,7 +4,7 @@
 use super::*;
 use boss_protocol::{
     CREATED_VIA_CI_FIX_PREFIX, CREATED_VIA_MERGE_CONFLICT_PREFIX, CREATED_VIA_PR_REVIEW_PREFIX, MERGE_INTENT_ACTIVE,
-    MERGE_INTENT_INVALIDATED, MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION,
+    MERGE_INTENT_INVALIDATED, MERGE_INTENT_REASON_BLOCKED, MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION,
     MERGE_INTENT_REASON_NON_REMEDIATION_REVISION,
 };
 
@@ -13,7 +13,9 @@ pub(super) const MIGRATION_ID: &str = "20261209_0022_auto_merge";
 pub(crate) const HEAD_MOVE_DETAIL: &str =
     "Automatic merge ended: the PR head changed. The new head must qualify again.";
 pub(crate) const ACTIVE_STATUSES_SQL: &str = "'proposed', 'accepted', 'armed'";
-const REVISION_DETAIL: &str = "Automatic merge ended: a revision started. The new head must qualify again.";
+pub(crate) const REVISION_DETAIL: &str = "Automatic merge ended: a revision started. The new head must qualify again.";
+pub(crate) const WRITER_DETAIL: &str =
+    "Automatic merge ended: a branch-writing execution changed. The new head must qualify again.";
 
 pub(super) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(&TABLES_SQL.replace("{ACTIVE_STATUSES_SQL}", ACTIVE_STATUSES_SQL))?;
@@ -283,57 +285,102 @@ pub(crate) fn drop_for_upgrade_test(conn: &Connection) {
     .unwrap();
 }
 
-/// Upgrade existing automatic-merge databases without changing a shipped migration.
+/// Install triggers that invalidate current decisions and automatic intents
+/// when the task, a revision, or a writer execution changes.
 pub(super) fn migrate_decision_guards(conn: &Connection) -> Result<()> {
-    for (name, operation, condition, item, detail) in [
-        (
-            "task",
-            "UPDATE OF status, pr_url, parked_at, deleted_at, review_required_state, pr_head_sha ON tasks",
-            "NEW.status != 'in_review' OR NEW.pr_url IS NOT OLD.pr_url OR NEW.parked_at IS NOT NULL OR NEW.deleted_at IS NOT NULL OR NEW.review_required_state = 'changes_requested' OR NEW.pr_head_sha IS NOT OLD.pr_head_sha",
-            "NEW.id",
-            "Automatic merge ended: the task or PR changed. It must qualify again.",
-        ),
-        (
-            "revision",
-            "INSERT ON tasks",
-            "NEW.kind = 'revision' AND NEW.parent_task_id IS NOT NULL",
-            "NEW.parent_task_id",
-            REVISION_DETAIL,
-        ),
+    let read_only = crate::pr_terminal_watch::READ_ONLY_EXECUTION_KINDS_SQL;
+    let remediation_blocked = crate::merge_intent::REMEDIATION_BLOCKED_REASONS;
+    let task_blocked_detail = "Automatic merge ended: this item became blocked. It must qualify again.";
+    // Task and revision-insert events already have dedicated triggers
+    // (`merge_intents_follow_task`, `merge_intents_end_automatic_on_head_move`,
+    // and `merge_intents_end_on_revision`) that end active automatic intents
+    // with cause-specific status, reason, detail and `decided_head_sha`, and
+    // feed `auto_merge_intent_lifecycle`. These guards only invalidate
+    // `'proposed'` decisions on those overlapping events, plus the disjoint
+    // remediation-blocked case that `merge_intents_follow_task` leaves active
+    // for human requests.
+    conn.execute_batch(&format!(
+        "DROP TRIGGER IF EXISTS auto_merge_decision_guard_task;
+         CREATE TRIGGER auto_merge_decision_guard_task
+         AFTER UPDATE OF status, blocked_reason, pr_url, parked_at, deleted_at, review_required_state, pr_head_sha ON tasks
+         WHEN NEW.status != 'in_review' OR NEW.pr_url IS NOT OLD.pr_url OR NEW.parked_at IS NOT NULL OR NEW.deleted_at IS NOT NULL OR NEW.review_required_state = 'changes_requested' OR NEW.pr_head_sha IS NOT OLD.pr_head_sha
+         BEGIN
+            INSERT INTO auto_merge_decision_lifecycle (decision_id, event, at, reason, intent_id, detail)
+            SELECT decision_id, 'invalidated', strftime('%s', 'now'), 'task_changed', intent_id,
+                   'Automatic merge ended: the task or PR changed. It must qualify again.'
+            FROM auto_merge_current WHERE work_item_id = NEW.id AND status = 'proposed';
+            UPDATE auto_merge_current SET status = 'invalidated', updated_at = strftime('%s', 'now')
+            WHERE work_item_id = NEW.id AND status = 'proposed';
+            UPDATE merge_intents SET status = '{MERGE_INTENT_INVALIDATED}', reason = '{MERGE_INTENT_REASON_BLOCKED}',
+                detail = '{task_blocked_detail}', ended_at = strftime('%s', 'now'), fix_owed_since = NULL
+            WHERE work_item_id = NEW.id AND status = '{MERGE_INTENT_ACTIVE}' AND origin = 'automatic'
+              AND NEW.status = 'blocked'
+              AND COALESCE(NEW.blocked_reason, '') IN ({remediation_blocked})
+              AND NEW.deleted_at IS NULL
+              AND NEW.pr_url IS OLD.pr_url
+              AND NEW.pr_head_sha IS OLD.pr_head_sha
+              AND NEW.parked_at IS NULL
+              AND COALESCE(NEW.review_required_state, '') != 'changes_requested';
+         END;
+         DROP TRIGGER IF EXISTS auto_merge_decision_guard_revision;
+         CREATE TRIGGER auto_merge_decision_guard_revision
+         AFTER INSERT ON tasks
+         WHEN NEW.kind = 'revision' AND NEW.parent_task_id IS NOT NULL
+         BEGIN
+            INSERT INTO auto_merge_decision_lifecycle (decision_id, event, at, reason, intent_id, detail)
+            SELECT decision_id, 'invalidated', strftime('%s', 'now'), '{MERGE_INTENT_REASON_NON_REMEDIATION_REVISION}', intent_id, '{REVISION_DETAIL}'
+            FROM auto_merge_current WHERE work_item_id = NEW.parent_task_id AND status = 'proposed';
+            UPDATE auto_merge_current SET status = 'invalidated', updated_at = strftime('%s', 'now')
+            WHERE work_item_id = NEW.parent_task_id AND status = 'proposed';
+         END;"
+    ))?;
+    // Revision state updates and branch-writing execution events have no
+    // overlapping merge-intent triggers: end active automatic intents (letting
+    // `auto_merge_intent_lifecycle` record the lifecycle event and update
+    // `auto_merge_current`) and directly invalidate `'proposed'` decisions.
+    let writer_condition = format!("NEW.kind NOT IN ({read_only})");
+    let writer_state_condition = format!(
+        "NEW.kind NOT IN ({read_only}) AND (NEW.status IS NOT OLD.status OR NEW.finished_at IS NOT OLD.finished_at OR NEW.pr_head_after IS NOT OLD.pr_head_after)"
+    );
+    for (name, operation, condition, item, reason, detail) in [
         (
             "revision_state",
             "UPDATE OF status ON tasks",
             "NEW.kind = 'revision' AND NEW.parent_task_id IS NOT NULL AND NEW.status IS NOT OLD.status",
             "NEW.parent_task_id",
+            MERGE_INTENT_REASON_NON_REMEDIATION_REVISION,
             REVISION_DETAIL,
         ),
         (
             "writer_state",
             "UPDATE OF status, finished_at, pr_head_after ON work_executions",
-            "NEW.kind NOT IN ('pr_review', 'pr_review_guide', 'progression') AND (NEW.status IS NOT OLD.status OR NEW.finished_at IS NOT OLD.finished_at OR NEW.pr_head_after IS NOT OLD.pr_head_after)",
+            writer_state_condition.as_str(),
             "NEW.work_item_id",
-            REVISION_DETAIL,
+            MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION,
+            WRITER_DETAIL,
         ),
         (
             "writer",
             "INSERT ON work_executions",
-            "NEW.kind NOT IN ('pr_review', 'pr_review_guide', 'progression')",
+            writer_condition.as_str(),
             "NEW.work_item_id",
-            REVISION_DETAIL,
+            MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION,
+            WRITER_DETAIL,
         ),
     ] {
         conn.execute_batch(&format!(
-            "CREATE TRIGGER IF NOT EXISTS auto_merge_decision_guard_{name}
+            "DROP TRIGGER IF EXISTS auto_merge_decision_guard_{name};
+             CREATE TRIGGER auto_merge_decision_guard_{name}
              AFTER {operation} WHEN {condition}
              BEGIN
                 INSERT INTO auto_merge_decision_lifecycle (decision_id, event, at, reason, intent_id, detail)
-                SELECT decision_id, 'invalidated', strftime('%s', 'now'), 'task_changed', intent_id, '{detail}'
-                FROM auto_merge_current WHERE work_item_id = {item} AND status IN ({ACTIVE_STATUSES_SQL});
+                SELECT decision_id, 'invalidated', strftime('%s', 'now'), '{reason}', intent_id, '{detail}'
+                FROM auto_merge_current WHERE work_item_id = {item} AND status = 'proposed';
                 UPDATE auto_merge_current SET status = 'invalidated', updated_at = strftime('%s', 'now')
-                WHERE work_item_id = {item} AND status IN ({ACTIVE_STATUSES_SQL});
-                UPDATE merge_intents SET status = 'invalidated', reason = 'changed_outside_remediation',
+                WHERE work_item_id = {item} AND status = 'proposed';
+                UPDATE merge_intents SET status = '{MERGE_INTENT_INVALIDATED}', reason = '{reason}',
                     detail = '{detail}', ended_at = strftime('%s', 'now'), fix_owed_since = NULL
-                WHERE work_item_id = {item} AND status = 'active' AND origin = 'automatic';
+                WHERE work_item_id = {item} AND status = '{MERGE_INTENT_ACTIVE}' AND origin = 'automatic';
              END;"
         ))?;
     }

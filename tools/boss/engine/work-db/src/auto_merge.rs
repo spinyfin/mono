@@ -505,20 +505,29 @@ fn invalidate_current_for_pr(
 }
 
 fn task_is_admissible(conn: &Connection, decision: &AutoMergeDecision) -> Result<bool> {
-    let facts: Option<(Option<String>, bool)> = conn.query_row(
-        "SELECT pr_url, status = 'in_review' AND parked_at IS NULL AND deleted_at IS NULL
-            AND COALESCE(review_required_state, '') != 'changes_requested'
-            AND NOT EXISTS (SELECT 1 FROM tasks r WHERE r.parent_task_id = tasks.id AND r.kind = 'revision'
-                AND (r.status NOT IN ('done', 'archived') OR CAST(r.created_at AS INTEGER) > CAST(?2 AS INTEGER)
-                    OR CAST(r.updated_at AS INTEGER) > CAST(?2 AS INTEGER)))
-            AND NOT EXISTS (SELECT 1 FROM work_executions e WHERE e.work_item_id = tasks.id AND e.kind NOT IN ('pr_review', 'pr_review_guide', 'progression')
-                AND (e.status NOT IN ('completed', 'failed', 'abandoned', 'cancelled', 'orphaned')
-                    OR CAST(e.created_at AS INTEGER) > CAST(?2 AS INTEGER)
-                    OR CAST(e.finished_at AS INTEGER) > CAST(?2 AS INTEGER)))
-         FROM tasks WHERE id = ?1",
-        params![decision.work_item_id, decision.assessed_at],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ).optional()?;
+    let live_revision = crate::live_chain_writer_sql("r");
+    let revision_writer = crate::pr_terminal_watch::unfinished_writer_exists_sql("r.id");
+    let read_only = crate::pr_terminal_watch::READ_ONLY_EXECUTION_KINDS_SQL;
+    let terminal = crate::recurring_read_indexes::terminal_execution_statuses_sql();
+    let facts: Option<(Option<String>, bool)> = conn
+        .query_row(
+            &format!(
+                "SELECT pr_url, status = 'in_review' AND parked_at IS NULL AND deleted_at IS NULL
+                    AND COALESCE(review_required_state, '') != 'changes_requested'
+                    AND NOT EXISTS (SELECT 1 FROM tasks r WHERE r.parent_task_id = tasks.id AND r.kind = 'revision'
+                        AND ((r.deleted_at IS NULL AND ({live_revision} OR {revision_writer}))
+                            OR CAST(r.created_at AS INTEGER) > CAST(?2 AS INTEGER)
+                            OR CAST(r.updated_at AS INTEGER) > CAST(?2 AS INTEGER)))
+                    AND NOT EXISTS (SELECT 1 FROM work_executions e WHERE e.work_item_id = tasks.id AND e.kind NOT IN ({read_only})
+                        AND (e.status NOT IN ({terminal})
+                            OR CAST(e.created_at AS INTEGER) > CAST(?2 AS INTEGER)
+                            OR CAST(e.finished_at AS INTEGER) > CAST(?2 AS INTEGER)))
+                 FROM tasks WHERE id = ?1"
+            ),
+            params![decision.work_item_id, decision.assessed_at],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
     Ok(facts.is_some_and(|(url, admissible)| {
         admissible && url.as_deref().and_then(canonical_pr_url).as_deref() == Some(decision.pr_url.as_str())
     }))
