@@ -161,8 +161,6 @@ Common to every Linux host:
 
 ## A. At the machine
 
-### macOS
-
 - [ ] Prepare the laptop and the existing fleet access {#a0 who=laptop}
 
   On the laptop, have Homebrew, `ssh`, `ssh-copy-id`, `gh`, the Buildkite CLI `bk`, `jq`, Python 3, and Bazel available. Sign in to GitHub and Buildkite with access to the mono pipeline, artifacts, agent tokens and secrets. Keep a main checkout of mono on the laptop. The public HTTPS bootstrap checkout needs no host GitHub credential. The hub must already serve `rbe.local` on the wired LAN and `rbe.dubh.org` on the tailnet; this is worker onboarding, not hub creation.
@@ -178,6 +176,8 @@ Common to every Linux host:
   ```
 
   Source-host copies below run from this laptop (or from an explicitly forwarded `ssh -A` session), never with an assumed private key on the new host. Use a reachable source other than the host being onboarded; for Linux Beszel use empiricist while diziet is offline. Keep credentials on the laptop and transfer only the required artifact or public key.
+
+### macOS
 
 - [ ] Run Setup Assistant with these answers {#a1 who=at-mac hosts=mac}
   - No Migration Assistant, no restore.
@@ -854,7 +854,7 @@ Common to every Linux host:
 
 - [ ] Prepare the Linux checkout and disk tools {#d9 who=claude hosts=linux}
 
-  As `bduff`, create the public main checkout used by I11, J12–J14 and K10. In later commands `<checkout>` means `/home/bduff/mono-re`; refresh it before maintenance. Disk partitioning in F6 requires `parted` and `lvm2`; O11/O12 need `lsof` and `iostat` (`sysstat`). These are not guaranteed by the base package list.
+  As `bduff`, create the public main checkout used by I11, J12–J14 and K10. Later Linux commands use `~/mono-re` (`$HOME/mono-re`); refresh it before maintenance. Disk partitioning in F6 requires `parted` and `lvm2`; O11/O12 need `lsof` and `iostat` (`sysstat`). These are not guaranteed by the base package list.
 
   ```sh
   sudo apt-get install -y parted lvm2 lsof sysstat
@@ -1454,7 +1454,7 @@ Start every new host's `bazel-any` agents on `queue=bazel-any-test`, smoke-test,
   sudo tee /etc/buildkite-agent/hooks/environment >/dev/null <<'EOF'
   #!/bin/bash
   export CI_BAZEL_REMOTE_EXECUTOR="grpc://rbe.local:50051"
-  # Copy CI_LINUX_SANDBOX_STATUS_URLS from an existing Linux agent's hook (J15), only when the sandbox map is in use.
+  # CI_LINUX_SANDBOX_STATUS_URLS is not exported by any Linux agent hook today; set it once the fleet-wide gate in J15 is enabled.
   EOF
   sudo chown buildkite-agent:buildkite-agent /etc/buildkite-agent/buildkite-agent.cfg /etc/buildkite-agent/hooks/environment
   sudo chmod 600 /etc/buildkite-agent/buildkite-agent.cfg; sudo chmod 755 /etc/buildkite-agent/hooks/environment
@@ -1463,10 +1463,10 @@ Start every new host's `bazel-any` agents on `queue=bazel-any-test`, smoke-test,
 
   Use `arch=amd64` (empiricist's agents historically registered the typo `arg=amd64`).
 
-  Before the first Linux smoke build, copy the existing active fleet's sandbox map from a reachable agent if that gate is enabled there. Run from the laptop (the source host may require its sudo password); this prints only the map, never a token. J15 adds the new worker after its reporter is healthy.
+  **No Linux agent hook exports `CI_LINUX_SANDBOX_STATUS_URLS` today** (as of 2026-12-09), so the check below is expected to print `Not exported today (expected)`. Run from the laptop (the source host may require its sudo password); this prints only the map if present, never a token. Once the fleet-wide gate is enabled, J15 adds the new worker after its reporter is healthy.
 
   ```sh
-  ssh -t empiricist "sudo grep '^export CI_LINUX_SANDBOX_STATUS_URLS=' /etc/buildkite-agent/hooks/environment"
+  ssh -t empiricist "sudo grep '^export CI_LINUX_SANDBOX_STATUS_URLS=' /etc/buildkite-agent/hooks/environment || echo 'Not exported today (expected)'"
   ```
 
   If the source has no map, do not enable the gate for an incomplete subset of the fleet: retain the unset state until every active reporter is installed and verified as described in `.buildkite/linux-agents-runbook.md`. If it has a map, on the new host replace the placeholder with that complete JSON map:
@@ -1511,12 +1511,12 @@ Workers are deployed and upgraded by the gated release pipeline (`tools/remote-e
 
 Slots: start at the value for the host's class and raise only after a day of real traffic on the Workers dashboard (throughput still rising at full load, nothing failing). A changed plist takes effect only after `launchctl bootout` + `bootstrap`; a kickstart keeps the old values. After the host is in `hosts.json`, change slots only through `hosts.json` and the gated rollout.
 
-| Host class                | Starting slots                                          | Store cap                           | Notes                                              |
-| ------------------------- | ------------------------------------------------------- | ----------------------------------- | -------------------------------------------------- |
-| 10-core M4 mini, 16 GB    | 12                                                      | 40 GB (25 GB on a full 228 GB disk) |                                                    |
-| 12-core M6 mini, 16 GB    | 10                                                      | 40 GB                               | determinist was cut from 18 on 2026-12-02          |
-| 18-core Mac Studio, 64 GB | 22, then 28                                             | 40 GB                               | cores are the limit, not memory                    |
-| Linux                     | by RAM: about one slot per 2–3 GB left after the agents | 150 GB                              | headcrash 16, empiricist 20, zoologist 3, diziet 2 |
+| Host class                | Starting slots                                                                                     | Store cap                           | Notes                                              |
+| ------------------------- | -------------------------------------------------------------------------------------------------- | ----------------------------------- | -------------------------------------------------- |
+| 10-core M4 mini, 16 GB    | 12                                                                                                 | 40 GB (25 GB on a full 228 GB disk) |                                                    |
+| 12-core M6 mini, 16 GB    | 10                                                                                                 | 40 GB                               | determinist was cut from 18 on 2026-12-02          |
+| 18-core Mac Studio, 64 GB | 22, then 28                                                                                        | 40 GB                               | cores are the limit, not memory                    |
+| Linux                     | by RAM: reserve 3 GiB OS + 2 GiB/agent (+ 8 GiB on headcrash), then 1 slot per 2 GiB (matches J14) | 150 GB                              | headcrash 16, empiricist 20, zoologist 3, diziet 2 |
 
 ### macOS
 
@@ -1713,14 +1713,14 @@ Slots: start at the value for the host's class and raise only after a day of rea
   curl --fail "http://$private_ip:9787/sandbox"
   ```
 
-  Manual fallback: `install -m 755 "$checkout/tools/test-sandbox/linux_remote_action_sandbox.sh" ~/nativelink/action-sandbox.sh`. (As of 2026-12-09 the sync units are not installed on any Linux worker, so the copies are maintained by hand: the `bwrap --chdir` fix was installed on zoologist, empiricist and headcrash on 2026-12-01, and is unconfirmed on diziet. Installing the units is the intended state.)
+  As of 2026-12-09 the sync units are not installed on any Linux worker, so the copies are maintained by hand: the `bwrap --chdir` fix was installed on zoologist, empiricist and headcrash on 2026-12-01, and is unconfirmed on diziet. Installing the units above is the intended state.
 
   For the manual recovery fallback, with the sync timer stopped, install only the verified main copy and show the result:
 
   ```sh
   systemctl --user stop nativelink-sandbox-sync.timer
-  install -m 755 ~/mono-re/tools/test-sandbox/linux_remote_action_sandbox.sh ~/nativelink/action-sandbox.sh
-  sha256sum ~/mono-re/tools/test-sandbox/linux_remote_action_sandbox.sh ~/nativelink/action-sandbox.sh
+  install -m 755 "$HOME/mono-re/tools/test-sandbox/linux_remote_action_sandbox.sh" "$HOME/nativelink/action-sandbox.sh"
+  sha256sum "$HOME/mono-re/tools/test-sandbox/linux_remote_action_sandbox.sh" "$HOME/nativelink/action-sandbox.sh"
   systemctl --user start nativelink-sandbox-sync.timer
   ```
 
@@ -1728,14 +1728,41 @@ Slots: start at the value for the host's class and raise only after a day of rea
 
 - [ ] Install the user unit and a memory cap {#j14 who=claude hosts=linux}
 
-  Copy `nativelink/headcrash-worker/nativelink-worker.service` and the `60-v1.8.conf` drop-in, then write a `memory.conf` sized for this host's RAM so a burst of compiles is killed inside the worker's cgroup, not the agent or the OS (headcrash: `MemoryHigh=32G`, `MemoryMax=36G`, `OOMScoreAdjust=300` on ~61 GiB; do not copy those numbers to a smaller host).
+  Copy `nativelink/headcrash-worker/nativelink-worker.service` and the `60-v1.8.conf` drop-in from `$HOME/mono-re`, then compute and write `memory.conf` using the single per-slot rule so a burst of compiles is killed inside the worker's cgroup instead of the agent or OS:
+
+  - `MemoryHigh = 2 * slots` GiB
+  - `MemoryMax = MemoryHigh + min(4, max(2, slots // 4))` GiB
+  - `OOMScoreAdjust = 300`
+  - RAM guard: `MemoryMax <= total_ram_gib - (3 + 2 * agents + (8 if host == 'headcrash' else 0))` (for example, `headcrash` at 16 slots on ~61 GiB with 2 agents gets `32G`/`36G`, `empiricist` at 20 slots on 57 GiB gets `40G`/`44G`, and `zoologist` at 3 slots on 14 GiB gets `6G`/`8G`).
+
+  During onboarding, this reads `slots` from `~/nativelink/bootstrap-host.json` written in J13. When changing slots later (N2), pass `SLOTS=<new-slots>` before the command.
 
   ```sh
-  W=<checkout>/tools/remote-execution/nativelink/headcrash-worker
-  install -m 644 $W/nativelink-worker.service ~/.config/systemd/user/
-  mkdir -p ~/.config/systemd/user/nativelink-worker.service.d
-  install -m 644 $W/nativelink-worker.service.d/60-v1.8.conf ~/.config/systemd/user/nativelink-worker.service.d/
-  printf '[Service]\nMemoryHigh=<n>G\nMemoryMax=<m>G\nOOMScoreAdjust=300\n' > ~/.config/systemd/user/nativelink-worker.service.d/memory.conf
+  W="$HOME/mono-re/tools/remote-execution/nativelink/headcrash-worker"
+  install -d -m 755 "$HOME/.config/systemd/user/nativelink-worker.service.d"
+  install -m 644 "$W/nativelink-worker.service" "$HOME/.config/systemd/user/"
+  install -m 644 "$W/nativelink-worker.service.d/60-v1.8.conf" "$HOME/.config/systemd/user/nativelink-worker.service.d/"
+  python3 - <<'PY'
+  import json, os, re, socket
+  from pathlib import Path
+  home = Path.home()
+  slots = int(os.environ['SLOTS']) if os.environ.get('SLOTS') else int(json.loads((home / 'nativelink/bootstrap-host.json').read_text())['slots'])
+  assert slots > 0, slots
+  mem_kb = int(re.search(r'^MemTotal:\s+(\d+)\s+kB$', Path('/proc/meminfo').read_text(), re.M).group(1))
+  ram_gib = mem_kb // (1024 * 1024)
+  cfg = Path('/etc/buildkite-agent/buildkite-agent.cfg')
+  spawn_match = re.search(r'^spawn=(\d+)$', cfg.read_text(), re.M) if cfg.exists() and os.access(cfg, os.R_OK) else None
+  agents = int(os.environ['AGENTS']) if os.environ.get('AGENTS') else (int(spawn_match.group(1)) if spawn_match else 2)
+  host = socket.gethostname().split('.', 1)[0]
+  reserve = 3 + 2 * agents + (8 if host == 'headcrash' else 0)
+  budget = ram_gib - reserve
+  high = 2 * slots
+  hard = high + min(4, max(2, slots // 4))
+  assert hard <= budget, f'MemoryMax={hard}G exceeds RAM budget {budget}G (ram={ram_gib}G, reserve={reserve}G, slots={slots}, agents={agents})'
+  conf = home / '.config/systemd/user/nativelink-worker.service.d/memory.conf'
+  conf.write_text(f'[Service]\nMemoryHigh={high}G\nMemoryMax={hard}G\nOOMScoreAdjust=300\n')
+  print(f'{host}: slots={slots} ram={ram_gib}G reserve={reserve}G -> MemoryHigh={high}G MemoryMax={hard}G')
+  PY
   systemctl --user daemon-reload
   ```
 
@@ -1746,7 +1773,9 @@ Slots: start at the value for the host's class and raise only after a day of rea
 
 - [ ] Add the host to every Linux agent's sandbox map, then start the worker {#j15 who=laptop hosts=linux}
 
-  J12's reporter must answer before adding this host to the active sandbox map. From the laptop, open `ssh -t <agent-host>` on **each** Linux agent, including the new one; existing hosts need their sudo password after L3. In each session, run this with the new worker's LAN address. It preserves every other map entry. An absent/commented map remains unset until the fleet-wide gate setup is complete; this does not silently enable a partial map.
+  **No Linux agent hook exports `CI_LINUX_SANDBOX_STATUS_URLS` today** (as of 2026-12-09). Until the fleet-wide gate is enabled per `.buildkite/linux-agents-runbook.md`, the script below is a safe no-op that prints `Sandbox map is unset` and exits 0; it never silently enables a partial map. Once any Linux agent exports the map, this adds the new worker without dropping existing entries.
+
+  J12's reporter must answer before running this step. From the laptop, open `ssh -t <agent-host>` on **each** Linux agent, including the new one; existing hosts need their sudo password after L3. In each session, run this with the new worker's LAN address:
 
   ```sh
   HOST='<host>' URL='http://<private-ip>:9787/sandbox' sudo --preserve-env=HOST,URL python3 - <<'PY'
@@ -2117,7 +2146,7 @@ Every step here binds to the Tailscale address: check `tailscale ip -4` prints a
 
 - [ ] Add the host to Beszel {#k9 who=browser hosts=linux}
 
-  As K2.
+  [zakalwe.taildbc1e.ts.net](https://zakalwe.taildbc1e.ts.net) › Add System, Name `<host>`, Host `<host>`, Port 45876.
 
 - [ ] Install node_exporter {#k10 who=claude hosts=linux}
 
@@ -2127,7 +2156,7 @@ Every step here binds to the Tailscale address: check `tailscale ip -4` prints a
   if systemctl --user cat node-exporter.service >/dev/null 2>&1; then
     systemctl --user disable --now node-exporter.service
   fi
-  sudo bash <checkout>/tools/remote-execution/node_exporter/setup-ubuntu.sh --mode worker
+  sudo bash "$HOME/mono-re/tools/remote-execution/node_exporter/setup-ubuntu.sh" --mode worker
   ADDR=$(tailscale ip -4 | head -n1)
   curl -fsS --retry 15 --retry-connrefused --retry-delay 1 -o /tmp/node-exporter.metrics "http://$ADDR:9100/metrics" || { echo 'node_exporter did not answer after 15 retries'; exit 1; }
   head -n 5 /tmp/node-exporter.metrics
@@ -2334,6 +2363,18 @@ Every step here binds to the Tailscale address: check `tailscale ip -4` prints a
   systemctl --user restart nativelink-worker-slots-exporter.service
   set -a; . ~/nativelink-macos-hub/hub.env; set +a
   ~/nativelink-macos-hub/hub-health.sh --journal-unit nativelink-macos-hub.service
+  ```
+
+- [ ] Confirm the Prometheus target is up {#k12 who=claude hosts=linux}
+
+  After the inventory/Prometheus PR from K11 merges and Buildkite publishes `prometheus.yml`, query Prometheus on headcrash for this host; the `node` target must show `up`. The host also appears on the NativeLink Workers dashboard in Grafana (`http://headcrash:3000`).
+
+  ```sh
+  # Laptop
+  ssh headcrash "curl -fsS 'http://127.0.0.1:9090/api/v1/targets?state=active'" \
+    | jq -er --arg host '<host>' '.data.activeTargets[] | select(.labels.instance == $host and .labels.job == "node") | [.labels.job, .scrapeUrl, .health] | @tsv' \
+    | tee /dev/stderr \
+    | grep -q $'\tup$'
   ```
 
 ## M. Signing certificate for flunge (macOS)
@@ -2589,57 +2630,57 @@ Complete J and K, and M on Macs, before loading either agent queue. Keep Screen 
 
 ## N. Keeping hosts current
 
-After L3, root changes require a human over `ssh -t`. For `who=claude` maintenance, first repeat B3/B4 and finish with L3; the initial setup sudo grant is no longer present.
+These are ongoing maintenance procedures rather than per-host onboarding steps (so they are not tickable and do not count toward onboarding completion). After L3, root changes require a human over `ssh -t`. For agent-run maintenance, first repeat B3/B4 and finish with L3; the initial setup sudo grant is no longer present.
 
-- [ ] Upgrade workers only through the release pipeline {#n1 who=browser}
+### N1. Upgrade workers only through the release pipeline
 
-  Merge to main, inspect the "NativeLink release" build, and unblock **Roll out NativeLink <version>?**. Never copy a binary into `~/nativelink/nativelink` by hand on a host that is in `hosts.json`. The next approved release also installs the bounded worker log (`com.brianduff.nativelink-log`, 32 MiB × 8) on every Mac.
+Merge to main, inspect the "NativeLink release" build, and unblock **Roll out NativeLink <version>?**. Never copy a binary into `~/nativelink/nativelink` by hand on a host that is in `hosts.json`. The next approved release also installs the bounded worker log (`com.brianduff.nativelink-log`, 32 MiB × 8) on every Mac.
 
-- [ ] Change slots or store caps through `hosts.json` {#n2 who=laptop}
+### N2. Change slots or store caps through `hosts.json`
 
-  From a laptop main checkout, prepare a PR changing only the desired host's capacity. Preserve its other fields and record the prior slot count. On Linux, run J14's memory-cap commands interactively with sudo before approving any slot increase. The gated N1 rollout applies the inventory after merge; never edit the running worker's plist/config to change capacity.
+From a laptop main checkout, prepare a PR changing only the desired host's capacity. Preserve its other fields and record the prior slot count. On Linux, re-run J14 on the host as `bduff` with `SLOTS=<slots>` before approving any slot increase so `memory.conf` matches the new slot count. The gated N1 rollout applies the inventory after merge; never edit the running worker's plist/config to change capacity.
 
-  ```sh
-  REPO='<absolute-mono-checkout>' HOST='<host>' SLOTS='<slots>' CAP='<store-cap-bytes>' python3 - <<'PY'
-  import json, os
-  from pathlib import Path
-  p = Path(os.environ['REPO']) / 'tools/remote-execution/nativelink/release/hosts.json'
-  doc = json.loads(p.read_text())
-  host, = [h for h in doc['hosts'] if h['name'] == os.environ['HOST']]
-  slots, cap = int(os.environ['SLOTS']), int(os.environ['CAP'])
-  assert slots > 0 and cap > 0
-  if host['slots'] != slots: host['previous_slots'] = host['slots']
-  host.update(slots=slots, store_cap=cap)
-  p.write_text(json.dumps(doc, indent=2) + '\n')
-  print(json.dumps(host, indent=2))
-  PY
-  bazel test //tools/remote-execution:release_test
-  ```
+```sh
+REPO='<absolute-mono-checkout>' HOST='<host>' SLOTS='<slots>' CAP='<store-cap-bytes>' python3 - <<'PY'
+import json, os
+from pathlib import Path
+p = Path(os.environ['REPO']) / 'tools/remote-execution/nativelink/release/hosts.json'
+doc = json.loads(p.read_text())
+host, = [h for h in doc['hosts'] if h['name'] == os.environ['HOST']]
+slots, cap = int(os.environ['SLOTS']), int(os.environ['CAP'])
+assert slots > 0 and cap > 0
+if host['slots'] != slots: host['previous_slots'] = host['slots']
+host.update(slots=slots, store_cap=cap)
+p.write_text(json.dumps(doc, indent=2) + '\n')
+print(json.dumps(host, indent=2))
+PY
+bazel test //tools/remote-execution:release_test
+```
 
-- [ ] Re-grant Full Disk Access after `brew upgrade buildkite-agent@3` {#n3 who=screen-sharing hosts=mac}
+### N3. Re-grant Full Disk Access after `brew upgrade buildkite-agent@3` (macOS)
 
-  Only on a Mac where I7 granted it: the grant names the versioned Cellar path and stops applying after an upgrade.
+Only on a Mac where I7 granted it: the grant names the versioned Cellar path and stops applying after an upgrade.
 
-- [ ] Re-authorise signing after an Xcode update {#n4 who=laptop hosts=mac}
+### N4. Re-authorise signing after an Xcode update (macOS)
 
-  Run M4 on every Mac, then M3, and re-check J4.
+Run M4 on every Mac, then M3, and re-check J4.
 
-- [ ] Check external disks after a Mac restarts {#n5 who=claude hosts=mac}
+### N5. Check external disks after a Mac restarts (macOS)
 
-  ```sh
-  mount | grep /Volumes/
-  diskutil info /Volumes/ssd | grep -E 'Volume Name|Mount Point'
-  ```
+```sh
+mount | grep /Volumes/
+diskutil info /Volumes/ssd | grep -E 'Volume Name|Mount Point'
+```
 
-  On hosts with external output bases, also verify F4's symlink resolves to the mounted target before trusting the host.
+On hosts with external output bases, also verify F4's symlink resolves to the mounted target before trusting the host.
 
-- [ ] After a power cut, power on any Linux host that did not come back {#n6 who=at-mac hosts=linux}
+### N6. After a power cut, power on any Linux host that did not come back (Linux)
 
-  Every Mac should be back within minutes (`autorestart`, auto-login). A Linux host that is not on the tailnet did not power on: press its button, then check its firmware setting (A8).
+Every Mac should be back within minutes (`autorestart`, auto-login). A Linux host that is not on the tailnet did not power on: press its button, then check its firmware setting (A8).
 
-- [ ] Change the hub only by the README's procedure {#n7 who=laptop hosts=headcrash}
+### N7. Change the hub only by the README's procedure (headcrash)
 
-  Config, binary and units on headcrash follow `tools/remote-execution/README.md`, "Installing or updating hub files" and "Updating the hub's binary". A hub restart fails every remote action in flight on both operating systems.
+Config, binary and units on headcrash follow `tools/remote-execution/README.md`, "Installing or updating hub files" and "Updating the hub's binary". A hub restart fails every remote action in flight on both operating systems.
 
 ## O. Open remediation (current hosts)
 
@@ -2681,7 +2722,7 @@ These are one-off fixes for the existing fleet, found in the 2026-12-09 audit; r
   Why: the audit found the sandbox with the `bwrap --chdir` fix and its sync and status units on no Linux worker, although an earlier note says it was deployed here on 2026-12-01. First check which is true:
 
   ```sh
-  cmp ~/nativelink/action-sandbox.sh <checkout>/tools/test-sandbox/linux_remote_action_sandbox.sh && echo SANDBOX_CURRENT
+  cmp ~/nativelink/action-sandbox.sh "$HOME/mono-re/tools/test-sandbox/linux_remote_action_sandbox.sh" && echo SANDBOX_CURRENT
   grep -c -e '--chdir' ~/nativelink/action-sandbox.sh
   systemctl --user is-active nativelink-sandbox-sync.timer nativelink-sandbox-status.service
   ```
@@ -2697,7 +2738,7 @@ These are one-off fixes for the existing fleet, found in the 2026-12-09 audit; r
   Why: as O4 (not found by the audit; earlier note says deployed 2026-12-01). Check, and if any check fails install as in J12:
 
   ```sh
-  cmp ~/nativelink/action-sandbox.sh <checkout>/tools/test-sandbox/linux_remote_action_sandbox.sh && echo SANDBOX_CURRENT
+  cmp ~/nativelink/action-sandbox.sh "$HOME/mono-re/tools/test-sandbox/linux_remote_action_sandbox.sh" && echo SANDBOX_CURRENT
   grep -c -e '--chdir' ~/nativelink/action-sandbox.sh
   systemctl --user is-active nativelink-sandbox-sync.timer nativelink-sandbox-status.service
   curl --fail "http://<private ip>:9787/sandbox"
@@ -2708,7 +2749,7 @@ These are one-off fixes for the existing fleet, found in the 2026-12-09 audit; r
   Why: as O4 (not found by the audit; earlier note says deployed 2026-12-01). Check, and if any check fails install as in J12:
 
   ```sh
-  cmp ~/nativelink/action-sandbox.sh <checkout>/tools/test-sandbox/linux_remote_action_sandbox.sh && echo SANDBOX_CURRENT
+  cmp ~/nativelink/action-sandbox.sh "$HOME/mono-re/tools/test-sandbox/linux_remote_action_sandbox.sh" && echo SANDBOX_CURRENT
   grep -c -e '--chdir' ~/nativelink/action-sandbox.sh
   systemctl --user is-active nativelink-sandbox-sync.timer nativelink-sandbox-status.service
   curl --fail "http://<private ip>:9787/sandbox"
@@ -2719,7 +2760,7 @@ These are one-off fixes for the existing fleet, found in the 2026-12-09 audit; r
   Why: as O4, and the `bwrap --chdir` fix is unconfirmed here. Do this after O3 brings the host up. Check, and if any check fails install as in J12:
 
   ```sh
-  cmp ~/nativelink/action-sandbox.sh <checkout>/tools/test-sandbox/linux_remote_action_sandbox.sh && echo SANDBOX_CURRENT
+  cmp ~/nativelink/action-sandbox.sh "$HOME/mono-re/tools/test-sandbox/linux_remote_action_sandbox.sh" && echo SANDBOX_CURRENT
   grep -c -e '--chdir' ~/nativelink/action-sandbox.sh
   systemctl --user is-active nativelink-sandbox-sync.timer nativelink-sandbox-status.service
   curl --fail "http://<private ip>:9787/sandbox"
@@ -2731,7 +2772,7 @@ These are one-off fixes for the existing fleet, found in the 2026-12-09 audit; r
 
   ```sh
   systemctl --user disable --now node-exporter.service
-  sudo bash <checkout>/tools/remote-execution/node_exporter/setup-ubuntu.sh --mode worker
+  sudo bash "$HOME/mono-re/tools/remote-execution/node_exporter/setup-ubuntu.sh" --mode worker
   systemctl is-active prometheus-node-exporter.service
   sudo ss -ltnp 'sport = :9100'
   curl -s 'http://headcrash:9090/api/v1/targets?state=active' | grep -o '"instance":"empiricist"[^}]*"health":"[a-z]*"'
@@ -2745,7 +2786,7 @@ These are one-off fixes for the existing fleet, found in the 2026-12-09 audit; r
 
   ```sh
   systemctl --user disable --now node-exporter.service
-  sudo bash <checkout>/tools/remote-execution/node_exporter/setup-ubuntu.sh --mode worker
+  sudo bash "$HOME/mono-re/tools/remote-execution/node_exporter/setup-ubuntu.sh" --mode worker
   systemctl is-active prometheus-node-exporter.service
   sudo ss -ltnp 'sport = :9100'
   curl -s 'http://headcrash:9090/api/v1/targets?state=active' | grep -o '"instance":"zoologist"[^}]*"health":"[a-z]*"'

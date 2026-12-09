@@ -355,6 +355,25 @@ class RealRunbookTest(unittest.TestCase):
         for needle in ("runbooks:serve", "/api/state/", "/api/tick/", "/api/untick/"):
             self.assertIn(needle, text)
 
+    def test_section_n_is_reference_text_not_tickable_steps(self):
+        self.assertEqual([s.id for s in self.rb.steps if s.section.startswith("N.")], [])
+        page = serve.render_page(self.rb, self.rb.hosts["empiricist"], {})
+        self.assertIn('id="n-keeping-hosts-current"', page)
+        for label in ("N1.", "N2.", "N3.", "N4.", "N5.", "N6.", "N7."):
+            self.assertIn(label, page)
+
+    def test_linux_page_a0_k9_k12_and_no_macos_heading(self):
+        linux_host = self.rb.hosts["empiricist"]
+        ids = [s.id for s in self.rb.steps_for(linux_host)]
+        self.assertIn("a0", ids)
+        self.assertIn("k9", ids)
+        self.assertIn("k12", ids)
+        self.assertNotIn("k7", ids)
+        page = serve.render_page(self.rb, linux_host, {})
+        self.assertNotIn('<h3 id="macos">macOS</h3>', page)
+        self.assertIn("Port 45876", page)
+        self.assertNotIn("As K2.", page)
+
 
 class HttpApiTest(unittest.TestCase):
     def setUp(self):
