@@ -2320,3 +2320,33 @@ fn revisions_are_deduplicated_by_id_and_keep_queued_work() {
         Some("Rebase onto main and Rebase are running; Fix findings is queued")
     );
 }
+
+#[test]
+fn board_slice_skips_deleted_and_archived_revisions() {
+    let revision = |id: &str| {
+        let mut task = base_task();
+        task.id = id.to_owned();
+        task.parent_task_id = Some("root".into());
+        task.kind = TaskKind::Revision;
+        task.name = id.to_owned();
+        task.status = TaskStatus::Active;
+        task
+    };
+    let mut root = base_task();
+    root.id = "root".into();
+    let mut deleted = revision("deleted");
+    deleted.deleted_at = Some("1".into());
+    let mut archived_at = revision("archived-at");
+    archived_at.archived_at = Some("1".into());
+    let mut archived_by = revision("archived-by");
+    archived_by.archived_by = Some("human".into());
+    let tasks = vec![deleted, archived_at, archived_by, revision("live")];
+    let mut signals = HashMap::new();
+
+    attach_active_revisions(&tasks, std::slice::from_ref(&root), &mut signals);
+
+    assert_eq!(
+        revision_work(&signals["root"].active_revisions).as_deref(),
+        Some("live is running")
+    );
+}

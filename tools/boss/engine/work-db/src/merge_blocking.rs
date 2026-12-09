@@ -293,7 +293,13 @@ fn attach_active_revisions(tasks: &[Task], chores: &[Task], signals: &mut HashMa
     };
 
     for rev in tasks.iter().chain(chores.iter()) {
-        if rev.kind != TaskKind::Revision || !rev.status.can_still_change_pr() || rev.status == TaskStatus::Blocked {
+        if rev.kind != TaskKind::Revision
+            || rev.deleted_at.is_some()
+            || rev.archived_at.is_some()
+            || rev.archived_by.is_some()
+            || !rev.status.can_still_change_pr()
+            || rev.status == TaskStatus::Blocked
+        {
             continue;
         }
         let Some(root_id) = walk_to_root(&rev.id) else {

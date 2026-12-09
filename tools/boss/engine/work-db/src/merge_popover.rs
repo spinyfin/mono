@@ -170,15 +170,13 @@ pub(crate) fn resolve(task: &Task, review_hold: Option<&TaskRuntime>) -> MergePo
     let rereview_pending = task.ai_reviewing
         || matches!(task.ai_review_state.as_deref(), Some("reviewing" | "review_queued"))
         || task.review_blocked_category.as_deref() == Some("review_readmission_pending");
-    if !revision_in_flight
+    // Only a pending review decision outranks the current pull request state.
+    // Invalidated and lapsed requests are reported further down, once nothing
+    // more specific applies.
+    if !task.has_in_progress_revision
         && !stopped_conflict
         && !rereview_pending
-        && (!matches!(
-            kind,
-            Some("queue_rejected" | "queue_rejected_ci" | "queue_rejected_conflict" | "conflict")
-        ) || (matches!(field("source"), Some("conflict_resolution" | "ci_merge_rebase"))
-            && field("paused_label").is_some()))
-        && let Some(intent) = ended_intent.filter(|i| i.reason.is_some() || i.status == MERGE_INTENT_NEEDS_REVIEW)
+        && let Some(intent) = ended_intent.filter(|i| i.status == MERGE_INTENT_NEEDS_REVIEW)
     {
         return resolve_ended_intent(task, intent, blocking.map(|b| b.status_line.as_str()), "attention");
     }
@@ -338,7 +336,18 @@ pub(crate) fn resolve(task: &Task, review_hold: Option<&TaskRuntime>) -> MergePo
             "attention",
         );
     }
-    if !revision_in_flight && let Some(intent) = ended_intent.filter(|i| i.status == MERGE_INTENT_NEEDS_REVIEW) {
+    // A queue rejection says more than the ended request, unless it is what
+    // automatic repair paused on.
+    let queue_rejection = matches!(
+        kind,
+        Some("queue_rejected" | "queue_rejected_ci" | "queue_rejected_conflict")
+    ) && !(matches!(field("source"), Some("conflict_resolution" | "ci_merge_rebase"))
+        && field("paused_label").is_some());
+    if !revision_in_flight
+        && let Some(intent) = ended_intent.filter(|i| {
+            i.status == MERGE_INTENT_NEEDS_REVIEW || (i.reason.is_some() && !rereview_pending && !queue_rejection)
+        })
+    {
         return resolve_ended_intent(task, intent, blocking.map(|b| b.status_line.as_str()), "attention");
     }
     match task.ai_review_state.as_deref() {

@@ -970,3 +970,99 @@ fn needs_review_without_revision_retains_review_action_after_holds_clear() {
     assert_eq!(result.tone, "attention");
     assert!(result.detail.contains("Review the updated pull request"));
 }
+
+fn invalidated_card() -> Task {
+    let mut task = card();
+    intent_with(
+        &mut task,
+        "invalidated",
+        Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION),
+        Some("A revision ended the request."),
+        None,
+    );
+    block(
+        &mut task,
+        "merge_blocked",
+        "human",
+        "Merge request ended",
+        "Your action: review the result, then merge again.",
+    );
+    task
+}
+
+#[test]
+fn invalidated_request_does_not_hide_a_conflicting_pr() {
+    let mut task = invalidated_card();
+    task.pr_mergeable_state = Some("conflicting".into());
+    let result = resolve(&task, None);
+    assert_eq!(result.summary, "Merge: conflict needs attention");
+    assert_eq!(result.tone, "attention");
+}
+
+#[test]
+fn invalidated_request_does_not_hide_a_blocked_revision() {
+    let mut task = invalidated_card();
+    task.has_in_progress_revision = true;
+    task.in_revision_blocked_only = true;
+    let result = resolve(&task, None);
+    assert_eq!(result.summary, "Merge: changes need attention");
+    assert_eq!(result.tone, "attention");
+}
+
+#[test]
+fn invalidated_request_does_not_hide_automatic_check_recovery() {
+    let mut task = invalidated_card();
+    task.ci_required_state = Some("fail".into());
+    task.ci_failure_classifications.push(
+        boss_protocol::CiFailureClassification::builder()
+            .id("retry")
+            .work_item_id("card")
+            .pr_url(task.pr_url.as_deref().unwrap())
+            .head_sha("0610e17")
+            .check_name("Rust")
+            .job_id("job")
+            .verdict("infra")
+            .decision("retried")
+            .created_at("1")
+            .build(),
+    );
+    let retrying = resolve(&task, None);
+    assert_eq!(retrying.summary, "Merge: retrying checks");
+    assert_eq!(retrying.tone, "progress");
+
+    task.ci_failure_classifications.clear();
+    task.merge_queue_detail = Some(r#"{"source":"ci_repair"}"#.into());
+    let repairing = resolve(&task, None);
+    assert_eq!(repairing.summary, "Merge: repairing checks");
+    assert_eq!(repairing.tone, "progress");
+}
+
+#[test]
+fn invalidated_request_does_not_hide_current_check_or_review_failures() {
+    let mut task = invalidated_card();
+    task.ci_required_state = Some("fail".into());
+    assert_eq!(resolve(&task, None).summary, "Merge: checks failed");
+
+    task.ci_required_state = None;
+    task.review_required_state = Some("changes_requested".into());
+    assert_eq!(resolve(&task, None).summary, "Merge: changes requested");
+
+    task.review_required_state = None;
+    task.review_blocked_category = Some("review_gave_up".into());
+    assert_eq!(resolve(&task, None).summary, "Merge: AI review needs attention");
+}
+
+#[test]
+fn ended_request_does_not_hide_a_hold_on_an_unreviewed_head() {
+    let runtime = TaskRuntime::builder()
+        .work_item_id("card")
+        .dispatch_wait_reason("dispatch_paused")
+        .dispatch_wait_label("Dispatch is paused")
+        .build();
+    for review_state in ["stale", "not_reviewed"] {
+        let mut task = invalidated_card();
+        task.ai_review_state = Some(review_state.into());
+        let result = resolve(&task, Some(&runtime));
+        assert_eq!(result.summary, "Merge: AI review has not started", "{review_state}");
+    }
+}
