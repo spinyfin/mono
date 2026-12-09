@@ -56,59 +56,67 @@ final class CoordinatorChatInvalidationTests: XCTestCase {
         // which correctly does not count as a change of follow intent.
         // Establish an actual unpin with modest, separately settled gestures.
         for _ in 0..<20 {
+            let phases = probe.nonIdleScrollPhases
             try CoordinatorChatPerformanceFixture.scroll(scroll, delta: top ? 100 : -100)
-            settleScroll(host, probe: probe)
+            settleScroll(host, probe: probe, previousPhases: phases)
             if !top || !isFollowing() { break }
         }
         XCTAssertGreaterThan(probe.nonIdleScrollPhases, phasesBefore, "wheel gesture never left idle")
         if top { XCTAssertFalse(isFollowing(), "scroll setup must release follow latest") }
-        for _ in 0..<10 {
+        let deadline = Date().addingTimeInterval(15)
+        repeat {
             // Keep using real gestures while lazy rows are measured. Repeating
             // the same programmatic SwiftUI edge request can be a no-op after
             // the content height changes, leaving the handoff offscreen.
-            let distance = Int32(ceil(scroll.documentView?.frame.height ?? 0))
+            let phases = probe.nonIdleScrollPhases
+            let distance = max(Int32(ceil(scroll.documentView?.frame.height ?? 0)), 10_000)
             try CoordinatorChatPerformanceFixture.scroll(scroll, delta: top ? distance : -distance)
-            settleScroll(host, probe: probe)
+            settleScroll(host, probe: probe, previousPhases: phases)
             // Revealing rows can change lazy layout, so remeasure after idle.
             let atEdge = top ? scroll.documentVisibleRect.minY < 20
                 : scroll.documentVisibleRect.maxY >= (scroll.documentView?.frame.height ?? 0) - 20
-            if atEdge { break }
-        }
+            if atEdge { return }
+        } while Date() < deadline
+        XCTFail("Wheel gestures did not reach the transcript edge")
     }
 
-    private func settleScroll(_ host: NSView, probe: CoordinatorChatRenderProbe) {
+    private func settleScroll(_ host: NSView, probe: CoordinatorChatRenderProbe, previousPhases: Int) {
         // Native wheel gestures finish asynchronously. Their final idle phase
         // legitimately changes follow intent; finish it before measuring edits.
         // The probe starts at `.idle`, so wait for a non-idle callback first
         // or a vacuous pass would treat "never started" as "already settled".
         settle(host)
         let deadline = Date().addingTimeInterval(2)
-        while probe.nonIdleScrollPhases == 0, Date() < deadline {
+        while probe.nonIdleScrollPhases == previousPhases, Date() < deadline {
             settle(host, delay: 0.01)
         }
-        XCTAssertGreaterThan(probe.nonIdleScrollPhases, 0, "wheel gesture never left idle")
+        XCTAssertGreaterThan(probe.nonIdleScrollPhases, previousPhases, "wheel gesture never left idle")
         while probe.scrollPhase != .idle, Date() < deadline {
             settle(host, delay: 0.01)
         }
         XCTAssertEqual(probe.scrollPhase, .idle)
+        let layoutDeadline = Date().addingTimeInterval(2)
+        var previousEvaluations: Int?
         var previousOffset: CGFloat?
         var previousHeight: CGFloat?
         var stableTurns = 0
         let scroll = CoordinatorChatFollowFixture.findScroll(in: host)
-        while stableTurns < 3, Date() < deadline {
+        while stableTurns < 3, Date() < layoutDeadline {
             settle(host, delay: 0.02)
             let offset = scroll?.documentVisibleRect.minY ?? 0
             let height = scroll?.documentView?.frame.height ?? 0
             if let previousOffset, let previousHeight,
-               abs(previousOffset - offset) < 0.5, abs(previousHeight - height) < 0.5 {
+               abs(previousOffset - offset) < 0.5, abs(previousHeight - height) < 0.5,
+               previousEvaluations == probe.messageEvaluations {
                 stableTurns += 1
             } else {
                 stableTurns = 0
+                previousEvaluations = probe.messageEvaluations
                 previousOffset = offset
                 previousHeight = height
             }
         }
-        XCTAssertEqual(stableTurns, 3, "scroll geometry never settled before typing")
+        XCTAssertEqual(stableTurns, 3, "Scroll layout and message rendering did not settle")
         host.layoutSubtreeIfNeeded()
     }
 

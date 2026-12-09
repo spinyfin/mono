@@ -118,7 +118,9 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
 /// Window → Token Usage. Thin client of `get_token_usage_rows`: the engine
 /// owns every total, and this view only lays out, filters and formats.
 struct TokenUsageWindow: View {
-    @EnvironmentObject private var chatModel: ChatViewModel
+    @StateObject private var store: TokenUsageWindowStore
+    private var chatModel: ChatViewModel { store.model }
+    @State private var comparisonMemo: ExperimentComparisonMemo
     @AppStorage("boss.tokenUsage.visible", store: BossDefaults.store) private var isOpen = false
 
     @State private var toolColumns: TokenUsageColumnSet = .tokens
@@ -172,7 +174,13 @@ struct TokenUsageWindow: View {
     private let captureScene: TokenUsageCaptureScene?
     private let pollTimer = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
 
-    init(captureScene: TokenUsageCaptureScene? = nil) {
+    init(
+        chatModel: ChatViewModel,
+        captureScene: TokenUsageCaptureScene? = nil,
+        comparisonMemo: ExperimentComparisonMemo = ExperimentComparisonMemo()
+    ) {
+        _store = StateObject(wrappedValue: TokenUsageWindowStore(model: chatModel))
+        _comparisonMemo = State(initialValue: comparisonMemo)
         self.captureScene = captureScene
         switch captureScene {
         case .toolCounts, .toolInspector, .toolUnknown: _toolColumns = State(initialValue: .toolCounts)
@@ -471,8 +479,9 @@ struct TokenUsageWindow: View {
                 chatModel.dismissExperimentComparisonError(sinceEpochS: sinceOpt, untilEpochS: untilOpt)
             }
         }
+        let snapshot = comparisonMemo.snapshot(for: experimentComparisonInputs)
         TokenUsageExperimentsView(
-            snapshot: experimentComparisonSnapshot,
+            snapshot: snapshot,
             loading: experimentComparisonLoading,
             connected: chatModel.isConnected,
             initialSplitByDriver: captureScene == .experimentsPerDriver,
@@ -483,7 +492,7 @@ struct TokenUsageWindow: View {
                 applyJumpToOverTime(experiment: experiment)
             }
         )
-        .opacity(experimentComparisonError != nil && experimentComparisonSnapshot != nil ? 0.55 : 1)
+        .opacity(experimentComparisonError != nil && snapshot != nil ? 0.55 : 1)
     }
 
     private var overTimeInitial: TokenUsageOverTimeInitial {
@@ -802,14 +811,19 @@ struct TokenUsageWindow: View {
                 }
             }()
             if let received {
-                let age = Date().timeIntervalSince(received)
-                Text(age >= 60 ? "stale" : "live")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(age >= 60 ? Color.orange : Color.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background((age >= 60 ? Color.orange : Color.secondary).opacity(0.12), in: Capsule())
-                    .help("Last updated \(Int(age))s ago")
+                // The pill ages on its own clock: nothing else is guaranteed
+                // to redraw the window while the data sits unchanged.
+                TimelineView(.periodic(from: received, by: 15)) { _ in
+                    let age = Date().timeIntervalSince(received)
+                    Text(age >= 60 ? "stale" : "live")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(age >= 60 ? Color.orange : Color.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background((age >= 60 ? Color.orange : Color.secondary).opacity(0.12), in: Capsule())
+                        .help("Last updated \(Int(age))s ago")
+                }
+                .fixedSize()
             }
         }
     }
@@ -1243,12 +1257,12 @@ struct TokenUsageWindow: View {
         return chatModel.experimentOutcomes.error ?? chatModel.experimentUsage.error ?? chatModel.experimentRegistry.error
     }
 
-    private var experimentComparisonSnapshot: ExperimentComparisonSnapshot? {
+    private var experimentComparisonInputs: ExperimentComparisonInputs? {
         guard let target = effectiveComparisonTarget else { return nil }
         switch target {
         case .sol:
             guard let report = chatModel.solComparison.report else { return nil }
-            return ExperimentComparisonBuilder.buildSolComparison(report: report, isAllTime: range == .all)
+            return .sol(report: report, isAllTime: range == .all)
         case .experiment(let key):
             let matchingUsage = requestedExperimentUsageKey == key ? chatModel.experimentUsage.report : nil
             let outcomesReport = chatModel.experimentOutcomes.report
@@ -1257,7 +1271,7 @@ struct TokenUsageWindow: View {
             guard registryEntries != nil || outcomesReport != nil,
                   matchingUsage != nil || hasMatchingOutcomes
             else { return nil }
-            return ExperimentComparisonBuilder.buildExperiment(
+            return .experiment(
                 key: key,
                 usageReport: matchingUsage,
                 outcomesReport: outcomesReport,

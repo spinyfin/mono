@@ -1,0 +1,34 @@
+import Combine
+
+/// The slice of `ChatViewModel` the Token Usage window renders. The window
+/// observes this instead of the whole model, so publishes about the board,
+/// workers or chat do not re-evaluate its body. Values are still read from
+/// `model`; this object only decides when the window is invalidated.
+@MainActor
+final class TokenUsageWindowStore: ObservableObject {
+    let model: ChatViewModel
+    private var subscriptions: Set<AnyCancellable> = []
+
+    init(model: ChatViewModel) {
+        self.model = model
+        // Every model property the window reads must be listed here, or the
+        // window will not redraw when it changes.
+        observe(model.$isConnected)
+        observe(model.$tokenUsage)
+        observe(model.$tokenUsageSeries)
+        observe(model.$experimentUsage)
+        observe(model.$experimentOutcomes)
+        observe(model.$experimentRegistry)
+        observe(model.$solComparison)
+        observe(model.$topRuns)
+        observe(model.$tokenUsageFocus)
+    }
+
+    private func observe<Value: Equatable>(_ publisher: Published<Value>.Publisher) {
+        publisher
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &subscriptions)
+    }
+}

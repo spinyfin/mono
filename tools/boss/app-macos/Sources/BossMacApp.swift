@@ -191,9 +191,8 @@ struct BossMacApp: App {
         .defaultSize(width: 720, height: 520)
 
         Window("Token Usage", id: "token-usage") {
-            SecondaryWindowContent.tokenUsage()
+            SecondaryWindowContent.tokenUsage(chatModel: chatModel)
         }
-        .environmentObject(chatModel)
         .defaultSize(width: 1180, height: 720)
 
         Window("Gatekeeper Digest", id: "gatekeeper-digest") {

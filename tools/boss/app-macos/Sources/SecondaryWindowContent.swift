@@ -58,8 +58,8 @@ enum SecondaryWindowContent {
             .secondaryWindowConfiguration()
     }
 
-    static func tokenUsage() -> some View {
-        TokenUsageWindow()
+    static func tokenUsage(chatModel: ChatViewModel) -> some View {
+        TokenUsageWindow(chatModel: chatModel)
             .secondaryWindowConfiguration()
     }
 

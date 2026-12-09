@@ -91,8 +91,7 @@ enum TokenUsageCapture {
             )
             captureWindow.title = "Token Usage [agent capture]"
             captureWindow.contentView = NSHostingView(
-                rootView: TokenUsageWindow(captureScene: captureScene)
-                    .environmentObject(model)
+                rootView: TokenUsageWindow(chatModel: model, captureScene: captureScene)
             )
             window = captureWindow
             captureWindow.contentView?.layoutSubtreeIfNeeded()
