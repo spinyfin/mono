@@ -344,16 +344,15 @@ final class DriverTrafficSplitTests: XCTestCase {
         ])
         XCTAssertEqual(
             splitCapabilities.capabilityHelp,
-            "Design rows can only go to Codex, Claude, and Antigravity; rows with Investigation reasoning can also go to Kiro. Grok and \(DriverRoutingLabels.agy3p) cannot receive either through this split."
+            "Design and investigation rows can only go to Codex, Claude, and Antigravity; other kinds of work with Investigation reasoning (except design postmortems) can also go to Kiro. Grok and \(DriverRoutingLabels.agy3p) cannot receive either through this split."
         )
 
         let sameWithoutKiro = DriverEffectiveRouting.decode(from: [
             "design_investigation_drivers": ["codex", "claude", "agy"],
         ])
-        XCTAssertTrue(sameWithoutKiro.capabilityHelp.contains("Codex, Claude, and Antigravity"))
-        XCTAssertTrue(
-            sameWithoutKiro.capabilityHelp.contains("Grok, \(DriverRoutingLabels.agy3p), and Kiro cannot"),
-            "Kiro must appear in the excluded list when absent from engine data: \(sameWithoutKiro.capabilityHelp)"
+        XCTAssertEqual(
+            sameWithoutKiro.capabilityHelp,
+            "Design and investigation rows, and other kinds of work with Investigation reasoning (except design postmortems), can only go to Codex, Claude, and Antigravity. Grok, \(DriverRoutingLabels.agy3p), and Kiro cannot receive them through this split."
         )
 
         let expanded = DriverEffectiveRouting.decode(from: [
@@ -361,6 +360,10 @@ final class DriverTrafficSplitTests: XCTestCase {
             "investigation_reasoning_drivers": ["codex", "claude", "grok", "agy", "agy-3p", "kiro"],
         ])
         XCTAssertFalse(expanded.capabilityHelp.contains("cannot receive"))
-        XCTAssertTrue(DriverEffectiveRouting.decode(from: [:]).capabilityHelp.contains("require a driver"))
+        XCTAssertTrue(expanded.capabilityHelp.contains("except design postmortems"))
+        XCTAssertEqual(
+            DriverEffectiveRouting.decode(from: [:]).capabilityHelp,
+            "Design and investigation rows, and other kinds of work with Investigation reasoning (except design postmortems), require a driver with a design/investigation model."
+        )
     }
 }

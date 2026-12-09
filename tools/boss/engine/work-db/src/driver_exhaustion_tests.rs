@@ -2383,6 +2383,14 @@ fn routing_driver_lists_match_allocation_for_design_and_investigation_rows() {
         },
     )
     .unwrap();
+    let investigation_kind = create_test_chore(&db, &product.id, "investigation kind routing check");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET kind='investigation', reasoning='investigation' WHERE id=?1",
+            [&investigation_kind.id],
+        )
+        .unwrap();
 
     let routing = db.driver_availability().unwrap().routing();
     let reported_design = routing
@@ -2412,6 +2420,7 @@ fn routing_driver_lists_match_allocation_for_design_and_investigation_rows() {
 
     let mut allocated_design = Vec::new();
     let mut allocated_investigation = Vec::new();
+    let mut allocated_investigation_kind = Vec::new();
     for driver in boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
         db.set_driver_traffic_split(split_for_single_driver(driver)).unwrap();
         let conn = db.connect().unwrap();
@@ -2429,8 +2438,17 @@ fn routing_driver_lists_match_allocation_for_design_and_investigation_rows() {
             assert_eq!(decision.driver.as_deref(), Some(driver));
             allocated_investigation.push(driver.to_owned());
         }
+        if let Ok(decision) = super::driver_allocation::decide_execution_driver(
+            &conn,
+            &investigation_kind.id,
+            ExecutionKind::InvestigationImplementation,
+        ) {
+            assert_eq!(decision.driver.as_deref(), Some(driver));
+            allocated_investigation_kind.push(driver.to_owned());
+        }
     }
 
     assert_eq!(reported_design, allocated_design.as_slice());
     assert_eq!(reported_investigation, allocated_investigation.as_slice());
+    assert_eq!(reported_design, allocated_investigation_kind.as_slice());
 }

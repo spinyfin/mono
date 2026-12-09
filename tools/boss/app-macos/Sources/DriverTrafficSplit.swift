@@ -160,8 +160,14 @@ struct DriverEffectiveRouting: Equatable, Sendable {
     static let empty = DriverEffectiveRouting(effective: nil, exclusions: [], allUnavailable: false)
 
     var capabilityHelp: String {
+        // `designInvestigationDrivers` is design and investigation *kinds*.
+        // `investigationReasoningDrivers` is ordinary (non-design,
+        // non-investigation) rows with Investigation reasoning. Design
+        // postmortems stay on the ordinary split even with that reasoning.
+        let otherInvestigation =
+            "other kinds of work with Investigation reasoning (except design postmortems)"
         guard let designDrivers = designInvestigationDrivers else {
-            return "Design rows and rows with Investigation reasoning require a driver with a design/investigation model."
+            return "Design and investigation rows, and \(otherInvestigation), require a driver with a design/investigation model."
         }
         let investigationDrivers = investigationReasoningDrivers ?? designDrivers
         let displayName: (String) -> String = { DriverSlug(rawValue: $0)?.displayName ?? $0 }
@@ -171,8 +177,8 @@ struct DriverEffectiveRouting: Equatable, Sendable {
                 .filter { !designDrivers.contains($0.rawValue) }
                 .map(\.displayName)
             let eligible = designNames.isEmpty
-                ? "No registered driver currently supports design rows or rows with Investigation reasoning."
-                : "Design rows and rows with Investigation reasoning can only go to \(designNames.formatted(.list(type: .and)))."
+                ? "No registered driver currently supports design and investigation rows or \(otherInvestigation)."
+                : "Design and investigation rows, and \(otherInvestigation), can only go to \(designNames.formatted(.list(type: .and)))."
             return eligible + (excluded.isEmpty ? "" : " \(excluded.formatted(.list(type: .and))) cannot receive them through this split.")
         }
         let eligible: String
@@ -180,15 +186,15 @@ struct DriverEffectiveRouting: Equatable, Sendable {
             let extraNames = investigationDrivers
                 .filter { !designDrivers.contains($0) }
                 .map(displayName)
-            eligible = "Design rows can only go to \(designNames.formatted(.list(type: .and))); rows with Investigation reasoning can also go to \(extraNames.formatted(.list(type: .and)))."
+            eligible = "Design and investigation rows can only go to \(designNames.formatted(.list(type: .and))); \(otherInvestigation) can also go to \(extraNames.formatted(.list(type: .and)))."
         } else {
             let invNames = investigationDrivers.map(displayName)
             let designPart = designNames.isEmpty
-                ? "No registered driver currently supports design rows"
-                : "Design rows can only go to \(designNames.formatted(.list(type: .and)))"
+                ? "No registered driver currently supports design and investigation rows"
+                : "Design and investigation rows can only go to \(designNames.formatted(.list(type: .and)))"
             let invPart = invNames.isEmpty
-                ? "no registered driver currently supports rows with Investigation reasoning"
-                : "rows with Investigation reasoning can only go to \(invNames.formatted(.list(type: .and)))"
+                ? "no registered driver currently supports \(otherInvestigation)"
+                : "\(otherInvestigation) can only go to \(invNames.formatted(.list(type: .and)))"
             eligible = "\(designPart); \(invPart)."
         }
         let excluded = DriverSlug.allCases

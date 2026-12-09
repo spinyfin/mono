@@ -61,14 +61,22 @@ pub struct DriverEffectiveRouting {
     /// True when no funded driver remains allocatable.
     #[serde(default, skip_serializing_if = "crate::types::common::is_false")]
     pub all_unavailable: bool,
-    /// Registered drivers eligible for design/investigation kinds (capability
-    /// gate plus design/investigation model), independent of shares or quota.
-    /// None means an older engine did not report capabilities.
+    /// Registered drivers eligible for [`crate::TaskKind::Design`] and
+    /// [`crate::TaskKind::Investigation`] (capability gate plus
+    /// design/investigation model), independent of shares or quota.
+    /// Investigation-*kind* rows use this list, not
+    /// [`Self::investigation_reasoning_drivers`]. None means an older
+    /// engine did not report capabilities.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub design_investigation_drivers: Option<Vec<String>>,
-    /// Registered drivers eligible for ordinary rows with Investigation
-    /// reasoning (chore capability gate plus design/investigation model),
-    /// independent of shares or quota. None means an older engine did not
+    /// Registered drivers eligible for ordinary (non-design,
+    /// non-investigation) rows with Investigation reasoning — a chore
+    /// capability gate plus design/investigation model — independent of
+    /// shares or quota. This is not every row that stores Investigation
+    /// reasoning: [`crate::TaskKind::Investigation`] uses
+    /// [`Self::design_investigation_drivers`], and
+    /// [`crate::TaskKind::DesignPostmortem`] stays on the ordinary split
+    /// even with that reasoning. None means an older engine did not
     /// report this separately.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub investigation_reasoning_drivers: Option<Vec<String>>,
