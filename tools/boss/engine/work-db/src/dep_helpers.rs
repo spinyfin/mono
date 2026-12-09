@@ -953,6 +953,7 @@ pub(crate) fn maybe_engine_unblock_dependent_as_actor(
     now_epoch: &str,
     actor: &str,
 ) -> Result<bool> {
+    let question_resolved = crate::prerequisite_decisions::reconcile(pending, conn, dependent_id, now_epoch)?;
     if dependent_id.starts_with("task_")
         && deps::clear_satisfied_same_chain_revision_edges_for_dependent(conn, dependent_id)? > 0
     {
@@ -963,7 +964,7 @@ pub(crate) fn maybe_engine_unblock_dependent_as_actor(
         None => return Ok(false),
     };
     if current != "blocked" {
-        return Ok(false);
+        return Ok(question_resolved);
     }
     // Guard: only auto-unblock if the engine was responsible for the block.
     // For tasks, `blocked_reason = 'dependency'` is the canonical signal —
@@ -991,11 +992,11 @@ pub(crate) fn maybe_engine_unblock_dependent_as_actor(
         engine_owned
     };
     if !eligible {
-        return Ok(false);
+        return Ok(question_resolved);
     }
     let gating = deps::gating_prereqs_for(conn, dependent_id)?;
     if !gating.is_empty() {
-        return Ok(false);
+        return Ok(question_resolved);
     }
     if dependent_id.starts_with("proj_") {
         write_engine_project_status(conn, dependent_id, ProjectStatus::Planned, now_epoch)?;

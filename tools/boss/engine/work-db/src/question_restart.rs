@@ -96,21 +96,7 @@ pub(crate) fn restart_after_answer_from(
     // unless the chosen disposition is an owner-executable "do this, then
     // start" or the owner explicitly selected a `resume` disposition.
     if asked_by_progression && (has_pr || (!force_ordinary_start && !resume_by_disposition)) {
-        let restore = |property: &str| -> Result<Option<String>> {
-            Ok(tx
-                .query_row(
-                    "SELECT old_value FROM task_status_audit WHERE work_item_id = ?1
-                     AND property = ?2 AND operation_id = (
-                         SELECT operation_id FROM task_status_audit
-                         WHERE work_item_id = ?1 AND property = 'blocked_reason'
-                           AND new_value = 'awaiting_operator_answer' AND basis = 'progression_question'
-                         ORDER BY id DESC LIMIT 1) ORDER BY id DESC LIMIT 1",
-                    params![task.id, property],
-                    |row| row.get::<_, Option<String>>(0),
-                )
-                .optional()?
-                .flatten())
-        };
+        let restore = |property: &str| crate::prerequisite_decisions::prior_value(tx, &task.id, property);
         let status = if has_pr {
             "in_review".to_owned()
         } else {
@@ -137,6 +123,7 @@ pub(crate) fn restart_after_answer_from(
                 autostart
             ],
         )?;
+        crate::dep_helpers::maybe_engine_unblock_dependent(pending, tx, &task.id, now)?;
         return Ok(RestartAfterAnswer::none());
     }
     let clear_resume_halt = resume_by_disposition && !background_admission;

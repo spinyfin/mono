@@ -2353,6 +2353,7 @@ impl WorkDb {
     ///
     /// The candidate set is:
     ///   - `blocked_reason = 'dependency'`  — set by `maybe_engine_block_dependent`
+    ///   - an open decision with dependency edges — completion can invalidate its premise
     ///   - `blocked_reason IS NULL AND last_status_actor = 'engine'`  — pre-backfill rows
     pub fn list_dependency_blocked_candidates(&self) -> Result<Vec<(String, i64)>> {
         let conn = self.connect()?;
@@ -2363,6 +2364,9 @@ impl WorkDb {
                AND deleted_at IS NULL
                AND (
                    blocked_reason = 'dependency'
+                   OR (blocked_reason IN ('awaiting_operator_answer', 'awaiting_gatekeeper')
+                       AND EXISTS (SELECT 1 FROM work_item_dependencies d
+                                   WHERE d.dependent_id = tasks.id AND d.relation = 'blocks'))
                    OR (blocked_reason IS NULL AND last_status_actor = 'engine')
                )
              ORDER BY updated_at ASC, id ASC",

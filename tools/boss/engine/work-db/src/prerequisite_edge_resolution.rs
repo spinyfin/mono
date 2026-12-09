@@ -88,7 +88,7 @@ pub(crate) fn resolve_matching_link_question(
         {
             return Ok(None);
         }
-        promote_item_link(conn, dependent_id, now_epoch)?;
+        materialize_linked_question(conn, dependent_id, now_epoch)?;
     }
     let record = conn
         .query_row(
@@ -119,7 +119,7 @@ pub(crate) fn resolve_matching_link_question(
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
     for id in linked_ids {
-        promote_item_link(conn, &id, now_epoch)?;
+        materialize_linked_question(conn, &id, now_epoch)?;
     }
     let answer = OperatorAnswer::YesNo { value: true };
     let changed = conn.execute(
@@ -166,7 +166,7 @@ pub(crate) fn resolve_matching_link_question(
 /// Materialize the linked item's own question before applying an independent
 /// edge answer, or before its canonical card closes. Keep unanswered waiters
 /// answerable with their original question and execution metadata.
-fn promote_item_link(conn: &Connection, item_id: &str, now: &str) -> Result<()> {
+pub(crate) fn materialize_linked_question(conn: &Connection, item_id: &str, now: &str) -> Result<()> {
     conn.execute(
         "INSERT INTO operator_questions
          (id, work_item_id, execution_id, proposal_id, question_json, status, created_at, stuck_classification)

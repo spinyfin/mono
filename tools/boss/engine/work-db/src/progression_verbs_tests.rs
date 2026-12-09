@@ -21,6 +21,8 @@ mod finished_revisions;
 
 #[path = "progression_answer_action_tests.rs"]
 mod answer_actions;
+#[path = "prerequisite_decision_tests.rs"]
+mod prerequisite_decisions;
 
 #[path = "progression_queue_ci_gate_tests.rs"]
 mod queue_ci_gate;

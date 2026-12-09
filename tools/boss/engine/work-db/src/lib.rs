@@ -900,6 +900,7 @@ mod automations;
 mod blocked_workspace;
 mod blocking;
 mod ci_remediation_insert;
+mod prerequisite_decisions;
 mod signal_retirement;
 pub use signal_retirement::{ClearResolvedSignal, SignalRetirement};
 pub use trunk_merge_intents::{
