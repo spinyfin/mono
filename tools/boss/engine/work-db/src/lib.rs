@@ -976,6 +976,7 @@ pub use driver_credentials::*;
 mod driver_exhaustion_tests;
 mod driver_lookup;
 mod editorial;
+mod effort_escalation_release;
 mod engine_rebase_hold;
 pub mod event_publish;
 mod exec_status_helpers;
@@ -1308,13 +1309,14 @@ pub use boothby::{BoothbyActionContext, BoothbyActionGuard};
 pub use ci_merge_rebase::CiMergeRebase;
 pub use decision_terminal::DecisionAuditContext;
 pub(crate) use decision_terminal::{DoomedExecution, stage_decision_terminal, stage_doomed_audit_only};
+pub use effort_escalation_release::EffortEscalationRelease;
 pub use event_publish::set_engine_audit_sink;
 pub use exec_tail::ClearedExecutionWorkspace;
 pub use execution_retention::{
     DEFAULT_RETENTION_KEEP_PER_WORK_ITEM, DEFAULT_RETENTION_MAX_AGE_SECS, ExecutionPruneOutcome,
     ExecutionRetentionPolicy,
 };
-pub use executions_runs::{CancelExecutionOpts, EffortEscalationRelease, ProviderLimitRequeue};
+pub use executions_runs::{CancelExecutionOpts, ProviderLimitRequeue};
 pub use github_api_usage_db::{GithubApiCallRow, GithubApiUsageBucket};
 pub use github_merge_intents::{GithubMergeIntent, GithubMergeIntentInsertInput, GithubMergeIntentRecordOutcome};
 pub use mappers::CiInFlightObservation;

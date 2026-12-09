@@ -654,7 +654,6 @@ async fn background_coordinator_routes_bare_declared_blocked_and_stop_signals_in
             idempotency_key: "live-blocked-1",
         },
         crate::work::ProposalApplyFlags {
-            pr_created_proposals_seam: false,
             background_coordinator: true,
             ..Default::default()
         },

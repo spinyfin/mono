@@ -10,9 +10,11 @@
 //! Transcript markers (`[effort-escalation]`, `[blocked]`) and guidance-ask
 //! prose are never turned into records. The one exception to not reading them:
 //! a final message that still carries `[effort-escalation]`, with no effort
-//! proposal filed, gets a corrective reply naming the command. Workers that cannot reach the proposal CLI leave
-//! a live run undeclared; the nudge breaker surfaces that as a visible
-//! failure rather than inferring a signal from the transcript.
+//! proposal filed, gets a corrective reply naming the command.
+//!
+//! Workers that cannot reach the proposal CLI leave a live run undeclared; the
+//! nudge breaker surfaces that as a visible failure rather than inferring a
+//! signal from the transcript.
 
 pub use boss_engine_storage_values::attention_kinds::WORKER_BLOCKED_ATTENTION_KIND;
 pub use boss_engine_storage_values::attention_kinds::WORKER_ESCALATION_ATTENTION_KIND;

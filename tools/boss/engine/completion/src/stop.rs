@@ -1048,9 +1048,7 @@ impl WorkerCompletionHandler {
 
         // A retired `[effort-escalation]` text marker on the final message
         // gets a corrective reply, sent below once the turn-loop gate passes.
-        let legacy_effort_escalation_marker =
-            on_heap(|| self.detect_legacy_effort_escalation_marker(&execution)).await;
-
+        let legacy_effort_escalation_marker = on_heap(|| self.detect_legacy_effort_escalation_marker(&execution)).await;
 
         // proposal_channel_error: a `boss propose` submission failed during
         // this execution's Stop-boundary window. File an attention and

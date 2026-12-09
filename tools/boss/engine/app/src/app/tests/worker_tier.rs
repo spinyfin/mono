@@ -117,6 +117,9 @@ async fn specialized_effort_requests_stay_on_the_originating_item() {
     ] {
         let (state, _dir) = test_server_state();
         state.feature_flags.set("worker_rpc_tier", true).unwrap();
+        // Attention-only mode: every kind below, progression included, then
+        // reports through the same open item. Auto-apply has its own tests.
+        state.feature_flags.set("auto_apply_effort_escalation", false).unwrap();
         let product = boss_engine_runtime::test_support::create_test_product(&state.work_db);
         let (item_id, execution, product_id) = match kind {
             ExecutionKind::Progression => {

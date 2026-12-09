@@ -127,10 +127,9 @@ impl WorkerCompletionHandler {
         else {
             return false;
         };
-        let has_marker = turns.last().is_some_and(|turn| {
-            turn.lines()
-                .any(|line| line.trim().starts_with("[effort-escalation]"))
-        });
+        let has_marker = turns
+            .last()
+            .is_some_and(|turn| turn.lines().any(|line| line.trim().starts_with("[effort-escalation]")));
         if !has_marker {
             return false;
         }
