@@ -54,10 +54,11 @@ fn ended_merge_plus_running_review_revision_is_paused_not_red() {
     t.has_in_progress_revision = true;
     t.ai_review_state = Some("reviewed_with_findings".to_owned());
     let signals = MergeBlockingSignals {
-        active_revision: Some(ActiveRevisionSummary {
+        active_revisions: vec![ActiveRevisionSummary {
+            id: "rev".into(),
             title: "PR #4361 review: 2 finding(s)".to_owned(),
             status: "running".to_owned(),
-        }),
+        }],
         ..Default::default()
     };
     let state = resolve(&t, Some(&signals)).expect("paused");
@@ -83,10 +84,11 @@ fn needs_review_plus_in_flight_revision_from_engine_signal_is_paused() {
     ));
     t.has_in_progress_revision = false;
     let signals = MergeBlockingSignals {
-        active_revision: Some(ActiveRevisionSummary {
+        active_revisions: vec![ActiveRevisionSummary {
+            id: "rev".into(),
             title: "Rebase onto main".to_owned(),
             status: "running".to_owned(),
-        }),
+        }],
         ..Default::default()
     };
     let state = resolve(&t, Some(&signals)).expect("paused");
@@ -111,7 +113,21 @@ fn ended_merge_without_running_revision_stays_actionable() {
 
 #[test]
 fn work_tree_names_running_review_revision_and_keeps_conflict_case() {
+    exercise_ended_revision_card(false);
+    exercise_ended_revision_card(true);
+}
+
+fn exercise_ended_revision_card(legacy_ending: bool) {
     let db = test_db();
+    if legacy_ending {
+        crate::merge_intent::migrate_rearm(&db.connect().unwrap()).unwrap();
+    } else {
+        // Upgrading a shipped trigger and replaying the new migration are safe.
+        let conn = db.connect().unwrap();
+        crate::merge_intent::migrate_rearm(&conn).unwrap();
+        crate::merge_intent::migrate_revision_cause(&conn).unwrap();
+        crate::merge_intent::migrate_revision_cause(&conn).unwrap();
+    }
     let product = create_test_product_named(&db, "Ended-revision-card");
     let chore = create_test_chore_manual(&db, product.id.clone(), "Fix board");
     db.update_work_item(
@@ -148,6 +164,35 @@ fn work_tree_names_running_review_revision_and_keeps_conflict_case() {
         .execute("UPDATE tasks SET status = 'active' WHERE id = ?1", [&revision.id])
         .unwrap();
 
+    let rebase = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(&chore.id)
+                .name("Rebase onto main")
+                .description("Resolve the conflict")
+                .created_via("merge-conflict:repair")
+                .build(),
+            &FakePrStateChecker::always(PrOpenState::Open),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'active' WHERE id IN (?1, ?2)",
+            rusqlite::params![rebase.id, revision.id],
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET merge_queue_detail = ?2 WHERE id = ?1",
+            rusqlite::params![
+                chore.id,
+                r#"{"source":"conflict_resolution","paused_label":"The merge request was withdrawn"}"#
+            ],
+        )
+        .unwrap();
+
     let card = db
         .get_work_tree(&product.id)
         .unwrap()
@@ -172,10 +217,40 @@ fn work_tree_names_running_review_revision_and_keeps_conflict_case() {
     assert_eq!(popover.tone, "progress");
     assert!(popover.detail.contains("PR #4361 review: 2 finding(s)"));
     assert!(!popover.detail.contains("Your action"));
+    assert!(popover.detail.contains("Rebase onto main"));
+    assert!(popover.detail.contains("are running"));
+    let work = card.merge_revision_work.as_deref().unwrap();
+    assert_eq!(work.matches("PR #4361 review: 2 finding(s)").count(), 1);
+    assert_eq!(work.matches("Rebase onto main").count(), 1);
+    let mut root_only = vec![card.clone()];
+    crate::merge_blocking::attach(&db.connect().unwrap(), &mut root_only, &mut [], "test");
+    assert_eq!(root_only[0].merge_revision_work, card.merge_revision_work);
+    assert!(
+        popover
+            .detail
+            .contains("The revision that ended this request was “PR #4361 review: 2 finding(s)”.")
+    );
+    assert!(!popover.detail.contains("withdrawn"));
 
     db.connect()
         .unwrap()
         .execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&revision.id])
+        .unwrap();
+    let only_rebase = db
+        .get_work_tree(&product.id)
+        .unwrap()
+        .chores
+        .into_iter()
+        .find(|c| c.id == chore.id)
+        .unwrap();
+    let work = only_rebase.merge_revision_work.as_deref().unwrap();
+    assert_eq!(work, "Rebase onto main is running");
+    let detail = &only_rebase.merge_popover_status.as_ref().unwrap().detail;
+    assert!(detail.contains("The revision that ended this request was “PR #4361 review: 2 finding(s)”."));
+    assert!(!detail.contains("(done)"));
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&rebase.id])
         .unwrap();
     let idle = db
         .get_work_tree(&product.id)
@@ -188,7 +263,15 @@ fn work_tree_names_running_review_revision_and_keeps_conflict_case() {
         idle.merge_blocking_state.as_ref().unwrap().kind,
         MERGE_BLOCKING_KIND_MERGE_BLOCKED
     );
-    assert_eq!(idle.merge_popover_status.as_ref().unwrap().tone, "attention");
+    let popover = idle.merge_popover_status.as_ref().unwrap();
+    assert_eq!(popover.tone, "attention");
+    assert!(popover.detail.contains("automatic review asked for changes"));
+    assert!(
+        popover
+            .detail
+            .contains("The revision that ended this request was “PR #4361 review: 2 finding(s)”.")
+    );
+    assert!(!popover.detail.contains("withdrawn"));
 
     db.connect()
         .unwrap()
@@ -212,4 +295,72 @@ fn work_tree_names_running_review_revision_and_keeps_conflict_case() {
         conflict.merge_popover_status.as_ref().unwrap().summary,
         "Merge: resolving conflicts"
     );
+}
+
+#[test]
+fn current_work_lists_all_running_and_queued_revisions() {
+    let mut t = card();
+    t.merge_intent = Some(ended(
+        MERGE_INTENT_INVALIDATED,
+        Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION),
+        Some(REVIEW_ENDED),
+    ));
+    let signals = MergeBlockingSignals {
+        active_revisions: vec![
+            ActiveRevisionSummary {
+                id: "one".into(),
+                title: "Rebase onto main".into(),
+                status: "running".into(),
+            },
+            ActiveRevisionSummary {
+                id: "two".into(),
+                title: "Rebase".into(),
+                status: "running".into(),
+            },
+            ActiveRevisionSummary {
+                id: "three".into(),
+                title: "Fix review findings".into(),
+                status: "queued".into(),
+            },
+        ],
+        ..Default::default()
+    };
+    let state = resolve(&t, Some(&signals)).unwrap();
+    let step = state.next_step.unwrap();
+    assert!(step.contains("Rebase onto main and Rebase are running"));
+    assert!(step.contains("Fix review findings is queued"));
+}
+
+#[test]
+fn finished_findings_badge_does_not_replace_live_rebase() {
+    let mut t = card();
+    t.merge_intent = Some(ended(
+        MERGE_INTENT_INVALIDATED,
+        Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION),
+        Some(REVIEW_ENDED),
+    ));
+    t.ai_review_state = Some("reviewed_with_findings".into());
+    t.ai_review_badge = Some(Box::new(boss_protocol::AiReviewBadge {
+        label: "AI review: 2 findings".into(),
+        system_image: "".into(),
+        tooltip: "".into(),
+        findings_markdown: None,
+        finding_count: Some(2),
+        findings_revision_title: Some("Fix findings".into()),
+        findings_revision_status: Some("done".into()),
+        severity_counts: None,
+    }));
+    let signals = MergeBlockingSignals {
+        active_revisions: vec![ActiveRevisionSummary {
+            id: "rebase".into(),
+            title: "Rebase onto main".into(),
+            status: "running".into(),
+        }],
+        ..Default::default()
+    };
+    let state = resolve(&t, Some(&signals)).unwrap();
+    let step = state.next_step.unwrap();
+    assert!(step.contains("Rebase onto main is running"));
+    assert!(!step.contains("Fix findings"));
+    assert!(!step.contains("done"));
 }

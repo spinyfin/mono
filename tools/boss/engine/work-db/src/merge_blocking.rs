@@ -200,6 +200,7 @@ pub(crate) struct TrunkIntentSummary {
 /// Active (queued or running) revision summary for a chain root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ActiveRevisionSummary {
+    pub id: String,
     pub title: String,
     pub status: String,
 }
@@ -219,7 +220,9 @@ pub(crate) struct MergeBlockingSignals {
     pub has_github_ci_eviction: bool,
     #[builder(default)]
     pub has_github_conflict_eviction: bool,
-    pub active_revision: Option<ActiveRevisionSummary>,
+    #[builder(default)]
+    pub active_revisions: Vec<ActiveRevisionSummary>,
+    pub ending_revision: Option<String>,
 }
 
 /// Attach `merge_blocking_state` to every non-revision, non-terminal PR-bearing
@@ -259,6 +262,14 @@ pub(crate) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
         {
             task.merge_intent = None;
         }
+        task.merge_revision_work = sig.and_then(|s| revision_work(&s.active_revisions));
+        if let Some(name) = sig.and_then(|s| s.ending_revision.as_deref())
+            && let Some(intent) = task.merge_intent.as_mut()
+            && let Some(detail) = intent.detail.as_mut()
+            && !detail.contains("The revision that ended this request was")
+        {
+            detail.push_str(&format!(" The revision that ended this request was “{name}”."));
+        }
         task.merge_blocking_state = resolve(task, sig).map(Box::new);
         apply_stale_head_on_intent(task, sig);
     }
@@ -290,6 +301,7 @@ fn attach_active_revisions(tasks: &[Task], chores: &[Task], signals: &mut HashMa
         };
         record_active_revision(
             signals.entry(root_id).or_default(),
+            &rev.id,
             &rev.name,
             revision_run_label(&rev.status),
         );
@@ -304,23 +316,31 @@ fn revision_run_label(status: &TaskStatus) -> &'static str {
     }
 }
 
-fn record_active_revision(entry: &mut MergeBlockingSignals, title: &str, status_label: &str) {
-    match &mut entry.active_revision {
-        None => {
-            entry.active_revision = Some(ActiveRevisionSummary {
-                title: title.to_owned(),
-                status: status_label.to_owned(),
-            });
-        }
-        Some(existing) if existing.status == "queued" && status_label == "running" => {
-            existing.title = title.to_owned();
-            existing.status = status_label.to_owned();
-        }
-        Some(existing) if existing.status == status_label && !existing.title.contains(title) => {
-            existing.title = format!("{} and {}", existing.title, title);
-        }
-        _ => {}
+fn record_active_revision(entry: &mut MergeBlockingSignals, id: &str, title: &str, status_label: &str) {
+    if entry.active_revisions.iter().any(|r| r.id == id) {
+        return;
     }
+    entry.active_revisions.push(ActiveRevisionSummary {
+        id: id.to_owned(),
+        title: title.to_owned(),
+        status: status_label.to_owned(),
+    });
+}
+
+fn revision_work(revisions: &[ActiveRevisionSummary]) -> Option<String> {
+    let mut sentences = Vec::new();
+    for status in ["running", "queued", "pending"] {
+        let titles: Vec<&str> = revisions
+            .iter()
+            .filter(|r| r.status == status)
+            .map(|r| r.title.as_str())
+            .collect();
+        if !titles.is_empty() {
+            let verb = if titles.len() == 1 { "is" } else { "are" };
+            sentences.push(format!("{} {verb} {status}", titles.join(" and ")));
+        }
+    }
+    (!sentences.is_empty()).then(|| sentences.join("; "))
 }
 
 fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMap<String, MergeBlockingSignals>> {
@@ -616,7 +636,7 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
              WHERE t.kind = 'revision' AND t.deleted_at IS NULL AND t.archived_at IS NULL
                AND t.archived_by IS NULL AND d.depth < 20
          )
-         SELECT root_id, name, status FROM descendants
+         SELECT root_id, name, status, id FROM descendants
           WHERE kind = 'revision' AND status IN ('todo', 'active')"
     );
     let mut stmt = conn.prepare(&rev_sql)?;
@@ -625,11 +645,30 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
         ))
     })?)?;
-    for (root_id, name, status) in rev_rows {
+    for (root_id, name, status, id) in rev_rows {
         let label = if status == "active" { "running" } else { "queued" };
-        record_active_revision(result.entry(root_id).or_default(), &name, label);
+        record_active_revision(result.entry(root_id).or_default(), &id, &name, label);
+    }
+
+    let ending_sql = format!(
+        "SELECT mi.work_item_id, t.name FROM merge_intents mi
+         JOIN tasks t ON t.parent_task_id = mi.work_item_id
+         WHERE mi.work_item_id IN ({placeholders}) AND mi.reason = 'non_remediation_revision'
+           AND mi.on_card = 1 AND mi.detail NOT LIKE '%The revision that ended this request was%'
+           AND t.kind = 'revision' AND t.created_via NOT LIKE 'ci-fix:%'
+           AND t.created_via NOT LIKE 'merge-conflict:%'
+           AND CAST(t.created_at AS INTEGER) = CAST(mi.ended_at AS INTEGER)
+         ORDER BY t.rowid ASC"
+    );
+    let mut stmt = conn.prepare(&ending_sql)?;
+    let rows = collect_rows(stmt.query_map(params_from_iter(ids.iter().copied()), |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?)?;
+    for (id, name) in rows {
+        result.entry(id).or_default().ending_revision.get_or_insert(name);
     }
 
     Ok(result)
@@ -850,7 +889,11 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
             _ => None,
         };
         if !suppress_stale_intent {
-            let mut state = resolve_ended_merge_intent(task, intent, signals.and_then(|s| s.active_revision.as_ref()));
+            let mut state = resolve_ended_merge_intent(
+                task,
+                intent,
+                signals.map(|s| s.active_revisions.as_slice()).unwrap_or_default(),
+            );
             if let Some((decided, current)) = older_head {
                 state.status_line = annotate_older_head_detail(&state.status_line, decided, current);
                 state.tooltip = match state.next_step.as_deref() {
@@ -879,52 +922,15 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
 fn resolve_ended_merge_intent(
     task: &Task,
     intent: &boss_protocol::MergeIntent,
-    active_rev: Option<&ActiveRevisionSummary>,
+    active_revisions: &[ActiveRevisionSummary],
 ) -> MergeBlockingState {
-    let has_active_revision = (task.has_in_progress_revision && !task.in_revision_blocked_only) || active_rev.is_some();
-    let is_findings_revision = has_active_revision
-        && (task.ai_review_state.as_deref() == Some("reviewed_with_findings")
-            || task
-                .ai_review_badge
-                .as_ref()
-                .and_then(|b| b.findings_revision_title.as_ref())
-                .is_some());
+    let has_active_revision =
+        (task.has_in_progress_revision && !task.in_revision_blocked_only) || !active_revisions.is_empty();
     let is_rereview_pending = task.ai_reviewing
         || matches!(task.ai_review_state.as_deref(), Some("reviewing" | "review_queued"))
         || task.review_blocked_category.as_deref() == Some("review_readmission_pending");
 
-    if is_findings_revision {
-        let badge = task.ai_review_badge.as_ref();
-        let rev_title = badge
-            .and_then(|b| b.findings_revision_title.as_deref())
-            .or_else(|| active_rev.map(|r| r.title.as_str()))
-            .unwrap_or("the findings revision");
-        let rev_status = badge
-            .and_then(|b| b.findings_revision_status.as_deref())
-            .or_else(|| active_rev.map(|r| r.status.as_str()))
-            .unwrap_or("running");
-        let findings_phrase = match badge.and_then(|b| b.finding_count) {
-            Some(1) => "1 finding".to_owned(),
-            Some(n) => format!("{n} findings"),
-            None => "review findings".to_owned(),
-        };
-        let status_line =
-            "Merge request paused: the automatic review asked for changes after the merge was requested.".to_owned();
-        let next_step = format!(
-            "Nothing for you to do yet: {rev_title} is fixing {findings_phrase} ({rev_status}); it will be re-reviewed, then request the merge again."
-        );
-        return MergeBlockingState {
-            kind: MERGE_BLOCKING_KIND_MERGE_PAUSED.to_owned(),
-            badge_label: "Merge paused".to_owned(),
-            tooltip: format!("{status_line}\n{next_step}"),
-            status_line,
-            next_actor: Some(MERGE_NEXT_ACTOR_BOSS.to_owned()),
-            next_step: Some(next_step),
-            popover_title: Some("Merge paused: fixing review findings".to_owned()),
-        };
-    }
-
-    if is_rereview_pending && !has_active_revision {
+    if intent.status != MERGE_INTENT_NEEDS_REVIEW && is_rereview_pending && !has_active_revision {
         let state_word = if task.ai_reviewing || task.ai_review_state.as_deref() == Some("reviewing") {
             "running"
         } else {
@@ -946,18 +952,24 @@ fn resolve_ended_merge_intent(
     }
 
     if has_active_revision {
-        let rev_title = active_rev.map(|r| r.title.as_str()).unwrap_or("A revision");
-        let rev_status = active_rev.map(|r| r.status.as_str()).unwrap_or("running");
-        let review_asked = task.ai_review_state.as_deref() == Some("reviewed_with_findings")
-            || intent.detail.as_deref().is_some_and(|d| d.contains("automatic review"));
-        let status_line = if review_asked {
-            "Merge request paused: the automatic review asked for changes after the merge was requested.".to_owned()
+        let status = crate::merge_popover::resolve_ended_intent(task, intent, None, "attention");
+        let work = revision_work(active_revisions).unwrap_or_else(|| "A revision is running".into());
+        let status_line = status
+            .detail
+            .lines()
+            .next()
+            .unwrap_or("The merge request ended.")
+            .to_owned();
+        let next_step = if intent.reason.as_deref() == Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION) {
+            format!("{work}; wait for the updated pull request and its review, then request the merge again.")
         } else {
-            "Merge request paused: a revision started after the merge was requested.".to_owned()
+            let action = status
+                .detail
+                .split_once('\n')
+                .map(|(_, action)| action)
+                .unwrap_or("Check the pull request, then request the merge again.");
+            format!("{work}. {action}")
         };
-        let next_step = format!(
-            "Nothing for you to do yet: {rev_title} is {rev_status}; it will be re-reviewed, then request the merge again."
-        );
         return MergeBlockingState {
             kind: MERGE_BLOCKING_KIND_MERGE_PAUSED.to_owned(),
             badge_label: "Merge paused".to_owned(),
@@ -1005,8 +1017,10 @@ fn resolve_ended_merge_intent(
                 "Your action: unblock this item, then merge again.".to_owned(),
             ),
             Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION) => {
-                let summary = if task.ai_review_state.as_deref() == Some("reviewed_with_findings")
-                    || intent.detail.as_deref().is_some_and(|d| d.contains("automatic review"))
+                let summary = if intent
+                    .detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains("the automatic review asked for changes"))
                 {
                     "Merge request ended: the automatic review asked for changes after the merge was requested."
                 } else {

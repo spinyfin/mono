@@ -408,7 +408,10 @@ pub async fn resume_after_conflict(
             return Ok(false);
         }
         if db.merge_intent_ended(&candidate.work_item_id, &candidate.pr_url)? {
-            return db.stop_merge_conflict_resolution(&candidate.work_item_id, "The merge request was withdrawn");
+            return db.stop_merge_conflict_resolution(
+                &candidate.work_item_id,
+                "The merge request ended; see the recorded reason on the card",
+            );
         }
         if db.is_parked_or_assume_not(&candidate.work_item_id, "resume merge after conflict") {
             return Ok(false);
@@ -475,7 +478,10 @@ pub async fn resume_after_conflict(
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&candidate.work_item_id);
                 if db.merge_intent_ended(&candidate.work_item_id, &candidate.pr_url)? {
-                    db.stop_merge_conflict_resolution(&candidate.work_item_id, "The merge request was withdrawn")?;
+                    db.stop_merge_conflict_resolution(
+                        &candidate.work_item_id,
+                        "The merge request ended; see the recorded reason on the card",
+                    )?;
                     db.record_unrecorded_merge_disarm(
                         &candidate.work_item_id,
                         &candidate.pr_url,

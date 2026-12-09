@@ -111,6 +111,7 @@ fn missing_pr_and_completed_merge_win_over_stale_signals() {
 fn revision_and_review_states_explain_who_acts_next() {
     let mut task = card();
     task.has_in_progress_revision = true;
+    task.merge_revision_work = Some("PR #4361 review: 2 finding(s) is running".into());
     task.ai_review_state = Some("reviewed_with_findings".into());
     assert_eq!(resolve(&task, None).summary, "Merge: updating the pull request");
     task.in_revision_blocked_only = true;
@@ -754,6 +755,7 @@ fn ended_merge_request_with_running_review_revision_is_in_progress() {
         None,
     );
     task.has_in_progress_revision = true;
+    task.merge_revision_work = Some("PR #4361 review: 2 finding(s) is running".into());
     task.ai_review_state = Some("reviewed_with_findings".into());
     block(
         &mut task,
@@ -767,7 +769,7 @@ fn ended_merge_request_with_running_review_revision_is_in_progress() {
     assert_eq!(result.tone, "progress");
     assert!(result.detail.contains("automatic review asked for changes"));
     assert!(result.detail.contains("PR #4361 review: 2 finding(s)"));
-    assert!(result.detail.contains("Nothing for you to do yet"));
+    assert!(result.detail.contains("is running"));
     assert!(!result.detail.contains("Review the updated pull request"));
     assert!(!result.detail.contains("Your action"));
 }
@@ -785,6 +787,7 @@ fn ended_merge_request_with_in_flight_signal_and_no_slice_flag_is_in_progress() 
         None,
     );
     task.has_in_progress_revision = false;
+    task.merge_revision_work = Some("Rebase onto main is running".into());
     block(
         &mut task,
         "merge_paused",
@@ -824,4 +827,146 @@ fn resolving_conflict_stays_in_progress() {
     let result = resolve(&task, None);
     assert_eq!(result.summary, "Merge: resolving conflicts");
     assert_eq!(result.tone, "progress");
+}
+
+#[test]
+fn ended_rereview_keeps_dispatch_and_quota_holds_actionable() {
+    for intent_status in ["invalidated", "needs_review"] {
+        let mut task = card();
+        intent_with(
+            &mut task,
+            intent_status,
+            Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION),
+            Some("A revision ended the request."),
+            None,
+        );
+        task.ai_review_state = Some("review_queued".into());
+        block(
+            &mut task,
+            "merge_paused",
+            "boss",
+            "Waiting for AI re-review",
+            "Nothing for you to do yet: AI review is queued.",
+        );
+        for (reason, label, action) in [
+            ("dispatch_paused", "Dispatch is paused", "Resume dispatch"),
+            ("driver_quota", "Provider quota exhausted", "Wait for provider quota"),
+        ] {
+            let runtime = TaskRuntime::builder()
+                .work_item_id("card")
+                .dispatch_wait_reason(reason)
+                .dispatch_wait_label(label)
+                .build();
+            let result = resolve(&task, Some(&runtime));
+            assert_eq!(result.tone, "attention");
+            assert_eq!(result.summary, "Merge: AI review has not started");
+            assert!(result.detail.contains(action));
+        }
+    }
+}
+
+#[test]
+fn unrelated_revision_does_not_hide_stopped_conflict() {
+    let mut task = card();
+    intent_with(
+        &mut task,
+        "invalidated",
+        Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION),
+        Some("A revision ended the request."),
+        None,
+    );
+    task.has_in_progress_revision = true;
+    task.merge_revision_work = Some("Update docs is running".into());
+    task.pr_mergeable_state = Some("conflicting".into());
+    block(
+        &mut task,
+        "conflict",
+        "human",
+        "Conflict resolution stopped",
+        "Your action: resolve the merge conflict manually, then merge again.",
+    );
+    let result = resolve(&task, None);
+    assert_eq!(result.tone, "attention");
+    assert_eq!(result.summary, "Merge: conflict needs attention");
+}
+
+#[test]
+fn ci_fix_keeps_queue_rejection_in_progress_without_copying_human_action() {
+    let mut task = card();
+    intent_with(
+        &mut task,
+        "invalidated",
+        Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION),
+        Some("A revision ended the request."),
+        None,
+    );
+    task.merge_revision_work = Some("Fix CI is running".into());
+    block(
+        &mut task,
+        "queue_rejected_ci",
+        "human",
+        "Checks failed",
+        "Your action: fix failing checks.",
+    );
+    let result = resolve(&task, None);
+    assert_eq!(result.tone, "progress");
+    assert!(result.detail.contains("Fix CI is running"));
+    assert!(!result.detail.contains("Your action"));
+}
+
+#[test]
+fn current_findings_do_not_replace_the_recorded_end_reason_or_required_action() {
+    for (reason, cause, action) in [
+        (MERGE_INTENT_REASON_PARKED, "parked", "Unpark"),
+        (MERGE_INTENT_REASON_BLOCKED, "blocked", "Unblock"),
+        (
+            MERGE_INTENT_REASON_CHANGES_REQUESTED,
+            "reviewer requested changes",
+            "Address",
+        ),
+        (
+            MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE,
+            "removed from the merge queue",
+            "Check why",
+        ),
+        (
+            MERGE_INTENT_REASON_REMERGE_REFUSED,
+            "GitHub refused",
+            "Open the pull request",
+        ),
+    ] {
+        let mut task = card();
+        intent_with(&mut task, "invalidated", Some(reason), None, None);
+        task.ai_review_state = Some("reviewed_with_findings".into());
+        task.merge_revision_work = Some("Fix CI is running".into());
+        let result = resolve(&task, None);
+        assert_eq!(result.tone, "progress");
+        assert!(result.detail.contains(cause), "{}", result.detail);
+        assert!(result.detail.contains(action), "{}", result.detail);
+        assert!(!result.detail.contains("automatic review asked"));
+        assert!(!result.detail.contains("Nothing for you to do yet"));
+    }
+}
+
+#[test]
+fn needs_review_without_revision_retains_review_action_after_holds_clear() {
+    let mut task = card();
+    intent_with(
+        &mut task,
+        "needs_review",
+        Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION),
+        Some("A revision ended the request."),
+        None,
+    );
+    task.ai_review_state = Some("review_queued".into());
+    block(
+        &mut task,
+        "merge_blocked",
+        "human",
+        "Review needed",
+        "Your action: review the result.",
+    );
+    let result = resolve(&task, None);
+    assert_eq!(result.tone, "attention");
+    assert!(result.detail.contains("Review the updated pull request"));
 }

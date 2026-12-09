@@ -347,6 +347,7 @@ pub(crate) fn map_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         revision_parent_pr_url: None,
         // Derived; populated after mapping by attach_in_progress_revision_flag.
         has_in_progress_revision: false,
+        merge_revision_work: None,
         in_revision_blocked_only: false,
         in_progress_revision_status: None,
         blocked_status_summary: None,

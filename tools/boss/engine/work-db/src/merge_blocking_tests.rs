@@ -1651,19 +1651,27 @@ fn ended_merge_intent_with_running_findings_revision_projects_merge_paused() {
             .build(),
     ));
 
-    let state = resolve(&t, None).expect("merge_paused state");
+    let signals = MergeBlockingSignals {
+        active_revisions: vec![ActiveRevisionSummary {
+            id: "review".into(),
+            title: "Fix review findings".into(),
+            status: "running".into(),
+        }],
+        ..Default::default()
+    };
+    let state = resolve(&t, Some(&signals)).expect("merge_paused state");
     assert_eq!(state.kind, MERGE_BLOCKING_KIND_MERGE_PAUSED);
     assert!(!state.blocks_review_progress());
     assert_eq!(state.badge_label, "Merge paused");
     assert_eq!(state.next_actor.as_deref(), Some(MERGE_NEXT_ACTOR_BOSS));
     assert_eq!(
         state.popover_title.as_deref(),
-        Some("Merge paused: fixing review findings")
+        Some("Merge paused: revision in progress")
     );
     assert_eq!(
         state.next_step.as_deref(),
         Some(
-            "Nothing for you to do yet: Fix review findings is fixing 4 findings (running); it will be re-reviewed, then request the merge again."
+            "Fix review findings is running; wait for the updated pull request and its review, then request the merge again."
         )
     );
     assert!(!state.status_line.contains("Review the result, then merge again."));
@@ -2296,5 +2304,19 @@ fn fail_poll_clears_budget_exhausted_after_product_budget_raise_and_honors_used_
         on_card_count(&db, &chore_zero),
         1,
         "fail-poll budget refresh requires ci_attempts_used > 0"
+    );
+}
+
+#[test]
+fn revisions_are_deduplicated_by_id_and_keep_queued_work() {
+    let mut signals = MergeBlockingSignals::default();
+    record_active_revision(&mut signals, "one", "Rebase onto main", "running");
+    record_active_revision(&mut signals, "two", "Rebase", "running");
+    record_active_revision(&mut signals, "three", "Fix findings", "queued");
+    record_active_revision(&mut signals, "one", "Rebase onto main", "running");
+    assert_eq!(signals.active_revisions.len(), 3);
+    assert_eq!(
+        revision_work(&signals.active_revisions).as_deref(),
+        Some("Rebase onto main and Rebase are running; Fix findings is queued")
     );
 }

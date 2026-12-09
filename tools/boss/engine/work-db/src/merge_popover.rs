@@ -156,18 +156,36 @@ pub(crate) fn resolve(task: &Task, review_hold: Option<&TaskRuntime>) -> MergePo
         );
     }
     let revision_in_flight =
-        (task.has_in_progress_revision && !task.in_revision_blocked_only) || kind == Some("merge_paused");
-    if revision_in_flight && let Some(intent) = ended_intent {
-        return ended_intent_with_in_flight_revision(task, intent, blocking);
+        task.merge_revision_work.is_some() || (task.has_in_progress_revision && !task.in_revision_blocked_only);
+    let stopped_conflict = matches!(kind, Some("conflict" | "queue_rejected_conflict"))
+        && (task.pr_mergeable_state.as_deref() == Some("conflicting")
+            || task.blocked_reason.as_deref() == Some("merge_conflict"))
+        && blocking.is_some_and(|b| b.next_actor.as_deref() == Some("human"));
+    if revision_in_flight
+        && !stopped_conflict
+        && let Some(intent) = ended_intent
+    {
+        return ended_intent_with_in_flight_revision(task, intent);
     }
-    if !task.has_in_progress_revision
-        && let Some(intent) = ended_intent.filter(|i| i.status == MERGE_INTENT_NEEDS_REVIEW)
+    let rereview_pending = task.ai_reviewing
+        || matches!(task.ai_review_state.as_deref(), Some("reviewing" | "review_queued"))
+        || task.review_blocked_category.as_deref() == Some("review_readmission_pending");
+    if !revision_in_flight
+        && !stopped_conflict
+        && !rereview_pending
+        && (!matches!(
+            kind,
+            Some("queue_rejected" | "queue_rejected_ci" | "queue_rejected_conflict" | "conflict")
+        ) || (matches!(field("source"), Some("conflict_resolution" | "ci_merge_rebase"))
+            && field("paused_label").is_some()))
+        && let Some(intent) = ended_intent.filter(|i| i.reason.is_some() || i.status == MERGE_INTENT_NEEDS_REVIEW)
     {
         return resolve_ended_intent(task, intent, blocking.map(|b| b.status_line.as_str()), "attention");
     }
     if matches!(field("source"), Some("conflict_resolution" | "ci_merge_rebase"))
         && field("paused_label").is_some()
         && !task.has_in_progress_revision
+        && ended_intent.is_none()
     {
         let detail = if field("source") == Some("ci_merge_rebase") {
             "Boss updated the branch, but required checks still failed. Review the failing checks, then request the merge again.".to_owned()
@@ -289,7 +307,7 @@ pub(crate) fn resolve(task: &Task, review_hold: Option<&TaskRuntime>) -> MergePo
             "attention",
         );
     }
-    if (requested || kind == Some("merge_paused"))
+    if (requested || ended_intent.is_some() || kind == Some("merge_paused"))
         && !task.ai_reviewing
         && matches!(
             task.ai_review_state.as_deref(),
@@ -320,8 +338,11 @@ pub(crate) fn resolve(task: &Task, review_hold: Option<&TaskRuntime>) -> MergePo
             "attention",
         );
     }
+    if !revision_in_flight && let Some(intent) = ended_intent.filter(|i| i.status == MERGE_INTENT_NEEDS_REVIEW) {
+        return resolve_ended_intent(task, intent, blocking.map(|b| b.status_line.as_str()), "attention");
+    }
     match task.ai_review_state.as_deref() {
-        Some("reviewing" | "review_queued") if requested || kind == Some("merge_paused") => {
+        Some("reviewing" | "review_queued") if requested || ended_intent.is_some() || kind == Some("merge_paused") => {
             return status(
                 "Merge: waiting for AI review",
                 if task.ai_review_state.as_deref() == Some("review_queued") {
@@ -410,54 +431,32 @@ pub(crate) fn resolve(task: &Task, review_hold: Option<&TaskRuntime>) -> MergePo
     )
 }
 
-fn ended_intent_with_in_flight_revision(
-    task: &Task,
-    intent: &MergeIntent,
-    blocking: Option<&boss_protocol::MergeBlockingState>,
-) -> MergePopoverStatus {
-    let review_asked = task.ai_review_state.as_deref() == Some("reviewed_with_findings")
-        || intent.detail.as_deref().is_some_and(|d| d.contains("automatic review"))
-        || blocking.is_some_and(|b| b.status_line.contains("automatic review asked for changes"));
-    let cause = if review_asked {
-        "The merge request ended because the automatic review asked for changes.".to_owned()
-    } else if intent.reason.as_deref() == Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION) {
-        "The merge request ended because a revision ran after the merge was requested.".to_owned()
+fn ended_intent_with_in_flight_revision(task: &Task, intent: &MergeIntent) -> MergePopoverStatus {
+    let ended = resolve_ended_intent(task, intent, None, "attention");
+    let cause = ended.detail.lines().next().unwrap_or("The merge request ended.");
+    let work = task.merge_revision_work.as_deref().unwrap_or("A revision is running");
+    // A queue rejection can be repaired by the running revision. Other recorded
+    // reasons (for example parking) still require the person's next step.
+    let action = if matches!(
+        intent.reason.as_deref(),
+        Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION)
+    ) {
+        "Wait for the updated pull request and its review, then request the merge again."
     } else {
-        sanitize_cause(
-            intent
-                .detail
-                .as_deref()
-                .unwrap_or("The previous merge request is no longer active."),
-        )
+        ended
+            .detail
+            .split_once('\n')
+            .map(|(_, action)| action)
+            .unwrap_or("Check the pull request, then request the merge again.")
     };
-    let next = blocking
-        .and_then(|b| b.next_step.as_deref())
-        .map(str::trim)
-        .filter(|step| !step.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            let name = task
-                .ai_review_badge
-                .as_ref()
-                .and_then(|b| b.findings_revision_title.as_deref())
-                .unwrap_or("A revision");
-            let rev_status = task
-                .ai_review_badge
-                .as_ref()
-                .and_then(|b| b.findings_revision_status.as_deref())
-                .unwrap_or("running");
-            format!(
-                "Nothing for you to do yet: {name} is addressing them ({rev_status}). Request the merge again after the revision finishes."
-            )
-        });
     MergePopoverStatus {
         summary: "Merge: request ended".into(),
-        detail: format!("{cause}\n{next}"),
+        detail: format!("{cause}\n{work}. {action}"),
         tone: "progress".into(),
     }
 }
 
-fn resolve_ended_intent(
+pub(crate) fn resolve_ended_intent(
     task: &Task,
     intent: &MergeIntent,
     fallback_cause: Option<&str>,
@@ -552,16 +551,24 @@ fn resolve_ended_intent(
             );
         }
         Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION) => {
-            let cause = if task.ai_review_state.as_deref() == Some("reviewed_with_findings")
-                || raw.contains("automatic review")
-            {
+            let cause = if raw.contains("the automatic review asked for changes") {
                 "The merge request ended because the automatic review asked for changes."
             } else {
                 "The merge request ended because a revision ran after the merge was requested."
             };
             return status(
                 "Merge: request ended",
-                format!("{cause}\nReview the updated pull request, then request the merge again."),
+                format!(
+                    "{cause}{}\nReview the updated pull request, then request the merge again.",
+                    raw.split_once(" The revision that ended this request was ")
+                        .map(|(_, name)| {
+                            let name = name
+                                .strip_suffix(" Review the result, then merge again.")
+                                .unwrap_or(name);
+                            format!(" The revision that ended this request was {name}")
+                        })
+                        .unwrap_or_default()
+                ),
                 "attention",
             );
         }
