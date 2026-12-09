@@ -1,6 +1,12 @@
 load("@mono_crates//:defs.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
+filegroup(
+    name = "experiment_comparison_seed",
+    srcs = ["fixtures/experiment-comparison-scale.sql"],
+    visibility = ["//tools/boss/engine/app:__pkg__"],
+)
+
 exports_files(["Cargo.toml"])
 
 rust_library(
@@ -129,6 +135,7 @@ rust_test(
     timeout = "long",
     srcs = glob(["src/**/*.rs"]),
     compile_data = glob(["calibration/*.sql"]) + [
+        "fixtures/experiment-comparison-scale.sql",
         "//tools/boss/app-macos:work_board_banners_swift",
         "//tools/boss/engine/usage-report:token_usage_seed_sql",
     ],

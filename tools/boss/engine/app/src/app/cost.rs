@@ -659,6 +659,10 @@ pub(crate) fn truncate_run_history_rows<T>(rows: &mut Vec<T>, limit: Option<u32>
 mod guide_tests;
 
 #[cfg(test)]
+#[path = "cost_scale_tests.rs"]
+mod scale_tests;
+
+#[cfg(test)]
 mod tests {
     use super::super::tests::{make_session_sink, test_server_state};
     use super::*;

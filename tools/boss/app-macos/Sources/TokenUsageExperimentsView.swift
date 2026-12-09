@@ -32,6 +32,10 @@ struct TokenUsageExperimentsView: View {
         if let snapshot {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    if loading {
+                        ProgressView("Updating comparison…")
+                            .font(.callout)
+                    }
                     headerCard(snapshot)
                     if let health = snapshot.health {
                         TokenUsageExperimentHealthView(health: health, selectedDriver: snapshot.selectedDriverFilter)
@@ -46,8 +50,18 @@ struct TokenUsageExperimentsView: View {
             }
             .accessibilityIdentifier("token-usage-experiments")
         } else if loading {
-            ProgressView("Loading experiment comparison…")
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            VStack(spacing: 12) {
+                ProgressView("Loading experiment comparison…")
+                Text("Comparing token usage and outcomes for enrolled families.")
+                    .font(.callout)
+                Text("The comparison includes enrolled families, revisions, reviews, and CI repairs. You can change the experiment, cohort, driver, or date range above while it loads.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 440)
+            }
+            .padding()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             Text(connected ? "Select an experiment to compare Treatment vs Control." : "Waiting for engine connection…")
                 .font(.callout)

@@ -94,6 +94,10 @@ rust_test(
         "//tools/boss/engine/core:runtime": "boss_engine_runtime_production",
         "//tools/boss/engine/core:runtime_test_support": "boss_engine_runtime",
     },
+    compile_data = [
+        "//tools/boss/engine/usage-report:token_usage_seed_sql",
+        "//tools/boss/engine/work-db:experiment_comparison_seed",
+    ],
     crate = ":app",
     data = [
         ":socket_peer",
@@ -115,6 +119,10 @@ rust_test(
         proc_macro = True,
         proc_macro_dev = True,
     ),
+    rustc_env = {
+        "BOSS_USAGE_SEED_SQL": "$(execpath //tools/boss/engine/usage-report:token_usage_seed_sql)",
+        "BOSS_EXPERIMENT_SCALE_SQL": "$(execpath //tools/boss/engine/work-db:experiment_comparison_seed)",
+    },
     shard_count = 8,
     visibility = ["//tools/boss/engine/core:__pkg__"],
     deps = TEST_DEPS + [

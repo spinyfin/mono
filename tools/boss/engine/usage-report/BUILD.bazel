@@ -7,7 +7,10 @@ load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 filegroup(
     name = "token_usage_seed_sql",
     srcs = ["fixtures/token-usage-seed.sql"],
-    visibility = ["//tools/boss/engine/work-db:__pkg__"],
+    visibility = [
+        "//tools/boss/engine/app:__pkg__",
+        "//tools/boss/engine/work-db:__pkg__",
+    ],
 )
 
 rust_library(

@@ -4,7 +4,7 @@ import SwiftUI
 /// Capture the Token Usage window after the isolated app's cold connection.
 /// Requires `--capture-to`, `--capture-token-usage`, and an isolated socket.
 /// Optional `--capture-token-usage-scene=tree|grouped|end-reason|capture-boundary|inspector|
-/// by-arm|arm-then-stage|no-experiments|
+/// by-arm|arm-then-stage|no-experiments|experiments-loading|
 /// over-time|over-time-grouped|over-time-by-kind|over-time-by-arm|over-time-all|over-time-hover|
 /// over-time-agy-3p|
 /// experiments|experiments-registry|experiments-per-driver|experiments-sol|experiments-delta-colors|top-runs|credit-row|work-item-cost`
@@ -56,6 +56,10 @@ enum TokenUsageCapture {
             exit(1)
         }
         let captureScene = Self.scene
+        if captureScene == .experimentsLoading {
+            scheduleExperimentLoading(to: path, after: delay)
+            return
+        }
         if captureScene == .experimentsDeltaColors {
             scheduleDeltaColorFixture(to: path, after: delay)
             return
@@ -146,6 +150,29 @@ enum TokenUsageCapture {
                     try? await Task.sleep(nanoseconds: 100_000_000)
                 }
                 fputs("token-usage capture did not receive a usage reply\n", stderr)
+                exit(1)
+            }
+        }
+    }
+
+    private static func scheduleExperimentLoading(to path: String, after delay: TimeInterval) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            let captureWindow = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 900, height: 500),
+                styleMask: [.titled, .closable], backing: .buffered, defer: false
+            )
+            captureWindow.title = "Token Usage [agent capture]"
+            captureWindow.contentView = NSHostingView(rootView: TokenUsageExperimentsView(
+                snapshot: nil, loading: true, connected: true,
+                onDrillDown: { _, _ in }, onJumpToOverTime: { _ in }
+            ))
+            window = captureWindow
+            captureWindow.contentView?.layoutSubtreeIfNeeded()
+            do {
+                try BossWindowCapture.captureWindow(captureWindow, to: path)
+                NSApp.terminate(nil)
+            } catch {
+                fputs("experiment loading capture failed: \(error)\n", stderr)
                 exit(1)
             }
         }
