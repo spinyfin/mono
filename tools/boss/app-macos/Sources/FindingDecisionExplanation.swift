@@ -48,6 +48,13 @@ struct FindingDecisionExplanation: Equatable {
 
 struct FindingDecisionContent: View {
     let explanation: FindingDecisionExplanation
+    @State private var showingDetails: Bool
+
+    init(explanation: FindingDecisionExplanation, detailsExpanded: Bool = false) {
+        self.explanation = explanation
+        _showingDetails = State(initialValue: detailsExpanded)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(Array(explanation.parts.enumerated()), id: \.offset) { index, text in
@@ -59,8 +66,9 @@ struct FindingDecisionContent: View {
             Text("Recommendation: \(explanation.choice)").bold()
             OperatorQuestionMarkdown(markdown: explanation.reason)
             if let details = explanation.details, !details.isEmpty {
-                DisclosureGroup("Technical details") {
-                    Text(details).foregroundStyle(.secondary)
+                DisclosureGroup("Technical details", isExpanded: $showingDetails) {
+                    OperatorQuestionMarkdown(markdown: details)
+                        .foregroundStyle(.secondary)
                 }
             }
         }

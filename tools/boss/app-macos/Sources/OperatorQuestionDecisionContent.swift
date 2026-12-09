@@ -9,7 +9,7 @@ struct OperatorQuestionDecisionContent: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             OperatorQuestionMarkdown(markdown: explanation.context)
-            OperatorQuestionMarkdown(markdown: question, fontScale: 13.0 / 13.0)
+            OperatorQuestionMarkdown(markdown: question, fontScale: 1.0)
                 .fontWeight(.medium)
                 .accessibilityIdentifier("operator-question-text")
             if let yes = explanation.yes { labeled(explanation.yesLabel, yes) }

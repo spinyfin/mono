@@ -283,6 +283,39 @@ final class FindingDecisionRenderTests: XCTestCase {
         }
     }
 
+    func testTechnicalDetailsRenderMarkdownWhenExpanded() throws {
+        let markdownDetails = """
+        - **Ended-request early return hiding other states:** the `retry` path skips cleanup
+        - a second bullet
+        """
+        let explanation = try XCTUnwrap(FindingDecisionExplanation(
+            BossOperatorQuestionCapture.scopeExample.replacingOccurrences(
+                of: "The old prioritize_conflict_revision function persisted dependency edges and changed executions to waiting_dependency; an existing linked conflict revision returns StillLive.",
+                with: markdownDetails
+            ),
+            choices: BossOperatorQuestionCapture.scopeChoices
+        ))
+        XCTAssertEqual(explanation.details, markdownDetails)
+        let markdown = try render(FindingDecisionContent(explanation: explanation, detailsExpanded: true))
+        let plainExplanation = try XCTUnwrap(FindingDecisionExplanation(
+            BossOperatorQuestionCapture.scopeExample.replacingOccurrences(
+                of: "The old prioritize_conflict_revision function persisted dependency edges and changed executions to waiting_dependency; an existing linked conflict revision returns StillLive.",
+                with: "Ended-request early return hiding other states: the retry path skips cleanup\na second bullet"
+            ),
+            choices: BossOperatorQuestionCapture.scopeChoices
+        ))
+        let plain = try render(FindingDecisionContent(explanation: plainExplanation, detailsExpanded: true))
+        XCTAssertNotEqual(
+            markdown, plain,
+            "Technical details must paint a bullet list, bold, and a code span"
+        )
+        XCTAssertEqual(
+            try render(FindingDecisionContent(explanation: explanation)),
+            try render(FindingDecisionContent(explanation: plainExplanation)),
+            "Markdown in Technical details must stay collapsed until the disclosure is opened"
+        )
+    }
+
     func testFullViewShowsTheBodyAndTheSameAnswerButtons() throws {
         let presentation = BossOperatorQuestionCapture.confirmationExampleQuestion(after: true)
         withAccessibilityTree {

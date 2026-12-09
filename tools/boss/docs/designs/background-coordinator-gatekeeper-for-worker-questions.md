@@ -16,7 +16,7 @@ Build a second, headless coordinator session (`boss-bg-coordinator`) hosted by t
 2. **Full coordinator capability with engine-enforced boundaries.** The background coordinator runs with `boss` and `bossctl` access to inspect state and logs, edit briefs, answer or push back on workers, restart runs, and file prerequisite or non-blocking follow-up work. Human-only boundaries (merges, feature flags and token experiments, driver splits, dispatch-pause overrides, `critical` priority, destructive operations, and check-bypass approvals) are refused in Rust for `PeerClass::BackgroundCoordinator`.
 3. **Untrusted worker evidence and scope guardrails.** Worker text is delivered inside randomized-nonce `<untrusted-worker-evidence>` fences with `crossSessionInbound: "refuse"`, automatic ACP permission denial, and engine-enforced per-event scope caps (`CreateProject` denied; at most one created item per event; `autostart = true` permitted only for an explicit `blocks` prerequisite of the asking item).
 4. **Single-writer handoff sync and optimistic concurrency.** Only the interactive coordinator writes `coordinator.handoff`; the background coordinator reads it at launch and receives `write_id` deltas before turns. Background actions flow back through the durable `gatekeeper_events` / `gatekeeper_actions` ledger and separate `bg_coordinator.notes`, and any concurrent edit by the human or interactive coordinator supersedes an in-flight background mutation (`GatekeeperSupersededByOperator`).
-5. **Plain-language cards, cross-item prerequisite cards, digest UI, and cost visibility.** Forwarded cards are rewritten into what is happening, what the human needs to do, and what each button does, retaining verbatim worker text in `"Why?"`. Cross-item blockers attach to the prerequisite chore the background coordinator files and links affected items to. Activity is audited via a toolbar/window **Gatekeeper Digest** (never chat), and token spend (`claude-opus-5-5` at `medium` effort by default, ~$0.20–$0.25 API-equivalent per question) is reported separately in `boss cost` and the macOS Token Usage window.
+5. **Plain-language cards, cross-item prerequisite cards, digest UI, and cost visibility.** Forwarded cards are rewritten into what is happening, what the human needs to do, and what each button does, retaining verbatim worker text in the Details sheet. Cross-item blockers attach to the prerequisite chore the background coordinator files and links affected items to. Activity is audited via a toolbar/window **Gatekeeper Digest** (never chat), and token spend (`claude-opus-5-5` at `medium` effort by default, ~$0.20–$0.25 API-equivalent per question) is reported separately in `boss cost` and the macOS Token Usage window.
 
 ## Problem and codebase findings
 
@@ -125,7 +125,7 @@ Worker run
    └─────────────┬──────────────────────────────────────┬─────────────────┘
                  ▼                                      ▼
    Kanban Needs Attention / Navigator       Gatekeeper Digest (toolbar + window
-   (rewritten card + "Details" provenance)     + boss gatekeeper digest CLI)
+   (rewritten card + Details sheet)         + boss gatekeeper digest CLI)
 ```
 
 ### 1. Routing, state machine, and fail-open guarantees
@@ -497,12 +497,12 @@ Scope: in-scope
 
 ### Render rewritten question cards and gatekeeper provenance
 
-Entry condition: `Enforce background coordinator RPC boundaries, scope guardrails, and resolution verbs` has merged (may run in parallel with the session runner, knowledge sync, usage capture, and digest UI). Decode `OperatorQuestionProvenance` and per-choice button explanations in `app-macos`, updating `OperatorQuestionDecisionContent` and `WorkBoardCardOperatorQuestion` (shared by Kanban `Doing ▸ Needs Attention` and Navigator `Attention`) so rewritten and coordinator-raised cards display what is happening, what the human needs to do, what each button does, a quiet provenance caption (`Rewritten by coordinator`, `Raised by coordinator`, or passthrough reason), and a collapsible `"Worker's original question"` section inside the `"Why?"` popover.
+Entry condition: `Enforce background coordinator RPC boundaries, scope guardrails, and resolution verbs` has merged (may run in parallel with the session runner, knowledge sync, usage capture, and digest UI). Decode `OperatorQuestionProvenance` and per-choice button explanations in `app-macos`, updating `OperatorQuestionDecisionContent` and `WorkBoardCardOperatorQuestion` (shared by Kanban `Doing ▸ Needs Attention` and Navigator `Attention`) so rewritten and coordinator-raised cards display what is happening, what the human needs to do, what each button does, a quiet provenance caption (`Rewritten by coordinator`, `Raised by coordinator`, or passthrough reason), and a collapsible `"Worker's original question"` section inside the Details sheet (`OperatorQuestionFullView`).
 
 Major deliverables:
 
 1. Wire decoding of `OperatorQuestionProvenance` and per-option button consequence parsing in `OperatorQuestionExplanation` for both binary and `multiple_choice` cards.
-2. Inline provenance caption and collapsible `"Worker's original question"` + gatekeeper summary section in `OperatorQuestionDetailPopover`, including cards raised on unrun prerequisite chores (`executionID` empty).
+2. Inline provenance caption and collapsible `"Worker's original question"` + gatekeeper summary section in `OperatorQuestionFullView`, including cards raised on unrun prerequisite chores (`executionID` empty).
 3. `BossOperatorQuestionCapture` scenarios and `OperatorQuestionCardRenderTests` covering rewritten binary cards, rewritten multiple-choice cards, coordinator-raised cross-item cards, and degraded-passthrough cards.
 
 Likely changed files:

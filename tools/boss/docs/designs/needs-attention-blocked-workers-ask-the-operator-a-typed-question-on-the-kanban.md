@@ -94,8 +94,8 @@ pub struct OperatorQuestion {
     /// e.g. "Approve bypass of the 30 max file limit (48 needed)?"
     pub text: String,
     pub answer_type: OperatorAnswerType,
-    /// Why the worker is asking and what Yes buys. Rendered behind the
-    /// card's detail disclosure, never inline.
+    /// Why the worker is asking and what Yes buys. Rendered in the
+    /// Details sheet, never inline.
     pub explanation: String,
 }
 
@@ -252,7 +252,7 @@ The `compose_prompt_tests` snapshots change in the same PR, and a new snapshot p
 
 **Card.** A card in the section renders, below the title, in order: the question text (a one-line summary, with markdown syntax stripped); a "Details" button; a row of two buttons, "Yes" and "No", with the recommended one marked. The `WorkCardSnapshot` carries the question fields so the card stays a pure render of its snapshot. Pressing a button calls `sendAnswerOperatorQuestion(id:answer:)` on the engine client, disables both buttons until the reply arrives, and shows a transient error on `Conflict`/`NotFound` while leaving the card in place until the next `WorkItemUpdated` moves it. Keyboard: the buttons are ordinary focusable controls; no default button, because a stray Return must not authorize a bypass.
 
-**When the text is too long for the card.** The question is rendered with a three-line limit and tail truncation; the full text is in the card's tooltip and in the detail disclosure. "Details" (or a tap on the question) opens a sheet with the full question rendered as markdown, what each answer does, the recommendation, the run summary and the asked-at time, scrollable and never truncated. The sheet carries the same answer buttons as the card, so answering there is identical. The card never shows the explanation inline, so its height does not depend on how long the explanation is. The blocked badge's tooltip shows `blocked_detail`, which is the question text, so hovering the badge also reveals it. A question is capped at 500 characters by validation precisely so the three-line inline rendering is the common case and the sheet is the exception.
+**When the text is too long for the card.** The question is rendered with a three-line limit and tail truncation. "Details" (or a tap on the question) opens `OperatorQuestionFullView` in a sheet with the full question rendered as markdown, what each answer does, the recommendation, the run summary and the asked-at time, scrollable and never truncated. The sheet carries the same answer buttons as the card, so answering there is identical. The card never shows the explanation inline, so its height does not depend on how long the explanation is. The blocked badge's tooltip shows `blocked_detail`, which is the question text, so hovering the badge also reveals it. A question is capped at 500 characters by validation precisely so the three-line inline rendering is the common case and the sheet is the exception.
 
 ### 9. What a blocked run without a question does
 
@@ -342,7 +342,7 @@ Scope: in-scope
 
 ### App: Needs Attention section with the inline question and Yes/No
 
-**Scope.** The macOS app half: parse `operator_question` on `WorkTask`; `isAwaitingOperatorAnswer` and the `boardColumn` arm that routes it to Doing; `needsAttentionSection(items:)` modelled on `mergingSection`, inserted by `computeWorkSections(in: .doing)` above project groups, with the new `WorkBoardGroupKey` case and its optimistic-kanban mapping; the card rendering (three-line question, "Why?" sheet with the full question, explanation, summary and asked-at, Yes/No buttons with in-flight disabling and conflict handling); `WorkBlockedBadge` label and `knownReasons` for the new reason; `sendAnswerOperatorQuestion` on the engine client and the `WorkItemUpdated` reply handling. Runs against the RPC and wire fields the first entry lands, so it must follow it.
+**Scope.** The macOS app half: parse `operator_question` on `WorkTask`; `isAwaitingOperatorAnswer` and the `boardColumn` arm that routes it to Doing; `needsAttentionSection(items:)` modelled on `mergingSection`, inserted by `computeWorkSections(in: .doing)` above project groups, with the new `WorkBoardGroupKey` case and its optimistic-kanban mapping; the card rendering (three-line question, Details sheet (`OperatorQuestionFullView`) with the full question, explanation, summary and asked-at, Yes/No buttons with in-flight disabling and conflict handling); `WorkBlockedBadge` label and `knownReasons` for the new reason; `sendAnswerOperatorQuestion` on the engine client and the `WorkItemUpdated` reply handling. Runs against the RPC and wire fields the first entry lands, so it must follow it.
 
 **Deliverables.**
 

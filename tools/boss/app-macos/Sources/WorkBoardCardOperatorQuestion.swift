@@ -403,14 +403,14 @@ struct OperatorQuestionFullView: View {
                         onOpenWorkItem: onOpenWorkItem
                     )
                     if let provenance = question.provenance {
-                        section(provenance.origin.caption, provenance.decisionSummary ?? "No coordinator summary recorded.")
+                        section(provenance.origin.caption, provenance.decisionSummary ?? "No coordinator summary recorded.", markdown: true)
                         if let original = provenance.originalQuestion {
                             DisclosureGroup("Worker's original question", isExpanded: $showingOriginalQuestion) {
                                 VStack(alignment: .leading, spacing: 10) {
-                                    section("Question", original.text)
-                                    section("Explanation", original.explanation)
+                                    section("Question", original.text, markdown: true)
+                                    section("Explanation", original.explanation, markdown: true)
                                     if let summary = original.runSummary {
-                                        section("Run summary", summary)
+                                        section("Run summary", summary, markdown: true)
                                     }
                                 }
                             }
@@ -420,7 +420,7 @@ struct OperatorQuestionFullView: View {
                     DisclosureGroup("Details", isExpanded: $showingTechnicalDetails) {
                         VStack(alignment: .leading, spacing: 10) {
                             if let details = OperatorQuestionExplanation(question.explanation, optionLabels: question.optionLabels, choices: question.choices)?.details {
-                                section("Technical details", details)
+                                section("Technical details", details, markdown: true)
                             }
                             if let proposed = question.prerequisiteTask {
                                 if proposed.existing {
@@ -430,11 +430,11 @@ struct OperatorQuestionFullView: View {
                                     }
                                 } else {
                                     section("Proposed task", proposed.name)
-                                    section("Proposed brief", proposed.brief)
+                                    section("Proposed brief", proposed.brief, markdown: true)
                                 }
                             }
                             if let summary = question.runSummary {
-                                section("Run summary", summary)
+                                section("Run summary", summary, markdown: true)
                             } else if question.provenance?.origin != .raisedByCoordinator {
                                 section("Run summary", "No run summary recorded.")
                             }
@@ -457,17 +457,25 @@ struct OperatorQuestionFullView: View {
         return "\(absolute) (\(AutomationTime.relative(raw, now: Date())))"
     }
 
-    /// Verbatim technical text: evidence and logs are not interpreted as markdown.
-    private func section(_ title: String, _ body: String) -> some View {
+    /// Narrative sections (`markdown: true`) go through `OperatorQuestionMarkdown`
+    /// so details, explanations, run summaries and proposed briefs show bold,
+    /// lists and code spans. Leave `markdown` off for verbatim values: timestamps,
+    /// task names, pull-request URLs, and logs.
+    @ViewBuilder
+    private func section(_ title: String, _ body: String, markdown: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .textCase(.uppercase)
-            Text(body)
-                .font(.callout)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
+            if markdown {
+                OperatorQuestionMarkdown(markdown: body)
+            } else {
+                Text(body)
+                    .font(.callout)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 }

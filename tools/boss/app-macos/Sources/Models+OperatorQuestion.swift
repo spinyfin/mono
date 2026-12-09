@@ -325,8 +325,8 @@ struct OperatorQuestionPresentation: Equatable {
     /// nothing.
     let errorMessage: String?
     var runSummary: String? = nil
-    /// Set for a "create a prerequisite task" question; the details popover
-    /// shows the proposed task's name and brief.
+    /// Set for a "create a prerequisite task" question; the full-question
+    /// sheet shows the proposed task's name and brief.
     var prerequisiteTask: PrerequisiteTaskProposal? = nil
     /// The options of a multiple-choice or per-item choice question; empty for
     /// a Yes/No question, which keeps its Yes / No buttons.
@@ -344,7 +344,7 @@ struct OperatorQuestionPresentation: Equatable {
     /// True while a finding-decision explanation is still being generated.
     var preparing: Bool = false
 
-    /// The inline question is capped here; the popover shows the whole text.
+    /// The inline question is capped here; the full-question sheet shows the whole text.
     static let inlineLineLimit = 3
 }
 

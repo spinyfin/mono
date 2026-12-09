@@ -5,8 +5,7 @@ import Textual
 /// or the worker and may carry markdown (`**bold**`, `` `code` ``, a leading
 /// `- ` bullet); the card must never show that syntax literally. This turns it
 /// into inline-styled text and drops block markers, so a summary stays one
-/// paragraph. The full, block-level rendering lives in the question window
-/// ([[OperatorQuestionMarkdown]]).
+/// paragraph. The full, block-level rendering lives in `OperatorQuestionMarkdown`.
 enum OperatorQuestionSummaryText {
     /// `markdown` with block markers removed and lines joined into one paragraph.
     static func inlineSource(_ markdown: String) -> String {
