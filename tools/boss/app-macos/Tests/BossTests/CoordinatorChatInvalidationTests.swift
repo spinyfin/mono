@@ -101,23 +101,25 @@ final class CoordinatorChatInvalidationTests: XCTestCase {
         var previousHeight: CGFloat?
         var stableTurns = 0
         let scroll = CoordinatorChatFollowFixture.findScroll(in: host)
-        while stableTurns < 3, Date() < layoutDeadline {
+        // Require quiet rendering as well as stable lazy-row geometry.
+        while stableTurns < 10, Date() < layoutDeadline {
             settle(host, delay: 0.02)
             let offset = scroll?.documentVisibleRect.minY ?? 0
             let height = scroll?.documentView?.frame.height ?? 0
+            let evaluations = probe.messageEvaluations
             if let previousOffset, let previousHeight,
                abs(previousOffset - offset) < 0.5, abs(previousHeight - height) < 0.5,
-               previousEvaluations == probe.messageEvaluations {
+               previousEvaluations == evaluations {
                 stableTurns += 1
             } else {
                 stableTurns = 0
-                previousEvaluations = probe.messageEvaluations
                 previousOffset = offset
                 previousHeight = height
+                previousEvaluations = evaluations
             }
         }
-        XCTAssertEqual(stableTurns, 3, "Scroll layout and message rendering did not settle")
         host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(stableTurns, 10, "transcript layout and rendering never settled")
     }
 
     func testMainThreadSampleCountsTreatRunLoopWaitAsIdle() throws {
