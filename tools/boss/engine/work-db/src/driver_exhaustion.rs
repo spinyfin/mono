@@ -30,8 +30,8 @@ pub struct DriverExhaustion {
     #[serde(default)]
     pub reset_reported: bool,
     /// Independent hold for actual spawn/run-time hard driver refusals (hard
-    /// rate limit, auth failure, or credits exhausted). Review-pool members
-    /// ignore `QuotaRead` notices and gate only on this hold (or legacy
+    /// rate limit, auth failure, or credits exhausted). With the reviewer
+    /// quota hold disabled, reviews gate only on this hold (or legacy
     /// `FailedRun` rows written before this field existed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal_until_epoch_s: Option<i64>,
@@ -417,14 +417,16 @@ pub(crate) fn available_drivers<'a>(
     }
     Ok(AvailableDrivers { available, exhausted })
 }
-/// Review-pool availability check: ignores weekly-plan `QuotaRead` notices and
-/// gates only on actual spawn/run-time hard driver refusals (`FailedRun` /
-/// `refusal_until_epoch_s`).
+/// Review-pool availability uses mainline quota state unless the runtime
+/// kill switch is off. Hard driver refusals always apply.
 pub(crate) fn available_drivers_for_review_pool<'a>(
     conn: &Connection,
     drivers: &[&'a str],
     probe: Option<&str>,
 ) -> Result<AvailableDrivers<'a>> {
+    if super::review_quota_policy::enabled(conn)? {
+        return available_drivers(conn, drivers, probe);
+    }
     let entries = load_and_reconcile_exhaustion(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let (available, exhausted): (Vec<_>, Vec<_>) = drivers
@@ -453,6 +455,9 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
 /// active parent refusal or in-flight parent probe via `applicable_allowances`,
 /// but do not reserve or clear probes on an inherited allowance.
 pub(crate) fn reserve_review_probe(conn: &Connection, execution_id: &str, driver: &str) -> Result<bool> {
+    if super::review_quota_policy::enabled(conn)? {
+        return reserve_probe(conn, execution_id, driver);
+    }
     let mut entries = load_and_reconcile_exhaustion(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let Some(entry) = entries.get_mut(driver) else {
@@ -862,8 +867,8 @@ impl WorkDb {
         driver_availability(&conn)
     }
     /// Final resolved driver gate, including synthetic work without a task row.
-    /// Review-pool executions (`PrReview`, `PrReviewGuide`) ignore weekly-plan
-    /// `QuotaRead` notices and gate only on actual spawn/run-time refusals.
+    /// Review-pool executions honor quota snapshots unless the reviewer quota
+    /// hold kill switch is off; actual spawn/run-time refusals always apply.
     pub fn check_provider_before_launch(&self, execution_id: &str, driver: &str) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;

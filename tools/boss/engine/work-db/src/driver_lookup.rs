@@ -12,6 +12,8 @@
 
 use super::*;
 
+use boss_engine_storage_values::pool_policy::REVIEW_GUIDE_DRIVER;
+
 /// The columns [`WorkDb::get_execution_driver_slug`] reads to resolve an
 /// execution's driver: the two kinds it short-circuits pool dispatch on and
 /// the row/product pin. A named row rather than a five-wide tuple so each
@@ -157,7 +159,7 @@ fn resolve_taskless_driver(
         // `AnswerAgent` above: a `pr_review_guide` execution always
         // dispatches on `codex` (the enforced Astra profile) or does not
         // dispatch at all — see `resolve_review_guide_spawn_config`.
-        ExecutionKind::PrReviewGuide => ResolvedDriverSlug::Slug(Some("codex".to_owned())),
+        ExecutionKind::PrReviewGuide => ResolvedDriverSlug::Slug(Some(REVIEW_GUIDE_DRIVER.to_owned())),
         // A triage execution has no task row to supply a pin/allocation
         // ladder. If it spilled into an ordinary worker, its frozen launch
         // configuration is the only truthful driver source; do not reassert

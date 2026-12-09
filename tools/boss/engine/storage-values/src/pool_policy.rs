@@ -1,6 +1,9 @@
 use boss_engine_effort::PoolModelTier;
 use boss_protocol::ExecutionKind;
 
+/// Review guides always use the Codex Astra profile.
+pub const REVIEW_GUIDE_DRIVER: &str = "codex";
+
 /// Hard cap on the review worker pool. The runtime config can request a
 /// smaller pool via `BOSS_REVIEW_POOL_SIZE`, but values above this are
 /// clamped. The third pool, modeled on the automation pool, that runs the

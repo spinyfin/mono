@@ -1719,6 +1719,7 @@ impl ServerState {
                 "feature-flags: load failed; falling back to registry defaults",
             );
         }
+        work_db.set_review_quota_hold(feature_flags.is_enabled(boss_feature_flags::REVIEW_QUOTA_HOLD_FLAG))?;
         publisher_impl.set_feature_flags(feature_flags.clone());
         let feature_flags_for_handler = feature_flags.clone();
         let feature_flags_for_state = feature_flags.clone();

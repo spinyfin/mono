@@ -296,6 +296,12 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
     let before = server_state.feature_flags.get(&name);
     match server_state.feature_flags.set(&name, enabled) {
         Ok(()) => {
+            if name == boss_feature_flags::REVIEW_QUOTA_HOLD_FLAG
+                && let Err(err) = server_state.work_db.set_review_quota_hold(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             // Warn when a flag is enabled but its backing capability is
             // absent from this build.
             if enabled
@@ -356,6 +362,12 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
     match server_state.feature_flags.unset(&name) {
         Ok(was_overridden) => {
             let enabled = server_state.feature_flags.get(&name).unwrap_or(false);
+            if name == boss_feature_flags::REVIEW_QUOTA_HOLD_FLAG
+                && let Err(err) = server_state.work_db.set_review_quota_hold(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             tracing::info!(
                 flag = %name,
                 enabled,
