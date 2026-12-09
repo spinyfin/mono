@@ -1765,6 +1765,21 @@ mod tests {
     }
 
     #[test]
+    fn review_guide_single_call_has_no_lane_and_splits() {
+        let spec = EXPERIMENTS
+            .iter()
+            .find(|spec| spec.key == REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT)
+            .expect("review_guide_single_call is registered");
+        assert_eq!(spec.lane, None);
+        assert!(spec.requires.is_empty());
+        assert!(spec.splits);
+        assert_eq!(spec.focus.primary_stage, "review_guide");
+        assert_eq!(spec.focus.applicable_drivers, ApplicableDrivers::All);
+        assert_eq!(spec.focus.run_predicate, None);
+        assert_eq!(ab_split_flag_name(spec.key), REVIEW_GUIDE_SINGLE_CALL_AB_SPLIT_FLAG);
+    }
+
+    #[test]
     fn the_routing_experiments_hold_no_lane_and_split() {
         for key in [CI_FIX_STANDARD_TIER_EXPERIMENT, INVESTIGATION_ROUTING_EXPERIMENT] {
             let spec = EXPERIMENT_REGISTRY.iter().find(|spec| spec.key == key).expect(key);
@@ -1920,6 +1935,46 @@ mod tests {
             "laneless experiments do not appear on the coordinator arm set"
         );
         assert_eq!(store.resolve_coordinator_experiment_arms().encode(), "{}");
+    }
+
+    #[test]
+    fn review_guide_single_call_honours_split_and_stop_independently() {
+        let (_tmp, store) = store();
+        assert_eq!(
+            store.experiment_state(REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT),
+            ExperimentState::Off
+        );
+        assert!(!store.is_enabled(REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT));
+        assert!(store.is_enabled(REVIEW_GUIDE_SINGLE_CALL_AB_SPLIT_FLAG));
+        store.set(REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT, true).unwrap();
+        assert_eq!(
+            store.experiment_state(REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT),
+            ExperimentState::Split
+        );
+        assert_eq!(
+            store.experiment_state(REVIEW_GUIDE_WHEN_READY_EXPERIMENT),
+            ExperimentState::Off,
+            "the adopted once-per-PR guide is independent of this experiment"
+        );
+        assert!(
+            store
+                .resolve_experiment_arms(|_| 10)
+                .is_treated(REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT)
+        );
+        assert!(
+            !store
+                .resolve_experiment_arms(|_| 90)
+                .is_treated(REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT)
+        );
+
+        store.set(REVIEW_GUIDE_SINGLE_CALL_AB_SPLIT_FLAG, false).unwrap();
+        assert_eq!(
+            store.experiment_state(REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT),
+            ExperimentState::All
+        );
+
+        store.set(REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT, false).unwrap();
+        assert!(store.resolve_experiment_arms(|_| 10).is_empty());
     }
 
     #[test]

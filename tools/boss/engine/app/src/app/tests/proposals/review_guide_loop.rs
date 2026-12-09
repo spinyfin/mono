@@ -205,6 +205,7 @@ async fn revision_delivery_automatically_regenerates_guide_and_preserves_feedbac
     assert!(
         boss_engine_completion::review_guide_capture::enqueue_review_guide_when_ready(
             db,
+            &state.feature_flags,
             &root,
             pr_url,
             "revised-head",

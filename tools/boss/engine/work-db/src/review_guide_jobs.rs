@@ -203,6 +203,18 @@ pub enum RetryReviewGuideOutcome {
     NoComparison,
 }
 
+/// How a requested guide attempt is run once it is admitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuideRunner<'a> {
+    /// An agent session: the attempt is bound to a new `pr_review_guide`
+    /// execution. Today's behaviour.
+    AgentSession,
+    /// One direct model call (the `review_guide_single_call` experiment); see
+    /// [`WorkDb::start_single_call_pr_review_guide_attempt`]. An attempt that
+    /// cannot run that way falls back to an agent session.
+    SingleCall { model: &'a str, prompt_version: &'a str },
+}
+
 /// What a failure records beyond the error text: whether it happened before
 /// a worker started, and which engine build observed it (`None` when the
 /// build is unknowable, which keeps the attempt out of build-change retries).
@@ -759,6 +771,93 @@ impl WorkDb {
         Ok(())
     }
 
+    /// Start a queued attempt as a single utility-model call (the
+    /// `review_guide_single_call` experiment): `queued` to `running` with no
+    /// execution, `driver` set to [`boss_review_guide::SINGLE_CALL_DRIVER`], the
+    /// resolved `model`, and `prompt_version` set to the single-call prompt so a
+    /// published version says which wording wrote it. The series moves to
+    /// `generating` exactly as a bound execution would move it.
+    ///
+    /// Returns `None`, leaving the attempt queued for the agent path, when the
+    /// attempt is not a plain queued full run: it is bound or terminal, it is an
+    /// incremental update of a published guide (the call has no repository to
+    /// update from), or a revision is still writing and the update must wait.
+    /// Returns the attempt unchanged when it is already a started single call.
+    pub fn start_single_call_pr_review_guide_attempt(
+        &self,
+        attempt_id: &str,
+        model: &str,
+        prompt_version: &str,
+    ) -> Result<Option<PrReviewGuideAttempt>> {
+        let now = now_string();
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let attempt = query_pr_review_guide_attempt(&tx, attempt_id).require("pr_review_guide_attempt", attempt_id)?;
+        if attempt.driver.as_deref() == Some(boss_review_guide::SINGLE_CALL_DRIVER)
+            && attempt.execution_id.is_none()
+            && !PrReviewGuideAttemptStatus::from_str(&attempt.status)?.is_terminal()
+        {
+            return Ok(Some(attempt));
+        }
+        let is_update: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pr_review_guide_updates WHERE attempt_id = ?1)",
+            [attempt_id],
+            |row| row.get(0),
+        )?;
+        if attempt.status != PrReviewGuideAttemptStatus::Queued.as_str()
+            || attempt.execution_id.is_some()
+            || is_update
+            || attempt.prompt_version == boss_review_guide::UPDATE_PROMPT_VERSION
+            || guide_updates::chain_has_active_writer(&tx, attempt_id)?
+        {
+            return Ok(None);
+        }
+        let changed = tx.execute(
+            "UPDATE pr_review_guide_attempts
+                 SET status = ?2, started_at = ?3, driver = ?4, model = ?5, prompt_version = ?6
+                 WHERE id = ?1 AND status = ?7 AND execution_id IS NULL",
+            params![
+                attempt_id,
+                PrReviewGuideAttemptStatus::Running.as_str(),
+                now,
+                boss_review_guide::SINGLE_CALL_DRIVER,
+                model,
+                prompt_version,
+                PrReviewGuideAttemptStatus::Queued.as_str(),
+            ],
+        )?;
+        ensure!(changed == 1, "attempt {attempt_id} is no longer queued and unbound");
+        mark_series_generating(&tx, attempt_id, &now)?;
+        let started = query_pr_review_guide_attempt(&tx, attempt_id).require("pr_review_guide_attempt", attempt_id)?;
+        tx.commit()?;
+        Ok(Some(started))
+    }
+
+    /// Single-call attempts that are started but not finished: `running`, no
+    /// execution, driver [`boss_review_guide::SINGLE_CALL_DRIVER`]. The runner
+    /// claims these in process; after an engine restart nothing holds a claim,
+    /// so the same query hands them back to be run again.
+    pub fn pending_single_call_pr_review_guide_attempts(&self) -> Result<Vec<PrReviewGuideAttempt>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {PR_REVIEW_GUIDE_ATTEMPT_COLUMNS} FROM pr_review_guide_attempts
+             WHERE status = 'running' AND execution_id IS NULL AND driver = ?1
+             ORDER BY created_at, id"
+        ))?;
+        let rows = stmt.query_map([boss_review_guide::SINGLE_CALL_DRIVER], map_pr_review_guide_attempt)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
+    /// Record the token usage of a single-call attempt. A call has no execution
+    /// and so no `work_runs` row; the attempt is the only place its usage lives.
+    pub fn record_pr_review_guide_attempt_usage(&self, attempt_id: &str, usage_json: &str) -> Result<()> {
+        self.connect()?.execute(
+            "UPDATE pr_review_guide_attempts SET provider_usage_json = ?2 WHERE id = ?1",
+            params![attempt_id, usage_json],
+        )?;
+        Ok(())
+    }
+
     /// Create the `work_executions` row for a queued attempt and bind it.
     /// Idempotent: an already-bound or already-terminal attempt is returned
     /// unchanged. The root task must resolve to a repository (override or product).
@@ -775,7 +874,10 @@ impl WorkDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let attempt = query_pr_review_guide_attempt(&tx, attempt_id).require("pr_review_guide_attempt", attempt_id)?;
-        if PrReviewGuideAttemptStatus::from_str(&attempt.status)?.is_terminal() || attempt.execution_id.is_some() {
+        if PrReviewGuideAttemptStatus::from_str(&attempt.status)?.is_terminal()
+            || attempt.execution_id.is_some()
+            || attempt.driver.as_deref() == Some(boss_review_guide::SINGLE_CALL_DRIVER)
+        {
             return Ok(attempt);
         }
         if guide_updates::chain_has_active_writer(&tx, &attempt.id)? {
@@ -1160,6 +1262,7 @@ impl WorkDb {
                 Some(&token),
                 boss_review_guide::PROMPT_VERSION,
                 false,
+                GuideRunner::AgentSession,
             ) {
                 Ok(RetryReviewGuideOutcome::Created(attempt)) => {
                     report.reenqueued.push(ReenqueuedReviewGuide {
@@ -1262,7 +1365,24 @@ impl WorkDb {
         idempotency_token: Option<&str>,
         prompt_version: &str,
     ) -> Result<RetryReviewGuideOutcome> {
-        self.request_pr_review_guide(root_task_id, None, idempotency_token, prompt_version, true)
+        self.retry_pr_review_guide_on(
+            root_task_id,
+            idempotency_token,
+            prompt_version,
+            GuideRunner::AgentSession,
+        )
+    }
+
+    /// [`Self::retry_pr_review_guide`] with the caller choosing how the new
+    /// attempt runs.
+    pub fn retry_pr_review_guide_on(
+        &self,
+        root_task_id: &str,
+        idempotency_token: Option<&str>,
+        prompt_version: &str,
+        runner: GuideRunner<'_>,
+    ) -> Result<RetryReviewGuideOutcome> {
+        self.request_pr_review_guide(root_task_id, None, idempotency_token, prompt_version, true, runner)
     }
 
     /// Manual generation reuses a live attempt for the selected comparison.
@@ -1273,12 +1393,25 @@ impl WorkDb {
         pr_url: &str,
         idempotency_token: Option<&str>,
     ) -> Result<RetryReviewGuideOutcome> {
+        self.generate_pr_review_guide_on(root_task_id, pr_url, idempotency_token, GuideRunner::AgentSession)
+    }
+
+    /// [`Self::generate_pr_review_guide`] with the caller choosing how the
+    /// attempt runs.
+    pub fn generate_pr_review_guide_on(
+        &self,
+        root_task_id: &str,
+        pr_url: &str,
+        idempotency_token: Option<&str>,
+        runner: GuideRunner<'_>,
+    ) -> Result<RetryReviewGuideOutcome> {
         self.request_pr_review_guide(
             root_task_id,
             Some(pr_url),
             idempotency_token,
             boss_review_guide::PROMPT_VERSION,
             false,
+            runner,
         )
     }
 
@@ -1302,6 +1435,7 @@ impl WorkDb {
         idempotency_token: Option<&str>,
         prompt_version: &str,
         replace: bool,
+        runner: GuideRunner<'_>,
     ) -> Result<RetryReviewGuideOutcome> {
         let summary = {
             let conn = self.connect()?;
@@ -1332,7 +1466,23 @@ impl WorkDb {
             // Retry resumes a failed revision update; Generate is a full run.
             replace,
         )?;
-        let attempt = self.dispatch_if_unbound(attempt, root_task_id);
+        let attempt = match runner {
+            GuideRunner::SingleCall { model, prompt_version } => {
+                match self.start_single_call_pr_review_guide_attempt(&attempt.id, model, prompt_version) {
+                    Ok(Some(started)) => started,
+                    Ok(None) => self.dispatch_if_unbound(attempt, root_task_id),
+                    Err(err) => {
+                        tracing::warn!(
+                            attempt_id = %attempt.id,
+                            ?err,
+                            "review-guide: could not start the single-call attempt; using an agent session",
+                        );
+                        self.dispatch_if_unbound(attempt, root_task_id)
+                    }
+                }
+            }
+            GuideRunner::AgentSession => self.dispatch_if_unbound(attempt, root_task_id),
+        };
         Ok(if created {
             RetryReviewGuideOutcome::Created(attempt)
         } else {
@@ -1472,6 +1622,12 @@ fn bind_review_guide_execution(tx: &Connection, attempt_id: &str, execution_id: 
         ],
     )?;
     ensure!(changed == 1, "attempt {attempt_id} is no longer queued and unbound");
+    mark_series_generating(tx, attempt_id, now)
+}
+
+/// Move the series to `generating` when `attempt_id` is still its current
+/// desired comparison and epoch; a stale attempt leaves the lifecycle alone.
+fn mark_series_generating(tx: &Connection, attempt_id: &str, now: &str) -> Result<()> {
     tx.execute(
         "UPDATE pr_review_guide_source_series
              SET guide_lifecycle = 'generating', updated_at = ?2
@@ -1703,6 +1859,10 @@ mod tests;
 #[cfg(test)]
 #[path = "review_guide_reenqueue_tests.rs"]
 mod reenqueue_tests;
+
+#[cfg(test)]
+#[path = "review_guide_single_call_tests.rs"]
+mod single_call_tests;
 
 /// Immutable starting points for incremental guide updates and revision attribution.
 pub mod guide_updates {

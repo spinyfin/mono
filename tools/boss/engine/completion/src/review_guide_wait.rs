@@ -36,8 +36,16 @@ impl crate::WorkerCompletionHandler {
 
     /// Terminal failures discard pending waits; only publication observes them.
     pub fn finish_review_guide_wait(&self, attempt: &PrReviewGuideAttempt, published: bool) {
+        self.review_guide_waits.finish(&self.metrics, attempt, published);
+    }
+}
+
+impl ReviewGuideWaits {
+    /// [`crate::WorkerCompletionHandler::finish_review_guide_wait`] for a caller
+    /// that holds the waits and registry rather than the handler (the
+    /// single-call runner's spawned tasks).
+    pub(crate) fn finish(&self, metrics: &boss_metrics::Registry, attempt: &PrReviewGuideAttempt, published: bool) {
         let opens = self
-            .review_guide_waits
             .0
             .lock()
             .unwrap()
@@ -48,7 +56,7 @@ impl crate::WorkerCompletionHandler {
         }
         for opened_at in opens {
             let elapsed = opened_at.elapsed();
-            observe(&self.metrics, "review_guide.open_to_guide", elapsed);
+            observe(metrics, "review_guide.open_to_guide", elapsed);
         }
     }
 }
