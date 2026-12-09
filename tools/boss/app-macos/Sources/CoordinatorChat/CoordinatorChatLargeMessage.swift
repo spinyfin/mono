@@ -5,8 +5,6 @@ import Foundation
 /// expand/collapse control.
 struct CoordinatorChatLargeMessagePresentation: Equatable, Sendable {
     /// Messages strictly larger than 16 KB (UTF-8) start collapsed.
-    /// Normal coordinator replies and tables in fixtures and typical traffic
-    /// are well under this limit (generally < 8 KB).
     static let byteThreshold = 16 * 1024
 
     /// Messages with strictly more than 300 lines start collapsed, even if
@@ -43,11 +41,11 @@ struct CoordinatorChatLargeMessagePresentation: Equatable, Sendable {
 
     static func countLines(in text: String) -> Int {
         guard !text.isEmpty else { return 0 }
-        var newlines = 0
-        for byte in text.utf8 where byte == 0x0A {
-            newlines += 1
+        var lines = 0
+        CoordinatorChatMarkdownSegments.forEachLine(in: text) { _, _, _ in
+            lines += 1
         }
-        return text.utf8.last == 0x0A ? newlines : newlines + 1
+        return lines
     }
 
     static func kilobyteCount(for byteCount: Int) -> Int {
@@ -61,12 +59,12 @@ struct CoordinatorChatLargeMessagePresentation: Equatable, Sendable {
     static func extractPreview(from text: String) -> String {
         guard !text.isEmpty else { return "" }
 
-        var lineEnd = text.startIndex
+        var lineEnd = text.endIndex
         var linesSeen = 0
         var index = text.startIndex
 
         while index < text.endIndex {
-            if text[index] == "\n" {
+            if text[index].isNewline {
                 linesSeen += 1
                 if linesSeen >= previewLineLimit {
                     lineEnd = index
@@ -76,16 +74,12 @@ struct CoordinatorChatLargeMessagePresentation: Equatable, Sendable {
             index = text.index(after: index)
         }
 
-        if linesSeen < previewLineLimit {
-            lineEnd = text.endIndex
-        }
-
         var slice = text[..<lineEnd]
         if slice.utf8.count > previewByteLimit {
             slice = boundedPrefix(of: slice, maxBytes: previewByteLimit)
         }
 
-        while let last = slice.last, last == "\n" || last == "\r" {
+        while let last = slice.last, last.isNewline {
             slice = slice.dropLast()
         }
         return String(slice)
@@ -107,7 +101,7 @@ struct CoordinatorChatLargeMessagePresentation: Equatable, Sendable {
         let candidate = slice[..<end]
         // Prefer breaking on whitespace in the second half of the cap so we
         // don't chop a word or markdown token in half when possible.
-        if let breakIdx = candidate.lastIndex(where: { $0 == "\n" || $0 == " " }),
+        if let breakIdx = candidate.lastIndex(where: { $0.isNewline || $0 == " " }),
            candidate[..<breakIdx].utf8.count >= maxBytes / 2 {
             return candidate[..<breakIdx]
         }

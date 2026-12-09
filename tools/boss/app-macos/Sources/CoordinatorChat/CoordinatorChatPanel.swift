@@ -54,6 +54,7 @@ struct CoordinatorChatPanel: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .textBackgroundColor))
+        .environment(\.coordinatorChatTailFollowControl, CoordinatorChatTailFollowControl(state: follow))
         .environment(\.openURL, OpenURLAction { url in
             if let workItemID = CoordinatorChatLinks.workItemID(from: url) {
                 model.requestRevealWorkItem(workItemID)

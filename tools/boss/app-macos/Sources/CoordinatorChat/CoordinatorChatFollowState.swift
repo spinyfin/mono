@@ -54,6 +54,13 @@ final class CoordinatorChatFollowState {
         if wasActive, !active, shouldFollowLayout { layoutChanged?() }
     }
 
+    /// Stops tail-following when the user takes an explicit reading action
+    /// inside the transcript (such as expanding a collapsed message) so layout
+    /// growth does not jump the viewport past the revealed text.
+    func pauseFollowing() {
+        setFollowing(false)
+    }
+
     func phaseChanged(_ phase: ScrollPhase, geometry next: CoordinatorChatScrollGeometry) {
         // Sample the final movement before leaving a user-driven phase, and
         // preserve the pre-gesture resting baseline when entering one so
@@ -267,5 +274,41 @@ struct CoordinatorChatScrollGeometry: Equatable {
         abs(containerSize.width - other.containerSize.width) < 1
             && abs(containerSize.height - other.containerSize.height) < 1
             && abs(bottomInset - other.bottomInset) < 1
+    }
+}
+
+/// Equatable handle injected into the environment so descendant rows can pause
+/// tail-follow before expanding content without invalidating `.equatable()`
+/// rows or subscribing to `CoordinatorChatFollowState` observation.
+struct CoordinatorChatTailFollowControl: Equatable, Sendable {
+    private let id: ObjectIdentifier
+    private let pause: @MainActor @Sendable () -> Void
+
+    @MainActor
+    init(state: CoordinatorChatFollowState) {
+        self.id = ObjectIdentifier(state)
+        self.pause = { [weak state] in
+            state?.pauseFollowing()
+        }
+    }
+
+    @MainActor
+    func pauseFollowing() {
+        pause()
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id == rhs.id
+    }
+}
+
+private struct CoordinatorChatTailFollowControlKey: EnvironmentKey {
+    static var defaultValue: CoordinatorChatTailFollowControl? { nil }
+}
+
+extension EnvironmentValues {
+    var coordinatorChatTailFollowControl: CoordinatorChatTailFollowControl? {
+        get { self[CoordinatorChatTailFollowControlKey.self] }
+        set { self[CoordinatorChatTailFollowControlKey.self] = newValue }
     }
 }

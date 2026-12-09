@@ -49,6 +49,47 @@ final class CoordinatorChatLargeMessageTests: XCTestCase {
         XCTAssertFalse(presentation.previewText.contains("Line 350:"))
     }
 
+    func testCRLFLinesRespect40LinePreviewLimitAndTrim() {
+        // 320 short CRLF lines (< 16 KB, > 300 lines) with trailing blank CRLF lines before line 40.
+        var lines = (1...320).map { "L\($0)" }
+        lines[38] = ""
+        lines[39] = ""
+        let text = lines.joined(separator: "\r\n")
+        XCTAssertLessThan(text.utf8.count, CoordinatorChatLargeMessagePresentation.byteThreshold)
+
+        let presentation = CoordinatorChatLargeMessagePresentation(text: text)
+        XCTAssertEqual(presentation.lineCount, 320)
+        XCTAssertTrue(presentation.isCollapsible)
+
+        let previewLines = presentation.previewText.split(whereSeparator: \.isNewline)
+        XCTAssertEqual(previewLines.count, 38)
+        XCTAssertEqual(String(previewLines.first ?? ""), "L1")
+        XCTAssertEqual(String(previewLines.last ?? ""), "L38")
+        XCTAssertFalse(presentation.previewText.contains("L41"))
+        XCTAssertFalse(presentation.previewText.contains("L320"))
+        XCTAssertFalse(presentation.previewText.last?.isNewline == true)
+
+        // Exact 40 non-empty CRLF lines with no trailing blank lines.
+        let denseCRLF = (1...320).map { "Row\($0)" }.joined(separator: "\r\n")
+        let densePresentation = CoordinatorChatLargeMessagePresentation(text: denseCRLF)
+        let densePreviewLines = densePresentation.previewText.split(whereSeparator: \.isNewline)
+        XCTAssertEqual(densePreviewLines.count, CoordinatorChatLargeMessagePresentation.previewLineLimit)
+        XCTAssertEqual(String(densePreviewLines.last ?? ""), "Row40")
+        XCTAssertFalse(densePresentation.previewText.contains("Row41"))
+
+        // CRLF text that hits the 4 KB previewByteLimit before 40 lines breaks cleanly on CRLF.
+        let longLinesCRLF = (1...100).map { "Line\($0)_" + String(repeating: "x", count: 300) }
+            .joined(separator: "\r\n")
+        let boundedPresentation = CoordinatorChatLargeMessagePresentation(text: longLinesCRLF)
+        XCTAssertTrue(boundedPresentation.isCollapsible)
+        XCTAssertLessThanOrEqual(
+            boundedPresentation.previewText.utf8.count,
+            CoordinatorChatLargeMessagePresentation.previewByteLimit
+        )
+        XCTAssertFalse(boundedPresentation.previewText.last?.isNewline == true)
+        XCTAssertTrue(boundedPresentation.previewText.hasSuffix(String(repeating: "x", count: 300)))
+    }
+
     func testSingleLongLineOverByteThresholdIsBoundedInPreview() {
         let text = String(repeating: "word ", count: 4000) // ~20 KB on 1 line
         let presentation = CoordinatorChatLargeMessagePresentation(text: text)
@@ -98,32 +139,80 @@ final class CoordinatorChatLargeMessageTests: XCTestCase {
     }
 
     func testExpandAndCollapseToggleInHostedView() throws {
-        _ = NSApplication.shared.perform(
-            NSSelectorFromString("accessibilitySetValue:forAttribute:"),
-            with: NSNumber(value: true),
-            with: "AXEnhancedUserInterface"
-        )
-        defer {
-            _ = NSApplication.shared.perform(
-                NSSelectorFromString("accessibilitySetValue:forAttribute:"),
-                with: NSNumber(value: false),
-                with: "AXEnhancedUserInterface"
-            )
+        try AccessibilityTestHelpers.withAccessibilityTree {
+            let tailMarker = "TAIL_MARKER_LINE_320"
+            let lines = (1...319).map { "Line \($0): message content for coordinator pane" } + [tailMarker]
+            let largeText = lines.joined(separator: "\n")
+
+            for role in [CoordinatorChatMessageRole.engine, .coordinator, .operator] {
+                let item = CoordinatorChatItem(
+                    id: "large-\(role)",
+                    seq: 1,
+                    updatedSeq: 1,
+                    tsMs: 1_000,
+                    kind: .message(CoordinatorChatMessageItem(
+                        role: role,
+                        text: largeText,
+                        clientMessageId: nil,
+                        messageId: nil,
+                        sender: nil
+                    ))
+                )
+                let hosted = hostedRow(CoordinatorChatItemRow(item: item))
+                defer { hosted.window.orderOut(nil) }
+
+                let toggleElement = try XCTUnwrap(
+                    findToggleElement(in: hosted.hosting),
+                    "Expected toggle button for collapsed \(role) message"
+                )
+                let collapsedLabel = toggleElement.label
+                XCTAssertTrue(collapsedLabel.hasPrefix("Show full message ("), "Unexpected label: \(collapsedLabel)")
+                XCTAssertFalse(
+                    visibleText(in: hosted.hosting).contains(tailMarker),
+                    "Tail marker must not appear while collapsed"
+                )
+
+                let collapsedHeight = hosted.hosting.fittingSize.height
+
+                // Click to expand.
+                toggleElement.press()
+                settle(hosted.hosting)
+
+                let expandedElement = try XCTUnwrap(findToggleElement(in: hosted.hosting))
+                XCTAssertEqual(expandedElement.label, "Collapse message")
+                XCTAssertTrue(
+                    visibleText(in: hosted.hosting).contains(tailMarker),
+                    "Full unmodified message including tail marker must appear when expanded"
+                )
+                let expandedHeight = hosted.hosting.fittingSize.height
+                XCTAssertGreaterThan(expandedHeight, collapsedHeight)
+
+                // Click again to collapse.
+                expandedElement.press()
+                settle(hosted.hosting)
+
+                let recollapsedElement = try XCTUnwrap(findToggleElement(in: hosted.hosting))
+                XCTAssertEqual(recollapsedElement.label, collapsedLabel)
+                XCTAssertFalse(
+                    visibleText(in: hosted.hosting).contains(tailMarker),
+                    "Tail marker must disappear after collapsing again"
+                )
+            }
         }
+    }
 
-        let tailMarker = "TAIL_MARKER_LINE_320"
-        let lines = (1...319).map { "Line \($0): message content for coordinator pane" } + [tailMarker]
-        let largeText = lines.joined(separator: "\n")
-
-        for role in [CoordinatorChatMessageRole.engine, .coordinator, .operator] {
+    func testCollapsedPreviewDisablesCodeBlockCopyUntilExpanded() throws {
+        try AccessibilityTestHelpers.withAccessibilityTree {
+            let codeLines = (1...320).map { "echo \"step \($0)\"" }.joined(separator: "\n")
+            let fencedMessage = "Run this script:\n\n```bash\n\(codeLines)\n```"
             let item = CoordinatorChatItem(
-                id: "large-\(role)",
+                id: "large-code-fence",
                 seq: 1,
                 updatedSeq: 1,
                 tsMs: 1_000,
                 kind: .message(CoordinatorChatMessageItem(
-                    role: role,
-                    text: largeText,
+                    role: .coordinator,
+                    text: fencedMessage,
                     clientMessageId: nil,
                     messageId: nil,
                     sender: nil
@@ -132,41 +221,104 @@ final class CoordinatorChatLargeMessageTests: XCTestCase {
             let hosted = hostedRow(CoordinatorChatItemRow(item: item))
             defer { hosted.window.orderOut(nil) }
 
-            let toggleElement = try XCTUnwrap(
-                findToggleElement(in: hosted.hosting),
-                "Expected toggle button for collapsed \(role) message"
+            XCTAssertTrue(
+                findCopyButtons(in: hosted.hosting).isEmpty,
+                "Collapsed preview must not offer Copy on a truncated code fence"
             )
-            let collapsedLabel = toggleElement.label
-            XCTAssertTrue(collapsedLabel.hasPrefix("Show full message ("), "Unexpected label: \(collapsedLabel)")
-            XCTAssertFalse(
-                visibleText(in: hosted.hosting).contains(tailMarker),
-                "Tail marker must not appear while collapsed"
+            XCTAssertNil(
+                AccessibilityTestHelpers.findIdentifier("coordinator-chat-copy-code", in: hosted.hosting),
+                "Collapsed preview must not expose a Copy accessibility element"
             )
 
-            let collapsedHeight = hosted.hosting.fittingSize.height
-
-            // Click to expand.
+            let toggleElement = try XCTUnwrap(findToggleElement(in: hosted.hosting))
             toggleElement.press()
             settle(hosted.hosting)
 
-            let expandedElement = try XCTUnwrap(findToggleElement(in: hosted.hosting))
-            XCTAssertEqual(expandedElement.label, "Collapse message")
-            XCTAssertTrue(
-                visibleText(in: hosted.hosting).contains(tailMarker),
-                "Full unmodified message including tail marker must appear when expanded"
-            )
-            let expandedHeight = hosted.hosting.fittingSize.height
-            XCTAssertGreaterThan(expandedHeight, collapsedHeight)
-
-            // Click again to collapse.
-            expandedElement.press()
-            settle(hosted.hosting)
-
-            let recollapsedElement = try XCTUnwrap(findToggleElement(in: hosted.hosting))
-            XCTAssertEqual(recollapsedElement.label, collapsedLabel)
             XCTAssertFalse(
-                visibleText(in: hosted.hosting).contains(tailMarker),
-                "Tail marker must disappear after collapsing again"
+                findCopyButtons(in: hosted.hosting).isEmpty,
+                "Expanded full message must offer Copy on the complete code block"
+            )
+        }
+    }
+
+    func testExpandingLargeMessageWhileFollowingDoesNotJumpToBottom() throws {
+        try AccessibilityTestHelpers.withAccessibilityTree {
+            let model = CoordinatorChatModel()
+            model.appSessionRegistered()
+            let largeLines = (1...320).map { "Brief line \($0): coordinator context detail" }.joined(separator: "\n")
+            let briefItem = CoordinatorChatItem(
+                id: "brief-1",
+                seq: 1,
+                updatedSeq: 1,
+                tsMs: 1_000,
+                kind: .message(CoordinatorChatMessageItem(
+                    role: .engine,
+                    text: largeLines,
+                    clientMessageId: nil,
+                    messageId: nil,
+                    sender: nil
+                ))
+            )
+            let ackItem = CoordinatorChatItem(
+                id: "ack-2",
+                seq: 2,
+                updatedSeq: 2,
+                tsMs: 2_000,
+                kind: .message(CoordinatorChatMessageItem(
+                    role: .coordinator,
+                    text: "Ready to help.",
+                    clientMessageId: nil,
+                    messageId: nil,
+                    sender: nil
+                ))
+            )
+            model.loadFixture(items: [briefItem, ackItem])
+
+            let host = NSHostingView(
+                rootView: CoordinatorChatPanel(model: model).frame(width: 460, height: 620)
+            )
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 460, height: 620),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            window.contentView = host
+            defer {
+                window.contentView = nil
+                window.orderOut(nil)
+            }
+            settle(host)
+
+            let scroll = try XCTUnwrap(CoordinatorChatFollowFixture.findScroll(in: host))
+            let beforeHeight = scroll.documentView?.frame.height ?? 0
+            let beforeMinY = scroll.documentVisibleRect.minY
+
+            let toggle = try XCTUnwrap(
+                findToggleElement(in: host),
+                "Expected collapsed toggle for large brief inside CoordinatorChatPanel"
+            )
+            toggle.press()
+            settle(host)
+
+            let afterHeight = scroll.documentView?.frame.height ?? 0
+            XCTAssertGreaterThan(afterHeight, beforeHeight + 500, "Expanding should grow the transcript substantially")
+
+            let visibleRect = scroll.documentVisibleRect
+            XCTAssertLessThan(
+                visibleRect.maxY,
+                afterHeight - 100,
+                "Expanding while following must not jump the viewport to the bottom of the expanded message"
+            )
+            XCTAssertEqual(
+                visibleRect.minY,
+                beforeMinY,
+                accuracy: 40,
+                "Viewport top should remain near the expanded message rather than jumping past the revealed text"
+            )
+            XCTAssertNotNil(
+                AccessibilityTestHelpers.findIdentifier("coordinator-chat-jump-to-latest", in: host),
+                "Pausing tail-follow on expand should expose the Jump to latest control"
             )
         }
     }
@@ -227,75 +379,35 @@ final class CoordinatorChatLargeMessageTests: XCTestCase {
         }
     }
 
-    private func findToggleElement(in root: NSView) -> AccessibilityTarget? {
-        func walkView(_ view: NSView) -> AccessibilityTarget? {
+    private func findCopyButtons(in root: NSView) -> [NSView] {
+        var matches: [NSView] = []
+        func walk(_ view: NSView) {
             let label = (view as? NSButton)?.accessibilityLabel() ?? view.accessibilityLabel() ?? ""
-            if view.accessibilityIdentifier() == "coordinator-chat-message-toggle"
-                || label.hasPrefix("Show full message (")
-                || label == "Collapse message" {
-                return AccessibilityTarget(label: label) {
-                    if let button = view as? NSButton {
-                        button.performClick(nil)
-                    } else {
-                        view.accessibilityPerformPress()
-                    }
-                }
+            if label == "Copy code block" || view.accessibilityIdentifier() == "coordinator-chat-copy-code" {
+                matches.append(view)
             }
             for child in view.subviews {
-                if let found = walkView(child) { return found }
+                walk(child)
             }
-            return nil
         }
-        if let found = walkView(root) { return found }
-
-        func walkAccessibility(_ element: AnyObject) -> AccessibilityTarget? {
-            guard let node = element as? NSObject else { return nil }
-            let id: String
-            let label: String
-            let children: [Any]
-            if let ax = node as? any NSAccessibilityProtocol {
-                id = ax.accessibilityIdentifier() ?? ""
-                label = ax.accessibilityLabel() ?? ""
-                children = ax.accessibilityChildren() ?? []
-            } else {
-                id = property("accessibilityIdentifier", of: node) as? String ?? ""
-                label = property("accessibilityLabel", of: node) as? String
-                    ?? property("accessibilityTitle", of: node) as? String
-                    ?? ""
-                children = property("accessibilityChildren", of: node) as? [Any] ?? []
-            }
-            if id == "coordinator-chat-message-toggle"
-                || label.hasPrefix("Show full message (")
-                || label == "Collapse message" {
-                return AccessibilityTarget(label: label) {
-                    if let ax = node as? any NSAccessibilityProtocol {
-                        _ = ax.accessibilityPerformPress()
-                    } else {
-                        let selector = NSSelectorFromString("accessibilityPerformPress")
-                        if node.responds(to: selector) {
-                            typealias Press = @convention(c) (AnyObject, Selector) -> Bool
-                            let performPress = unsafeBitCast(node.method(for: selector), to: Press.self)
-                            _ = performPress(node, selector)
-                        }
-                    }
-                }
-            }
-            for child in children {
-                if let found = walkAccessibility(child as AnyObject) {
-                    return found
-                }
-            }
-            return nil
-        }
-        return walkAccessibility(root)
+        walk(root)
+        return matches
     }
 
-    // SwiftUI virtual nodes implement accessibility selectors without declaring
-    // conformance to the complete AppKit protocol.
-    private func property(_ name: String, of node: NSObject) -> Any? {
-        let selector = NSSelectorFromString(name)
-        guard node.responds(to: selector) else { return nil }
-        return node.perform(selector)?.takeUnretainedValue()
+    private func findToggleElement(in root: NSView) -> AccessibilityTarget? {
+        guard let node = AccessibilityTestHelpers.findFirst(in: root, matching: { element in
+            let id = AccessibilityTestHelpers.identifier(of: element) ?? ""
+            let label = AccessibilityTestHelpers.label(of: element) ?? ""
+            return id == "coordinator-chat-message-toggle"
+                || label.hasPrefix("Show full message (")
+                || label == "Collapse message"
+        }) else {
+            return nil
+        }
+        let label = AccessibilityTestHelpers.label(of: node) ?? ""
+        return AccessibilityTarget(label: label) {
+            AccessibilityTestHelpers.performPress(node)
+        }
     }
 
     private func visibleText(in root: NSView) -> String {
@@ -315,32 +427,14 @@ final class CoordinatorChatLargeMessageTests: XCTestCase {
         }
         walkView(root)
 
-        func walkAccessibility(_ element: AnyObject) {
-            guard let node = element as? NSObject else { return }
-            let value: String?
-            let label: String?
-            let children: [Any]
-            if let ax = node as? any NSAccessibilityProtocol {
-                value = ax.accessibilityValue() as? String
-                label = ax.accessibilityLabel()
-                children = ax.accessibilityChildren() ?? []
-            } else {
-                value = property("accessibilityValue", of: node) as? String
-                label = property("accessibilityLabel", of: node) as? String
-                    ?? property("accessibilityTitle", of: node) as? String
-                children = property("accessibilityChildren", of: node) as? [Any] ?? []
-            }
-            if let value, !value.isEmpty {
+        AccessibilityTestHelpers.walk(root) { node in
+            if let value = AccessibilityTestHelpers.value(of: node) as? String, !value.isEmpty {
                 chunks.append(value)
             }
-            if let label, !label.isEmpty {
+            if let label = AccessibilityTestHelpers.label(of: node), !label.isEmpty {
                 chunks.append(label)
             }
-            for child in children {
-                walkAccessibility(child as AnyObject)
-            }
         }
-        walkAccessibility(root)
         return chunks.joined(separator: "\n")
     }
 }

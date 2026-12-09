@@ -181,6 +181,7 @@ struct CoordinatorChatCollapsibleMessageBody: View {
     let rawText: String
     var linkify = false
 
+    @Environment(\.coordinatorChatTailFollowControl) private var tailFollowControl
     @State private var isExpanded = false
 
     var body: some View {
@@ -190,8 +191,14 @@ struct CoordinatorChatCollapsibleMessageBody: View {
         } else {
             let displayed = isExpanded ? rawText : presentation.previewText
             VStack(alignment: .leading, spacing: 8) {
-                CoordinatorChatMarkdownBlockView(markdown: formattedMarkdown(displayed))
+                CoordinatorChatMarkdownBlockView(
+                    markdown: formattedMarkdown(displayed),
+                    allowCodeBlockCopy: isExpanded
+                )
                 Button {
+                    if !isExpanded {
+                        tailFollowControl?.pauseFollowing()
+                    }
                     isExpanded.toggle()
                 } label: {
                     HStack(spacing: 5) {
@@ -280,9 +287,10 @@ struct CoordinatorChatStreamingRow: View, @MainActor Equatable {
 /// prose segments so they keep resolving across a split.
 struct CoordinatorChatMarkdownBlockView: View, @MainActor Equatable {
     let markdown: String
+    var allowCodeBlockCopy = true
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.markdown == rhs.markdown
+        lhs.markdown == rhs.markdown && lhs.allowCodeBlockCopy == rhs.allowCodeBlockCopy
     }
 
     var body: some View {
@@ -310,7 +318,7 @@ struct CoordinatorChatMarkdownBlockView: View, @MainActor Equatable {
                 prose,
                 definitions: definitions
             )
-            let nested = CoordinatorChatMarkdownSegments.fencedSources(in: rendered)
+            let nested = allowCodeBlockCopy ? CoordinatorChatMarkdownSegments.fencedSources(in: rendered) : []
             if nested.isEmpty {
                 StructuredText(markdown: rendered)
                     .environment(\.codeBlockCopyEnabled, false)
@@ -326,16 +334,16 @@ struct CoordinatorChatMarkdownBlockView: View, @MainActor Equatable {
                         options: .init(appliesSourcePositionAttributes: true)
                     )
                 )
-                    .environment(\.codeBlockCopyEnabled, true)
-                    .environment(\.codeBlockFencedSources, nested)
-                    .bossMarkdown()
-                    .textual.textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                .environment(\.codeBlockCopyEnabled, true)
+                .environment(\.codeBlockFencedSources, nested)
+                .bossMarkdown()
+                .textual.textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         case .codeBlock(let block):
             StructuredText(markdown: block.fenceMarkdown)
-                .environment(\.codeBlockCopyEnabled, true)
-                .environment(\.codeBlockRawText, block.rawCode)
+                .environment(\.codeBlockCopyEnabled, allowCodeBlockCopy)
+                .environment(\.codeBlockRawText, allowCodeBlockCopy ? block.rawCode : nil)
                 .bossMarkdown()
                 .textual.textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
