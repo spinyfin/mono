@@ -145,23 +145,15 @@ pub async fn gh_merge_when_ready_matching_head(
 mod orchestration;
 use orchestration::{GithubMergeClient, orchestrate};
 
-/// Turn off GitHub auto-merge for `pr_url` (`gh pr merge --disable-auto`).
+#[path = "merge_disarm.rs"]
+mod disarm;
+
+/// Remove queued and automatic merge requests, confirming GitHub's state.
 pub async fn gh_disarm_auto_merge(pr_url: &str) -> Result<()> {
-    let output = gh_scope(
-        callers::MERGE_WHEN_READY,
-        gh_output(&["pr", "merge", "--disable-auto", pr_url]),
-    )
-    .await
-    .map_err(|e| anyhow!("failed to spawn `gh pr merge --disable-auto`: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        return Err(anyhow!(
-            "gh pr merge --disable-auto failed: {}",
-            format!("{}{}", stderr.trim(), stdout.trim()).trim()
-        ));
-    }
-    Ok(())
+    let github = disarm::Github {
+        runner: &boss_github::gh_runner::CommandGhRunner,
+    };
+    disarm::disarm(&github, pr_url).await
 }
 
 /// Executes the Direct merge-mechanism side effect (`gh pr merge --auto
@@ -186,7 +178,7 @@ pub trait DirectMergeExecutor: Send + Sync {
     /// the engine has stopped merging cannot be merged by GitHub anyway.
     async fn disarm(&self, pr_url: &str) -> Result<()>;
 
-    /// Whether GitHub currently has auto-merge armed for the PR. Consulted
+    /// Whether GitHub currently has a queued or automatic merge for the PR. Consulted
     /// when [`Self::disarm`] fails, to tell "nothing was left to turn off"
     /// from a real failure. Executors that cannot tell report an error, which
     /// is treated as "still armed".
@@ -226,9 +218,9 @@ async fn execute_observed(
     result
 }
 
-/// Finish stopping a merge request whose GitHub auto-merge was still armed
-/// when conflict resolution gave up: turn auto-merge off. A failure is shown
-/// on the card (the pause is not real yet) and retried on the next sweep.
+/// Finish stopping a merge request whose GitHub queued or automatic merge was
+/// still armed when conflict resolution gave up: withdraw it. A failure is
+/// shown on the card (the pause is not real yet) and retried on the next sweep.
 pub async fn disarm_stopped_merge(
     db: &crate::work::WorkDb,
     publisher: &dyn boss_execution_contracts::ExecutionPublisher,
@@ -273,7 +265,7 @@ pub async fn disarm_stopped_merge(
                                 work_item_id = %candidate.work_item_id,
                                 pr_url = %candidate.pr_url,
                                 ?err,
-                                "turned off auto-merge while a newer merge request was in flight, and could not turn it back on"
+                                "withdrew the merge while a newer merge request was in flight, and could not turn it back on"
                             );
                             let _ = db.complete_merge_disarm(&candidate.work_item_id, &candidate.pr_url)?;
                             Ok(db
@@ -293,32 +285,51 @@ pub async fn disarm_stopped_merge(
                         .then_some("merge_disarm_completed"))
                 }
             }
-            // A failed `--disable-auto` can only mean there was nothing to turn
-            // off (auto-merge was switched off elsewhere): ask GitHub rather
-            // than guess from the error wording, which is not a stable contract.
-            Err(err) if matches!(executor.auto_merge_enabled(&candidate.pr_url).await, Ok(false)) => {
-                tracing::debug!(
-                    work_item_id = %candidate.work_item_id,
-                    pr_url = %candidate.pr_url,
-                    ?err,
-                    "`gh pr merge --disable-auto` failed because nothing was armed"
-                );
-                trace_auto_merge_turned_off(db, candidate, true);
-                Ok(db
-                    .complete_merge_disarm(&candidate.work_item_id, &candidate.pr_url)?
-                    .then_some("merge_disarm_completed"))
+            Err(err) if err.is::<disarm::MergeCompletedDuringDisarm>() => Ok(None),
+            Err(err) if err.is::<disarm::MergeStateStillMaterializing>() => {
+                if db.note_merge_disarm_empty_probe(&candidate.work_item_id)? {
+                    Ok(None)
+                } else {
+                    trace_auto_merge_turned_off(db, candidate, true);
+                    Ok(db
+                        .complete_merge_disarm(&candidate.work_item_id, &candidate.pr_url)?
+                        .then_some("merge_disarm_completed"))
+                }
             }
-            Err(err) => {
-                tracing::warn!(
-                    work_item_id = %candidate.work_item_id,
-                    pr_url = %candidate.pr_url,
-                    ?err,
-                    "could not turn off auto-merge after conflict resolution stopped"
-                );
-                Ok(db
-                    .record_merge_disarm_failure(&candidate.work_item_id, &format!("{err:#}"))?
-                    .then_some("merge_disarm_failed"))
-            }
+            // A concurrent withdrawal may have finished the job. Confirm both
+            // queue membership and auto-merge state before retiring the obligation.
+            Err(err) => match executor.auto_merge_enabled(&candidate.pr_url).await {
+                Ok(false) => {
+                    tracing::debug!(
+                        work_item_id = %candidate.work_item_id,
+                        pr_url = %candidate.pr_url,
+                        ?err,
+                        "merge withdrawal failed because nothing was armed"
+                    );
+                    trace_auto_merge_turned_off(db, candidate, true);
+                    Ok(db
+                        .complete_merge_disarm(&candidate.work_item_id, &candidate.pr_url)?
+                        .then_some("merge_disarm_completed"))
+                }
+                Err(probe_err) if probe_err.is::<disarm::MergeCompletedDuringDisarm>() => Ok(None),
+                _ => {
+                    db.observe_merge_lifecycle_detail(
+                        &candidate.work_item_id,
+                        "disarm_failed",
+                        "github_withdrawal_failed",
+                        Some(&format!("{err:#}")),
+                    );
+                    tracing::warn!(
+                        work_item_id = %candidate.work_item_id,
+                        pr_url = %candidate.pr_url,
+                        ?err,
+                        "could not withdraw the merge after conflict resolution stopped"
+                    );
+                    Ok(db
+                        .record_merge_disarm_failure(&candidate.work_item_id, &format!("{err:#}"))?
+                        .then_some("merge_disarm_failed"))
+                }
+            },
         }
     }
     .await;
@@ -330,7 +341,7 @@ pub async fn disarm_stopped_merge(
         }
         Ok(None) => {}
         Err(err) => {
-            tracing::warn!(?err, work_item_id = %candidate.work_item_id, "could not stop GitHub auto-merge")
+            tracing::warn!(?err, work_item_id = %candidate.work_item_id, "could not withdraw the GitHub merge")
         }
     }
 }
@@ -590,32 +601,17 @@ impl DirectMergeExecutor for CommandDirectMergeExecutor {
     }
 }
 
-/// Whether GitHub has auto-merge armed for `pr_url` (`autoMergeRequest` is
-/// non-null in `gh pr view --json autoMergeRequest`).
+/// Whether GitHub still has a queued or automatic merge request for `pr_url`.
 pub async fn gh_auto_merge_enabled(pr_url: &str) -> Result<bool> {
-    let output = gh_scope(
-        callers::MERGE_WHEN_READY,
-        gh_output(&[
-            "pr",
-            "view",
-            pr_url,
-            "--json",
-            "autoMergeRequest",
-            "--jq",
-            ".autoMergeRequest != null",
-        ]),
-    )
-    .await
-    .map_err(|err| anyhow!("failed to spawn `gh pr view` for auto-merge state: {err}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(anyhow!("failed to read auto-merge state: {}", stderr.trim()));
+    use disarm::Client;
+    let github = disarm::Github {
+        runner: &boss_github::gh_runner::CommandGhRunner,
+    };
+    let state = github.probe(pr_url).await?;
+    if state.merged {
+        return Err(disarm::MergeCompletedDuringDisarm.into());
     }
-    match String::from_utf8_lossy(&output.stdout).trim() {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        other => Err(anyhow!("unexpected auto-merge state `{other}`")),
-    }
+    Ok(state.queued || state.auto)
 }
 
 /// Classify failed `gh pr merge` output. Unanswered transport, 5xx and

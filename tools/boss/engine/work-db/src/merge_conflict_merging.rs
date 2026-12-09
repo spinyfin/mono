@@ -273,14 +273,18 @@ fn confirmed_revision_ids(conn: &Connection, id: &str) -> Result<Option<Vec<Stri
     Ok(stored.and_then(|ids| serde_json::from_str(&ids).ok()))
 }
 
+fn is_disarm_failure_label(label: &str) -> bool {
+    label.contains("couldn't withdraw the merge") || label.contains("couldn't turn off auto-merge")
+}
+
 fn restore_paused_merge_label(conn: &Connection, id: &str) -> Result<bool> {
     let current: Option<String> = conn
         .query_row(
             "SELECT merge_queue_detail FROM tasks
-             WHERE id = ?1 AND merge_queue_state IS NULL
+             WHERE id = ?1
                AND CASE WHEN json_valid(merge_queue_detail)
-                   THEN json_extract(merge_queue_detail, '$.source') IN ('conflict_resolution', 'ci_merge_rebase', 'ci_repair')
-                    AND json_extract(merge_queue_detail, '$.disarm_error') IS NOT NULL
+                   THEN json_extract(merge_queue_detail, '$.disarm_error') IS NOT NULL
+                     OR json_extract(merge_queue_detail, '$.disarm_empty_probe') IS NOT NULL
                    ELSE 0 END",
             [id],
             |row| row.get(0),
@@ -291,14 +295,18 @@ fn restore_paused_merge_label(conn: &Connection, id: &str) -> Result<bool> {
         return Ok(false);
     };
     let mut detail: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({}));
-    let paused = detail
-        .get("paused_label")
-        .and_then(|v| v.as_str())
-        .unwrap_or("Merge paused")
-        .to_owned();
-    detail["status_label"] = serde_json::Value::String(paused);
+    let paused = detail.get("paused_label").and_then(|v| v.as_str()).map(str::to_owned);
+    let status = detail.get("status_label").and_then(|v| v.as_str()).unwrap_or("");
+    if let Some(paused) = paused {
+        detail["status_label"] = serde_json::Value::String(paused);
+    } else if is_disarm_failure_label(status)
+        && let Some(obj) = detail.as_object_mut()
+    {
+        obj.remove("status_label");
+    }
     if let Some(obj) = detail.as_object_mut() {
         obj.remove("disarm_error");
+        obj.remove("disarm_empty_probe");
     }
     Ok(conn.execute(
         "UPDATE tasks SET merge_queue_detail = ?2 WHERE id = ?1",
@@ -319,8 +327,9 @@ fn truncate_disarm_error(error: &str) -> String {
     truncated
 }
 
-/// Intent status for a request stopped while GitHub auto-merge was armed: the
-/// engine still owes GitHub a `--disable-auto` before the stop is real.
+/// Intent status for a request stopped while GitHub still had a queued or
+/// automatic merge: the engine still owes GitHub a withdrawal before the
+/// stop is real.
 pub const DISARM_PENDING: &str = "disarm_pending";
 
 /// Intent status for a request retired because GitHub auto-merge could not be
@@ -333,10 +342,10 @@ const MERGED_BEFORE_DISARM_LABEL: &str = "Merged on GitHub before auto-merge cou
 const DISARM_ERROR_LABEL_MAX: usize = 120;
 
 /// End the standing merge request. If GitHub had accepted the request (an
-/// active intent exists) its auto-merge is still armed, so the intent becomes
-/// [`DISARM_PENDING`] and the merge poller turns auto-merge off. The readable
-/// explanation stays in `merge_queue_detail`; `blocked_detail` is only filled
-/// for a blocked row that has none.
+/// active intent exists) a queued or automatic merge may still be armed, so
+/// the intent becomes [`DISARM_PENDING`] and the merge poller withdraws it.
+/// The readable explanation stays in `merge_queue_detail`; `blocked_detail`
+/// is only filled for a blocked row that has none.
 pub(crate) fn stop(conn: &Connection, id: &str, reason: &str) -> Result<bool> {
     if reason == "manual_abandon" {
         crate::merge_intent_continuation::pause_for_review(
@@ -541,19 +550,19 @@ fn is_conflict_stop_detail(detail: &str) -> bool {
 }
 
 /// A different PR binding or an explicit move out of review cancels the request.
+/// An armed GitHub merge is marked [`DISARM_PENDING`] on the stored PR URL so
+/// the poller still withdraws it after a rebind.
 pub(crate) fn cancel(conn: &Connection, id: &str) -> Result<()> {
-    let changed = conn.execute(
+    conn.execute(
         "UPDATE tasks SET merge_queue_state = NULL, merge_queue_detail = NULL
          WHERE id = ?1 AND CASE WHEN json_valid(merge_queue_detail)
              THEN json_extract(merge_queue_detail, '$.source') = 'conflict_resolution' ELSE 0 END",
         [id],
     )?;
-    if changed > 0 {
-        conn.execute(
-            "UPDATE github_merge_intents SET status = 'cancelled' WHERE work_item_id = ?1 AND status = 'active'",
-            [id],
-        )?;
-    }
+    conn.execute(
+        "UPDATE github_merge_intents SET status = ?2 WHERE work_item_id = ?1 AND status = 'active'",
+        params![id, DISARM_PENDING],
+    )?;
     forget_confirmed_revisions(conn, id)?;
     Ok(())
 }
@@ -880,8 +889,9 @@ impl WorkDb {
             .collect())
     }
 
-    /// Cards that still owe GitHub a `--disable-auto`, keyed by the intent's
-    /// stored PR URL so a rebound or moved card is still disarmed.
+    /// Cards that still owe GitHub a merge withdrawal (queue or auto-merge),
+    /// keyed by the intent's stored PR URL so a rebound or moved card is still
+    /// disarmed.
     pub fn list_pending_merge_disarms(&self) -> Result<Vec<PendingMergeCheck>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
@@ -901,10 +911,10 @@ impl WorkDb {
         collect_rows(rows)
     }
 
-    /// Whether this request was stopped while GitHub auto-merge was armed and
-    /// still needs turning off. A newer recorded request for the same PR
-    /// supersedes it: that merge is wanted, so the stale marker is dropped.
-    /// A pending disarm for a different PR is left alone.
+    /// Whether this request was stopped while a queued or automatic merge was
+    /// still armed and still needs withdrawing. A newer recorded request for
+    /// the same PR supersedes it: that merge is wanted, so the stale marker is
+    /// dropped. A pending disarm for a different PR is left alone.
     pub fn merge_disarm_pending(&self, id: &str, pr_url: &str) -> Result<bool> {
         let conn = self.connect()?;
         let pending: bool = conn.query_row(
@@ -961,11 +971,72 @@ impl WorkDb {
         Ok(changed)
     }
 
-    /// Say on the card that the pause is not real yet: GitHub still has
-    /// auto-merge armed because turning it off failed. The original paused
-    /// explanation is kept so a later success can restore it. `error` is the
-    /// full text (logged by the caller); the card label is truncated.
+    /// Say on the card that the pause is not real yet: GitHub still has a
+    /// queued or automatic merge because withdrawing it failed. The original
+    /// paused explanation is kept so a later success can restore it. `error`
+    /// is the full text (logged by the caller); the card label is truncated.
+    /// Writes `disarm_error` for every pending obligation without clearing
+    /// `resolving_conflicts` or other live merge-queue state.
     pub fn record_merge_disarm_failure(&self, id: &str, error: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        let pending: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM github_merge_intents WHERE work_item_id = ?1 AND status = ?2)",
+            params![id, DISARM_PENDING],
+            |row| row.get(0),
+        )?;
+        if !pending {
+            return Ok(false);
+        }
+        let (state, current): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT merge_queue_state, merge_queue_detail FROM tasks WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((None, None));
+        let mut detail = current
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+            .filter(|value| value.is_object())
+            .unwrap_or_else(|| serde_json::json!({}));
+        if detail.get("source").and_then(|s| s.as_str()).is_none() {
+            detail["source"] = serde_json::Value::String("conflict_resolution".into());
+        }
+        let paused = detail
+            .get("paused_label")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+            .or_else(|| {
+                let label = detail.get("status_label").and_then(|v| v.as_str())?;
+                if is_disarm_failure_label(label) {
+                    None
+                } else {
+                    Some(label.to_owned())
+                }
+            });
+        if let Some(paused) = paused {
+            detail["paused_label"] = serde_json::Value::String(paused);
+        }
+        if state.as_deref() != Some(RESOLVING_MERGE_CONFLICT) {
+            detail["status_label"] = serde_json::Value::String(format!(
+                "Merge not paused: couldn't withdraw the merge on GitHub ({})",
+                truncate_disarm_error(error)
+            ));
+        }
+        detail["disarm_error"] = serde_json::Value::String(error.to_owned());
+        let detail = detail.to_string();
+        Ok(conn.execute(
+            "UPDATE tasks SET merge_queue_detail = ?2
+             WHERE id = ?1 AND COALESCE(merge_queue_detail, '') != ?2",
+            params![id, detail],
+        )? > 0)
+    }
+
+    /// Remember that a pending withdrawal saw no queue or auto-merge yet, so
+    /// a later empty observation can complete it. Returns whether this was
+    /// the first empty observation.
+    pub fn note_merge_disarm_empty_probe(&self, id: &str) -> Result<bool> {
         let conn = self.connect()?;
         let current: Option<String> = conn
             .query_row("SELECT merge_queue_detail FROM tasks WHERE id = ?1", [id], |row| {
@@ -976,48 +1047,26 @@ impl WorkDb {
         let mut detail = current
             .as_deref()
             .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
-            .filter(|value| {
-                matches!(
-                    value.get("source").and_then(|s| s.as_str()),
-                    Some("conflict_resolution" | "ci_merge_rebase" | "ci_repair")
-                )
-            })
-            .unwrap_or_else(|| serde_json::json!({"source": "conflict_resolution"}));
-        let paused = detail
-            .get("paused_label")
-            .and_then(|v| v.as_str())
-            .map(str::to_owned)
-            .or_else(|| {
-                let label = detail.get("status_label").and_then(|v| v.as_str())?;
-                if label.contains("couldn't turn off auto-merge") {
-                    None
-                } else {
-                    Some(label.to_owned())
-                }
-            });
-        if let Some(paused) = paused {
-            detail["paused_label"] = serde_json::Value::String(paused);
+            .filter(|value| value.is_object())
+            .unwrap_or_else(|| serde_json::json!({}));
+        if detail.get("disarm_empty_probe").and_then(|v| v.as_bool()) == Some(true) {
+            return Ok(false);
         }
-        detail["status_label"] = serde_json::Value::String(format!(
-            "Merge not paused: couldn't turn off auto-merge on GitHub ({})",
-            truncate_disarm_error(error)
-        ));
-        detail["disarm_error"] = serde_json::Value::String(error.to_owned());
-        let detail = detail.to_string();
-        Ok(conn.execute(
-            "UPDATE tasks SET merge_queue_detail = ?2
-             WHERE id = ?1 AND merge_queue_state IS NULL
-               AND COALESCE(merge_queue_detail, '') != ?2
-               AND CASE WHEN json_valid(merge_queue_detail)
-                   THEN json_extract(merge_queue_detail, '$.source') IN ('conflict_resolution', 'ci_merge_rebase', 'ci_repair') ELSE 0 END",
-            params![id, detail],
-        )? > 0)
+        if detail.get("source").and_then(|s| s.as_str()).is_none() {
+            detail["source"] = serde_json::Value::String("conflict_resolution".into());
+        }
+        detail["disarm_empty_probe"] = serde_json::Value::Bool(true);
+        conn.execute(
+            "UPDATE tasks SET merge_queue_detail = ?2 WHERE id = ?1",
+            params![id, detail.to_string()],
+        )?;
+        Ok(true)
     }
 
     /// The PR reached a terminal state (`merged` or `closed`) before the
-    /// disarm landed, so there is no auto-merge left to turn off. Ends the
-    /// obligation and clears a stale "couldn't turn off auto-merge" label.
-    /// Returns whether a pending disarm was retired.
+    /// disarm landed, so there is no queued or automatic merge left to
+    /// withdraw. Ends the obligation and clears a stale withdrawal-failure
+    /// label. Returns whether a pending disarm was retired.
     pub fn retire_pending_merge_disarm(&self, id: &str, pr_url: &str, status: &str) -> Result<bool> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1870,7 +1919,7 @@ mod tests {
         let failed = card(&db, &product, &id).merge_queue_detail.unwrap();
         let failed_json: serde_json::Value = serde_json::from_str(&failed).unwrap();
         let label = failed_json["status_label"].as_str().unwrap();
-        assert!(label.contains("couldn't turn off auto-merge"), "{label}");
+        assert!(label.contains("couldn't withdraw the merge"), "{label}");
         assert!(label.contains("boom"), "{label}");
         assert!(
             !label.contains("more gh stderr"),
@@ -1885,17 +1934,117 @@ mod tests {
         assert!(!db.merge_disarm_pending(&id, PR).unwrap());
         let restored = card(&db, &product, &id).merge_queue_detail.unwrap();
         assert!(restored.contains("Merge paused"), "{restored}");
-        assert!(!restored.contains("couldn't turn off auto-merge"), "{restored}");
+        assert!(!restored.contains("couldn't withdraw the merge"), "{restored}");
         poll_state(&db, &id, None);
         let after_empty = card(&db, &product, &id).merge_queue_detail.unwrap();
         assert!(after_empty.contains("Merge paused"), "{after_empty}");
-        assert!(!after_empty.contains("couldn't turn off auto-merge"), "{after_empty}");
+        assert!(!after_empty.contains("couldn't withdraw the merge"), "{after_empty}");
         // Once disarmed, a live GitHub report is shown as it is.
         poll_state(&db, &id, Some("auto_merge_enabled"));
         assert_eq!(
             card(&db, &product, &id).merge_queue_state.as_deref(),
             Some("auto_merge_enabled")
         );
+    }
+
+    #[test]
+    fn a_failed_withdrawal_is_shown_while_conflicts_are_still_resolving() {
+        let (db, product, id, attempt) = fixture(true);
+        db.record_merge_intent(&id, PR, Some("old-head")).unwrap();
+        db.set_conflict_resolution_revision_task_id(&attempt, "revision")
+            .unwrap();
+        assert_eq!(
+            card(&db, &product, &id).merge_queue_state.as_deref(),
+            Some(RESOLVING_MERGE_CONFLICT)
+        );
+        assert!(db.merge_disarm_pending(&id, PR).unwrap());
+        assert!(db.record_merge_disarm_failure(&id, "boom").unwrap());
+        let task = card(&db, &product, &id);
+        assert_eq!(task.merge_queue_state.as_deref(), Some(RESOLVING_MERGE_CONFLICT));
+        let detail: serde_json::Value = serde_json::from_str(task.merge_queue_detail.as_deref().unwrap()).unwrap();
+        assert_eq!(detail["disarm_error"].as_str(), Some("boom"));
+        assert!(
+            detail["status_label"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Resolving conflicts"),
+            "{}",
+            detail
+        );
+    }
+
+    #[test]
+    fn a_failed_withdrawal_is_shown_after_the_stop_detail_is_cleared() {
+        let (db, product, id, _) = fixture(true);
+        let intent = db.record_merge_intent(&id, PR, Some("old-head")).unwrap();
+        assert!(db.hold_merge_intent_after_conflict(&intent).unwrap());
+        assert!(db.merge_disarm_pending(&id, PR).unwrap());
+        assert_eq!(card(&db, &product, &id).merge_queue_detail, None);
+        assert!(db.record_merge_disarm_failure(&id, "boom").unwrap());
+        let detail = card(&db, &product, &id).merge_queue_detail.unwrap();
+        assert!(detail.contains("disarm_error"), "{detail}");
+        assert!(detail.contains("boom"), "{detail}");
+    }
+
+    #[test]
+    fn a_ci_repair_disarm_failure_survives_a_live_queue_poll() {
+        let (db, product, id, attempt) = fixture(true);
+        db.mark_conflict_resolution_failed(&attempt, "Rebase failed").unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET merge_queue_detail = ?2 WHERE id = ?1",
+                params![
+                    id,
+                    serde_json::json!({
+                        "source": "ci_repair",
+                        "status_label": "Merge requested: waiting for automatic CI repair",
+                        "paused_label": "Merge requested: waiting for automatic CI repair"
+                    })
+                    .to_string()
+                ],
+            )
+            .unwrap();
+        assert!(db.merge_disarm_pending(&id, PR).unwrap());
+        assert!(db.record_merge_disarm_failure(&id, "boom").unwrap());
+        poll_state(&db, &id, Some("auto_merge_enabled"));
+        let task = card(&db, &product, &id);
+        assert_eq!(task.merge_queue_state, None);
+        let detail: serde_json::Value = serde_json::from_str(task.merge_queue_detail.as_deref().unwrap()).unwrap();
+        assert_eq!(detail["disarm_error"].as_str(), Some("boom"));
+        assert_eq!(detail["source"].as_str(), Some("ci_repair"));
+    }
+
+    #[test]
+    fn cancelling_or_rebinding_still_withdraws_the_github_merge() {
+        let (db, product, id, _) = fixture(true);
+        db.update_work_item(
+            &id,
+            WorkItemPatch {
+                status: Some("active".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let pending = db.list_pending_merge_disarms().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].pr_url, PR);
+        assert_eq!(pending[0].work_item_id, id);
+        assert_eq!(card(&db, &product, &id).status, TaskStatus::Active);
+
+        let (db, _, id, _) = fixture(true);
+        let replacement = "https://github.com/example/repo/pull/43";
+        db.update_work_item(
+            &id,
+            WorkItemPatch {
+                pr_url: Some(replacement.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let pending = db.list_pending_merge_disarms().unwrap();
+        assert_eq!(pending.len(), 1, "the old PR is still withdrawn after a rebind");
+        assert_eq!(pending[0].pr_url, PR);
     }
 
     #[test]

@@ -379,6 +379,19 @@ async fn an_unrecorded_continuation_retries_disarm_after_a_failure() {
     disarm_stopped_merge(&db, &NoopExecutionPublisher, &candidate, &retry).await;
     assert!(db.merge_disarm_pending(&task.id, &candidate.pr_url).unwrap());
     assert_eq!(retry.disarms.load(Ordering::SeqCst), 1);
+    let card = db
+        .get_work_tree(&product.id)
+        .unwrap()
+        .chores
+        .into_iter()
+        .find(|t| t.id == task.id)
+        .unwrap();
+    assert!(card.merge_queue_detail.as_deref().unwrap().contains("boom"));
+    let history = merge_history(&db, &task.id);
+    assert!(
+        history.iter().any(|(event, _, detail)| event == "disarm_failed"
+            && detail.as_deref().is_some_and(|text| text.contains("boom")))
+    );
     disarm_stopped_merge(&db, &NoopExecutionPublisher, &candidate, &retry).await;
     assert!(!db.merge_disarm_pending(&task.id, &candidate.pr_url).unwrap());
     assert_eq!(retry.disarms.load(Ordering::SeqCst), 2);
@@ -667,6 +680,90 @@ async fn auto_merge_that_is_already_off_completes_the_disarm() {
     };
     disarm_stopped_merge(&db, &NoopExecutionPublisher, &candidate, &AlreadyOff).await;
     assert!(db.list_pending_merge_disarms().unwrap().is_empty());
+}
+
+fn pending_disarm_fixture() -> (WorkDb, String, PendingMergeCheck) {
+    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let product = boss_work_db::test_support::create_test_product_named(&db, "Disarm");
+    let task = boss_work_db::test_support::create_test_chore_manual(&db, product.id.clone(), "Merge");
+    let pr_url = "https://github.com/example/repo/pull/42".to_owned();
+    db.update_work_item(
+        &task.id,
+        WorkItemPatch {
+            status: Some("in_review".into()),
+            pr_url: Some(pr_url.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.record_github_merge_intent(
+        boss_work_db::GithubMergeIntentInsertInput::builder()
+            .work_item_id(&task.id)
+            .pr_url(&pr_url)
+            .head_sha("head")
+            .build(),
+        "{}",
+    )
+    .unwrap();
+    db.mark_chore_blocked_merge_conflict(&task.id, &pr_url).unwrap();
+    db.stop_merge_conflict_resolution(&task.id, "manual_abandon").unwrap();
+    let candidate = PendingMergeCheck {
+        work_item_id: task.id,
+        product_id: product.id.clone(),
+        pr_url,
+    };
+    (db, product.id, candidate)
+}
+
+#[tokio::test]
+async fn identical_disarm_failures_do_not_grow_the_history() {
+    let (db, _, candidate) = pending_disarm_fixture();
+    let retry = ResumeExecutor::new(false);
+    retry.fail_disarms.store(3, Ordering::SeqCst);
+    disarm_stopped_merge(&db, &NoopExecutionPublisher, &candidate, &retry).await;
+    disarm_stopped_merge(&db, &NoopExecutionPublisher, &candidate, &retry).await;
+    assert!(
+        db.merge_disarm_pending(&candidate.work_item_id, &candidate.pr_url)
+            .unwrap()
+    );
+    let failed = merge_history(&db, &candidate.work_item_id)
+        .into_iter()
+        .filter(|(event, ..)| event == "disarm_failed")
+        .count();
+    assert_eq!(failed, 1);
+}
+
+#[tokio::test]
+async fn delayed_github_materialization_waits_for_a_later_sweep() {
+    struct Delayed {
+        attempts: AtomicUsize,
+    }
+    #[async_trait]
+    impl DirectMergeExecutor for Delayed {
+        async fn execute(&self, _: &str) -> Result<DirectMergeSuccess> {
+            anyhow::bail!("unused")
+        }
+        async fn disarm(&self, _: &str) -> Result<()> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            Err(super::disarm::MergeStateStillMaterializing.into())
+        }
+    }
+    let (db, _, candidate) = pending_disarm_fixture();
+    let executor = Delayed {
+        attempts: AtomicUsize::new(0),
+    };
+    disarm_stopped_merge(&db, &NoopExecutionPublisher, &candidate, &executor).await;
+    assert!(
+        db.merge_disarm_pending(&candidate.work_item_id, &candidate.pr_url)
+            .unwrap()
+    );
+    assert_eq!(executor.attempts.load(Ordering::SeqCst), 1);
+    disarm_stopped_merge(&db, &NoopExecutionPublisher, &candidate, &executor).await;
+    assert!(
+        !db.merge_disarm_pending(&candidate.work_item_id, &candidate.pr_url)
+            .unwrap()
+    );
+    assert_eq!(executor.attempts.load(Ordering::SeqCst), 2);
 }
 
 /// While the older request's re-arm runs, that request is retired and a

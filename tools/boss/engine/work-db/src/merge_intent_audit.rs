@@ -205,7 +205,8 @@ impl WorkDb {
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Record an observation without altering the request. Consecutive identical
-    /// deferrals are coalesced; separate clicks and attempts are always retained.
+    /// deferrals, dequeues, and disarm failures (same detail) are coalesced;
+    /// separate clicks and attempts are always retained.
     pub fn record_merge_observation(
         &self,
         work_item_id: &str,
@@ -233,11 +234,12 @@ impl WorkDb {
              SELECT id, 'merge_intent',
                 json_object('event', ?2, 'pr_url', pr_url, 'head_sha', COALESCE(?8, pr_head_sha),
                             'surface', ?5), ?4, strftime('%s', 'now'), ?6, ?3, ?7
-             FROM tasks WHERE id = ?1 AND (?2 NOT IN ('deferred', 'dequeued') OR NOT EXISTS (
+             FROM tasks WHERE id = ?1 AND (?2 NOT IN ('deferred', 'dequeued', 'disarm_failed') OR NOT EXISTS (
                 SELECT 1 FROM task_status_audit WHERE id = (
                     SELECT MAX(id) FROM task_status_audit WHERE work_item_id = ?1 AND property = 'merge_intent')
                 AND json_extract(new_value, '$.event') = ?2 AND reason_code = ?3
-                AND json_extract(new_value, '$.head_sha') IS COALESCE(?8, tasks.pr_head_sha)))",
+                AND json_extract(new_value, '$.head_sha') IS COALESCE(?8, tasks.pr_head_sha)
+                AND (?2 != 'disarm_failed' OR IFNULL(detail, '') = IFNULL(?7, ''))))",
             params![work_item_id, event, reason, actor, surface, path, detail, head_sha],
         )?;
         Ok(())

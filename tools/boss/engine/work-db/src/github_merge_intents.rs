@@ -18,8 +18,9 @@ pub struct GithubMergeIntent {
     /// `active` while GitHub has not supplied terminal/dequeue evidence;
     /// `merged`, `closed`, `dequeued`, or `head_advanced` after that
     /// evidence arrives. Engine-side endings are `cancelled` (the request was
-    /// withdrawn), `disarm_pending` (conflict resolution stopped while GitHub
-    /// auto-merge was armed; the poller must turn it off) and
+    /// withdrawn with nothing left armed), `disarm_pending` (the request was
+    /// stopped or cancelled while GitHub still had a queued or automatic
+    /// merge; the poller must withdraw it) and
     /// `conflict_resolution_stopped` (stopped, nothing left armed).
     /// `rearm_failed` marks a request whose auto-merge could not be turned
     /// back on after a predecessor's disarm.
