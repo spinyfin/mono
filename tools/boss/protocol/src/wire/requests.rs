@@ -2340,19 +2340,14 @@ pub enum FrontendRequest {
         idempotency_token: Option<String>,
     },
 
-    /// Boss-tier RPC: ask the macOS app to scroll the kanban to a
-    /// specific work item's card and play a short transient highlight.
-    /// `id` accepts a canonical id (`task_…`, `proj_…`), a product-qualified
-    /// short id (`slug/n`, `slug/T<n>`), or a bare short-id form (`T<n>`).
-    /// Bare short ids resolve only when they are unique across products or
-    /// named by the conversation; they do not fall back to the app's
-    /// currently viewed product or auto-resolve across products by status.
-    /// Idempotent — repeat calls re-pulse without animation overlap. Replies
-    /// with [`FrontendEvent::WorkItemRevealed`] on success,
-    /// [`FrontendEvent::WorkItemRevealAmbiguous`] when a bare short id still
-    /// matches more than one product after chat resolution, or
-    /// [`FrontendEvent::WorkError`] on failure (item not found, item
-    /// deleted, app not running, unknown id format).
+    /// Scroll the macOS kanban to a work item and highlight its card. Repeated
+    /// calls re-pulse without overlapping animations. Accepts canonical ids,
+    /// product-qualified short ids, or bare short ids. Bare ids must be unique
+    /// across products or resolved by the conversation; viewed product and
+    /// item status never break ties. Replies with [`FrontendEvent::WorkItemRevealed`],
+    /// [`FrontendEvent::WorkItemRevealAmbiguous`] for remaining cross-product ties,
+    /// or [`FrontendEvent::WorkError`] for missing/deleted items, an unavailable
+    /// app, or an unknown id format.
     RevealWorkItem {
         id: String,
     },
