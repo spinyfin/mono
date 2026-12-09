@@ -480,6 +480,7 @@ fn availability_fingerprint_tracks_quota_health_countdown_buckets() {
             provider_message: "Usage limit reached".into(),
             until_epoch_s: t0 + 300,
             probing: false,
+            credentials: false,
             reset_reported: true,
         }],
     };

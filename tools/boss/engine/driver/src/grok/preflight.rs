@@ -333,10 +333,14 @@ fn assert_grok_oauth_with_reprobe(
 fn assert_grok_oauth(output: &PreflightOutput) -> anyhow::Result<()> {
     require_success("Grok OAuth", output)?;
     if !output.stdout.contains(GROK_LOGIN_AFFIRMATION) {
-        bail!(
+        return Err(anyhow::Error::new(crate::DriverCredentialsUnavailable::new(
+            "grok",
+            "Grok OAuth is unavailable; `grok models` did not affirm a grok.com login",
+        ))
+        .context(format!(
             "Grok worker preflight failed: Grok OAuth is unavailable; `grok models` did not affirm a grok.com login. {}",
             rendered_output(output)
-        );
+        )));
     }
     Ok(())
 }
@@ -903,8 +907,9 @@ mod tests {
     #[test]
     fn grok_models_silent_success_is_rejected() {
         let output = success("You are not authenticated.\nDefault model: grok-4.6\n");
-        let error = assert_grok_oauth(&output).unwrap_err().to_string();
-        assert!(error.contains("Grok OAuth is unavailable"), "{error}");
+        let error = assert_grok_oauth(&output).unwrap_err();
+        assert!(error.is::<crate::DriverCredentialsUnavailable>());
+        assert!(error.to_string().contains("Grok OAuth is unavailable"), "{error}");
     }
 
     /// Simulates `grok models`: each queued response is optionally paired

@@ -82,12 +82,29 @@ fn owner_exit_codes_name_the_failure_stage_without_secrets() {
         (8, "host credential lock failed or timed out"),
         (1, "credential owner could not refresh or seed private token"),
     ] {
-        let error = owner_failure(std::process::ExitStatus::from_raw(code << 8));
+        let error = owner_failure(std::process::ExitStatus::from_raw(code << 8)).to_string();
         assert!(error.starts_with(ERROR_PREFIX), "{error}");
         assert!(error.contains(needle), "{error}");
         assert!(!error.contains("secret sentinel"), "{error}");
         assert!(!error.contains("refresh_token"), "{error}");
     }
+}
+
+#[test]
+fn sign_in_dialog_is_typed_but_approval_dialogs_are_not_credentials() {
+    use crate::AgentDriver;
+    let driver = crate::AgyDriver::default();
+    let error = driver
+        .credential_failure_for_dialog(crate::agy::SELECT_LOGIN_METHOD)
+        .unwrap();
+    assert_eq!(error.driver, "agy");
+    assert!(error.reason.contains("sign-in"));
+    assert!(driver.credential_failure_for_dialog("Run this command?").is_none());
+    assert!(
+        driver
+            .credential_failure_for_dialog("Do you trust the contents of this project?")
+            .is_none()
+    );
 }
 
 #[test]
@@ -105,7 +122,18 @@ fn bridge_follows_atomic_replacement_and_rejects_missing_empty_or_wrong_store() 
     fs::rename(&replacement, &host).unwrap();
     validate_bridge(&home, Some(&host)).unwrap();
     assert_eq!(fs::read(&bridge).unwrap(), b"dummy refreshed credential");
-    assert!(validate_bridge(&home, Some(&replacement)).is_err());
+    let wrong_store = validate_bridge(&home, Some(&replacement)).unwrap_err();
+    assert!(
+        wrong_store.is::<crate::DriverCredentialsUnavailable>(),
+        "{wrong_store:#}"
+    );
+    fs::remove_file(&bridge).unwrap();
+    let missing_bridge = validate_bridge(&home, Some(&host)).unwrap_err();
+    assert!(
+        missing_bridge.is::<crate::DriverCredentialsUnavailable>(),
+        "{missing_bridge:#}"
+    );
+    symlink(&host, &bridge).unwrap();
     fs::write(&host, b"").unwrap();
     assert!(
         validate_bridge(&home, Some(&host))
@@ -135,7 +163,10 @@ fn probe_requires_success_and_authentication_without_echoing_output() {
     let authenticated = format!("{AUTHENTICATED} keyring\n");
     verify_probe(success, &authenticated).unwrap();
     for (status, log) in [(failed, authenticated.as_str()), (success, "secret sentinel")] {
-        let error = verify_probe(status, log).unwrap_err().to_string();
+        let error = verify_probe(status, log).unwrap_err().context("live posture probe");
+        assert!(error.is::<crate::DriverCredentialsUnavailable>());
+        let error = format!("{error:#}");
+        let error = error.strip_prefix("live posture probe: ").unwrap();
         assert!(error.starts_with(ERROR_PREFIX), "{error}");
         assert!(!error.contains("secret sentinel"));
     }
@@ -186,6 +217,7 @@ fn failed_provisioning_keeps_probe_log_and_fallback_metadata_without_echoing_sec
         let workspace = tmp.path().join("workspace");
         fs::create_dir_all(&workspace).unwrap();
         let error = super::super::home::provision_agy_home(&workspace, "brief", &run).unwrap_err();
+        assert!(error.is::<crate::DriverCredentialsUnavailable>());
         let error = format!("{error:#}");
         assert!(error.contains(ERROR_PREFIX), "{error}");
         assert!(!error.contains("secret sentinel"));

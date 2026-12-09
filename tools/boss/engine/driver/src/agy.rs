@@ -64,6 +64,9 @@ mod turn_end_recovery;
 use progress::AgyProgressSession;
 use transcript::AgyTranscriptSession;
 
+/// Sign-in menu the CLI paints when it has no usable login.
+pub const SELECT_LOGIN_METHOD: &str = "Select login method:";
+
 pub mod probe_capture;
 pub mod probe_isolation;
 /// Manual authenticated probe of the verbs a progression run can execute.
@@ -260,9 +263,14 @@ impl AgentDriver for AgyDriver {
                 "Allow access to this file?".into(),
                 "Do you trust the contents of this project?".into(),
                 "Settings Error".into(),
-                "Select login method:".into(),
+                SELECT_LOGIN_METHOD.into(),
             ],
         })
+    }
+
+    fn credential_failure_for_dialog(&self, marker: &str) -> Option<crate::DriverCredentialsUnavailable> {
+        (marker == SELECT_LOGIN_METHOD)
+            .then(|| crate::DriverCredentialsUnavailable::new("agy", "CLI requested sign-in"))
     }
 
     fn launcher_starting_markers(&self) -> Vec<String> {
@@ -273,7 +281,7 @@ impl AgentDriver for AgyDriver {
             "Accessing workspace:".into(),
             "Do you trust the contents of this project?".into(),
             "You are currently not signed in".into(),
-            "Select login method:".into(),
+            SELECT_LOGIN_METHOD.into(),
             // A settings file the CLI rejects stops here and waits. Listing it
             // keeps the brief held, so the launcher fails the run instead of
             // pasting into a screen that would read it as a menu answer.
@@ -1456,15 +1464,14 @@ mod tests {
             .unwrap_err();
         let text = format!("{error:#}");
         assert!(
-            text.contains("agy credentials missing or invalid in worker home: host login keychain is missing"),
+            text.contains("agy credentials missing or invalid: host login keychain is missing"),
             "{text}"
         );
         assert!(test_environment::fake_agy_starts(&homes).is_empty());
         let plan = driver.spawn_invocation(spawn_request("gemini-4-carbon-high", None, Some(run_id)));
         assert!(plan.command.starts_with("printf"), "{}", plan.command);
         assert!(
-            plan.command
-                .contains("agy credentials missing or invalid in worker home"),
+            plan.command.contains("agy credentials missing or invalid"),
             "{}",
             plan.command
         );
@@ -2014,7 +2021,7 @@ mod tests {
             "Allow access to this file?",
             "Do you trust the contents of this project?",
             "Settings Error",
-            "Select login method:",
+            SELECT_LOGIN_METHOD,
         ] {
             assert!(spec.blocking_dialog_markers.iter().any(|m| m == dialog), "{dialog}");
         }
@@ -2024,7 +2031,7 @@ mod tests {
         for screen in [
             "Do you trust the contents of this project?",
             "Settings Error",
-            "Select login method:",
+            SELECT_LOGIN_METHOD,
         ] {
             assert!(starting.iter().any(|m| m == screen), "{screen}");
         }

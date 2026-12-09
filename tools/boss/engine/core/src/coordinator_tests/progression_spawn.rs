@@ -357,3 +357,61 @@ async fn a_progression_launch_quota_wait_returns_ready_without_pre_start_failure
         f.db.get_execution(&run.id).unwrap()
     );
 }
+
+#[tokio::test]
+async fn a_progression_credential_failure_holds_the_driver_without_charging_retries() {
+    let f = fixture();
+    let (item_id, run) = f.stuck_item_with_progression_run();
+    let before = item_snapshot(&f.db, &item_id);
+    let (coordinator, cube, runner) = f.coordinator(FakeExecutionRunner {
+        fail_credentials: true,
+        ..FakeExecutionRunner::default()
+    });
+
+    coordinator.drain_ready_queue_for_test().await;
+    for _ in 0..3000 {
+        let execution = f.db.get_execution(&run.id).unwrap();
+        if execution.status == ExecutionStatus::Ready && execution.dispatch_wait_reason.is_some() {
+            assert_eq!(execution.pre_start_failure_count, 0);
+            assert_eq!(execution.transient_failure_count, 0);
+            assert!(execution.dispatch_wait_reason.unwrap().contains("credentials"));
+            assert_eq!(item_snapshot(&f.db, &item_id), before);
+            assert!(
+                f.db.list_attention_items(&run.id)
+                    .unwrap()
+                    .iter()
+                    .any(|item| item.kind == "driver_credentials_unavailable")
+            );
+            assert!(f.db.driver_credential_failures().unwrap().contains_key("claude"));
+            assert!(coordinator.pre_start_streaks().active_alerts().is_empty());
+            let scratch = boss_execution_contracts::progression_scratch::scratch_dir_for(&run.id).unwrap();
+            assert!(!scratch.exists(), "teardown removes the scratch directory");
+            assert_no_cube_call(&cube).await;
+            assert_eq!(
+                f.db.claim_execution_for_dispatch(&run.id).unwrap(),
+                boss_work_db::DispatchClaimOutcome::Rejected
+            );
+            assert_eq!(runner.calls.lock().await.len(), 1);
+
+            let generation = f.db.driver_credential_failures().unwrap()["claude"].generation.clone();
+            f.db.clear_driver_credential_failure("claude", &generation).unwrap();
+            let recovered = f.db.get_execution(&run.id).unwrap();
+            assert_eq!(recovered.status, ExecutionStatus::Ready);
+            assert!(recovered.dispatch_not_before.is_none());
+            assert_eq!(recovered.pre_start_failure_count, 0);
+            assert!(
+                f.db.list_attention_items(&run.id)
+                    .unwrap()
+                    .iter()
+                    .all(|item| item.status == "resolved")
+            );
+            return;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    panic!(
+        "progression execution {} never returned to ready after a credential failure: {:?}",
+        run.id,
+        f.db.get_execution(&run.id).unwrap()
+    );
+}

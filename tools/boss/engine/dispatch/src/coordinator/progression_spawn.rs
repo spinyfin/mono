@@ -269,6 +269,43 @@ impl ExecutionCoordinator {
                     )
                     .await;
             }
+            Err(err)
+                if self.credential_failure_to_defer(&err).is_some()
+                    && self.persist_credential_hold(&execution.id, &err) =>
+            {
+                let failure = err
+                    .downcast_ref::<boss_work_db::DriverCredentialsUnavailable>()
+                    .unwrap();
+                tracing::error!(
+                    execution_id = %execution.id,
+                    work_item_id = %execution.work_item_id,
+                    run_id = %run.id,
+                    error = %format!("{err:#}"),
+                    "progression driver credentials unavailable; sign in on the host; preserving item retries"
+                );
+                self.dispatch_events
+                    .emit(
+                        DispatchEvent::new(Stage::SpawnFailed, DispatchOutcome::Error, &execution.id)
+                            .with_work_item(&execution.work_item_id)
+                            .with_worker(&worker_id)
+                            .with_error(&err)
+                            .with_details(serde_json::json!({
+                                "class": "driver_credentials_unavailable",
+                                "driver": failure.driver,
+                                "run_id": run.id,
+                            })),
+                    )
+                    .await;
+                self.lifecycle
+                    .teardown_driver_workspace(&execution.id, Some(scratch.as_path()), TeardownReason::SpawnFailed)
+                    .await;
+                if let Err(error) = self.work_db.defer_credential_launch(&execution.id, &failure.driver) {
+                    tracing::error!(
+                        ?error,
+                        "could not requeue progression launch after driver credential failure"
+                    );
+                }
+            }
             Err(err) if err.is::<boss_work_db::DriverAllocationWait>() => {
                 let wait = err.downcast_ref::<boss_work_db::DriverAllocationWait>().unwrap();
                 tracing::info!(
