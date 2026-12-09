@@ -25,11 +25,12 @@ pub(crate) fn claim_execution_in_tx(
     // Provider holds must survive explicit claim requests too. Other backoff
     // sources retain their existing scheduler-level admission policy.
     let updated = conn.execute(
-        "UPDATE work_executions SET status = 'claimed' WHERE id = ?1 AND status = 'ready' AND (COALESCE(dispatch_not_before_source, '') NOT IN (?2, ?3) OR dispatch_not_before IS NULL OR CAST(dispatch_not_before AS INTEGER) <= CAST(strftime('%s','now') AS INTEGER)) AND NOT EXISTS (SELECT 1 FROM pr_review_batch_members m JOIN pr_review_batches b ON b.id = m.batch_id WHERE m.execution_id = work_executions.id AND b.quota_parked_reason IS NOT NULL)",
+        "UPDATE work_executions SET status = 'claimed' WHERE id = ?1 AND status = 'ready' AND (COALESCE(dispatch_not_before_source, '') NOT IN (?2, ?3, ?4) OR dispatch_not_before IS NULL OR CAST(dispatch_not_before AS INTEGER) <= CAST(strftime('%s','now') AS INTEGER)) AND NOT EXISTS (SELECT 1 FROM pr_review_batch_members m JOIN pr_review_batches b ON b.id = m.batch_id WHERE m.execution_id = work_executions.id AND b.quota_parked_reason IS NOT NULL)",
         params![
             execution_id,
             boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_QUOTA,
             boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT,
+            boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION,
         ],
     )?;
     if updated > 0 {

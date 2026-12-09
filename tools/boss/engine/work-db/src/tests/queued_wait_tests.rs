@@ -639,6 +639,27 @@ fn every_waiting_state_yields_a_named_reason() {
         covered.insert(code.to_owned());
     }
 
+    // A driver CLI refusing admission is its own cause, labelled with the
+    // refusal. The wait is built directly: detection lives in the producer.
+    {
+        let admission_db = self::db();
+        let product = create_test_product(&admission_db);
+        let (task, execution) = ready_chore(&admission_db, &product.id, "cli admission hold");
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        let wait = crate::DriverAllocationWait::cli_admission(vec!["claude".to_owned()], "sign-in required", now);
+        admission_db.park_driver_allocation(&execution.id, &wait).unwrap();
+        let runtime = wait_of(&admission_db, &product.id, &task.id);
+        assert_eq!(
+            runtime.dispatch_wait_reason.as_deref(),
+            Some(DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION)
+        );
+        assert_eq!(
+            runtime.dispatch_wait_label.as_deref(),
+            Some("Waiting for claude CLI admission: sign-in required")
+        );
+        covered.insert(DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION.to_owned());
+    }
+
     // Every reason in the vocabulary is reachable from a state above, so a
     // reason cannot be added without a state that produces it.
     covered.extend(review_states_use_admission_and_current_head_evidence_on_every_surface());

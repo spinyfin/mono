@@ -30,13 +30,12 @@ use boss_engine_storage_values::dispatch_wait::{
     DISPATCH_WAIT_REASON_AWAITING_PARENT_PR, DISPATCH_WAIT_REASON_AWAITING_REDISPATCH,
     DISPATCH_WAIT_REASON_AWAITING_REVIEW, DISPATCH_WAIT_REASON_CONFLICT_DEFERRED, DISPATCH_WAIT_REASON_DEFERRED,
     DISPATCH_WAIT_REASON_DELIBERATE_PARK, DISPATCH_WAIT_REASON_DISPATCH_FAILED, DISPATCH_WAIT_REASON_DISPATCH_PAUSED,
-    DISPATCH_WAIT_REASON_DRIVER_QUOTA, DISPATCH_WAIT_REASON_FOCUS_MODE, DISPATCH_WAIT_REASON_HUMAN_DRIVEN,
-    DISPATCH_WAIT_REASON_HUMAN_REVIEW, DISPATCH_WAIT_REASON_PARKED, DISPATCH_WAIT_REASON_PR_OPEN,
-    DISPATCH_WAIT_REASON_RECOVERY_ATTENTION, DISPATCH_WAIT_REASON_REPO_UNRESOLVED, DISPATCH_WAIT_REASON_REVIEW_BATCH,
-    DISPATCH_WAIT_REASON_REVIEW_COMPLETE, DISPATCH_WAIT_REASON_REVIEW_RESERVATION,
-    DISPATCH_WAIT_REASON_REVISION_PENDING, DISPATCH_WAIT_REASON_RUN_ENDED, DISPATCH_WAIT_REASON_UNCLASSIFIED,
-    DISPATCH_WAIT_REASON_WORKSPACE_POSITIONING_REFUSED, ReviewHeadReview, review_head_wait_label,
-    review_reservation_wait_label,
+    DISPATCH_WAIT_REASON_FOCUS_MODE, DISPATCH_WAIT_REASON_HUMAN_DRIVEN, DISPATCH_WAIT_REASON_HUMAN_REVIEW,
+    DISPATCH_WAIT_REASON_PARKED, DISPATCH_WAIT_REASON_PR_OPEN, DISPATCH_WAIT_REASON_RECOVERY_ATTENTION,
+    DISPATCH_WAIT_REASON_REPO_UNRESOLVED, DISPATCH_WAIT_REASON_REVIEW_BATCH, DISPATCH_WAIT_REASON_REVIEW_COMPLETE,
+    DISPATCH_WAIT_REASON_REVIEW_RESERVATION, DISPATCH_WAIT_REASON_REVISION_PENDING, DISPATCH_WAIT_REASON_RUN_ENDED,
+    DISPATCH_WAIT_REASON_UNCLASSIFIED, DISPATCH_WAIT_REASON_WORKSPACE_POSITIONING_REFUSED, ReviewHeadReview,
+    review_head_wait_label, review_reservation_wait_label,
 };
 
 /// An item to classify: its row and the status of its most recent execution.
@@ -947,7 +946,13 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
         if let Some(reason) = live.quota_parked_reason.as_deref()
             && live.status == "ready"
         {
-            name_composed(waits, task, DISPATCH_WAIT_REASON_DRIVER_QUOTA, reason.to_owned(), true);
+            name_composed(
+                waits,
+                task,
+                super::review_batch_quota::parked_wait_code(reason),
+                reason.to_owned(),
+                true,
+            );
             return false;
         }
         let ci = owner_ci
@@ -979,7 +984,13 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
             return true;
         };
         if let Some(reason) = parked_reason.as_deref() {
-            name_composed(waits, task, DISPATCH_WAIT_REASON_DRIVER_QUOTA, reason.to_owned(), true);
+            name_composed(
+                waits,
+                task,
+                super::review_batch_quota::parked_wait_code(reason),
+                reason.to_owned(),
+                true,
+            );
             return false;
         }
         let ci = owner_ci

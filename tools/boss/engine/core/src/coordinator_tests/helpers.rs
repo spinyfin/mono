@@ -762,6 +762,7 @@ impl ExecutionRunner for FakeExecutionRunner {
                 drivers: vec!["claude".to_owned()],
                 until_epoch_s: boss_engine_utils::epoch_time::now_epoch_secs() + 3600,
                 split: None,
+                admission: None,
             }));
         }
         if self.fail {

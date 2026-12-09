@@ -80,6 +80,11 @@ pub const DISPATCH_WAIT_REASON_NOT_BEFORE: &str = "not_before";
 
 /// Provider quota reset gates dispatch without consuming a retry.
 pub const DISPATCH_WAIT_REASON_DRIVER_QUOTA: &str = "driver_quota";
+/// A driver's CLI refused admission (an unsupported or unusable CLI build), so
+/// every driver the item may use is held. Independent of
+/// [`DISPATCH_WAIT_REASON_DRIVER_QUOTA`]: it clears when the CLI is admitted
+/// again, not at a quota reset time.
+pub const DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION: &str = "driver_cli_admission";
 /// A brief provider throttle keeps the same deterministic driver allocation.
 pub const DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT: &str = "provider_rate_limit";
 /// The row is `ready` behind a `dispatch_not_before` stamped after a
@@ -189,6 +194,10 @@ pub use boss_protocol::DISPATCH_WAIT_REASON_UNCLASSIFIED;
 /// reach a card as a bare identifier.
 pub const DISPATCH_WAIT_REASON_CODES: &[(&str, &str)] = &[
     (DISPATCH_WAIT_REASON_DRIVER_QUOTA, "Waiting for driver quota reset"),
+    (
+        DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION,
+        "Waiting for driver CLI admission",
+    ),
     (
         DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT,
         "Waiting for provider rate limit",

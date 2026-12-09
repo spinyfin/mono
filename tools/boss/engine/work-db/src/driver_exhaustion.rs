@@ -2,7 +2,9 @@
 use super::*;
 use std::collections::BTreeMap;
 
-use boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_QUOTA;
+use boss_engine_storage_values::dispatch_wait::{
+    DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION, DISPATCH_WAIT_REASON_DRIVER_QUOTA,
+};
 
 /// Unknown resets are retried after fifteen minutes, never disabled indefinitely.
 pub const DRIVER_REPROBE_SECS: i64 = 15 * 60;
@@ -112,6 +114,67 @@ pub struct DriverAllocationWait {
     pub until_epoch_s: i64,
     pub split: Option<boss_protocol::DriverTrafficSplit>,
     pub credentials: bool,
+    /// Drivers whose CLI refused admission, with the cause. Independent of
+    /// provider quota: `None` is a pure quota wait; when it covers every driver
+    /// the wait is admission-only; otherwise it is mixed.
+    pub admission: Option<CliAdmissionHold>,
+}
+
+/// Drivers held because their CLI refused admission, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliAdmissionHold {
+    pub drivers: Vec<String>,
+    pub refusal: String,
+}
+
+/// How long an admission-only wait is parked before dispatch rechecks it.
+pub const CLI_ADMISSION_RETRY_SECS: i64 = 60;
+
+impl DriverAllocationWait {
+    /// A wait where every driver is held by CLI admission and none by quota.
+    /// `until_epoch_s` is a recheck time, not a provider reset.
+    pub fn cli_admission(drivers: Vec<String>, refusal: impl Into<String>, now: i64) -> Self {
+        Self {
+            admission: Some(CliAdmissionHold {
+                drivers: drivers.clone(),
+                refusal: refusal.into(),
+            }),
+            drivers,
+            until_epoch_s: now.saturating_add(CLI_ADMISSION_RETRY_SECS),
+            split: None,
+            credentials: false,
+        }
+    }
+
+    fn is_admission_driver(&self, driver: &str) -> bool {
+        self.admission
+            .as_ref()
+            .is_some_and(|hold| hold.drivers.iter().any(|d| d == driver))
+    }
+
+    /// Drivers of this wait that are held by quota (not by CLI admission).
+    pub fn quota_drivers(&self) -> Vec<&str> {
+        self.drivers
+            .iter()
+            .map(String::as_str)
+            .filter(|d| !self.is_admission_driver(d))
+            .collect()
+    }
+
+    /// The reason a parked execution carries for this wait.
+    pub fn wait_source(&self) -> &'static str {
+        if self.admission.is_some() {
+            DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION
+        } else {
+            DISPATCH_WAIT_REASON_DRIVER_QUOTA
+        }
+    }
+
+    /// An admission-only deadline is a recheck time recomputed on every
+    /// evaluation, so persisting it must not follow the clock.
+    pub fn deadline_rolls(&self) -> bool {
+        self.admission.is_some() && self.quota_drivers().is_empty()
+    }
 }
 impl std::fmt::Display for DriverAllocationWait {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -122,12 +185,26 @@ impl std::fmt::Display for DriverAllocationWait {
                 self.drivers.join(", ")
             );
         }
-        write!(
-            f,
-            "Waiting for {} quota reset at {}",
-            self.drivers.join(", "),
-            boss_engine_utils::iso8601::format_epoch_iso8601(self.until_epoch_s)
-        )
+        let quota = self.quota_drivers();
+        let reset = boss_engine_utils::iso8601::format_epoch_iso8601(self.until_epoch_s);
+        match &self.admission {
+            None => write!(f, "Waiting for {} quota reset at {reset}", self.drivers.join(", ")),
+            Some(hold) if quota.is_empty() => {
+                write!(
+                    f,
+                    "Waiting for {} CLI admission: {}",
+                    hold.drivers.join(", "),
+                    hold.refusal
+                )
+            }
+            Some(hold) => write!(
+                f,
+                "Waiting for {} quota reset at {reset} and {} CLI admission: {}",
+                quota.join(", "),
+                hold.drivers.join(", "),
+                hold.refusal
+            ),
+        }
     }
 }
 impl std::error::Error for DriverAllocationWait {}
@@ -421,6 +498,7 @@ pub(crate) fn available_drivers<'a>(
             credentials: drivers
                 .iter()
                 .any(|driver| credentials.contains_key(super::driver_credentials::credential_owner(driver))),
+            admission: None,
             until_epoch_s: drivers
                 .iter()
                 .filter_map(|d| {
@@ -462,6 +540,7 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
             credentials: drivers
                 .iter()
                 .any(|driver| credentials.contains_key(super::driver_credentials::credential_owner(driver))),
+            admission: None,
             until_epoch_s: drivers
                 .iter()
                 .filter_map(|d| {
@@ -753,18 +832,46 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
     })
 }
 
-pub(crate) fn park_allocation(conn: &Connection, id: &str, wait: &DriverAllocationWait) -> Result<()> {
+/// Park `id` on `wait`. Returns whether the row changed: re-parking the same
+/// wait is a no-op, and an admission-only recheck deadline already in the
+/// future is kept rather than rolled forward, so a repeated evaluation neither
+/// writes nor needs an event.
+pub(crate) fn park_allocation(conn: &Connection, id: &str, wait: &DriverAllocationWait) -> Result<bool> {
+    let source = wait.wait_source();
+    let label = wait.to_string();
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let (status, current_source, current_until, current_label): (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = conn.query_row(
+        "SELECT status, dispatch_not_before_source, dispatch_not_before, dispatch_wait_reason
+             FROM work_executions WHERE id=?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    let mut until = wait.until_epoch_s.to_string();
+    if wait.deadline_rolls()
+        && current_source.as_deref() == Some(source)
+        && let Some(existing) = current_until.as_deref()
+        && existing.parse::<i64>().is_ok_and(|e| e > now)
+    {
+        until = existing.to_owned();
+    }
+    if status != "claimed"
+        && current_source.as_deref() == Some(source)
+        && current_until.as_deref() == Some(until.as_str())
+        && current_label.as_deref() == Some(label.as_str())
+    {
+        return Ok(false);
+    }
     conn.execute(
         "UPDATE work_executions SET status=CASE WHEN status='claimed' THEN 'ready' ELSE status END,
         dispatch_not_before=?2, dispatch_not_before_source=?4, dispatch_wait_reason=?3 WHERE id=?1",
-        params![
-            id,
-            wait.until_epoch_s.to_string(),
-            wait.to_string(),
-            DISPATCH_WAIT_REASON_DRIVER_QUOTA
-        ],
+        params![id, until, label, source],
     )?;
-    Ok(())
+    Ok(true)
 }
 fn apply_quota_windows<'a>(
     entries: &mut BTreeMap<String, DriverExhaustion>,
@@ -1032,18 +1139,19 @@ impl WorkDb {
     }
     pub fn park_driver_allocation(&self, execution_id: &str, wait: &DriverAllocationWait) -> Result<()> {
         let conn = self.connect()?;
-        park_allocation(&conn, execution_id, wait)
+        park_allocation(&conn, execution_id, wait).map(|_| ())
     }
 }
 
-/// Only quota-owned ready rows may lose their deadline. Reuse allocation so
+/// Only quota- or admission-owned ready rows may lose their deadline. A mixed
+/// wait is released as soon as either cause clears and allocation succeeds. Reuse allocation so
 /// explicit pins, pool drivers, capability gates and the split remain authoritative.
 pub(crate) fn refresh_quota_waiters(conn: &Connection, pending: &mut PendingEvents) -> Result<()> {
     let ids = {
         let mut stmt = conn.prepare(
             "SELECT id FROM work_executions
              WHERE status='ready'
-               AND dispatch_not_before_source=?1
+               AND dispatch_not_before_source IN (?1, ?2)
                AND NOT EXISTS (
                    SELECT 1 FROM pr_review_batch_members m
                    JOIN pr_review_batches b ON b.id = m.batch_id
@@ -1051,8 +1159,14 @@ pub(crate) fn refresh_quota_waiters(conn: &Connection, pending: &mut PendingEven
                      AND b.quota_parked_reason IS NOT NULL
                )",
         )?;
-        stmt.query_map([DISPATCH_WAIT_REASON_DRIVER_QUOTA], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
+        stmt.query_map(
+            [
+                DISPATCH_WAIT_REASON_DRIVER_QUOTA,
+                DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION,
+            ],
+            |r| r.get::<_, String>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?
     };
     for id in ids {
         match super::driver_allocation::dispatch::refresh_execution_driver_decision_conn(conn, &id) {

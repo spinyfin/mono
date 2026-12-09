@@ -210,6 +210,7 @@ impl WorkDb {
             until_epoch_s: boss_engine_utils::epoch_time::now_epoch_secs(),
             split: None,
             credentials: true,
+            admission: None,
         };
         self.defer_provider_launch(execution_id, &wait)?;
         match self.refresh_execution_driver_decision(execution_id) {
