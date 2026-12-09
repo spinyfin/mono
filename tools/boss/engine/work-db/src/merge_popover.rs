@@ -459,6 +459,7 @@ fn ended_intent_with_in_flight_revision(task: &Task, intent: &MergeIntent) -> Me
             .unwrap_or("Check the pull request, then request the merge again.")
     };
     MergePopoverStatus {
+        repair_review: None,
         summary: "Merge: request ended".into(),
         detail: format!("{cause}\n{work}. {action}"),
         tone: "progress".into(),
