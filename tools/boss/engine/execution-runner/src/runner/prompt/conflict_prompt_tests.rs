@@ -226,7 +226,7 @@ fn every_worker_kind_and_driver_teaches_effort_proposals_without_retired_markers
                     .boss_event_path(std::path::PathBuf::from("/tmp/boss-event"))
                     .execution_kind(kind.as_str())
                     .worker_kind(crate::worker_setup::worker_kind_for_execution(&kind))
-                    .worker_signal_proposals_seam_enabled(seam)
+                    .run_done_proposals_seam_enabled(seam)
                     .build();
                 let boss = crate::worker_setup::worker_boss_invocation(slug, &setup.worker_kind);
                 let rules = crate::worker_setup::render_claude_md_with_invocation(
