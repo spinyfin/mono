@@ -82,6 +82,7 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
     case experimentsSol = "experiments-sol"
     /// Experiments tab with a fixture snapshot of mixed better/worse deltas.
     case experimentsDeltaColors = "experiments-delta-colors"
+    /// Experiments tab before the first comparison has arrived (loading state, no snapshot).
     case experimentsLoading = "experiments-loading"
     /// Top runs tab with the first row selected and its run inspector open.
     case topRuns = "top-runs"

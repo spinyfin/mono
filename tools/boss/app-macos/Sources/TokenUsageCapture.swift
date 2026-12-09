@@ -4,7 +4,7 @@ import SwiftUI
 /// Capture the Token Usage window after the isolated app's cold connection.
 /// Requires `--capture-to`, `--capture-token-usage`, and an isolated socket.
 /// Optional `--capture-token-usage-scene=tree|grouped|end-reason|capture-boundary|inspector|
-/// by-arm|arm-then-stage|no-experiments|
+/// by-arm|arm-then-stage|no-experiments|experiments-loading|
 /// over-time|over-time-grouped|over-time-by-kind|over-time-by-arm|over-time-all|over-time-hover|
 /// over-time-agy-3p|
 /// experiments|experiments-registry|experiments-per-driver|experiments-sol|experiments-delta-colors|top-runs|credit-row|work-item-cost`

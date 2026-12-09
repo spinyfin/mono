@@ -33,7 +33,7 @@ struct TokenUsageExperimentsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     if loading {
-                        ProgressView("Updating comparison… Previous results are shown below.")
+                        ProgressView("Updating comparison…")
                             .font(.callout)
                     }
                     headerCard(snapshot)

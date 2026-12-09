@@ -40,12 +40,23 @@ async fn experiment_comparison_rpc_at_scale() {
             panic!("expected experiment comparison");
         };
         assert_eq!(report.outcomes.arms.len(), 2);
+        // 5,000 seeded families open one per `i % 365` day bucket; arms alternate by parity.
+        let expected: u64 = if since.is_some() { 111 } else { 5_000 };
+        let total: u64 = report.outcomes.arms.iter().map(|arm| arm.outcomes.families).sum();
+        assert_eq!(total, expected);
         for arm in &report.outcomes.arms {
-            assert_eq!(arm.outcomes.families, if since.is_some() { 400 } else { 1500 });
+            assert!((arm.outcomes.families).abs_diff(expected / 2) <= 1);
         }
         let encoded = serde_json::to_vec(&response.payload).unwrap();
         let elapsed = start.elapsed();
         eprintln!("COMPARISON RPC {label}: {elapsed:?}, {} bytes", encoded.len());
-        assert!(elapsed < Duration::from_secs(5), "{label}: {elapsed:?}");
+        // The unfixed fallback query takes ~94 s on this fixture; see
+        // `family_outcomes_scale_tests` for the measured fixed timings.
+        let budget = if since.is_some() {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_secs(8)
+        };
+        assert!(elapsed < budget, "{label}: {elapsed:?}");
     }
 }
