@@ -76,8 +76,8 @@ fn review_request_forces_the_typed_tool_schema() {
 
 #[tokio::test]
 async fn pure_rebase_compares_each_pr_patch_and_does_not_review_main_changes() {
-    let comparison = RangeDiff {
-        before: source::parse_diff(
+    let comparison = RangeDiff::new(
+        source::parse_diff(
             &diff(
                 "old-main",
                 "@@ -1,3 +1,3 @@ fn feature\n old context\n-old\n+approved\n more",
@@ -85,7 +85,7 @@ async fn pure_rebase_compares_each_pr_patch_and_does_not_review_main_changes() {
             "approved",
         )
         .unwrap(),
-        after: source::parse_diff(
+        source::parse_diff(
             &diff(
                 "new-main",
                 "@@ -100,3 +100,3 @@ fn moved\n new context\n-old\n+approved\n later",
@@ -93,7 +93,7 @@ async fn pure_rebase_compares_each_pr_patch_and_does_not_review_main_changes() {
             "rebased",
         )
         .unwrap(),
-    };
+    );
     let model = reviewer("needs_review", "must not be called", &["src/feature.rs"]);
     assert!(matches!(
         assess_comparison(&comparison, &model).await.unwrap(),
@@ -136,10 +136,10 @@ async fn lockfile_only_regeneration_does_not_need_review() {
             ("Cargo.lock", "@@ -8 +8 @@\n-regenerated-a\n+regenerated-b"),
         ],
     );
-    let comparison = RangeDiff {
-        before: source::parse_diff(&before, "approved").unwrap(),
-        after: source::parse_diff(&after, "rebased").unwrap(),
-    };
+    let comparison = RangeDiff::new(
+        source::parse_diff(&before, "approved").unwrap(),
+        source::parse_diff(&after, "rebased").unwrap(),
+    );
     let model = reviewer("needs_review", "must not be called", &["src/feature.rs"]);
     assert!(matches!(
         assess_comparison(&comparison, &model).await.unwrap(),
@@ -150,8 +150,8 @@ async fn lockfile_only_regeneration_does_not_need_review() {
 
 #[tokio::test]
 async fn authored_line_change_needs_review_and_names_the_files() {
-    let comparison = RangeDiff {
-        before: source::parse_diff(
+    let comparison = RangeDiff::new(
+        source::parse_diff(
             &files_diff(
                 "base",
                 &[
@@ -162,7 +162,7 @@ async fn authored_line_change_needs_review_and_names_the_files() {
             "approved",
         )
         .unwrap(),
-        after: source::parse_diff(
+        source::parse_diff(
             &files_diff(
                 "new-base",
                 &[
@@ -173,7 +173,7 @@ async fn authored_line_change_needs_review_and_names_the_files() {
             "repaired",
         )
         .unwrap(),
-    };
+    );
     let model = reviewer(
         "needs_review",
         "Enrolls every driver instead of only the approved drivers.",
@@ -211,10 +211,10 @@ async fn comparison_failure_needs_review_and_says_why() {
 #[tokio::test]
 async fn structural_reconciliation_reviews_both_actual_pr_patches() {
     let fixture: serde_json::Value = serde_json::from_str(include_str!("fixtures/experiment_focus.json")).unwrap();
-    let comparison = RangeDiff {
-        before: source::parse_diff(&fixture["before"], "e2544cf").unwrap(),
-        after: source::parse_diff(&fixture["after"], "7503502").unwrap(),
-    };
+    let comparison = RangeDiff::new(
+        source::parse_diff(&fixture["before"], "e2544cf").unwrap(),
+        source::parse_diff(&fixture["after"], "7503502").unwrap(),
+    );
     assert_ne!(comparison.before.merge_base, comparison.after.merge_base);
     assert_ne!(comparison.before.files, comparison.after.files);
     let model = reviewer(
@@ -252,14 +252,14 @@ async fn structural_reconciliation_reviews_both_actual_pr_patches() {
 
 #[tokio::test]
 async fn changed_behavior_returns_files_and_plain_explanation() {
-    let comparison = RangeDiff {
-        before: source::parse_diff(&diff("base", "@@ -1 +1 @@\n-old\n+filter(driver)"), "approved").unwrap(),
-        after: source::parse_diff(
+    let comparison = RangeDiff::new(
+        source::parse_diff(&diff("base", "@@ -1 +1 @@\n-old\n+filter(driver)"), "approved").unwrap(),
+        source::parse_diff(
             &diff("new-base", "@@ -1 +1 @@\n-old\n+enroll_every_driver()"),
             "repaired",
         )
         .unwrap(),
-    };
+    );
     let model = reviewer_with_differences(
         "needs_review",
         "The conflict-fix result enrolls every driver instead of only the drivers the original PR change enrolled.",
@@ -294,10 +294,10 @@ Files:
 
 #[tokio::test]
 async fn incomplete_or_invalid_model_output_needs_review() {
-    let comparison = RangeDiff {
-        before: source::parse_diff(&diff("base", "@@ -1 +1 @@\n-old\n+approved"), "approved").unwrap(),
-        after: source::parse_diff(&diff("new-base", "@@ -1 +1 @@\n-old\n+repaired"), "repaired").unwrap(),
-    };
+    let comparison = RangeDiff::new(
+        source::parse_diff(&diff("base", "@@ -1 +1 @@\n-old\n+approved"), "approved").unwrap(),
+        source::parse_diff(&diff("new-base", "@@ -1 +1 @@\n-old\n+repaired"), "repaired").unwrap(),
+    );
     let model = Reviewer {
         outcome: StructuredCallOutcome::InvalidOutput("model did not call the emit_repair_review tool".into()),
         prompts: Mutex::new(vec![]),
@@ -363,10 +363,10 @@ async fn incomplete_or_invalid_model_output_needs_review() {
 #[tokio::test]
 async fn comparison_size_boundary_preserves_complete_patches_and_fails_closed() {
     for size in [MAX_COMPARISON_BYTES - 1, MAX_COMPARISON_BYTES, MAX_COMPARISON_BYTES + 1] {
-        let mut comparison = RangeDiff {
-            before: source::parse_diff(&diff("base", "@@ -1 +1 @@\n-old\n+approved"), "approved").unwrap(),
-            after: source::parse_diff(&diff("new-base", "@@ -1 +1 @@\n-old\n+repaired"), "repaired").unwrap(),
-        };
+        let mut comparison = RangeDiff::new(
+            source::parse_diff(&diff("base", "@@ -1 +1 @@\n-old\n+approved"), "approved").unwrap(),
+            source::parse_diff(&diff("new-base", "@@ -1 +1 @@\n-old\n+repaired"), "repaired").unwrap(),
+        );
         let overhead = serde_json::to_string(&comparison).unwrap().len();
         comparison.after.files[0].patch.push_str(&"x".repeat(size - overhead));
         let serialized = serde_json::to_string(&comparison).unwrap();
@@ -386,10 +386,10 @@ async fn comparison_size_boundary_preserves_complete_patches_and_fails_closed() 
 
 #[tokio::test]
 async fn transient_model_failure_is_not_a_review_verdict() {
-    let comparison = RangeDiff {
-        before: source::parse_diff(&diff("base", "@@ -1 +1 @@\n-old\n+approved"), "approved").unwrap(),
-        after: source::parse_diff(&diff("new-base", "@@ -1 +1 @@\n-old\n+repaired"), "repaired").unwrap(),
-    };
+    let comparison = RangeDiff::new(
+        source::parse_diff(&diff("base", "@@ -1 +1 @@\n-old\n+approved"), "approved").unwrap(),
+        source::parse_diff(&diff("new-base", "@@ -1 +1 @@\n-old\n+repaired"), "repaired").unwrap(),
+    );
     let model = Reviewer {
         outcome: StructuredCallOutcome::Transport("timeout".into()),
         prompts: Mutex::new(vec![]),
@@ -586,10 +586,10 @@ fn source_failures_preserve_retryability_through_review_mapping() {
 
 #[tokio::test]
 async fn claude_errors_preserve_retryability_through_review_mapping() {
-    let comparison = RangeDiff {
-        before: source::parse_diff(&diff("base", "@@ -1 +1 @@\n-old\n+approved"), "approved").unwrap(),
-        after: source::parse_diff(&diff("base", "@@ -1 +1 @@\n-old\n+repaired"), "repaired").unwrap(),
-    };
+    let comparison = RangeDiff::new(
+        source::parse_diff(&diff("base", "@@ -1 +1 @@\n-old\n+approved"), "approved").unwrap(),
+        source::parse_diff(&diff("base", "@@ -1 +1 @@\n-old\n+repaired"), "repaired").unwrap(),
+    );
     for (outcome, transient) in [
         (
             StructuredCallOutcome::InvalidOutput("invalid response JSON".into()),
@@ -718,10 +718,10 @@ async fn patchless_renames_require_review_even_with_matching_blob_identity() {
         before["files"][0]["sha"] = json!("approved-blob");
         let mut after = before.clone();
         after["files"][0]["sha"] = json!(repaired_sha);
-        let comparison = RangeDiff {
-            before: source::parse_diff(&before, "approved").unwrap(),
-            after: source::parse_diff(&after, "repaired").unwrap(),
-        };
+        let comparison = RangeDiff::new(
+            source::parse_diff(&before, "approved").unwrap(),
+            source::parse_diff(&after, "repaired").unwrap(),
+        );
         let model = reviewer("equivalent", "must not be called", &["src/feature.rs"]);
         assert!(matches!(
             assess_comparison(&comparison, &model).await.unwrap(),
@@ -751,10 +751,10 @@ async fn needs_review_uses_all_authored_changes_despite_model_file_selection() {
     for file in after["files"].as_array_mut().unwrap().iter_mut().take(2) {
         file["patch"] = json!("@@ -1 +1 @@\n-old\n+changed");
     }
-    let comparison = RangeDiff {
-        before: source::parse_diff(&before, "approved").unwrap(),
-        after: source::parse_diff(&after, "repaired").unwrap(),
-    };
+    let comparison = RangeDiff::new(
+        source::parse_diff(&before, "approved").unwrap(),
+        source::parse_diff(&after, "repaired").unwrap(),
+    );
     for selection in ["src/unchanged.rs", "Cargo.lock", "src/first.rs"] {
         let model = reviewer_with_differences(
             "needs_review",

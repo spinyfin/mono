@@ -13,6 +13,7 @@ rust_library(
     visibility = ["//tools/boss/engine/core:__pkg__"],
     deps = [
         "//tools/boss/claude_client",
+        "//tools/boss/engine/deterministic-resolvers",
         "//tools/boss/engine/structured-call",
         "//tools/boss/engine/unified-patch",
         "//tools/boss/engine/utility-model",
@@ -23,8 +24,9 @@ rust_library(
 rust_test(
     name = "merge-intent-review_test",
     size = "small",
+    srcs = glob(["src/**/*.rs"]),
     compile_data = glob(["src/fixtures/**"]),
-    crate = ":merge-intent-review",
+    crate_root = "src/lib.rs",
     edition = "2024",
     proc_macro_deps = all_crate_deps(
         proc_macro = True,
@@ -32,6 +34,8 @@ rust_test(
     ),
     deps = [
         "//tools/boss/claude_client",
+        "//tools/boss/command-runner",
+        "//tools/boss/engine/deterministic-resolvers:deterministic_resolvers_test_support",
         "//tools/boss/engine/structured-call",
         "//tools/boss/engine/unified-patch",
         "//tools/boss/engine/utility-model",

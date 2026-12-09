@@ -56,6 +56,33 @@ impl Default for CargoLockResolver {
     }
 }
 
+const BAZEL_CARGO_ARGS: &[&str] = &[
+    "run",
+    "@rules_rust//tools/upstream_wrapper:cargo",
+    "--",
+    "update",
+    "--workspace",
+];
+const PLAIN_CARGO_ARGS: &[&str] = &["update", "--workspace"];
+
+fn uses_bazel_rules_rust(workspace_path: &Path, lock_path: &Path) -> bool {
+    let mut current = lock_path.parent();
+    while let Some(dir) = current {
+        for marker in ["MODULE.bazel", "WORKSPACE.bazel", "WORKSPACE"] {
+            if let Ok(contents) = std::fs::read_to_string(dir.join(marker))
+                && contents.contains("rules_rust")
+            {
+                return true;
+            }
+        }
+        if dir == workspace_path {
+            break;
+        }
+        current = dir.parent();
+    }
+    false
+}
+
 #[async_trait]
 impl DeterministicResolver for CargoLockResolver {
     fn class(&self) -> ConflictClass {
@@ -67,13 +94,19 @@ impl DeterministicResolver for CargoLockResolver {
     }
 
     async fn resolve(&self, workspace_path: &Path, file: &ConflictedFile) -> ResolveOutcome {
+        let lock_path = workspace_path.join(&file.path);
+        let (program, args) = if uses_bazel_rules_rust(workspace_path, &lock_path) {
+            ("bazel", BAZEL_CARGO_ARGS)
+        } else {
+            ("cargo", PLAIN_CARGO_ARGS)
+        };
         regenerate_lockfile(
             self.runner.as_ref(),
             workspace_path,
             file,
             "Cargo.toml",
-            "cargo",
-            &["update", "--workspace"],
+            program,
+            args,
             self.base_revision.as_deref(),
         )
         .await
@@ -118,6 +151,37 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "cargo");
         assert_eq!(calls[0].1, vec!["update".to_owned(), "--workspace".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn resolve_uses_bazel_hermetic_cargo_when_workspace_declares_rules_rust() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("MODULE.bazel"),
+            "rules_rust = use_extension(\"@rules_rs//rs:rules_rust.bzl\", \"rules_rust\")\nuse_repo(rules_rust, \"rules_rust\")\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+
+        let runner = Arc::new(FakeCommandRunner::success_writing_file("Cargo.lock", "[[package]]\n"));
+        let resolver = CargoLockResolver::with_runner(runner.clone());
+
+        let outcome = resolver.resolve(dir.path(), &file("Cargo.lock")).await;
+
+        assert!(matches!(outcome, ResolveOutcome::Resolved { .. }));
+        let calls = runner.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "bazel");
+        assert_eq!(
+            calls[0].1,
+            vec![
+                "run".to_owned(),
+                "@rules_rust//tools/upstream_wrapper:cargo".to_owned(),
+                "--".to_owned(),
+                "update".to_owned(),
+                "--workspace".to_owned(),
+            ]
+        );
     }
 
     /// The command must honour the lockfile seeded from the PR base:

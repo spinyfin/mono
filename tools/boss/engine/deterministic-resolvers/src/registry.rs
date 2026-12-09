@@ -89,6 +89,16 @@ impl ResolverRegistry {
         Self::assemble(Some(revision), Vec::new())
     }
 
+    /// Built-in generated-lockfile resolvers only (excluding source-file keep-both).
+    pub fn with_lockfile_builtins() -> Self {
+        Self::assemble_lockfiles(None)
+    }
+
+    /// Built-in generated-lockfile resolvers seeded from `revision`.
+    pub fn with_lockfile_builtins_from_base(revision: &str) -> Self {
+        Self::assemble_lockfiles(Some(revision))
+    }
+
     /// Built-ins for a rebased PR plus the per-path `rules`.
     ///
     /// Fails, registering nothing, when a rule does not compile (an
@@ -105,6 +115,22 @@ impl ResolverRegistry {
         Ok(Self::assemble(Some(revision), configured))
     }
 
+    fn assemble_lockfiles(base_revision: Option<&str>) -> Self {
+        let mut registry = Self::empty();
+        let mut generated = crate::resolvers::GeneratedLockResolver::new();
+        let mut cargo = CargoLockResolver::new();
+        let mut bazel = BazelModuleLockResolver::new();
+        if let Some(revision) = base_revision {
+            generated = generated.with_base_revision(revision.into());
+            cargo = cargo.with_base_revision(revision.into());
+            bazel = bazel.with_base_revision(revision.into());
+        }
+        registry.register(Box::new(generated));
+        registry.register(Box::new(cargo));
+        registry.register(Box::new(bazel));
+        registry
+    }
+
     /// The one registration order. Lockfile resolvers come first, so no
     /// configured rule can displace them. With a `base_revision`, each
     /// seeds regeneration from that revision's lockfile. `configured`
@@ -112,18 +138,7 @@ impl ResolverRegistry {
     /// comes last because it claims every Rust file: a rule for a Rust
     /// path has to be asked before it.
     fn assemble(base_revision: Option<&str>, configured: Vec<Box<dyn DeterministicResolver>>) -> Self {
-        let mut registry = Self::empty();
-        registry.register(Box::new(crate::resolvers::GeneratedLockResolver {
-            base_revision: base_revision.map(str::to_owned),
-        }));
-        let mut cargo = CargoLockResolver::new();
-        let mut bazel = BazelModuleLockResolver::new();
-        if let Some(revision) = base_revision {
-            cargo = cargo.with_base_revision(revision.into());
-            bazel = bazel.with_base_revision(revision.into());
-        }
-        registry.register(Box::new(cargo));
-        registry.register(Box::new(bazel));
+        let mut registry = Self::assemble_lockfiles(base_revision);
         for resolver in configured {
             registry.register(resolver);
         }

@@ -10,7 +10,7 @@
 //! integration tests assemble them.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use boss_engine_merge_poller::{
@@ -53,16 +53,273 @@ pub struct CoreSweepHost {
 struct MergeServices {
     executor: Arc<dyn crate::merge_when_ready::DirectMergeExecutor>,
     review: Arc<dyn boss_engine_merge_intent_review::RepairReview>,
+    live: Option<Arc<boss_engine_merge_intent_review::LiveRepairReview>>,
+    lockfile_verifier: Option<Arc<dyn boss_engine_merge_intent_review::LockfileVerifier>>,
+    custom_review: bool,
+}
+
+impl MergeServices {
+    fn rebuild_live_review(&mut self, feature_flags: Option<&Arc<FeatureFlagsStore>>) {
+        if self.custom_review {
+            return;
+        }
+        let mut live = boss_engine_merge_intent_review::LiveRepairReview::new();
+        if let Some(flags) = feature_flags.cloned() {
+            live = live.with_lockfile_verification_enabled(move || {
+                flags.is_enabled(boss_feature_flags::MERGE_INTENT_LOCKFILE_VERIFICATION_FLAG)
+            });
+        }
+        if let Some(verifier) = self.lockfile_verifier.clone() {
+            live = live.with_lockfile_verifier(verifier);
+        }
+        let live = Arc::new(live);
+        self.live = Some(live.clone());
+        self.review = live;
+    }
+}
+
+/// How long positioning plus lockfile regeneration may run inside a merge
+/// detection pass. The poller drops detection futures after 180s; this budget
+/// maps a still-running regeneration to [`LockfileVerification::Transient`]
+/// so cleanup can run instead of stranding the lease.
+const LOCKFILE_VERIFY_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[async_trait]
+trait WorkspaceLockfileRun: Send + Sync {
+    async fn run(
+        &self,
+        workspace_path: &std::path::Path,
+        merge_base: &str,
+        lockfiles: &[String],
+    ) -> boss_engine_merge_intent_review::LockfileVerification;
+}
+
+struct DefaultWorkspaceLockfileRun;
+
+#[async_trait]
+impl WorkspaceLockfileRun for DefaultWorkspaceLockfileRun {
+    async fn run(
+        &self,
+        workspace_path: &std::path::Path,
+        merge_base: &str,
+        lockfiles: &[String],
+    ) -> boss_engine_merge_intent_review::LockfileVerification {
+        boss_engine_merge_intent_review::verify_lockfiles_at_merge_base(workspace_path, merge_base, lockfiles).await
+    }
+}
+
+/// Releases the cube lease and unregisters it even if the caller future is
+/// dropped mid-verification (poller timeout / cancellation).
+struct LockfileLeaseGuard {
+    cube_client: Arc<dyn CubeClient>,
+    lease_id: String,
+    released: bool,
+}
+
+impl LockfileLeaseGuard {
+    fn arm(cube_client: Arc<dyn CubeClient>, lease: &boss_host_execution::types::CubeWorkspaceLease) -> Self {
+        crate::ladder_lease_registry::register(lease);
+        Self {
+            cube_client,
+            lease_id: lease.lease_id.clone(),
+            released: false,
+        }
+    }
+
+    async fn release(mut self) {
+        crate::ladder_lease_registry::unregister(&self.lease_id);
+        if let Err(err) = self.cube_client.release_workspace_with_reset(&self.lease_id).await {
+            tracing::debug!(
+                lease_id = %self.lease_id,
+                ?err,
+                "merge_poller_adapters: releasing lockfile-verification workspace failed (likely already released)",
+            );
+        }
+        self.released = true;
+    }
+}
+
+impl Drop for LockfileLeaseGuard {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        crate::ladder_lease_registry::unregister(&self.lease_id);
+        let cube_client = self.cube_client.clone();
+        let lease_id = self.lease_id.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Err(err) = cube_client.release_workspace_with_reset(&lease_id).await {
+                    tracing::warn!(
+                        lease_id = %lease_id,
+                        ?err,
+                        "merge_poller_adapters: cancellation cleanup failed to release lockfile-verification workspace",
+                    );
+                }
+            });
+        } else {
+            tracing::error!(
+                lease_id = %self.lease_id,
+                "merge_poller_adapters: dropped lockfile-verification lease with no tokio runtime; startup reap must recover it",
+            );
+        }
+    }
+}
+
+struct CubeLockfileVerifier {
+    cube_client: Arc<dyn CubeClient>,
+    workspace_runner: Arc<dyn WorkspaceLockfileRun>,
+    timeout: Duration,
+}
+
+impl CubeLockfileVerifier {
+    fn new(cube_client: Arc<dyn CubeClient>) -> Self {
+        Self {
+            cube_client,
+            workspace_runner: Arc::new(DefaultWorkspaceLockfileRun),
+            timeout: LOCKFILE_VERIFY_TIMEOUT,
+        }
+    }
+
+    async fn lease_workspace(
+        &self,
+        repo_id: &str,
+        task_label: &str,
+    ) -> anyhow::Result<boss_host_execution::types::CubeWorkspaceLease> {
+        crate::conflict_ladder::lease_workspace_with_one_retry(self.cube_client.as_ref(), repo_id, task_label).await
+    }
+
+    async fn position_at_repaired_head(
+        &self,
+        workspace_path: &std::path::Path,
+        pr_url: &str,
+        repaired_head: &str,
+    ) -> anyhow::Result<()> {
+        if let Err(rev_err) = self
+            .cube_client
+            .goto_workspace_revision(workspace_path, repaired_head)
+            .await
+        {
+            // A fork-headed PR's commit may not be in the shared store after
+            // fetching `origin` alone; `goto_workspace` imports the fork / pull
+            // ref without mutating local bookmarks on fork PRs, after which
+            // `goto_workspace_revision` pins directly onto `repaired_head`.
+            let Some((_, _, pr_number)) = boss_github::pr_url::parse_pr_url_parts(pr_url) else {
+                return Err(rev_err);
+            };
+            self.cube_client
+                .goto_workspace(workspace_path, pr_number)
+                .await
+                .map_err(|goto_err| goto_err.context(format!("revision goto first failed: {rev_err:#}")))?;
+            self.cube_client
+                .goto_workspace_revision(workspace_path, repaired_head)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn verify_in_lease(
+        &self,
+        lease: &boss_host_execution::types::CubeWorkspaceLease,
+        request: &boss_engine_merge_intent_review::LockfileVerifyRequest,
+    ) -> boss_engine_merge_intent_review::LockfileVerification {
+        use boss_engine_merge_intent_review::LockfileVerification;
+
+        match self
+            .position_at_repaired_head(&lease.workspace_path, &request.pr_url, &request.repaired_head)
+            .await
+        {
+            Ok(()) => {
+                self.workspace_runner
+                    .run(&lease.workspace_path, &request.merge_base, &request.lockfiles)
+                    .await
+            }
+            Err(err) => {
+                let detail = format!(
+                    "could not position workspace at {} to verify {}: {err:#}",
+                    request.repaired_head,
+                    request.lockfiles.join(", ")
+                );
+                if err
+                    .downcast_ref::<boss_host_execution::cube::CubeCliError>()
+                    .is_some_and(|cube_err| cube_err.retryable())
+                {
+                    LockfileVerification::Transient(detail)
+                } else {
+                    LockfileVerification::Rejected(detail)
+                }
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl boss_engine_merge_intent_review::LockfileVerifier for CubeLockfileVerifier {
+    async fn verify(
+        &self,
+        request: &boss_engine_merge_intent_review::LockfileVerifyRequest,
+    ) -> boss_engine_merge_intent_review::LockfileVerification {
+        use boss_engine_merge_intent_review::LockfileVerification;
+
+        let repo = match self.cube_client.ensure_repo(&request.base_repository).await {
+            Ok(repo) => repo,
+            Err(err) => {
+                let detail = format!(
+                    "could not prepare repository {} to verify {}: {err:#}",
+                    request.base_repository,
+                    request.lockfiles.join(", ")
+                );
+                return if err
+                    .downcast_ref::<boss_host_execution::cube::CubeCliError>()
+                    .is_some_and(|cube_err| cube_err.retryable())
+                {
+                    LockfileVerification::Transient(detail)
+                } else {
+                    LockfileVerification::Rejected(detail)
+                };
+            }
+        };
+
+        let task_label = format!(
+            "{}{} merge-intent-lockfile-verify",
+            crate::conflict_ladder::LOCKFILE_VERIFY_TASK_LABEL_PREFIX,
+            crate::ladder_lease_reap::engine_install_id()
+        );
+        let lease = match self.lease_workspace(&repo.repo_id, &task_label).await {
+            Ok(lease) => lease,
+            Err(err) => {
+                return LockfileVerification::Transient(format!(
+                    "could not lease workspace to verify {}: {err:#}",
+                    request.lockfiles.join(", ")
+                ));
+            }
+        };
+
+        let guard = LockfileLeaseGuard::arm(self.cube_client.clone(), &lease);
+        let outcome = match tokio::time::timeout(self.timeout, self.verify_in_lease(&lease, request)).await {
+            Ok(outcome) => outcome,
+            Err(_) => LockfileVerification::Transient(format!(
+                "lockfile verification timed out after {}s for {}",
+                self.timeout.as_secs(),
+                request.lockfiles.join(", ")
+            )),
+        };
+        guard.release().await;
+        outcome
+    }
 }
 
 impl CoreSweepHost {
     /// The production host: conflict remediation is handed to a bounded
     /// background queue that drives the escalation ladder.
     pub fn new(work_db: Arc<WorkDb>, publisher: Arc<dyn ExecutionPublisher>, cube_client: Arc<dyn CubeClient>) -> Self {
+        let verifier_cube = cube_client.clone();
         let job = LadderRemediationJob::new(work_db, publisher, cube_client);
         let slot = job.host_adapter_slot();
         let mut host = Self::with_remediation(Some(ConflictRemediationQueue::new(Arc::new(job))));
         host.host_adapters = Some(slot);
+        host.merge.lockfile_verifier = Some(Arc::new(CubeLockfileVerifier::new(verifier_cube)));
+        host.merge.rebuild_live_review(host.feature_flags.as_ref());
         host
     }
 
@@ -84,7 +341,10 @@ impl CoreSweepHost {
             design: CoreDocDetection,
             merge: MergeServices {
                 executor: Arc::new(crate::merge_when_ready::CommandDirectMergeExecutor),
-                review: Arc::new(boss_engine_merge_intent_review::LiveRepairReview),
+                review: Arc::new(boss_engine_merge_intent_review::LiveRepairReview::new()),
+                live: None,
+                lockfile_verifier: None,
+                custom_review: false,
             },
             feature_flags: None,
         }
@@ -100,13 +360,29 @@ impl CoreSweepHost {
     /// Supply a repair reviewer with the same pinned-head contract as production.
     pub fn with_merge_review(mut self, review: Arc<dyn boss_engine_merge_intent_review::RepairReview>) -> Self {
         self.merge.review = review;
+        self.merge.live = None;
+        self.merge.custom_review = true;
         self
     }
 
-    /// Read the conflict-deferral flags from `feature_flags`, so a conflict on
-    /// a PR in the deferring arm is recorded and resolved just in time instead
-    /// of on detection (see [`crate::conflict_deferral`]).
+    /// Attach the workspace-backed lockfile verifier used by live repair
+    /// review. Production [`Self::new`] already supplies [`CubeLockfileVerifier`];
+    /// tests inject a recording double to observe flag dispatch.
+    #[cfg(test)]
+    pub(crate) fn with_lockfile_verifier(
+        mut self,
+        verifier: Arc<dyn boss_engine_merge_intent_review::LockfileVerifier>,
+    ) -> Self {
+        self.merge.lockfile_verifier = Some(verifier);
+        self.merge.rebuild_live_review(self.feature_flags.as_ref());
+        self
+    }
+
+    /// Read the conflict-deferral and merge-intent lockfile-verification flags
+    /// from `feature_flags`, so runtime flag changes take effect on the next
+    /// probe or assessment without restarting the engine.
     pub fn with_feature_flags(mut self, feature_flags: Arc<FeatureFlagsStore>) -> Self {
+        self.merge.rebuild_live_review(Some(&feature_flags));
         self.feature_flags = Some(feature_flags);
         self
     }
@@ -353,5 +629,329 @@ impl SweepPasses for CorePasses {
             candidates,
         )
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    use anyhow::{Result, anyhow};
+    use boss_engine_merge_intent_review::{LockfileVerification, LockfileVerifier, LockfileVerifyRequest};
+    use boss_host_execution::types::{CubeRepoHandle, CubeWorkspaceLease};
+
+    use super::*;
+
+    struct RecordingLockfileCube {
+        workspace_path: PathBuf,
+        fail_first_lease: Mutex<bool>,
+        fail_first_rev_goto: Mutex<bool>,
+        ensured_repos: Mutex<Vec<String>>,
+        leased_tasks: Mutex<Vec<String>>,
+        positioned_revs: Mutex<Vec<String>>,
+        goto_prs: Mutex<Vec<u64>>,
+        released: Mutex<Vec<String>>,
+        active_during_run: Mutex<bool>,
+    }
+
+    crate::stub_cube_client! { RecordingLockfileCube {
+        async fn ensure_repo(&self, origin: &str) -> Result<CubeRepoHandle> {
+            self.ensured_repos.lock().unwrap().push(origin.to_owned());
+            Ok(CubeRepoHandle {
+                repo_id: "mono".to_owned(),
+            })
+        }
+        async fn lease_workspace(
+            &self,
+            _repo_id: &str,
+            task: &str,
+            _prefer_workspace_id: Option<&str>,
+            _allow_dirty: bool,
+            _exclude_workspace_ids: &[&str],
+        ) -> Result<CubeWorkspaceLease> {
+            self.leased_tasks.lock().unwrap().push(task.to_owned());
+            let mut fail_first = self.fail_first_lease.lock().unwrap();
+            if *fail_first {
+                *fail_first = false;
+                return Err(anyhow!("transient lease contention"));
+            }
+            Ok(CubeWorkspaceLease {
+                lease_id: "lock-verify-lease-1".to_owned(),
+                workspace_id: "mono-agent-verify".to_owned(),
+                workspace_path: self.workspace_path.clone(),
+                dirty_verified: None,
+            })
+        }
+        async fn goto_workspace(&self, _workspace_path: &Path, pr: u64) -> Result<()> {
+            self.goto_prs.lock().unwrap().push(pr);
+            Ok(())
+        }
+        async fn goto_workspace_revision(&self, _workspace_path: &Path, sha: &str) -> Result<()> {
+            let mut fail_first = self.fail_first_rev_goto.lock().unwrap();
+            if *fail_first {
+                *fail_first = false;
+                return Err(anyhow!("commit missing until PR pull ref imported"));
+            }
+            self.positioned_revs.lock().unwrap().push(sha.to_owned());
+            Ok(())
+        }
+        async fn release_workspace(&self, lease_id: &str) -> Result<()> {
+            self.released.lock().unwrap().push(lease_id.to_owned());
+            Ok(())
+        }
+    } }
+
+    #[tokio::test]
+    async fn cube_lockfile_verifier_retries_lease_registers_for_reap_falls_back_for_forks_and_releases() {
+        let dir = tempfile::tempdir().unwrap();
+        let cube = Arc::new(RecordingLockfileCube {
+            workspace_path: dir.path().to_path_buf(),
+            fail_first_lease: Mutex::new(true),
+            fail_first_rev_goto: Mutex::new(true),
+            ensured_repos: Mutex::new(Vec::new()),
+            leased_tasks: Mutex::new(Vec::new()),
+            positioned_revs: Mutex::new(Vec::new()),
+            goto_prs: Mutex::new(Vec::new()),
+            released: Mutex::new(Vec::new()),
+            active_during_run: Mutex::new(false),
+        });
+        let cube_for_runner = cube.clone();
+        let verifier = CubeLockfileVerifier {
+            cube_client: cube.clone(),
+            workspace_runner: Arc::new(ImmediateLockfileRun(move |ws: &Path, base: &str, files: &[String]| {
+                let tracked = crate::ladder_lease_registry::snapshot()
+                    .iter()
+                    .any(|(lease_id, _)| lease_id == "lock-verify-lease-1");
+                *cube_for_runner.active_during_run.lock().unwrap() = tracked;
+                assert_eq!(ws, dir.path());
+                assert_eq!(base, "55eb8f643c");
+                assert_eq!(files, &["MODULE.bazel.lock".to_owned()]);
+                LockfileVerification::Verified
+            })),
+            timeout: LOCKFILE_VERIFY_TIMEOUT,
+        };
+
+        let outcome = verifier
+            .verify(&LockfileVerifyRequest {
+                pr_url: "https://github.com/spinyfin/mono/pull/3839".to_owned(),
+                base_repository: "spinyfin/mono".to_owned(),
+                merge_base: "55eb8f643c".to_owned(),
+                repaired_head: "d73635507185c029f275b86269eadfc027b71da2".to_owned(),
+                lockfiles: vec!["MODULE.bazel.lock".to_owned()],
+            })
+            .await;
+
+        assert_eq!(outcome, LockfileVerification::Verified);
+        assert!(*cube.active_during_run.lock().unwrap());
+        assert_eq!(*cube.ensured_repos.lock().unwrap(), vec!["spinyfin/mono".to_owned()]);
+        let leased_tasks = cube.leased_tasks.lock().unwrap().clone();
+        assert_eq!(leased_tasks.len(), 2, "initial lease error should retry once");
+        assert!(leased_tasks[0].starts_with(crate::conflict_ladder::LOCKFILE_VERIFY_TASK_LABEL_PREFIX));
+        assert_eq!(*cube.goto_prs.lock().unwrap(), vec![3839]);
+        assert_eq!(
+            *cube.positioned_revs.lock().unwrap(),
+            vec!["d73635507185c029f275b86269eadfc027b71da2".to_owned()]
+        );
+        assert_eq!(*cube.released.lock().unwrap(), vec!["lock-verify-lease-1".to_owned()]);
+        assert!(
+            !crate::ladder_lease_registry::snapshot()
+                .iter()
+                .any(|(lease_id, _)| lease_id == "lock-verify-lease-1")
+        );
+    }
+
+    struct ImmediateLockfileRun<F>(F);
+
+    #[async_trait]
+    impl<F> WorkspaceLockfileRun for ImmediateLockfileRun<F>
+    where
+        F: Fn(&Path, &str, &[String]) -> LockfileVerification + Send + Sync,
+    {
+        async fn run(&self, workspace_path: &Path, merge_base: &str, lockfiles: &[String]) -> LockfileVerification {
+            (self.0)(workspace_path, merge_base, lockfiles)
+        }
+    }
+
+    struct HangUntilCancelled {
+        started: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl WorkspaceLockfileRun for HangUntilCancelled {
+        async fn run(&self, _workspace_path: &Path, _merge_base: &str, _lockfiles: &[String]) -> LockfileVerification {
+            self.started.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingLockfileVerifier {
+        requests: Mutex<Vec<LockfileVerifyRequest>>,
+    }
+
+    #[async_trait]
+    impl LockfileVerifier for RecordingLockfileVerifier {
+        async fn verify(&self, request: &LockfileVerifyRequest) -> LockfileVerification {
+            self.requests.lock().unwrap().push(request.clone());
+            LockfileVerification::Verified
+        }
+    }
+
+    struct FlagDispatchFetcher {
+        metadata: boss_github::pr_files::PrComparisonMetadata,
+        before: serde_json::Value,
+        after: serde_json::Value,
+    }
+
+    #[async_trait]
+    impl boss_engine_merge_intent_review::SourceFetcher for FlagDispatchFetcher {
+        async fn metadata(
+            &self,
+            _: &str,
+        ) -> Result<boss_github::pr_files::PrComparisonMetadata, boss_engine_merge_intent_review::SourceError> {
+            Ok(self.metadata.clone())
+        }
+
+        async fn compare(
+            &self,
+            _: &str,
+            _: &str,
+            head: &str,
+        ) -> Result<serde_json::Value, boss_engine_merge_intent_review::SourceError> {
+            if head == "approved" {
+                Ok(self.before.clone())
+            } else {
+                Ok(self.after.clone())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cube_lockfile_verifier_cancels_mid_run_unregisters_and_releases_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let cube = Arc::new(RecordingLockfileCube {
+            workspace_path: dir.path().to_path_buf(),
+            fail_first_lease: Mutex::new(false),
+            fail_first_rev_goto: Mutex::new(false),
+            ensured_repos: Mutex::new(Vec::new()),
+            leased_tasks: Mutex::new(Vec::new()),
+            positioned_revs: Mutex::new(Vec::new()),
+            goto_prs: Mutex::new(Vec::new()),
+            released: Mutex::new(Vec::new()),
+            active_during_run: Mutex::new(false),
+        });
+        // Notify from release_workspace: wrap cube to signal. RecordingLockfileCube
+        // already records `released`; poll that list after abort.
+        let started = Arc::new(tokio::sync::Notify::new());
+        let verifier = CubeLockfileVerifier {
+            cube_client: cube.clone(),
+            workspace_runner: Arc::new(HangUntilCancelled {
+                started: started.clone(),
+            }),
+            timeout: Duration::from_secs(30),
+        };
+        let request = LockfileVerifyRequest {
+            pr_url: "https://github.com/spinyfin/mono/pull/3839".to_owned(),
+            base_repository: "spinyfin/mono".to_owned(),
+            merge_base: "55eb8f643c".to_owned(),
+            repaired_head: "d73635507185c029f275b86269eadfc027b71da2".to_owned(),
+            lockfiles: vec!["MODULE.bazel.lock".to_owned()],
+        };
+        let handle = tokio::spawn(async move { verifier.verify(&request).await });
+        started.notified().await;
+        assert!(
+            crate::ladder_lease_registry::snapshot()
+                .iter()
+                .any(|(lease_id, _)| lease_id == "lock-verify-lease-1")
+        );
+        handle.abort();
+        let _ = handle.await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let released_ids = cube.released.lock().unwrap().clone();
+            let still_registered = crate::ladder_lease_registry::snapshot()
+                .iter()
+                .any(|(lease_id, _)| lease_id == "lock-verify-lease-1");
+            if released_ids == ["lock-verify-lease-1".to_owned()] && !still_registered {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("lease still registered={still_registered} released={released_ids:?}");
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn host_flag_off_does_not_invoke_lockfile_verifier() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FeatureFlagsStore::new(dir.path().join("feature-flags.toml"));
+        store.load().unwrap();
+        store
+            .set(boss_feature_flags::MERGE_INTENT_LOCKFILE_VERIFICATION_FLAG, false)
+            .unwrap();
+        let verifier = Arc::new(RecordingLockfileVerifier::default());
+        let host = CoreSweepHost::with_remediation(None)
+            .with_lockfile_verifier(verifier.clone())
+            .with_feature_flags(Arc::new(store));
+        let live = host.merge.live.clone().expect("live review wired through the host");
+        let patchless = serde_json::json!({
+            "merge_base_commit": {"sha": "new-main"},
+            "files": [{
+                "filename": "MODULE.bazel.lock",
+                "status": "modified",
+                "additions": 5,
+                "deletions": 5,
+                "sha": "002e0ef7d0c614a5f9153cf811e696a554aa143d"
+            }]
+        });
+        let fetcher = FlagDispatchFetcher {
+            metadata: boss_github::pr_files::PrComparisonMetadata::builder()
+                .number(3839)
+                .title("Fix retry backoff")
+                .base_repository("spinyfin/mono")
+                .head_repository("spinyfin/mono")
+                .head_ref_name("boss/exec_retry")
+                .base_sha("pinned-main")
+                .head_sha("repaired")
+                .changed_files(1)
+                .build(),
+            before: patchless.clone(),
+            after: patchless,
+        };
+        let decision = live
+            .assess_with(
+                &fetcher,
+                "https://github.com/spinyfin/mono/pull/3839",
+                "approved",
+                "repaired",
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(decision, boss_engine_merge_intent_review::Decision::NeedsReview(ref detail) if detail.contains("no complete text patch for MODULE.bazel.lock")),
+            "flag-off must keep the legacy block, got {decision:?}"
+        );
+        assert!(
+            verifier.requests.lock().unwrap().is_empty(),
+            "production flag dispatch must not invoke the verifier when the flag is off"
+        );
+    }
+
+    #[test]
+    fn feature_flag_is_registered_on_by_default_and_toggles_at_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FeatureFlagsStore::new(dir.path().join("feature-flags.toml"));
+        store.load().unwrap();
+        assert!(store.is_enabled(boss_feature_flags::MERGE_INTENT_LOCKFILE_VERIFICATION_FLAG));
+        store
+            .set(boss_feature_flags::MERGE_INTENT_LOCKFILE_VERIFICATION_FLAG, false)
+            .unwrap();
+        assert!(!store.is_enabled(boss_feature_flags::MERGE_INTENT_LOCKFILE_VERIFICATION_FLAG));
+        store
+            .unset(boss_feature_flags::MERGE_INTENT_LOCKFILE_VERIFICATION_FLAG)
+            .unwrap();
+        assert!(store.is_enabled(boss_feature_flags::MERGE_INTENT_LOCKFILE_VERIFICATION_FLAG));
     }
 }

@@ -1,14 +1,44 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::command::RealCommandRunner;
+use crate::command::{CommandRunner, RealCommandRunner};
 use crate::lockfile::regenerate_lockfile;
 use crate::{ConflictClass, ConflictedFile, DeterministicResolver, ResolveOutcome};
 
 /// Other supported package-manager lockfiles use the same base-and-regenerate contract.
-pub(crate) struct GeneratedLockResolver {
-    pub base_revision: Option<String>,
+pub struct GeneratedLockResolver {
+    runner: Arc<dyn CommandRunner>,
+    base_revision: Option<String>,
+}
+
+impl GeneratedLockResolver {
+    pub fn new() -> Self {
+        Self {
+            runner: Arc::new(RealCommandRunner),
+            base_revision: None,
+        }
+    }
+
+    pub fn with_base_revision(mut self, revision: String) -> Self {
+        self.base_revision = Some(revision);
+        self
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn with_runner(runner: Arc<dyn CommandRunner>) -> Self {
+        Self {
+            runner,
+            base_revision: None,
+        }
+    }
+}
+
+impl Default for GeneratedLockResolver {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 fn recipe(path: &str) -> Option<(&'static str, &'static str, &'static [&'static str])> {
@@ -55,7 +85,7 @@ impl DeterministicResolver for GeneratedLockResolver {
             };
         };
         regenerate_lockfile(
-            &RealCommandRunner,
+            self.runner.as_ref(),
             workspace_path,
             file,
             manifest,

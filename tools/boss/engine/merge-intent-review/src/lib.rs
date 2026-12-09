@@ -7,11 +7,13 @@
 //! contributions skip the model. A new head SHA is not itself a reason to
 //! require review.
 //!
-//! This crate is the reusable assessment only. Nothing here submits, pauses,
-//! or continues a merge request; a later change has to consume
-//! [`RepairReview`] before any of this takes effect.
+//! When lockfile regeneration verification is enabled, generated lockfiles that
+//! lack an inline GitHub JSON patch or changed across the repair are verified
+//! positively by regenerating them from the merged manifests in the repaired
+//! head and requiring byte-for-byte equality with the committed lockfile.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -21,9 +23,15 @@ use boss_engine_utility_model::{UtilityModel, UtilityTask};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+mod diff_text;
+pub mod lockfile;
 mod patch;
 mod source;
-use source::{RangeDiff, SourceError};
+#[cfg(test)]
+use lockfile::verify_lockfiles_in_workspace;
+pub use lockfile::{LockfileVerification, LockfileVerifier, LockfileVerifyRequest, verify_lockfiles_at_merge_base};
+use source::RangeDiff;
+pub use source::{SourceError, SourceFetcher};
 
 /// Forced tool the model must call. Its `input_schema` is [`repair_review_schema`].
 pub const TOOL_NAME: &str = "emit_repair_review";
@@ -61,19 +69,80 @@ pub trait RepairReview: Send + Sync {
     async fn assess(&self, pr_url: &str, approved: &str, repaired: &str) -> Result<Decision, TransientFailure>;
 }
 
-/// Uses the shared GitHub transport and utility-model provider. No inference
-/// from a repair's author, changed-file count, or changed head grants approval.
-pub struct LiveRepairReview;
+/// Uses the shared GitHub transport, optional positive lockfile regeneration
+/// verifier, and utility-model provider. No inference from a repair's author,
+/// changed-file count, or changed head grants approval.
+#[derive(Clone)]
+pub struct LiveRepairReview {
+    lockfile_verification_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
+    lockfile_verifier: Option<Arc<dyn LockfileVerifier>>,
+}
 
-#[async_trait]
-impl RepairReview for LiveRepairReview {
-    async fn assess(&self, pr_url: &str, approved: &str, repaired: &str) -> Result<Decision, TransientFailure> {
-        match source::load(pr_url, approved, repaired).await {
+impl LiveRepairReview {
+    pub fn new() -> Self {
+        Self {
+            lockfile_verification_enabled: Arc::new(|| true),
+            lockfile_verifier: None,
+        }
+    }
+
+    /// Supply a dynamic flag check evaluated on every [`RepairReview::assess`]
+    /// call so runtime flag toggles take effect immediately with no restart.
+    pub fn with_lockfile_verification_enabled(mut self, enabled: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.lockfile_verification_enabled = Arc::new(enabled);
+        self
+    }
+
+    /// Supply the workspace-backed verifier that regenerates generated
+    /// lockfiles at the repaired head.
+    pub fn with_lockfile_verifier(mut self, verifier: Arc<dyn LockfileVerifier>) -> Self {
+        self.lockfile_verifier = Some(verifier);
+        self
+    }
+
+    pub(crate) async fn comparison_with(
+        &self,
+        fetcher: &dyn SourceFetcher,
+        pr_url: &str,
+        approved: &str,
+        repaired: &str,
+    ) -> Result<source::RangeDiff, SourceError> {
+        if (self.lockfile_verification_enabled)() {
+            source::load_verified(fetcher, self.lockfile_verifier.as_deref(), pr_url, approved, repaired).await
+        } else {
+            source::load_using(fetcher, pr_url, approved, repaired).await
+        }
+    }
+
+    /// Same dispatch as [`RepairReview::assess`] with an injected comparison
+    /// fetcher so tests can exercise the production flag closure.
+    pub async fn assess_with(
+        &self,
+        fetcher: &dyn SourceFetcher,
+        pr_url: &str,
+        approved: &str,
+        repaired: &str,
+    ) -> Result<Decision, TransientFailure> {
+        match self.comparison_with(fetcher, pr_url, approved, repaired).await {
             Ok(comparison) => {
                 assess_comparison(&comparison, &ModelReviewer(boss_engine_utility_model::provider())).await
             }
             Err(err) => from_source_error(err),
         }
+    }
+}
+
+impl Default for LiveRepairReview {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl RepairReview for LiveRepairReview {
+    async fn assess(&self, pr_url: &str, approved: &str, repaired: &str) -> Result<Decision, TransientFailure> {
+        self.assess_with(&source::GithubFetcher, pr_url, approved, repaired)
+            .await
     }
 }
 
@@ -207,9 +276,15 @@ async fn assess_comparison(
     if comparison.before.files == comparison.after.files
         || reviewable_authored_files(&comparison.before.files) == reviewable_authored_files(&comparison.after.files)
     {
-        return Ok(Decision::Equivalent(
-            "The PR's changes are unchanged after rebasing onto main.".into(),
-        ));
+        let detail = if comparison.verified_lockfiles.is_empty() {
+            "The PR's changes are unchanged after rebasing onto main.".to_owned()
+        } else {
+            format!(
+                "The PR's changes are unchanged after rebasing onto main; regenerated lockfiles match committed content ({}).",
+                comparison.verified_lockfiles.join(", ")
+            )
+        };
+        return Ok(Decision::Equivalent(detail));
     }
     let changed_files = authored_file_changes(comparison);
     let serialized = match serde_json::to_string(comparison) {
@@ -381,7 +456,8 @@ fn parse_decision(reply: &Reply, comparison: &RangeDiff) -> Result<Decision, Str
             .files
             .iter()
             .chain(&comparison.after.files)
-            .any(|file| &file.path == path);
+            .any(|file| &file.path == path)
+            || comparison.verified_lockfiles.iter().any(|verified| verified == path);
         if !known {
             return Err(format!("Repair review named a file outside the PR: {path}"));
         }
@@ -448,6 +524,8 @@ fn unvalidated_reply(reply: &Reply) -> String {
     )
 }
 
+#[cfg(test)]
+mod lockfile_tests;
 #[cfg(test)]
 mod retry_tests;
 #[cfg(test)]

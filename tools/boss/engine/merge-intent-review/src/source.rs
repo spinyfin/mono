@@ -1,10 +1,14 @@
+use std::collections::BTreeSet;
+
 use serde::Serialize;
 use serde_json::Value;
+
+use crate::lockfile::{LockfileVerification, LockfileVerifier, LockfileVerifyRequest};
 
 /// Why a comparison could not be built. Retryable fetch failures are transient; incomplete
 /// GitHub evidence is deterministic and must never look like an unchanged patch.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum SourceError {
+pub enum SourceError {
     Fetch(String),
     Incomplete(String),
 }
@@ -50,15 +54,31 @@ pub struct RangeDiff {
     pub before: PrDiff,
     #[serde(rename = "conflict_fix_result")]
     pub after: PrDiff,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub verified_lockfiles: Vec<String>,
+}
+
+impl RangeDiff {
+    pub fn new(before: PrDiff, after: PrDiff) -> Self {
+        Self {
+            before,
+            after,
+            verified_lockfiles: Vec::new(),
+        }
+    }
 }
 
 #[async_trait::async_trait]
-pub(super) trait SourceFetcher: Sync {
+pub trait SourceFetcher: Sync {
     async fn metadata(&self, pr_url: &str) -> Result<boss_github::pr_files::PrComparisonMetadata, SourceError>;
     async fn compare(&self, repository: &str, base: &str, head: &str) -> Result<Value, SourceError>;
+    async fn compare_diff(&self, repository: &str, base: &str, head: &str) -> Result<String, SourceError> {
+        let _ = (repository, base, head);
+        Err(SourceError::incomplete("unified diff fallback is unavailable"))
+    }
 }
 
-struct GithubFetcher;
+pub(super) struct GithubFetcher;
 
 #[async_trait::async_trait]
 impl SourceFetcher for GithubFetcher {
@@ -71,10 +91,12 @@ impl SourceFetcher for GithubFetcher {
     async fn compare(&self, repository: &str, base: &str, head: &str) -> Result<Value, SourceError> {
         load_diff(repository, base, head).await
     }
-}
 
-pub(super) async fn load(pr_url: &str, approved: &str, repaired: &str) -> Result<RangeDiff, SourceError> {
-    load_using(&GithubFetcher, pr_url, approved, repaired).await
+    async fn compare_diff(&self, repository: &str, base: &str, head: &str) -> Result<String, SourceError> {
+        boss_github::compare::gh_compare_diff(repository, base, head)
+            .await
+            .map_err(|err| SourceError::fetch(format!("{err:#}")))
+    }
 }
 
 pub(super) async fn load_using(
@@ -90,6 +112,73 @@ pub(super) async fn load_using(
     let before = fetcher.compare(repository, base, heads[0]).await?;
     let after = fetcher.compare(repository, base, heads[1]).await?;
     assemble(&metadata, approved, repaired, &before, &after)
+}
+
+pub(super) async fn load_verified(
+    fetcher: &dyn SourceFetcher,
+    lockfile_verifier: Option<&dyn LockfileVerifier>,
+    pr_url: &str,
+    approved: &str,
+    repaired: &str,
+) -> Result<RangeDiff, SourceError> {
+    let metadata = fetcher.metadata(pr_url).await?;
+    let (repository, base, heads) = comparison_endpoints(&metadata, approved, repaired)?;
+    let before = fetcher.compare(repository, base, heads[0]).await?;
+    let after = fetcher.compare(repository, base, heads[1]).await?;
+
+    let mut before_raw = parse_raw_diff(&before, approved)?;
+    let mut after_raw = parse_raw_diff(&after, repaired)?;
+    if after_raw.entries.len() as u64 != metadata.changed_files {
+        return Err(SourceError::incomplete("incomplete repaired PR inventory"));
+    }
+
+    let lockfiles_to_verify = select_lockfiles_for_verification(&before_raw, &after_raw);
+    let mut verified_lockfiles = Vec::new();
+    if !lockfiles_to_verify.is_empty()
+        && let Some(verifier) = lockfile_verifier
+    {
+        let request = LockfileVerifyRequest {
+            pr_url: pr_url.to_owned(),
+            base_repository: metadata.base_repository.clone(),
+            merge_base: after_raw.merge_base.clone(),
+            repaired_head: repaired.to_owned(),
+            lockfiles: lockfiles_to_verify.clone(),
+        };
+        match verifier.verify(&request).await {
+            LockfileVerification::Verified => {
+                reject_lockfile_mode_or_type_changes(
+                    fetcher,
+                    repository,
+                    &before_raw,
+                    &after_raw,
+                    &lockfiles_to_verify,
+                )
+                .await?;
+                let verified_set: BTreeSet<&str> = lockfiles_to_verify.iter().map(String::as_str).collect();
+                before_raw
+                    .entries
+                    .retain(|entry| !verified_set.contains(entry.file.filename.as_str()));
+                after_raw
+                    .entries
+                    .retain(|entry| !verified_set.contains(entry.file.filename.as_str()));
+                verified_lockfiles = lockfiles_to_verify;
+            }
+            LockfileVerification::Rejected(detail) => return Err(SourceError::Incomplete(detail)),
+            LockfileVerification::Transient(detail) => return Err(SourceError::Fetch(detail)),
+        }
+    }
+
+    let fallback_paths = collect_missing_text_patch_paths(&before_raw, &after_raw);
+    if !fallback_paths.is_empty() {
+        populate_missing_patches_from_diff(fetcher, repository, &mut before_raw, &fallback_paths).await?;
+        populate_missing_patches_from_diff(fetcher, repository, &mut after_raw, &fallback_paths).await?;
+    }
+
+    Ok(RangeDiff {
+        before: finalize_raw_diff(before_raw)?,
+        after: finalize_raw_diff(after_raw)?,
+        verified_lockfiles,
+    })
 }
 
 pub(super) fn comparison_endpoints<'a>(
@@ -118,7 +207,7 @@ pub(super) fn assemble(
     if after.files.len() as u64 != metadata.changed_files {
         return Err(SourceError::incomplete("incomplete repaired PR inventory"));
     }
-    Ok(RangeDiff { before, after })
+    Ok(RangeDiff::new(before, after))
 }
 
 async fn load_diff(repository: &str, base: &str, head: &str) -> Result<Value, SourceError> {
@@ -158,7 +247,18 @@ pub(super) fn classify_fetch_error(detail: &str) -> SourceError {
     }
 }
 
-pub(super) fn parse_diff(value: &Value, head: &str) -> Result<PrDiff, SourceError> {
+struct RawEntry {
+    file: boss_github::pr_files::PrFileInventoryEntry,
+    blob_sha: Option<String>,
+}
+
+struct RawDiff {
+    merge_base: String,
+    head: String,
+    entries: Vec<RawEntry>,
+}
+
+fn parse_raw_diff(value: &Value, head: &str) -> Result<RawDiff, SourceError> {
     let merge_base = value
         .pointer("/merge_base_commit/sha")
         .and_then(Value::as_str)
@@ -175,7 +275,7 @@ pub(super) fn parse_diff(value: &Value, head: &str) -> Result<PrDiff, SourceErro
     }
     let inventory = boss_github::pr_files::parse_paginated_pr_file_inventory(&serde_json::json!([files]))
         .map_err(SourceError::incomplete)?;
-    let mut patches = Vec::new();
+    let mut entries = Vec::with_capacity(inventory.len());
     for file in inventory {
         if file.status == "renamed"
             && file
@@ -198,6 +298,19 @@ pub(super) fn parse_diff(value: &Value, head: &str) -> Result<PrDiff, SourceErro
         } else {
             None
         };
+        entries.push(RawEntry { file, blob_sha });
+    }
+    Ok(RawDiff {
+        merge_base: merge_base.into(),
+        head: head.into(),
+        entries,
+    })
+}
+
+fn finalize_raw_diff(raw: RawDiff) -> Result<PrDiff, SourceError> {
+    let mut patches = Vec::with_capacity(raw.entries.len());
+    for entry in raw.entries {
+        let file = entry.file;
         let patch = match file.patch {
             None if file.status == "renamed" && file.additions == 0 && file.deletions == 0 => String::new(),
             Some(patch) => boss_engine_unified_patch::normalize(
@@ -220,13 +333,223 @@ pub(super) fn parse_diff(value: &Value, head: &str) -> Result<PrDiff, SourceErro
             previous_path: file.previous_filename,
             status: file.status,
             patch,
-            blob_sha,
+            blob_sha: entry.blob_sha,
         });
     }
     patches.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(PrDiff {
-        merge_base: merge_base.into(),
-        head: head.into(),
+        merge_base: raw.merge_base,
+        head: raw.head,
         files: patches,
     })
+}
+
+pub(super) fn parse_diff(value: &Value, head: &str) -> Result<PrDiff, SourceError> {
+    finalize_raw_diff(parse_raw_diff(value, head)?)
+}
+
+fn is_eligible_lockfile_entry(entry: &RawEntry) -> bool {
+    entry.file.previous_filename.is_none() && matches!(entry.file.status.as_str(), "added" | "modified" | "removed")
+}
+
+fn lockfile_status_is_mode_change(entry: &RawEntry) -> bool {
+    entry.file.status == "changed"
+}
+
+fn needs_independent_mode_check(entry: &RawEntry) -> bool {
+    // GitHub's JSON compare omits mode headers. Any patchless lockfile —
+    // including large +N/−N omissions — must consult unified-diff headers,
+    // not only the mode-only 0/0 shape.
+    lockfile_status_is_mode_change(entry) || entry.file.patch.is_none()
+}
+
+/// Byte-equal regeneration cannot prove file mode or git object type. GitHub's
+/// JSON compare omits mode headers, so a mode-only lockfile flip would otherwise
+/// be stripped after a content match. Fail closed on unexplained mode/type
+/// changes, using inventory status and unified-diff headers.
+async fn reject_lockfile_mode_or_type_changes(
+    fetcher: &dyn SourceFetcher,
+    repository: &str,
+    before: &RawDiff,
+    after: &RawDiff,
+    lockfiles: &[String],
+) -> Result<(), SourceError> {
+    for path in lockfiles {
+        for raw in [before, after] {
+            if let Some(entry) = raw.entries.iter().find(|entry| entry.file.filename == *path)
+                && lockfile_status_is_mode_change(entry)
+            {
+                return Err(SourceError::incomplete(format!(
+                    "file mode changed without complete mode evidence for {path}"
+                )));
+            }
+        }
+    }
+
+    inspect_lockfile_modes_in_diff(fetcher, repository, before, lockfiles).await?;
+    inspect_lockfile_modes_in_diff(fetcher, repository, after, lockfiles).await?;
+    Ok(())
+}
+
+async fn inspect_lockfile_modes_in_diff(
+    fetcher: &dyn SourceFetcher,
+    repository: &str,
+    raw: &RawDiff,
+    lockfiles: &[String],
+) -> Result<(), SourceError> {
+    let suspects: Vec<&RawEntry> = raw
+        .entries
+        .iter()
+        .filter(|entry| {
+            lockfiles.iter().any(|path| path == &entry.file.filename) && needs_independent_mode_check(entry)
+        })
+        .collect();
+    if suspects.is_empty() {
+        return Ok(());
+    }
+    let diff_text = fetcher.compare_diff(repository, &raw.merge_base, &raw.head).await?;
+    let parsed = crate::diff_text::parse_unified_diff(&diff_text)?;
+    for entry in suspects {
+        let path = entry.file.filename.as_str();
+        match parsed.get(path) {
+            Some(section) if section.mode_changed => {
+                return Err(SourceError::incomplete(format!(
+                    "file mode changed without complete mode evidence for {path}"
+                )));
+            }
+            Some(_) => {}
+            None => {
+                return Err(SourceError::incomplete(format!(
+                    "file mode changed without complete mode evidence for {path}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn normalized_entry(entry: &RawEntry) -> Option<(&str, String)> {
+    let patch = entry.file.patch.as_deref()?;
+    let normalized = boss_engine_unified_patch::normalize(
+        patch,
+        Some(boss_engine_unified_patch::ExpectedCounts {
+            additions: entry.file.additions,
+            deletions: entry.file.deletions,
+        }),
+    )
+    .ok()?;
+    Some((entry.file.status.as_str(), normalized))
+}
+
+fn select_lockfiles_for_verification(before: &RawDiff, after: &RawDiff) -> Vec<String> {
+    let rename_origins: BTreeSet<&str> = before
+        .entries
+        .iter()
+        .chain(&after.entries)
+        .filter_map(|entry| entry.file.previous_filename.as_deref())
+        .collect();
+
+    let candidates: BTreeSet<&str> = before
+        .entries
+        .iter()
+        .chain(&after.entries)
+        .map(|entry| entry.file.filename.as_str())
+        .filter(|path| boss_deterministic_resolvers::is_generated_lockfile(path) && !rename_origins.contains(path))
+        .collect();
+
+    let mut verify = Vec::new();
+    let mut identical_lockfiles = Vec::new();
+    let mut approx_lockfile_bytes = 0usize;
+
+    for path in candidates {
+        let before_entry = before.entries.iter().find(|entry| entry.file.filename == path);
+        let after_entry = after.entries.iter().find(|entry| entry.file.filename == path);
+        if before_entry.is_some_and(|e| !is_eligible_lockfile_entry(e))
+            || after_entry.is_some_and(|e| !is_eligible_lockfile_entry(e))
+        {
+            continue;
+        }
+        match (
+            before_entry.and_then(normalized_entry),
+            after_entry.and_then(normalized_entry),
+        ) {
+            (Some(b), Some(a)) if b == a => {
+                approx_lockfile_bytes += b.1.len().saturating_mul(2);
+                identical_lockfiles.push(path.to_owned());
+            }
+            _ => verify.push(path.to_owned()),
+        }
+    }
+
+    // If non-lockfile changes need model review and carrying large identical
+    // lockfile patches alongside them would risk exceeding MAX_COMPARISON_BYTES,
+    // verify those lockfiles positively by regeneration as well.
+    let total_patch_bytes: usize = before
+        .entries
+        .iter()
+        .chain(&after.entries)
+        .filter_map(|entry| entry.file.patch.as_ref().map(String::len))
+        .sum();
+    if !identical_lockfiles.is_empty()
+        && approx_lockfile_bytes > 0
+        && total_patch_bytes.saturating_add(4096) > crate::MAX_COMPARISON_BYTES
+    {
+        verify.extend(identical_lockfiles);
+        verify.sort();
+        verify.dedup();
+    }
+
+    verify
+}
+
+fn collect_missing_text_patch_paths(before: &RawDiff, after: &RawDiff) -> BTreeSet<String> {
+    before
+        .entries
+        .iter()
+        .chain(&after.entries)
+        .filter(|entry| {
+            entry.file.patch.is_none()
+                && !(entry.file.status == "renamed" && entry.file.additions == 0 && entry.file.deletions == 0)
+                && (entry.file.additions > 0 || entry.file.deletions > 0)
+        })
+        .map(|entry| entry.file.filename.clone())
+        .collect()
+}
+
+async fn populate_missing_patches_from_diff(
+    fetcher: &dyn SourceFetcher,
+    repository: &str,
+    raw: &mut RawDiff,
+    fallback_paths: &BTreeSet<String>,
+) -> Result<(), SourceError> {
+    if !raw
+        .entries
+        .iter()
+        .any(|entry| fallback_paths.contains(&entry.file.filename))
+    {
+        return Ok(());
+    }
+    let diff_text = fetcher.compare_diff(repository, &raw.merge_base, &raw.head).await?;
+    let parsed = crate::diff_text::parse_unified_diff(&diff_text)?;
+    for entry in &mut raw.entries {
+        if !fallback_paths.contains(&entry.file.filename) {
+            continue;
+        }
+        let Some(section) = parsed.get(&entry.file.filename) else {
+            continue;
+        };
+        if section.mode_changed {
+            return Err(SourceError::incomplete(format!(
+                "file mode changed without complete mode evidence for {}",
+                entry.file.filename
+            )));
+        }
+        if !section.is_binary
+            && let Some(patch) = &section.patch
+        {
+            entry.file.patch = Some(patch.clone());
+            entry.blob_sha = None;
+        }
+    }
+    Ok(())
 }

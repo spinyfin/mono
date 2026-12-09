@@ -78,13 +78,21 @@ pub(crate) fn engine_install_id() -> &'static str {
 const REAP_REASON: &str =
     "conflict_ladder: startup reap — rung-1 lease orphaned by a prior engine instance (2026-07-18 incident)";
 
-/// Force-release every cube workspace lease bearing the rung-1 task-label
-/// prefix *and* this engine install's id at engine startup (see the module
-/// doc comment for why that combination is sufficient proof of orphaning,
-/// and why the prefix alone would not be). Best-effort and non-fatal: a
-/// `list_workspaces` failure or an individual `force_release_lease` failure
-/// is logged and does not block startup. Returns the number of leases
-/// reclaimed.
+/// Task-label remainder after a recognised engine-owned short-lease prefix
+/// (`conflict-ladder rung1 ` or `merge-intent lockfile-verify `). The
+/// remainder starts with `engine_install_id()` and a space.
+fn engine_owned_short_lease_rest(task: &str) -> Option<&str> {
+    task.strip_prefix(crate::conflict_ladder::RUNG1_TASK_LABEL_PREFIX)
+        .or_else(|| task.strip_prefix(crate::conflict_ladder::LOCKFILE_VERIFY_TASK_LABEL_PREFIX))
+}
+
+/// Force-release every cube workspace lease bearing an engine-owned
+/// short-lease task-label prefix *and* this engine install's id at engine
+/// startup (see the module doc comment for why that combination is
+/// sufficient proof of orphaning, and why the prefix alone would not be).
+/// Best-effort and non-fatal: a `list_workspaces` failure or an individual
+/// `force_release_lease` failure is logged and does not block startup.
+/// Returns the number of leases reclaimed.
 pub async fn reap_orphaned_rung1_leases(cube_client: &dyn CubeClient) -> usize {
     let workspaces = match cube_client.list_workspaces().await {
         Ok(workspaces) => workspaces,
@@ -102,7 +110,7 @@ pub async fn reap_orphaned_rung1_leases(cube_client: &dyn CubeClient) -> usize {
         let Some(task) = workspace.task.as_deref() else {
             continue;
         };
-        let Some(rest) = task.strip_prefix(crate::conflict_ladder::RUNG1_TASK_LABEL_PREFIX) else {
+        let Some(rest) = engine_owned_short_lease_rest(task) else {
             continue;
         };
         let Some((label_install_id, _work_item_id)) = rest.split_once(' ') else {
@@ -351,6 +359,31 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(reap_orphaned_rung1_leases(&cube).await, 0);
+    }
+
+    /// Merge-intent lockfile-verification leases use a dedicated prefix so
+    /// `cube workspace list` does not call them rung 1, but the startup reap
+    /// still reclaims them when they belong to this install.
+    #[tokio::test]
+    async fn reaps_lockfile_verify_lease_with_dead_holder() {
+        let cube = RecordingCube {
+            workspaces: vec![workspace(
+                "mono-agent-verify",
+                Some("lease-lockfile-1"),
+                Some(&format!(
+                    "merge-intent lockfile-verify {} merge-intent-lockfile-verify",
+                    engine_install_id()
+                )),
+                Some(&format!("agent@host:{}", dead_pid())),
+            )],
+            ..Default::default()
+        };
+
+        let reaped = reap_orphaned_rung1_leases(&cube).await;
+
+        assert_eq!(reaped, 1);
+        let calls = cube.force_released.lock().unwrap().clone();
+        assert_eq!(calls[0].0, "lease-lockfile-1");
     }
 
     /// A pid guaranteed not to exist: spawn `true`, wait for it to exit,
