@@ -47,6 +47,8 @@ pub enum GatekeeperIngressOutcome {
         disposition: GatekeeperDisposition,
         operator_question_id: Option<String>,
     },
+    /// The question cannot be answered and the event is already terminal.
+    Withdrawn { event_id: String },
     /// Non-terminal live signal (`live_blocked` / `effort_escalation`) reached
     /// the per-execution live-turn cap. The attention item pausing auto-nudges is still
     /// recorded, and the worker is not dropped.
@@ -440,12 +442,12 @@ pub(crate) fn preserve_pending_gatekeeper_for_dedup_link_in_tx(
 /// queued questions when the answer temporarily moves the task.
 pub(crate) struct QueuedGatekeeperSnapshot {
     pending_question_ids: Vec<String>,
-    active_events: Vec<(String, String)>,
+    events: Vec<GatekeeperEvent>,
 }
 
 impl QueuedGatekeeperSnapshot {
     pub(crate) fn is_empty(&self) -> bool {
-        self.pending_question_ids.is_empty() && self.active_events.is_empty()
+        self.pending_question_ids.is_empty() && self.events.is_empty()
     }
 }
 
@@ -461,16 +463,17 @@ pub(crate) fn snapshot_queued_questions_for_item_in_tx(
         )?;
         collect_rows(stmt.query_map([work_item_id], |row| row.get(0))?)?
     };
-    let active_events = {
-        let mut stmt = conn.prepare(
-            "SELECT id, state FROM gatekeeper_events
-             WHERE work_item_id = ?1 AND state IN ('queued', 'evaluating')",
-        )?;
-        collect_rows(stmt.query_map([work_item_id], |row| Ok((row.get(0)?, row.get(1)?)))?)?
+    let events = {
+        let mut stmt = conn.prepare(&format!(
+            "{GATEKEEPER_EVENT_SELECT} WHERE work_item_id = ?1
+             AND (state IN ('queued', 'evaluating') OR operator_question_id IN
+                  (SELECT id FROM operator_questions WHERE work_item_id = ?1 AND status = 'pending_gatekeeper'))"
+        ))?;
+        collect_rows(stmt.query_map([work_item_id], map_gatekeeper_event)?)?
     };
     Ok(QueuedGatekeeperSnapshot {
         pending_question_ids,
-        active_events,
+        events,
     })
 }
 
@@ -503,14 +506,20 @@ pub(crate) fn restore_and_promote_queued_questions_in_tx(
             [oq_id],
         )?;
     }
-    for (ev_id, state) in &snapshot.active_events {
+    for event in &snapshot.events {
         conn.execute(
             "UPDATE gatekeeper_events
-             SET state = ?2, disposition = NULL, resolved_at = NULL
+             SET state = ?2, disposition = ?3, resolved_at = ?4, decision_summary = ?5
              WHERE id = ?1
                AND state = 'resolved'
-               AND disposition = 'superseded_by_operator'",
-            params![ev_id, state],
+               AND disposition IN ('superseded_by_operator', 'question_withdrawn')",
+            params![
+                event.id,
+                event.state.as_str(),
+                event.disposition.map(GatekeeperDisposition::as_str),
+                event.resolved_at,
+                event.decision_summary
+            ],
         )?;
     }
     let has_open_card: bool = conn.query_row(
@@ -814,15 +823,15 @@ pub(crate) fn execution_has_pending_gatekeeper_question(conn: &Connection, execu
     )?)
 }
 
-/// Check whether `execution_id` currently owns an active (`queued` or
-/// `evaluating`) `unparkable_question` gatekeeper event.
-pub(crate) fn execution_has_active_unparkable_event(conn: &Connection, execution_id: &str) -> Result<bool> {
+/// Whether an unparkable question is already retained by an evaluation or its
+/// terminal withdrawal's fallback attention, so completion does not duplicate it.
+pub(crate) fn execution_has_preserved_unparkable_question(conn: &Connection, execution_id: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM gatekeeper_events
              WHERE execution_id = ?1
                AND trigger_kind = 'unparkable_question'
-               AND state IN ('queued', 'evaluating')
+               AND (state IN ('queued', 'evaluating') OR disposition = 'question_withdrawn')
          )",
         [execution_id],
         |row| row.get(0),
@@ -908,13 +917,10 @@ pub(crate) struct GatekeeperTxSinks<'a> {
 ///   `gatekeeper_events(passthrough, passthrough_rate_limit |
 ///   passthrough_loop_cap)` and `operator_questions(open,
 ///   original_question_json, gatekeeper_event_id)`.
-/// - Unparkable task within caps: inserts `gatekeeper_events(queued,
-///   unparkable_question)` with the validated question preserved in
-///   `original_payload_json` and a withdrawn typed question row; timeout/fail-open
-///   files the fallback attention if unresolved.
-/// - Unparkable task at storm cap or loop cap: inserts
-///   `gatekeeper_events(passthrough, unparkable_question, ...)` so the caller's
-///   existing unparkable attention fallback fires immediately.
+/// - Unparkable task: records a terminal withdrawn event and preserves the
+///   typed question in a fallback attention immediately. The coordinator is
+///   not queued and is not sent an informational notice; the human sees the
+///   question only in Notifications.
 pub(crate) fn ingress_operator_question_in_tx(
     conn: &Connection,
     execution_id: &str,
@@ -961,35 +967,6 @@ pub(crate) fn ingress_operator_question_in_tx(
             ("withdrawn", None),
         )?;
         sinks.preserved_attentions.extend(preserved);
-        if let Some(disposition) = cap_disposition {
-            let event = GatekeeperEvent::builder()
-                .id(event_id.clone())
-                .work_item_id(task.id.clone())
-                .product_id(task.product_id.clone())
-                .execution_id(execution_id)
-                .proposal_id(proposal_id)
-                .operator_question_id(question_id.clone())
-                .trigger_kind(GatekeeperTriggerKind::UnparkableQuestion)
-                .original_payload_json(original_payload_json)
-                .task_snapshot_updated_at(task.updated_at.clone())
-                .task_description_sha256(desc_sha)
-                .state(GatekeeperEventState::Passthrough)
-                .disposition(disposition)
-                .created_at(now.clone())
-                .resolved_at(now)
-                .build();
-            insert_gatekeeper_event_row(conn, &event)?;
-            conn.execute(
-                "UPDATE operator_questions SET gatekeeper_event_id = ?2 WHERE id = ?1",
-                params![question_id, event_id],
-            )?;
-            return Ok(GatekeeperIngressOutcome::Passthrough {
-                event_id,
-                disposition,
-                operator_question_id: Some(question_id),
-            });
-        }
-
         supersede_active_events_for_item_in_tx(
             conn,
             sinks.pending,
@@ -1010,18 +987,21 @@ pub(crate) fn ingress_operator_question_in_tx(
             .original_payload_json(original_payload_json)
             .task_snapshot_updated_at(task.updated_at.clone())
             .task_description_sha256(desc_sha)
-            .state(GatekeeperEventState::Queued)
-            .created_at(now)
+            .state(GatekeeperEventState::Resolved)
+            .disposition(GatekeeperDisposition::QuestionWithdrawn)
+            .decision_summary("question withdrawn: task_not_parkable")
+            .created_at(now.clone())
+            .resolved_at(now)
             .build();
         insert_gatekeeper_event_row(conn, &event)?;
         conn.execute(
             "UPDATE operator_questions SET gatekeeper_event_id = ?2 WHERE id = ?1",
             params![question_id, event_id],
         )?;
-        return Ok(GatekeeperIngressOutcome::Queued {
-            event_id,
-            operator_question_id: Some(question_id),
-        });
+        if let Some(attention) = create_question_fallback(conn, &event)? {
+            sinks.preserved_attentions.push(attention);
+        }
+        return Ok(GatekeeperIngressOutcome::Withdrawn { event_id });
     }
 
     let question_id = next_id("oq");

@@ -10,6 +10,46 @@ final class GatekeeperDigestTests: XCTestCase {
 
     // MARK: - Zero-state hiding, normal counts, and degraded passthrough
 
+    func testWithdrawnQuestionIsTerminalWithoutDegradedPassthrough() {
+        let event = makeDetail(
+            id: "gk_withdrawn", createdAt: Int(referenceNow.timeIntervalSince1970) - 60,
+            disposition: GatekeeperDisposition(rawValue: "question_withdrawn"),
+            decisionSummary: "question withdrawn: task_not_parkable",
+            statusLabel: "Withdrawn: the task cannot wait for this question"
+        )
+        XCTAssertEqual(event.event.statusBadgeLabel, "Withdrawn: the task cannot wait for this question")
+        XCTAssertFalse(event.event.isPassthrough)
+        let summary = GatekeeperDigestSummary.compute(from: [event], window: .hours24, now: referenceNow)
+        XCTAssertEqual(summary.total, 1)
+        XCTAssertEqual(summary.bypassed, 0)
+        XCTAssertFalse(GatekeeperDigestChrome.isDegraded(summary24h: summary, isUnhealthy: false))
+        XCTAssertTrue(GatekeeperDigestChrome.filteredEvents(
+            from: [event], window: .hours24, filter: .bypassed, now: referenceNow
+        ).isEmpty)
+        XCTAssertEqual(GatekeeperDigestChrome.filteredEvents(
+            from: [event], window: .hours24, filter: .all, now: referenceNow
+        ).count, 1)
+    }
+
+    func testNonWithdrawnEngineLabelsKeepReadableBadges() throws {
+        let client = EngineClient(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        for (state, disposition, expected) in [
+            ("resolved", "answered", "Answered"),
+            ("passthrough", "passthrough_unavailable", "Bypassed (unavailable)"),
+        ] {
+            let payload: [String: Any] = [
+                "id": "gk_test", "work_item_id": "task_test", "product_id": "prod_test",
+                "execution_id": "exec_test", "created_at": "100", "original_payload_json": "{}",
+                "state": state, "disposition": disposition,
+                "task_description_sha256": "sha", "task_snapshot_updated_at": "100",
+                "trigger_kind": "operator_question", "status_label": "\(state)/\(disposition)",
+            ]
+            let event = try XCTUnwrap(client.parseGatekeeperEvent(payload))
+            XCTAssertEqual(event.statusLabel, "\(state)/\(disposition)")
+            XCTAssertEqual(event.statusBadgeLabel, expected)
+        }
+    }
+
     func testZeroEventsAndHealthyHidesToolbarButton() {
         let summary = GatekeeperDigestSummary.compute(from: [], window: .hours24, now: referenceNow)
         XCTAssertEqual(summary.total, 0)
@@ -744,7 +784,9 @@ final class GatekeeperDigestTests: XCTestCase {
         workItemID: String = "task_1",
         createdAt: Int,
         state: GatekeeperEventState = .resolved,
-        disposition: GatekeeperDisposition? = .answered
+        disposition: GatekeeperDisposition? = .answered,
+        decisionSummary: String? = nil,
+        statusLabel: String? = nil
     ) -> GatekeeperEventDetail {
         GatekeeperEventDetail(
             event: GatekeeperEvent(
@@ -758,13 +800,14 @@ final class GatekeeperDigestTests: XCTestCase {
                 taskDescriptionSHA256: "sha",
                 taskSnapshotUpdatedAt: String(createdAt - 10),
                 triggerKind: .operatorQuestion,
-                decisionSummary: "Summary for \(id)",
+                decisionSummary: decisionSummary ?? "Summary for \(id)",
                 disposition: disposition,
                 operatorQuestionID: nil,
                 proposalID: nil,
                 resolvedAt: String(createdAt + 5),
                 resultQuestionID: nil,
-                startedAt: String(createdAt + 1)
+                startedAt: String(createdAt + 1),
+                statusLabel: statusLabel
             ),
             actions: []
         )

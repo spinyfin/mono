@@ -5,7 +5,7 @@
 //! non-`Option` fields alphabetically, then optional `Option<T>` fields
 //! alphabetically.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 
 /// A resolution can change presentation, but cannot replace a stored answer's
 /// options or bound actions. Raising a new card is a separate operation.
@@ -37,6 +37,7 @@ pub enum GatekeeperResolution {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatekeeperEventDetail {
+    #[serde(serialize_with = "serialize_digest_event")]
     pub event: GatekeeperEvent,
     pub actions: Vec<GatekeeperAction>,
 }
@@ -331,6 +332,7 @@ pub enum GatekeeperDisposition {
     RaisedCard,
     SupersededByOperator,
     SupersededByNewerEvent,
+    QuestionWithdrawn,
     PassthroughUnavailable,
     PassthroughTimeout,
     PassthroughLoopCap,
@@ -346,6 +348,7 @@ impl GatekeeperDisposition {
         Self::RaisedCard,
         Self::SupersededByOperator,
         Self::SupersededByNewerEvent,
+        Self::QuestionWithdrawn,
         Self::PassthroughUnavailable,
         Self::PassthroughTimeout,
         Self::PassthroughLoopCap,
@@ -361,6 +364,7 @@ impl GatekeeperDisposition {
             Self::RaisedCard => "raised_card",
             Self::SupersededByNewerEvent => "superseded_by_newer_event",
             Self::SupersededByOperator => "superseded_by_operator",
+            Self::QuestionWithdrawn => "question_withdrawn",
             Self::PassthroughUnavailable => "passthrough_unavailable",
             Self::PassthroughTimeout => "passthrough_timeout",
             Self::PassthroughLoopCap => "passthrough_loop_cap",
@@ -403,6 +407,7 @@ impl std::str::FromStr for GatekeeperDisposition {
             "raised_card" => Ok(Self::RaisedCard),
             "superseded_by_newer_event" => Ok(Self::SupersededByNewerEvent),
             "superseded_by_operator" => Ok(Self::SupersededByOperator),
+            "question_withdrawn" => Ok(Self::QuestionWithdrawn),
             "passthrough_unavailable" => Ok(Self::PassthroughUnavailable),
             "passthrough_timeout" => Ok(Self::PassthroughTimeout),
             "passthrough_loop_cap" => Ok(Self::PassthroughLoopCap),
@@ -525,21 +530,21 @@ pub struct GatekeeperEvent {
     pub task_snapshot_updated_at: String,
     pub trigger_kind: GatekeeperTriggerKind,
 
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub coordinator_spawn_token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub decision_summary: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub disposition: Option<GatekeeperDisposition>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub operator_question_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub proposal_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub resolved_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub result_question_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub started_at: Option<String>,
 }
 
@@ -622,10 +627,44 @@ impl GatekeeperAction {
     }
 }
 
+// Keep durable event serialization derived so new fields are preserved. Only
+// digest withdrawals need an engine-authored reason label for presentation.
+fn serialize_digest_event<S: Serializer>(event: &GatekeeperEvent, serializer: S) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct DigestEvent<'a> {
+        #[serde(flatten)]
+        event: &'a GatekeeperEvent,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        status_label: Option<String>,
+    }
+    DigestEvent {
+        event,
+        status_label: (event.disposition == Some(GatekeeperDisposition::QuestionWithdrawn))
+            .then(|| event.status_label()),
+    }
+    .serialize(serializer)
+}
+
 impl GatekeeperEvent {
-    /// `state` or `state/disposition` used in activity headlines.
+    /// `state` or `state/disposition` used in activity headlines. The digest
+    /// wire payload includes this as `status_label` for withdrawals so frontends
+    /// do not keep a second reason table.
     pub fn status_label(&self) -> String {
         match self.disposition {
+            Some(GatekeeperDisposition::QuestionWithdrawn) => {
+                let reason = self
+                    .decision_summary
+                    .as_deref()
+                    .unwrap_or("unknown reason")
+                    .trim_start_matches("question withdrawn: ");
+                let readable = match reason {
+                    "task_not_parkable" => "the task cannot wait for this question".to_owned(),
+                    "task_deleted" => "the task was deleted".to_owned(),
+                    "status_edited" | "reason_edited" => "the task changed".to_owned(),
+                    other => other.replace('_', " "),
+                };
+                format!("Withdrawn: {readable}")
+            }
             Some(disposition) => format!("{}/{disposition}", self.state),
             None => self.state.to_string(),
         }
@@ -818,5 +857,48 @@ mod tests {
             .build();
         assert_eq!(open.status_label(), open.state.to_string());
         assert_eq!(open.activity_timestamp(), "100");
+        let detail = GatekeeperEventDetail {
+            event: open,
+            actions: vec![],
+        };
+        let value = serde_json::to_value(&detail).unwrap();
+        assert!(value["event"].get("status_label").is_none());
+
+        let withdrawn = GatekeeperEvent::builder()
+            .id("gk_3")
+            .work_item_id("task_1")
+            .product_id("prod_1")
+            .execution_id("exec_1")
+            .created_at("100")
+            .original_payload_json("{}")
+            .state(GatekeeperEventState::Resolved)
+            .disposition(GatekeeperDisposition::QuestionWithdrawn)
+            .decision_summary("question withdrawn: task_not_parkable")
+            .resolved_at("200")
+            .task_description_sha256("sha")
+            .task_snapshot_updated_at("100")
+            .trigger_kind(GatekeeperTriggerKind::UnparkableQuestion)
+            .build();
+        assert_eq!(
+            withdrawn.status_label(),
+            "Withdrawn: the task cannot wait for this question"
+        );
+        let mut withdrawn = withdrawn;
+        withdrawn.evaluation_attempts = 2;
+        let value = serde_json::to_value(&withdrawn).unwrap();
+        assert_eq!(value["evaluation_attempts"], 2);
+        assert_eq!(
+            serde_json::from_value::<GatekeeperEvent>(value.clone()).unwrap(),
+            withdrawn
+        );
+        let detail = GatekeeperEventDetail {
+            event: withdrawn,
+            actions: vec![],
+        };
+        let value = serde_json::to_value(&detail).unwrap();
+        assert_eq!(
+            value["event"]["status_label"],
+            "Withdrawn: the task cannot wait for this question"
+        );
     }
 }

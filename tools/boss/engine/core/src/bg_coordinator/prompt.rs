@@ -13,9 +13,17 @@ use crate::coordinator_handoff::when;
 use crate::work::WorkDb;
 
 pub const HEADER: &str = "Boss gatekeeper event: ";
+pub const WITHDRAWAL_HEADER: &str = "Boss gatekeeper withdrawal: ";
 
 pub fn prompt_event_id(text: &str) -> Option<&str> {
     text.lines().next()?.strip_prefix(HEADER)
+}
+
+/// Durable identity for an informational withdrawal notice. Distinct from
+/// [`HEADER`] so the stale-prompt filter can keep a notice after the event
+/// leaves `evaluating` without replaying the original evaluation turn.
+pub fn prompt_withdrawal_event_id(text: &str) -> Option<&str> {
+    text.lines().next()?.strip_prefix(WITHDRAWAL_HEADER)
 }
 
 /// Stable identifier for a stored `coordinator.handoff` snapshot so

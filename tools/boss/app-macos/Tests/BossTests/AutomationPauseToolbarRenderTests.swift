@@ -367,7 +367,8 @@ final class AutomationPauseToolbarRenderTests: XCTestCase {
                         proposalID: nil,
                         resolvedAt: String(nowEpoch - 30 - idx),
                         resultQuestionID: nil,
-                        startedAt: String(nowEpoch - 55 - idx)
+                        startedAt: String(nowEpoch - 55 - idx),
+                        statusLabel: nil
                     ),
                     actions: []
                 )

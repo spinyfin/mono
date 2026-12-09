@@ -1274,7 +1274,8 @@ extension EngineClient {
             proposalID: payload["proposal_id"] as? String,
             resolvedAt: payload["resolved_at"] as? String,
             resultQuestionID: payload["result_question_id"] as? String,
-            startedAt: payload["started_at"] as? String
+            startedAt: payload["started_at"] as? String,
+            statusLabel: payload["status_label"] as? String
         )
     }
 

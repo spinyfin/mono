@@ -215,7 +215,7 @@ fn flag_on_routes_question_to_pending_gatekeeper_holds_dispatch_and_progression_
 }
 
 #[test]
-fn unparkable_question_queues_in_gatekeeper_and_falls_back_to_attention_on_timeout() {
+fn unparkable_question_is_withdrawn_and_preserved_in_attention_immediately() {
     let (_dir, db) = open_db();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id, "In-review parent");
@@ -235,25 +235,26 @@ fn unparkable_question_queues_in_gatekeeper_and_falls_back_to_attention_on_timeo
         .record_worker_awaiting_operator_answer(&exec_id, "blocked", &q)
         .unwrap()
         .unwrap();
-    // Gatekeeper owns it — no Notifications attention filed yet.
     assert!(completion.attentions.is_empty());
-    let event = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+    assert_eq!(
+        db.list_attention_groups(&chore.product_id, None, None, Some("question"), None)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().is_none());
+    let event = db.list_gatekeeper_events_for_item(&chore.id).unwrap().remove(0);
     assert_eq!(event.trigger_kind, GatekeeperTriggerKind::UnparkableQuestion);
+    assert_eq!(event.disposition, Some(GatekeeperDisposition::QuestionWithdrawn));
+    assert_eq!(
+        event.decision_summary.as_deref(),
+        Some("question withdrawn: task_not_parkable")
+    );
     assert!(event.operator_question_id.is_some());
-
-    // Timeout passthrough must fall back to filing the worker-question attention so nothing is dropped.
-    let created: i64 = event.created_at.parse().unwrap();
-    let promoted = db
-        .promote_overdue_gatekeeper_events(
-            created + GATEKEEPER_QUEUED_DEADLINE_SECS,
-            GATEKEEPER_QUEUED_DEADLINE_SECS,
-            GATEKEEPER_EVALUATION_DEADLINE_SECS,
-        )
-        .unwrap();
-    assert_eq!(promoted.len(), 1);
     assert!(
-        promoted[0].question_attention.is_some(),
-        "unparkable question timeout must fall back to attention group (zero dropped questions)"
+        db.promote_overdue_gatekeeper_events(i64::MAX / 2, 180, 300)
+            .unwrap()
+            .is_empty()
     );
 }
 
@@ -617,11 +618,12 @@ fn migration_preserves_existing_operator_questions_and_foreign_key_links() {
         crate::progression_candidates::drop_views(&conn).unwrap();
         conn.execute_batch(
             "DROP TRIGGER IF EXISTS gatekeeper_events_task_override;
+             DROP TRIGGER IF EXISTS gatekeeper_operator_dep_insert;
              DROP VIEW IF EXISTS open_operator_questions;
              DROP TABLE IF EXISTS operator_questions;
              DROP TABLE IF EXISTS gatekeeper_actions;
              DROP TABLE IF EXISTS gatekeeper_events;
-             DELETE FROM schema_migrations WHERE id IN ('20261203_2105_background_coordinator_gatekeeper', '20261204_2310_preserve_gatekeeper_questions');",
+             DELETE FROM schema_migrations WHERE id IN ('20261203_2105_background_coordinator_gatekeeper', '20261204_2310_preserve_gatekeeper_questions', '20261207_0028_gatekeeper_question_withdrawal');",
         )
         .unwrap();
         crate::pr_flow::migrate_operator_questions(&conn).unwrap();
@@ -653,6 +655,12 @@ fn migration_preserves_existing_operator_questions_and_foreign_key_links() {
     // Opening the database applies the migration in an immediate transaction with foreign keys enabled.
     let reopened = WorkDb::open(path).unwrap();
     let conn = reopened.connect().unwrap();
+    let dependency_trigger_restored: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'gatekeeper_operator_dep_insert')",
+        [],
+        |row| row.get(0),
+    ).unwrap();
+    assert!(dependency_trigger_restored);
     let (preserved_q, orig_json): (String, Option<String>) = conn
         .query_row(
             "SELECT question_json, original_question_json FROM operator_questions WHERE id = 'oq_legacy'",
@@ -694,7 +702,7 @@ fn migration_preserves_existing_operator_questions_and_foreign_key_links() {
 }
 
 #[test]
-fn unparkable_typed_answers_survive_cap_and_timeout_passthrough() {
+fn unparkable_typed_answers_survive_withdrawal_with_or_without_cap() {
     for capped in [false, true] {
         let (_dir, db) = open_db();
         let product = create_test_product(&db);
@@ -726,20 +734,18 @@ fn unparkable_typed_answers_survive_cap_and_timeout_passthrough() {
             .record_worker_awaiting_operator_answer(&exec, "blocked", &q)
             .unwrap()
             .unwrap();
-        let (attention, _) = if capped {
-            completion
-                .attentions
-                .into_iter()
-                .next()
-                .expect("immediate cap fallback")
-        } else {
-            assert!(completion.attentions.is_empty());
+        assert!(completion.attentions.is_empty());
+        let groups = db
+            .list_attention_groups(&chore.product_id, None, None, Some("question"), None)
+            .unwrap();
+        assert_eq!(groups.len(), 1);
+        let attention = db.list_attentions_for_group(&groups[0].id).unwrap().remove(0);
+        assert!(db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().is_none());
+        assert!(
             db.promote_overdue_gatekeeper_events(i64::MAX / 2, 180, 300)
                 .unwrap()
-                .remove(0)
-                .question_attention
-                .unwrap()
-        };
+                .is_empty()
+        );
         let stored = db.list_operator_questions(&chore.id).unwrap();
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].status, OperatorQuestionStatus::Withdrawn);
@@ -1370,14 +1376,11 @@ fn replacing_unparkable_question_preserves_attention_and_engine_disposition() {
     drop(conn);
     let q = sample_question("Keep the existing release configuration?");
     submit_run_done_question(&db, &first, &chore.id, &q, true, "first-helper");
-    let original = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+    let original = db.list_gatekeeper_events_for_item(&chore.id).unwrap().remove(0);
     submit_run_done_question(&db, &second, &chore.id, &q, true, "second-helper");
     let preserved = db.get_gatekeeper_event(&original.id).unwrap().unwrap();
     assert_eq!(preserved.state, GatekeeperEventState::Resolved);
-    assert_eq!(
-        preserved.disposition,
-        Some(GatekeeperDisposition::SupersededByNewerEvent)
-    );
+    assert_eq!(preserved.disposition, Some(GatekeeperDisposition::QuestionWithdrawn));
     let groups = db
         .list_attention_groups(&chore.product_id, None, None, Some("question"), None)
         .unwrap();
@@ -1386,17 +1389,18 @@ fn replacing_unparkable_question_preserves_attention_and_engine_disposition() {
             "worker_question|{first}|{}",
             original.operator_question_id.as_deref().unwrap()
         )));
-    assert_eq!(
-        db.get_active_gatekeeper_event_for_item(&chore.id)
-            .unwrap()
-            .unwrap()
-            .execution_id,
-        second
+    assert!(db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().is_none());
+    let events = db.list_gatekeeper_events_for_item(&chore.id).unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(
+        events
+            .iter()
+            .all(|event| event.disposition == Some(GatekeeperDisposition::QuestionWithdrawn))
     );
 }
 
 #[test]
-fn in_review_reason_changes_leave_unparkable_question_available_to_timeout() {
+fn in_review_reason_changes_preserve_withdrawal_and_attention() {
     let (_dir, db) = open_db();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id, "Helper during CI recovery");
@@ -1407,7 +1411,7 @@ fn in_review_reason_changes_leave_unparkable_question_available_to_timeout() {
     drop(conn);
     let q = sample_question("Keep the existing release configuration?");
     submit_run_done_question(&db, &exec, &chore.id, &q, true, "helper-ci");
-    let event = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+    let event = db.list_gatekeeper_events_for_item(&chore.id).unwrap().remove(0);
     crate::task_status_audit::execute(
         &db.connect().unwrap(),
         "ci_recovery",
@@ -1416,7 +1420,10 @@ fn in_review_reason_changes_leave_unparkable_question_available_to_timeout() {
         [&chore.id],
     )
     .unwrap();
-    assert!(db.get_gatekeeper_event(&event.id).unwrap().unwrap().state.is_active());
+    assert_eq!(
+        db.get_gatekeeper_event(&event.id).unwrap().unwrap().disposition,
+        Some(GatekeeperDisposition::QuestionWithdrawn)
+    );
     let promoted = db
         .promote_overdue_gatekeeper_events(
             event.created_at.parse::<i64>().unwrap() + GATEKEEPER_QUEUED_DEADLINE_SECS,
@@ -1424,8 +1431,13 @@ fn in_review_reason_changes_leave_unparkable_question_available_to_timeout() {
             GATEKEEPER_EVALUATION_DEADLINE_SECS,
         )
         .unwrap();
-    assert_eq!(promoted.len(), 1);
-    assert!(promoted[0].question_attention.is_some());
+    assert!(promoted.is_empty());
+    assert_eq!(
+        db.list_attention_groups(&chore.product_id, None, None, Some("question"), None)
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -1500,7 +1512,7 @@ fn superseded_question_attention_keeps_its_original_typed_answer() {
         pr_url: None,
     };
     submit_run_done_question(&db, &first, &chore.id, &q, true, "original-typed");
-    let original = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+    let original = db.list_gatekeeper_events_for_item(&chore.id).unwrap().remove(0);
     submit_run_done_question(
         &db,
         &second,
@@ -1612,7 +1624,7 @@ fn same_execution_redeclaration_does_not_file_stale_attention() {
         true,
         "redecl-1",
     );
-    let first_event = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+    let first_event = db.list_gatekeeper_events_for_item(&chore.id).unwrap().remove(0);
 
     submit_run_done_question(
         &db,
@@ -1625,17 +1637,16 @@ fn same_execution_redeclaration_does_not_file_stale_attention() {
 
     let first_after = db.get_gatekeeper_event(&first_event.id).unwrap().unwrap();
     assert_eq!(first_after.state, GatekeeperEventState::Resolved);
-    assert_eq!(
-        first_after.disposition,
-        Some(GatekeeperDisposition::SupersededByNewerEvent)
-    );
+    assert_eq!(first_after.disposition, Some(GatekeeperDisposition::QuestionWithdrawn));
     let groups = db
         .list_attention_groups(&chore.product_id, None, None, Some("question"), None)
         .unwrap();
-    assert!(
-        groups.is_empty(),
-        "same-execution redeclaration must not file a stale attention group"
-    );
+    assert_eq!(groups.len(), 1);
+    let dismissed = db
+        .list_attention_groups(&chore.product_id, None, None, Some("question"), Some("dismissed"))
+        .unwrap();
+    assert_eq!(dismissed.len(), 1);
+    assert_eq!(dismissed[0].dismissed_reason.as_deref(), Some("declaration_superseded"));
 }
 
 #[test]
@@ -1706,7 +1717,7 @@ fn terminal_item_skips_question_fallback_attention() {
         true,
         "terminal-q",
     );
-    let event = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+    let event = db.list_gatekeeper_events_for_item(&chore.id).unwrap().remove(0);
     crate::task_status_audit::execute(
         &db.connect().unwrap(),
         "pr_merged",
@@ -1722,10 +1733,10 @@ fn terminal_item_skips_question_fallback_attention() {
             GATEKEEPER_EVALUATION_DEADLINE_SECS,
         )
         .unwrap();
-    assert_eq!(promoted.len(), 1);
-    assert!(
-        promoted[0].question_attention.is_none(),
-        "terminal items must not file fallback attentions"
+    assert!(promoted.is_empty());
+    assert_eq!(
+        db.list_gatekeeper_events_for_item(&chore.id).unwrap()[0].disposition,
+        Some(GatekeeperDisposition::QuestionWithdrawn)
     );
 }
 
@@ -2188,7 +2199,7 @@ fn preserve_superseded_questions_does_not_claim_promotion_when_row_already_withd
     let ev1 = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
     let oq1_id = ev1.operator_question_id.clone().unwrap();
 
-    // Withdraw the question row directly while leaving the gatekeeper event active so promotion returns false.
+    // Withdrawal retires the event before a newer question can try to promote it.
     db.connect()
         .unwrap()
         .execute(
@@ -2202,10 +2213,7 @@ fn preserve_superseded_questions_does_not_claim_promotion_when_row_already_withd
 
     let ev1_after = db.get_gatekeeper_event(&ev1.id).unwrap().unwrap();
     assert_eq!(ev1_after.state, GatekeeperEventState::Resolved);
-    assert_eq!(
-        ev1_after.disposition,
-        Some(GatekeeperDisposition::SupersededByNewerEvent)
-    );
+    assert_eq!(ev1_after.disposition, Some(GatekeeperDisposition::QuestionWithdrawn));
     assert!(
         !ev1_after
             .decision_summary
@@ -2453,3 +2461,6 @@ fn requeued_event_uses_evaluation_deadline_not_queued_deadline() {
     assert_eq!(promoted.len(), 1);
     assert_eq!(promoted[0].disposition, GatekeeperDisposition::PassthroughTimeout);
 }
+
+#[path = "gatekeeper_withdrawal_tests.rs"]
+mod withdrawal;

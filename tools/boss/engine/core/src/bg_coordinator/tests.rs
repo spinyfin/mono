@@ -8,6 +8,112 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[tokio::test]
+async fn dispatcher_notifies_withdrawn_turn_once_and_revokes_its_binding() {
+    let f = Fixture::new();
+    let session = f.host().launch().await.unwrap();
+    let dispatcher = f.dispatcher();
+    let event = f.event("Question to withdraw");
+    dispatcher.drain(&session).await.unwrap();
+    let (request, _) = f.wait_prompt().await;
+    f.db.mark_gatekeeper_event_resolved(
+        &event,
+        boss_protocol::GatekeeperDisposition::QuestionWithdrawn,
+        Some("question withdrawn: task_not_parkable"),
+        None,
+    )
+    .unwrap();
+    f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(request);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !session.service.is_idle().await.unwrap() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    dispatcher.drain(&session).await.unwrap();
+    eventually(|| f.prompts().len() == 2).await;
+    let notice = &f.prompts()[1].1;
+    assert!(notice.contains("question withdrawn: task_not_parkable"), "{notice}");
+    assert!(notice.contains("terminal"), "{notice}");
+    assert!(dispatcher::prompt_event_id(notice).is_none());
+    assert_eq!(dispatcher::prompt_withdrawal_event_id(notice), Some(event.as_str()));
+    dispatcher.drain(&session).await.unwrap();
+    assert_eq!(f.prompts().len(), 2);
+}
+
+#[tokio::test]
+async fn dispatcher_cancels_a_hung_withdrawn_turn_and_reports_escalation() {
+    let f = Fixture::new();
+    let session = f.host().launch().await.unwrap();
+    let dispatcher = f.dispatcher();
+    let event = f.event("Hung withdrawn turn");
+    dispatcher.drain(&session).await.unwrap();
+    let (request, _) = f.wait_prompt().await;
+    f.db.mark_gatekeeper_event_resolved(
+        &event,
+        boss_protocol::GatekeeperDisposition::QuestionWithdrawn,
+        Some("question withdrawn: task_not_parkable"),
+        None,
+    )
+    .unwrap();
+    assert!(
+        dispatcher.drain(&session).await.unwrap(),
+        "a still-running withdrawn turn must start cancel escalation"
+    );
+    assert!(f.observer.binding.lock().unwrap().is_none());
+    f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(request);
+    session.service.shutdown().await;
+}
+
+#[tokio::test]
+async fn adoption_replays_a_withdrawal_notice_lost_on_restart() {
+    let f = Fixture::new();
+    let host = f.host();
+    let session = host.launch().await.unwrap();
+    let generation_id = session.record.generation_id.clone();
+    let event = f.event("Notice lost on restart");
+    f.db.mark_gatekeeper_event_resolved(
+        &event,
+        boss_protocol::GatekeeperDisposition::QuestionWithdrawn,
+        Some("question withdrawn: task_not_parkable"),
+        None,
+    )
+    .unwrap();
+    session.service.shutdown().await;
+
+    let generation = boss_engine_coordinator_chat::GenerationStore::new(f.tmux.paths.generations.clone())
+        .open(&generation_id)
+        .unwrap();
+    let mut log = boss_engine_coordinator_chat::IntentLog::open(&generation.intent_path()).unwrap();
+    let queued = log
+        .append_queued(
+            boss_engine_coordinator_chat::PromptOrigin::Engine,
+            format!(
+                "Boss gatekeeper withdrawal: {event}\nGatekeeper event {event} is terminal: question withdrawn: task_not_parkable. Stop resolving this event; no further action is required."
+            ),
+            None,
+            vec![],
+        )
+        .unwrap();
+    log.append_withdrawn(
+        queued.intent_id(),
+        boss_engine_coordinator_chat::WithdrawReason::StaleOnRestart,
+    )
+    .unwrap();
+    drop(log);
+
+    let adopted = host.adopt().await.unwrap().unwrap();
+    let dispatcher = f.dispatcher();
+    dispatcher.drain(&adopted).await.unwrap();
+    eventually(|| !f.prompts().is_empty()).await;
+    let prompts = f.prompts();
+    let notice = &prompts.last().unwrap().1;
+    assert_eq!(dispatcher::prompt_withdrawal_event_id(notice), Some(event.as_str()));
+    assert!(notice.contains("question withdrawn: task_not_parkable"), "{notice}");
+    host.retire(Some(adopted)).await.unwrap();
+}
+
 #[test]
 fn rotation_requires_an_empty_idle_generation() {
     use std::time::Duration;

@@ -909,6 +909,10 @@ impl WorkDb {
             crate::mappers::map_question,
         ).optional()?;
         if let Some(record) = &edge_answer {
+            tx.execute(
+                "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+                [execution_id],
+            )?;
             crate::task_status_audit::execute(
                 &tx,
                 "edge_answer_completion",
@@ -916,7 +920,9 @@ impl WorkDb {
                 "UPDATE tasks SET status = 'todo', blocked_reason = NULL, blocked_detail = NULL, autostart = 1, last_status_actor = 'engine', updated_at = ?2 WHERE id = ?1 AND status = 'active'",
                 params![work_item_id, now],
             )?;
+            maybe_engine_block_dependent(&mut pending, &tx, &work_item_id, &now)?;
             crate::prerequisite_edge_resolution::queue_after_edge(&tx, &work_item_id, &record.question)?;
+            crate::prerequisite_question::stamp_answered_waiting(&tx, &work_item_id)?;
         }
         let mut attentions = Vec::new();
         let mut preserved_attentions = Vec::new();
@@ -938,7 +944,8 @@ impl WorkDb {
                 )?;
             }
             let pending_gatekeeper = crate::gatekeeper::execution_has_pending_gatekeeper_question(&tx, execution_id)?;
-            let active_unparkable = crate::gatekeeper::execution_has_active_unparkable_event(&tx, execution_id)?;
+            let preserved_unparkable =
+                crate::gatekeeper::execution_has_preserved_unparkable_question(&tx, execution_id)?;
             let fallback_question = if let Some(question) = question {
                 let has_open_or_pending_question = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM operator_questions WHERE execution_id = ?1 AND status IN ('open', 'pending_gatekeeper'))
@@ -946,7 +953,7 @@ impl WorkDb {
                     [execution_id],
                     |row| row.get::<_, bool>(0),
                 )?;
-                (!has_open_or_pending_question && !active_unparkable).then_some(question)
+                (!has_open_or_pending_question && !preserved_unparkable).then_some(question)
             } else {
                 None
             };
@@ -1000,7 +1007,7 @@ impl WorkDb {
             attentions.extend(preserved_attentions);
 
             if question.is_some()
-                && !active_unparkable
+                && !preserved_unparkable
                 && !query_task(&tx, &work_item_id)?.is_some_and(|task| {
                     task.deleted_at.is_none()
                         && matches!(
@@ -1017,7 +1024,8 @@ impl WorkDb {
         if !trimmed.is_empty() {
             tx.execute(
                 "UPDATE work_runs
-                 SET status = 'failed', error_text = ?2, result_summary = ?2, finished_at = COALESCE(finished_at, ?3)
+                 SET status = ?4, error_text = CASE WHEN ?4 = 'failed' THEN ?2 ELSE NULL END,
+                     result_summary = ?2, finished_at = COALESCE(finished_at, ?3)
                  WHERE execution_id = ?1
                    AND id = (
                        SELECT id FROM work_runs
@@ -1025,7 +1033,12 @@ impl WorkDb {
                        ORDER BY created_at DESC, id DESC
                        LIMIT 1
                    )",
-                params![execution_id, trimmed, now],
+                params![
+                    execution_id,
+                    trimmed,
+                    now,
+                    if edge_answer.is_some() { "completed" } else { "failed" }
+                ],
             )?;
         }
 
@@ -2601,12 +2614,12 @@ pub fn insert_question(
 /// Whether this work item can park on a question or an auto-applied split.
 ///
 /// Active and Todo can. A task already blocked awaiting an operator answer
-/// can too: the engine may re-raise after a withdrawal while the task is
-/// still waiting on the human. A progression run is sent to an item that is
-/// already stuck, so any non-terminal open item can park on its question;
-/// `progression_done` moves the item when the run ends. Terminal rows,
-/// deleted rows, and domain holds (`ci_failure`, `merge_conflict`, …) stay
-/// as they are.
+/// or the gatekeeper can too: the engine may re-raise a replacement
+/// question while the task is still waiting on the human or on an in-flight
+/// evaluation. A progression run is sent to an item that is already stuck,
+/// so any non-terminal open item can park on its question; `progression_done`
+/// moves the item when the run ends. Terminal rows, deleted rows, and domain
+/// holds (`ci_failure`, `merge_conflict`, …) stay as they are.
 pub(super) fn question_parkable(task: &Task, execution_kind: ExecutionKind) -> bool {
     if task.deleted_at.is_some() {
         return false;
@@ -2614,7 +2627,11 @@ pub(super) fn question_parkable(task: &Task, execution_kind: ExecutionKind) -> b
     let progression_ask = execution_kind == ExecutionKind::Progression && !task.status.is_terminal();
     progression_ask
         || matches!(task.status, TaskStatus::Active | TaskStatus::Todo)
-        || (task.status == TaskStatus::Blocked && task.blocked_reason.as_deref() == Some("awaiting_operator_answer"))
+        || (task.status == TaskStatus::Blocked
+            && matches!(
+                task.blocked_reason.as_deref(),
+                Some("awaiting_operator_answer" | boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER)
+            ))
 }
 
 /// Outcome of [`insert_question_with_liveness`].

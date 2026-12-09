@@ -58,14 +58,18 @@ impl ServerState {
                 return None;
             }
             if matches!(peer, PeerClass::BackgroundCoordinator)
-                && gatekeeper::is_event_mutation(request)
-                && self
-                    .bg_coordinator_event
-                    .lock()
-                    .expect("background event mutex poisoned")
-                    .is_some()
-                && !critical_write(request)
-                && !matches!(request, R::RequestExecution { input } if input.force || input.bypass_dispatch_pause)
+                && (matches!(request, R::ResolveGatekeeperEvent { .. })
+                    || (gatekeeper::is_event_mutation(request)
+                        && self
+                            .bg_coordinator_event
+                            .lock()
+                            .expect("background event mutex poisoned")
+                            .is_some()
+                        && !critical_write(request)
+                        && !matches!(
+                            request,
+                            R::RequestExecution { input } if input.force || input.bypass_dispatch_pause
+                        )))
             {
                 return None;
             }

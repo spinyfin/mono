@@ -88,6 +88,7 @@ enum GatekeeperDisposition: Equatable, Hashable, Sendable {
     case forwarded
     case raisedCard
     case supersededByOperator
+    case questionWithdrawn
     case passthroughUnavailable
     case passthroughTimeout
     case passthroughLoopCap
@@ -102,6 +103,7 @@ enum GatekeeperDisposition: Equatable, Hashable, Sendable {
         case "forwarded": self = .forwarded
         case "raised_card": self = .raisedCard
         case "superseded_by_operator": self = .supersededByOperator
+        case "question_withdrawn": self = .questionWithdrawn
         case "passthrough_unavailable": self = .passthroughUnavailable
         case "passthrough_timeout": self = .passthroughTimeout
         case "passthrough_loop_cap": self = .passthroughLoopCap
@@ -118,6 +120,7 @@ enum GatekeeperDisposition: Equatable, Hashable, Sendable {
         case .forwarded: return "forwarded"
         case .raisedCard: return "raised_card"
         case .supersededByOperator: return "superseded_by_operator"
+        case .questionWithdrawn: return "question_withdrawn"
         case .passthroughUnavailable: return "passthrough_unavailable"
         case .passthroughTimeout: return "passthrough_timeout"
         case .passthroughLoopCap: return "passthrough_loop_cap"
@@ -143,6 +146,7 @@ enum GatekeeperDisposition: Equatable, Hashable, Sendable {
         case .forwarded: return "Forwarded"
         case .raisedCard: return "Raised card"
         case .supersededByOperator: return "Superseded"
+        case .questionWithdrawn: return "Withdrawn"
         case .passthroughUnavailable: return "Bypassed (unavailable)"
         case .passthroughTimeout: return "Bypassed (timeout)"
         case .passthroughLoopCap: return "Bypassed (loop cap)"
@@ -283,9 +287,16 @@ struct GatekeeperEvent: Identifiable, Equatable, Hashable, Sendable {
     let resolvedAt: String?
     let resultQuestionID: String?
     let startedAt: String?
+    /// Engine-authored headline (`GatekeeperEvent.status_label`). Frontends
+    /// display this instead of keeping a second withdrawn-reason table.
+    ///
+    /// Stored as a plain optional so the memberwise initializer takes
+    /// `statusLabel:` (a `let` default of `nil` would omit the parameter
+    /// and reject the digest parser).
+    let statusLabel: String?
 
     var isPassthrough: Bool {
-        state == .passthrough || (disposition?.isPassthrough ?? false)
+        disposition != .questionWithdrawn && (state == .passthrough || (disposition?.isPassthrough ?? false))
     }
 
     var createdDate: Date? {
@@ -297,6 +308,15 @@ struct GatekeeperEvent: Identifiable, Equatable, Hashable, Sendable {
     }
 
     var statusBadgeLabel: String {
+        if disposition == .questionWithdrawn, let statusLabel, !statusLabel.isEmpty {
+            return statusLabel
+        }
+        if disposition == .questionWithdrawn {
+            let reason = (decisionSummary ?? "unknown reason")
+                .replacingOccurrences(of: "question withdrawn: ", with: "")
+                .replacingOccurrences(of: "_", with: " ")
+            return "Withdrawn: \(reason)"
+        }
         if let disposition {
             return disposition.displayLabel
         }
@@ -487,7 +507,7 @@ struct GatekeeperDigestSummary: Equatable, Sendable {
                 case .supersededByOperator: superseded += 1
                 case .passthroughUnavailable, .passthroughTimeout, .passthroughLoopCap, .passthroughRateLimit:
                     bypassed += 1
-                case .unknown:
+                case .questionWithdrawn, .unknown:
                     break
                 }
             } else if event.state.isActive {

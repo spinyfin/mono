@@ -416,7 +416,7 @@ mod tests {
         assert!(load_task(&db, &chore_fresh).operator_question.is_none());
     }
     #[tokio::test]
-    async fn unparkable_timeout_publishes_attention_after_commit_at_startup_and_on_tick() {
+    async fn withdrawn_unparkable_question_is_preserved_once_without_timeout_passthrough() {
         for startup in [false, true] {
             let workspace = tempfile::tempdir().unwrap();
             let (dir, db, _, chore, exec) = boss_engine_completion::tests::fixture(workspace.path());
@@ -458,7 +458,10 @@ mod tests {
                 boss_engine_completion::StopOutcome::RunDoneDeclaredWithoutDelivery { .. }
             ));
             assert!(!db.get_execution(&exec).unwrap().status.is_live());
-            let event_id = db.get_active_gatekeeper_event_for_item(&chore).unwrap().unwrap().id;
+            assert!(db.get_active_gatekeeper_event_for_item(&chore).unwrap().is_none());
+            let event = db.list_gatekeeper_events_for_item(&chore).unwrap().remove(0);
+            assert_eq!(event.disposition, Some(GatekeeperDisposition::QuestionWithdrawn));
+            let event_id = event.id;
             let publisher = Arc::new(crate::test_support::RecordingPublisher::default());
             let sweep = GatekeeperTimeoutSweep::builder()
                 .work_db(db.clone())
@@ -474,17 +477,14 @@ mod tests {
                 .parse()
                 .unwrap();
             if startup {
-                assert_eq!(sweep.run_startup_reconciliation(created + 180).await.promoted.len(), 1);
+                assert_eq!(sweep.run_startup_reconciliation(created + 180).await.promoted.len(), 0);
             } else {
-                assert_eq!(sweep.run_pass(created + 180).await, 1);
+                assert_eq!(sweep.run_pass(created + 180).await, 0);
             }
-            let events = publisher.typed_events.lock().await;
-            assert_eq!(events.len(), 1);
-            let (product, boss_protocol::FrontendEvent::AttentionCreated { attention, group }) = &events[0] else {
-                panic!("expected AttentionCreated");
-            };
-            assert_eq!(product, &load_task(&db, &chore).product_id);
-            assert_eq!(product, &group.product_id);
+            assert!(publisher.typed_events.lock().await.is_empty());
+            assert_eq!(applied.preserved_attentions.len(), 1);
+            let (attention, group) = &applied.preserved_attentions[0];
+            assert_eq!(&load_task(&db, &chore).product_id, &group.product_id);
             assert_eq!(db.list_attentions_for_group(&group.id).unwrap()[0].id, attention.id);
             assert_eq!(sweep.run_pass(created + 181).await, 0);
         }

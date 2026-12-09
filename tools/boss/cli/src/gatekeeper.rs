@@ -180,7 +180,7 @@ pub(crate) async fn run(command: GatekeeperCommand, ctx: &RunContext) -> Result<
             if notes_only {
                 serde_json::json!({"notes": digest.notes})
             } else {
-                serde_json::to_value(digest).map_err(CliError::internal)?
+                digest_value(&digest)?
             }
         }
         FrontendEvent::GatekeeperNotesWritten => serde_json::json!({"written": true}),
@@ -201,10 +201,45 @@ pub(crate) async fn run(command: GatekeeperCommand, ctx: &RunContext) -> Result<
     })
 }
 
+fn digest_value(digest: &boss_protocol::GatekeeperDigest) -> Result<serde_json::Value, CliError> {
+    serde_json::to_value(digest).map_err(CliError::internal)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn digest_reports_withdrawal_with_plain_reason_and_no_passthrough() {
+        let event = boss_protocol::GatekeeperEvent::builder()
+            .id("gk_withdrawn")
+            .work_item_id("task_example")
+            .product_id("prod_example")
+            .execution_id("exec_example")
+            .trigger_kind(boss_protocol::GatekeeperTriggerKind::OperatorQuestion)
+            .original_payload_json("{}")
+            .task_snapshot_updated_at("1")
+            .task_description_sha256("sha")
+            .state(boss_protocol::GatekeeperEventState::Resolved)
+            .disposition(boss_protocol::GatekeeperDisposition::QuestionWithdrawn)
+            .decision_summary("question withdrawn: task_not_parkable")
+            .created_at("1")
+            .resolved_at("2")
+            .build();
+        let digest = boss_protocol::GatekeeperDigest {
+            evaluation_requeues: 0,
+            events: vec![boss_protocol::GatekeeperEventDetail { event, actions: vec![] }],
+            notes: String::new(),
+        };
+        let value = digest_value(&digest).unwrap();
+        assert_eq!(value["events"][0]["event"]["disposition"], "question_withdrawn");
+        assert_eq!(
+            value["events"][0]["event"]["status_label"],
+            "Withdrawn: the task cannot wait for this question"
+        );
+        assert!(!value.to_string().contains("passthrough"));
+    }
 
     fn parse(arguments: &[&str]) -> GatekeeperCommand {
         let cli = crate::commands::Cli::try_parse_from(arguments).unwrap();

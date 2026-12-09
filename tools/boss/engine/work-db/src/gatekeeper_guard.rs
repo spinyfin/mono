@@ -121,6 +121,28 @@ impl WorkDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let event = load_event(&tx, &binding.event_id)?;
+        if event.disposition == Some(GatekeeperDisposition::QuestionWithdrawn) {
+            return Err(refuse(
+                GatekeeperRefusal::EventRequired,
+                event
+                    .decision_summary
+                    .as_deref()
+                    .unwrap_or("question withdrawn: unknown reason"),
+            ));
+        }
+        if event.disposition == Some(GatekeeperDisposition::Answered) {
+            let answered_by_edge: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM operator_questions WHERE id = ?1 AND answered_by = 'dependency_edge')",
+                [event.operator_question_id.as_deref()],
+                |row| row.get(0),
+            )?;
+            if answered_by_edge {
+                return Err(refuse(
+                    GatekeeperRefusal::EventRequired,
+                    "The dependency edge already answered this event.",
+                ));
+            }
+        }
         check_active_turn(&event, binding)?;
         let task = query_task(&tx, &event.work_item_id)?;
         if task.as_ref().is_none_or(|task| {
