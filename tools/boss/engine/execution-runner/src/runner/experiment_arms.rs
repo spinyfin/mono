@@ -45,7 +45,7 @@ pub(crate) fn resolve_launch_experiment_arms(
     execution: &WorkExecution,
     launch_driver: &str,
 ) -> ExperimentArmSet {
-    resolve_launch_experiment_arms_with_driver(flags, work_db, execution, |_| {
+    resolve_launch_experiment_arms_with_driver(flags, work_db, execution, || {
         Ok::<_, std::convert::Infallible>(launch_driver.to_owned())
     })
     .unwrap_or_else(|never| match never {})
@@ -54,11 +54,6 @@ pub(crate) fn resolve_launch_experiment_arms(
 /// Like [`resolve_launch_experiment_arms`], but resolves the launch driver
 /// lazily — only when this execution has not launched before and its PR family
 /// does not already have a recorded `first_driver`.
-///
-/// The `resolve_launch_driver` closure receives whether this family is treated
-/// under `ci_fix_standard_tier` before driver applicability is known, so
-/// no-evidence CI-fix revisions can resolve their driver
-/// through the same spawn-config pipeline without a second DB lookup.
 pub(crate) fn resolve_launch_experiment_arms_with_driver<F, E>(
     flags: &FeatureFlagsStore,
     work_db: &WorkDb,
@@ -66,7 +61,7 @@ pub(crate) fn resolve_launch_experiment_arms_with_driver<F, E>(
     resolve_launch_driver: F,
 ) -> Result<ExperimentArmSet, E>
 where
-    F: FnOnce(bool) -> Result<String, E>,
+    F: FnOnce() -> Result<String, E>,
 {
     let stored = match work_db.stored_experiment_arms(&execution.id) {
         Ok(stored) => stored,
@@ -107,22 +102,13 @@ fn draw_arms<F, E>(
     resolve_launch_driver: F,
 ) -> Result<ExperimentArmSet, E>
 where
-    F: FnOnce(bool) -> Result<String, E>,
+    F: FnOnce() -> Result<String, E>,
 {
     match work_db.experiment_family_root(execution) {
         Ok(family) => {
-            let mut ci_fix_treated_hint = None;
             let family_driver = match work_db.experiment_family_first_driver(&family) {
                 Ok(Some(driver)) => driver,
-                Ok(None) => {
-                    let ci_fix_treated = flags
-                        .resolve_experiment_arms_for_driver(boss_engine_effort::ENGINE_DEFAULT_DRIVER, |key| {
-                            experiment_bucket(&family, key)
-                        })
-                        .is_treated(crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT);
-                    ci_fix_treated_hint = Some(ci_fix_treated);
-                    resolve_launch_driver(ci_fix_treated)?
-                }
+                Ok(None) => resolve_launch_driver()?,
                 Err(error) => {
                     tracing::warn!(
                         execution_id = %execution.id,
@@ -133,30 +119,7 @@ where
                     return Ok(ExperimentArmSet::new());
                 }
             };
-            let arms = flags.resolve_experiment_arms_for_driver(&family_driver, |key| experiment_bucket(&family, key));
-            if let Some(ci_fix_treated) = ci_fix_treated_hint {
-                // The routing hint precedes driver resolution. Credit-only
-                // drivers are excluded once that resolution establishes them.
-                let ci_fix_treated = ci_fix_treated
-                    && crate::feature_flags::experiment_applicable_drivers(
-                        crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT,
-                    )
-                    .includes(&family_driver);
-                if arms.is_treated(crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT) != ci_fix_treated {
-                    tracing::error!(
-                        execution_id = %execution.id,
-                        applicability_driver = boss_engine_effort::ENGINE_DEFAULT_DRIVER,
-                        launched_driver = %family_driver,
-                        "ci_fix_standard_tier arm disagrees with resolved driver applicability",
-                    );
-                }
-                debug_assert_eq!(
-                    arms.is_treated(crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT),
-                    ci_fix_treated,
-                    "ci_fix_standard_tier arm must match the hint after driver applicability"
-                );
-            }
-            Ok(arms)
+            Ok(flags.resolve_experiment_arms_for_driver(&family_driver, |key| experiment_bucket(&family, key)))
         }
         Err(error) => {
             tracing::warn!(
@@ -241,7 +204,7 @@ mod tests {
             .unwrap()
             .execute_batch("DROP TABLE pr_family_outcomes")
             .unwrap();
-        let arms = resolve_launch_experiment_arms_with_driver(&flags, &db, &execution, |_| {
+        let arms = resolve_launch_experiment_arms_with_driver(&flags, &db, &execution, || {
             Err("a failed first-driver read must not resolve the launch driver")
         })
         .unwrap();
@@ -510,7 +473,7 @@ mod tests {
         flags.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
         flags.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
         flags
-            .set(crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT, true)
+            .set(crate::feature_flags::CI_FIX_STANDARD_TIER_V2_EXPERIMENT, true)
             .unwrap();
 
         let product = create_product(&db);
@@ -518,14 +481,14 @@ mod tests {
         let first = create_ready_chore_execution(&db, &root.id);
 
         // First launch on grok: claude_lean_environment records not_applicable,
-        // ci_fix_standard_tier (all drivers) still draws an arm.
+        // ci_fix_standard_tier_v2 (all drivers) still draws an arm.
         let first_arms = resolve_launch_experiment_arms(&flags, &db, &first, "grok");
         assert_eq!(
             first_arms.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
             Some(ExperimentArm::NotApplicable)
         );
         assert!(matches!(
-            first_arms.get(crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT),
+            first_arms.get(crate::feature_flags::CI_FIX_STANDARD_TIER_V2_EXPERIMENT),
             Some(ExperimentArm::Treatment | ExperimentArm::Control)
         ));
         launch_on(&db, &first, "grok", &first_arms);
@@ -548,8 +511,8 @@ mod tests {
             Some(ExperimentArm::NotApplicable)
         );
         assert_eq!(
-            later_arms.get(crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT),
-            first_arms.get(crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT)
+            later_arms.get(crate::feature_flags::CI_FIX_STANDARD_TIER_V2_EXPERIMENT),
+            first_arms.get(crate::feature_flags::CI_FIX_STANDARD_TIER_V2_EXPERIMENT)
         );
 
         // Turning the experiment off and retrying keeps not_applicable.
@@ -601,7 +564,7 @@ mod tests {
     #[test]
     fn agy_3p_family_is_not_applicable_to_claude_scope_and_enrols_in_unscoped() {
         use crate::feature_flags::{
-            BLOCKING_WAITS_AB_SPLIT_FLAG, BLOCKING_WAITS_EXPERIMENT, CI_FIX_STANDARD_TIER_EXPERIMENT,
+            BLOCKING_WAITS_AB_SPLIT_FLAG, BLOCKING_WAITS_EXPERIMENT, CI_FIX_STANDARD_TIER_V2_EXPERIMENT,
             CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
         };
         let (_db_dir, db) = open_db();
@@ -610,7 +573,7 @@ mod tests {
         flags.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
         flags.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
         flags.set(BLOCKING_WAITS_AB_SPLIT_FLAG, false).unwrap();
-        flags.set(CI_FIX_STANDARD_TIER_EXPERIMENT, true).unwrap();
+        flags.set(CI_FIX_STANDARD_TIER_V2_EXPERIMENT, true).unwrap();
 
         let product = create_product(&db);
         let root = create_test_chore(&db, product, "agy-3p family");
@@ -628,7 +591,7 @@ mod tests {
             Some(ExperimentArm::NotApplicable)
         );
         assert!(matches!(
-            first_arms.get(CI_FIX_STANDARD_TIER_EXPERIMENT),
+            first_arms.get(CI_FIX_STANDARD_TIER_V2_EXPERIMENT),
             Some(ExperimentArm::Treatment | ExperimentArm::Control)
         ));
         launch_on(&db, &first, "agy-3p", &first_arms);
@@ -650,8 +613,8 @@ mod tests {
             Some(ExperimentArm::NotApplicable)
         );
         assert_eq!(
-            later_arms.get(CI_FIX_STANDARD_TIER_EXPERIMENT),
-            first_arms.get(CI_FIX_STANDARD_TIER_EXPERIMENT)
+            later_arms.get(CI_FIX_STANDARD_TIER_V2_EXPERIMENT),
+            first_arms.get(CI_FIX_STANDARD_TIER_V2_EXPERIMENT)
         );
     }
 }

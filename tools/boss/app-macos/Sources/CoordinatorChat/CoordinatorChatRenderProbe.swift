@@ -6,6 +6,8 @@ final class CoordinatorChatRenderProbe {
     var messageEvaluations = 0
     var panelEvaluations = 0
     var scrollPhase: ScrollPhase = .idle
+    var isFollowing: (() -> Bool)?
+    var scrollToEdge: ((Edge) -> Void)?
     /// Count of phase callbacks that were not `.idle`. Settle helpers wait
     /// for a non-idle observation before treating the gesture as finished.
     var nonIdleScrollPhases = 0

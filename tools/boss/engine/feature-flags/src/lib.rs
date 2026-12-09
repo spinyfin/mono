@@ -588,8 +588,8 @@ mod tests {
                 TERSE_WORKER_OUTPUT_INSTRUCTIONS_AB_SPLIT_FLAG,
                 CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
                 CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG,
-                CI_FIX_STANDARD_TIER_EXPERIMENT,
-                CI_FIX_STANDARD_TIER_AB_SPLIT_FLAG,
+                CI_FIX_STANDARD_TIER_V2_EXPERIMENT,
+                CI_FIX_STANDARD_TIER_V2_AB_SPLIT_FLAG,
                 INVESTIGATION_ROUTING_EXPERIMENT,
                 INVESTIGATION_ROUTING_AB_SPLIT_FLAG,
                 COORDINATOR_NATIVE_CHAT_FLAG,
@@ -668,7 +668,7 @@ mod tests {
     fn experiment_baseline_order_is_pinned() {
         let baseline = [
             "claude_lean_environment_v2",
-            "ci_fix_standard_tier",
+            "ci_fix_standard_tier_v2",
             "investigation_routing",
             "revision_gate_bar",
             "min_review_changed_lines",

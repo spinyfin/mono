@@ -1120,7 +1120,7 @@ mod tests {
     async fn health_reads_launches_without_prs_and_outside_family_open_window() {
         let (state, _dir) = test_server_state();
         let product = boss_work_db::test_support::create_product(&state.work_db);
-        for (key, no_pr) in [("investigation_routing", true), ("ci_fix_standard_tier", false)] {
+        for (key, no_pr) in [("investigation_routing", true), ("ci_fix_standard_tier_v2", false)] {
             let arms = format!(r#"{{"{key}":"treatment"}}"#);
             let root = seed_family(&state, &product, key, &arms, false);
             let conn = state.work_db.connect().unwrap();
@@ -1695,7 +1695,20 @@ mod tests {
             matches!(retired, FrontendEvent::WorkError { message } if message.contains("no registered primary stage"))
         );
 
-        let (_, ok) = ask_experiment_opts(&state, Some("ci_fix_standard_tier"), None, None, true, "req-rs-ok").await;
+        let (_, retired_v1) = ask_experiment_opts(
+            &state,
+            Some("ci_fix_standard_tier"),
+            None,
+            None,
+            true,
+            "req-rs-retired-v1",
+        )
+        .await;
+        assert!(
+            matches!(retired_v1, FrontendEvent::WorkError { message } if message.contains("no registered primary stage"))
+        );
+
+        let (_, ok) = ask_experiment_opts(&state, Some("ci_fix_standard_tier_v2"), None, None, true, "req-rs-ok").await;
         let FrontendEvent::ExperimentOutcomesReport { report } = ok else {
             panic!("expected ExperimentOutcomesReport, got {ok:?}");
         };
@@ -1703,7 +1716,7 @@ mod tests {
         assert_eq!(report.outcomes.primary_stage.as_deref(), Some("ci_fix_revision"));
         assert_eq!(
             report.outcomes.run_predicate_label.as_deref(),
-            Some("CI-fix revision with no failing check attached")
+            Some("Standard CI-fix revision with failing-check evidence")
         );
     }
 

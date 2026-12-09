@@ -18,16 +18,14 @@ final class CoordinatorChatInvalidationTests: XCTestCase {
         defer { window.contentView = nil }
         settle(host)
         let scroll = try XCTUnwrap(CoordinatorChatFollowFixture.findScroll(in: host))
-        try CoordinatorChatPerformanceFixture.scroll(scroll, delta: 100_000)
-        settleScroll(host, probe: probe)
+        try scrollToEdge(scroll, in: host, probe: probe, top: true)
         XCTAssertLessThan(scroll.documentVisibleRect.minY, 20)
         XCTAssertGreaterThan(probe.messageEvaluations, 0)
         let editor = try XCTUnwrap(CoordinatorChatPerformanceFixture.textView(in: host))
         // Check at the expensive first card as well as after returning to the tail.
         for position in ["handoff", "tail"] {
             if position == "tail" {
-                try CoordinatorChatPerformanceFixture.scroll(scroll, delta: -100_000)
-                settleScroll(host, probe: probe)
+                try scrollToEdge(scroll, in: host, probe: probe, top: false)
                 XCTAssertGreaterThanOrEqual(scroll.documentVisibleRect.maxY,
                     (scroll.documentView?.frame.height ?? 0) - 20)
             }
@@ -50,6 +48,31 @@ final class CoordinatorChatInvalidationTests: XCTestCase {
         XCTAssertGreaterThan(probe.messageEvaluations, messages)
     }
 
+    private func scrollToEdge(_ scroll: NSScrollView, in host: NSView,
+                              probe: CoordinatorChatRenderProbe, top: Bool) throws {
+        let isFollowing = try XCTUnwrap(probe.isFollowing)
+        let scrollToEdge = try XCTUnwrap(probe.scrollToEdge)
+        let phasesBefore = probe.nonIdleScrollPhases
+        // Large gestures can change lazy content size on every callback,
+        // which correctly does not count as a change of follow intent.
+        // Establish an actual unpin with modest, separately settled gestures.
+        for _ in 0..<20 {
+            try CoordinatorChatPerformanceFixture.scroll(scroll, delta: top ? 100 : -100)
+            settleScroll(host, probe: probe)
+            if !top || !isFollowing() { break }
+        }
+        XCTAssertGreaterThan(probe.nonIdleScrollPhases, phasesBefore, "wheel gesture never left idle")
+        if top { XCTAssertFalse(isFollowing(), "scroll setup must release follow latest") }
+        for _ in 0..<10 {
+            scrollToEdge(top ? .top : .bottom)
+            settleScroll(host, probe: probe)
+            // Revealing rows can change lazy layout, so remeasure after idle.
+            let atEdge = top ? scroll.documentVisibleRect.minY < 20
+                : scroll.documentVisibleRect.maxY >= (scroll.documentView?.frame.height ?? 0) - 20
+            if atEdge { break }
+        }
+    }
+
     private func settleScroll(_ host: NSView, probe: CoordinatorChatRenderProbe) {
         // Native wheel gestures finish asynchronously. Their final idle phase
         // legitimately changes follow intent; finish it before measuring edits.
@@ -70,8 +93,7 @@ final class CoordinatorChatInvalidationTests: XCTestCase {
         var stableTurns = 0
         let scroll = CoordinatorChatFollowFixture.findScroll(in: host)
         while stableTurns < 3, Date() < deadline {
-            host.layoutSubtreeIfNeeded()
-            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            settle(host, delay: 0.02)
             let offset = scroll?.documentVisibleRect.minY ?? 0
             let height = scroll?.documentView?.frame.height ?? 0
             if let previousOffset, let previousHeight,
@@ -126,5 +148,10 @@ final class CoordinatorChatInvalidationTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         RunLoop.current.run(until: Date().addingTimeInterval(delay))
         host.layoutSubtreeIfNeeded()
+        // An offscreen hosting view can defer SwiftUI rendering past layout.
+        // Drive a display pass just as the hosted code-block tests do.
+        if let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+        }
     }
 }

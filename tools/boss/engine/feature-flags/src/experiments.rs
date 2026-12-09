@@ -154,17 +154,16 @@ pub struct ExperimentSpec {
 /// and control runs matching the predicate can be identified at readout time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ExperimentRunPredicate {
-    /// A CI-fix revision created without a failing check attached (minted with
-    /// `ReasoningMode::Investigation`, such as a merge-queue rebounce or a
-    /// Trunk eviction with no failure evidence).
-    CiFixNoFailingCheck,
+    /// An engine-minted CI-fix revision carrying failing-check evidence
+    /// (minted with `ReasoningMode::Standard`).
+    CiFixStandardReasoning,
 }
 
 impl ExperimentRunPredicate {
     /// Human-readable description of the predicate for CLI and app readouts.
     pub fn label(self) -> &'static str {
         match self {
-            Self::CiFixNoFailingCheck => "CI-fix revision with no failing check attached",
+            Self::CiFixStandardReasoning => "Standard CI-fix revision with failing-check evidence",
         }
     }
 }
@@ -355,6 +354,13 @@ pub const RETIRED_EXPERIMENTS: &[RetiredExperiment] = &[
         on: "2026-12-08",
         outcome: RetiredExperimentOutcome::Adopted,
         successor: None,
+    },
+    RetiredExperiment {
+        key: CI_FIX_STANDARD_TIER_EXPERIMENT,
+        applicable_drivers: ApplicableDrivers::All,
+        on: "2026-12-08",
+        outcome: RetiredExperimentOutcome::Restarted,
+        successor: Some(CI_FIX_STANDARD_TIER_V2_EXPERIMENT),
     },
 ];
 
@@ -1728,11 +1734,11 @@ mod tests {
     fn claude_lean_environment_runs_alongside_other_experiments() {
         let on = [
             TOKEN_EXPERIMENTS_FLAG,
-            CI_FIX_STANDARD_TIER_EXPERIMENT,
+            CI_FIX_STANDARD_TIER_V2_EXPERIMENT,
             CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
         ];
         let flag = |name: &str| on.contains(&name);
-        for key in [CI_FIX_STANDARD_TIER_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT] {
+        for key in [CI_FIX_STANDARD_TIER_V2_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT] {
             assert_eq!(
                 experiment_state(&EXPERIMENT_REGISTRY, key, &flag),
                 ExperimentState::All,
@@ -1740,7 +1746,7 @@ mod tests {
             );
         }
         let resolved = resolve_arms(&EXPERIMENT_REGISTRY, &flag, &|_| 0);
-        assert!(resolved.is_treated(CI_FIX_STANDARD_TIER_EXPERIMENT));
+        assert!(resolved.is_treated(CI_FIX_STANDARD_TIER_V2_EXPERIMENT));
         assert!(resolved.is_treated(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT));
         assert!(!resolved.is_treated(BATCHED_SEARCH_EXPERIMENT));
         assert!(!resolved.is_treated(WORKER_AUTOCOMPACT_EXPERIMENT));
@@ -1781,15 +1787,15 @@ mod tests {
 
     #[test]
     fn the_routing_experiments_hold_no_lane_and_split() {
-        for key in [CI_FIX_STANDARD_TIER_EXPERIMENT, INVESTIGATION_ROUTING_EXPERIMENT] {
+        for key in [CI_FIX_STANDARD_TIER_V2_EXPERIMENT, INVESTIGATION_ROUTING_EXPERIMENT] {
             let spec = EXPERIMENT_REGISTRY.iter().find(|spec| spec.key == key).expect(key);
             assert_eq!(spec.lane, None, "{key}");
             assert!(spec.splits, "{key}");
             assert!(spec.requires.is_empty(), "{key}");
         }
         assert_eq!(
-            ab_split_flag_name(CI_FIX_STANDARD_TIER_EXPERIMENT),
-            CI_FIX_STANDARD_TIER_AB_SPLIT_FLAG
+            ab_split_flag_name(CI_FIX_STANDARD_TIER_V2_EXPERIMENT),
+            CI_FIX_STANDARD_TIER_V2_AB_SPLIT_FLAG
         );
         assert_eq!(
             ab_split_flag_name(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
@@ -1804,7 +1810,7 @@ mod tests {
     #[test]
     fn the_routing_experiments_run_together_and_stop_independently() {
         let (_tmp, store) = store();
-        let keys = [CI_FIX_STANDARD_TIER_EXPERIMENT, INVESTIGATION_ROUTING_EXPERIMENT];
+        let keys = [CI_FIX_STANDARD_TIER_V2_EXPERIMENT, INVESTIGATION_ROUTING_EXPERIMENT];
         for key in keys {
             assert!(!store.is_experiment_treated(key, 0), "{key} ships inert");
             store.set(key, true).unwrap();
@@ -1814,8 +1820,8 @@ mod tests {
             assert!(store.is_experiment_treated(key, 49), "{key}");
             assert!(!store.is_experiment_treated(key, 50), "{key}");
         }
-        store.set(CI_FIX_STANDARD_TIER_EXPERIMENT, false).unwrap();
-        assert!(!store.is_experiment_treated(CI_FIX_STANDARD_TIER_EXPERIMENT, 0));
+        store.set(CI_FIX_STANDARD_TIER_V2_EXPERIMENT, false).unwrap();
+        assert!(!store.is_experiment_treated(CI_FIX_STANDARD_TIER_V2_EXPERIMENT, 0));
         assert!(store.is_experiment_treated(INVESTIGATION_ROUTING_EXPERIMENT, 0));
 
         store.set(INVESTIGATION_ROUTING_AB_SPLIT_FLAG, false).unwrap();
@@ -2218,6 +2224,7 @@ mod tests {
                 RETIRED_CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
                 ApplicableDrivers::Only(&["claude"]),
             ),
+            (CI_FIX_STANDARD_TIER_EXPERIMENT, ApplicableDrivers::All),
         ];
         assert_eq!(RETIRED_EXPERIMENTS.len(), retired_expected.len());
         for (key, drivers) in retired_expected {
@@ -2280,7 +2287,7 @@ mod tests {
     fn driver_scoped_resolution_records_not_applicable_without_drawing_an_arm() {
         let (_tmp, store) = store();
         store.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
-        store.set(CI_FIX_STANDARD_TIER_EXPERIMENT, true).unwrap();
+        store.set(CI_FIX_STANDARD_TIER_V2_EXPERIMENT, true).unwrap();
         store.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
         // Also test a split-off (All) driver-scoped experiment on an inapplicable driver.
         store.set(INVESTIGATION_ROUTING_EXPERIMENT, true).unwrap();
@@ -2308,7 +2315,7 @@ mod tests {
         );
         assert!(!grok_arms.is_treated(INVESTIGATION_ROUTING_EXPERIMENT));
         assert_eq!(
-            grok_arms.get(CI_FIX_STANDARD_TIER_EXPERIMENT),
+            grok_arms.get(CI_FIX_STANDARD_TIER_V2_EXPERIMENT),
             Some(ExperimentArm::Treatment),
             "all-driver experiment still enrols grok"
         );
@@ -2334,7 +2341,7 @@ mod tests {
         let (_tmp, store) = store();
         store.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
         store.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
-        store.set(CI_FIX_STANDARD_TIER_EXPERIMENT, true).unwrap();
+        store.set(CI_FIX_STANDARD_TIER_V2_EXPERIMENT, true).unwrap();
 
         let agy_3p_arms = store.resolve_experiment_arms_for_driver("agy-3p", |key| {
             assert_ne!(key, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT);
@@ -2350,7 +2357,7 @@ mod tests {
             Some(ExperimentArm::NotApplicable)
         );
         assert_eq!(
-            agy_3p_arms.get(CI_FIX_STANDARD_TIER_EXPERIMENT),
+            agy_3p_arms.get(CI_FIX_STANDARD_TIER_V2_EXPERIMENT),
             Some(ExperimentArm::Treatment),
             "unscoped experiments enrol agy-3p"
         );
@@ -2423,14 +2430,37 @@ mod tests {
     }
 
     #[test]
-    fn ci_fix_standard_tier_declares_no_failing_check_run_predicate() {
+    fn ci_fix_standard_tier_v2_declares_standard_reasoning_run_predicate_and_retires_v1() {
+        assert_eq!(experiment_run_predicate(CI_FIX_STANDARD_TIER_EXPERIMENT), None);
+        assert!(is_retired_experiment(CI_FIX_STANDARD_TIER_EXPERIMENT));
+        let retired = retired_experiment(CI_FIX_STANDARD_TIER_EXPERIMENT).expect("retired v1");
+        assert_eq!(retired.outcome, RetiredExperimentOutcome::Restarted);
+        assert_eq!(retired.successor, Some(CI_FIX_STANDARD_TIER_V2_EXPERIMENT));
+        assert_eq!(retired.on, "2026-12-08");
+        assert!(
+            REGISTRY.iter().all(
+                |flag| flag.name != CI_FIX_STANDARD_TIER_EXPERIMENT && flag.name != "ci_fix_standard_tier_ab_split"
+            ),
+            "retired v1 flags must be absent from REGISTRY"
+        );
+
         assert_eq!(
-            experiment_run_predicate(CI_FIX_STANDARD_TIER_EXPERIMENT),
-            Some(ExperimentRunPredicate::CiFixNoFailingCheck)
+            experiment_run_predicate(CI_FIX_STANDARD_TIER_V2_EXPERIMENT),
+            Some(ExperimentRunPredicate::CiFixStandardReasoning)
         );
         assert_eq!(
-            ExperimentRunPredicate::CiFixNoFailingCheck.label(),
-            "CI-fix revision with no failing check attached"
+            ExperimentRunPredicate::CiFixStandardReasoning.label(),
+            "Standard CI-fix revision with failing-check evidence"
+        );
+        let spec = experiment_spec(CI_FIX_STANDARD_TIER_V2_EXPERIMENT).expect("registered v2");
+        assert_eq!(spec.focus.primary_stage, "ci_fix_revision");
+        assert_eq!(spec.focus.qualification_source, QualificationSource::ExperimentMatches);
+        assert_eq!(spec.focus.guardrail, Some(GuardrailSample::Families));
+        assert!(spec.splits);
+        let (_tmp, store) = store();
+        assert_eq!(
+            store.experiment_state(CI_FIX_STANDARD_TIER_V2_EXPERIMENT),
+            ExperimentState::Off
         );
         assert_eq!(experiment_run_predicate(DELTA_REREVIEW_EXPERIMENT), None);
         assert_eq!(experiment_run_predicate("unregistered_key"), None);

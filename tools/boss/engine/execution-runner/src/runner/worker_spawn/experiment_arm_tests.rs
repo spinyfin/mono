@@ -245,13 +245,13 @@ async fn slim_worker_brief_treatment_shrinks_the_brief_and_is_recorded() {
     }
 }
 
-async fn compose_ci_fix_revision(
+async fn compose_ci_fix_revision_full(
     created_via: &str,
     reasoning: boss_protocol::ReasoningMode,
     effort: boss_protocol::EffortLevel,
     arms: ExperimentArmSet,
     workspace: &Path,
-) -> crate::effort::SpawnConfig {
+) -> ComposedWorkerSpawn {
     let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
     let execution = WorkExecution::builder()
         .id("exec_cifix_01")
@@ -289,11 +289,22 @@ async fn compose_ci_fix_revision(
     )
     .await
     .unwrap()
-    .spawn_config
 }
 
-/// A no-evidence CI-fix revision belongs exclusively to `ci_fix_standard_tier`.
-/// `investigation_routing` must never reroute it in either CI-fix arm, while
+async fn compose_ci_fix_revision(
+    created_via: &str,
+    reasoning: boss_protocol::ReasoningMode,
+    effort: boss_protocol::EffortLevel,
+    arms: ExperimentArmSet,
+    workspace: &Path,
+) -> crate::effort::SpawnConfig {
+    compose_ci_fix_revision_full(created_via, reasoning, effort, arms, workspace)
+        .await
+        .spawn_config
+}
+
+/// `investigation_routing` must never reroute no-evidence CI-fix revisions,
+/// and retired `ci_fix_standard_tier` arms no longer step them down while
 /// ordinary design/investigation work is still routed.
 #[tokio::test]
 async fn investigation_routing_does_not_reroute_no_evidence_ci_fix_revisions() {
@@ -344,17 +355,12 @@ async fn investigation_routing_does_not_reroute_no_evidence_ci_fix_revisions() {
                 under_treated.model_source, under_control.model_source,
                 "{level:?} {ci_arm:?}"
             );
-            if ci_arm == Some(ExperimentArm::Treatment) {
-                assert_eq!(under_treated.model, "sonnet", "{level:?}");
-                assert_eq!(under_treated.effort_value, Some("high"), "{level:?}");
-            } else {
-                assert_eq!(under_treated.model, "fable", "{level:?}");
-                assert_eq!(
-                    under_treated.model_source,
-                    crate::effort::ModelResolutionSource::DesignInvestigationTier,
-                    "{level:?} {ci_arm:?}"
-                );
-            }
+            assert_eq!(under_treated.model, "fable", "{level:?} {ci_arm:?}");
+            assert_eq!(
+                under_treated.model_source,
+                crate::effort::ModelResolutionSource::DesignInvestigationTier,
+                "{level:?} {ci_arm:?}"
+            );
         }
     }
     // Ordinary design/investigation work is still routed.
@@ -369,7 +375,7 @@ async fn investigation_routing_does_not_reroute_no_evidence_ci_fix_revisions() {
     assert_eq!(design.model, "opus");
 }
 
-fn mint_no_evidence_ci_fix(db: &WorkDb, workspace: &Path) -> (Task, WorkExecution) {
+fn mint_evidence_ci_fix(db: &WorkDb, workspace: &Path, effort: boss_protocol::EffortLevel) -> (Task, WorkExecution) {
     use crate::test_support::{create_product, create_test_chore};
     use crate::work::CreateExecutionInput;
     use boss_protocol::{CREATED_VIA_CI_FIX_PREFIX, CreateRevisionInput, ReasoningMode};
@@ -387,9 +393,10 @@ fn mint_no_evidence_ci_fix(db: &WorkDb, workspace: &Path) -> (Task, WorkExecutio
         .create_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(parent.id.clone())
-                .description("Diagnose queue eviction.")
+                .description("Fix failing unit test.")
                 .created_via(format!("{CREATED_VIA_CI_FIX_PREFIX}att-1"))
-                .reasoning(ReasoningMode::Investigation)
+                .effort_level(effort)
+                .reasoning(ReasoningMode::Standard)
                 .build(),
             &crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open),
         )
@@ -407,12 +414,13 @@ fn mint_no_evidence_ci_fix(db: &WorkDb, workspace: &Path) -> (Task, WorkExecutio
     (revision, execution)
 }
 
-/// Toggling `ci_fix_standard_tier` or its split between minting the revision
-/// and its first launch cannot split the recorded arm from the tier that runs.
+/// Toggling `ci_fix_standard_tier_v2` or its split between minting the revision
+/// and its first launch cannot split the recorded arm from the effort that runs.
 #[tokio::test]
-async fn ci_fix_standard_tier_matches_recorded_arm_when_flags_toggle_before_first_launch() {
+async fn ci_fix_standard_tier_v2_matches_recorded_arm_when_flags_toggle_before_first_launch() {
     use crate::feature_flags::{
-        CI_FIX_STANDARD_TIER_AB_SPLIT_FLAG, CI_FIX_STANDARD_TIER_EXPERIMENT, FeatureFlagsStore, TREATMENT_BUCKET_LIMIT,
+        CI_FIX_STANDARD_TIER_V2_AB_SPLIT_FLAG, CI_FIX_STANDARD_TIER_V2_EXPERIMENT, FeatureFlagsStore,
+        TREATMENT_BUCKET_LIMIT,
     };
     use crate::runner::experiment_arms::resolve_launch_experiment_arms;
     use boss_protocol::{EffortLevel, ReasoningMode};
@@ -424,12 +432,12 @@ async fn ci_fix_standard_tier_matches_recorded_arm_when_flags_toggle_before_firs
     flags.load().unwrap();
 
     // Case 1: minted with key off, then key turned on (split off) before first launch.
-    let (revision, execution) = mint_no_evidence_ci_fix(&db, workspace.path());
-    flags.set(CI_FIX_STANDARD_TIER_EXPERIMENT, true).unwrap();
-    flags.set(CI_FIX_STANDARD_TIER_AB_SPLIT_FLAG, false).unwrap();
+    let (revision, execution) = mint_evidence_ci_fix(&db, workspace.path(), EffortLevel::Medium);
+    flags.set(CI_FIX_STANDARD_TIER_V2_EXPERIMENT, true).unwrap();
+    flags.set(CI_FIX_STANDARD_TIER_V2_AB_SPLIT_FLAG, false).unwrap();
     let arms = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
     assert_eq!(
-        arms.get(CI_FIX_STANDARD_TIER_EXPERIMENT),
+        arms.get(CI_FIX_STANDARD_TIER_V2_EXPERIMENT),
         Some(ExperimentArm::Treatment)
     );
     let composed = compose_worker_spawn(
@@ -448,21 +456,32 @@ async fn ci_fix_standard_tier_matches_recorded_arm_when_flags_toggle_before_firs
     .unwrap();
     assert_eq!(composed.spawn_config.model, "sonnet");
     assert_eq!(composed.spawn_config.reasoning, Some(ReasoningMode::Standard));
-    assert_eq!(composed.spawn_config.effort_level, Some(EffortLevel::Medium));
-    assert_eq!(composed.spawn_config.effort_value, Some("high"));
+    assert_eq!(composed.spawn_config.effort_level, Some(EffortLevel::Small));
+    assert_eq!(composed.spawn_config.effort_value, Some("medium"));
+    assert_eq!(
+        composed.spawn_config.matched_experiments,
+        Some(vec![CI_FIX_STANDARD_TIER_V2_EXPERIMENT.to_owned()])
+    );
+    assert_eq!(
+        composed.applications.get(CI_FIX_STANDARD_TIER_V2_EXPERIMENT),
+        Some(&crate::work::TreatmentApplication::applied(Some("model")))
+    );
 
     // Case 2: minted with split off (all treated), then split turned on before first launch
     // for a family that hashes into control.
     let (control_rev, control_exec) = loop {
-        let (rev, exec) = mint_no_evidence_ci_fix(&db, workspace.path());
+        let (rev, exec) = mint_evidence_ci_fix(&db, workspace.path(), EffortLevel::Medium);
         let family = db.experiment_family_root(&exec).unwrap();
-        if crate::work::experiment_bucket(&family, CI_FIX_STANDARD_TIER_EXPERIMENT) >= TREATMENT_BUCKET_LIMIT {
+        if crate::work::experiment_bucket(&family, CI_FIX_STANDARD_TIER_V2_EXPERIMENT) >= TREATMENT_BUCKET_LIMIT {
             break (rev, exec);
         }
     };
-    flags.set(CI_FIX_STANDARD_TIER_AB_SPLIT_FLAG, true).unwrap();
+    flags.set(CI_FIX_STANDARD_TIER_V2_AB_SPLIT_FLAG, true).unwrap();
     let arms = resolve_launch_experiment_arms(&flags, &db, &control_exec, "claude");
-    assert_eq!(arms.get(CI_FIX_STANDARD_TIER_EXPERIMENT), Some(ExperimentArm::Control));
+    assert_eq!(
+        arms.get(CI_FIX_STANDARD_TIER_V2_EXPERIMENT),
+        Some(ExperimentArm::Control)
+    );
     let composed = compose_worker_spawn(
         &db,
         "worker-1",
@@ -477,34 +496,41 @@ async fn ci_fix_standard_tier_matches_recorded_arm_when_flags_toggle_before_firs
     )
     .await
     .unwrap();
-    assert_eq!(composed.spawn_config.model, "fable");
-    assert_eq!(composed.spawn_config.reasoning, Some(ReasoningMode::Investigation));
+    assert_eq!(composed.spawn_config.model, "sonnet");
+    assert_eq!(composed.spawn_config.reasoning, Some(ReasoningMode::Standard));
+    assert_eq!(composed.spawn_config.effort_level, Some(EffortLevel::Medium));
+    assert_eq!(composed.spawn_config.effort_value, Some("high"));
+    assert_eq!(
+        composed.spawn_config.matched_experiments,
+        Some(vec![CI_FIX_STANDARD_TIER_V2_EXPERIMENT.to_owned()])
+    );
 }
 
 /// A retry after turning off the key or master switch records `stopped` and
-/// reverts to the revision's original investigation tier.
+/// reverts to the revision's original effort level.
 #[tokio::test]
-async fn ci_fix_standard_tier_retry_after_stop_reverts_to_investigation_tier() {
+async fn ci_fix_standard_tier_v2_retry_after_stop_reverts_to_control_effort() {
     use crate::feature_flags::{
-        CI_FIX_STANDARD_TIER_AB_SPLIT_FLAG, CI_FIX_STANDARD_TIER_EXPERIMENT, FeatureFlagsStore, TOKEN_EXPERIMENTS_FLAG,
+        CI_FIX_STANDARD_TIER_V2_AB_SPLIT_FLAG, CI_FIX_STANDARD_TIER_V2_EXPERIMENT, FeatureFlagsStore,
+        TOKEN_EXPERIMENTS_FLAG,
     };
     use crate::runner::experiment_arms::resolve_launch_experiment_arms;
     use crate::work::ExecutionLaunchRecord;
-    use boss_protocol::ReasoningMode;
+    use boss_protocol::{EffortLevel, ReasoningMode};
 
     let workspace = tempfile::tempdir().unwrap();
-    for stop_flag in [CI_FIX_STANDARD_TIER_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG] {
+    for stop_flag in [CI_FIX_STANDARD_TIER_V2_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG] {
         let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
         let flags_dir = tempfile::tempdir().unwrap();
         let flags = FeatureFlagsStore::new(flags_dir.path().join("feature-flags.toml"));
         flags.load().unwrap();
-        flags.set(CI_FIX_STANDARD_TIER_EXPERIMENT, true).unwrap();
-        flags.set(CI_FIX_STANDARD_TIER_AB_SPLIT_FLAG, false).unwrap();
+        flags.set(CI_FIX_STANDARD_TIER_V2_EXPERIMENT, true).unwrap();
+        flags.set(CI_FIX_STANDARD_TIER_V2_AB_SPLIT_FLAG, false).unwrap();
 
-        let (revision, execution) = mint_no_evidence_ci_fix(&db, workspace.path());
+        let (revision, execution) = mint_evidence_ci_fix(&db, workspace.path(), EffortLevel::Large);
         let first_arms = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
         assert_eq!(
-            first_arms.get(CI_FIX_STANDARD_TIER_EXPERIMENT),
+            first_arms.get(CI_FIX_STANDARD_TIER_V2_EXPERIMENT),
             Some(ExperimentArm::Treatment)
         );
         let first = compose_worker_spawn(
@@ -522,6 +548,8 @@ async fn ci_fix_standard_tier_retry_after_stop_reverts_to_investigation_tier() {
         .await
         .unwrap();
         assert_eq!(first.spawn_config.model, "sonnet");
+        assert_eq!(first.spawn_config.effort_level, Some(EffortLevel::Medium));
+        assert_eq!(first.spawn_config.effort_value, Some("high"));
         db.record_execution_launch(&ExecutionLaunchRecord {
             execution_id: &execution.id,
             driver: &first.spawn_config.driver,
@@ -534,7 +562,7 @@ async fn ci_fix_standard_tier_retry_after_stop_reverts_to_investigation_tier() {
         flags.set(stop_flag, false).unwrap();
         let retry_arms = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
         assert_eq!(
-            retry_arms.get(CI_FIX_STANDARD_TIER_EXPERIMENT),
+            retry_arms.get(CI_FIX_STANDARD_TIER_V2_EXPERIMENT),
             Some(ExperimentArm::Stopped),
             "stop_flag={stop_flag}"
         );
@@ -552,76 +580,280 @@ async fn ci_fix_standard_tier_retry_after_stop_reverts_to_investigation_tier() {
         )
         .await
         .unwrap();
-        assert_eq!(retry.spawn_config.model, "fable", "stop_flag={stop_flag}");
+        assert_eq!(retry.spawn_config.model, "sonnet", "stop_flag={stop_flag}");
         assert_eq!(
             retry.spawn_config.reasoning,
-            Some(ReasoningMode::Investigation),
+            Some(ReasoningMode::Standard),
             "stop_flag={stop_flag}"
         );
         assert_eq!(
+            retry.spawn_config.effort_level,
+            Some(EffortLevel::Large),
+            "stop_flag={stop_flag}"
+        );
+        assert_eq!(retry.spawn_config.effort_value, Some("xhigh"), "stop_flag={stop_flag}");
+        assert_eq!(
             retry.spawn_config.experiment_arms.as_deref(),
-            Some(r#"{"ci_fix_standard_tier":"stopped"}"#),
+            Some(r#"{"ci_fix_standard_tier_v2":"stopped"}"#),
             "stop_flag={stop_flag}"
         );
     }
 }
 
+/// `ci_fix_standard_tier_v2` lowers effort by exactly one level (floored at
+/// `small`) on the same model tier and reasoning for Standard CI-fix revisions,
+/// leaves control unchanged, and records matches only for qualifying runs.
 #[tokio::test]
-async fn ci_fix_standard_tier_leaves_evidence_ci_fix_and_non_ci_fix_revisions_untouched() {
-    use crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT;
+async fn ci_fix_standard_tier_v2_lowers_effort_floored_at_small_and_filters_predicate() {
+    use crate::feature_flags::{CI_FIX_STANDARD_TIER_EXPERIMENT, CI_FIX_STANDARD_TIER_V2_EXPERIMENT};
     use boss_protocol::{CREATED_VIA_CI_FIX_PREFIX, EffortLevel, ReasoningMode};
 
     let workspace = tempfile::tempdir().unwrap();
     let mut treated = ExperimentArmSet::new();
-    treated.insert(CI_FIX_STANDARD_TIER_EXPERIMENT, ExperimentArm::Treatment);
+    treated.insert(CI_FIX_STANDARD_TIER_V2_EXPERIMENT, ExperimentArm::Treatment);
+    let mut control = ExperimentArmSet::new();
+    control.insert(CI_FIX_STANDARD_TIER_V2_EXPERIMENT, ExperimentArm::Control);
 
-    // CI-fix revision with attached evidence (already Standard) keeps its own effort.
-    let with_evidence = compose_ci_fix_revision(
-        &format!("{CREATED_VIA_CI_FIX_PREFIX}att-2"),
-        ReasoningMode::Standard,
-        EffortLevel::Small,
+    // 1. Treatment steps down by one level, floored at Small, keeping model & reasoning unchanged.
+    for (input_effort, expected_effort, expected_value, expected_app) in [
+        (
+            EffortLevel::Max,
+            EffortLevel::Large,
+            Some("xhigh"),
+            crate::work::TreatmentApplication::applied(Some("model")),
+        ),
+        (
+            EffortLevel::Large,
+            EffortLevel::Medium,
+            Some("high"),
+            crate::work::TreatmentApplication::applied(Some("model")),
+        ),
+        (
+            EffortLevel::Medium,
+            EffortLevel::Small,
+            Some("medium"),
+            crate::work::TreatmentApplication::applied(Some("model")),
+        ),
+        (
+            EffortLevel::Small,
+            EffortLevel::Small,
+            Some("medium"),
+            crate::work::TreatmentApplication::not_applied("effort_at_floor"),
+        ),
+        (
+            EffortLevel::Trivial,
+            EffortLevel::Trivial,
+            Some("low"),
+            crate::work::TreatmentApplication::not_applied("effort_at_floor"),
+        ),
+    ] {
+        let treated_composed = compose_ci_fix_revision_full(
+            &format!("{CREATED_VIA_CI_FIX_PREFIX}att-v2"),
+            ReasoningMode::Standard,
+            input_effort,
+            treated.clone(),
+            workspace.path(),
+        )
+        .await;
+        let treated_cfg = &treated_composed.spawn_config;
+        let control_cfg = compose_ci_fix_revision(
+            &format!("{CREATED_VIA_CI_FIX_PREFIX}att-v2"),
+            ReasoningMode::Standard,
+            input_effort,
+            control.clone(),
+            workspace.path(),
+        )
+        .await;
+
+        assert_eq!(
+            treated_cfg.effort_level,
+            Some(expected_effort),
+            "input={input_effort:?}"
+        );
+        assert_eq!(treated_cfg.effort_value, expected_value, "input={input_effort:?}");
+        assert_eq!(treated_cfg.model, control_cfg.model, "model must stay unchanged");
+        assert_eq!(treated_cfg.reasoning, Some(ReasoningMode::Standard));
+        assert_eq!(control_cfg.effort_level, Some(input_effort), "control unchanged");
+        assert_eq!(
+            treated_composed.applications.get(CI_FIX_STANDARD_TIER_V2_EXPERIMENT),
+            Some(&expected_app),
+            "input={input_effort:?}"
+        );
+        assert_eq!(
+            treated_cfg.matched_experiments,
+            Some(vec![CI_FIX_STANDARD_TIER_V2_EXPERIMENT.to_owned()]),
+            "treatment qualifying run must record match"
+        );
+        assert_eq!(
+            control_cfg.matched_experiments,
+            Some(vec![CI_FIX_STANDARD_TIER_V2_EXPERIMENT.to_owned()]),
+            "control qualifying run must record match"
+        );
+    }
+
+    // 2. Investigation-reasoning CI-fix revision is rejected by the predicate and untouched.
+    let no_evidence = compose_ci_fix_revision(
+        &format!("{CREATED_VIA_CI_FIX_PREFIX}no-evidence"),
+        ReasoningMode::Investigation,
+        EffortLevel::Large,
         treated.clone(),
         workspace.path(),
     )
     .await;
-    assert_eq!(with_evidence.model, "sonnet");
-    assert_eq!(with_evidence.effort_level, Some(EffortLevel::Small));
-    assert_eq!(with_evidence.effort_value, Some("medium"));
-    assert_eq!(with_evidence.matched_experiments, Some(vec![]));
+    assert_eq!(no_evidence.model, "fable");
+    assert_eq!(no_evidence.reasoning, Some(ReasoningMode::Investigation));
+    assert_eq!(no_evidence.effort_level, Some(EffortLevel::Large));
+    assert_eq!(no_evidence.matched_experiments, Some(vec![]));
 
-    // Non-CI-fix revision with Investigation reasoning is untouched.
-    let review_rev = compose_ci_fix_revision(
-        "pr-review:batch-1",
-        ReasoningMode::Investigation,
-        EffortLevel::Small,
-        treated,
-        workspace.path(),
-    )
-    .await;
-    assert_eq!(review_rev.model, "fable");
-    assert_eq!(review_rev.reasoning, Some(ReasoningMode::Investigation));
-    assert_eq!(review_rev.matched_experiments, Some(vec![]));
-
-    // Both treatment and control no-evidence CI-fix revisions record the
-    // predicate match at launch so control runs that would have been treated
-    // are identifiable at readout time.
-    for arm in [ExperimentArm::Treatment, ExperimentArm::Control] {
-        let mut arms = ExperimentArmSet::new();
-        arms.insert(CI_FIX_STANDARD_TIER_EXPERIMENT, arm);
-        let composed = compose_ci_fix_revision(
-            &format!("{CREATED_VIA_CI_FIX_PREFIX}no-evidence"),
-            ReasoningMode::Investigation,
+    // 3. Non-CI-fix revisions at Standard reasoning are rejected and untouched.
+    for created_via in ["pr-review:batch-1", "merge-conflict:crz-1", "human"] {
+        let non_ci = compose_ci_fix_revision(
+            created_via,
+            ReasoningMode::Standard,
             EffortLevel::Large,
-            arms,
+            treated.clone(),
             workspace.path(),
         )
         .await;
-        assert_eq!(
-            composed.matched_experiments,
-            Some(vec![CI_FIX_STANDARD_TIER_EXPERIMENT.to_owned()]),
-            "arm {arm:?} must record predicate match for no-evidence CI-fix revision"
-        );
+        assert_eq!(non_ci.effort_level, Some(EffortLevel::Large), "{created_via}");
+        assert_eq!(non_ci.matched_experiments, Some(vec![]), "{created_via}");
     }
+
+    // 4. `ci_remediation` retrigger executions are rejected even with ci-fix provenance & Standard reasoning.
+    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let retrigger_exec = WorkExecution::builder()
+        .id("exec_retrigger_01")
+        .work_item_id("task-retrigger")
+        .kind(ExecutionKind::CiRemediation)
+        .status(ExecutionStatus::Running)
+        .repo_remote_url("git@github.com:org/repo.git")
+        .workspace_path(workspace.path().to_string_lossy())
+        .created_at("2026-05-15T00:00:00Z")
+        .build();
+    let retrigger_task = Task::builder()
+        .id("task-retrigger")
+        .product_id("prod-cifix")
+        .kind(TaskKind::Revision)
+        .name("CI remediation retrigger")
+        .description("Retrigger flaky CI.")
+        .status(TaskStatus::Todo)
+        .created_via(format!("{CREATED_VIA_CI_FIX_PREFIX}retrigger-1"))
+        .effort_level(EffortLevel::Large)
+        .reasoning(ReasoningMode::Standard)
+        .created_at("2026-05-15T00:00:00Z")
+        .updated_at("2026-05-15T00:00:00Z")
+        .build();
+    let retrigger_composed = compose_worker_spawn(
+        &db,
+        "worker-cifix",
+        &retrigger_exec,
+        &WorkItem::Task(retrigger_task),
+        workspace.path(),
+        None,
+        WorkerSpawnOpts::builder()
+            .review_signal_checks(|_| &[])
+            .experiment_arms(treated.clone())
+            .build(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(retrigger_composed.spawn_config.effort_level, Some(EffortLevel::Large));
+    assert_eq!(retrigger_composed.spawn_config.matched_experiments, Some(vec![]));
+    assert_eq!(
+        retrigger_composed.applications.get(CI_FIX_STANDARD_TIER_V2_EXPERIMENT),
+        Some(&crate::work::TreatmentApplication::not_applied("not_evidence_ci_fix"))
+    );
+
+    // 5. Unclassified (reasoning = None) CI-fix revision is rejected and untouched.
+    let unclassified_exec = WorkExecution::builder()
+        .id("exec_unclassified_01")
+        .work_item_id("rev-unclassified")
+        .kind(ExecutionKind::RevisionImplementation)
+        .status(ExecutionStatus::Running)
+        .repo_remote_url("git@github.com:org/repo.git")
+        .workspace_path(workspace.path().to_string_lossy())
+        .created_at("2026-05-15T00:00:00Z")
+        .build();
+    let unclassified_task = Task::builder()
+        .id("rev-unclassified")
+        .product_id("prod-cifix")
+        .kind(TaskKind::Revision)
+        .name("Unclassified CI fix")
+        .description("Legacy revision.")
+        .status(TaskStatus::Todo)
+        .created_via(format!("{CREATED_VIA_CI_FIX_PREFIX}legacy-1"))
+        .effort_level(EffortLevel::Large)
+        .created_at("2026-05-15T00:00:00Z")
+        .updated_at("2026-05-15T00:00:00Z")
+        .build();
+    let unclassified_composed = compose_worker_spawn(
+        &db,
+        "worker-cifix",
+        &unclassified_exec,
+        &WorkItem::Task(unclassified_task),
+        workspace.path(),
+        None,
+        WorkerSpawnOpts::builder()
+            .review_signal_checks(|_| &[])
+            .experiment_arms(treated)
+            .build(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        unclassified_composed.spawn_config.effort_level,
+        Some(EffortLevel::Large)
+    );
+    assert_eq!(unclassified_composed.spawn_config.matched_experiments, Some(vec![]));
+
+    // 6. A retired `ci_fix_standard_tier` arm no longer modifies launches and records `retired_restarted`.
+    let mut retired_v1 = ExperimentArmSet::new();
+    retired_v1.insert(CI_FIX_STANDARD_TIER_EXPERIMENT, ExperimentArm::Treatment);
+    let retired_exec = WorkExecution::builder()
+        .id("exec_retired_v1")
+        .work_item_id("rev-retired-v1")
+        .kind(ExecutionKind::RevisionImplementation)
+        .status(ExecutionStatus::Running)
+        .repo_remote_url("git@github.com:org/repo.git")
+        .workspace_path(workspace.path().to_string_lossy())
+        .created_at("2026-05-15T00:00:00Z")
+        .build();
+    let retired_task = Task::builder()
+        .id("rev-retired-v1")
+        .product_id("prod-cifix")
+        .kind(TaskKind::Revision)
+        .name("No-evidence CI fix")
+        .description("Diagnose queue eviction.")
+        .status(TaskStatus::Todo)
+        .created_via(format!("{CREATED_VIA_CI_FIX_PREFIX}retired-1"))
+        .effort_level(EffortLevel::Large)
+        .reasoning(ReasoningMode::Investigation)
+        .created_at("2026-05-15T00:00:00Z")
+        .updated_at("2026-05-15T00:00:00Z")
+        .build();
+    let retired_composed = compose_worker_spawn(
+        &db,
+        "worker-cifix",
+        &retired_exec,
+        &WorkItem::Task(retired_task),
+        workspace.path(),
+        None,
+        WorkerSpawnOpts::builder()
+            .review_signal_checks(|_| &[])
+            .experiment_arms(retired_v1)
+            .build(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(retired_composed.spawn_config.model, "fable");
+    assert_eq!(
+        retired_composed.spawn_config.reasoning,
+        Some(ReasoningMode::Investigation)
+    );
+    assert_eq!(
+        retired_composed.applications.get(CI_FIX_STANDARD_TIER_EXPERIMENT),
+        Some(&crate::work::TreatmentApplication::not_applied("retired_restarted"))
+    );
 }
 
 /// Supervisors use the Balanced tier even with no experiment arms.
@@ -1101,10 +1333,10 @@ async fn compose_worker_spawn_records_not_applicable_for_driver_scoped_experimen
 }
 
 #[tokio::test]
-async fn no_evidence_ci_fix_applicability_driver_matches_launched_driver_in_both_arms() {
+async fn ci_fix_standard_tier_v2_applicability_driver_matches_launched_driver() {
     use crate::feature_flags::{
-        CI_FIX_STANDARD_TIER_AB_SPLIT_FLAG, CI_FIX_STANDARD_TIER_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG,
-        CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, FeatureFlagsStore,
+        CI_FIX_STANDARD_TIER_V2_AB_SPLIT_FLAG, CI_FIX_STANDARD_TIER_V2_EXPERIMENT,
+        CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, FeatureFlagsStore,
     };
     use boss_protocol::{
         CREATED_VIA_CI_FIX_PREFIX, CreateExecutionInput, CreateProjectInput, CreateTaskInput, EffortLevel,
@@ -1129,23 +1361,23 @@ async fn no_evidence_ci_fix_applicability_driver_matches_launched_driver_in_both
         )
         .unwrap();
 
-    // Case 1: `ci_fix_standard_tier` is OFF -> no-evidence CI-fix revision stays on
-    // Investigation tier, so the product's `grok` default yields to `claude` (grok does
-    // not support design/investigation tier). Experiment applicability must see `claude`
-    // and enroll `claude_lean_environment_v2` as treatment, matching `spawn_config.driver`.
-    let flags_off_dir = tempfile::tempdir().unwrap();
-    let flags_off = std::sync::Arc::new(FeatureFlagsStore::new(flags_off_dir.path().join("feature-flags.toml")));
-    flags_off.load().unwrap();
-    flags_off.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
-    flags_off.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
-    flags_off.set(CI_FIX_STANDARD_TIER_EXPERIMENT, false).unwrap();
+    // Case 1: Investigation CI-fix revision on a `grok` product yields to `claude`
+    // (grok does not support investigation tier) even when `ci_fix_standard_tier_v2`
+    // is enabled, because v2 does not touch Investigation runs.
+    let flags_dir = tempfile::tempdir().unwrap();
+    let flags = std::sync::Arc::new(FeatureFlagsStore::new(flags_dir.path().join("feature-flags.toml")));
+    flags.load().unwrap();
+    flags.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
+    flags.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
+    flags.set(CI_FIX_STANDARD_TIER_V2_EXPERIMENT, true).unwrap();
+    flags.set(CI_FIX_STANDARD_TIER_V2_AB_SPLIT_FLAG, false).unwrap();
 
     let task_yielded = db
         .create_task(
             CreateTaskInput::builder()
                 .product_id(&product.id)
                 .project_id(&project.id)
-                .name("CI fix without step-down")
+                .name("No-evidence CI fix")
                 .created_via(format!("{CREATED_VIA_CI_FIX_PREFIX}attempt-1"))
                 .effort_level(EffortLevel::Large)
                 .reasoning(ReasoningMode::Investigation)
@@ -1170,68 +1402,66 @@ async fn no_evidence_ci_fix_applicability_driver_matches_launched_driver_in_both
         None,
         WorkerSpawnOpts::builder()
             .review_signal_checks(|_| &[])
-            .feature_flags(flags_off)
+            .feature_flags(flags.clone())
             .build(),
     )
     .await
     .unwrap();
     assert_eq!(composed_yielded.spawn_config.driver, "claude");
+    assert_eq!(composed_yielded.spawn_config.effort_level, Some(EffortLevel::Large));
+    assert_eq!(composed_yielded.spawn_config.matched_experiments, Some(vec![]));
     assert_eq!(
         composed_yielded.spawn_config.experiment_arms.as_deref(),
-        Some(r#"{"claude_lean_environment_v2":"treatment"}"#)
+        Some(r#"{"ci_fix_standard_tier_v2":"treatment","claude_lean_environment_v2":"treatment"}"#)
     );
 
-    // Case 2: `ci_fix_standard_tier` is ON (100% treatment) -> no-evidence CI-fix
-    // revision steps down to Standard tier + Medium effort, so the `grok` pin is
-    // honoured. Experiment applicability must see `grok` (matching `spawn_config.driver`)
-    // and record `claude_lean_environment_v2` as `not_applicable`.
-    let flags_on_dir = tempfile::tempdir().unwrap();
-    let flags_on = std::sync::Arc::new(FeatureFlagsStore::new(flags_on_dir.path().join("feature-flags.toml")));
-    flags_on.load().unwrap();
-    flags_on.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
-    flags_on.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
-    flags_on.set(CI_FIX_STANDARD_TIER_EXPERIMENT, true).unwrap();
-    flags_on.set(CI_FIX_STANDARD_TIER_AB_SPLIT_FLAG, false).unwrap();
-
-    let task_stepped = db
+    // Case 2: Standard CI-fix revision keeps the `grok` driver, steps effort down
+    // from `Medium` to `Small`, and records `claude_lean_environment_v2` as `not_applicable`.
+    let task_standard = db
         .create_task(
             CreateTaskInput::builder()
                 .product_id(&product.id)
                 .project_id(&project.id)
-                .name("CI fix with step-down")
-                .created_via(format!("{CREATED_VIA_CI_FIX_PREFIX}attempt-1"))
-                .effort_level(EffortLevel::Large)
-                .reasoning(ReasoningMode::Investigation)
+                .name("Evidence-bearing CI fix")
+                .created_via(format!("{CREATED_VIA_CI_FIX_PREFIX}attempt-2"))
+                .effort_level(EffortLevel::Medium)
+                .reasoning(ReasoningMode::Standard)
                 .build(),
         )
         .unwrap();
-    let exec_stepped = db
+    let exec_standard = db
         .create_execution(
             CreateExecutionInput::builder()
-                .work_item_id(&task_stepped.id)
+                .work_item_id(&task_standard.id)
                 .kind(ExecutionKind::RevisionImplementation)
                 .repo_remote_url("git@github.com:org/repo.git")
                 .build(),
         )
         .unwrap();
-    let composed_stepped = compose_worker_spawn(
+    let composed_standard = compose_worker_spawn(
         &db,
         "worker-1",
-        &exec_stepped,
-        &WorkItem::Task(task_stepped),
+        &exec_standard,
+        &WorkItem::Task(task_standard),
         workspace.path(),
         None,
         WorkerSpawnOpts::builder()
             .review_signal_checks(|_| &[])
-            .feature_flags(flags_on)
+            .feature_flags(flags)
             .build(),
     )
     .await
     .unwrap();
-    assert_eq!(composed_stepped.spawn_config.driver, "grok");
+    assert_eq!(composed_standard.spawn_config.driver, "grok");
+    assert_eq!(composed_standard.spawn_config.effort_level, Some(EffortLevel::Small));
+    assert_eq!(composed_standard.spawn_config.effort_value, Some("medium"));
     assert_eq!(
-        composed_stepped.spawn_config.experiment_arms.as_deref(),
-        Some(r#"{"ci_fix_standard_tier":"treatment","claude_lean_environment_v2":"not_applicable"}"#)
+        composed_standard.spawn_config.matched_experiments,
+        Some(vec![CI_FIX_STANDARD_TIER_V2_EXPERIMENT.to_owned()])
+    );
+    assert_eq!(
+        composed_standard.spawn_config.experiment_arms.as_deref(),
+        Some(r#"{"ci_fix_standard_tier_v2":"treatment","claude_lean_environment_v2":"not_applicable"}"#)
     );
 }
 

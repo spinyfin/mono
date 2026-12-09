@@ -720,11 +720,23 @@ fn run_matches_experiment_predicate(
     row_reasoning: Option<ReasoningMode>,
 ) -> bool {
     match predicate {
-        crate::feature_flags::ExperimentRunPredicate::CiFixNoFailingCheck => {
+        crate::feature_flags::ExperimentRunPredicate::CiFixStandardReasoning => {
             *execution_kind == ExecutionKind::RevisionImplementation
                 && created_via.is_some_and(|cv| cv.starts_with(boss_protocol::CREATED_VIA_CI_FIX_PREFIX))
-                && row_reasoning == Some(ReasoningMode::Investigation)
+                && row_reasoning == Some(ReasoningMode::Standard)
         }
+    }
+}
+
+/// Lower an effort level by one rung, floored at [`EffortLevel::Small`].
+/// A row already at `Small` or `Trivial` is left unchanged.
+fn lower_effort_floored_at_small(level: EffortLevel) -> EffortLevel {
+    match level {
+        EffortLevel::Max => EffortLevel::Large,
+        EffortLevel::Large => EffortLevel::Medium,
+        EffortLevel::Medium => EffortLevel::Small,
+        EffortLevel::Small => EffortLevel::Small,
+        EffortLevel::Trivial => EffortLevel::Trivial,
     }
 }
 
@@ -754,41 +766,46 @@ fn matched_experiment_predicates(
 fn resolve_main_pool_spawn_config(
     registry: &crate::driver::DriverRegistry,
     params: &MainPoolSpawnParams<'_>,
-    ci_fix_standard_tier: bool,
+    ci_fix_standard_tier_v2: bool,
     investigation_routing: bool,
     applications: &mut crate::work::TreatmentApplications,
 ) -> anyhow::Result<SpawnConfig> {
-    // The `ci_fix_standard_tier` treatment: a no-evidence CI-fix revision is
-    // minted with `ReasoningMode::Investigation` (whereas a CI-fix revision
-    // with attached failure evidence is minted with `ReasoningMode::Standard`).
-    // Applying the step-down here, from the arm this same launch records, keeps
-    // the launch record and the executed tier in lockstep across flag flips and
-    // kill-switch stops on retry.
-    let ci_fix_applied = ci_fix_standard_tier
-        && run_matches_experiment_predicate(
-            crate::feature_flags::ExperimentRunPredicate::CiFixNoFailingCheck,
-            &params.execution.kind,
-            work_item_created_via(params.work_item),
-            params.row_reasoning,
-        );
+    // The `ci_fix_standard_tier_v2` treatment: an engine-minted CI-fix revision
+    // carrying failing-check evidence (minted with `ReasoningMode::Standard`)
+    // steps down one effort level (floored at `small`), keeping the same model
+    // tier and reasoning. Applying the step-down here, from the arm this same
+    // launch records, keeps the launch record and executed effort in lockstep
+    // across flag flips and kill-switch stops on retry.
+    let ci_fix_v2_matches = run_matches_experiment_predicate(
+        crate::feature_flags::ExperimentRunPredicate::CiFixStandardReasoning,
+        &params.execution.kind,
+        work_item_created_via(params.work_item),
+        params.row_reasoning,
+    );
+    let effective_effort = if ci_fix_standard_tier_v2 && ci_fix_v2_matches {
+        params.row_effort.map(lower_effort_floored_at_small)
+    } else {
+        params.row_effort
+    };
+    let ci_fix_v2_applied = ci_fix_standard_tier_v2 && ci_fix_v2_matches && effective_effort != params.row_effort;
+    let ci_fix_v2_reason = if !ci_fix_v2_matches {
+        "not_evidence_ci_fix"
+    } else {
+        "effort_at_floor"
+    };
     application::decision(
         applications,
-        crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT,
-        ci_fix_applied,
+        crate::feature_flags::CI_FIX_STANDARD_TIER_V2_EXPERIMENT,
+        ci_fix_v2_applied,
         Some("model"),
-        "not_no_evidence_ci_fix",
+        ci_fix_v2_reason,
     );
-    let (effective_reasoning, effective_effort) = if ci_fix_applied {
-        (Some(ReasoningMode::Standard), Some(EffortLevel::Medium))
-    } else {
-        (params.row_reasoning, params.row_effort)
-    };
     let model_inputs = model_selection_inputs(
         &params.execution.kind,
         params.pool_policy.map(|p| p.model_tier),
         params.row_model_override,
         params.work_item_kind,
-        effective_reasoning,
+        params.row_reasoning,
     );
     // Main-pool only: a live pin that the capability gate will refuse for
     // this execution kind yields to allocation / the engine default rather
@@ -1192,29 +1209,24 @@ pub async fn compose_worker_spawn(
         .build();
     let mut applicability_driver: Option<String> = None;
     let experiment_arms = if let Some(flags) = feature_flags.as_deref() {
-        super::experiment_arms::resolve_launch_experiment_arms_with_driver(
-            flags,
-            work_db,
-            execution,
-            |ci_fix_treated| {
-                let driver = if execution.kind == ExecutionKind::PrReviewGuide {
-                    REVIEW_GUIDE_DRIVER.to_owned()
-                } else if let Some(member) = batch_member.as_ref() {
-                    member.requested_driver.clone()
-                } else {
-                    let config = resolve_main_pool_spawn_config(
-                        &registry,
-                        &main_pool_params,
-                        ci_fix_treated,
-                        false,
-                        &mut Default::default(),
-                    )?;
-                    config.driver
-                };
-                applicability_driver = Some(driver.clone());
-                Ok::<_, anyhow::Error>(driver)
-            },
-        )?
+        super::experiment_arms::resolve_launch_experiment_arms_with_driver(flags, work_db, execution, || {
+            let driver = if execution.kind == ExecutionKind::PrReviewGuide {
+                REVIEW_GUIDE_DRIVER.to_owned()
+            } else if let Some(member) = batch_member.as_ref() {
+                member.requested_driver.clone()
+            } else {
+                let config = resolve_main_pool_spawn_config(
+                    &registry,
+                    &main_pool_params,
+                    false,
+                    false,
+                    &mut Default::default(),
+                )?;
+                config.driver
+            };
+            applicability_driver = Some(driver.clone());
+            Ok::<_, anyhow::Error>(driver)
+        })?
     } else {
         experiment_arms
     };
@@ -1237,7 +1249,7 @@ pub async fn compose_worker_spawn(
         experiment_arms.is_treated(crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT);
     let ci_as_build = experiment_arms.is_treated(crate::feature_flags::CI_AS_BUILD_EXPERIMENT);
     let ci_as_checkleft = experiment_arms.is_treated(crate::feature_flags::flags::ci_as_checkleft::KEY);
-    let ci_fix_standard_tier = experiment_arms.is_treated(crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT);
+    let ci_fix_standard_tier_v2 = experiment_arms.is_treated(crate::feature_flags::CI_FIX_STANDARD_TIER_V2_EXPERIMENT);
     let ci_fix_detailed_brief = experiment_arms.is_treated(crate::feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT);
     let investigation_routing = experiment_arms.is_treated(crate::feature_flags::INVESTIGATION_ROUTING_EXPERIMENT);
     let slim_worker_brief = experiment_arms.is_treated(crate::feature_flags::SLIM_WORKER_BRIEF_EXPERIMENT);
@@ -1862,7 +1874,7 @@ pub async fn compose_worker_spawn(
             None => resolve_main_pool_spawn_config(
                 &registry,
                 &main_pool_params,
-                ci_fix_standard_tier,
+                ci_fix_standard_tier_v2,
                 investigation_routing,
                 &mut applications,
             )?,
