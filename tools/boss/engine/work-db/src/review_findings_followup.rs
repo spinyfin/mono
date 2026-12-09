@@ -237,6 +237,33 @@ pub(crate) fn insert_review_findings_followup(conn: &Connection, input: ReviewFi
     )
 }
 
+/// Resolve post-merge provenance for direct, legacy, and scope-gate follow-ups.
+/// Scope-gate work inherits its verdict's phase, so the guide and merge poller
+/// agree that it belongs to a post-merge review family.
+pub(crate) fn post_merge_review_proposal_id(conn: &Connection, created_via: &str) -> Result<Option<String>> {
+    if let Some(id) = created_via.strip_prefix(CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX) {
+        return Ok(Some(id.to_owned()));
+    }
+    let Some(id) = created_via
+        .strip_prefix(crate::review_scope_gate::CREATED_VIA_FOLLOWUP_PREFIX)
+        .or_else(|| created_via.strip_prefix(crate::review_scope_gate::CREATED_VIA_ACCEPTED_PREFIX))
+        .or_else(|| created_via.strip_prefix(CREATED_VIA_PR_REVIEW_PREFIX))
+    else {
+        return Ok(None);
+    };
+    let is_post_merge: bool = conn.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM worker_proposals p
+            JOIN pr_review_batch_members m ON m.execution_id = p.execution_id
+            JOIN pr_review_batches b ON b.id = m.batch_id
+            WHERE p.id = ?1 AND b.phase = 'post_merge'
+        )",
+        [id],
+        |row| row.get(0),
+    )?;
+    Ok(is_post_merge.then(|| id.to_owned()))
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Whether the PR family was minted by a post-merge review verdict.
@@ -246,24 +273,7 @@ impl WorkDb {
         let Some(task) = query_task(&conn, &root)? else {
             return Ok(false);
         };
-        if task.created_via.starts_with(CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX) {
-            return Ok(true);
-        }
-        // Older follow-ups used the generic prefix. Recover their origin
-        // through the verdict proposal and its review batch.
-        let Some(proposal_id) = task.created_via.strip_prefix(CREATED_VIA_PR_REVIEW_PREFIX) else {
-            return Ok(false);
-        };
-        Ok(conn.query_row(
-            "SELECT EXISTS (
-                SELECT 1 FROM worker_proposals p
-                JOIN pr_review_batch_members m ON m.execution_id = p.execution_id
-                JOIN pr_review_batches b ON b.id = m.batch_id
-                WHERE p.id = ?1 AND b.phase = 'post_merge'
-            )",
-            [proposal_id],
-            |row| row.get(0),
-        )?)
+        Ok(post_merge_review_proposal_id(&conn, &task.created_via)?.is_some())
     }
 
     /// Create a review-findings follow-up against `main` for a merged (or

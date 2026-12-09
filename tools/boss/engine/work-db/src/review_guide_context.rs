@@ -300,29 +300,9 @@ impl WorkDb {
     }
 
     fn post_merge_followup_context(&self, root: &Task) -> Result<Option<PostMergeReviewFollowup>> {
-        let proposal_id = if let Some(id) = root.created_via.strip_prefix(CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX) {
-            Some(id.to_owned())
-        } else if let Some(id) = root
-            .created_via
-            .strip_prefix(CREATED_VIA_FOLLOWUP_PREFIX)
-            .or_else(|| root.created_via.strip_prefix(CREATED_VIA_ACCEPTED_PREFIX))
-            .or_else(|| root.created_via.strip_prefix(CREATED_VIA_PR_REVIEW_PREFIX))
-        {
-            let conn = self.connect()?;
-            let is_post_merge: bool = conn.query_row(
-                "SELECT EXISTS (
-                    SELECT 1 FROM worker_proposals p
-                    JOIN pr_review_batch_members m ON m.execution_id = p.execution_id
-                    JOIN pr_review_batches b ON b.id = m.batch_id
-                    WHERE p.id = ?1 AND b.phase = 'post_merge'
-                )",
-                [id],
-                |row| row.get(0),
-            )?;
-            is_post_merge.then(|| id.to_owned())
-        } else {
-            None
-        };
+        let conn = self.connect()?;
+        let proposal_id = crate::review_findings_followup::post_merge_review_proposal_id(&conn, &root.created_via)?;
+        drop(conn);
         let Some(proposal_id) = proposal_id else {
             return Ok(None);
         };
@@ -361,17 +341,22 @@ impl WorkDb {
         let completed_at = origin_task.as_ref().and_then(|origin| origin.completed_at.clone());
         let recorded_title = origin_record_id
             .as_deref()
-            .map(|id| crate::review_scope_gate::recorded_pr_title_for_ids(&conn, &[id]))
+            .map(|id| crate::review_scope_gate::recorded_pr_title(&conn, &[id]))
             .transpose()?
             .flatten();
         let merged_date = recorded_merge_date(&conn, origin_record_id.as_deref(), completed_at.as_deref())?;
         drop(conn);
 
-        let capture = origin_record_id
-            .as_deref()
-            .map(|id| self.get_latest_pr_review_guide_source_capture(id))
-            .transpose()?
-            .flatten();
+        let capture =
+            origin_record_id
+                .as_deref()
+                .and_then(|id| match self.get_latest_pr_review_guide_source_capture(id) {
+                    Ok(capture) => capture,
+                    Err(error) => {
+                        tracing::warn!(origin_id = id, %error, "original PR source capture unavailable");
+                        None
+                    }
+                });
         let origin_pr = origin_merged_pr_from_records(
             pr_number,
             pr_url,
@@ -384,8 +369,7 @@ impl WorkDb {
         let review = match verdict {
             None => None,
             Some(verdict) => {
-                let findings =
-                    build_post_merge_findings(&conn, batch.as_ref(), &proposal_id, &verdict, &root.description)?;
+                let findings = build_post_merge_findings(&conn, batch.as_ref(), &verdict, &root.description)?;
                 let verdict_summary = (!verdict.summary.trim().is_empty()).then_some(verdict.summary);
                 Some(
                     PostMergeReviewReport::builder()
@@ -491,7 +475,6 @@ fn recorded_merge_date(
 fn build_post_merge_findings(
     conn: &Connection,
     batch: Option<&boss_protocol::ReviewBatch>,
-    _proposal_id: &str,
     verdict: &boss_pr_review::SupervisorVerdict,
     followup_description: &str,
 ) -> Result<Vec<PostMergeReviewFinding>> {
@@ -971,7 +954,7 @@ mod tests {
 
     #[test]
     fn post_merge_followup_uses_captured_pr_metadata_not_task_brief() {
-        let (_dir, db) = open_db();
+        let (dir, db) = open_db();
         let product_id = create_product(&db);
         let origin = db
             .create_chore(
@@ -1050,6 +1033,31 @@ mod tests {
         assert!(!rendered.contains("Requested work from the origin task brief"));
         assert!(!rendered.contains("Do the requested work described on the task"));
         assert!(rendered.contains("Gate engine-created follow-ups on in-flight origin work"));
+        let capture = db
+            .get_latest_pr_review_guide_source_capture(&origin.id)
+            .unwrap()
+            .unwrap();
+        let packet_path = dir.path().join(capture.packet_path.unwrap());
+        for corrupt in [true, false] {
+            if corrupt {
+                std::fs::write(&packet_path, b"invalid packet").unwrap();
+            } else {
+                std::fs::remove_file(&packet_path).unwrap();
+            }
+            let context = db
+                .review_guide_task_context(&followup.id, "https://github.com/acme/widget/pull/4288", "head")
+                .unwrap();
+            let origin_pr = context
+                .post_merge_review_followup
+                .as_ref()
+                .unwrap()
+                .origin_pr
+                .as_ref()
+                .unwrap();
+            assert_eq!(origin_pr.summary, None);
+            let rendered = boss_review_guide::render_guide_context(&context);
+            assert!(rendered.contains("Original PR summary: missing from engine records"));
+        }
     }
 
     #[test]
@@ -1339,6 +1347,60 @@ mod tests {
         assert!(rendered.contains("- Merged original PR: #3910"));
         assert!(rendered.contains("Route notes migration"));
         assert!(!rendered.contains("routed to separate work"));
+    }
+
+    #[test]
+    fn followup_provenance_agrees_for_legacy_and_scope_prefixes() {
+        for phase in ["pre_merge", "post_merge"] {
+            for prefix in [
+                CREATED_VIA_PR_REVIEW_PREFIX,
+                CREATED_VIA_FOLLOWUP_PREFIX,
+                CREATED_VIA_ACCEPTED_PREFIX,
+            ] {
+                let (_dir, db) = open_db();
+                let product_id = create_product(&db);
+                let origin = db
+                    .create_chore(
+                        CreateChoreInput::builder()
+                            .product_id(product_id.clone())
+                            .name("Origin")
+                            .build(),
+                    )
+                    .unwrap();
+                let (batch, exec_id) = seed_post_merge_batch(&db, &origin.id, 3910);
+                db.connect()
+                    .unwrap()
+                    .execute(
+                        "UPDATE pr_review_batches SET phase = ?1 WHERE id = ?2",
+                        params![phase, batch.id],
+                    )
+                    .unwrap();
+                let proposal_id = "prop_phase";
+                seed_post_merge_proposal(&db, &batch.id, &exec_id, proposal_id, vec![ordinary_finding("f-1")]);
+                let followup = db
+                    .create_chore(
+                        CreateChoreInput::builder()
+                            .product_id(product_id)
+                            .name("Review follow-up")
+                            .created_via(format!("{prefix}{proposal_id}"))
+                            .build(),
+                    )
+                    .unwrap();
+                let context = db
+                    .review_guide_task_context(&followup.id, "https://github.com/acme/widget/pull/4288", "head")
+                    .unwrap();
+                assert_eq!(
+                    context.post_merge_review_followup.is_some(),
+                    phase == "post_merge",
+                    "{phase} {prefix}"
+                );
+                assert_eq!(
+                    db.family_minted_by_post_merge_review(&followup.id).unwrap(),
+                    phase == "post_merge",
+                    "{phase} {prefix}"
+                );
+            }
+        }
     }
 
     fn seed_post_merge_batch(db: &WorkDb, origin_id: &str, pr_number: i64) -> (boss_protocol::ReviewBatch, String) {

@@ -109,9 +109,10 @@ pub struct Project {
 }
 
 /// Metadata and summary of the already-merged original PR that triggered a
-/// post-merge review. Title and summary come from the original PR's recorded
-/// source capture (or are omitted when that metadata is missing) — never from
-/// the origin task's name or description.
+/// post-merge review. Title comes from the original PR's recorded source capture,
+/// else from the PR title recorded at the start of a run on the origin; summary
+/// comes only from the source capture. Neither falls back to the origin task's
+/// name or description.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct OriginMergedPr {
