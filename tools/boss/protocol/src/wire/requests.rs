@@ -5,17 +5,18 @@ use super::*;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FrontendRequest {
-    /// Engine-side abandon for a non-terminal `ci_remediations` attempt. Distinct from `MarkCiRemediationFailed`
-    /// (the worker-facing "I gave up" surface) in that the caller is explicitly stepping away (manual override).
-    /// Idempotent on rows already terminal — returns [`FrontendEvent::WorkError`].
+    /// Manually abandon a non-terminal CI remediation attempt, distinct from
+    /// worker-facing `MarkCiRemediationFailed`. Already-terminal attempts
+    /// return [`FrontendEvent::WorkError`].
     AbandonCiRemediation {
         attempt_id: String,
         reason: String,
     },
 
-    /// Engine-side abandon: flip a non-terminal attempt to `abandoned` with the supplied reason. Distinct from
-    /// `mark-failed` in that the caller is explicitly stepping away (PR closed, parent merged externally, manual
-    /// override) rather than declaring the worker gave up. Idempotent; rows already terminal yield a WorkError.
+    /// Manually abandon a non-terminal conflict attempt with the supplied
+    /// reason (PR closed, parent merged externally, or manual override).
+    /// Unlike worker-facing `mark-failed`, this records an explicit decision
+    /// to step away. Already-terminal attempts yield a WorkError.
     AbandonConflictResolution {
         attempt_id: String,
         reason: String,

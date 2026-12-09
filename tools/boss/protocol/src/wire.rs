@@ -12,8 +12,8 @@ mod serde_defaults;
 mod envelope;
 pub use envelope::{FrontendEventEnvelope, FrontendRequestEnvelope, TaskListQuery, UnpopulatePreservedTask};
 
-mod requests;
 mod frontend_request;
+mod requests;
 pub use frontend_request::FrontendRequest;
 
 mod coordinator_chat;
