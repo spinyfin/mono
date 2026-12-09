@@ -154,6 +154,7 @@ mod nudge;
 mod pending_finalize;
 pub mod review_guide_single_call;
 mod review_guide_wait;
+mod review_skip;
 pub use pending_finalize::{PendingFinalizeSweepOutcome, RUN_DONE_FINALIZE_STUCK_ATTENTION_KIND, finalize_resolved};
 mod pr_binding_guard;
 mod pr_transition;
@@ -620,15 +621,17 @@ pub trait BranchVerifier: Send + Sync {
 
     /// Returns a canonical, comparable signature of the file-level diff
     /// between `base` and `head` in `repo_slug`: every changed file's name,
-    /// status, and unified patch text (with each hunk's `@@ -a,b +c,d @@`
-    /// line-position range normalized away — see
-    /// `normalize_patch_hunk_headers` — so a hunk that shifted position
+    /// rename source path, status, and unified patch text (with each hunk's
+    /// `@@ -a,b +c,d @@` line-position range normalized away by
+    /// `boss_engine_unified_patch::normalize` so a hunk that shifted position
     /// because an unrelated upstream commit edited the same file above it
     /// doesn't register as a content change), sorted by filename. Two
     /// calls whose underlying content is identical return byte-identical
     /// strings regardless of the commit SHAs involved — used by the
     /// pure-rebase skip gate to tell "content unchanged, only the base
-    /// moved" from a resolution that introduced real content.
+    /// moved" from a resolution that introduced real content. Incomplete
+    /// hunks and missing rename sources are rejected so inherited clean
+    /// clearance cannot be granted from truncated evidence.
     async fn fetch_diff_signature(&self, repo_slug: &str, base: &str, head: &str) -> Result<String>;
 
     /// GitHub compare `.files[]` JSON for `base...head`, using the same jq
@@ -826,19 +829,31 @@ async fn fetch_diff_line_count_cmd(repo_slug: &str, base: &str, head: &str) -> R
 #[derive(serde::Deserialize)]
 struct DiffSignatureFile {
     filename: String,
+    #[serde(default)]
+    previous_filename: Option<String>,
     status: String,
     #[serde(default)]
     patch: Option<String>,
+    #[serde(flatten)]
+    counts: DiffSignatureLineCounts,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct DiffSignatureLineCounts {
+    #[serde(default)]
+    additions: Option<u64>,
+    #[serde(default)]
+    deletions: Option<u64>,
 }
 
 /// Shell out to `gh api repos/<repo_slug>/compare/<base>...<head>` and
-/// return a canonical `(filename, status, patch)` signature of every
-/// changed file, sorted by filename and joined with control characters that
-/// cannot appear in a filename or unified-diff patch — so two signatures
-/// are byte-comparable regardless of the order GitHub returned files in.
-/// Used by the pure-rebase skip gate: identical signatures at two different
-/// `head` values (same `base`) mean the content introduced is identical,
-/// i.e. nothing changed but the base.
+/// return a canonical `(filename, previous_filename, status, patch)`
+/// signature of every changed file, sorted by filename and joined with
+/// control characters that cannot appear in a filename or unified-diff
+/// patch — so two signatures are byte-comparable regardless of the order
+/// GitHub returned files in. Used by the pure-rebase skip gate: identical
+/// signatures at two different `head` values (same `base`) mean the
+/// content introduced is identical, i.e. nothing changed but the base.
 async fn fetch_diff_signature_cmd(repo_slug: &str, base: &str, head: &str) -> Result<String> {
     let trimmed = fetch_compare_files_json_cmd(repo_slug, base, head).await?;
     diff_signature_from_json(&trimmed)
@@ -847,54 +862,65 @@ async fn fetch_diff_signature_cmd(repo_slug: &str, base: &str, head: &str) -> Re
 fn diff_signature_from_json(trimmed: &str) -> Result<String> {
     let mut files: Vec<DiffSignatureFile> =
         serde_json::from_str(trimmed).with_context(|| format!("unexpected compare files: {trimmed:?}"))?;
-    anyhow::ensure!(
-        files.len() < 300 && files.iter().all(|f| f.patch.as_deref().is_some_and(|p| !p.is_empty())),
-        "incomplete compare cannot establish patch identity"
-    );
-    files.sort_by(|a, b| a.filename.cmp(&b.filename));
-    Ok(files
-        .iter()
-        .map(|f| {
-            let patch = f.patch.as_deref().map(normalize_patch_hunk_headers).unwrap_or_default();
-            format!("{}\u{1f}{}\u{1f}{}", f.filename, f.status, patch)
-        })
-        .collect::<Vec<_>>()
-        .join("\u{1e}"))
+    anyhow::ensure!(files.len() < 300, "incomplete compare cannot establish patch identity");
+    files.sort_by(|a, b| {
+        a.filename
+            .cmp(&b.filename)
+            .then(a.previous_filename.cmp(&b.previous_filename))
+    });
+    let mut parts = Vec::with_capacity(files.len());
+    for file in &files {
+        let previous = file.previous_filename.as_deref().unwrap_or("");
+        if file.status == "renamed" && previous.trim().is_empty() {
+            anyhow::bail!("incomplete compare cannot establish patch identity");
+        }
+        let patch = match file.patch.as_deref() {
+            None | Some("")
+                if file.status == "renamed"
+                    && file.counts.additions.unwrap_or(0) == 0
+                    && file.counts.deletions.unwrap_or(0) == 0 =>
+            {
+                String::new()
+            }
+            Some(patch) if !patch.is_empty() => {
+                let expected_counts = match (file.counts.additions, file.counts.deletions) {
+                    (None, None) => None,
+                    (additions, deletions) => Some(boss_engine_unified_patch::ExpectedCounts {
+                        additions: additions.unwrap_or(0),
+                        deletions: deletions.unwrap_or(0),
+                    }),
+                };
+                boss_engine_unified_patch::normalize(patch, expected_counts).map_err(|_| invalid_patch())?
+            }
+            _ => anyhow::bail!("incomplete compare cannot establish patch identity"),
+        };
+        parts.push(format!(
+            "{}\u{1f}{}\u{1f}{}\u{1f}{}",
+            file.filename, previous, file.status, patch
+        ));
+    }
+    Ok(parts.join("\u{1e}"))
 }
 
-/// GitHub compare `.files[]` JSON (`filename`, `status`, `patch`) for band-aid classification.
+/// GitHub compare `.files[]` JSON for band-aid classification and skip
+/// identity. Rename source paths and addition/deletion counts travel with
+/// the patch so inherited clearance cannot equate distinct renames.
 async fn fetch_compare_files_json_cmd(repo_slug: &str, base: &str, head: &str) -> Result<String> {
     let trimmed = gh_scope(
         callers::COMPLETION,
-        gh_compare_jq(repo_slug, base, head, "[.files[] | {filename, status, patch}]"),
+        gh_compare_jq(
+            repo_slug,
+            base,
+            head,
+            "[.files[] | {filename, previous_filename, status, patch, additions, deletions}]",
+        ),
     )
     .await?;
     Ok(trimmed)
 }
 
-/// Strip the numeric line-position range out of every unified-diff hunk
-/// header (`@@ -a,b +c,d @@ optional-context`) in `patch`, leaving the
-/// `@@ ... @@ optional-context` marker and every context/added/removed
-/// body line untouched. Two patches whose authored content is identical
-/// but whose hunks landed at different line numbers — because an upstream
-/// commit picked up by a rebase edited the same file above the hunk —
-/// produce identical normalized output; a real content change still
-/// changes the body lines and so still changes the output. Used by
-/// [`fetch_diff_signature_cmd`] so the pure-rebase skip gate's diff
-/// signature is comparable across a base movement that shifted line
-/// numbers without touching the PR's own content.
-fn normalize_patch_hunk_headers(patch: &str) -> String {
-    patch
-        .lines()
-        .map(|line| match line.strip_prefix("@@ ") {
-            Some(rest) => match rest.find(" @@") {
-                Some(end) => format!("@@ ...{}", &rest[end..]),
-                None => line.to_owned(),
-            },
-            None => line.to_owned(),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+fn invalid_patch() -> anyhow::Error {
+    anyhow!("incomplete compare cannot establish patch identity")
 }
 
 /// Shell out to `gh pr view <pr_number> -R <repo_slug> --json title,body`

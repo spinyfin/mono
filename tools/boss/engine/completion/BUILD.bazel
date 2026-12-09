@@ -32,6 +32,7 @@ COMPLETION_DEPS = [
     "//tools/boss/engine/task-scope",
     "//tools/boss/engine/transcript-markdown:transcript_markdown",
     "//tools/boss/engine/transcript-tail",
+    "//tools/boss/engine/unified-patch",
     "//tools/boss/engine/utility-model",
     "//tools/boss/engine/utils",
     "//tools/boss/engine/work-db",

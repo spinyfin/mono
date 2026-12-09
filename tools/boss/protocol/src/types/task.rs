@@ -53,6 +53,11 @@ pub struct AiReviewBadge {
     /// Per-severity finding counts from the selected persisted verdict, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub severity_counts: Option<AiReviewSeverityCounts>,
+    /// Skip gate outcome for the current head when the badge is a skip
+    /// (`skipped_noop`, `skipped_cycle_cap`, `skipped_noop_clean`). Clients
+    /// key off this instead of matching label copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_gate_outcome: Option<String>,
 }
 
 /// Complete engine-authored merge popover. Clients render these strings without

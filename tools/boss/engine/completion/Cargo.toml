@@ -37,6 +37,7 @@ boss-engine-structured-output = { path = "../structured-output" }
 boss-engine-recovery-fixtures = { path = "../recovery-fixtures", optional = true }
 boss-engine-test-git = { path = "../test-git", optional = true }
 boss-engine-test-process = { path = "../test-process", optional = true }
+boss-engine-unified-patch = { path = "../unified-patch" }
 boss-engine-utility-model = { path = "../utility-model" }
 boss-engine-utils = { path = "../utils" }
 boss-engine-worker-bin = { path = "../worker-bin" }

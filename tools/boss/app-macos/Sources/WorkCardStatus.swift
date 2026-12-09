@@ -347,6 +347,9 @@ struct WorkCardStatus: Equatable, Identifiable {
                 let summary = finishedRevisions.map { "AI review: current head is clean (addressed by \($0))" }
                     ?? "AI review: current head is clean"
                 result = Self(id: .aiReview, tone: .good, symbol: "checkmark.shield.fill", summary: summary)
+                if task.aiReviewBadge?.skipGateOutcome == "skipped_noop_clean" {
+                    result.summary = "AI review: clean (unchanged from reviewed head)"
+                }
             case "reviewed_with_findings":
                 hasSignal = true
                 let summary: String
@@ -383,7 +386,11 @@ struct WorkCardStatus: Equatable, Identifiable {
                 }
             case "review_not_required":
                 hasSignal = true
-                if !task.hasInProgressRevision, task.aiReviewBadge?.label == "Findings addressed" {
+                if let outcome = task.aiReviewBadge?.skipGateOutcome,
+                   ["skipped_cycle_cap", "skipped_noop"].contains(outcome),
+                   let label = task.aiReviewBadge?.label {
+                    result.summary = label
+                } else if !task.hasInProgressRevision, task.aiReviewBadge?.label == "Findings addressed" {
                     result.summary = finishedRevisions.map { "AI review: findings addressed by \($0)" }
                         ?? "AI review: findings addressed"
                 } else if let sha = lastReviewedShort {
@@ -401,7 +408,12 @@ struct WorkCardStatus: Equatable, Identifiable {
                     result = Self(id: .aiReview, tone: .progress, symbol: "clock",
                                   summary: "AI review: replacement pending")
                 default:
-                    if let wait = waitOverride {
+                    if let outcome = task.aiReviewBadge?.skipGateOutcome,
+                       ["skipped_cycle_cap", "skipped_noop"].contains(outcome),
+                       context.runtime?.dispatchWaitReason == "human_review",
+                       let label = task.aiReviewBadge?.label {
+                        result.summary = label
+                    } else if let wait = waitOverride {
                         result = Self(id: .aiReview, tone: wait.tone, symbol: wait.symbol, summary: wait.summary)
                         waitDetailLines = wait.extraDetail
                     } else if !task.hasInProgressRevision, task.aiReviewBadge?.label == "Findings addressed" {

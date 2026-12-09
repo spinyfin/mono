@@ -1372,16 +1372,33 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
     let skip_head_sha = noop_skip.head_sha.as_deref().or(execution.pr_head_after.as_deref());
 
     if let Some(skip_reason) = noop_skip.reason {
+        let settle = feature_flags.is_enabled("review_skip_settlement");
+        let baseline = if settle {
+            super::review_skip::clean_skip_baseline(
+                branch_verifier,
+                repo_remote_url,
+                pr_url,
+                skip_reason,
+                last_reviewed_sha.as_deref(),
+                skip_head_sha,
+            )
+            .await
+        } else {
+            None
+        };
         tracing::info!(
             work_item_id,
             skip_reason,
             "run_done post-effects: pr_review noop skip; advancing to in_review without reviewer pass",
         );
-        if let Err(err) = work_db.record_skip_review_verdict(
+        if let Err(err) = super::review_skip::record_skip(
+            work_db,
+            settle,
             &execution.id,
             &cycle_root_id,
             skip_head_sha,
             crate::work::REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
+            baseline.as_deref(),
         ) {
             tracing::warn!(
                 execution_id = %execution.id,
@@ -1390,7 +1407,11 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
                 "run_done post-effects: failed to record skipped_noop verdict on chain root",
             );
         }
-        release_pending_review_hold_with_verdict(work_db, work_item_id, &cycle_root_id);
+        if settle {
+            release_pending_review_hold_unconditional(work_db, work_item_id);
+        } else {
+            release_pending_review_hold_with_verdict(work_db, work_item_id, &cycle_root_id);
+        }
         return;
     }
 
@@ -1400,11 +1421,14 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
             max_review_cycles,
             "run_done post-effects: pr_review cycle bound reached; skipping reviewer",
         );
-        if let Err(err) = work_db.record_skip_review_verdict(
+        if let Err(err) = super::review_skip::record_skip(
+            work_db,
+            feature_flags.is_enabled("review_skip_settlement"),
             &execution.id,
             &cycle_root_id,
             skip_head_sha,
             crate::work::REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
+            None,
         ) {
             tracing::warn!(
                 execution_id = %execution.id,
@@ -1427,7 +1451,11 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
             status: None,
             resolved_at: None,
         });
-        release_pending_review_hold_with_verdict(work_db, work_item_id, &cycle_root_id);
+        if feature_flags.is_enabled("review_skip_settlement") {
+            release_pending_review_hold_unconditional(work_db, work_item_id);
+        } else {
+            release_pending_review_hold_with_verdict(work_db, work_item_id, &cycle_root_id);
+        }
         return;
     }
 

@@ -1,5 +1,10 @@
 use super::*;
 
+enum SkipRecording<'a> {
+    Legacy,
+    Settled(Option<&'a str>),
+}
+
 pub(crate) const HELD_BACK_FINDING_IDS_MIGRATION_ID: &str = "20261201_1800_held_back_finding_ids";
 
 pub(crate) fn migrate_held_back_finding_ids(conn: &Connection) -> Result<()> {
@@ -47,16 +52,33 @@ pub const REVIEW_GATE_OUTCOME_STALE_HEAD: &str = "stale_head";
 /// (`sha_unchanged`, `empty_diff`, `trivial_diff`, or `pure_rebase`). Recorded
 /// per-head on the chain root without moving `last_reviewed_sha`.
 pub const REVIEW_GATE_OUTCOME_SKIPPED_NOOP: &str = "skipped_noop";
+/// No authored change from a verified clean baseline. This is inherited
+/// clearance, not a new reviewer pass; it does not advance the cycle counter.
+pub const REVIEW_GATE_OUTCOME_SKIPPED_NOOP_CLEAN: &str = "skipped_noop_clean";
 /// The completion gate skipped automated review because the PR's review-cycle
 /// counter reached `max_review_cycles`. Recorded per-head on the chain root
 /// without moving `last_reviewed_sha`.
 pub const REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP: &str = "skipped_cycle_cap";
 
 /// Gate outcomes that mean the completion gate explicitly declined to run an
-/// AI review for this head, so the current-head projection treats no review as
-/// due (`review_not_required`) without forging an informative clean/findings
-/// verdict or moving `last_reviewed_sha`.
-pub const SKIPPED_GATE_OUTCOMES: [&str; 2] = [REVIEW_GATE_OUTCOME_SKIPPED_NOOP, REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP];
+/// AI review for this head without moving `last_reviewed_sha`. Only
+/// `skipped_noop_clean` carries verified clean clearance; the other outcomes
+/// describe why a head remains unreviewed.
+pub const SKIPPED_GATE_OUTCOMES: [&str; 3] = [
+    REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
+    REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
+    REVIEW_GATE_OUTCOME_SKIPPED_NOOP_CLEAN,
+];
+
+/// SQL list literal for [`SKIPPED_GATE_OUTCOMES`]. Engine-owned constants,
+/// safe to interpolate.
+pub(crate) fn skipped_gate_outcomes_sql() -> String {
+    SKIPPED_GATE_OUTCOMES
+        .iter()
+        .map(|outcome| format!("'{outcome}'"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 /// Gate outcomes that represent a real completed judgement about a pass —
 /// the only ones the AI-review badge (`attach_ai_review_state`) will ever
@@ -412,8 +434,55 @@ impl WorkDb {
         head_sha: Option<&str>,
         gate_outcome: &'static str,
     ) -> Result<()> {
+        self.record_review_skip(
+            execution_id,
+            cycle_root_id,
+            head_sha,
+            gate_outcome,
+            SkipRecording::Legacy,
+        )
+    }
+
+    /// Settle a completion's skip and its superseded admission request in one
+    /// transaction. Callers may supply a baseline only after verifying that
+    /// the authored diff is unchanged; its clean verdict is checked here.
+    pub fn record_settled_review_skip(
+        &self,
+        execution_id: &str,
+        cycle_root_id: &str,
+        head_sha: Option<&str>,
+        gate_outcome: &'static str,
+        clean_baseline: Option<&str>,
+    ) -> Result<()> {
+        self.record_review_skip(
+            execution_id,
+            cycle_root_id,
+            head_sha,
+            gate_outcome,
+            SkipRecording::Settled(clean_baseline),
+        )
+    }
+
+    fn record_review_skip(
+        &self,
+        execution_id: &str,
+        cycle_root_id: &str,
+        head_sha: Option<&str>,
+        gate_outcome: &'static str,
+        recording: SkipRecording<'_>,
+    ) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut gate_outcome = gate_outcome;
+        if gate_outcome == REVIEW_GATE_OUTCOME_SKIPPED_NOOP
+            && let SkipRecording::Settled(Some(baseline)) = recording
+            && matches!(
+                super::review_badge::gate_outcome_at_head(&tx, cycle_root_id, baseline)?.as_deref(),
+                Some(REVIEW_GATE_OUTCOME_COMPLETED_CLEAN | REVIEW_GATE_OUTCOME_SKIPPED_NOOP_CLEAN)
+            )
+        {
+            gate_outcome = REVIEW_GATE_OUTCOME_SKIPPED_NOOP_CLEAN;
+        }
         let resolved_head: Option<String> = match head_sha.filter(|sha| !sha.is_empty()) {
             Some(sha) => Some(sha.to_owned()),
             None => tx
@@ -442,12 +511,17 @@ impl WorkDb {
                 execution_id,
                 cycle_root_id,
                 &ReviewVerdictInput {
-                    head_sha: resolved_head,
+                    head_sha: resolved_head.clone(),
                     findings_count: 0,
                     revision_warranted: false,
                     gate_outcome,
                 },
             )?;
+        }
+        if matches!(recording, SkipRecording::Settled(_))
+            && let Some(head) = resolved_head.as_deref()
+        {
+            super::review_batches::resolve_admission_deferred_attention_for_cycle_in_tx(&tx, cycle_root_id, head)?;
         }
         tx.commit()?;
         Ok(())
@@ -514,6 +588,27 @@ impl WorkDb {
         Ok(latest_review_verdict_in(tx, work_item_id)?.is_some_and(|verdict| {
             is_informative_gate_outcome(&verdict.gate_outcome) && verdict.head_sha.as_deref() == Some(target_sha)
         }))
+    }
+
+    /// True when completion already recorded a skip for `target_sha` on
+    /// `work_item_id`. Automatic admission must not mint another batch for a
+    /// head the PR settled as skipped; an explicit start still may.
+    pub fn skip_recorded_at_head_in_tx(
+        tx: &rusqlite::Connection,
+        work_item_id: &str,
+        target_sha: &str,
+    ) -> Result<bool> {
+        let sql = format!(
+            "SELECT EXISTS(
+                SELECT 1 FROM pr_review_verdicts
+                WHERE work_item_id = ?1
+                  AND head_sha = ?2
+                  AND gate_outcome IN ({skips})
+            )",
+            skips = skipped_gate_outcomes_sql(),
+        );
+        tx.query_row(&sql, params![work_item_id, target_sha], |row| row.get(0))
+            .map_err(Into::into)
     }
 
     /// The review verdict recorded for a specific execution, if any. Used by

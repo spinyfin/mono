@@ -329,8 +329,9 @@ pub const DISPATCH_WAIT_REASON_CODES: &[(&str, &str)] = &[
 
 /// Suffix appended to [`DISPATCH_WAIT_REASON_REVIEW_RESERVATION`] only when
 /// a recorded capacity deferral (or equivalent authoritative capacity
-/// state) says the review pool is full.
-pub const REVIEW_RESERVATION_CAPACITY_SUFFIX: &str = " (review pool full)";
+/// state) recorded a full pool at the last admission attempt. It is not a
+/// claim about current capacity; the admission sweep owns the retry.
+pub const REVIEW_RESERVATION_CAPACITY_SUFFIX: &str = " (last admission attempt: review pool full)";
 
 /// Phrase for a `review_reservation` wait. The capacity suffix is added only
 /// when `pool_full` is true.
@@ -531,7 +532,7 @@ mod tests {
         assert_eq!(review_reservation_wait_label(false), "waiting for a review reservation");
         assert_eq!(
             review_reservation_wait_label(true),
-            "waiting for a review reservation (review pool full)"
+            "waiting for a review reservation (last admission attempt: review pool full)"
         );
     }
 

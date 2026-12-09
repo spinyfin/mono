@@ -1059,6 +1059,13 @@ impl WorkDb {
     /// reaches the approved head or a head the review cleared. A skip that
     /// follows a head nobody judged (a review skipped at the cycle cap, say)
     /// does not launder that head's change.
+    ///
+    /// This chain rule is merge authorization, not an AI-reviewed-clean
+    /// verdict. The card labels a bare `skipped_noop` as not verified clean
+    /// by AI review even when this function returns [`MergeIntentReviewClearance::NothingToReview`]:
+    /// the engine's own repair hops did not introduce authored change from
+    /// the approved head, which is enough to keep merge intent, and not
+    /// enough to claim a reviewer saw the head.
     pub fn merge_intent_review_clearance(
         &self,
         work_item_id: &str,
@@ -1068,6 +1075,7 @@ impl WorkDb {
         let outcome = crate::review_badge::current_head_gate_outcome(&conn, work_item_id)?;
         Ok(match outcome.as_deref() {
             Some(crate::REVIEW_GATE_OUTCOME_COMPLETED_CLEAN) => MergeIntentReviewClearance::ReviewedClean,
+            Some(crate::REVIEW_GATE_OUTCOME_SKIPPED_NOOP_CLEAN) => MergeIntentReviewClearance::NothingToReview,
             Some(crate::REVIEW_GATE_OUTCOME_SKIPPED_NOOP) => {
                 let Some(chain) = chain else {
                     return Ok(MergeIntentReviewClearance::NotCleared);

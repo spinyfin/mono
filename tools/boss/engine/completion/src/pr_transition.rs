@@ -800,6 +800,20 @@ impl WorkerCompletionHandler {
                     let skip_head_sha = noop_skip.head_sha.as_deref().or(pr_head_after.as_deref());
 
                     if let Some(skip_reason) = noop_skip.reason {
+                        let settle = self.feature_flags.is_enabled("review_skip_settlement");
+                        let baseline = if settle {
+                            super::review_skip::clean_skip_baseline(
+                                self.branch_verifier.as_ref(),
+                                &producing.repo_remote_url,
+                                &pr_url,
+                                skip_reason,
+                                last_reviewed_sha.as_deref(),
+                                skip_head_sha,
+                            )
+                            .await
+                        } else {
+                            None
+                        };
                         tracing::info!(
                             execution_id,
                             work_item_id = %producing.work_item_id,
@@ -807,11 +821,14 @@ impl WorkerCompletionHandler {
                             trigger,
                             "pr_review noop skip: advancing to in_review without reviewer pass",
                         );
-                        if let Err(err) = self.work_db.record_skip_review_verdict(
+                        if let Err(err) = super::review_skip::record_skip(
+                            &self.work_db,
+                            settle,
                             execution_id,
                             &cycle_root_id,
                             skip_head_sha,
                             crate::work::REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
+                            baseline.as_deref(),
                         ) {
                             tracing::warn!(
                                 execution_id,
@@ -834,11 +851,14 @@ impl WorkerCompletionHandler {
                                 "pr_review cycle bound reached; skipping reviewer \
                                  and advancing to in_review",
                             );
-                            if let Err(err) = self.work_db.record_skip_review_verdict(
+                            if let Err(err) = super::review_skip::record_skip(
+                                &self.work_db,
+                                self.feature_flags.is_enabled("review_skip_settlement"),
                                 execution_id,
                                 &cycle_root_id,
                                 skip_head_sha,
                                 crate::work::REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
+                                None,
                             ) {
                                 tracing::warn!(
                                     execution_id,

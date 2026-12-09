@@ -2844,16 +2844,16 @@ mod tests {
         ));
         t.has_in_progress_revision = true;
         t.ai_review_state = Some("reviewed_with_findings".to_owned());
-        t.ai_review_badge = Some(Box::new(boss_protocol::AiReviewBadge {
-            label: "AI review: 4 findings".to_owned(),
-            system_image: "exclamationmark.circle.fill".to_owned(),
-            tooltip: String::new(),
-            findings_markdown: None,
-            finding_count: Some(4),
-            findings_revision_title: Some("Fix review findings".to_owned()),
-            findings_revision_status: Some("running".to_owned()),
-            severity_counts: None,
-        }));
+        t.ai_review_badge = Some(Box::new(
+            boss_protocol::AiReviewBadge::builder()
+                .label("AI review: 4 findings")
+                .system_image("exclamationmark.circle.fill")
+                .tooltip("")
+                .finding_count(4)
+                .findings_revision_title("Fix review findings")
+                .findings_revision_status("running")
+                .build(),
+        ));
 
         let state = resolve(&t, None).expect("merge_paused state");
         assert_eq!(state.kind, MERGE_BLOCKING_KIND_MERGE_PAUSED);
