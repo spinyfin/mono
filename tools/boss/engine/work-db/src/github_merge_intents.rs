@@ -200,7 +200,7 @@ impl WorkDb {
                 &crate::merge_intent::MergeIntentEnd {
                     status: boss_protocol::MERGE_INTENT_INVALIDATED,
                     reason: boss_protocol::MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION,
-                    detail: Some("Automatic merge ended: the PR head changed. The new head must qualify again.".into()),
+                    detail: Some(crate::auto_merge_migration::HEAD_MOVE_DETAIL.into()),
                     decided_head_sha: None,
                 },
             )?;

@@ -10,11 +10,13 @@ use boss_protocol::{
 
 pub(super) const MIGRATION_ID: &str = "20261209_0022_auto_merge";
 
-const HEAD_MOVE_DETAIL: &str = "Automatic merge ended: the PR head changed. The new head must qualify again.";
+pub(crate) const HEAD_MOVE_DETAIL: &str =
+    "Automatic merge ended: the PR head changed. The new head must qualify again.";
+pub(crate) const ACTIVE_STATUSES_SQL: &str = "'proposed', 'accepted', 'armed'";
 const REVISION_DETAIL: &str = "Automatic merge ended: a revision started. The new head must qualify again.";
 
 pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(TABLES_SQL)?;
+    conn.execute_batch(&TABLES_SQL.replace("{ACTIVE_STATUSES_SQL}", ACTIVE_STATUSES_SQL))?;
     if !crate::schema_init::table_has_column(conn, "merge_intents", "origin")? {
         conn.execute_batch(
             "ALTER TABLE merge_intents ADD COLUMN origin TEXT NOT NULL DEFAULT 'unknown'
@@ -96,7 +98,7 @@ CREATE TABLE IF NOT EXISTS auto_merge_current (
 );
 CREATE INDEX IF NOT EXISTS auto_merge_current_active
     ON auto_merge_current(work_item_id, evidence_generation)
-    WHERE status IN ('proposed', 'accepted', 'armed');
+    WHERE status IN ({ACTIVE_STATUSES_SQL});
 CREATE INDEX IF NOT EXISTS auto_merge_current_by_decision
     ON auto_merge_current(decision_id);
 
@@ -199,7 +201,7 @@ fn automatic_intent_lifecycle_trigger() -> String {
           AND EXISTS (
               SELECT 1 FROM auto_merge_current
               WHERE decision_id = NEW.decision_id
-                AND status IN ('proposed', 'accepted', 'armed')
+                AND status IN ({ACTIVE_STATUSES_SQL})
           )
          BEGIN
             INSERT INTO auto_merge_decision_lifecycle
@@ -225,7 +227,7 @@ fn automatic_intent_lifecycle_trigger() -> String {
                 intent_id = CASE WHEN NEW.status = 'merged' THEN NEW.id ELSE intent_id END,
                 updated_at = strftime('%s', 'now')
             WHERE decision_id = NEW.decision_id
-              AND status IN ('proposed', 'accepted', 'armed');
+              AND status IN ({ACTIVE_STATUSES_SQL});
          END;"
     )
 }
@@ -235,7 +237,12 @@ fn automatic_intent_lifecycle_trigger() -> String {
 #[cfg(test)]
 pub(crate) fn drop_for_upgrade_test(conn: &Connection) {
     conn.execute_batch(
-        "DROP TRIGGER IF EXISTS merge_intents_end_on_revision;
+        "DROP TRIGGER IF EXISTS auto_merge_decision_guard_task;
+         DROP TRIGGER IF EXISTS auto_merge_decision_guard_revision;
+         DROP TRIGGER IF EXISTS auto_merge_decision_guard_writer;
+         DROP TRIGGER IF EXISTS auto_merge_decision_guard_writer_state;
+         DROP TRIGGER IF EXISTS auto_merge_decision_guard_revision_state;
+         DROP TRIGGER IF EXISTS merge_intents_end_on_revision;
          DROP TRIGGER IF EXISTS merge_intents_end_automatic_on_head_move;
          DROP TRIGGER IF EXISTS auto_merge_intent_lifecycle;",
     )
@@ -269,6 +276,67 @@ pub(crate) fn drop_for_upgrade_test(conn: &Connection) {
     ))
     .unwrap();
     crate::merge_intent_audit::migrate(conn).unwrap();
-    conn.execute("DELETE FROM schema_migrations WHERE id = ?1", [MIGRATION_ID])
-        .unwrap();
+    conn.execute(
+        "DELETE FROM schema_migrations WHERE id IN (?1, '20261209_0145_auto_merge_decision_guards')",
+        [MIGRATION_ID],
+    )
+    .unwrap();
+}
+
+/// Upgrade existing automatic-merge databases without changing a shipped migration.
+pub(super) fn migrate_decision_guards(conn: &Connection) -> Result<()> {
+    for (name, operation, condition, item, detail) in [
+        (
+            "task",
+            "UPDATE OF status, pr_url, parked_at, deleted_at, review_required_state, pr_head_sha ON tasks",
+            "NEW.status != 'in_review' OR NEW.pr_url IS NOT OLD.pr_url OR NEW.parked_at IS NOT NULL OR NEW.deleted_at IS NOT NULL OR NEW.review_required_state = 'changes_requested' OR NEW.pr_head_sha IS NOT OLD.pr_head_sha",
+            "NEW.id",
+            "Automatic merge ended: the task or PR changed. It must qualify again.",
+        ),
+        (
+            "revision",
+            "INSERT ON tasks",
+            "NEW.kind = 'revision' AND NEW.parent_task_id IS NOT NULL",
+            "NEW.parent_task_id",
+            REVISION_DETAIL,
+        ),
+        (
+            "revision_state",
+            "UPDATE OF status ON tasks",
+            "NEW.kind = 'revision' AND NEW.parent_task_id IS NOT NULL AND NEW.status IS NOT OLD.status",
+            "NEW.parent_task_id",
+            REVISION_DETAIL,
+        ),
+        (
+            "writer_state",
+            "UPDATE OF status, finished_at, pr_head_after ON work_executions",
+            "NEW.kind NOT IN ('pr_review', 'pr_review_guide', 'progression') AND (NEW.status IS NOT OLD.status OR NEW.finished_at IS NOT OLD.finished_at OR NEW.pr_head_after IS NOT OLD.pr_head_after)",
+            "NEW.work_item_id",
+            REVISION_DETAIL,
+        ),
+        (
+            "writer",
+            "INSERT ON work_executions",
+            "NEW.kind NOT IN ('pr_review', 'pr_review_guide', 'progression')",
+            "NEW.work_item_id",
+            REVISION_DETAIL,
+        ),
+    ] {
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER IF NOT EXISTS auto_merge_decision_guard_{name}
+             AFTER {operation} WHEN {condition}
+             BEGIN
+                INSERT INTO auto_merge_decision_lifecycle (decision_id, event, at, reason, intent_id, detail)
+                SELECT decision_id, 'invalidated', strftime('%s', 'now'), 'task_changed', intent_id, '{detail}'
+                FROM auto_merge_current WHERE work_item_id = {item} AND status IN ({ACTIVE_STATUSES_SQL});
+                UPDATE auto_merge_current SET status = 'invalidated', updated_at = strftime('%s', 'now')
+                WHERE work_item_id = {item} AND status IN ({ACTIVE_STATUSES_SQL});
+                UPDATE merge_intents SET status = 'invalidated', reason = 'changed_outside_remediation',
+                    detail = '{detail}', ended_at = strftime('%s', 'now'), fix_owed_since = NULL
+                WHERE work_item_id = {item} AND status = 'active' AND origin = 'automatic';
+             END;"
+        ))?;
+    }
+    crate::merge_intent_audit::install_lifecycle_triggers_with_provenance(conn)?;
+    Ok(())
 }
