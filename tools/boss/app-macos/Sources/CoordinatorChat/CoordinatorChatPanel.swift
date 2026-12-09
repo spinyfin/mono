@@ -70,28 +70,20 @@ struct CoordinatorChatPanel: View {
         let isFollowing = follow.isFollowing
         return ZStack(alignment: .bottomTrailing) {
             ScrollView {
-                // Textual fills in its text layout after a row first mounts.
-                // A LazyVStack can evict an oversized row while following
-                // that growth, replace its height with an estimate, and
-                // leave the viewport blank. Keep rows mounted so the scroll
-                // extent reflects their complete layout. Equatable rows and
-                // composer-only observation still isolate typing updates.
+                // Oversized messages must keep their measured height; the
+                // rows between them are virtualized. See the segment type.
                 VStack(alignment: .leading, spacing: 10) {
-                    ForEach(model.transcriptItems) { item in
-                        CoordinatorChatItemRow(
-                            item: item,
-                            agentItems: model.agentDescendants(of: item),
-                            peerAgent: model.peerAgent(for: item),
-                            coordinatorIsWaiting: item.agent.map { waitingAgentIds.contains($0.sessionId) } ?? false,
-                            generation: model.generation,
-                            permissionAnswer: permissionAnswer(for: item),
-                            canAnswerPermission: canAnswerPermission(for: item),
-                            onAnswerPermission: { requestId, optionId in
-                                model.answerPermission(requestId: requestId, optionId: optionId)
+                    ForEach(CoordinatorChatTranscriptSegment.segments(of: model.transcriptItems)) { segment in
+                        switch segment {
+                        case let .mounted(item):
+                            transcriptRow(item, waitingAgentIds: waitingAgentIds)
+                        case let .lazy(items):
+                            LazyVStack(alignment: .leading, spacing: 10) {
+                                ForEach(items) { item in
+                                    transcriptRow(item, waitingAgentIds: waitingAgentIds)
+                                }
                             }
-                        )
-                        .equatable()
-                        .id(item.id)
+                        }
                     }
 
                     if let streaming = model.streamingDisplay {
@@ -151,6 +143,23 @@ struct CoordinatorChatPanel: View {
                 .accessibilityIdentifier("coordinator-chat-jump-to-latest")
             }
         }
+    }
+
+    private func transcriptRow(_ item: CoordinatorChatItem, waitingAgentIds: Set<String>) -> some View {
+        CoordinatorChatItemRow(
+            item: item,
+            agentItems: model.agentDescendants(of: item),
+            peerAgent: model.peerAgent(for: item),
+            coordinatorIsWaiting: item.agent.map { waitingAgentIds.contains($0.sessionId) } ?? false,
+            generation: model.generation,
+            permissionAnswer: permissionAnswer(for: item),
+            canAnswerPermission: canAnswerPermission(for: item),
+            onAnswerPermission: { requestId, optionId in
+                model.answerPermission(requestId: requestId, optionId: optionId)
+            }
+        )
+        .equatable()
+        .id(item.id)
     }
 
     private func permissionAnswer(for item: CoordinatorChatItem) -> CoordinatorChatPermissionAnswerState? {

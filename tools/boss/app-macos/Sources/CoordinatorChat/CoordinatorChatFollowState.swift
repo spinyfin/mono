@@ -2,14 +2,14 @@ import Observation
 import SwiftUI
 
 /// Keep scroll intent separate from distance to the bottom: streamed text,
-/// lazy row measurement and composer resizing can all change that distance.
+/// row measurement and composer resizing can all change that distance.
 @MainActor
 @Observable
 final class CoordinatorChatFollowState {
     private(set) var pinVersion = 0
     private(set) var isFollowing = true
     private(set) var isUserScrolling = false
-    // Pixel offsets and lazy height estimates only feed the intent state
+    // Pixel offsets and estimated row heights only feed the intent state
     // machine. They are not observed, so a layout pass does not invalidate
     // views that read isFollowing or isUserScrolling.
     @ObservationIgnored var layoutChanged: (@MainActor () -> Void)?

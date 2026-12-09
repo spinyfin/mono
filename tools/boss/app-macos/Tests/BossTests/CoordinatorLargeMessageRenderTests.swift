@@ -29,6 +29,55 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
         try assertVisible(text: CoordinatorChatPerformanceFixture.brief, minimumHeight: 5_000)
     }
 
+    func testScrollingBackToOversizedOlderMessageStaysVisible() throws {
+        let model = CoordinatorLargeMessageFixture.model()
+        let host = NSHostingView(rootView: CoordinatorChatPanel(model: model)
+            .preferredColorScheme(.light).frame(width: 480, height: 720))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 720),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.appearance = NSAppearance(named: .aqua)
+        defer { window.contentView = nil }
+        settle(host)
+        CoordinatorLargeMessageFixture.deliver(CoordinatorLargeMessageFixture.text, to: model)
+        settle(host)
+        for seq in UInt64(3)..<203 {
+            model.apply(CoordinatorChatTopicEvent(generation: "fixture-gen-1", update: .item(
+                message(id: "later-\(seq)", seq: seq, text: "Later reply \(seq).\n\nIt is an ordinary short message."))))
+        }
+        settle(host)
+        let scroll = try XCTUnwrap(CoordinatorChatFollowFixture.findScroll(in: host))
+        XCTAssertGreaterThan(try visibleInk(in: host, scroll: scroll), 100, "Tail is blank")
+        // Walk up from the tail into the older message, then through it.
+        for offset in [CGFloat(40_000), 20_000, 0, 30_000, 60_000, 0] {
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: offset))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            settle(host)
+            XCTAssertGreaterThan(try visibleInk(in: host, scroll: scroll), 100, "Blank at offset \(offset)")
+        }
+    }
+
+    func testOnlyOversizedMessagesStayMounted() {
+        let large = String(repeating: "a", count: CoordinatorChatTranscriptSegment.mountedMessageBytes + 1)
+        let items = [message(id: "1", seq: 1, text: "short"), message(id: "2", seq: 2, text: large),
+                     message(id: "3", seq: 3, text: "short"), message(id: "4", seq: 4, text: "short")]
+        let segments = CoordinatorChatTranscriptSegment.segments(of: items)
+        XCTAssertEqual(segments.map(\.id), ["mounted-1", "mounted-2", "lazy-3"])
+        guard case let .lazy(tail) = segments.last else { return XCTFail("Expected a lazy tail") }
+        XCTAssertEqual(tail.map(\.id), ["3", "4"])
+
+        let limit = CoordinatorChatTranscriptSegment.mountedRunLimit
+        let longRun = (0...limit).map { message(id: "run-\($0)", seq: UInt64($0), text: "short") }
+        XCTAssertEqual(CoordinatorChatTranscriptSegment.segments(of: longRun + [items[1]]).map(\.id),
+                       ["lazy-run-0", "mounted-2"])
+    }
+
+    private func message(id: String, seq: UInt64, text: String) -> CoordinatorChatItem {
+        CoordinatorChatItem(id: id, seq: seq, updatedSeq: seq, tsMs: 0,
+            kind: .message(CoordinatorChatMessageItem(role: .coordinator, text: text,
+                clientMessageId: nil, messageId: nil, sender: nil)))
+    }
+
     private func assertVisible(text: String, minimumHeight: CGFloat) throws {
         let model = CoordinatorLargeMessageFixture.model()
         let host = NSHostingView(rootView: CoordinatorChatPanel(model: model)
